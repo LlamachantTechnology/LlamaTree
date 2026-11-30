@@ -2050,3 +2050,27 @@ textarea.key-text {
   color: var(--text); font: 12px "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", monospace; outline: none;
 }
 textarea.key-text:focus { border-color: var(--focus); }
+
+/* ---------------------------------------------------------------- the agent's input box, scrolled up (pinInput in app.js) */
+/* A copy of the input box at the bottom of the terminal while it's scrolled out of sight; clicking it goes back down. */
+.input-pin {
+  position: absolute; z-index: 4; cursor: pointer; white-space: pre;
+  border-top: 1px solid var(--accent); box-shadow: 0 -8px 16px rgba(0, 0, 0, .35);
+}
+.input-pin .pin-hint {
+  position: absolute; top: 0; right: 22px; transform: translateY(-100%); display: flex; align-items: center; gap: 4px;
+  padding: 1px 8px; border-radius: 4px 4px 0 0; background: var(--accent); color: #fff;
+  font: 11px/16px system-ui, sans-serif; white-space: nowrap;
+}
+.input-pin .pin-hint svg.ic { width: 11px; height: 11px; }
+.input-pin:hover .pin-hint { background: var(--accent-strong); }
+.input-pin .pin-rows { overflow: hidden; }
+.pin-row { height: 1lh; overflow: hidden; }
+.pin-row > span { display: inline-block; height: 100%; overflow: hidden; vertical-align: top; }
+/* Selecting with the keyboard (startMark in app.js): what the keys do, at the top of the terminal. */
+.mark-hint {
+  position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 5; pointer-events: none;
+  padding: 4px 10px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--accent); color: var(--text-dim);
+  font-size: 12px; white-space: nowrap; box-shadow: 0 4px 12px rgba(0, 0, 0, .3);
+}
+.mark-hint b { color: var(--text); margin-right: 6px; }
