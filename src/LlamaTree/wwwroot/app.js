@@ -144,6 +144,7 @@ function toast(message, isError = false, ms = isError ? 7000 : 3500) {
   const el = h('div', { class: 'toast' + (isError ? ' error' : '') }, message);
   $('#toastHost').append(el);
   setTimeout(() => el.remove(), ms);
+  return el;
 }
 
 // ------------------------------------------------------------------ host bridge
@@ -1970,6 +1971,8 @@ function createSession(info) {
     // as it starts) through here too.
     // A prompt of yours makes the turn yours, even one LlamaTree started for messages from another session.
     if (data.includes('\r')) { s.act.starting = false; s.act.forMessages = false; }
+    // Ctrl+C or Ctrl+D: if that ends it (Claude's twice), it stays, ready to start again (see onExited).
+    if (data.includes('\x03') || data.includes('\x04')) s.interruptedAt = performance.now();
     noteTyped(s, data);
     post({ type: 'input', id: s.id, data });
   });
@@ -2142,6 +2145,54 @@ function onExited(id, code) {
   s.term.write(`\r\n\x1b[90m[${what} — press Enter to restart]\x1b[0m\r\n`);
   renderTileHeader(s);
   renderSessionTabs();
+  // Quit on its own (/exit, or exit in a shell): code 0, where LlamaTree stopping it says null and a crash another code.
+  // Not ended with Ctrl+C or Ctrl+D just now: that leaves it at the prompt to start again (with Enter).
+  const interrupted = s.interruptedAt != null && performance.now() - s.interruptedAt < INTERRUPT_KEEPS_MS;
+  s.interruptedAt = null;
+  if (code === 0 && !interrupted && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
+}
+
+/** How long after Ctrl+C or Ctrl+D a session that ends stays open: Claude quits on the second within a few seconds. */
+const INTERRUPT_KEEPS_MS = 5000;
+
+/** Whether a session closes when its program quits, as a terminal's tab does (the version menu turns it off). */
+const closeOnQuit = () => store.get('closeOnQuit', true);
+
+/**
+ * Shells: `exit` in one closes its session, as in other terminals. Not one running a command (`bash -c …`, `cmd /c …`):
+ * that is a command of its own.
+ */
+const SHELLS = new Set(['cmd', 'powershell', 'pwsh', 'bash', 'zsh', 'sh', 'fish', 'nu', 'dash', 'ksh', 'tcsh', 'csh', 'wsl']);
+const isPlainShell = (command) => {
+  const [program = '', ...args] = (command || '').trim().split(/\s+/);
+  const name = program.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+  return SHELLS.has(name) && args.every((a) => /^[-/]/.test(a) && !/^[-/](c|command|file)$/i.test(a));
+};
+
+/**
+ * An agent's session, or a plain shell's, closes when it quits: its conversation can be resumed later. Any other
+ * command (a dev server, a script) stays, with what it printed, ready to run again.
+ */
+const closesWhenItQuits = (s) => !!agentOf(s.command) || isPlainShell(s.command);
+
+/**
+ * Closes a session whose program quit, as closing its tab does (the conversation stays, to resume from New session).
+ * The host keeps it saved for a few seconds, in case the quitting was the computer signing out; meanwhile Undo brings
+ * it back, starting it again in the same conversation. Not for a session on a server: its server keeps that.
+ */
+function closeQuitSession(s) {
+  const agent = agentOf(s.command);
+  request('removeSession', { id: s.id, quit: true }).then((closed) => {
+    if (closed === false) return;   // started again meanwhile
+    const what = agent ? `${agent.name} quit` : 'Its shell exited';
+    if (s.server) { toast(`“${s.name}” closed: ${what}.`); return; }
+    const undo = h('button', { class: 'toast-action', onclick: () => {
+      el.remove();
+      request('reopenSession', { id: s.id }).catch((e) => toast(e.message, true));
+    } }, 'Undo');
+    // Shorter than the host's 10 seconds, which started before this answer came back.
+    const el = toast(h('span', {}, `“${s.name}” closed: ${what}.${agent ? ' Its conversation can be resumed from New session.' : ''} `, undo), false, 9000);
+  }).catch((e) => toast(e.message, true));
 }
 
 /**
@@ -11250,6 +11301,8 @@ function versionMenu(x, y) {
     ...[['ask', 'Ask each time'], ['keep', 'Keep them running'], ['stop', 'Stop them']].map(([value, label]) =>
       ({ label, checked: closeChoice() === value, action: () => store.set('closeChoice', value) })),
     { label: machine ? `Quit and stop all sessions on ${machine.remote}` : 'Quit and stop all sessions', action: () => request('app.close', { stop: true }) },
+    '-',
+    { label: 'Close a session when its agent or shell quits', checked: closeOnQuit(), action: () => store.set('closeOnQuit', !closeOnQuit()) },
     '-',
     // The app's log: what went wrong that nobody was told (see AppLog), for when something seems off.
     { icon: 'folder', label: machine ? `Open the log folder on ${machine.remote}` : 'Open the log folder', action: () => request('logs.openFolder') },
