@@ -2129,7 +2129,10 @@ function createSession(info) {
     noteTyped(s, data);
     post({ type: 'input', id: s.id, data });
   });
-  term.onResize(() => syncPtySize(s));
+  term.onResize(() => { syncPtySize(s); pinInput(s); });
+  // Scrolled up, the input box is shown at the bottom (pinInput), kept up to date as the agent writes.
+  term.onScroll(() => pinInput(s));
+  term.onWriteParsed(() => { if (s.pin || term.buffer.active.viewportY < term.buffer.active.baseY) pinInput(s, true); });
   term.onTitleChange((t) => { s.title = t; renderTileHeader(s); });
   // Some agents (Codex) report what they're doing in an OSC 7501 sequence, "state=working:app=codex" (see reportState).
   term.parser.registerOscHandler(7501, (data) => {
@@ -2142,6 +2145,7 @@ function createSession(info) {
   const takeKeys = () => { if (sideBySide() && isOpen(s) && state.expandedId !== s.id) focusPane(s.id); };
   s.surface.addEventListener('focusin', takeKeys);
   s.surface.addEventListener('pointerdown', takeKeys);   // a press too: focus events don't come while the window is in the background
+  s.surface.addEventListener('pointerdown', () => stopMark(s, true));   // the mouse selects instead of the keyboard
   // The right button only opens the menu. Left to xterm, a right press is reported to Claude when it tracks the mouse,
   // and Claude pastes on right-click, so the clipboard was pasted as the menu opened.
   for (const type of ['mousedown', 'mouseup', 'mousemove']) {
@@ -3949,6 +3953,15 @@ function handleShortcut(e) {
 }
 
 function terminalKey(s, e) {
+  if (s.mark && !markKey(s, e)) { e.preventDefault(); e.stopPropagation(); return false; }
+  // Ctrl+Shift+M (⌘⇧M on a Mac): select with the keyboard.
+  if (e.type === 'keydown' && mod(e) && e.shiftKey && !e.altKey && (e.key === 'M' || e.key === 'm')) {
+    startMark(s);
+    e.preventDefault();
+    return false;
+  }
+  // Sending a prompt from further up goes back down to see the answer (typing there doesn't: see pinInput).
+  if (e.type === 'keydown' && e.key === 'Enter' && !e.shiftKey && s.pin) s.term.scrollToBottom();
   if (handleShortcut(e)) { e.preventDefault(); e.stopPropagation(); return false; }
   // Shift+Enter inserts a newline in Claude Code's prompt (same as Alt+Enter). Cancel the keydown and swallow the
   // keypress as well: xterm turns an uncancelled Enter keypress into a second CR, which submits the prompt.
@@ -3962,7 +3975,7 @@ function terminalKey(s, e) {
   if (IS_MAC) {
     if (!e.metaKey || e.ctrlKey || e.altKey) return true;
     const key = e.key.toLowerCase();
-    if (key === 'c') { if (s.term.hasSelection()) navigator.clipboard.writeText(s.term.getSelection()); }
+    if (key === 'c') copySelection(s);
     else if (key === 'v') pasteClipboard(s);
     else if (key === 'a') s.term.selectAll();
     else return true;
@@ -3974,12 +3987,12 @@ function terminalKey(s, e) {
   if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === 'v' || e.key === 'V')) return false;
   // Ctrl+C copies when there is a selection, otherwise it is sent as an interrupt.
   if (e.ctrlKey && !e.shiftKey && (e.key === 'c' || e.key === 'C') && s.term.hasSelection()) {
-    navigator.clipboard.writeText(s.term.getSelection());
+    copySelection(s);
     s.term.clearSelection();
     return false;
   }
   if (e.ctrlKey && e.shiftKey && (e.key === 'C' || e.key === 'c')) {
-    if (s.term.hasSelection()) navigator.clipboard.writeText(s.term.getSelection());
+    copySelection(s);
     return false;
   }
   if (e.ctrlKey && e.shiftKey && (e.key === 'V' || e.key === 'v')) {
@@ -4286,16 +4299,303 @@ function terminalMenuItems(s) {
   // These leave you in the terminal, ready to type (Enter after Paste, say).
   const inTerminal = (fn) => async () => { await fn(); s.term.focus(); };
   return [
-    { label: 'Copy', kbd: 'Ctrl+C', action: inTerminal(() => s.term.hasSelection() && navigator.clipboard.writeText(s.term.getSelection())) },
+    { label: 'Copy', kbd: 'Ctrl+C', action: inTerminal(() => copySelection(s)) },
+    // Copy leaves out the input box's frame and joins its wrapped lines; this copies it as it shows.
+    s.term.hasSelection() && selectionText(s) !== selectionText(s, true) && { label: 'Copy as shown', action: inTerminal(() => copySelection(s, true)) },
     { label: 'Paste', kbd: 'Ctrl+V', action: inTerminal(() => pasteClipboard(s)) },
     { label: 'Select all', action: inTerminal(() => s.term.selectAll()) },
+    { label: 'Select with the keyboard', kbd: IS_MAC ? '⌘⇧M' : 'Ctrl+Shift+M', action: () => { s.term.focus(); startMark(s); } },
     { label: 'Clear scrollback', action: inTerminal(() => s.term.clear()) },
     { label: 'Redraw', action: inTerminal(() => redrawTerminal(s)) },
+    { label: 'Keep the input box in view', checked: pinOn(),
+      action: () => { store.set('pinInput', !pinOn()); for (const x of state.byId.values()) pinInput(x); } },
     '-',
     readsReplies(s) && { label: 'Copy last reply', kbd: 'Ctrl+Shift+L', action: inTerminal(() => copyLastReply(s)) },
     { label: 'Show conversation', action: () => openConversation(s) },
     { label: 'Back to all sessions', kbd: 'Shift+Esc', action: collapse },
   ];
+}
+
+// ---------------------------------------------------------------- the agent's input box: pinned, copied, selected
+// An agent draws its input box as the last lines of its text, so scrolling up took it out of sight. While it's out of
+// sight a copy of it stays at the bottom of the terminal (pinInput), and typing no longer jumps back down: you can read
+// further up and write at the same time. Copying from it leaves out its frame and joins the lines it wrapped
+// (selectionText), and the keyboard can select (markKey), for copying part of a prompt without the mouse.
+
+const PIN_MAX_ROWS = 12;
+const pinOn = () => store.get('pinInput', true);
+// A rule across the terminal (Claude draws one above and one below its prompt) or a box's top or bottom edge.
+const RULE = /^\s*[╭┌╰└]?[─━═╌╍┄┅┈┉]{12,}[╮┐╯┘]?\s*$/;
+const rowText = (s, y) => s.term.buffer.active.getLine(y)?.translateToString(true) ?? '';
+
+/** The last row with anything on it. */
+function lastTextRow(s) {
+  const b = s.term.buffer.active;
+  let y = b.length - 1;
+  while (y > 0 && !rowText(s, y).trim()) y--;
+  return y;
+}
+
+/**
+ * Where the agent's input box is, in buffer rows: between its two rules nearest the bottom (ruleTop, ruleBottom; the
+ * rows between are top…bottom), with `last` the last row of text under it (the hints Claude shows there). Null when
+ * the bottom of the terminal has no box drawn with rules (Codex, a shell).
+ */
+function inputBox(s) {
+  const last = lastTextRow(s);
+  let ruleBottom = -1;
+  for (let y = last; y >= Math.max(0, last - 150); y--) {   // a long prompt makes a tall box
+    if (!RULE.test(rowText(s, y))) continue;
+    if (ruleBottom < 0) { ruleBottom = y; continue; }
+    if (ruleBottom - y < 2) { ruleBottom = y; continue; }   // two rules in a row: the lower one is decoration
+    return { ruleTop: y, top: y + 1, bottom: ruleBottom - 1, ruleBottom, last };
+  }
+  return null;
+}
+
+/**
+ * The rows the pin shows, or null for none: the input box and what's under it, or without a box the last few rows.
+ * None while those rows are in view anyway, on the full-screen buffer (no scrollback: the agent scrolls itself), or
+ * with the pin turned off.
+ */
+function pinRows(s) {
+  const b = s.term.buffer.active;
+  if (!pinOn() || b.type !== 'normal' || b.viewportY >= b.baseY) return null;
+  const box = inputBox(s);
+  const last = box ? box.last : lastTextRow(s);
+  const first = Math.max(box ? box.ruleTop : last - 3, last - PIN_MAX_ROWS + 1);
+  // Only once all of it is out of sight: over part of the box still showing (a tall prompt), a copy of its last rows
+  // read as one prompt with its middle missing.
+  return (box ? box.ruleTop : first) > b.viewportY + s.term.rows - 1 ? { first, last } : null;
+}
+
+// The 256 colours of an xterm: the theme's 16 (termTheme always has them), a 6×6×6 cube, then 24 greys.
+const ANSI_NAMES = ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite'];
+function paletteColor(theme, n) {
+  if (n < 16) return theme[ANSI_NAMES[n]];
+  if (n < 232) {
+    const v = (c) => (c ? 55 + c * 40 : 0);
+    const i = n - 16;
+    return `rgb(${v(Math.floor(i / 36))}, ${v(Math.floor(i / 6) % 6)}, ${v(i % 6)})`;
+  }
+  const g = 8 + (n - 232) * 10;
+  return `rgb(${g}, ${g}, ${g})`;
+}
+/** A cell's colour as CSS, or null for the default. */
+const cellColor = (theme, rgb, palette, c) => (rgb ? '#' + c.toString(16).padStart(6, '0') : palette ? paletteColor(theme, c) : null);
+
+/** One terminal row as runs of styled text, each as wide as its cells so the columns line up with the terminal's. */
+function renderRow(s, y, cellW, theme) {
+  const line = s.term.buffer.active.getLine(y);
+  const row = h('div', { class: 'pin-row' });
+  if (!line) return row;
+  const cell = s.term.buffer.active.getNullCell();
+  let run = null;
+  const flush = () => { if (run) row.append(h('span', { style: run.style + `width:${run.cells * cellW}px` }, run.text)); run = null; };
+  for (let x = 0; x < s.term.cols; x++) {
+    line.getCell(x, cell);
+    const w = cell.getWidth();
+    if (!w) continue;   // the second half of a wide character
+    let fg = cellColor(theme, cell.isFgRGB(), cell.isFgPalette(), cell.getFgColor());
+    let bg = cellColor(theme, cell.isBgRGB(), cell.isBgPalette(), cell.getBgColor());
+    if (cell.isInverse()) [fg, bg] = [bg ?? theme.background, fg ?? theme.foreground];
+    const style = (fg ? `color:${fg};` : '') + (bg ? `background:${bg};` : '') + (cell.isBold() ? 'font-weight:bold;' : '')
+      + (cell.isItalic() ? 'font-style:italic;' : '') + (cell.isDim() ? 'opacity:.6;' : '') + (cell.isUnderline() ? 'text-decoration:underline;' : '');
+    const ch = cell.getChars() || ' ';
+    // A symbol (⏵, ✳) may come from another font, wider than a cell: in a box of its own it can't push
+    // the rest of the row along.
+    const code = ch.charCodeAt(0);
+    const own = code > 0x7e && !(code >= 0x2500 && code <= 0x259f);   // box drawing is in the terminal's font
+    if (own || run?.style !== style || run.own) { flush(); run = { style, text: '', cells: 0, own }; }
+    run.text += ch;
+    run.cells += w;
+  }
+  flush();
+  return row;
+}
+
+/** How wide the font draws a character, for spacing the copy's text out to the terminal's cells. */
+function charWidth(family, size) {
+  const ctx = (charWidth.ctx ??= document.createElement('canvas').getContext('2d'));
+  ctx.font = `${size}px ${family}`;
+  return ctx.measureText('W'.repeat(20)).width / 20;
+}
+
+/**
+ * Shows or hides the copy of the input box at the bottom of the terminal; at most once a frame. `written`: the agent
+ * wrote. It redraws its box for each key you press, clearing it first, sometimes in more than one write, so the copy
+ * waits until the writing stops for a moment (or 200ms have gone by, so a streaming answer still shows): taken
+ * halfway, it flashed an empty box between keystrokes.
+ */
+function pinInput(s, written = false) {
+  clearTimeout(s.pinSettle);
+  if (written) {
+    s.pinWritten ??= performance.now();
+    if (performance.now() - s.pinWritten < 200) { s.pinSettle = setTimeout(() => pinInput(s), 40); return; }
+  }
+  s.pinWritten = null;
+  if (s.pinQueued) return;
+  s.pinQueued = true;
+  requestAnimationFrame(() => {
+    s.pinQueued = false;
+    const rows = isOpen(s) ? pinRows(s) : null;
+    s.term.options.scrollOnUserInput = !rows;   // typing while you read further up doesn't take you back down
+    if (!rows) { s.pin?.remove(); s.pin = null; return; }
+    const screen = s.surface.querySelector('.xterm-screen');
+    const cellW = screen.offsetWidth / s.term.cols, cellH = screen.offsetHeight / s.term.rows;
+    const theme = termTheme();
+    if (!s.pin) {
+      s.pin = h('div', { class: 'input-pin', title: 'Back to the bottom' },
+        h('div', { class: 'pin-hint' }, iconEl('down'), 'Back to the bottom'), h('div', { class: 'pin-rows' }));
+      s.pin.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); });
+      s.pin.addEventListener('click', () => { s.term.scrollToBottom(); s.term.focus(); });
+      s.surface.append(s.pin);
+    }
+    Object.assign(s.pin.style, {
+      left: screen.offsetLeft + 'px', bottom: s.surface.clientHeight - screen.offsetTop - screen.offsetHeight + 'px',
+      width: screen.offsetWidth + 'px', background: theme.background, color: theme.foreground,
+      fontFamily: s.term.options.fontFamily, fontSize: s.term.options.fontSize + 'px', lineHeight: cellH + 'px',
+      letterSpacing: cellW - charWidth(s.term.options.fontFamily, s.term.options.fontSize) + 'px',   // the terminal's cells, not the font's
+    });
+    const box = s.pin.lastChild;
+    box.replaceChildren(...Array.from({ length: rows.last - rows.first + 1 }, (_, i) => renderRow(s, rows.first + i, cellW, theme)));
+  });
+}
+
+/**
+ * The input box's text in rows first…last, without its frame or the prompt's marker, its wrapped lines joined again.
+ * from/to: the columns the selection starts at on the first row and ends before on the last.
+ */
+function promptText(s, box, first, last, from, to) {
+  const rows = [];
+  for (let y = box.top; y <= box.bottom; y++) rows.push({ y, text: rowText(s, y) });
+  // Where the text starts: after a left edge (│) and the marker (> or ❯ or ›) on the box's first row.
+  const lead = /^(\s*[│┃▌]?\s*(?:[>❯›]\s)?)/.exec(rows[0]?.text ?? '')?.[1].length ?? 0;
+  const right = (t) => { const m = /\s*[│┃]\s*$/.exec(t); return m ? m.index : t.length; };
+  // How wide its text can be: up to the space before a right edge, or the terminal's width.
+  const width = Math.max(...rows.map((r) => { const edge = r.text.search(/[│┃]\s*$/); return edge > lead ? edge - 1 : s.term.cols; })) - lead;
+  const content = (t) => t.slice(lead, right(t)).trimEnd();
+  let out = '';
+  for (let i = 0; i < rows.length; i++) {
+    const { y, text } = rows[i];
+    if (y < first || y > last) continue;
+    const a = Math.max(lead, y === first ? from : 0), b = Math.min(right(text), y === last ? to : Infinity);
+    const piece = text.slice(a, b).trimEnd();
+    if (out || y > first) {
+      // The row above ran on into this one when this one's first word wouldn't have fitted after it: a wrap, not a
+      // new line. A row filled to its end broke a word.
+      // (Two columns of slack: agents keep a column or two clear at the right.)
+      const above = content(rows[i - 1].text).length;
+      const word = /^\S*/.exec(content(text).replace(/^ {0,2}/, ''))[0].length;
+      out += above >= width ? '' : above + 1 + word > width - 2 ? ' ' : '\n';
+    }
+    out += y === first ? piece : piece.replace(/^ {0,2}/, '');   // a continuation row is indented to line up with the text
+  }
+  return out;
+}
+
+/** The selected text, cleaned up when it's in the agent's input box (see promptText); `exact` as it shows. */
+function selectionText(s, exact = false) {
+  const raw = s.term.getSelection();
+  const pos = s.term.getSelectionPosition();
+  if (exact || !pos) return raw;
+  const box = inputBox(s);
+  if (!box || pos.start.y < box.ruleTop || pos.end.y > box.ruleBottom) return raw;
+  const first = Math.max(pos.start.y, box.top), last = Math.min(pos.end.y, box.bottom);
+  if (first > last) return raw;
+  return promptText(s, box, first, last, pos.start.y < box.top ? 0 : pos.start.x, pos.end.y > box.bottom ? Infinity : pos.end.x);
+}
+
+/** Copies the selection (see selectionText); false when there's none. */
+function copySelection(s, exact = false) {
+  if (!s.term.hasSelection()) return false;
+  navigator.clipboard.writeText(selectionText(s, exact));
+  return true;
+}
+
+/**
+ * Selecting with the keyboard (Ctrl+Shift+M, as in Windows Terminal): a cursor that the arrows move, Shift with them
+ * selects, Enter copies, Esc stops. It starts at the end of the prompt, or where the terminal's cursor is.
+ */
+function startMark(s) {
+  const b = s.term.buffer.active;
+  let at;
+  if (s.term.hasSelection()) {
+    const p = s.term.getSelectionPosition();
+    at = { x: Math.max(0, p.end.x - 1), y: p.end.y };
+  } else {
+    const box = inputBox(s);
+    let y = box?.bottom ?? b.baseY + b.cursorY;
+    if (box) while (y > box.top && !rowText(s, y).trim()) y--;
+    at = box ? { x: Math.max(0, rowText(s, y).replace(/[\s│┃]+$/, '').length), y } : { x: b.cursorX, y };
+  }
+  s.mark = { ...at, anchor: null };
+  s.markHint ??= h('div', { class: 'mark-hint' },
+    h('b', {}, 'Selecting'), ' Arrows move · Shift+arrows select · Enter copies · Esc stops');
+  s.tile.querySelector('.tile-body').append(s.markHint);
+  showMark(s);
+}
+
+function stopMark(s, keepSelection = false) {
+  if (!s.mark) return;
+  s.mark = null;
+  s.markHint?.remove();
+  if (!keepSelection) s.term.clearSelection();
+}
+
+function showMark(s) {
+  const { x, y, anchor } = s.mark, cols = s.term.cols;
+  const [a, b] = !anchor || anchor.y < y || (anchor.y === y && anchor.x <= x) ? [anchor ?? s.mark, s.mark] : [s.mark, anchor];
+  s.term.select(a.x, a.y, (b.y - a.y) * cols + b.x - a.x + 1);
+  const top = s.term.buffer.active.viewportY;
+  if (y < top) s.term.scrollToLine(y);
+  else if (y > top + s.term.rows - 1) s.term.scrollToLine(y - s.term.rows + 1);
+}
+
+/** A key while selecting with the keyboard: false when it's been dealt with. */
+function markKey(s, e) {
+  if (e.type !== 'keydown') return false;
+  if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return false;
+  const m = s.mark, b = s.term.buffer.active, cols = s.term.cols, lastRow = b.length - 1;
+  const textEnd = (y) => rowText(s, y).length;
+  const isWord = (y, x) => /\w/.test(rowText(s, y)[x] ?? ' ');
+  const copyKey = (e.key === 'c' || e.key === 'C') && (mod(e) || e.ctrlKey);
+  if (e.key === 'Escape') { stopMark(s); return false; }
+  if (e.key === 'Enter' || copyKey) {
+    if (m.anchor && copySelection(s)) toast('Copied.');
+    stopMark(s);
+    return false;
+  }
+  const word = e.ctrlKey || e.altKey;   // Ctrl+arrows (Option+arrows on a Mac) go a word at a time
+  const before = { x: m.x, y: m.y };
+  switch (e.key) {
+    case 'ArrowLeft':
+      if (word) {
+        do { if (m.x > 0) m.x--; else if (m.y > 0) { m.y--; m.x = cols - 1; } else break; } while (!isWord(m.y, m.x));
+        while (m.x > 0 && isWord(m.y, m.x - 1)) m.x--;
+      } else if (m.x > 0) m.x--;
+      else if (m.y > 0) { m.y--; m.x = Math.max(0, textEnd(m.y) - 1); }
+      break;
+    case 'ArrowRight':
+      if (word) {
+        while (isWord(m.y, m.x) && m.x < cols - 1) m.x++;
+        while (!isWord(m.y, m.x)) { if (m.x < textEnd(m.y) - 1) m.x++; else if (m.y < lastRow) { m.y++; m.x = 0; } else break; }
+      } else if (m.x < cols - 1) m.x++;
+      else if (m.y < lastRow) { m.y++; m.x = 0; }
+      break;
+    case 'ArrowUp': if (m.y > 0) m.y--; break;
+    case 'ArrowDown': if (m.y < lastRow) m.y++; break;
+    case 'PageUp': m.y = Math.max(0, m.y - s.term.rows); break;
+    case 'PageDown': m.y = Math.min(lastRow, m.y + s.term.rows); break;
+    case 'Home': if (e.ctrlKey) m.y = 0; m.x = 0; break;
+    case 'End': if (e.ctrlKey) m.y = lastRow; m.x = Math.max(0, textEnd(m.y) - 1); break;
+    default: stopMark(s); return true;   // anything else: back to typing
+  }
+  if (e.shiftKey) m.anchor ??= before;
+  else m.anchor = null;
+  showMark(s);
+  return false;
 }
 
 // ---------------------------------------------------------------- file paths in a terminal

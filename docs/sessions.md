@@ -139,6 +139,14 @@ To have agent sessions start as soon as LlamaTree opens instead, choose when the
 
 Set it for a whole project in **New project** or the project's *Edit project…* (**Its sessions start**), and every session in the project follows it. A session can have its own instead: set **Starts** when you add it in *New session*, or later in its ⋯ menu › *Rename / edit command…*. There, **Same as *project*** (the default) follows the project, and says what that is. A session with no project starts when you first click on it, unless it has its own setting. Changes take effect the next time LlamaTree opens. Sessions on a server start as that server's LlamaTree decides.
 
+## Scrolling back and copying from the prompt
+
+An agent draws its input box as the last lines of the terminal, so scrolling up used to take it out of sight. Now, while it's out of sight, a copy of it stays at the bottom of the terminal, kept up to date, with **Back to the bottom** on its edge (or click anywhere on it). You can read further up and type at the same time: typing doesn't scroll you down, and <kbd>Enter</kbd> takes you back down to see the answer. It's found by the lines Claude draws above and below its prompt; with an agent that draws none, the last four lines are shown. Right-click the terminal › *Keep the input box in view* turns it off. (Claude's full-screen mode keeps its prompt in place by itself.)
+
+Copying from the input box leaves out what isn't your text: the `>`, the box's edges and the indent of the lines under the first, and the lines the box wrapped are joined again (the new lines you typed with <kbd>Shift</kbd>+<kbd>Enter</kbd> are kept). Right-click › *Copy as shown* copies it exactly as it shows.
+
+Without the mouse, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> (<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> on macOS) selects with the keyboard, as in Windows Terminal. It starts at the end of your prompt: the arrow keys move, <kbd>Ctrl</kbd>+arrow keys go a word at a time, <kbd>Shift</kbd> with them selects, and <kbd>Enter</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> copies. <kbd>Esc</kbd> stops; any other key goes back to typing.
+
 ## Conversation rail and tab
 
 The ticks down the right edge of the open terminal are the prompts you've sent in that session, newest at the bottom. Hovering one shows the prompt and the start of the agent's reply.
