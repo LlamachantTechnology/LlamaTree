@@ -1413,6 +1413,26 @@ addEventListener('message', (e) => {
 addEventListener('resize', () => { if (floor.frame) floorSend({ type: 'info', info: floorInfo() }); });
 document.addEventListener('visibilitychange', () => floorPause(document.hidden));
 
+/**
+ * Draws a terminal's text again from scratch. The WebGL renderer keeps an image of each character on the graphics card,
+ * and after the PC sleeps, a display or driver change or Remote Desktop the card can drop some of them without reporting
+ * the context lost (which gl.onContextLoss handles): those characters then draw blank, most of the text missing, until
+ * the images are made again.
+ */
+function redrawTerminal(s) {
+  s.term.clearTextureAtlas();
+  s.term.refresh(0, s.term.rows - 1);
+}
+const redrawTerminals = () => { for (const s of state.sessions) if (s.term) redrawTerminal(s); };
+// Back in view, or awake again: a 5-second timer that went more than 30 seconds between ticks was asleep. (Hidden, the
+// timer is slowed down, so only while showing.)
+document.addEventListener('visibilitychange', () => { if (!document.hidden) redrawTerminals(); });
+let wakeTick = Date.now();
+setInterval(() => {
+  if (!document.hidden && Date.now() - wakeTick > 30000) redrawTerminals();
+  wakeTick = Date.now();
+}, 5000);
+
 /** Show the theme's own floor, on or off (kept). */
 function setThemeFloors(on) {
   floor.on = on;
@@ -4270,6 +4290,7 @@ function terminalMenuItems(s) {
     { label: 'Paste', kbd: 'Ctrl+V', action: inTerminal(() => pasteClipboard(s)) },
     { label: 'Select all', action: inTerminal(() => s.term.selectAll()) },
     { label: 'Clear scrollback', action: inTerminal(() => s.term.clear()) },
+    { label: 'Redraw', action: inTerminal(() => redrawTerminal(s)) },
     '-',
     readsReplies(s) && { label: 'Copy last reply', kbd: 'Ctrl+Shift+L', action: inTerminal(() => copyLastReply(s)) },
     { label: 'Show conversation', action: () => openConversation(s) },
