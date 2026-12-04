@@ -3793,7 +3793,7 @@ function sessionMenu(s, x, y, from = 'session') {
     '-',
     { label: 'Move left', action: () => moveSession(s, -1) },
     { label: 'Move right', action: () => moveSession(s, 1) },
-    { label: s.pinned ? 'Unpin' : 'Pin to the start of its project', icon: 'pin', action: () => pinSession(s, !s.pinned) },
+    { label: s.pinned ? 'Unpin' : 'Pin to the start of this project', icon: 'pin', action: () => pinSession(s, !s.pinned) },
     shortcutItem(s),
     '-',
     { label: 'Remove session…', danger: true, action: () => confirmRemove(s) },

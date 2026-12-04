@@ -8,7 +8,7 @@ The keys and clicks that get you around LlamaTree. On macOS, <kbd>⌘</kbd> does
 |---|---|
 | Open a session full size | <kbd>Ctrl</kbd>+<kbd>1</kbd> … <kbd>Ctrl</kbd>+<kbd>9</kbd> (the number on its tab, which it keeps until it's closed), or click its tile or tab |
 | Give a session another number, or none | Right-click it › *Shortcut ▸* |
-| Pin a session first in its project | Right-click it › *Pin to the start of its project* |
+| Pin a session first in its project | Right-click it › *Pin to the start of this project* |
 | Back to all sessions | <kbd>Shift</kbd>+<kbd>Esc</kbd>, click the open session's tab again, the collapse button in the tile header, or the mouse Back button |
 | Next / previous session | <kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd> (side by side: round the sessions shown) |
 | Open a session side by side, or take it out | <kbd>Ctrl</kbd>+click its tab or tile, or right-click › *Side by side…* |
