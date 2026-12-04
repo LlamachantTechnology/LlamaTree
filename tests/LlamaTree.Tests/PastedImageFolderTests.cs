@@ -223,7 +223,7 @@ public class PastedImageFolderTests : IDisposable
         {
             var path = Path.Combine(folder, name);
             File.WriteAllBytes(path, [1]);
-            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-30));
+            File.SetLastWriteTimeUtc(path, Now.ToUniversalTime().AddDays(-30));
             return path;
         }
         var ours = Old("20200101-000000-000-notes.txt");

@@ -119,8 +119,10 @@ internal sealed partial class AppHost
         conversationTimer = new System.Threading.Timer(_ => RunOnUi(FollowConversations), null, 10_000, 10_000);
         countTimer = new System.Threading.Timer(_ => RunOnUi(() => _ = TelemetryService.PingIfDueAsync(CountUsage())), null, Timeout.Infinite, Timeout.Infinite);
 
-        var tidied = false;
-        foreach (var info in SessionStore.Load())
+        var saved = SessionStore.Load();
+        // Each session's Ctrl+1…9: those saved before sessions had one get the keys they had, by where they were shown.
+        var tidied = SessionSlots.Settle(saved, projects.Select(p => p.Id));
+        foreach (var info in saved)
         {
             // A session whose project no longer exists (e.g. projects.json was lost) just has no project.
             if (info.Project != null && !projects.Any(p => p.Id == info.Project)) info.Project = null;
@@ -178,6 +180,23 @@ internal sealed partial class AppHost
         return noted == null;
     }
 
+    /// <summary>
+    /// Puts the sessions named that have no project (none, or one that's gone) into a project. One given a project
+    /// meanwhile, say by dragging it while the dialog was open, keeps it.
+    /// </summary>
+    /// <returns>How many were moved.</returns>
+    internal static int GiveProject(IEnumerable<SessionInfo> sessions, IEnumerable<string> ids, IReadOnlySet<string> projects, string project)
+    {
+        var wanted = ids.ToHashSet();
+        var moved = 0;
+        foreach (var s in sessions.Where(s => wanted.Contains(s.Id) && (s.Project == null || !projects.Contains(s.Project))))
+        {
+            s.Project = project;
+            moved++;
+        }
+        return moved;
+    }
+
     private readonly System.Threading.Timer conversationTimer;
     private bool following;
 
@@ -185,6 +204,7 @@ internal sealed partial class AppHost
     /// Follows the conversation each running Claude is in, so the session reopens that one: it changes with /clear or
     /// /resume inside Claude, and a session started with --continue only learns its conversation once Claude has picked
     /// it. Only conversations Claude has saved count (an unsaved one can't be resumed).
+    /// The name the conversation is given there (/rename) becomes the session's.
     /// </summary>
     private async void FollowConversations()
     {
@@ -203,6 +223,10 @@ internal sealed partial class AppHost
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (s, id) in live)
                 if (id != null && seen.Add(id)) changed |= AdoptConversation(s, id);
+            // A name given in the agent (Claude's /rename) becomes the session's. Read after the conversations are
+            // caught up, so a session moved to another (/resume) takes that one's name.
+            var named = await Task.Run(() => running.Select(r => (r.Session, Name: AgentName(r.Session))).ToList());
+            foreach (var (s, name) in named) changed |= TakeAgentName(s, name);
             if (changed) { SaveSessions(); Post(SessionList()); }
         }
         finally
@@ -219,6 +243,16 @@ internal sealed partial class AppHost
         s.Info.Command = TerminalSession.StripContinue(s.Info.Command);
         return true;
     }
+
+    /// <summary>
+    /// The name the session's conversation was given in its agent (<see cref="ConversationInfo.Name"/>): "" for none,
+    /// null while that isn't known (not saved yet, or an agent that doesn't keep such names apart).
+    /// </summary>
+    private static string? AgentName(TerminalSession s) =>
+        s.Agent is { } agent && s.Info.Conversation is { } id ? agent.FindConversation(id, s.Info.Directory)?.Name?.Trim() : null;
+
+    /// <summary>See <see cref="SessionInfo.TakeAgentName"/>.</summary>
+    private bool TakeAgentName(TerminalSession s, string? name) => sessions.ContainsKey(s.Id) && s.Info.TakeAgentName(name);
 
     /// <summary>Catches up on the session's conversation right now (before it's stopped or restarted).</summary>
     private void CatchUpConversation(TerminalSession s)
@@ -406,7 +440,7 @@ internal sealed partial class AppHost
             var info = new SessionInfo
             {
                 Name = name, Directory = confined.Folder, Command = CommandLike(p.Info.Command), Project = p.Info.Project, StartedBy = parent,
-                Within = confined.Root,
+                Within = confined.Root, AgentName = "",   // a new conversation: a name given in it later is taken
             };
             if (conversation != null)
             {
@@ -726,6 +760,34 @@ internal sealed partial class AppHost
     /// For an agent whose panels are registered in its own settings: registers the bridge before its first session
     /// starts (see <see cref="Panels.PanelRegistration"/>). False if the session was removed meanwhile.
     /// </summary>
+    /// <summary>
+    /// What a start waits for: the panel server registered (<see cref="PanelsReady"/>), and, for a session that would
+    /// start a new conversation, whether its agent can be given the session's name for it (<see cref="NameOptionSupport"/>,
+    /// asked once for each program). False if the session was removed meanwhile.
+    /// </summary>
+    private async Task<bool> AgentReady(TerminalSession s)
+    {
+        if (!await PanelsReady(s)) return false;
+        if (s.Agent is { ChoosesConversationId: true } agent && s.Info.Conversation != null)
+            await NameOptionSupport.EnsureAsync(agent, s.Info.Command);
+        return sessions.TryGetValue(s.Id, out var now) && now == s;
+    }
+
+    /// <summary>
+    /// Starts the session's process, saving what the start noted about its conversation's name (given on the command
+    /// line, owed, or a rename passed on; see <see cref="TerminalSession.Start"/>).
+    /// </summary>
+    private void StartProcess(TerminalSession s, JsonElement msg)
+    {
+        var i = s.Info;
+        var before = (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation);
+        try { s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)); }
+        finally
+        {
+            if (before != (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation) && sessions.ContainsKey(s.Id)) SaveSessions();
+        }
+    }
+
     private async Task<bool> PanelsReady(TerminalSession s)
     {
         if (panelServer == null || s.Agent is not { Panels: Sessions.PanelConnection.Registered } agent) return true;
@@ -758,9 +820,10 @@ internal sealed partial class AppHost
     private void ForgetPanels(string sessionId)
     {
         panelServer?.Forget(sessionId);
-        panelStore.KeepOwners(order);
-        relay.Policy.KeepSessions(order);
-        Driving.Policy.Keep(order, projects.Select(p => p.Id));
+        var kept = KeptIds;
+        panelStore.KeepOwners(kept);
+        relay.Policy.KeepSessions(kept);
+        Driving.Policy.Keep(kept, projects.Select(p => p.Id));
         Driving.Forget(sessionId);
         try { File.Delete(Path.Combine(PanelConfigFolder, $"mcp-{sessionId}.json")); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -854,6 +917,7 @@ internal sealed partial class AppHost
 
     private TerminalSession AddSessionRuntime(SessionInfo info)
     {
+        info.Slot ??= SessionSlots.Free(Infos());   // a new session: the lowest Ctrl+1…9 free (saved ones have theirs)
         var s = new TerminalSession(info);
         var tail = tails[info.Id] = new OutputTail();
         s.Output += (session, text) =>
@@ -962,10 +1026,18 @@ internal sealed partial class AppHost
         }
     }
 
-    /// <summary>Removes a session here: its process ends, its panels go with it (its conversation stays, to resume).</summary>
-    private void RemoveSession(TerminalSession s)
+    /// <summary>
+    /// Removes a session here: its process ends, its panels go with it (its conversation stays, to resume).
+    /// <paramref name="quit"/>: the page closes it because its program quit on its own (/exit), which a session still
+    /// running can't have. It goes at once, but stays saved, with its panels, for <see cref="QuitGrace"/>: signing out
+    /// ends the sessions' programs too, perhaps before this app, and those must come back with it. Meanwhile Undo
+    /// (reopenSession) brings it back.
+    /// </summary>
+    private bool RemoveSession(TerminalSession s, bool quit = false)
     {
+        if (quit && s.IsRunning) return false;   // started again meanwhile
         CatchUpConversation(s);
+        var at = order.IndexOf(s.Id);
         s.Dispose();
         sessions.Remove(s.Id);
         order.Remove(s.Id);
@@ -973,17 +1045,76 @@ internal sealed partial class AppHost
         repaint.Remove(s.Id);
         GiveBackFrom(s.Id);
         RunningChanged?.Invoke();
+        if (quit)
+        {
+            var closed = quitClosed[s.Id] = new QuitClosed(s.Info, at);
+            _ = Task.Delay(QuitGrace).ContinueWith(_ => RunOnUi(() =>
+            {
+                if (quitClosed.GetValueOrDefault(s.Id) != closed) return;   // brought back meanwhile
+                quitClosed.Remove(s.Id);
+                SaveSessions();
+                ForgetPanels(s.Id);
+            }), TaskScheduler.Default);
+        }
+        else
+        {
+            SaveSessions();
+            ForgetPanels(s.Id);
+        }
+        Post(SessionList());
+        return true;
+    }
+
+    /// <summary>A session closed because its program quit, until <see cref="QuitGrace"/> has passed: where it was in the list.</summary>
+    private sealed record QuitClosed(SessionInfo Info, int At);
+
+    private readonly Dictionary<string, QuitClosed> quitClosed = [];
+
+    /// <summary>How long a session closed because its program quit stays saved (and can be brought back): see RemoveSession.</summary>
+    internal static readonly TimeSpan QuitGrace = TimeSpan.FromSeconds(10);
+
+    /// <summary>The sessions whose settings and panels are kept: those here, and those just closed because their program quit.</summary>
+    private HashSet<string> KeptIds => [.. order, .. quitClosed.Keys];
+
+    /// <summary>Brings back a session closed because its program quit, where it was, while it still can be (Undo).</summary>
+    private void ReopenSession(string id)
+    {
+        if (!quitClosed.Remove(id, out var closed))
+            throw new InvalidOperationException("It can't be brought back now. Resume its conversation from New session.");
+        // Its Ctrl+number went to the next new session once it closed: if one took it meanwhile, it gets a free one.
+        if (closed.Info.Slot is > 0 and var slot && Infos().Any(i => i.Slot == slot)) closed.Info.Slot = null;
+        AddSessionRuntime(closed.Info);
+        order.Remove(id);
+        order.Insert(Math.Clamp(closed.At, 0, order.Count), id);
         SaveSessions();
-        ForgetPanels(s.Id);
         Post(SessionList());
     }
 
-    private void SaveSessions() => SessionStore.Save(order.Select(id => sessions.TryGetValue(id, out var s) ? s.Info : serverSessions[id].Info));
+    private void SaveSessions() => SessionStore.Save(WithClosed(Infos().ToList(), quitClosed.Values.Select(c => (c.Info, c.At))));
+
+    /// <summary>Every session's saved details, local and on servers, in their order.</summary>
+    private IEnumerable<SessionInfo> Infos() => order.Select(id => sessions.TryGetValue(id, out var s) ? s.Info : serverSessions[id].Info);
+
+    /// <summary>A session's saved details by the id in <paramref name="msg"/>, whether it runs here or on a server.</summary>
+    private SessionInfo InfoOf(JsonElement msg) =>
+        sessions.TryGetValue(Str(msg, "id"), out var s) ? s.Info
+        : serverSessions.TryGetValue(Str(msg, "id"), out var ss) ? ss.Info
+        : throw new KeyNotFoundException("Unknown session");
+
+    /// <summary>
+    /// The sessions to save: <paramref name="kept"/>, with the ones just closed because their program quit put back where
+    /// they were (see RemoveSession).
+    /// </summary>
+    internal static List<T> WithClosed<T>(List<T> kept, IEnumerable<(T Item, int At)> closed)
+    {
+        foreach (var (item, at) in closed.OrderBy(c => c.At)) kept.Insert(Math.Clamp(at, 0, kept.Count), item);
+        return kept;
+    }
 
     private object SessionList()
     {
         relay.SetPeers(RelayPeers());   // the list goes out whenever sessions or projects change
-        grants.Keep(order.ToHashSet(), projects.Select(p => p.Id).ToHashSet());
+        grants.Keep(KeptIds, projects.Select(p => p.Id).ToHashSet());
         return SessionListMessage();
     }
 
@@ -1006,6 +1137,8 @@ internal sealed partial class AppHost
             startedBy = x.Info.StartedBy,
             borrowed = x.Info.Borrowed != null,   // startedBy only drives it until it stops (see SessionInfo.Borrowed)
             startWithApp = x.Info.StartWithApp,
+            slot = x.Info.Slot ?? 0,
+            pinned = x.Info.Pinned,
             autoStart = startWithApp.Contains(x.Info.Id),   // start now, rather than when first opened
         }),
         servers = ServersState(),
@@ -1125,10 +1258,10 @@ internal sealed partial class AppHost
             case "start":
             {
                 var s = Get(msg);
-                if (!await PanelsReady(s)) return new { prompted = false };
+                if (!await AgentReady(s)) return new { prompted = false };
                 tails[s.Id].Clear();
                 var prompted = s.FirstPromptOnce != null;   // starts on a prompt: its first output is work, not start-up
-                try { s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)); }
+                try { StartProcess(s, msg); }
                 catch { GiveBack(s.Info); throw; }   // borrowed, and it didn't start: nothing to drive
                 FollowAgent(s);
                 NoteRunning(s, true);
@@ -1157,7 +1290,7 @@ internal sealed partial class AppHost
             case "restart":
             {
                 var s = Get(msg);
-                if (!await PanelsReady(s)) return new { prompted = false };
+                if (!await AgentReady(s)) return new { prompted = false };
                 CatchUpConversation(s);   // a session with its own conversation restarts in the one it's in now
                 // Restarting to pick up a new theme: carry on in the exact conversation the session is in.
                 if (Bool(msg, "resume") && s.IsRunning && LiveConversation(s) is { } live)
@@ -1168,7 +1301,7 @@ internal sealed partial class AppHost
                 s.Stop();
                 tails[s.Id].Clear();
                 var prompted = s.FirstPromptOnce != null;
-                try { s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)); }
+                try { StartProcess(s, msg); }
                 catch { GiveBack(s.Info); throw; }
                 FollowAgent(s);
                 NoteRunning(s, true);
@@ -1243,6 +1376,8 @@ internal sealed partial class AppHost
                         Project = item.Project,
                         Within = item.Within,   // as resolved and checked above; checked again at each start
                         StartWithApp = item.StartWithApp,
+                        // A name given in its conversation from now on is taken (one it has already is noted below).
+                        AgentName = "",
                     };
                     TidyConversation(info);   // a "claude --resume X" typed as the command: conversation X
                     var resumes = item.Conversation != null && TerminalSession.CanTrackConversation(info.Command);
@@ -1256,6 +1391,8 @@ internal sealed partial class AppHost
                     // (--continue) learns its conversation once Claude has picked it.
                     if (TerminalSession.NeedsOwnConversation(info)) info.Conversation = Guid.NewGuid().ToString();
                     var added = AddSessionRuntime(info);
+                    // A conversation picked (or typed as --resume X) keeps the name it has: only a later /rename is taken.
+                    if (AgentName(added) is { } name) info.NoteAgentName(name);
                     added.FirstPromptOnce = item.Prompt;   // from a panel's button: its first start is a new conversation with this prompt
                     if (resumes) added.ResumePrompt = item.ResumePrompt;   // typed once the conversation has reopened
                     made.Add(info.Id);
@@ -1283,13 +1420,13 @@ internal sealed partial class AppHost
             case "updateSession":
             {
                 var s = Get(msg);
-                if (msg.TryGetProperty("name", out var n) && !string.IsNullOrWhiteSpace(n.GetString())) s.Info.Name = n.GetString()!.Trim();
+                var name = OptStr(msg, "name")?.Trim();
                 if (msg.TryGetProperty("command", out var c) && !string.IsNullOrWhiteSpace(c.GetString()))
                 {
                     // A --resume typed into the command becomes the session's conversation.
                     var (command, conversation) = TerminalSession.TakeConversation(c.GetString()!.Trim());
                     // Another agent can't open the old one's conversation.
-                    if (Agents.For(command) != s.Agent) s.Info.Conversation = null;
+                    if (Agents.For(command) != s.Agent) { s.Info.Conversation = null; s.Info.ForgetRename(); }
                     s.Info.Command = command;
                     if (conversation != null) s.Info.Conversation = conversation;
                     // A command that is now a plain claude (e.g. --continue taken out) gets a conversation of its own
@@ -1306,6 +1443,15 @@ internal sealed partial class AppHost
                         : TerminalSession.IsConversationId(pick) ? pick : throw new ArgumentException("That isn't a conversation id.");
                     s.Info.Command = TerminalSession.StripContinue(s.Info.Command);
                 }
+                // Renamed here: its conversation is named the same, now if its agent isn't running, else before it next starts.
+                if (!string.IsNullOrEmpty(name) && name != s.Info.Name)
+                {
+                    var names = s.Agent?.NamesConversations == true;
+                    // The name is for the conversation it's in right now, which the follower may not have caught up on.
+                    if (names) CatchUpConversation(s);
+                    s.Info.Rename(name, names);
+                    s.NameConversation();
+                }
                 if (msg.TryGetProperty("project", out _)) s.Info.Project = ProjectId(msg);
                 if (msg.TryGetProperty("startWithApp", out _)) s.Info.StartWithApp = SessionInfo.StartWithAppValue(OptStr(msg, "startWithApp"));
                 SaveSessions();
@@ -1315,6 +1461,21 @@ internal sealed partial class AppHost
             case "moveSession":
                 await MoveSessionFolderAsync(Get(msg), Str(msg, "directory").Trim(), Bool(msg, "stop"));
                 return null;
+            case "session.shortcut":
+            {
+                // Its Ctrl+1…9, or 0 for none; the session that had that one takes this one's in exchange.
+                SessionSlots.Assign(Infos(), InfoOf(msg), msg.TryGetProperty("slot", out var n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt32(out var slot) ? slot : 0);
+                SaveSessions();
+                Post(SessionList());
+                return null;
+            }
+            case "session.pin":
+            {
+                InfoOf(msg).Pinned = Bool(msg, "pinned");
+                SaveSessions();
+                Post(SessionList());
+                return null;
+            }
 
             // ---- projects (a grouping of sessions; deleting one never removes sessions)
             case "projects.add":
@@ -1324,8 +1485,16 @@ internal sealed partial class AppHost
                     Name = ProjectName(msg), Color = ProjectInfo.NormalizeColor(OptStr(msg, "color")),
                     StartWithApp = ProjectInfo.StartWithAppValue(OptStr(msg, "startWithApp")),
                 };
+                var known = projects.Select(p => p.Id).ToHashSet();
                 projects.Add(project);
                 ProjectStore.Save(projects);
+                // From No project's "Make a project of these sessions": they go into it. Projects first, so a failure
+                // saving the sessions leaves them in No project rather than in a project that isn't there.
+                if (msg.TryGetProperty("sessions", out var ids) && ids.ValueKind == JsonValueKind.Array)
+                {
+                    var all = sessions.Values.Select(s => s.Info).Concat(serverSessions.Values.Select(s => s.Info));
+                    if (GiveProject(all, ids.EnumerateArray().Select(x => x.GetString()).OfType<string>(), known, project.Id) > 0) SaveSessions();
+                }
                 Post(SessionList());
                 return project.Id;
             }
@@ -1367,7 +1536,9 @@ internal sealed partial class AppHost
                 return null;
             }
             case "removeSession":
-                RemoveSession(Get(msg));
+                return RemoveSession(Get(msg), Bool(msg, "quit"));
+            case "reopenSession":
+                ReopenSession(Str(msg, "id"));
                 return null;
             case "panels.scope":
                 panelStore.SetScope(Str(msg, "owner"), Str(msg, "id"), Str(msg, "scope"));

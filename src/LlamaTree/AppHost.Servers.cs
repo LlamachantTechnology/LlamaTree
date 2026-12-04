@@ -38,6 +38,7 @@ internal sealed partial class AppHost
 
     private void AddServerSession(SessionInfo info)
     {
+        info.Slot ??= SessionSlots.Free(Infos());   // as a session here (see AddSessionRuntime)
         serverSessions[info.Id] = new ServerSession(info);
         order.Add(info.Id);
         ServerFor(info.Server!);

@@ -44,6 +44,15 @@ internal interface IConversationStore
     /// <summary>Moves its conversations of <paramref name="from"/> and the folders inside it to <paramref name="to"/>.</summary>
     void MoveFolder(string from, string to) { }
 
+    /// <summary>Whether its conversations can be named from here (<see cref="Rename"/>).</summary>
+    bool Renames => false;
+
+    /// <summary>
+    /// Names the saved conversation <paramref name="id"/> as the agent itself would, only while no agent is writing to it.
+    /// False if it couldn't: not saved yet, or the agent's can't be named.
+    /// </summary>
+    bool Rename(string id, string directory, string name) => false;
+
     /// <summary>
     /// How full the session's own conversation is (for the context meter), or null when the agent doesn't say or
     /// nothing has been said in it yet.
@@ -120,6 +129,8 @@ internal abstract class ConversationStore(ILiveConversation live) : IConversatio
     public virtual bool Shows => true;
     public virtual bool MovesWithFolder => false;
     public virtual void MoveFolder(string from, string to) { }
+    public virtual bool Renames => false;
+    public virtual bool Rename(string id, string directory, string name) => false;
     public virtual ContextUsage? Context(TerminalSession session) => null;
 
     public string? Live(TerminalSession session, int[] processIds, IReadOnlySet<string> others) => live.Find(session, processIds, others);

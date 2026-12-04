@@ -144,6 +144,7 @@ function toast(message, isError = false, ms = isError ? 7000 : 3500) {
   const el = h('div', { class: 'toast' + (isError ? ' error' : '') }, message);
   $('#toastHost').append(el);
   setTimeout(() => el.remove(), ms);
+  return el;
 }
 
 // ------------------------------------------------------------------ host bridge
@@ -365,9 +366,12 @@ const state = {
 
 // ------------------------------------------------------------------ projects: which sessions are visible
 
-/** The "Unknown" group: sessions with no project, shown and hidden like a project of their own. */
+/**
+ * The "No project" group: sessions with no project, shown and hidden like a project of their own. Its id is kept from
+ * when it was called Unknown, as stored hidden and unpinned projects name it.
+ */
 const UNKNOWN = '__unknown__';
-const UNKNOWN_NAME = 'Unknown';
+const UNKNOWN_NAME = 'No project';
 
 const projectIndex = (s) => {
   const i = state.projects.findIndex((p) => p.id === s.project);
@@ -417,14 +421,15 @@ function projectTag(s) {
 }
 
 /**
- * Visible sessions, grouped by project in project order (no project last), keeping their own order within a group,
- * except that a session another started (start_session) comes straight after the one that started it, and its siblings.
+ * Visible sessions, grouped by project in project order (no project last), pinned ones first in their group, keeping
+ * their own order otherwise, except that a session another started (start_session) comes straight after the one that
+ * started it, and its siblings.
  */
 function visibleSessions() {
   return nestStarted(state.sessions
     .map((s, i) => ({ s, i }))
     .filter(({ s }) => isVisible(s))
-    .sort((a, b) => projectIndex(a.s) - projectIndex(b.s) || a.i - b.i)
+    .sort((a, b) => projectIndex(a.s) - projectIndex(b.s) || b.s.pinned - a.s.pinned || a.i - b.i)
     .map(({ s }) => s));
 }
 
@@ -529,7 +534,7 @@ function applyProjectFilter(instant = false) {
   $('#empty').hidden = shown.length > 0;
   $('#empty .empty-title').textContent = anySessions ? 'No sessions in the selected projects' : 'No sessions yet';
   $('#empty .empty-sub').textContent = anySessions
-    ? `${tabbedProjects() ? 'Pick' : 'Tick'} a project ${state.navLayout === 'top' ? 'above' : 'on the left'} (Unknown holds sessions with no project), or choose All.`
+    ? `${tabbedProjects() ? 'Pick' : 'Tick'} a project ${state.navLayout === 'top' ? 'above' : 'on the left'} (${UNKNOWN_NAME} holds sessions with no project), or choose All.`
     : 'Add a session for each worktree you want Claude to work in.';
   renderWelcome(!anySessions);
   layout(instant);
@@ -606,7 +611,7 @@ function onlyShownProject() {
 function projectTabRow(groups) {
   const unpinned = groups.filter((g) => !isPinned(g.id));
   return [
-    h('button', { class: 'project-all' + (allProjectsShown() ? ' active' : ''), title: 'Show every project, Unknown included', onclick: showAllProjects }, 'All'),
+    h('button', { class: 'project-all' + (allProjectsShown() ? ' active' : ''), title: `Show every project, ${UNKNOWN_NAME} included`, onclick: showAllProjects }, 'All'),
     ...groups.filter((g) => isPinned(g.id) || (!state.hiddenProjects.has(g.id) && !allProjectsShown())).map((g) => projectTabbed(g)),
     unpinned.length ? projectMoreButton(unpinned) : null,
   ];
@@ -760,8 +765,8 @@ function projectAllButtons(groups) {
   const allShown = groups.every((g) => !state.hiddenProjects.has(g.id));
   const noneShown = groups.every((g) => state.hiddenProjects.has(g.id));
   return [
-    h('button', { class: 'project-all' + (allShown ? ' active' : ''), title: 'Show every project, Unknown included', onclick: showAllProjects }, 'All'),
-    h('button', { class: 'project-all' + (noneShown ? ' active' : ''), title: 'Hide every project, Unknown included', onclick: hideAllProjects }, 'None'),
+    h('button', { class: 'project-all' + (allShown ? ' active' : ''), title: `Show every project, ${UNKNOWN_NAME} included`, onclick: showAllProjects }, 'All'),
+    h('button', { class: 'project-all' + (noneShown ? ' active' : ''), title: `Hide every project, ${UNKNOWN_NAME} included`, onclick: hideAllProjects }, 'None'),
   ];
 }
 
@@ -781,7 +786,7 @@ function renderNav() {
   // Sessions folded away beneath a collapsed starter aren't listed; they still have their tiles and Ctrl+1…9.
   const shown = all.filter((s) => !foldedAway(s));
   const tabOf = (s) => {
-    const tab = sessionTab(s, all.indexOf(s), true);   // the index gives its Ctrl+1…9, as in the tab row
+    const tab = sessionTab(s, true);
     // One another session started sits beneath it (see nestStarted).
     if (s.nestDepth > 0) {
       tab.classList.add('nested');
@@ -829,7 +834,7 @@ function renderNav() {
 }
 
 function projectMenu(p, x, y) {
-  if (p.unknown) {   // a group, not a project: nothing to rename, move or delete
+  if (p.unknown) {   // a group, not a project: nothing to move or delete, but it can become one
     showMenu(x, y, [
       ...projectNewSessionItems(UNKNOWN),
       ...stopProjectItems(UNKNOWN),
@@ -839,6 +844,8 @@ function projectMenu(p, x, y) {
       { label: 'Show only sessions with no project', action: () => showOnlyProject(UNKNOWN) },
       { label: state.hiddenProjects.has(UNKNOWN) ? 'Show alongside the others' : 'Hide', action: () => toggleProject(UNKNOWN) },
       ...pinMenuItems(UNKNOWN),
+      '-',
+      { label: 'Make a project of these sessions…', action: showMakeProjectDialog },
       ...pluginMenuItems('project', { project: null }, NO_PROJECT),
     ]);
     return;
@@ -927,6 +934,21 @@ function showNewProjectDialog() {
     await request('projects.add', { name, color, startWithApp });
     if (!state.sessions.length) return;
     toast(`Project "${name}" created. Put sessions in it with right-click → Move to project…, or pick it when adding a session.`);
+  });
+}
+
+/**
+ * No project's sessions put in a new project, named for their folder when they share one. It takes the group's
+ * place: hidden or unpinned if the group was.
+ */
+function showMakeProjectDialog() {
+  const members = groupMembers(UNKNOWN);
+  const folders = [...new Set(members.map((s) => leafName(s.directory)))];
+  projectDialog('Make a project', { name: folders.length === 1 ? folders[0] : '', color: null }, 'Create', async (name, color, startWithApp) => {
+    const id = await request('projects.add', { name, color, startWithApp, sessions: members.map((s) => s.id) });
+    if (state.hiddenProjects.has(UNKNOWN)) { state.hiddenProjects.add(id); saveHiddenProjects(); }
+    if (state.unpinnedProjects.has(UNKNOWN)) { state.unpinnedProjects.add(id); saveUnpinnedProjects(); }
+    applyProjectFilter();
   });
 }
 
@@ -1809,6 +1831,8 @@ function syncSessions(list, projects) {
     }
     s.project = info.project || null;
     s.startWithApp = info.startWithApp || null;   // see showEditDialog
+    s.slot = info.slot || 0;   // its own Ctrl+1…9, 0 for none (see goToSlot)
+    s.pinned = !!info.pinned;   // first in its project's group
     s.autoStart = !!info.autoStart;   // the app has just opened, and this session starts with it
     // Running already: it ran on in the session host while no window was open (its output follows as a replay).
     if (info.running && !s.running) s.started = true;
@@ -1949,6 +1973,8 @@ function createSession(info) {
     // as it starts) through here too.
     // A prompt of yours makes the turn yours, even one LlamaTree started for messages from another session.
     if (data.includes('\r')) { s.act.starting = false; s.act.forMessages = false; }
+    // Ctrl+C or Ctrl+D: if that ends it (Claude's twice), it stays, ready to start again (see onExited).
+    if (data.includes('\x03') || data.includes('\x04')) s.interruptedAt = performance.now();
     noteTyped(s, data);
     post({ type: 'input', id: s.id, data });
   });
@@ -2121,6 +2147,54 @@ function onExited(id, code) {
   s.term.write(`\r\n\x1b[90m[${what} — press Enter to restart]\x1b[0m\r\n`);
   renderTileHeader(s);
   renderSessionTabs();
+  // Quit on its own (/exit, or exit in a shell): code 0, where LlamaTree stopping it says null and a crash another code.
+  // Not ended with Ctrl+C or Ctrl+D just now: that leaves it at the prompt to start again (with Enter).
+  const interrupted = s.interruptedAt != null && performance.now() - s.interruptedAt < INTERRUPT_KEEPS_MS;
+  s.interruptedAt = null;
+  if (code === 0 && !interrupted && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
+}
+
+/** How long after Ctrl+C or Ctrl+D a session that ends stays open: Claude quits on the second within a few seconds. */
+const INTERRUPT_KEEPS_MS = 5000;
+
+/** Whether a session closes when its program quits, as a terminal's tab does (the version menu turns it off). */
+const closeOnQuit = () => store.get('closeOnQuit', true);
+
+/**
+ * Shells: `exit` in one closes its session, as in other terminals. Not one running a command (`bash -c …`, `cmd /c …`):
+ * that is a command of its own.
+ */
+const SHELLS = new Set(['cmd', 'powershell', 'pwsh', 'bash', 'zsh', 'sh', 'fish', 'nu', 'dash', 'ksh', 'tcsh', 'csh', 'wsl']);
+const isPlainShell = (command) => {
+  const [program = '', ...args] = (command || '').trim().split(/\s+/);
+  const name = program.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+  return SHELLS.has(name) && args.every((a) => /^[-/]/.test(a) && !/^[-/](c|command|file)$/i.test(a));
+};
+
+/**
+ * An agent's session, or a plain shell's, closes when it quits: its conversation can be resumed later. Any other
+ * command (a dev server, a script) stays, with what it printed, ready to run again.
+ */
+const closesWhenItQuits = (s) => !!agentOf(s.command) || isPlainShell(s.command);
+
+/**
+ * Closes a session whose program quit, as closing its tab does (the conversation stays, to resume from New session).
+ * The host keeps it saved for a few seconds, in case the quitting was the computer signing out; meanwhile Undo brings
+ * it back, starting it again in the same conversation. Not for a session on a server: its server keeps that.
+ */
+function closeQuitSession(s) {
+  const agent = agentOf(s.command);
+  request('removeSession', { id: s.id, quit: true }).then((closed) => {
+    if (closed === false) return;   // started again meanwhile
+    const what = agent ? `${agent.name} quit` : 'Its shell exited';
+    if (s.server) { toast(`“${s.name}” closed: ${what}.`); return; }
+    const undo = h('button', { class: 'toast-action', onclick: () => {
+      el.remove();
+      request('reopenSession', { id: s.id }).catch((e) => toast(e.message, true));
+    } }, 'Undo');
+    // Shorter than the host's 10 seconds, which started before this answer came back.
+    const el = toast(h('span', {}, `“${s.name}” closed: ${what}.${agent ? ' Its conversation can be resumed from New session.' : ''} `, undo), false, 9000);
+  }).catch((e) => toast(e.message, true));
 }
 
 /**
@@ -2538,12 +2612,12 @@ async function loadConversationInfo(s) {
 }
 
 /**
- * A session's tab, `i` its place among the visible sessions (for its Ctrl+1…9). The label and the close button are
- * sibling buttons, since one button can't contain another: both stay reachable with Tab, and Enter or Space on the label
+ * A session's tab, with its Ctrl+1…9 (its own, see SessionSlots) and a pin when it's pinned. The label and the close
+ * button are sibling buttons, since one button can't contain another: both stay reachable with Tab, and Enter or Space on the label
  * switches sessions. A click elsewhere on the tab counts as the label's. With `marks` (the list down the left), it also
  * shows which agent the session runs and where (see sessionMarks).
  */
-function sessionTab(s, i, marks = false) {
+function sessionTab(s, marks = false) {
   return h('div', {
     class: 'session-tab' + (state.expandedId === s.id ? ' active' : isOpen(s) ? ' in-pane' : '') + (['working', 'asking'].includes(statusClass(s)) ? ' ' + statusClass(s) : ''),
     'data-id': s.id,
@@ -2563,11 +2637,12 @@ function sessionTab(s, i, marks = false) {
     oncontextmenu: (e) => { e.preventDefault(); sessionMenu(s, e.clientX, e.clientY, 'sessionTab'); },
   }, h('button', { class: 'tab-label' },
     statusDot(s),
+    s.pinned && h('span', { class: 'tab-pin', title: 'Pinned: first in its project (right-click › Unpin)' }, iconEl('pin')),
     // Down the left, its branch beneath the name.
     marks ? h('span', { class: 'tab-text' }, h('span', { class: 'tab-name' }, s.name), tabBranch(s)) : h('span', { class: 'tab-name' }, s.name),
     // Down the left, icons for its agent and where it runs; across the top, the server's name for a session on one.
     marks ? sessionMarks(s) : s.server &&h('span', { class: 'tab-server' + (serverDown(s) ? ' down' : ''), title: serverTitle(serverOf(s)) }, iconEl('server'), h('span', {}, serverName(serverOf(s)))),
-    i < 9 ? h('span', { class: 'key' }, `Ctrl+${i + 1}`) : null),
+    s.slot ? h('span', { class: 'key' }, `Ctrl+${s.slot}`) : null),
   // Closing a session tab removes the session, after the same confirmation as "Remove session…".
   h('button', { class: 'icon-btn small tab-close', title: 'Close session…', onclick: () => confirmRemove(s) }, iconEl('close')));
 }
@@ -2619,9 +2694,10 @@ function sessionPlus(sessions, where, projectId = null) {
     title: `New session ${where}: it has none yet`,
     onclick: () => showAddDialog('new', { project: projectId === UNKNOWN ? null : projectId }),
   }, iconEl('plus'));
+  // Its menu starts with another like it (as Ctrl+Shift+T does for the session you're on), then the other ways.
   return h('button', {
-    class: 'icon-btn small session-add', 'aria-label': `New session ${where}`,
-    title: `New session ${where}: in the same folder as ${like.name}${like.git?.isRepo ? ", in a new worktree" : ""}, in a different folder, or resuming a conversation`,
+    class: 'icon-btn small session-add', 'aria-label': `New session ${where}`, 'aria-haspopup': 'menu',
+    title: `New session ${where}: another like ${like.name}, in the same folder${like.git?.isRepo ? ', in a new worktree' : ''}, in a different folder, or resuming a conversation`,
     onclick: (e) => quickAddMenu(like, e.currentTarget),
   }, iconEl('plus'));
 }
@@ -2631,7 +2707,7 @@ function renderSessionTabs() {
   // Visible sessions only, grouped by project. Each group is outlined in its project's colour and named once at its
   // start, so the tabs themselves carry no project tag. In the Left layout they're listed down the left instead.
   const shown = state.navLayout === 'left' ? [] : visibleSessions();
-  const tabs = shown.map((s, i) => sessionTab(s, i));
+  const tabs = shown.map((s) => sessionTab(s));
   if (state.navLayout === 'left') {
     host.replaceChildren();
     renderNav();
@@ -3491,11 +3567,7 @@ function handleShortcut(e) {
     if (v) showView(v.id);
     return true;
   }
-  if (mod(e) && !e.altKey && !e.shiftKey && digit) {
-    const s = visibleSessions()[+digit - 1];   // matches the Ctrl+N hints on the visible tabs
-    if (s) expand(s.id);
-    return true;
-  }
+  if (mod(e) && !e.altKey && !e.shiftKey && digit) { goToSlot(+digit); return true; }
   if (mod(e) && !e.shiftKey && (k === 'PageUp' || k === 'PageDown')) { cycleDoc(k === 'PageUp' ? -1 : 1); return true; }
   if (mod(e) && k === 'F4') { if (docHasKeys()) closeDoc(docs.active); return true; }
   // Ctrl+W closes a diff or Conversation tab. On the terminal it isn't taken: it deletes a word in Claude's prompt.
@@ -3503,6 +3575,9 @@ function handleShortcut(e) {
   if (e.ctrlKey && k === 'Tab') { cycle(e.shiftKey ? -1 : 1); return true; }
   if (mod(e) && e.shiftKey && (k === 'G' || k === 'g')) { toggleGit(); return true; }
   if (mod(e) && e.shiftKey && (k === 'N' || k === 'n')) { showAddDialog(); return true; }
+  // Ctrl+Shift+T: another session like the one you're on, at once. Ctrl+Shift+R: a new session resuming a conversation.
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'T' || k === 't')) { if ($('#modalHost').hidden) newSessionLikeCurrent(); return true; }
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'R' || k === 'r')) { resumeLikeCurrent(); return true; }
   if (mod(e) && !e.shiftKey && (k === '=' || k === '+')) { setFontSize(state.fontSize + 1); return true; }
   if (mod(e) && !e.shiftKey && k === '-') { setFontSize(state.fontSize - 1); return true; }
   if (mod(e) && !e.shiftKey && k === '0') { setFontSize(14); return true; }
@@ -3795,10 +3870,45 @@ function sessionMenu(s, x, y, from = 'session') {
     '-',
     { label: 'Move left', action: () => moveSession(s, -1) },
     { label: 'Move right', action: () => moveSession(s, 1) },
+    { label: s.pinned ? 'Unpin' : 'Pin to the start of this project', icon: 'pin', action: () => pinSession(s, !s.pinned) },
+    shortcutItem(s),
     '-',
     { label: 'Remove session…', danger: true, action: () => confirmRemove(s) },
     ...pluginMenuItems(from, pluginSessionContext(s)),
   ]);
+}
+
+/**
+ * Ctrl+1…9: the session with that number, which it keeps for its lifetime (SessionSlots in SessionStore.cs), so closing
+ * another doesn't move it. One in a hidden project is shown, its project with it.
+ */
+function goToSlot(n) {
+  const s = state.sessions.find((x) => x.slot === n);
+  if (!s) return;
+  if (!isVisible(s)) toggleProject(groupOf(s));
+  expand(s.id);
+}
+
+/** Shortcut ▸ in a session's menu: Ctrl+1…9 for it (taking one another has swaps theirs for its own), or none. */
+function shortcutItem(s) {
+  const holder = (n) => state.sessions.find((x) => x !== s && x.slot === n);
+  const set = (slot) => request('session.shortcut', { id: s.id, slot }).catch((e) => toast(e.message, true));
+  return {
+    label: 'Shortcut', kbd: s.slot ? `Ctrl+${s.slot}` : '',
+    submenu: [
+      ...Array.from({ length: 9 }, (_, i) => i + 1).map((n) => ({
+        label: `Ctrl+${n}`, checked: s.slot === n || undefined, kbd: holder(n)?.name ?? '',
+        title: holder(n) ? `“${holder(n).name}” has it now; it gets ${s.slot ? `Ctrl+${s.slot}` : 'none'} instead` : null,
+        action: () => set(n),
+      })),
+      '-',
+      { label: 'None', checked: !s.slot || undefined, action: () => set(0) },
+    ],
+  };
+}
+
+function pinSession(s, pinned) {
+  request('session.pin', { id: s.id, pinned }).catch((e) => toast(e.message, true));
 }
 
 function terminalMenu(s, x, y) {
@@ -4014,10 +4124,11 @@ function openTermPath(s, link, inFolder = false) {
 }
 
 function moveSession(s, delta) {
-  // Swap with the neighbour shown next to it, within its own project group (tabs are grouped by project).
+  // Swap with the neighbour shown next to it, within its own project group (tabs are grouped by project), and among the
+  // pinned or the unpinned, since pinned ones stay first.
   const shown = visibleSessions();
   const neighbour = shown[shown.indexOf(s) + delta];
-  if (!neighbour || projectIndex(neighbour) !== projectIndex(s)) return;
+  if (!neighbour || projectIndex(neighbour) !== projectIndex(s) || neighbour.pinned !== s.pinned) return;
   const ids = state.sessions.map((x) => x.id);
   const i = ids.indexOf(s.id), j = ids.indexOf(neighbour.id);
   [ids[i], ids[j]] = [ids[j], ids[i]];
@@ -4080,7 +4191,7 @@ function field(label, input, help) {
 function projectField(selectedId) {
   const NEW = '__new__';
   const select = h('select', {},
-    h('option', { value: '' }, `No project (shown under ${UNKNOWN_NAME})`),
+    h('option', { value: '' }, 'No project'),
     state.projects.map((p) => h('option', { value: p.id, selected: p.id === selectedId }, p.name)),
     h('option', { value: NEW }, 'New project…'));
   const newName = h('input', { placeholder: 'Project name', spellcheck: 'false', hidden: true, maxlength: '60' });
@@ -4203,7 +4314,16 @@ function showEditDialog(s, focus) {
     }).catch((e) => toast(e.message, true));
     closeModal();
     if (moving) confirmMoveFolder(s, target);
-    else if (s.running && command.value.trim() !== s.command) toast('Command changes apply the next time the session starts.');
+    else if (s.running) {
+      // A running agent keeps its conversation's name in memory, so the host names the conversation before the next start.
+      const agent = agentOf(command.value);
+      const newName = name.value.trim();
+      const renames = newName && newName !== s.name && agent?.renames && agent === agentOf(s.command);
+      const commandChanged = command.value.trim() !== s.command;
+      if (commandChanged && renames) toast(`Command changes apply, and the ${agent.name} conversation takes the new name, the next time the session starts.`);
+      else if (commandChanged) toast('Command changes apply the next time the session starts.');
+      else if (renames) toast(`The ${agent.name} conversation takes the new name the next time the session starts.`);
+    }
     if (projectId && state.hiddenProjects.has(projectId)) toast(`"${s.name}" moved to a project that's hidden; tick it above to see the session.`);
   };
   for (const i of [name, command, project.newName, folder]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
@@ -4282,20 +4402,28 @@ function confirmMoveFolder(s, target) {
 /**
  * Searchable list of Claude Code's and Codex's saved conversations (optionally limited to one folder, or one agent's).
  * onPick(conv, confirm) fires on click; confirm is true for a double-click. Each conversation's agent is conv.agent.
+ * within: a folder the list starts narrowed to, shown as a chip above it; clicking the chip shows them all again
+ * (onShowAll tells the caller, so a picker built again stays that way).
  */
-function conversationPicker({ directory = null, agent = null, server = null, onPick }) {
+function conversationPicker({ directory = null, agent = null, server = null, within = null, onShowAll = () => {}, onPick }) {
   const search = h('input', { placeholder: 'Search conversations by title, prompt or folder…', spellcheck: 'false' });
   const list = h('div', { class: 'conv-list' }, h('div', { class: 'conv-empty' }, 'Loading conversations…'));
   let all = [];
   let selected = null;
+  const chip = within && h('button', {
+    class: 'chip conv-within',
+    title: `Only conversations in ${within}. Click to show all of them.`,
+    onclick: () => { within = null; chip.remove(); onShowAll(); render(); search.focus(); },
+  }, h('span', {}, `In ${leafName(within)}`), iconEl('close'));
 
   const openIn = (conv) => state.sessions.find((x) => x.conversation === conv.sessionId || x.command.includes(conv.sessionId));
 
   const render = () => {
     const q = search.value.trim().toLowerCase();
-    const items = all.filter((c) => !q || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q)));
+    const items = all.filter((c) => (!within || normPath(c.cwd) === normPath(within))
+      && (!q || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q))));
     if (!items.length) {
-      list.replaceChildren(h('div', { class: 'conv-empty' }, all.length ? 'No conversations match.' : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
+      list.replaceChildren(h('div', { class: 'conv-empty' }, all.length ? (within && !q ? 'No saved conversations in this folder.' : 'No conversations match.') : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
       return;
     }
     list.replaceChildren(...items.slice(0, 200).map((c) => {
@@ -4320,7 +4448,7 @@ function conversationPicker({ directory = null, agent = null, server = null, onP
   request('conversations', { directory, agent, ...onServer(server) })
     .then((r) => { all = r || []; render(); })
     .catch((e) => list.replaceChildren(h('div', { class: 'conv-empty' }, e.message)));
-  return h('div', { class: 'conv-picker' }, search, list);
+  return h('div', { class: 'conv-picker' }, search, chip, list);
 }
 
 // ------------------------------------------------------------------ welcome: no sessions at all
@@ -4487,7 +4615,7 @@ function buildWelcomeProject() {
   const byName = (name) => state.projects.find((p) => p.name.toLowerCase() === name.toLowerCase());
   const describe = () => {
     const name = input.value.trim();
-    note.textContent = !name ? `No project: the sessions show under ${UNKNOWN_NAME}.`
+    note.textContent = !name ? 'No project: the sessions go under No project (right-click it later to make a project of them).'
       : byName(name) ? `Adds the sessions to ${byName(name).name}.`
       : `Makes a new project, "${name}", for the sessions.`;
   };
@@ -4498,7 +4626,7 @@ function buildWelcomeProject() {
     const folders = [...new Set(welcome.conversations.filter((c) => welcome.picked.has(c.sessionId)).map((c) => leafName(c.cwd)))]
       .filter((f) => !byName(f));
     showMenu(r.left, r.bottom + 2, [
-      { label: `No project (shown under ${UNKNOWN_NAME})`, checked: !current, action: () => choose('') },
+      { label: 'No project', checked: !current, action: () => choose('') },
       state.projects.length && '-',
       ...state.projects.map((p) => ({ label: p.name, checked: p.name.toLowerCase() === current, action: () => choose(p.name) })),
       folders.length && '-',
@@ -4612,7 +4740,8 @@ function commandSuggestions(command, onPick = () => {}, remote = () => !!machine
 
 /**
  * from: a panel's button { directory, name, project, prompt }: the dialog opens filled in, and the session's first start
- * is a new conversation beginning with the (editable) prompt.
+ * is a new conversation beginning with the (editable) prompt. from.within (with from.server, the computer it's on):
+ * the folder Resume existing conversation's list starts narrowed to.
  */
 function showAddDialog(mode = 'new', from = null) {
   const lastDir = store.get('lastDir', '');
@@ -4659,6 +4788,7 @@ function showAddDialog(mode = 'new', from = null) {
   startsFollowProject(starts, project);
   const showStarts = () => { starts.el.hidden = !agentOf(command.value.trim() || DEFAULT_COMMAND) || !!serverValue(); };
   let picked = null;   // the saved conversation chosen in "Resume existing conversation"
+  let within = from?.within ?? null;   // the folder its list starts narrowed to, until you show them all
   // A new conversation's folder starts as the project's last one (projectFolder), and follows the project and computer
   // picked until you type or browse to one of your own. Not on a server: what's remembered is this computer's folders.
   let filled = '';
@@ -4768,6 +4898,8 @@ function showAddDialog(mode = 'new', from = null) {
       name.value = '';
       pickerHost.replaceChildren(h('label', {}, 'Conversation (double-click to add)'), conversationPicker({
         server: serverValue(),
+        within: serverValue() === (from?.server ?? null) ? within : null,   // a folder of that computer's
+        onShowAll: () => { within = null; },
         onPick: (c, confirm) => {
           picked = c;
           dir.value = c.cwd || '';
@@ -4844,11 +4976,12 @@ function newSessionItems(s) {
   const p = projectOf(s);
   return [
     { header: p ? `New session in ${p.name}` : 'New session with no project' },
+    { label: `Another like "${s.name}"`, kbd: s.id === currentSession()?.id ? 'Ctrl+Shift+T' : null, action: () => newSessionLike(s) },
     { label: 'In the same folder…', action: () => quickSession(s) },
     s.git?.isRepo && { label: 'In a new worktree…', action: () => showWorktreeDialog(s) },   // worktrees need a Git repository
     '-',
     { label: 'A different folder…', action: () => showAddDialog('new', { directory: s.directory, project: s.project ?? null, server: s.server ?? null }) },
-    { label: 'Resume an existing conversation…', action: () => showAddDialog('resume', { project: s.project ?? null, server: s.server ?? null }) },
+    { label: 'Resume an existing conversation…', kbd: s.id === currentSession()?.id ? 'Ctrl+Shift+R' : null, action: () => resumeLike(s) },
   ];
 }
 
@@ -4906,17 +5039,56 @@ async function addAndOpen(item) {
   if (added) expand(added.id);
 }
 
+/** The next free name after `s`'s: "checkout-api 2" after "checkout-api", and "checkout-api 3" (not "… 2 2") after that. */
+const nameLike = (s) => freeName(s.name.replace(/ \d{1,3}$/, '') || s.name);
+
+/** A new session like `s`: its folder, project, computer and command, with a conversation of its own. */
+const sessionLike = (s, name) => ({ directory: s.directory, name, command: ownOptionsOnly(s.command), project: s.project ?? '', server: s.server ?? undefined });
+
+/**
+ * Another session like `s` straight away, under the next free name: a project's + and Ctrl+Shift+T. One at a time, so
+ * a double click or a held key doesn't add several under the same name before the first arrives.
+ */
+let addingLike = false;
+function newSessionLike(s) {
+  if (addingLike) return;
+  addingLike = true;
+  addAndOpen(sessionLike(s, nameLike(s))).catch((e) => toast(e.message, true)).finally(() => { addingLike = false; });
+}
+
+/**
+ * New session on Resume existing conversation, with `s`'s project and computer chosen; within: only that folder's
+ * conversations, to start with.
+ */
+function resumeLike(s, within = null) {
+  showAddDialog('resume', { project: s.project ?? null, server: s.server ?? null, within });
+}
+
+/** Ctrl+Shift+T: another session like the current one; with none, New session. */
+function newSessionLikeCurrent() {
+  const s = currentSession();
+  if (s) newSessionLike(s); else showAddDialog();
+}
+
+/**
+ * Ctrl+Shift+R: a new session resuming a saved conversation, in the current session's project, the list narrowed to
+ * its folder's conversations (the chip above the list shows them all); with no session, any conversation.
+ */
+function resumeLikeCurrent() {
+  const s = currentSession();
+  if (s) resumeLike(s, s.directory); else showAddDialog('resume');
+}
+
 /**
  * Another session in the same folder and project, with a conversation of its own: it only asks for a name, offering
  * the next free one ("checkout-api 2"), selected so typing replaces it and Enter takes it.
  */
 function quickSession(s) {
-  const suggested = freeName(s.name);
+  const suggested = nameLike(s);
   const name = h('input', { value: suggested, spellcheck: 'false' });
   const add = () => {
     closeModal();
-    addAndOpen({ directory: s.directory, name: name.value.trim() || suggested, command: ownOptionsOnly(s.command), project: s.project ?? '', server: s.server ?? undefined })
-      .catch((e) => toast(e.message, true));
+    addAndOpen(sessionLike(s, name.value.trim() || suggested)).catch((e) => toast(e.message, true));
   };
   name.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
   openModal('New session', [field('Name', name, `In ${s.directory}`)],
@@ -11141,6 +11313,8 @@ function versionMenu(x, y) {
       ({ label, checked: closeChoice() === value, action: () => store.set('closeChoice', value) })),
     { label: machine ? `Quit and stop all sessions on ${machine.remote}` : 'Quit and stop all sessions', action: () => request('app.close', { stop: true }) },
     '-',
+    { label: 'Close a session when its agent or shell quits', checked: closeOnQuit(), action: () => store.set('closeOnQuit', !closeOnQuit()) },
+    '-',
     // The app's log: what went wrong that nobody was told (see AppLog), for when something seems off.
     { icon: 'folder', label: machine ? `Open the log folder on ${machine.remote}` : 'Open the log folder', action: () => request('logs.openFolder') },
     { icon: 'info', label: `LlamaTree ${updates.current ?? ''}`.trim() + ' · release notes',
@@ -13426,6 +13600,12 @@ const sessionDrag = {
     if (groupOf(s) !== groupOf(target)) {
       s.project = projectOf(target)?.id ?? null;   // shown at once; the host's reply confirms it
       request('updateSession', { id, project: s.project ?? '' }).catch((e) => toast(e.message, true));
+    }
+    // Dropped among the pinned tabs it's pinned, among the others unpinned (as a browser's tabs): it takes after the
+    // tab it was dropped beside, so it stays where it was put instead of going back to its own side.
+    if (s.pinned !== target.pinned) {
+      s.pinned = target.pinned;   // shown at once; the host's reply confirms it
+      pinSession(s, s.pinned);
     }
     applyProjectFilter();
   },
