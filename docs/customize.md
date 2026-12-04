@@ -13,6 +13,8 @@ From the palette button at the top right, choose *System*, *Light*, *Dark* or on
 
 **Terminal background:** how solid the terminals are over the window's floor. Matrix lets its rain show through the terminals' text, which some find hard to read, and Tron can let its Grid show through. Under a theme that allows it, a small slider sits in the terminal's bottom-right corner, always on the open terminal and on a tile while the pointer is over it: drag it from see-through to solid and every terminal follows. What you set is remembered for that theme alone; dragging it back to the theme's own amount forgets yours. A theme that doesn't allow it keeps the terminals solid, with no slider.
 
+**Maximum terminal width:** on a wide monitor a terminal as wide as its pane makes for very long lines. Under the palette button, *Terminals › Change…* sets the most columns a terminal takes: *Off* (the default), 100, 120, 140, 160, or a number of your own from 40 to 500, previewed on the terminals as you click (Cancel or <kbd>Esc</kbd> puts back what you had). A terminal with room for more keeps to that many columns in the middle of its pane, with the terminal's background on either side, and the agent is told the same width, so it wraps its replies there. It holds for every terminal, open on its own, side by side, filling the area or as a tile; a pane narrower than the maximum is as it was.
+
 ### Built-in themes
 
 A theme is a JSON file of colours. The app comes with three:
