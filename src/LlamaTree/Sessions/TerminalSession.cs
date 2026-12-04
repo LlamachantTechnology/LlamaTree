@@ -66,6 +66,13 @@ internal sealed partial class TerminalSession : IDisposable
     /// </summary>
     public string? FirstPromptOnce { get; set; }
 
+    /// <summary>
+    /// A prompt to send once, after the conversation the session reopens: set when another session's agent resumed a
+    /// conversation in a new session (start_session with a conversation). Unlike <see cref="FirstPromptOnce"/> it
+    /// doesn't start a new conversation; it's typed like <see cref="PromptToType"/>.
+    /// </summary>
+    public string? ResumePrompt { get; set; }
+
     /// <summary>A first prompt that couldn't go on the command line: typed into the terminal once Claude has connected to the app.</summary>
     public string? PromptToType { get; set; }
 
@@ -116,7 +123,8 @@ internal sealed partial class TerminalSession : IDisposable
             }
             ResumeOnce = null;
             FirstPromptOnce = null;
-            PromptToType = onCommandLine ? null : firstPrompt;
+            PromptToType = onCommandLine ? null : firstPrompt ?? ResumePrompt;
+            ResumePrompt = null;
             StartedUtc = DateTime.UtcNow;
             p.Start(command, Info.Directory, env, cols, rows, Info.Within);
         }

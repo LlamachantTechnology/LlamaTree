@@ -126,6 +126,7 @@ internal sealed partial class AppHost
         {
             // A session whose project no longer exists (e.g. projects.json was lost) just has no project.
             if (info.Project != null && !projects.Any(p => p.Id == info.Project)) info.Project = null;
+            tidied |= info.GiveBack();   // borrowed as LlamaTree last ran: its owner's again
             if (info.Server != null)
             {
                 AddServerSession(info);   // run by its server's LlamaTree (see AppHost.Servers)
@@ -295,7 +296,70 @@ internal sealed partial class AppHost
         logVersion = Driving.LogVersion,
     };
 
-    private static object SpawnAsk(SpawnRequest r) => new { id = r.Id, from = r.From, name = r.Name, directory = r.Directory, branch = r.Branch, prompt = r.Prompt };
+    private static object SpawnAsk(SpawnRequest r) => new
+    {
+        id = r.Id, from = r.From, name = r.Name, directory = r.Directory, branch = r.Branch, prompt = r.Prompt,
+        conversation = r.Conversation, conversationTitle = r.ConversationTitle, restarts = r.Restarts,
+    };
+
+    /// <summary>What a server says it does (see SessionHost's welcome): resume a conversation in a session added there (findConversation, addSessions' resumePrompt).</summary>
+    internal const string ResumeStart = "resume-start";
+
+    /// <summary>What a server says it does: hold a stopped session of its own to a folder, to be started again by a session's agent (adoptSession).</summary>
+    internal const string RestartHeld = "restart-held";
+
+    /// <summary>
+    /// Makes the stopped session <paramref name="s"/> one a session's agent may start again (start_session with the
+    /// conversation it holds): held to <paramref name="within"/>, as a session an agent starts is, its folder checked
+    /// against that with links resolved (see <see cref="PathText.Confine"/>), and <paramref name="prompt"/> typed once
+    /// it's up in its conversation. For <paramref name="by"/>, the session whose agent asks (null when that's on
+    /// another computer, which says <paramref name="borrowed"/>): one it didn't start itself is only borrowed, as it
+    /// was again once it stops (see <see cref="SessionInfo.Borrowed"/>). Throws <see cref="InvalidOperationException"/>.
+    /// </summary>
+    private static void HoldToRestart(TerminalSession s, string within, string? prompt, string? by, bool borrowed)
+    {
+        if (s.IsRunning) throw new InvalidOperationException($"\"{s.Info.Name}\" is running, so it isn't started again.");
+        if (s.Info.Conversation == null || !TerminalSession.CanTrackConversation(s.Info.Command))
+            throw new InvalidOperationException($"\"{s.Info.Name}\" has no conversation of its own to reopen.");
+        var confined = PathText.Confine(s.Info.Directory, within)
+            ?? throw new InvalidOperationException($"{s.Info.Directory} isn't inside {within} (a folder on the way leads elsewhere, or isn't there), so the session can't be started there.");
+        if (borrowed) s.Info.Lend(by);
+        (s.Info.Directory, s.Info.Within) = (confined.Folder, confined.Root);
+        if (by != null) s.Info.StartedBy = by;
+        s.FirstPromptOnce = null;   // one it never got to would start a new conversation
+        s.ResumePrompt = string.IsNullOrWhiteSpace(prompt) ? null : prompt.Trim();
+    }
+
+    /// <summary>
+    /// A session stopped (or isn't its borrower's to drive any more): one that was borrowed is as it was before, its
+    /// owner's (see <see cref="SessionInfo.Borrowed"/>). On the app thread.
+    /// </summary>
+    private void GiveBack(SessionInfo info)
+    {
+        if (!info.GiveBack()) return;
+        SaveSessions();
+        Post(SessionList());
+    }
+
+    /// <summary>The session <paramref name="id"/> is going: what it borrowed stays, its owner's again. Not saved here.</summary>
+    private void GiveBackFrom(string id)
+    {
+        foreach (var info in sessions.Values.Select(s => s.Info).Concat(serverSessions.Values.Select(x => x.Info)))
+            if (info.Borrowed != null && info.StartedBy == id) info.GiveBack();
+    }
+
+    /// <summary>
+    /// The saved conversation <paramref name="id"/> of whichever agent has it (any folder; <paramref name="directory"/>
+    /// is where to look first), for start_session to resume; null when none has.
+    /// </summary>
+    internal static FoundConversation? FindConversation(string id, string directory)
+    {
+        if (!TerminalSession.IsConversationId(id)) return null;
+        foreach (var agent in Agents.All)
+            if (agent.FindConversation(id, directory) is { } c)
+                return new FoundConversation(c.SessionId, agent.Id, c.Cwd, c.Title);
+        return null;
+    }
 
     /// <summary>
     /// The app's sessions as <see cref="SessionControl"/> sees and changes them, here and on servers. It calls from the
@@ -321,15 +385,17 @@ internal sealed partial class AppHost
         private Task<T> OnUiAsync<T>(Func<Task<T>> f) => OnUi(f);
 
         public IReadOnlyList<ControlSession> Sessions() => OnUi(() => app.order.Select(id => app.sessions.TryGetValue(id, out var s)
-            ? new ControlSession(s.Id, s.Info.Name.Length > 0 ? s.Info.Name : s.Id, s.Info.Directory, s.Info.Project, s.Info.StartedBy, s.Agent != null, s.IsRunning, null)
+            ? new ControlSession(s.Id, s.Info.Name.Length > 0 ? s.Info.Name : s.Id, s.Info.Directory, s.Info.Project, s.Info.StartedBy, s.Agent != null, s.IsRunning, null,
+                s.Agent?.Id, s.Info.Conversation, CommandLike(s.Info.Command), s.Info.Borrowed != null)
             : app.serverSessions[id] is var x
-                ? new ControlSession(x.Info.Id, x.Info.Name.Length > 0 ? x.Info.Name : x.Info.Id, x.Info.Directory, x.Info.Project, x.Info.StartedBy, Agents.For(x.Info.Command) != null, x.Running, x.Info.Server)
+                ? new ControlSession(x.Info.Id, x.Info.Name.Length > 0 ? x.Info.Name : x.Info.Id, x.Info.Directory, x.Info.Project, x.Info.StartedBy, Agents.For(x.Info.Command) != null, x.Running, x.Info.Server,
+                    Agents.For(x.Info.Command)?.Id, x.Info.Conversation, CommandLike(x.Info.Command), x.Info.Borrowed != null)
                 : null!).ToList());
 
         /// <summary>The starter's own agent and options, never a command of the agent's choosing, in a conversation of its own.</summary>
         private static string CommandLike(string command) => TerminalSession.StripContinue(TerminalSession.TakeConversation(command).Command);
 
-        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within) => OnUiAsync(async () =>
+        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null) => OnUiAsync(async () =>
         {
             if (app.serverSessions.TryGetValue(parent, out var sp))
             {
@@ -346,7 +412,11 @@ internal sealed partial class AppHost
                 try
                 {
                     await c.WhenSettledAsync(TimeSpan.FromSeconds(30));
-                    made = await c.RequestAsync(new { type = "addSessions", sessions = new[] { new { directory, name, command = CommandLike(sp.Info.Command), prompt, within } } });
+                    if (conversation != null && c.IsOnline && !c.Supports(ResumeStart)) throw TooOldToResume(c);
+                    // Resuming, the prompt is typed once the conversation has reopened (a "prompt" starts a new one).
+                    made = await c.RequestAsync(conversation == null
+                        ? new { type = "addSessions", sessions = new object[] { new { directory, name, command = CommandLike(sp.Info.Command), prompt, within } } }
+                        : new { type = "addSessions", sessions = new object[] { new { directory, name, command = CommandLike(sp.Info.Command), conversation, resumePrompt = prompt, within } } });
                 }
                 catch (InvalidOperationException ex) { throw new ControlException(ex.Message); }
                 finally { app.addingTo.Remove(c.Target); }
@@ -372,14 +442,74 @@ internal sealed partial class AppHost
                 Name = name, Directory = confined.Folder, Command = CommandLike(p.Info.Command), Project = p.Info.Project, StartedBy = parent,
                 Within = confined.Root, AgentName = "",   // a new conversation: a name given in it later is taken
             };
-            if (TerminalSession.NeedsOwnConversation(info)) info.Conversation = Guid.NewGuid().ToString();
+            if (conversation != null)
+            {
+                // Reopens the conversation (as one picked in the resume picker); a prompt is typed once its agent is up.
+                if (!TerminalSession.CanTrackConversation(info.Command)) throw new ControlException("This session's agent can't resume a conversation from LlamaTree.");
+                info.Conversation = conversation;
+            }
+            else if (TerminalSession.NeedsOwnConversation(info)) info.Conversation = Guid.NewGuid().ToString();
             var session = app.AddSessionRuntime(info);
-            session.FirstPromptOnce = prompt;
+            if (conversation == null) session.FirstPromptOnce = prompt;
+            else if (prompt.Length > 0) session.ResumePrompt = prompt;
             app.SaveSessions();
             app.Post(app.SessionList());
             app.Post(new { type = "control.start", id = info.Id });   // the page starts it, at its tile's size
             return info.Id;
         });
+
+        public Task<string> RestartAsync(string parent, string id, string prompt, string within) => OnUiAsync(async () =>
+        {
+            if (app.serverSessions.TryGetValue(id, out var x))
+            {
+                // On a server: its LlamaTree holds it to the folder (checked there, where its links lead); whose it is, is
+                // kept here. One this session didn't start is borrowed, here and there, until it stops.
+                var c = app.ServerFor(x.Info.Server!);
+                await c.WhenSettledAsync(TimeSpan.FromSeconds(30));
+                if (c.IsOnline && !c.Supports(RestartHeld))
+                    throw new ControlException($"LlamaTree on {c.Target} is too old to have a session's agent start a stopped session again. Update it first (the server's badge or its sessions' menu).");
+                var borrowed = x.Info.Borrowed != null || x.Info.StartedBy != parent;
+                JsonElement held;
+                try { held = await c.RequestAsync(new { type = "adoptSession", id = x.Info.RemoteId, within, resumePrompt = prompt, borrowed }); }
+                catch (InvalidOperationException ex) { throw new ControlException(ex.Message); }
+                x.Info.Lend(parent, keepFolder: false);
+                x.Info.StartedBy = parent;
+                app.SaveSessions();
+                app.Post(app.SessionList());
+                app.Post(new { type = "control.start", id, restart = true });
+                return held.ValueKind == JsonValueKind.String ? held.GetString()! : x.Info.Directory;
+            }
+            var s = app.sessions.GetValueOrDefault(id) ?? throw new ControlException("That session isn't in LlamaTree any more.");
+            try { HoldToRestart(s, within, prompt, parent, borrowed: true); }   // lent only if it isn't one parent started
+            catch (InvalidOperationException ex) { throw new ControlException(ex.Message); }
+            app.SaveSessions();
+            app.Post(app.SessionList());
+            app.Post(new { type = "control.start", id, restart = true });   // the page starts it, as it would when you press Enter in it
+            return s.Info.Directory;
+        });
+
+        public Task<FoundConversation?> FindConversationAsync(string parent, string id) => OnUiAsync(async () =>
+        {
+            if (app.serverSessions.TryGetValue(parent, out var sp))
+            {
+                // Its conversations are on its server: that LlamaTree looks.
+                var c = app.ServerFor(sp.Info.Server!);
+                await c.WhenSettledAsync(TimeSpan.FromSeconds(30));
+                if (c.IsOnline && !c.Supports(ResumeStart)) throw TooOldToResume(c);
+                JsonElement found;
+                try { found = await c.RequestAsync(new { type = "findConversation", id, directory = sp.Info.Directory }); }
+                catch (InvalidOperationException ex) { throw new ControlException(ex.Message); }
+                if (found.ValueKind != JsonValueKind.Object) return null;
+                string? Text(string key) => found.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+                return Text("id") is { } fid && Text("agent") is { } agent ? new FoundConversation(fid, agent, Text("folder"), Text("title") ?? "") : null;
+            }
+            var p = app.sessions.GetValueOrDefault(parent) ?? throw new ControlException("That session isn't in LlamaTree any more.");
+            var directory = p.Info.Directory;
+            return await Task.Run(() => FindConversation(id, directory));
+        });
+
+        private static ControlException TooOldToResume(ServerConnection c) =>
+            new($"LlamaTree on {c.Target} is too old to resume a conversation in a session started there. Update it first (the server's badge or its sessions' menu).");
 
         public Task<string> AddWorktreeAsync(string parent, string branch) => OnUiAsync(async () =>
         {
@@ -444,10 +574,23 @@ internal sealed partial class AppHost
             if (app.sessions.GetValueOrDefault(id) is not { } s) return;
             app.CatchUpConversation(s);
             app.NoteRunning(s, false);
+            app.GiveBack(s.Info);
             if (!s.Stop()) return;
             app.FlushOutput();
             app.Post(new { type = "exited", id, code = (int?)null });
             app.RunningChanged?.Invoke();
+        });
+
+        public void Return(string id) => OnUi(() =>
+        {
+            if (app.sessions.GetValueOrDefault(id) is { } s) app.GiveBack(s.Info);
+            else if (app.serverSessions.GetValueOrDefault(id) is { Info.Borrowed: not null } x)
+            {
+                // Its server holds it to the folder until it stops there, or is told it's given back.
+                if (app.servers.GetValueOrDefault(x.Info.Server!) is { IsOnline: true } c)
+                    _ = c.RequestAsync(new { type = "returnSession", id = x.Info.RemoteId }).ContinueWith(_ => { }, TaskScheduler.Default);
+                app.GiveBack(x.Info);
+            }
         });
 
         public void Remove(string id) => OnUi(() =>
@@ -794,6 +937,7 @@ internal sealed partial class AppHost
             if (generation != session.Generation) return;
             FlushOutput();
             Post(new { type = "exited", id = session.Id, code });
+            GiveBack(session.Info);   // borrowed by another session's agent until it stopped
             RunningChanged?.Invoke();
             // Quit on its own (/exit): no longer in use. Not straight away: signing out ends the sessions' programs
             // too, perhaps before this app, and those still count as running when it closed.
@@ -845,6 +989,7 @@ internal sealed partial class AppHost
         {
             CatchUpConversation(x);
             NoteRunning(x, false);
+            GiveBack(x.Info);
             if (x.Stop()) Post(new { type = "exited", id = x.Id, code = (int?)null });
         }
         if (running.Count > 0)
@@ -861,6 +1006,8 @@ internal sealed partial class AppHost
             {
                 x.Info.Directory = Moved(x.Info.Directory);
                 if (x.Info.Within is { } within) x.Info.Within = Moved(within);
+                if (x.Info.Borrowed is { } lent)
+                    x.Info.Borrowed = new SessionLoan(lent.StartedBy, lent.Within is { } w ? Moved(w) : null, lent.Directory is { } d ? Moved(d) : null);
             }
             // A session a folder above may show a repository in it (see SessionInfo.GitRepo).
             foreach (var x in sessions.Values) if (x.Info.GitRepo is { } repo) x.Info.GitRepo = Moved(repo);
@@ -896,6 +1043,7 @@ internal sealed partial class AppHost
         order.Remove(s.Id);
         tails.Remove(s.Id);
         repaint.Remove(s.Id);
+        GiveBackFrom(s.Id);
         RunningChanged?.Invoke();
         if (quit)
         {
@@ -987,6 +1135,7 @@ internal sealed partial class AppHost
             running = x.Item2,
             server = x.Info.Server,
             startedBy = x.Info.StartedBy,
+            borrowed = x.Info.Borrowed != null,   // startedBy only drives it until it stops (see SessionInfo.Borrowed)
             startWithApp = x.Info.StartWithApp,
             slot = x.Info.Slot ?? 0,
             pinned = x.Info.Pinned,
@@ -1112,7 +1261,8 @@ internal sealed partial class AppHost
                 if (!await AgentReady(s)) return new { prompted = false };
                 tails[s.Id].Clear();
                 var prompted = s.FirstPromptOnce != null;   // starts on a prompt: its first output is work, not start-up
-                StartProcess(s, msg);
+                try { StartProcess(s, msg); }
+                catch { GiveBack(s.Info); throw; }   // borrowed, and it didn't start: nothing to drive
                 FollowAgent(s);
                 NoteRunning(s, true);
                 RunningChanged?.Invoke();
@@ -1145,10 +1295,14 @@ internal sealed partial class AppHost
                 // Restarting to pick up a new theme: carry on in the exact conversation the session is in.
                 if (Bool(msg, "resume") && s.IsRunning && LiveConversation(s) is { } live)
                     s.ResumeOnce = live;
+                // Restarted by you while it runs, a borrowed session has stopped: yours again. (Not for a new theme;
+                // and one an agent starts again isn't running: that's the start it was lent for.)
+                if (s.IsRunning && !Bool(msg, "resume")) GiveBack(s.Info);
                 s.Stop();
                 tails[s.Id].Clear();
                 var prompted = s.FirstPromptOnce != null;
-                StartProcess(s, msg);
+                try { StartProcess(s, msg); }
+                catch { GiveBack(s.Info); throw; }
                 FollowAgent(s);
                 NoteRunning(s, true);
                 RunningChanged?.Invoke();
@@ -1177,6 +1331,7 @@ internal sealed partial class AppHost
                 var s = Get(msg);
                 CatchUpConversation(s);
                 NoteRunning(s, false);
+                GiveBack(s.Info);   // borrowed by another session's agent until it stopped
                 if (s.Stop())
                 {
                     FlushOutput();
@@ -1192,6 +1347,7 @@ internal sealed partial class AppHost
                     .Select(item => (Dir: Str(item, "directory"), Name: Str(item, "name"), Command: Str(item, "command"), Project: ProjectId(item),
                         Prompt: OptStr(item, "prompt")?.Trim() is { Length: > 0 and <= PanelSpec.MaxPrompt } p ? p : null,
                         Conversation: OptStr(item, "conversation") is { } conv && TerminalSession.IsConversationId(conv) ? conv : null,
+                        ResumePrompt: OptStr(item, "resumePrompt")?.Trim() is { Length: > 0 and <= PanelSpec.MaxPrompt } rp ? rp : null,
                         Within: OptStr(item, "within"), StartWithApp: SessionInfo.StartWithAppValue(OptStr(item, "startWithApp"))))
                     .ToList();
                 // All or nothing: check every folder before adding any. Adding as we went left the earlier sessions
@@ -1224,9 +1380,10 @@ internal sealed partial class AppHost
                         AgentName = "",
                     };
                     TidyConversation(info);   // a "claude --resume X" typed as the command: conversation X
-                    if (item.Conversation != null && TerminalSession.CanTrackConversation(info.Command))
+                    var resumes = item.Conversation != null && TerminalSession.CanTrackConversation(info.Command);
+                    if (resumes)
                     {
-                        info.Conversation = item.Conversation;   // picked in the resume picker
+                        info.Conversation = item.Conversation;   // picked in the resume picker, or by start_session on another computer
                         info.Command = TerminalSession.StripContinue(info.Command);
                     }
                     // A new Claude session gets a conversation of its own from the start, so it always reopens that one,
@@ -1237,12 +1394,29 @@ internal sealed partial class AppHost
                     // A conversation picked (or typed as --resume X) keeps the name it has: only a later /rename is taken.
                     if (AgentName(added) is { } name) info.NoteAgentName(name);
                     added.FirstPromptOnce = item.Prompt;   // from a panel's button: its first start is a new conversation with this prompt
+                    if (resumes) added.ResumePrompt = item.ResumePrompt;   // typed once the conversation has reopened
                     made.Add(info.Id);
                 }
                 SaveSessions();
                 Post(SessionList());
                 return made;
             }
+            case "adoptSession":
+            {
+                // start_session on another computer starts a stopped session here again, in the conversation it holds:
+                // held to the folder it was allowed (the page there then starts it). Its folder as resolved. Borrowed
+                // (not one the asking session started), it's held so only until it stops.
+                var s = Get(msg);
+                HoldToRestart(s, Str(msg, "within"), OptStr(msg, "resumePrompt") is { Length: <= PanelSpec.MaxPrompt } rp ? rp : null,
+                    by: null, borrowed: Bool(msg, "borrowed"));
+                SaveSessions();
+                Post(SessionList());
+                return s.Info.Directory;
+            }
+            case "returnSession":
+                // A session borrowed from another computer that never started here (or was closed there): as it was.
+                GiveBack(Get(msg).Info);
+                return null;
             case "updateSession":
             {
                 var s = Get(msg);
@@ -1626,6 +1800,14 @@ internal sealed partial class AppHost
                 return await Task.Run(() => Agents.All.Where(a => agent == null || a.Id == agent)
                     .SelectMany(a => a.ListConversations(dir, max))
                     .OrderByDescending(c => c.Modified).Take(max).ToList());
+            }
+            case "findConversation":
+            {
+                // A conversation for start_session on another computer to resume here: whose it is, where, and its title.
+                var id = Str(msg, "id");
+                var dir = OptStr(msg, "directory") ?? "";
+                var c = await Task.Run(() => FindConversation(id, dir));
+                return c == null ? null : new { id = c.Id, agent = c.Agent, folder = c.Folder, title = c.Title };
             }
             case "conversationInfo":
             {

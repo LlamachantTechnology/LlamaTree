@@ -291,7 +291,8 @@ host.addEventListener('message', (e) => {
     case 'agent.ready': { const s = state.byId.get(m.id); if (s) s.readyAt = performance.now(); break; }
     // What an agent that serves its own API (OpenCode) is doing, read from it by the host: as if it had said so in OSC 7501.
     case 'agent.state': { const s = state.byId.get(m.id); if (s?.running) reportState(s, m.state); break; }
-    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); break; }
+    // restart: a stopped session an agent starts again (start_session with the conversation it holds), as Enter in it would.
+    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); else if (s && m.restart && !s.running) restartSession(s); break; }
     case 'control.prompt': controlPrompt(m.id, m.text); break;
     case 'plugins.grants': applyGrants(m.grants); break;
     case 'plugins.changed': loadPlugins().then(() => renderGit()); break;   // a server's plugins arrived or changed
@@ -1836,6 +1837,7 @@ function syncSessions(list, projects) {
     // Running already: it ran on in the session host while no window was open (its output follows as a replay).
     if (info.running && !s.running) s.started = true;
     s.startedBy = info.startedBy || null;   // the session whose agent started this one (start_session)
+    s.borrowed = !!info.borrowed;   // startedBy only started it again, and drives it until it stops: then it's as it was
     // A server's list is its word on what runs there. Its sessions can end without an "exited" reaching here: its
     // LlamaTree restarting on a new version stops them as the connection closes, and so does the server restarting.
     // Taken as exited, the terminal says so, and Enter starts it again there, rather than typing into nothing.
@@ -2579,7 +2581,7 @@ function compactNow(s) {
 
 function sessionTabTitle(s) {
   const by = s.startedBy && state.byId.get(s.startedBy);
-  return [s.directory, s.git?.branch && `Branch: ${s.git.branch}`, by && `Started by “${by.name}”`, s.server && serverTitle(serverOf(s)), statusText(s), conversationLine(s), contextLine(s), 'Click again to go back to all sessions · middle-click to close'].filter(Boolean).join('\n');
+  return [s.directory, s.git?.branch && `Branch: ${s.git.branch}`, by && (s.borrowed ? `Borrowed by “${by.name}” until it stops` : `Started by “${by.name}”`), s.server && serverTitle(serverOf(s)), statusText(s), conversationLine(s), contextLine(s), 'Click again to go back to all sessions · middle-click to close'].filter(Boolean).join('\n');
 }
 
 /**
@@ -13260,7 +13262,9 @@ function startedByMark(s) {
   if (!s.startedBy) return null;
   const by = state.byId.get(s.startedBy);
   return h('button', {
-    class: 'chip started-by', title: by ? `Started by “${by.name}”, whose agent can send it prompts, answer its prompts and stop it: show “${by.name}”` : 'Started by a session since removed',
+    class: 'chip started-by', title: !by ? 'Started by a session since removed'
+      : s.borrowed ? `Borrowed by “${by.name}”, which started it again: its agent can send it prompts, answer its prompts and stop it until it stops, and then it’s as it was before. Show “${by.name}”`
+      : `Started by “${by.name}”, whose agent can send it prompts, answer its prompts and stop it: show “${by.name}”`,
     onclick: () => by && (state.expandedId ? expand(by.id) : showGit(by.id)),
   }, iconEl('agent'), by ? by.name : 'removed session');
 }
@@ -13296,16 +13300,31 @@ function showSpawnAsk() {
     closeModal();
   };
   const agent = agentOf(a.command)?.name ?? 'The agent';
-  openModal(`Let “${a.name}” start a session?`, h('div', {},
-    h('p', {}, `${agent} in “${a.name}” wants to start a new session, which it can then send prompts to and stop. It waits for your answer.`),
+  // Resuming a saved conversation (start_session with a conversation): which one, and the prompt is optional.
+  const resumes = !!r.conversation;
+  // The conversation is held by a stopped session: that one is started again (with its own command), not a new one.
+  const held = r.restarts ? state.byId.get(r.restarts) : null;
+  const restarts = !!r.restarts;
+  // One it didn't start itself (a tab of yours, say) is only borrowed: its to drive until it stops.
+  const borrows = restarts && held?.startedBy !== a.id;
+  openModal(restarts ? `Let “${a.name}” restart “${r.name}”?` : `Let “${a.name}” start a session?`, h('div', {},
+    h('p', {}, restarts
+      ? `${agent} in “${a.name}” wants to resume a saved conversation. The stopped session “${r.name}” holds that conversation, so it restarts that existing session instead of starting a new one, ${borrows
+          ? 'and can send prompts to it and stop it while it runs. Once it stops, it’s as it was before: it isn’t that agent’s to drive or remove.'
+          : 'and can then send prompts to it, stop it and close it, as it could before: it started it.'} It waits for your answer.`
+      : resumes
+      ? `${agent} in “${a.name}” wants to resume a saved conversation in a new session, which it can then send prompts to and stop. It waits for your answer.`
+      : `${agent} in “${a.name}” wants to start a new session, which it can then send prompts to and stop. It waits for your answer.`),
     controlDecide('answer', a).decision === 'allow' && h('p', { class: 'spawn-warn' },
-      `It can also approve the new session’s permission prompts (editing files, running commands) without you. To keep those for yourself, set “Answer its sessions’ permission prompts” to Not allowed in Permissions.`),
+      `It can also approve ${restarts ? 'that' : 'the new'} session’s permission prompts (editing files, running commands) without you. To keep those for yourself, set “Answer its sessions’ permission prompts” to Not allowed in Permissions.`),
     h('div', { class: 'spawn-ask' },
-      h('span', { class: 'k' }, 'Name'), h('span', {}, r.name),
+      h('span', { class: 'k' }, restarts ? 'Restarts' : 'Name'), h('span', {}, r.name),
+      resumes && h('span', { class: 'k' }, 'Resumes'),
+      resumes && h('span', { title: r.conversation }, r.conversationTitle ? `“${r.conversationTitle}” (${r.conversation})` : r.conversation),
       h('span', { class: 'k' }, 'Folder'), h('span', {}, r.directory),
-      h('span', { class: 'k' }, 'Runs'), h('code', {}, ownOptionsOnly(a.command))),
-    h('div', { class: 'k dim' }, 'Its first prompt'),
-    h('pre', { class: 'spawn-prompt' }, r.prompt),
+      h('span', { class: 'k' }, 'Runs'), h('code', {}, ownOptionsOnly((restarts ? held : a)?.command ?? a.command))),
+    (!resumes || r.prompt) && h('div', { class: 'k dim' }, resumes ? 'Then sends' : 'Its first prompt'),
+    (!resumes || r.prompt) && h('pre', { class: 'spawn-prompt' }, r.prompt),
     h('div', { class: 'perms-radios' },
       choice('once', 'Just this once'),
       choice('session', `Whenever “${a.name}” starts a session`, 'A rule on its card in Permissions'),

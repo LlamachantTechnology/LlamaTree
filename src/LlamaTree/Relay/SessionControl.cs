@@ -4,7 +4,18 @@ namespace LlamaTree.Relay;
 /// <param name="StartedBy">The session that started this one through <see cref="SessionControl.StartAsync"/>, if one did.</param>
 /// <param name="IsAgent">It runs a coding agent (only those can use the tools, or be started).</param>
 /// <param name="Server">The server it runs on (how it's reached), or null for this computer: its folders are that computer's.</param>
-internal sealed record ControlSession(string Id, string Name, string Directory, string? Project, string? StartedBy, bool IsAgent, bool Running, string? Server = null);
+/// <param name="Agent">The id of the agent it runs (claude, codex...), or null for another command.</param>
+/// <param name="Conversation">The conversation it's in (or reopens when started), if it has one of its own.</param>
+/// <param name="Options">Its command as a session started from it would run it: its agent and options, without what picks a conversation.</param>
+/// <param name="Borrowed">
+/// <paramref name="StartedBy"/> didn't start it in the first place: it started it again (start_session with the
+/// conversation it held) and drives it only until it stops, when it's as it was before (yours, say).
+/// </param>
+internal sealed record ControlSession(string Id, string Name, string Directory, string? Project, string? StartedBy, bool IsAgent, bool Running,
+    string? Server = null, string? Agent = null, string? Conversation = null, string? Options = null, bool Borrowed = false);
+
+/// <summary>A saved conversation a new session could resume: whose it is, the folder it was had in (if the agent says), and its title.</summary>
+internal sealed record FoundConversation(string Id, string Agent, string? Folder, string Title);
 
 /// <summary>What a session's agent was last asked and answered, from its conversation.</summary>
 /// <param name="PendingTool">The tool call its last reply ends with, if any: what a permission prompt is about.</param>
@@ -17,11 +28,32 @@ internal interface IControlHost
 
     /// <summary>
     /// Adds and starts a session running <paramref name="parent"/>'s agent with its options, in a new conversation that
-    /// starts with <paramref name="prompt"/>; its id. With <paramref name="within"/>, the folder must really be inside that
-    /// one, links resolved, on the computer it runs on (a link inside an allowed folder can lead anywhere); the session
-    /// is started in the folder as resolved. Throws <see cref="ControlException"/> when it isn't.
+    /// starts with <paramref name="prompt"/>; its id. Given <paramref name="conversation"/>, it reopens that saved
+    /// conversation instead, and the prompt (if any) is typed once its agent is up. With <paramref name="within"/>, the
+    /// folder must really be inside that one, links resolved, on the computer it runs on (a link inside an allowed folder
+    /// can lead anywhere); the session is started in the folder as resolved. Throws <see cref="ControlException"/> when it isn't.
     /// </summary>
-    Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within);
+    Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null);
+
+    /// <summary>
+    /// Starts the stopped session <paramref name="id"/> again, in the conversation it holds, as one <paramref name="parent"/>
+    /// started: it's <paramref name="parent"/>'s to drive, and held to <paramref name="within"/> (its folder must really
+    /// be inside, links resolved, as for <see cref="StartAsync"/>). One <paramref name="parent"/> didn't start in the
+    /// first place is only borrowed (<see cref="ControlSession.Borrowed"/>): once it stops (stopped, its agent quit,
+    /// LlamaTree restarted) the host puts it back as it was, whose it was and the folder it was held to, if any.
+    /// <paramref name="prompt"/> (if any) is typed once its agent is up. Its folder as resolved. Throws
+    /// <see cref="ControlException"/> when it can't be (it's running after all, its folder leads elsewhere).
+    /// </summary>
+    Task<string> RestartAsync(string parent, string id, string prompt, string within);
+
+    /// <summary>Gives a borrowed session back now, as it was before it was lent (it needn't have stopped); nothing for any other.</summary>
+    void Return(string id);
+
+    /// <summary>
+    /// The saved conversation <paramref name="id"/>, whichever agent's it is, on the computer <paramref name="parent"/>
+    /// runs on; null when no agent there has saved it. Throws <see cref="ControlException"/> when that can't be asked.
+    /// </summary>
+    Task<FoundConversation?> FindConversationAsync(string parent, string id);
 
     /// <summary>A new worktree of <paramref name="parent"/>'s repository on the new branch <paramref name="branch"/>; its folder. Throws <see cref="ControlException"/>.</summary>
     Task<string> AddWorktreeAsync(string parent, string branch);
@@ -41,7 +73,11 @@ internal interface IControlHost
 }
 
 /// <summary>A session wants to start another, and you're asked (see <see cref="SessionControl.Asked"/>).</summary>
-internal sealed record SpawnRequest(string Id, string From, string Name, string Directory, string? Branch, string Prompt);
+/// <param name="Prompt">Its first prompt; resuming <paramref name="Conversation"/>, the prompt sent once it has reopened it, or empty for none.</param>
+/// <param name="Conversation">The saved conversation it resumes, or null for a new one; <paramref name="ConversationTitle"/> is its title.</param>
+/// <param name="Restarts">The stopped session that holds that conversation, started again instead of a new one (<paramref name="Name"/> is its name); or null.</param>
+internal sealed record SpawnRequest(string Id, string From, string Name, string Directory, string? Branch, string Prompt,
+    string? Conversation = null, string? ConversationTitle = null, string? Restarts = null);
 
 /// <summary>One thing a session did to another (or tried to), for the Permissions log.</summary>
 internal sealed record ControlLogEntry(DateTime At, string From, string? Target, string Action, string Detail, bool Ok);
@@ -161,23 +197,50 @@ internal sealed class SessionControl
     /// <summary>
     /// Starts a session for <paramref name="from"/>: named <paramref name="name"/>, starting on <paramref name="prompt"/>,
     /// in <paramref name="directory"/> (default: the starter's folder) or, given <paramref name="branch"/>, in a new
-    /// worktree on that new branch. Waits for your answer when no rule says. The new session's id and folder.
+    /// worktree on that new branch. Given <paramref name="conversation"/>, it resumes that saved conversation of the
+    /// starter's agent instead, in the folder it was had in (which must be one it may use), named after it unless
+    /// named, and the prompt is optional: sent once it has reopened it. A conversation a stopped session holds isn't
+    /// opened in a second one: that session is started again instead, and is the starter's to drive (see
+    /// <see cref="Resumable"/>): for good if the starter started it in the first place, otherwise borrowed, until it
+    /// stops. Waits for your answer when no rule says. The session's id, folder and name, whether it's an existing one
+    /// started again, and whether that one is only borrowed.
     /// </summary>
-    public async Task<(string Id, string Directory)> StartAsync(string from, string name, string prompt, string? directory, string? branch, CancellationToken cancel = default)
+    public async Task<(string Id, string Directory, string Name, bool Restarted, bool Borrowed)> StartAsync(string from, string name, string prompt, string? directory, string? branch,
+        string? conversation = null, CancellationToken cancel = default)
     {
         var me = Me(from);
         name = (name ?? "").Trim();
         prompt = (prompt ?? "").Trim();
         branch = string.IsNullOrWhiteSpace(branch) ? null : branch.Trim();
-        if (name.Length == 0) throw new ControlException("Give the new session a name.");
-        if (name.Length > MaxName) throw new ControlException($"A session's name can be up to {MaxName} characters.");
-        CheckPrompt(prompt);
-        if (name.Any(char.IsControl)) throw new ControlException("A session's name can't hold control characters.");
+        conversation = string.IsNullOrWhiteSpace(conversation) ? null : conversation.Trim();
+        FoundConversation? resume = null;
+        ControlSession? held = null;   // the stopped session that has the conversation: started again, rather than a new one
+        if (conversation != null)
+        {
+            if (branch != null) throw new ControlException("A resumed conversation carries on in the folder it was had in, so it can't go on a new branch: leave out branch.");
+            (resume, held) = await Resumable(me, conversation);
+            if (held != null) name = held.Name;   // it keeps its name (yours, which needn't fit what an agent may give)
+            else if (name.Length == 0) name = NameFrom(resume.Title);
+        }
+        if (held == null)
+        {
+            if (name.Length == 0) throw new ControlException("Give the new session a name.");
+            if (name.Length > MaxName) throw new ControlException($"A session's name can be up to {MaxName} characters.");
+            if (name.Any(char.IsControl)) throw new ControlException("A session's name can't hold control characters.");
+        }
+        if (resume == null || prompt.Length > 0) CheckPrompt(prompt);   // resuming, a prompt is optional
         if (branch != null && !string.IsNullOrWhiteSpace(directory)) throw new ControlException("Give a folder or a new branch (for a new worktree), not both.");
-        var (folder, within) = branch != null ? ($"a new worktree on the branch {branch}", null) : AllowedFolder(me, directory);
+        var (folder, within) = branch != null ? ($"a new worktree on the branch {branch}", null)
+            : held != null ? ResumeFolder(me, resume!, held.Directory, directory)   // where that session is
+            : resume?.Folder is { } had ? ResumeFolder(me, resume, had, directory)
+            : AllowedFolder(me, directory);
         CheckLimits(me);
 
         var decision = policy.Decide(ControlAbility.Spawn, me.Id, me.Project, me.StartedBy != null).Decision;
+        // A rule lets it start sessions that run its own agent and options. A session started again keeps its own
+        // command, so one with other options (a permission mode, say) is yours to say yes to each time.
+        if (decision == RelayDecision.Allow && held != null && !string.Equals(held.Options, me.Options, StringComparison.Ordinal))
+            decision = RelayDecision.Ask;
         if (decision == RelayDecision.Deny)
         {
             AddLog(from, null, "start", $"\"{name}\": not allowed", false);
@@ -192,8 +255,15 @@ internal sealed class SessionControl
                 if (asks.Values.Any(a => a.Request.From == from))
                     throw new ControlException("This session is already waiting for the person's answer about starting a session; wait for it before asking for another.");
             }
-            if (!await AskAsync(new SpawnRequest(Guid.NewGuid().ToString("N")[..12], from, name, folder, branch, prompt), cancel))
+            if (!await AskAsync(new SpawnRequest(Guid.NewGuid().ToString("N")[..12], from, name, folder, branch, prompt, resume?.Id, resume?.Title, held?.Id), cancel))
                 throw new ControlException("The person didn't allow it, so no session was started.");
+        }
+        if (held != null)
+        {
+            // A while may have passed: still there, still stopped, still in that conversation.
+            var still = host.Sessions().FirstOrDefault(s => s.Id == held.Id);
+            if (still == null || still.Running || !string.Equals(still.Conversation, held.Conversation, StringComparison.OrdinalIgnoreCase))
+                throw new ControlException($"\"{held.Name}\" changed meanwhile (it was started, removed, or given another conversation), so it wasn't started. Try again.");
         }
 
         me = Me(from);   // a while may have passed: still there, still within the limits
@@ -204,10 +274,19 @@ internal sealed class SessionControl
         {
             dir = branch != null ? await host.AddWorktreeAsync(from, branch) : folder;
             within ??= dir;   // a worktree it made: held to that
-            var id = await host.StartAsync(from, name, dir, prompt, within);
-            lock (gate) prompted[id] = (now(), false, FirstStartGrace);
-            AddLog(from, id, "start", $"\"{name}\" in {dir}", true);
-            return (id, dir);
+            string id;
+            if (held != null) (id, dir) = (held.Id, await host.RestartAsync(from, held.Id, prompt, within));
+            else id = await host.StartAsync(from, name, dir, prompt, within, resume?.Id);
+            lock (gate)
+            {
+                // Resumed without a prompt, it has nothing to work on: idle is done.
+                prompted[id] = (now(), prompt.Length == 0, FirstStartGrace);
+                if (held != null) status.Remove(id);   // what it was doing when it stopped says nothing now
+            }
+            // One it didn't start itself (yours, say) is its to drive only until it stops.
+            var borrowed = held != null && (held.Borrowed || held.StartedBy != me.Id);
+            AddLog(from, id, "start", $"\"{name}\" {(borrowed ? "borrowed and started again, " : held != null ? "started again, " : "")}{(resume != null ? $"resuming {resume.Id} " : "")}in {dir}", true);
+            return (id, dir, name, held != null, borrowed);
         }
         catch (ControlException e)
         {
@@ -259,12 +338,6 @@ internal sealed class SessionControl
         if (!Rooted(directory)) directory = me.Directory.TrimEnd('\\', '/') + sep + directory;
         if (directory.Split('\\', '/').Any(part => part == ".."))
             throw new ControlException("A folder can't be given with \"..\": give its full path, or one inside this session's folder.");
-        // Separators made one kind, "." and empty parts dropped (keeping a leading / or \), no trailing one.
-        static string Norm(string p)
-        {
-            var lead = p.StartsWith('/') || p.StartsWith('\\') ? "/" : "";
-            return lead + string.Join('/', p.Split('\\', '/').Where(x => x.Length > 0 && x != "."));
-        }
         var want = Norm(directory);
         var allowed = host.Sessions().Where(s => s.Id == me.Id || (me.Project != null && s.Project == me.Project && s.Server == me.Server)).Select(s => s.Directory);
         foreach (var d in allowed)
@@ -276,6 +349,81 @@ internal sealed class SessionControl
         }
         throw new ControlException("A new session can use this session's folder, a folder another session of its project uses, a folder inside " +
             $"either, or a new worktree (give branch instead); {directory} is none of these.");
+    }
+
+    /// <summary>A path as text to compare: separators made one kind, "." and empty parts dropped (keeping a leading / or \), no trailing one.</summary>
+    private static string Norm(string p)
+    {
+        var lead = p.StartsWith('/') || p.StartsWith('\\') ? "/" : "";
+        return lead + string.Join('/', p.Split('\\', '/').Where(x => x.Length > 0 && x != "."));
+    }
+
+    /// <summary>
+    /// The saved conversation <paramref name="id"/> for a session of <paramref name="me"/>'s to resume: its agent's
+    /// (a started session runs the starter's agent), and not one a running session is in (two sessions in one
+    /// conversation would write over each other's turns). One a stopped session holds comes with that session, which is
+    /// started again in place of a new one for <paramref name="me"/> to drive; unless it's another session's to drive
+    /// (one that's still there started it), or it's the one that started <paramref name="me"/> (it can't be both ways).
+    /// </summary>
+    private async Task<(FoundConversation Found, ControlSession? Held)> Resumable(ControlSession me, string id)
+    {
+        if (!LlamaTree.Sessions.TerminalSession.IsConversationId(id))
+            throw new ControlException($"\"{Clip(id, 80)}\" isn't a conversation id (a GUID, or OpenCode's ses_...).");
+        var found = await host.FindConversationAsync(me.Id, id)
+            ?? throw new ControlException($"There's no saved conversation {id} {(me.Server != null ? "on " + me.Server : "on this computer")}. " +
+                "Give the id of one an agent has saved (a conversation that hasn't had a prompt yet isn't saved).");
+        if (!string.Equals(found.Agent, me.Agent, StringComparison.OrdinalIgnoreCase))
+            throw new ControlException($"Conversation {id} is {found.Agent}'s, and a session this one starts runs this one's agent ({me.Agent ?? "none"}), " +
+                "so it can't be resumed from here. The person can resume it with \"Resume a different conversation…\".");
+        bool Same(string? c) => c != null && (string.Equals(c, id, StringComparison.OrdinalIgnoreCase) || string.Equals(c, found.Id, StringComparison.OrdinalIgnoreCase));
+        var all = host.Sessions();
+        var open = all.Where(s => s.Server == me.Server && Same(s.Conversation)).OrderByDescending(s => s.Running).FirstOrDefault();   // a running one first
+        if (open == null) return (found, null);
+        if (open.Id == me.Id) throw new ControlException($"Conversation {id} is this session's own: it can't be resumed in another session as well.");
+        if (open.Running)
+            throw new ControlException($"Conversation {id} is open already, in \"{open.Name}\" (id {open.Id}, running), and two sessions can't be in one conversation. " +
+                (open.StartedBy == me.Id
+                    ? open.Borrowed ? "This session has it already, until it stops: drive it with send_prompt."
+                    : "This session started it: drive it with send_prompt, or close_session it first to resume it in a new one."
+                    : "Ask the person to carry on in that session, or message it with send_message."));
+        var held = $"Conversation {id} is held by \"{open.Name}\" (id {open.Id}, stopped), ";
+        if (open.StartedBy is { } by && by != me.Id && all.FirstOrDefault(s => s.Id == by) is { } owner)
+            throw new ControlException(held + $"which \"{owner.Name}\" started and drives, so it isn't this session's to start. Ask the person to start it, or message \"{owner.Name}\" with send_message.");
+        // Up from this session through the ones that started it (no further than there are sessions, whatever the list says).
+        var up = me;
+        for (var i = 0; i < all.Count && up?.StartedBy is { } parent; i++)
+        {
+            if (parent == open.Id)
+                throw new ControlException(held + "which started this session (or the one that did), so this session can't start and drive it. Ask the person to start it.");
+            up = all.FirstOrDefault(s => s.Id == parent);
+        }
+        return (found, open);
+    }
+
+    /// <summary>A name for a session resuming a conversation: its title, on one line and short enough.</summary>
+    private static string NameFrom(string title)
+    {
+        var name = string.Join(' ', new string(title.Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        if (name.Length == 0 || name == "(untitled)") return "Resumed conversation";
+        return name.Length <= MaxName ? name : name[..(MaxName - 1)].TrimEnd() + "…";
+    }
+
+    /// <summary>
+    /// The folder a resumed conversation carries on in: <paramref name="had"/>, the one it was had in, which must be one
+    /// a new session may use (see <see cref="AllowedFolder"/>); a folder given as well must be that one.
+    /// </summary>
+    private (string Folder, string Within) ResumeFolder(ControlSession me, FoundConversation resume, string had, string? directory)
+    {
+        (string Folder, string Within) allowed;
+        try { allowed = AllowedFolder(me, had); }
+        catch (ControlException)
+        {
+            throw new ControlException($"Conversation {resume.Id} was had in {had}, which a session started from this one can't use (only this session's folder, " +
+                "a folder another session of its project uses, or a folder inside either). The person can resume it with \"Resume a different conversation…\".");
+        }
+        if (!string.IsNullOrWhiteSpace(directory) && !string.Equals(Norm(AllowedFolder(me, directory).Folder), Norm(allowed.Folder), StringComparison.OrdinalIgnoreCase))
+            throw new ControlException($"Conversation {resume.Id} was had in {had}, and carries on there: leave out directory, or give that folder.");
+        return allowed;
     }
 
     /// <summary>
@@ -450,23 +598,37 @@ internal sealed class SessionControl
         AddLog(from, child.Id, "interrupt", "", true);
     }
 
-    /// <summary>Ends the agent of a session <paramref name="from"/> started; the session stays, for the person to look at or remove.</summary>
-    public void Stop(string from, string target)
+    /// <summary>
+    /// Ends the agent of a session <paramref name="from"/> started; the session stays, for the person to look at or
+    /// remove. A borrowed one is no longer <paramref name="from"/>'s after that (the host gives it back as it stops):
+    /// true for one of those.
+    /// </summary>
+    public bool Stop(string from, string target)
     {
         var child = Child(from, target);
         if (!child.Running) throw new ControlException($"\"{child.Name}\" isn't running.");
         host.Stop(child.Id);
-        AddLog(from, child.Id, "stop", "", true);
+        AddLog(from, child.Id, "stop", child.Borrowed ? "borrowed: given back" : "", true);
+        return child.Borrowed;
     }
 
     /// <summary>
     /// Closes a session <paramref name="from"/> started, its work done: stopped if it's running, and removed from LlamaTree.
     /// Its conversation is kept (it can be resumed), and a worktree made for it stays: deleting one is the person's call.
+    /// A borrowed session isn't <paramref name="from"/>'s to remove: it's stopped and given back instead, as
+    /// stop_session would (so whatever the rule about closing says). True if it was removed.
     /// </summary>
-    public void Close(string from, string target)
+    public bool Close(string from, string target)
     {
         var child = Child(from, target);
         var me = Me(from);
+        if (child.Borrowed)
+        {
+            if (child.Running) host.Stop(child.Id);
+            host.Return(child.Id);   // one that never got to run has no stop to give it back
+            AddLog(from, child.Id, "stop", "borrowed: given back, not removed", true);
+            return false;
+        }
         if (policy.Decide(ControlAbility.Close, me.Id, me.Project).Decision == RelayDecision.Deny)
         {
             AddLog(from, child.Id, "close", "not allowed", false);
@@ -475,6 +637,7 @@ internal sealed class SessionControl
         host.Remove(child.Id);
         Forget(child.Id);
         AddLog(from, child.Id, "close", child.Name, true);
+        return true;
     }
 
     // ---------------------------------------------------------------- helpers
