@@ -50,8 +50,8 @@ internal static partial class CommitMessageService
         // With nothing staged the index matches HEAD, so the working tree diff is everything Commit All would take
         // (and works before the first commit, unlike diff HEAD). New files aren't in it; a few lines of each are added.
         var diffArgs = staged
-            ? new[] { "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "-U3" }
-            : ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3"];
+            ? new[] { "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", GitService.PlainSubmoduleDiff }
+            : ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", GitService.IgnoreSubmoduleFiles, GitService.PlainSubmoduleDiff];
         var diff = (await GitService.RunAsync(dir, diffArgs, maxOutputBytes: MaxDiffChars * 4)).Text;
         var sb = new StringBuilder(Math.Min(diff.Length, MaxDiffChars));
         Append(sb, diff);

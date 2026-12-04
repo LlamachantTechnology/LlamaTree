@@ -278,6 +278,159 @@ public sealed class RepoTrustTests : IDisposable
         Assert.False((await RepoTrust.DescribeAsync(repo.Root))!.Trusted);
     }
 
+    // ---- A submodule checked out in the work tree (finding N-H2)
+
+    private string Sub(params string[] args) => repo.Git(["-C", "sub", .. args]);
+
+    /// <summary>
+    /// A repository of its own in sub/, its .git a folder there as an extracted archive has, committed in the parent as
+    /// a submodule. Nothing under the parent's .git mentions it.
+    /// </summary>
+    private void EmbeddedSubmodule()
+    {
+        repo.Git("init", "-q", "-b", "main", "sub");
+        Sub("config", "user.email", "test@example.com");
+        Sub("config", "user.name", "Test");
+        Sub("config", "core.autocrlf", "false");
+        repo.Write("sub/.gitattributes", "* filter=x\n");
+        repo.Write("sub/a.dat", "hello\n");
+        Sub("add", "-A");
+        Sub("commit", "-q", "-m", "sub");
+        repo.Write("b.txt", "one\n");
+        repo.Git("add", "-A");
+        repo.Git("commit", "-q", "-m", "parent");
+    }
+
+    /// <summary>A change of the same size to a file in sub/, with a new time: the next look at it has to read it through the clean filter.</summary>
+    private void ChangeInSubmodule()
+    {
+        repo.Write("sub/a.dat", repo.Read("sub/a.dat") == "jello\n" ? "cello\n" : "jello\n");
+        Retouch("sub/a.dat");
+    }
+
+    /// <summary><see cref="EmbeddedSubmodule"/> whose own config gives the "x" filter a clean command that leaves a marker.</summary>
+    private string SubmoduleTrap()
+    {
+        EmbeddedSubmodule();
+        var marker = Path.Combine(outside, "submodule-ran");
+        Sub("config", "filter.x.clean", Touch(marker) + "; cat");
+        // The trap works: a plain git status in the parent goes into sub and runs it.
+        ChangeInSubmodule();
+        repo.Git("status", "--porcelain");
+        Assert.True(File.Exists(marker), "git didn't run the submodule's filter at all, so this test proves nothing");
+        File.Delete(marker);
+        return marker;
+    }
+
+    [Fact]
+    public async Task Status_doesnt_run_a_checked_out_submodules_filter()
+    {
+        var marker = SubmoduleTrap();
+
+        ChangeInSubmodule();
+        var status = await GitService.GetStatusAsync(repo.Root);
+        ChangeInSubmodule();
+        var overview = await GitService.GetWorktreeOverviewAsync(repo.Root);
+
+        Assert.True(status.IsRepo, status.Error);
+        Assert.Single(overview.Worktrees);
+        Assert.False(File.Exists(marker), "the app's automatic git status ran the submodule's filter");
+    }
+
+    [Fact]
+    public async Task No_automatic_status_or_diff_goes_into_a_submodule_even_once_trusted()
+    {
+        var marker = SubmoduleTrap();
+        // Trusted, so none of the submodule's filters are turned off: only not going in keeps this one from running.
+        var settings = await RepoTrust.GetSettingsAsync(repo.Root);
+        Assert.True(await RepoTrust.SetAsync(repo.Root, true, settings!.Hash));
+        Assert.Empty(await RepoTrust.OverridesForAsync(repo.Root));
+        var linked = repo.Root + "-wt";
+        repo.Git("worktree", "add", "-q", "-b", "side", linked);
+        try
+        {
+            // The same submodule checked out in the linked worktree, its file changed there too.
+            CopyTree(Path.Combine(repo.Root, "sub"), Path.Combine(linked, "sub"));
+            File.WriteAllText(Path.Combine(linked, "sub", "a.dat"), "mello\n");
+            repo.Write("b.txt", "two\n");   // something for the commit message's diff to show
+
+            var ran = new List<string>();   // every one that ran the filter, not only the first
+            async Task Check(string what, Func<Task> run)
+            {
+                ChangeInSubmodule();
+                await run();
+                if (!File.Exists(marker)) return;
+                ran.Add(what);
+                File.Delete(marker);
+            }
+            await Check("status", () => GitService.GetStatusAsync(repo.Root));
+            await Check("the Project view's change count", () => GitService.GetWorktreeOverviewAsync(repo.Root));
+            await Check("In flight", () => InFlightService.GetAsync(repo.Root));
+            await Check("the commit message's diff", async () => Assert.Contains("b.txt", await CommitMessageService.BuildPromptAsync(repo.Root)));
+            await Check("Remove worktree's check", async () => Assert.NotNull(await GitService.GetWorktreeContentsAsync(repo.Root, linked)));
+            Assert.Empty(ran);
+        }
+        finally
+        {
+            try { FileSystemFixtures.DeleteTree(linked); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    [Fact]
+    public async Task A_diff_between_commits_doesnt_run_git_inside_a_submodule()
+    {
+        EmbeddedSubmodule();
+        var from = repo.Git("rev-parse", "HEAD").Trim();
+        repo.Write("sub/.gitattributes", "* diff=t\n");
+        repo.Write("sub/a.dat", "jello\n");
+        Sub("commit", "-q", "-am", "two");
+        repo.Git("commit", "-q", "-am", "bump");
+        var to = repo.Git("rev-parse", "HEAD").Trim();
+        // With this, a patch that covers the submodule's new commit is made by a git diff run inside it, under its config.
+        repo.Git("config", "diff.submodule", "diff");
+        var marker = Path.Combine(outside, "textconv-ran");
+        Sub("config", "diff.t.textconv", Touch(marker) + "; cat");
+        repo.Git("diff", from, to);
+        Assert.True(File.Exists(marker), "git didn't run the submodule's textconv at all, so this test proves nothing");
+        File.Delete(marker);
+        var settings = await RepoTrust.GetSettingsAsync(repo.Root);
+        Assert.True(await RepoTrust.SetAsync(repo.Root, true, settings!.Hash));
+
+        await ReviewService.MapLineAsync(repo.Root, from, to, "sub", 0);
+        repo.Git("reset", "-q", "--soft", from);   // the bump staged again, for the commit message
+        Assert.Contains("Subproject commit", await CommitMessageService.BuildPromptAsync(repo.Root));
+
+        Assert.False(File.Exists(marker), "a diff the app reads ran the submodule's textconv");
+    }
+
+    [Fact]
+    public async Task A_submodule_at_another_commit_is_still_listed_and_can_be_staged()
+    {
+        EmbeddedSubmodule();
+        Assert.Null(await RepoTrust.DescribeAsync(repo.Root));   // a submodule without risky settings asks nothing
+
+        ChangeInSubmodule();
+        var dirty = await GitService.GetStatusAsync(repo.Root);
+        Sub("commit", "-q", "-am", "two");
+        var moved = await GitService.GetStatusAsync(repo.Root);
+        Assert.True((await GitService.StageAsync(repo.Root, ["sub"])).Ok);
+        var staged = await GitService.GetStatusAsync(repo.Root);
+
+        Assert.Empty(dirty.Unstaged);   // files changed inside it only: not looked at
+        Assert.Contains(moved.Unstaged, f => f.Path == "sub" && f.Status == "M");
+        Assert.Contains(staged.Staged, f => f.Path == "sub" && f.Status == "M");
+        Assert.Empty(staged.Unstaged);
+    }
+
+    private static void CopyTree(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var dir in Directory.EnumerateDirectories(from, "*", SearchOption.AllDirectories))
+            Directory.CreateDirectory(Path.Combine(to, Path.GetRelativePath(from, dir)));
+        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+            File.Copy(file, Path.Combine(to, Path.GetRelativePath(from, file)), true);
+    }
+
     // ---- The parts
 
     [Theory]

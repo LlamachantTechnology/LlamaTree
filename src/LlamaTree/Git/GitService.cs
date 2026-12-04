@@ -223,6 +223,22 @@ internal static class GitService
         "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "log.showSignature=false",
     ];
 
+    /// <summary>
+    /// Given to every status and working-tree diff the app runs. Without it git starts a second git inside each
+    /// checked-out submodule to see whether its files changed, and that one runs under the submodule's own config: its
+    /// clean filter on every file whose time changed. "dirty" leaves the submodule's files alone and still reports a
+    /// submodule that is at another commit than the one recorded (read from its HEAD, which runs nothing), so that can
+    /// be seen, staged and committed as before. A submodule whose only changes are uncommitted files inside it is no
+    /// longer listed.
+    /// </summary>
+    internal const string IgnoreSubmoduleFiles = "--ignore-submodules=dirty";
+
+    /// <summary>
+    /// Given to every diff the app reads as a patch. With diff.submodule = diff in the repository's config, git would
+    /// otherwise run a second git diff inside a submodule whose commit changed, without our --no-textconv.
+    /// </summary>
+    internal const string PlainSubmoduleDiff = "--submodule=short";
+
     /// <summary>How <see cref="RunAsync"/> starts git: in <paramref name="dir"/>, with <see cref="SafeConfig"/> before <paramref name="args"/>.</summary>
     /// <param name="environment">Set on top of this process's own variables; a null value removes that variable.</param>
     internal static ProcessStartInfo CreateStartInfo(string dir, IEnumerable<string> args, bool redirectStdin = false,
@@ -323,7 +339,7 @@ internal static class GitService
         if (!Directory.Exists(dir))
             return new GitStatus(false, "Folder does not exist", null, null, 0, 0, [], []);
 
-        var r = await RunAsync(dir, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
+        var r = await RunAsync(dir, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", IgnoreSubmoduleFiles]);
         if (!r.Ok)
         {
             var notRepo = r.Error.Contains("not a git repository", StringComparison.OrdinalIgnoreCase);
@@ -557,7 +573,7 @@ internal static class GitService
     /// <summary>How many files git status lists in the worktree (staged, unstaged and untracked), or -1 if it couldn't say.</summary>
     private static async Task<int> CountChangesAsync(string worktree)
     {
-        var r = await RunAsync(worktree, ["status", "--porcelain", "--untracked-files=normal"], maxOutputBytes: 1 << 20);
+        var r = await RunAsync(worktree, ["status", "--porcelain", "--untracked-files=normal", IgnoreSubmoduleFiles], maxOutputBytes: 1 << 20);
         return r.Ok && !r.Truncated ? r.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length : -1;
     }
 
@@ -573,7 +589,7 @@ internal static class GitService
     private static async Task<WorktreeContents?> ReadWorktreeContentsAsync(string worktree)
     {
         // "matching" lists an ignored folder once rather than every file in it (a node_modules stays one line).
-        var r = await RunAsync(worktree, ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=matching"], maxOutputBytes: 4 << 20);
+        var r = await RunAsync(worktree, ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=matching", IgnoreSubmoduleFiles], maxOutputBytes: 4 << 20);
         if (!r.Ok || r.Truncated) return null;
         var entries = r.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
         var changes = 0;
