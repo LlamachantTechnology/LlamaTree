@@ -1948,6 +1948,8 @@ function createSession(info) {
     // as it starts) through here too.
     // A prompt of yours makes the turn yours, even one LlamaTree started for messages from another session.
     if (data.includes('\r')) { s.act.starting = false; s.act.forMessages = false; }
+    // Ctrl+C or Ctrl+D: if that ends it (Claude's twice), it stays, ready to start again (see onExited).
+    if (data.includes('\x03') || data.includes('\x04')) s.interruptedAt = performance.now();
     noteTyped(s, data);
     post({ type: 'input', id: s.id, data });
   });
@@ -2121,8 +2123,14 @@ function onExited(id, code) {
   renderTileHeader(s);
   renderSessionTabs();
   // Quit on its own (/exit, or exit in a shell): code 0, where LlamaTree stopping it says null and a crash another code.
-  if (code === 0 && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
+  // Not ended with Ctrl+C or Ctrl+D just now: that leaves it at the prompt to start again (with Enter).
+  const interrupted = s.interruptedAt != null && performance.now() - s.interruptedAt < INTERRUPT_KEEPS_MS;
+  s.interruptedAt = null;
+  if (code === 0 && !interrupted && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
 }
+
+/** How long after Ctrl+C or Ctrl+D a session that ends stays open: Claude quits on the second within a few seconds. */
+const INTERRUPT_KEEPS_MS = 5000;
 
 /** Whether a session closes when its program quits, as a terminal's tab does (the version menu turns it off). */
 const closeOnQuit = () => store.get('closeOnQuit', true);
