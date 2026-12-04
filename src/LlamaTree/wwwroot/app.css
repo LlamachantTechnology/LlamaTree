@@ -758,6 +758,9 @@ button.chip:hover { border-color: var(--border); color: var(--text); }
 .tile-body { position: relative; flex: 1; overflow: hidden; }
 .surface { position: absolute; left: 6px; top: 4px; transform-origin: 0 0; transition: transform .16s ease; }
 .surface .xterm { height: 100%; }
+/* A terminal held to the maximum terminal width (fitTerm in app.js) is narrower than its pane: its screen sits in the
+   middle, and the tile's own terminal background shows on either side. */
+.surface.capped .xterm-screen { margin: 0 auto; }
 /* The light cycle cursor (a theme's "cursor": "light-cycle", see lightCycle in app.js): a light cycle drawn on the
    cursor's cell, riding out over the next two, and ribbons of light that fade behind it, in the terminal's cursor
    colour, over the screen's canvases. */

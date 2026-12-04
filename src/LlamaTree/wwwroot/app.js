@@ -2173,8 +2173,21 @@ function disposeSession(s) {
   for (const t of docs.tabs.filter((x) => x.sessionId === s.id)) closeDoc(t.key);
 }
 
+/**
+ * Sizes the terminal to its pane: as many columns and rows as fit, the columns no more than the maximum terminal width
+ * when one is set (state.maxCols). A terminal held to it is narrower than its pane and sits in the middle of it
+ * (.surface.capped), the pane's own terminal background on either side.
+ */
 function fitTerm(s) {
-  try { s.fit.fit(); } catch { /* not attached yet */ }
+  try {
+    const most = state.maxCols, d = most ? s.fit.proposeDimensions() : null;
+    const capped = !!d && d.cols > most && Number.isFinite(d.rows);
+    s.surface.classList.toggle('capped', capped);
+    if (!capped) { s.fit.fit(); return; }
+    if (s.term.cols === most && s.term.rows === d.rows) return;
+    s.term._core?._renderService?.clear();   // a full redraw, as the fit addon's own fit() asks for
+    s.term.resize(most, d.rows);
+  } catch { /* not attached yet */ }
 }
 
 /**
@@ -3790,6 +3803,67 @@ function paneFontItem() {
       state.paneFontSize !== null && { label: 'Same as on its own', kbd: `${key}+0`, action: () => stepFontSize(0) },
     ],
   };
+}
+
+// ---- maximum terminal width
+//
+// On a wide monitor a terminal as wide as its pane makes for very long lines. With a maximum set (in columns; off by
+// default), fitTerm gives a terminal no more columns than that, and its console the same, so the agent wraps its
+// replies there. It's one setting for every terminal: open on its own, side by side, filling the area, or a tile.
+
+const MAX_COLS_CHOICES = [100, 120, 140, 160];
+const MAX_COLS_LIMITS = [MIN_PANE_COLS, 500];   // no narrower than a pane can be
+
+/** A maximum width as kept: a whole number of columns within the limits, or 0 for none. */
+function validMaxCols(v) {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) && n > 0 ? Math.max(MAX_COLS_LIMITS[0], Math.min(MAX_COLS_LIMITS[1], n)) : 0;
+}
+
+state.maxCols = validMaxCols(store.get('terminalMaxCols', 0));   // the most columns a terminal takes, 0 for no limit
+
+/** Sets the maximum (0: none) on every terminal now; keep: remembers it too. */
+function setMaxCols(cols, keep = true) {
+  state.maxCols = validMaxCols(cols);
+  if (keep) store.set('terminalMaxCols', state.maxCols);
+  refit();
+}
+
+/**
+ * Maximum terminal width: Off, a usual width or a number of your own. Each choice shows on the terminals at once;
+ * Cancel puts back what was there.
+ */
+function showMaxColsDialog() {
+  const before = state.maxCols;
+  const [least, most] = MAX_COLS_LIMITS;
+  const buttons = [0, ...MAX_COLS_CHOICES].map((n) => h('button', { class: 'seg-btn', 'data-cols': n, onclick: () => pick(n) }, n ? String(n) : 'Off'));
+  const own = h('input', { type: 'number', min: least, max: most, step: 1, placeholder: 'Off' });
+  /** What the box holds: 0 when empty, a width within the limits, or null while it's neither ("1" on the way to "120"). */
+  const typed = () => {
+    if (own.value.trim() === '') return 0;
+    const n = Number(own.value);
+    return Number.isInteger(n) && n >= least && n <= most ? n : null;
+  };
+  function pick(n, fill = true) {
+    setMaxCols(n, false);   // preview on every terminal
+    for (const b of buttons) b.classList.toggle('active', Number(b.dataset.cols) === state.maxCols);
+    if (fill) own.value = state.maxCols || '';
+  }
+  own.addEventListener('input', () => { const n = typed(); if (n !== null) pick(n, false); });
+  let saved = false;
+  const ok = () => { saved = true; setMaxCols(typed() ?? state.maxCols); closeModal(); };   // a number out of the limits: the last one tried on
+  own.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); ok(); } });
+  openModal('Maximum terminal width', [
+    h('div', { class: 'field' }, h('label', {}, 'Columns'), h('div', { class: 'seg' }, buttons)),
+    h('div', { class: 'field' }, h('label', {}, `Or a number of your own, ${least} to ${most}`), own),
+    h('div', { class: 'field help' }, 'A terminal with room for more keeps to this many columns, in the middle of its pane, so lines don’t stretch right across a wide monitor, and the agent wraps its replies to that width. Narrower terminals stay as they are.'),
+  ], [
+    h('button', { class: 'btn', onclick: closeModal }, 'Cancel'),
+    h('button', { class: 'btn primary', onclick: ok }, 'OK'),
+  ]);
+  // Cancel, Esc or a click outside: put back the width from before.
+  onModalClose = () => { if (!saved) setMaxCols(before, false); };
+  pick(before);
 }
 
 // ------------------------------------------------------------------ keyboard
@@ -11641,6 +11715,9 @@ function themeMenu(x, y) {
     { icon: h('span', { class: 'menu-dot', 'data-dots': shownDotStyle() }, h('span', { class: 'dot attention' })),   // the style in use, waiting for you
       label: shownDotStyle() === 'theme' ? `${themeLook().name}’s own` : DOT_STYLES.find((d) => d.id === dotStyle.id).name,
       kbd: 'Change…', action: showDotStyleDialog },
+    '-',
+    { header: 'Terminals' },
+    { label: state.maxCols ? `At most ${state.maxCols} columns wide` : 'As wide as their pane', kbd: 'Change…', action: showMaxColsDialog },
     '-',
     { header: 'Terminal text' },
     { label: `${state.termFont || termFontOwn()}, ${state.fontSize}${state.termLineHeight === 1 ? '' : `, line spacing ${state.termLineHeight.toFixed(1)}`}`,
