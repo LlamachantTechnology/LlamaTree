@@ -9,6 +9,7 @@ Click a session's tile, or its tab (in the list down the left, or across the top
 ![An expanded session with its Git Changes](images/session.png)
 
 - **Close a session** with the × on its tab, or middle-click the tab. After you confirm, the session is removed and its process stopped. The folder isn't touched.
+- **Quitting closes it too.** When an agent quits on its own (`/exit` or `/quit` in Claude, say), or you type `exit` in a plain shell (`cmd`, `pwsh`, `bash`, `zsh`…), its session closes as if you'd closed its tab, and a message says so. Its conversation is kept: resume it from **New session** › *Resume existing conversation*. **Undo** in the message brings the session back where it was for a few seconds, starting it again in the same conversation. A session closes only when its program ends cleanly (exit code 0): one that crashed, or one you stopped or restarted, stays, and so does any other command (a dev server, a script), with what it printed, ready to run again with <kbd>Enter</kbd>. Signing out or restarting the computer ends the programs too: sessions closed that way come back with LlamaTree. To keep sessions open when they quit, untick *Close a session when its agent or shell quits* in the version menu (top right).
 - **Reorder tabs** by dragging session, project or diff tabs, or right-click › *Move left/right*. Unknown stays last.
 
 ## Side by side
@@ -103,7 +104,7 @@ After a restart, the sessions come back, each in its own conversation. An agent 
 To have agent sessions start as soon as LlamaTree opens instead, choose when they start:
 
 - **When you first click on its terminal**: the default, as above.
-- **When LlamaTree opens, if its terminal was running when LlamaTree last closed**: brings back the sessions you were using, whether you stopped them by closing LlamaTree, signing out or restarting the computer. A session you stopped yourself, or whose Claude you quit (`/exit`), waits to be clicked on as usual.
+- **When LlamaTree opens, if its terminal was running when LlamaTree last closed**: brings back the sessions you were using, whether you stopped them by closing LlamaTree, signing out or restarting the computer. A session you stopped yourself, or whose Claude you quit (`/exit`) with quitting set to keep it open, waits to be clicked on as usual.
 - **When LlamaTree opens, always**.
 
 Set it for a whole project in **New project** or the project's *Edit project…* (**Its sessions start**), and every session in the project follows it. A session can have its own instead: set **Starts** when you add it in *New session*, or later in its ⋯ menu › *Rename / edit command…*. There, **Same as *project*** (the default) follows the project, and says what that is. A session with no project starts when you first click on it, unless it has its own setting. Changes take effect the next time LlamaTree opens. Sessions on a server start as that server's LlamaTree decides.

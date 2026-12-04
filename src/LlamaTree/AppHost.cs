@@ -615,9 +615,10 @@ internal sealed partial class AppHost
     private void ForgetPanels(string sessionId)
     {
         panelServer?.Forget(sessionId);
-        panelStore.KeepOwners(order);
-        relay.Policy.KeepSessions(order);
-        Driving.Policy.Keep(order, projects.Select(p => p.Id));
+        var kept = KeptIds;
+        panelStore.KeepOwners(kept);
+        relay.Policy.KeepSessions(kept);
+        Driving.Policy.Keep(kept, projects.Select(p => p.Id));
         Driving.Forget(sessionId);
         try { File.Delete(Path.Combine(PanelConfigFolder, $"mcp-{sessionId}.json")); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -815,27 +816,85 @@ internal sealed partial class AppHost
         }
     }
 
-    /// <summary>Removes a session here: its process ends, its panels go with it (its conversation stays, to resume).</summary>
-    private void RemoveSession(TerminalSession s)
+    /// <summary>
+    /// Removes a session here: its process ends, its panels go with it (its conversation stays, to resume).
+    /// <paramref name="quit"/>: the page closes it because its program quit on its own (/exit), which a session still
+    /// running can't have. It goes at once, but stays saved, with its panels, for <see cref="QuitGrace"/>: signing out
+    /// ends the sessions' programs too, perhaps before this app, and those must come back with it. Meanwhile Undo
+    /// (reopenSession) brings it back.
+    /// </summary>
+    private bool RemoveSession(TerminalSession s, bool quit = false)
     {
+        if (quit && s.IsRunning) return false;   // started again meanwhile
         CatchUpConversation(s);
+        var at = order.IndexOf(s.Id);
         s.Dispose();
         sessions.Remove(s.Id);
         order.Remove(s.Id);
         tails.Remove(s.Id);
         repaint.Remove(s.Id);
         RunningChanged?.Invoke();
+        if (quit)
+        {
+            var closed = quitClosed[s.Id] = new QuitClosed(s.Info, at);
+            _ = Task.Delay(QuitGrace).ContinueWith(_ => RunOnUi(() =>
+            {
+                if (quitClosed.GetValueOrDefault(s.Id) != closed) return;   // brought back meanwhile
+                quitClosed.Remove(s.Id);
+                SaveSessions();
+                ForgetPanels(s.Id);
+            }), TaskScheduler.Default);
+        }
+        else
+        {
+            SaveSessions();
+            ForgetPanels(s.Id);
+        }
+        Post(SessionList());
+        return true;
+    }
+
+    /// <summary>A session closed because its program quit, until <see cref="QuitGrace"/> has passed: where it was in the list.</summary>
+    private sealed record QuitClosed(SessionInfo Info, int At);
+
+    private readonly Dictionary<string, QuitClosed> quitClosed = [];
+
+    /// <summary>How long a session closed because its program quit stays saved (and can be brought back): see RemoveSession.</summary>
+    internal static readonly TimeSpan QuitGrace = TimeSpan.FromSeconds(10);
+
+    /// <summary>The sessions whose settings and panels are kept: those here, and those just closed because their program quit.</summary>
+    private HashSet<string> KeptIds => [.. order, .. quitClosed.Keys];
+
+    /// <summary>Brings back a session closed because its program quit, where it was, while it still can be (Undo).</summary>
+    private void ReopenSession(string id)
+    {
+        if (!quitClosed.Remove(id, out var closed))
+            throw new InvalidOperationException("It can't be brought back now. Resume its conversation from New session.");
+        AddSessionRuntime(closed.Info);
+        order.Remove(id);
+        order.Insert(Math.Clamp(closed.At, 0, order.Count), id);
         SaveSessions();
-        ForgetPanels(s.Id);
         Post(SessionList());
     }
 
-    private void SaveSessions() => SessionStore.Save(order.Select(id => sessions.TryGetValue(id, out var s) ? s.Info : serverSessions[id].Info));
+    private void SaveSessions() => SessionStore.Save(WithClosed(
+        order.Select(id => sessions.TryGetValue(id, out var s) ? s.Info : serverSessions[id].Info).ToList(),
+        quitClosed.Values.Select(c => (c.Info, c.At))));
+
+    /// <summary>
+    /// The sessions to save: <paramref name="kept"/>, with the ones just closed because their program quit put back where
+    /// they were (see RemoveSession).
+    /// </summary>
+    internal static List<T> WithClosed<T>(List<T> kept, IEnumerable<(T Item, int At)> closed)
+    {
+        foreach (var (item, at) in closed.OrderBy(c => c.At)) kept.Insert(Math.Clamp(at, 0, kept.Count), item);
+        return kept;
+    }
 
     private object SessionList()
     {
         relay.SetPeers(RelayPeers());   // the list goes out whenever sessions or projects change
-        grants.Keep(order.ToHashSet(), projects.Select(p => p.Id).ToHashSet());
+        grants.Keep(KeptIds, projects.Select(p => p.Id).ToHashSet());
         return SessionListMessage();
     }
 
@@ -1193,7 +1252,9 @@ internal sealed partial class AppHost
                 return null;
             }
             case "removeSession":
-                RemoveSession(Get(msg));
+                return RemoveSession(Get(msg), Bool(msg, "quit"));
+            case "reopenSession":
+                ReopenSession(Str(msg, "id"));
                 return null;
             case "panels.scope":
                 panelStore.SetScope(Str(msg, "owner"), Str(msg, "id"), Str(msg, "scope"));
