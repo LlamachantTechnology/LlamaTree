@@ -169,14 +169,19 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             case "start_session":
             {
                 var conversation = Arg("conversation");
-                var (id, dir, name, restarted) = await c.StartAsync(session, Arg("name") ?? "", Arg("prompt") ?? "", Arg("directory"), Arg("branch"), conversation, cancel);
+                var (id, dir, name, restarted, borrowed) = await c.StartAsync(session, Arg("name") ?? "", Arg("prompt") ?? "", Arg("directory"), Arg("branch"), conversation, cancel);
                 var after = "stop_session when its work is done, or close_session to remove it once you have what you need.";
                 if (restarted)
-                    return $"Conversation {conversation!.Trim()} was held by the stopped session \"{name}\" (id {id}) in {dir}, so that session was started again rather than a new one (it keeps its name and its own command), and it is now this session's to drive. " +
+                    return $"Conversation {conversation!.Trim()} was held by the stopped session \"{name}\" (id {id}) in {dir}, so that session was started again rather than a new one (it keeps its name and its own command), " +
+                           (borrowed
+                               ? "and it is this session's to drive only while it runs: it isn't one this session started, so once it stops (stop_session, or its agent exits) it goes back to how it was and this session can't drive it any more. "
+                               : "and it is this session's to drive again. ") +
                            (string.IsNullOrWhiteSpace(Arg("prompt"))
                                ? "Give it a prompt with send_prompt once it's up, or leave it for the person; "
                                : "The prompt is sent once it has reopened the conversation. Call wait_for_session to wait for it to finish, then get_session or send_prompt; ") +
-                           "stop_session when its work is done (it was the person's tab or an earlier helper: prefer that to close_session, which removes it).";
+                           (borrowed
+                               ? "stop_session when its work is done, which gives it back (close_session does the same for a borrowed session: it stops it and never removes it)."
+                               : "stop_session when its work is done (it's an earlier helper of this session's: prefer that to close_session, which removes it).");
                 if (string.IsNullOrWhiteSpace(conversation))
                     return $"Started session \"{name}\" (id {id}) in {dir}, on its first prompt. " +
                            "Call wait_for_session to wait for it to finish, then get_session or send_prompt; " + after;
@@ -206,11 +211,13 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                 c.Interrupt(session, Target());
                 return "Pressed Esc: it has stopped what it was doing and waits for a prompt.";
             case "stop_session":
-                c.Stop(session, Target());
-                return "Stopped. The session stays in LlamaTree, stopped, for the person to look at or remove; close_session removes it.";
+                return c.Stop(session, Target())
+                    ? "Stopped, and given back: it was borrowed (not a session this one started), so it's as it was before and no longer this session's to drive. It stays in LlamaTree, stopped."
+                    : "Stopped. The session stays in LlamaTree, stopped, for the person to look at or remove; close_session removes it.";
             case "close_session":
-                c.Close(session, Target());
-                return "Closed: the session is stopped and gone from LlamaTree. Its conversation is kept, and a worktree made for it is left for the person.";
+                return c.Close(session, Target())
+                    ? "Closed: the session is stopped and gone from LlamaTree. Its conversation is kept, and a worktree made for it is left for the person."
+                    : "Stopped and given back, not removed: it was borrowed (not a session this one started), so it stays in LlamaTree as it was before, and is no longer this session's to drive.";
             default:
                 return null;
         }
@@ -228,7 +235,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                 Relay.SessionControl.Asking => "waiting for an answer to a permission prompt",
                 Relay.SessionControl.Exited => "not running",
                 _ => "idle",
-            }));
+            } + (m.Session.Borrowed ? " (borrowed: this session's to drive only until it stops, and not removed by close_session)" : "")));
     }
 
     // ---- messages between sessions (see RelayHub)
@@ -499,7 +506,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
     private const string ControlToolsJson = """
           {
             "name": "start_session",
-            "description": "Starts a new session in LlamaTree: another agent like this one (same agent and options), working on its own, which this session can then drive with send_prompt, get_session, wait_for_session, answer_prompt, interrupt_session, stop_session and close_session. Use it to hand off a separate piece of work to run in parallel, or (with conversation) to reopen a saved conversation of this agent's in a new tab; if a stopped session already holds that conversation, that session is started again instead and becomes this session's to drive. The person may be asked first (the call then waits up to 110 seconds for their answer). Limits: 20 running sessions started by one session, 50 in all.",
+            "description": "Starts a new session in LlamaTree: another agent like this one (same agent and options), working on its own, which this session can then drive with send_prompt, get_session, wait_for_session, answer_prompt, interrupt_session, stop_session and close_session. Use it to hand off a separate piece of work to run in parallel, or (with conversation) to reopen a saved conversation of this agent's in a new tab; if a stopped session already holds that conversation, that session is started again instead for this session to drive (one this session didn't start itself, such as the person's own tab, only until it stops: then it goes back to how it was). The person may be asked first (the call then waits up to 110 seconds for their answer). Limits: 20 running sessions started by one session, 50 in all.",
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -564,7 +571,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
           },
           {
             "name": "close_session",
-            "description": "Closes a session this session started, once its work is done and you have what you need from it: stops it if it's running and removes it from LlamaTree, so finished helpers don't pile up. Its conversation is kept (the person can resume it), and a worktree made for it is left in place. Prefer stop_session when the person may want to look at what it did.",
+            "description": "Closes a session this session started, once its work is done and you have what you need from it: stops it if it's running and removes it from LlamaTree, so finished helpers don't pile up. Its conversation is kept (the person can resume it), and a worktree made for it is left in place. Prefer stop_session when the person may want to look at what it did. A borrowed session (one start_session started again that this session didn't start in the first place) is only stopped and given back, never removed.",
             "inputSchema": { "type": "object", "properties": { "session": { "type": "string", "description": "Its name or id." } }, "required": ["session"] }
           }
         """;

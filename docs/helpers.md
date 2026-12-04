@@ -21,9 +21,9 @@ Through LlamaTree's built-in MCP server, the same one that shows [panels and mes
 | `answer_prompt` | Approves (this once) or declines a permission prompt the helper is waiting on. |
 | `interrupt_session` | Presses Esc in it. |
 | `stop_session` | Ends its agent, leaving the session for you to look at. |
-| `close_session` | Stops it and removes it from LlamaTree. Its conversation is kept to resume, and a worktree made for it stays. |
+| `close_session` | Stops it and removes it from LlamaTree. Its conversation is kept to resume, and a worktree made for it stays. A borrowed session (below) is only stopped. |
 
-Agents only ever drive sessions they started themselves, never yours.
+Agents only ever drive sessions they started themselves, never yours; except one of yours an agent restarts to resume its conversation, which it borrows until it stops (below).
 
 ### Resuming a conversation
 
@@ -31,7 +31,7 @@ Ask an agent to reopen an earlier conversation in a new tab and it calls `start_
 
 The conversation must be one the same agent saved (a Claude session resumes Claude conversations), had in a folder a helper may use (below), and not open in a running session: then the agent is told which session has it.
 
-If a **stopped** session already holds the conversation, no second session is made: LlamaTree starts that session again, in its conversation, and sends the prompt once it's up. It keeps its name, folder and command, and from then on it's the asking agent's helper, as if it had started it: the agent can prompt, stop and close it, and it's held to its folder like any helper. You're asked as for any start, and the dialog says it restarts the existing session and what it runs; when that session's options differ from the asking agent's, you're asked even if a rule allows starting sessions. A stopped session is left alone, and the agent told so, when another session that's still open started it, or when it's the session that started the asking agent.
+If a **stopped** session already holds the conversation, no second session is made: LlamaTree starts that session again, in its conversation, and sends the prompt once it's up. It keeps its name, folder and command. A session the asking agent started itself is its helper again, as before. Any other, such as a tab you made, is only **borrowed**: while it runs the agent can prompt it, answer its prompts and stop it, it's listed under the agent's session, and it's held to its folder like any helper. Once it stops (the agent stops it, its agent exits, you stop or restart it, or LlamaTree restarts) it's as it was before: yours, in its place in the list, with no hold on its folder, and the agent can't drive it any more. `close_session` on a borrowed session stops it and gives it back; it's never removed. You're asked as for any start, and the dialog says it restarts the existing session and what it runs; when that session's options differ from the asking agent's, you're asked even if a rule allows starting sessions. A stopped session is left alone, and the agent told so, when another session that's still open started it, or when it's the session that started the asking agent.
 
 ## You decide
 

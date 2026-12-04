@@ -1813,6 +1813,7 @@ function syncSessions(list, projects) {
     // Running already: it ran on in the session host while no window was open (its output follows as a replay).
     if (info.running && !s.running) s.started = true;
     s.startedBy = info.startedBy || null;   // the session whose agent started this one (start_session)
+    s.borrowed = !!info.borrowed;   // startedBy only started it again, and drives it until it stops: then it's as it was
     // A server's list is its word on what runs there. Its sessions can end without an "exited" reaching here: its
     // LlamaTree restarting on a new version stops them as the connection closes, and so does the server restarting.
     // Taken as exited, the terminal says so, and Enter starts it again there, rather than typing into nothing.
@@ -2506,7 +2507,7 @@ function compactNow(s) {
 
 function sessionTabTitle(s) {
   const by = s.startedBy && state.byId.get(s.startedBy);
-  return [s.directory, s.git?.branch && `Branch: ${s.git.branch}`, by && `Started by “${by.name}”`, s.server && serverTitle(serverOf(s)), statusText(s), conversationLine(s), contextLine(s), 'Click again to go back to all sessions · middle-click to close'].filter(Boolean).join('\n');
+  return [s.directory, s.git?.branch && `Branch: ${s.git.branch}`, by && (s.borrowed ? `Borrowed by “${by.name}” until it stops` : `Started by “${by.name}”`), s.server && serverTitle(serverOf(s)), statusText(s), conversationLine(s), contextLine(s), 'Click again to go back to all sessions · middle-click to close'].filter(Boolean).join('\n');
 }
 
 /**
@@ -13087,7 +13088,9 @@ function startedByMark(s) {
   if (!s.startedBy) return null;
   const by = state.byId.get(s.startedBy);
   return h('button', {
-    class: 'chip started-by', title: by ? `Started by “${by.name}”, whose agent can send it prompts, answer its prompts and stop it: show “${by.name}”` : 'Started by a session since removed',
+    class: 'chip started-by', title: !by ? 'Started by a session since removed'
+      : s.borrowed ? `Borrowed by “${by.name}”, which started it again: its agent can send it prompts, answer its prompts and stop it until it stops, and then it’s as it was before. Show “${by.name}”`
+      : `Started by “${by.name}”, whose agent can send it prompts, answer its prompts and stop it: show “${by.name}”`,
     onclick: () => by && (state.expandedId ? expand(by.id) : showGit(by.id)),
   }, iconEl('agent'), by ? by.name : 'removed session');
 }
@@ -13128,9 +13131,13 @@ function showSpawnAsk() {
   // The conversation is held by a stopped session: that one is started again (with its own command), not a new one.
   const held = r.restarts ? state.byId.get(r.restarts) : null;
   const restarts = !!r.restarts;
+  // One it didn't start itself (a tab of yours, say) is only borrowed: its to drive until it stops.
+  const borrows = restarts && held?.startedBy !== a.id;
   openModal(restarts ? `Let “${a.name}” restart “${r.name}”?` : `Let “${a.name}” start a session?`, h('div', {},
     h('p', {}, restarts
-      ? `${agent} in “${a.name}” wants to resume a saved conversation. The stopped session “${r.name}” holds that conversation, so it restarts that existing session instead of starting a new one, and can then send prompts to it, stop it and close it, as if it had started it. It waits for your answer.`
+      ? `${agent} in “${a.name}” wants to resume a saved conversation. The stopped session “${r.name}” holds that conversation, so it restarts that existing session instead of starting a new one, ${borrows
+          ? 'and can send prompts to it and stop it while it runs. Once it stops, it’s as it was before: it isn’t that agent’s to drive or remove.'
+          : 'and can then send prompts to it, stop it and close it, as it could before: it started it.'} It waits for your answer.`
       : resumes
       ? `${agent} in “${a.name}” wants to resume a saved conversation in a new session, which it can then send prompts to and stop. It waits for your answer.`
       : `${agent} in “${a.name}” wants to start a new session, which it can then send prompts to and stop. It waits for your answer.`),
