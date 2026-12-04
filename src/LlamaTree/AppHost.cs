@@ -216,7 +216,8 @@ internal sealed partial class AppHost
         try
         {
             // Off the window's thread: finding each session's processes reads the process table (on macOS, runs ps).
-            var live = await Task.Run(() => running.Select(r => (r.Session, Id: r.Session.Agent?.LiveConversation(r.Session, r.Session.ProcessIds(), r.Others))).ToList());
+            // Each session on its own: one agent's files it can't make sense of mustn't stop the others being followed.
+            var live = await Task.Run(() => running.Select(r => (r.Session, Id: Safely(() => r.Session.Agent?.LiveConversation(r.Session, r.Session.ProcessIds(), r.Others)))).ToList());
             var changed = false;
             // Two sessions started together in one folder could both see the same new conversation (Codex's are told
             // apart only by folder and time): the first takes it.
@@ -225,7 +226,7 @@ internal sealed partial class AppHost
                 if (id != null && seen.Add(id)) changed |= AdoptConversation(s, id);
             // A name given in the agent (Claude's /rename) becomes the session's. Read after the conversations are
             // caught up, so a session moved to another (/resume) takes that one's name.
-            var named = await Task.Run(() => running.Select(r => (r.Session, Name: AgentName(r.Session))).ToList());
+            var named = await Task.Run(() => running.Select(r => (r.Session, Name: Safely(() => AgentName(r.Session)))).ToList());
             foreach (var (s, name) in named) changed |= TakeAgentName(s, name);
             if (changed) { SaveSessions(); Post(SessionList()); }
         }
@@ -234,6 +235,24 @@ internal sealed partial class AppHost
             following = false;
         }
     }
+
+    /// <summary>
+    /// What reading one session's agent files gave, or null when that failed: a file it can't make sense of is logged
+    /// and that session is skipped this round, instead of ending the round for every session.
+    /// </summary>
+    private static string? Safely(Func<string?> read)
+    {
+        try { return read(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Once for each failure, not every round while the file stays as it is.
+            var what = "Following a session's conversation failed: " + AppLog.Describe(ex);
+            if (Interlocked.Exchange(ref lastFollowError, what) != what) AppLog.Error(what);
+            return null;
+        }
+    }
+
+    private static string? lastFollowError;
 
     /// <summary>Makes <paramref name="live"/> the session's conversation (dropping --continue, which it no longer needs).</summary>
     private bool AdoptConversation(TerminalSession s, string? live)

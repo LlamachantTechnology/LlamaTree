@@ -76,6 +76,22 @@ public sealed class AntigravityConversationTests : IDisposable
     }
 
     [Fact]
+    public void History_lines_of_another_shape_are_skipped_not_thrown()
+    {
+        // A timestamp that isn't a number, or a line that isn't an object, threw and stopped following every agent's conversation.
+        var start = DateTime.Parse("2026-11-14T20:00:00Z").ToUniversalTime();
+        Transcript(A, Prompt("again", "2026-11-14T20:05:00Z"));
+        File.WriteAllLines(Path.Combine(home.Path, "history.jsonl"),
+        [
+            JsonSerializer.Serialize(new { display = "odd", timestamp = "soon", workspace = work }),
+            "[1, 2]",
+            "\"text\"",
+            JsonSerializer.Serialize(new { display = "again", timestamp = Ms("2026-11-14T20:05:00Z"), workspace = work }),
+        ]);
+        Assert.Equal(A, LatestInFolder.Pick(AntigravityConversations.RecentActivity, work, start, new HashSet<string>()));
+    }
+
+    [Fact]
     public void The_rail_shows_prompts_answers_and_tools()
     {
         Transcript(A, Prompt("install it", "2026-11-14T20:17:19Z"), Answer(null, "run_command", "irm x | iex", "2026-11-14T20:17:20Z"),
@@ -151,6 +167,22 @@ public sealed class GrokConversationTests : IDisposable
         }));
         Assert.Equal(B, GrokConversations.ForProcesses([99, 100]));
         Assert.Null(GrokConversations.ForProcesses([300]));
+    }
+
+    [Fact]
+    public void Entries_of_another_shape_are_skipped_not_thrown()
+    {
+        // A pid that isn't a whole number, or an entry that isn't an object, threw and stopped following every agent's conversation.
+        File.WriteAllText(Path.Combine(home.Path, "active_sessions.json"),
+            "[1, \"x\", {\"session_id\": \"" + A + "\", \"pid\": \"100\"}, {\"session_id\": \"" + A + "\", \"pid\": 1e40}," +
+            " {\"session_id\": \"" + B + "\", \"pid\": 100, \"opened_at\": \"2026-11-14T20:25:00Z\"}]");
+        Assert.Equal(B, GrokConversations.ForProcesses([100]));
+        // prompt_context.json that isn't an object, and updates with a timestamp that isn't a number.
+        var folder = Session(A, work, "Fix login", "2026-11-14T20:30:00Z", false, Chunk("user_message_chunk", "fix login"),
+            "[]", "{\"timestamp\": \"now\", \"sessionUpdate\": \"agent_message_chunk\", \"content\": {\"type\": \"text\", \"text\": \"ok\"}}");
+        File.WriteAllText(Path.Combine(folder, "prompt_context.json"), "[true]");
+        Assert.Single(GrokConversations.List(work, 10));
+        Assert.NotNull(GrokConversations.Read(A));
     }
 
     [Fact]
