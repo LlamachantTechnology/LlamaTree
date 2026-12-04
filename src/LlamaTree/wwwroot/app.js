@@ -364,9 +364,12 @@ const state = {
 
 // ------------------------------------------------------------------ projects: which sessions are visible
 
-/** The "Unknown" group: sessions with no project, shown and hidden like a project of their own. */
+/**
+ * The "No project" group: sessions with no project, shown and hidden like a project of their own. Its id is kept from
+ * when it was called Unknown, as stored hidden and unpinned projects name it.
+ */
 const UNKNOWN = '__unknown__';
-const UNKNOWN_NAME = 'Unknown';
+const UNKNOWN_NAME = 'No project';
 
 const projectIndex = (s) => {
   const i = state.projects.findIndex((p) => p.id === s.project);
@@ -529,7 +532,7 @@ function applyProjectFilter(instant = false) {
   $('#empty').hidden = shown.length > 0;
   $('#empty .empty-title').textContent = anySessions ? 'No sessions in the selected projects' : 'No sessions yet';
   $('#empty .empty-sub').textContent = anySessions
-    ? `${tabbedProjects() ? 'Pick' : 'Tick'} a project ${state.navLayout === 'top' ? 'above' : 'on the left'} (Unknown holds sessions with no project), or choose All.`
+    ? `${tabbedProjects() ? 'Pick' : 'Tick'} a project ${state.navLayout === 'top' ? 'above' : 'on the left'} (${UNKNOWN_NAME} holds sessions with no project), or choose All.`
     : 'Add a session for each worktree you want Claude to work in.';
   renderWelcome(!anySessions);
   layout(instant);
@@ -606,7 +609,7 @@ function onlyShownProject() {
 function projectTabRow(groups) {
   const unpinned = groups.filter((g) => !isPinned(g.id));
   return [
-    h('button', { class: 'project-all' + (allProjectsShown() ? ' active' : ''), title: 'Show every project, Unknown included', onclick: showAllProjects }, 'All'),
+    h('button', { class: 'project-all' + (allProjectsShown() ? ' active' : ''), title: `Show every project, ${UNKNOWN_NAME} included`, onclick: showAllProjects }, 'All'),
     ...groups.filter((g) => isPinned(g.id) || (!state.hiddenProjects.has(g.id) && !allProjectsShown())).map((g) => projectTabbed(g)),
     unpinned.length ? projectMoreButton(unpinned) : null,
   ];
@@ -760,8 +763,8 @@ function projectAllButtons(groups) {
   const allShown = groups.every((g) => !state.hiddenProjects.has(g.id));
   const noneShown = groups.every((g) => state.hiddenProjects.has(g.id));
   return [
-    h('button', { class: 'project-all' + (allShown ? ' active' : ''), title: 'Show every project, Unknown included', onclick: showAllProjects }, 'All'),
-    h('button', { class: 'project-all' + (noneShown ? ' active' : ''), title: 'Hide every project, Unknown included', onclick: hideAllProjects }, 'None'),
+    h('button', { class: 'project-all' + (allShown ? ' active' : ''), title: `Show every project, ${UNKNOWN_NAME} included`, onclick: showAllProjects }, 'All'),
+    h('button', { class: 'project-all' + (noneShown ? ' active' : ''), title: `Hide every project, ${UNKNOWN_NAME} included`, onclick: hideAllProjects }, 'None'),
   ];
 }
 
@@ -829,7 +832,7 @@ function renderNav() {
 }
 
 function projectMenu(p, x, y) {
-  if (p.unknown) {   // a group, not a project: nothing to rename, move or delete
+  if (p.unknown) {   // a group, not a project: nothing to move or delete, but it can become one
     showMenu(x, y, [
       ...projectNewSessionItems(UNKNOWN),
       ...stopProjectItems(UNKNOWN),
@@ -839,6 +842,8 @@ function projectMenu(p, x, y) {
       { label: 'Show only sessions with no project', action: () => showOnlyProject(UNKNOWN) },
       { label: state.hiddenProjects.has(UNKNOWN) ? 'Show alongside the others' : 'Hide', action: () => toggleProject(UNKNOWN) },
       ...pinMenuItems(UNKNOWN),
+      '-',
+      { label: 'Make a project of these sessions…', action: showMakeProjectDialog },
       ...pluginMenuItems('project', { project: null }, NO_PROJECT),
     ]);
     return;
@@ -927,6 +932,21 @@ function showNewProjectDialog() {
     await request('projects.add', { name, color, startWithApp });
     if (!state.sessions.length) return;
     toast(`Project "${name}" created. Put sessions in it with right-click → Move to project…, or pick it when adding a session.`);
+  });
+}
+
+/**
+ * No project's sessions put in a new project, named for their folder when they share one. It takes the group's
+ * place: hidden or unpinned if the group was.
+ */
+function showMakeProjectDialog() {
+  const members = groupMembers(UNKNOWN);
+  const folders = [...new Set(members.map((s) => leafName(s.directory)))];
+  projectDialog('Make a project', { name: folders.length === 1 ? folders[0] : '', color: null }, 'Create', async (name, color, startWithApp) => {
+    const id = await request('projects.add', { name, color, startWithApp, sessions: members.map((s) => s.id) });
+    if (state.hiddenProjects.has(UNKNOWN)) { state.hiddenProjects.add(id); saveHiddenProjects(); }
+    if (state.unpinnedProjects.has(UNKNOWN)) { state.unpinnedProjects.add(id); saveUnpinnedProjects(); }
+    applyProjectFilter();
   });
 }
 
@@ -4114,7 +4134,7 @@ function field(label, input, help) {
 function projectField(selectedId) {
   const NEW = '__new__';
   const select = h('select', {},
-    h('option', { value: '' }, `No project (shown under ${UNKNOWN_NAME})`),
+    h('option', { value: '' }, 'No project'),
     state.projects.map((p) => h('option', { value: p.id, selected: p.id === selectedId }, p.name)),
     h('option', { value: NEW }, 'New project…'));
   const newName = h('input', { placeholder: 'Project name', spellcheck: 'false', hidden: true, maxlength: '60' });
@@ -4521,7 +4541,7 @@ function buildWelcomeProject() {
   const byName = (name) => state.projects.find((p) => p.name.toLowerCase() === name.toLowerCase());
   const describe = () => {
     const name = input.value.trim();
-    note.textContent = !name ? `No project: the sessions show under ${UNKNOWN_NAME}.`
+    note.textContent = !name ? 'No project: the sessions go under No project (right-click it later to make a project of them).'
       : byName(name) ? `Adds the sessions to ${byName(name).name}.`
       : `Makes a new project, "${name}", for the sessions.`;
   };
@@ -4532,7 +4552,7 @@ function buildWelcomeProject() {
     const folders = [...new Set(welcome.conversations.filter((c) => welcome.picked.has(c.sessionId)).map((c) => leafName(c.cwd)))]
       .filter((f) => !byName(f));
     showMenu(r.left, r.bottom + 2, [
-      { label: `No project (shown under ${UNKNOWN_NAME})`, checked: !current, action: () => choose('') },
+      { label: 'No project', checked: !current, action: () => choose('') },
       state.projects.length && '-',
       ...state.projects.map((p) => ({ label: p.name, checked: p.name.toLowerCase() === current, action: () => choose(p.name) })),
       folders.length && '-',

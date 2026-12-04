@@ -9,7 +9,7 @@ Click a session's tile, or its tab (in the list down the left, or across the top
 ![An expanded session with its Git Changes](images/session.png)
 
 - **Close a session** with the × on its tab, or middle-click the tab. After you confirm, the session is removed and its process stopped. The folder isn't touched.
-- **Reorder tabs** by dragging session, project or diff tabs, or right-click › *Move left/right*. Unknown stays last.
+- **Reorder tabs** by dragging session, project or diff tabs, or right-click › *Move left/right*. No project stays last.
 - **Each session keeps its number.** A new session takes the lowest of <kbd>Ctrl</kbd>+<kbd>1</kbd>…<kbd>9</kbd> that's free, shown on its tab, and keeps it until it's closed: closing, reordering, pinning or hiding other sessions never moves it, and a closed session's number goes to the next new one. <kbd>Ctrl</kbd>+number opens that session wherever it is, showing its project if it was hidden. Right-click a session › *Shortcut ▸* to give it another number (the session that had it gets this one's in exchange) or *None*. Past nine sessions, a new one has none until you give it one. Sessions from before LlamaTree had this keep the numbers they had.
 - **Pin a session** you come back to all day: right-click › *Pin to the start of this project*. Pinned sessions come first in their project's group, with a small pin on the tab, and stay pinned when LlamaTree restarts. Right-click › *Unpin* puts it back among the others. Dragging does both too: drop a tab among the pinned ones to pin it there, or drag a pinned tab in among the others to unpin it.
 
@@ -64,7 +64,7 @@ With your OS's animation effects turned off, the dots stay still, and in every s
 
 A new Claude session's command is just `claude` (plus any options you add). LlamaTree gives it a conversation id of its own and starts it with `--session-id <id>`, then with `--resume <id>` once something is saved, so restarting the app or the session always reopens the same conversation, even with several sessions in one folder.
 
-- When you `/clear` or `/resume` inside Claude, LlamaTree follows it to the new conversation once Claude has saved it.
+- When you `/clear` or `/resume` inside Claude, LlamaTree follows it to the new conversation once Claude has saved it. A `claude -p` run from inside the session (by a hook or script, say) is never taken for it, even when it saves a conversation in the same folder.
 - Hover a session's tab, or the name on its tile, for its conversation's title, when it started and when it was last used (or that it's a new one, with nothing in it yet). *Edit session* shows the id.
 - Commands with their own `--resume`, `--session-id` or `--fork-session` are left alone.
 - **Older sessions:** a session made with `claude --continue` (the previous default) starts on the folder's latest conversation once, then keeps that one. A plain `claude` session saved before 1.1.0 never told the app which conversation it was in, so it gets a new one of its own, and the app says once which sessions those are; *Resume a different conversation…* takes one back to an earlier conversation.
@@ -143,7 +143,7 @@ The numbers come from each agent's own files, as the conversation rail's do.
 
 ## Projects
 
-Projects group sessions, for example one product across its worktrees. Tick projects on and off in the Projects row; **All** and **None** do what they say, and <kbd>Ctrl</kbd>+click (or right-click › *Show only this project*) shows only one. Sessions with no project are grouped under **Unknown**, which you tick and untick like a project; it's there only while it has sessions. Each session's tab and tile carry a tag in its project's colour, so two sessions with the same name in different projects can be told apart. Hidden sessions keep running, and each project's tab counts its sessions waiting for you, so a hidden project still gets noticed.
+Projects group sessions, for example one product across its worktrees. Tick projects on and off in the Projects row; **All** and **None** do what they say, and <kbd>Ctrl</kbd>+click (or right-click › *Show only this project*) shows only one. Sessions with no project are grouped under **No project**, which you tick and untick like a project; it's there only while it has sessions. Right-click it › *Make a project of these sessions…* to put them all in a new project (named for their folder when they share one). Each session's tab and tile carry a tag in its project's colour, so two sessions with the same name in different projects can be told apart. Hidden sessions keep running, and each project's tab counts its sessions waiting for you, so a hidden project still gets noticed.
 
 ![Sessions grouped by project, with Git Changes for the selected worktree](images/overview.png)
 
