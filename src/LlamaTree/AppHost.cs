@@ -261,7 +261,27 @@ internal sealed partial class AppHost
         logVersion = Driving.LogVersion,
     };
 
-    private static object SpawnAsk(SpawnRequest r) => new { id = r.Id, from = r.From, name = r.Name, directory = r.Directory, branch = r.Branch, prompt = r.Prompt };
+    private static object SpawnAsk(SpawnRequest r) => new
+    {
+        id = r.Id, from = r.From, name = r.Name, directory = r.Directory, branch = r.Branch, prompt = r.Prompt,
+        conversation = r.Conversation, conversationTitle = r.ConversationTitle,
+    };
+
+    /// <summary>What a server says it does (see SessionHost's welcome): resume a conversation in a session added there (findConversation, addSessions' resumePrompt).</summary>
+    internal const string ResumeStart = "resume-start";
+
+    /// <summary>
+    /// The saved conversation <paramref name="id"/> of whichever agent has it (any folder; <paramref name="directory"/>
+    /// is where to look first), for start_session to resume; null when none has.
+    /// </summary>
+    internal static FoundConversation? FindConversation(string id, string directory)
+    {
+        if (!TerminalSession.IsConversationId(id)) return null;
+        foreach (var agent in Agents.All)
+            if (agent.FindConversation(id, directory) is { } c)
+                return new FoundConversation(c.SessionId, agent.Id, c.Cwd, c.Title);
+        return null;
+    }
 
     /// <summary>
     /// The app's sessions as <see cref="SessionControl"/> sees and changes them, here and on servers. It calls from the
@@ -287,15 +307,17 @@ internal sealed partial class AppHost
         private Task<T> OnUiAsync<T>(Func<Task<T>> f) => OnUi(f);
 
         public IReadOnlyList<ControlSession> Sessions() => OnUi(() => app.order.Select(id => app.sessions.TryGetValue(id, out var s)
-            ? new ControlSession(s.Id, s.Info.Name.Length > 0 ? s.Info.Name : s.Id, s.Info.Directory, s.Info.Project, s.Info.StartedBy, s.Agent != null, s.IsRunning, null)
+            ? new ControlSession(s.Id, s.Info.Name.Length > 0 ? s.Info.Name : s.Id, s.Info.Directory, s.Info.Project, s.Info.StartedBy, s.Agent != null, s.IsRunning, null,
+                s.Agent?.Id, s.Info.Conversation)
             : app.serverSessions[id] is var x
-                ? new ControlSession(x.Info.Id, x.Info.Name.Length > 0 ? x.Info.Name : x.Info.Id, x.Info.Directory, x.Info.Project, x.Info.StartedBy, Agents.For(x.Info.Command) != null, x.Running, x.Info.Server)
+                ? new ControlSession(x.Info.Id, x.Info.Name.Length > 0 ? x.Info.Name : x.Info.Id, x.Info.Directory, x.Info.Project, x.Info.StartedBy, Agents.For(x.Info.Command) != null, x.Running, x.Info.Server,
+                    Agents.For(x.Info.Command)?.Id, x.Info.Conversation)
                 : null!).ToList());
 
         /// <summary>The starter's own agent and options, never a command of the agent's choosing, in a conversation of its own.</summary>
         private static string CommandLike(string command) => TerminalSession.StripContinue(TerminalSession.TakeConversation(command).Command);
 
-        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within) => OnUiAsync(async () =>
+        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null) => OnUiAsync(async () =>
         {
             if (app.serverSessions.TryGetValue(parent, out var sp))
             {
@@ -312,7 +334,11 @@ internal sealed partial class AppHost
                 try
                 {
                     await c.WhenSettledAsync(TimeSpan.FromSeconds(30));
-                    made = await c.RequestAsync(new { type = "addSessions", sessions = new[] { new { directory, name, command = CommandLike(sp.Info.Command), prompt, within } } });
+                    if (conversation != null && c.IsOnline && !c.Supports(ResumeStart)) throw TooOldToResume(c);
+                    // Resuming, the prompt is typed once the conversation has reopened (a "prompt" starts a new one).
+                    made = await c.RequestAsync(conversation == null
+                        ? new { type = "addSessions", sessions = new object[] { new { directory, name, command = CommandLike(sp.Info.Command), prompt, within } } }
+                        : new { type = "addSessions", sessions = new object[] { new { directory, name, command = CommandLike(sp.Info.Command), conversation, resumePrompt = prompt, within } } });
                 }
                 catch (InvalidOperationException ex) { throw new ControlException(ex.Message); }
                 finally { app.addingTo.Remove(c.Target); }
@@ -338,14 +364,44 @@ internal sealed partial class AppHost
                 Name = name, Directory = confined.Folder, Command = CommandLike(p.Info.Command), Project = p.Info.Project, StartedBy = parent,
                 Within = confined.Root,
             };
-            if (TerminalSession.NeedsOwnConversation(info)) info.Conversation = Guid.NewGuid().ToString();
+            if (conversation != null)
+            {
+                // Reopens the conversation (as one picked in the resume picker); a prompt is typed once its agent is up.
+                if (!TerminalSession.CanTrackConversation(info.Command)) throw new ControlException("This session's agent can't resume a conversation from LlamaTree.");
+                info.Conversation = conversation;
+            }
+            else if (TerminalSession.NeedsOwnConversation(info)) info.Conversation = Guid.NewGuid().ToString();
             var session = app.AddSessionRuntime(info);
-            session.FirstPromptOnce = prompt;
+            if (conversation == null) session.FirstPromptOnce = prompt;
+            else if (prompt.Length > 0) session.ResumePrompt = prompt;
             app.SaveSessions();
             app.Post(app.SessionList());
             app.Post(new { type = "control.start", id = info.Id });   // the page starts it, at its tile's size
             return info.Id;
         });
+
+        public Task<FoundConversation?> FindConversationAsync(string parent, string id) => OnUiAsync(async () =>
+        {
+            if (app.serverSessions.TryGetValue(parent, out var sp))
+            {
+                // Its conversations are on its server: that LlamaTree looks.
+                var c = app.ServerFor(sp.Info.Server!);
+                await c.WhenSettledAsync(TimeSpan.FromSeconds(30));
+                if (c.IsOnline && !c.Supports(ResumeStart)) throw TooOldToResume(c);
+                JsonElement found;
+                try { found = await c.RequestAsync(new { type = "findConversation", id, directory = sp.Info.Directory }); }
+                catch (InvalidOperationException ex) { throw new ControlException(ex.Message); }
+                if (found.ValueKind != JsonValueKind.Object) return null;
+                string? Text(string key) => found.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+                return Text("id") is { } fid && Text("agent") is { } agent ? new FoundConversation(fid, agent, Text("folder"), Text("title") ?? "") : null;
+            }
+            var p = app.sessions.GetValueOrDefault(parent) ?? throw new ControlException("That session isn't in LlamaTree any more.");
+            var directory = p.Info.Directory;
+            return await Task.Run(() => FindConversation(id, directory));
+        });
+
+        private static ControlException TooOldToResume(ServerConnection c) =>
+            new($"LlamaTree on {c.Target} is too old to resume a conversation in a session started there. Update it first (the server's badge or its sessions' menu).");
 
         public Task<string> AddWorktreeAsync(string parent, string branch) => OnUiAsync(async () =>
         {
@@ -1059,6 +1115,7 @@ internal sealed partial class AppHost
                     .Select(item => (Dir: Str(item, "directory"), Name: Str(item, "name"), Command: Str(item, "command"), Project: ProjectId(item),
                         Prompt: OptStr(item, "prompt")?.Trim() is { Length: > 0 and <= PanelSpec.MaxPrompt } p ? p : null,
                         Conversation: OptStr(item, "conversation") is { } conv && TerminalSession.IsConversationId(conv) ? conv : null,
+                        ResumePrompt: OptStr(item, "resumePrompt")?.Trim() is { Length: > 0 and <= PanelSpec.MaxPrompt } rp ? rp : null,
                         Within: OptStr(item, "within"), StartWithApp: SessionInfo.StartWithAppValue(OptStr(item, "startWithApp"))))
                     .ToList();
                 // All or nothing: check every folder before adding any. Adding as we went left the earlier sessions
@@ -1089,9 +1146,10 @@ internal sealed partial class AppHost
                         StartWithApp = item.StartWithApp,
                     };
                     TidyConversation(info);   // a "claude --resume X" typed as the command: conversation X
-                    if (item.Conversation != null && TerminalSession.CanTrackConversation(info.Command))
+                    var resumes = item.Conversation != null && TerminalSession.CanTrackConversation(info.Command);
+                    if (resumes)
                     {
-                        info.Conversation = item.Conversation;   // picked in the resume picker
+                        info.Conversation = item.Conversation;   // picked in the resume picker, or by start_session on another computer
                         info.Command = TerminalSession.StripContinue(info.Command);
                     }
                     // A new Claude session gets a conversation of its own from the start, so it always reopens that one,
@@ -1100,6 +1158,7 @@ internal sealed partial class AppHost
                     if (TerminalSession.NeedsOwnConversation(info)) info.Conversation = Guid.NewGuid().ToString();
                     var added = AddSessionRuntime(info);
                     added.FirstPromptOnce = item.Prompt;   // from a panel's button: its first start is a new conversation with this prompt
+                    if (resumes) added.ResumePrompt = item.ResumePrompt;   // typed once the conversation has reopened
                     made.Add(info.Id);
                 }
                 SaveSessions();
@@ -1455,6 +1514,14 @@ internal sealed partial class AppHost
                 return await Task.Run(() => Agents.All.Where(a => agent == null || a.Id == agent)
                     .SelectMany(a => a.ListConversations(dir, max))
                     .OrderByDescending(c => c.Modified).Take(max).ToList());
+            }
+            case "findConversation":
+            {
+                // A conversation for start_session on another computer to resume here: whose it is, where, and its title.
+                var id = Str(msg, "id");
+                var dir = OptStr(msg, "directory") ?? "";
+                var c = await Task.Run(() => FindConversation(id, dir));
+                return c == null ? null : new { id = c.Id, agent = c.Agent, folder = c.Folder, title = c.Title };
             }
             case "conversationInfo":
             {

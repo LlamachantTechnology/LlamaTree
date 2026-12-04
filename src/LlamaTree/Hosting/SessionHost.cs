@@ -157,7 +157,8 @@ internal sealed class SessionHost : IHostWindow
                 // What it does that an older one didn't, which another computer's host may count on: "confined-start", a
                 // session added with "within" checked against that folder as resolved once, and its process started in the
                 // folder held as checked (see Terminal.ConfinedFolder). An earlier build that only checked said "within".
-                features = new[] { "confined-start" },
+                // "resume-start": findConversation, and addSessions' resumePrompt, for start_session resuming a conversation.
+                features = new[] { "confined-start", AppHost.ResumeStart },
             }));
             app.Attached();
         }

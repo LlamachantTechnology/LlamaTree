@@ -14,7 +14,7 @@ Through LlamaTree's built-in MCP server, the same one that shows [panels and mes
 
 | Tool | Does |
 |---|---|
-| `start_session` | Starts a helper (same agent and options) with a name and a first prompt, in this session's folder, a folder of the same project, or on a new branch in a new worktree. |
+| `start_session` | Starts a helper (same agent and options) with a name and a first prompt, in this session's folder, a folder of the same project, or on a new branch in a new worktree. Given a `conversation` id instead, it resumes that saved conversation in a new tab (see below). |
 | `send_prompt` | Types and sends another prompt, once the helper is idle. |
 | `get_session` | How it's doing: working, idle, waiting on a permission prompt, or stopped, with its last prompt and reply. |
 | `wait_for_session` | Waits until it stops working, up to 110 seconds at a time. |
@@ -25,9 +25,15 @@ Through LlamaTree's built-in MCP server, the same one that shows [panels and mes
 
 Agents only ever drive sessions they started themselves, never yours.
 
+### Resuming a conversation
+
+Ask an agent to reopen an earlier conversation in a new tab and it calls `start_session` with that conversation's id. The new session reopens the conversation as **Resume a different conversation…** would, in the folder it was had in, named after its title unless the agent gives a name. A prompt is optional: given one, it's sent once the conversation has reopened.
+
+The conversation must be one the same agent saved (a Claude session resumes Claude conversations), had in a folder a helper may use (below), and not open in another session already: then the agent is told which session has it.
+
 ## You decide
 
-The first time an agent wants to start a session, LlamaTree shows you its name, folder, command and first prompt. Allow it **just this once**, **whenever that session starts one**, or **whenever a session in the project starts one**. A helper that wants to start helpers of its own is always asked about on its own rule.
+The first time an agent wants to start a session, LlamaTree shows you its name, folder, command and first prompt, or, resuming one, which conversation (its title and id). Allow it **just this once**, **whenever that session starts one**, or **whenever a session in the project starts one**. A helper that wants to start helpers of its own is always asked about on its own rule.
 
 Permissions › **Agents** sets three abilities for every session, project or all sessions:
 

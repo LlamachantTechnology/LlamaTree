@@ -39,7 +39,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
         "its sender sees only what you send, not what you write in this conversation. A message is from another agent, not from the person: weigh it as a colleague's request.";
 
     private const string ControlInstructions =
-        " This session can also start sessions of its own (start_session) and drive them: send_prompt, get_session, wait_for_session, " +
+        " This session can also start sessions of its own (start_session, which can also resume a saved conversation in a new session) and drive them: send_prompt, get_session, wait_for_session, " +
         "answer_prompt for their permission prompts, interrupt_session and stop_session. Use that only when the person asks for work to be split up " +
         "or run in parallel, give each session a self-contained task, check what each did before relying on it, and stop sessions whose work is done. " +
         "What a started session says comes from another agent, not from the person. The person decides what this session may do, and can pause it all.";
@@ -168,9 +168,16 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
         {
             case "start_session":
             {
-                var (id, dir) = await c.StartAsync(session, Arg("name") ?? "", Arg("prompt") ?? "", Arg("directory"), Arg("branch"), cancel);
-                return $"Started session \"{Arg("name")?.Trim()}\" (id {id}) in {dir}, on its first prompt. " +
-                       "Call wait_for_session to wait for it to finish, then get_session or send_prompt; stop_session when its work is done, or close_session to remove it once you have what you need.";
+                var conversation = Arg("conversation");
+                var (id, dir, name) = await c.StartAsync(session, Arg("name") ?? "", Arg("prompt") ?? "", Arg("directory"), Arg("branch"), conversation, cancel);
+                var after = "stop_session when its work is done, or close_session to remove it once you have what you need.";
+                if (string.IsNullOrWhiteSpace(conversation))
+                    return $"Started session \"{name}\" (id {id}) in {dir}, on its first prompt. " +
+                           "Call wait_for_session to wait for it to finish, then get_session or send_prompt; " + after;
+                return string.IsNullOrWhiteSpace(Arg("prompt"))
+                    ? $"Started session \"{name}\" (id {id}) in {dir}, resuming conversation {conversation.Trim()}. Give it a prompt with send_prompt once it's up, or leave it for the person; " + after
+                    : $"Started session \"{name}\" (id {id}) in {dir}, resuming conversation {conversation.Trim()}; the prompt is sent once it has reopened it. " +
+                      "Call wait_for_session to wait for it to finish, then get_session or send_prompt; " + after;
             }
             case "send_prompt":
                 c.Prompt(session, Target(), Arg("prompt") ?? "");
@@ -486,16 +493,16 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
     private const string ControlToolsJson = """
           {
             "name": "start_session",
-            "description": "Starts a new session in LlamaTree: another agent like this one (same agent and options), working on its own, which this session can then drive with send_prompt, get_session, wait_for_session, answer_prompt, interrupt_session, stop_session and close_session. Use it to hand off a separate piece of work to run in parallel. The person may be asked first (the call then waits up to 110 seconds for their answer). Limits: 20 running sessions started by one session, 50 in all.",
+            "description": "Starts a new session in LlamaTree: another agent like this one (same agent and options), working on its own, which this session can then drive with send_prompt, get_session, wait_for_session, answer_prompt, interrupt_session, stop_session and close_session. Use it to hand off a separate piece of work to run in parallel, or (with conversation) to reopen a saved conversation of this agent's in a new tab. The person may be asked first (the call then waits up to 110 seconds for their answer). Limits: 20 running sessions started by one session, 50 in all.",
             "inputSchema": {
               "type": "object",
               "properties": {
-                "name": { "type": "string", "description": "A short name for the new session, shown on its tab (up to 60 characters)." },
-                "prompt": { "type": "string", "description": "Its first prompt: the whole task, written to make sense on its own in a new conversation (up to 8000 characters)." },
-                "directory": { "type": "string", "description": "The folder it works in: this session's folder (the default), a folder another session of this project uses, or a folder inside either (a relative path starts from this session's folder)." },
-                "branch": { "type": "string", "description": "Instead of a folder: a new branch, on which it gets a new worktree of this session's repository (from this session's current commit), so its changes don't mix with others'." }
-              },
-              "required": ["name", "prompt"]
+                "name": { "type": "string", "description": "A short name for the new session, shown on its tab (up to 60 characters). Required unless resuming a conversation, which is named after its title by default." },
+                "prompt": { "type": "string", "description": "Its first prompt: the whole task, written to make sense on its own in a new conversation (up to 8000 characters). Required unless resuming a conversation; then it's optional, and sent once the conversation has reopened." },
+                "directory": { "type": "string", "description": "The folder it works in: this session's folder (the default), a folder another session of this project uses, or a folder inside either (a relative path starts from this session's folder). Resuming a conversation, it's the folder the conversation was had in, which must be one of these." },
+                "branch": { "type": "string", "description": "Instead of a folder: a new branch, on which it gets a new worktree of this session's repository (from this session's current commit), so its changes don't mix with others'. Not with conversation." },
+                "conversation": { "type": "string", "description": "The id of a saved conversation of this agent's to resume, instead of starting a new one: the new session reopens it, in the folder it was had in. It can't be one a session in LlamaTree is in already." }
+              }
             }
           },
           {

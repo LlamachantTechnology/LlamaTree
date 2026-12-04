@@ -19,14 +19,22 @@ public class SessionControlTests
 
         public readonly List<string?> Within = [];
 
-        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within)
+        public readonly List<(string Id, string Prompt, string? Conversation)> Started = [];
+
+        /// <summary>The saved conversations on this computer, by id.</summary>
+        public readonly Dictionary<string, FoundConversation> Saved = [];
+
+        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null)
         {
             Within.Add(within);
             var p = List.First(s => s.Id == parent);
             var id = "c" + (List.Count + 1);
-            List.Add(new ControlSession(id, name, directory, p.Project, parent, true, true));
+            List.Add(new ControlSession(id, name, directory, p.Project, parent, true, true, p.Server, p.Agent, conversation));
+            Started.Add((id, prompt, conversation));
             return Task.FromResult(id);
         }
+
+        public Task<FoundConversation?> FindConversationAsync(string parent, string id) => Task.FromResult(Saved.GetValueOrDefault(id));
 
         public Task<string> AddWorktreeAsync(string parent, string branch) => Task.FromResult($@"D:\repo-{branch.Replace('/', '-')}");
         public void TypePrompt(string id, string text) => Typed.Add((id, text));
@@ -43,7 +51,7 @@ public class SessionControlTests
 
     public SessionControlTests()
     {
-        host.List.Add(new ControlSession("a", "Lead", @"D:\repo", "p1", null, true, true));
+        host.List.Add(new ControlSession("a", "Lead", @"D:\repo", "p1", null, true, true, Agent: "claude"));
         host.List.Add(new ControlSession("b", "Other", @"D:\repo-other", "p1", null, true, true));
         host.List.Add(new ControlSession("x", "Elsewhere", @"D:\elsewhere", "p2", null, true, true));
         control = new SessionControl(policy, host, () => paused);
@@ -86,7 +94,7 @@ public class SessionControlTests
         SpawnRequest? asked = null;
         control.Asked += r => { asked = r; control.AnswerSpawn(r.Id, true, "session"); };
 
-        var (id, _) = await control.StartAsync("a", "Helper", "go", null, null);
+        var (id, _, _) = await control.StartAsync("a", "Helper", "go", null, null);
 
         Assert.Equal("Helper", asked!.Name);
         Assert.NotNull(host.List.SingleOrDefault(s => s.Id == id));
@@ -110,7 +118,7 @@ public class SessionControlTests
     {
         policy.Set(ControlAbility.Spawn, "a", RelayDecision.Allow);
 
-        var (_, dir) = await control.StartAsync("a", "Helper", "go", @"D:\repo-other\", null);   // another session of p1
+        var (_, dir, _) = await control.StartAsync("a", "Helper", "go", @"D:\repo-other\", null);   // another session of p1
         Assert.Equal(@"D:\repo-other", dir);
         await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "Helper", "go", @"D:\elsewhere", null));   // p2's
         await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "Helper", "go", @"C:\Windows", null));
@@ -118,7 +126,7 @@ public class SessionControlTests
         await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "Helper", "go", @"D:\repository", null));
         await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "Helper", "go", @"D:\repo\..\elsewhere", null));
         await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "Helper", "go", @"..\elsewhere", null));
-        var (_, wt) = await control.StartAsync("a", "Helper", "go", null, "feature/x");
+        var (_, wt, _) = await control.StartAsync("a", "Helper", "go", null, "feature/x");
         Assert.Equal(@"D:\repo-feature-x", wt);
     }
 
@@ -400,6 +408,73 @@ public class SessionControlTests
         Assert.Equal(RelayDecision.Allow, policy.Decide(ControlAbility.Spawn, "a", "p1").Decision);
     }
 
+    private const string Old = "6f1c2a8e-0d4b-4c39-9a51-2b7e8d3f4c10";
+
+    [Fact]
+    public async Task A_saved_conversation_is_resumed_in_a_new_session_after_the_person_is_asked()
+    {
+        host.Saved[Old] = new FoundConversation(Old, "claude", @"D:\repo\web", "Fix the login page");
+        SpawnRequest? asked = null;
+        control.Asked += r => { asked = r; control.AnswerSpawn(r.Id, true, "once"); };
+
+        // No name and no prompt: named after the conversation, and it waits for one.
+        var (id, dir, name) = await control.StartAsync("a", "", "", null, null, Old);
+
+        Assert.Equal((@"D:\repo\web", "Fix the login page"), (dir, name));
+        Assert.Equal((id, "", Old), host.Started.Single());
+        Assert.Equal((Old, "Fix the login page", ""), (asked!.Conversation, asked.ConversationTitle, asked.Prompt));
+        Assert.Contains(control.Log(), e => e.Action == "start" && e.Ok && e.Detail.Contains(Old));
+        // Nothing to work on: waiting for it returns at once.
+        Assert.Contains("idle", await control.WaitAsync("a", id, TimeSpan.FromSeconds(1)));
+    }
+
+    [Fact]
+    public async Task A_resumed_conversation_can_be_given_a_prompt_and_a_name()
+    {
+        host.Saved[Old] = new FoundConversation(Old, "claude", @"D:\repo", "Fix the login page");
+        policy.Set(ControlAbility.Spawn, "a", RelayDecision.Allow);
+
+        var (id, _, name) = await control.StartAsync("a", "Login", "Carry on with the tests", @"D:\repo", null, Old);
+
+        Assert.Equal("Login", name);
+        Assert.Equal((id, "Carry on with the tests", Old), host.Started.Single());
+    }
+
+    [Fact]
+    public async Task Only_a_saved_conversation_of_its_agent_that_no_session_is_in_can_be_resumed()
+    {
+        policy.Set(ControlAbility.Spawn, "a", RelayDecision.Allow);
+        const string codex = "0b9e4f27-5a61-4d0e-8c3a-7f2d1e6b9a44", taken = "a7d3c915-2e48-4b6f-9d07-c51e8f3a2b66";
+        host.Saved[codex] = new FoundConversation(codex, "codex", @"D:\repo", "Codex's");
+        host.Saved[taken] = new FoundConversation(taken, "claude", @"D:\repo", "Open already");
+        host.List.Add(new ControlSession("t", "Taken", @"D:\repo", "p1", null, true, false, Agent: "claude", Conversation: taken));
+
+        var none = await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "", "", null, null, Old));
+        Assert.Contains("no saved conversation", none.Message);
+        await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "", "", null, null, "not-an-id"));
+        var other = await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "", "", null, null, codex));
+        Assert.Contains("codex", other.Message);
+        var open = await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "", "", null, null, taken));
+        Assert.Contains("id t", open.Message);   // points to the session it's in
+
+        Assert.Empty(host.Started);
+    }
+
+    [Fact]
+    public async Task A_resumed_conversation_carries_on_in_its_own_folder_which_must_be_allowed()
+    {
+        policy.Set(ControlAbility.Spawn, "a", RelayDecision.Allow);
+        const string away = "d2e8b6a1-4c7f-4e93-b015-9a3c6f2e7d58";
+        host.Saved[Old] = new FoundConversation(Old, "claude", @"D:\repo-other", "In a project folder");
+        host.Saved[away] = new FoundConversation(away, "claude", @"D:\elsewhere", "In another project");
+
+        await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "", "", @"D:\repo", null, Old));   // not its folder
+        await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "", "", null, "feature/x", Old));   // nor a worktree
+        await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "", "", null, null, away));   // p2's
+        var (_, dir, _) = await control.StartAsync("a", "", "", null, null, Old);
+        Assert.Equal(@"D:\repo-other", dir);
+    }
+
     [Fact]
     public async Task The_tools_are_offered_and_answer_over_mcp()
     {
@@ -415,6 +490,11 @@ public class SessionControlTests
         var reply = (await mcp.HandleAsync("a", Msg("""{ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "start_session", "arguments": { "name": "Helper", "prompt": "go" } } }""")))!;
         Assert.False(reply["result"]!["isError"]!.GetValue<bool>());
         Assert.Contains("Started session", reply.ToJsonString());
+
+        host.Saved[Old] = new FoundConversation(Old, "claude", @"D:\repo", "Fix the login page");
+        var resumed = (await mcp.HandleAsync("a", Msg($$"""{ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "start_session", "arguments": { "conversation": "{{Old}}" } } }""")))!;
+        Assert.False(resumed["result"]!["isError"]!.GetValue<bool>());
+        Assert.Contains("resuming conversation " + Old, resumed.ToJsonString());
 
         var refused = (await mcp.HandleAsync("b", Msg("""{ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "stop_session", "arguments": { "session": "Helper" } } }""")))!;
         Assert.True(refused["result"]!["isError"]!.GetValue<bool>());

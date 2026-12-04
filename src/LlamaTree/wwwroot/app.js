@@ -13122,16 +13122,22 @@ function showSpawnAsk() {
     closeModal();
   };
   const agent = agentOf(a.command)?.name ?? 'The agent';
+  // Resuming a saved conversation (start_session with a conversation): which one, and the prompt is optional.
+  const resumes = !!r.conversation;
   openModal(`Let “${a.name}” start a session?`, h('div', {},
-    h('p', {}, `${agent} in “${a.name}” wants to start a new session, which it can then send prompts to and stop. It waits for your answer.`),
+    h('p', {}, resumes
+      ? `${agent} in “${a.name}” wants to resume a saved conversation in a new session, which it can then send prompts to and stop. It waits for your answer.`
+      : `${agent} in “${a.name}” wants to start a new session, which it can then send prompts to and stop. It waits for your answer.`),
     controlDecide('answer', a).decision === 'allow' && h('p', { class: 'spawn-warn' },
       `It can also approve the new session’s permission prompts (editing files, running commands) without you. To keep those for yourself, set “Answer its sessions’ permission prompts” to Not allowed in Permissions.`),
     h('div', { class: 'spawn-ask' },
       h('span', { class: 'k' }, 'Name'), h('span', {}, r.name),
+      resumes && h('span', { class: 'k' }, 'Resumes'),
+      resumes && h('span', { title: r.conversation }, r.conversationTitle ? `“${r.conversationTitle}” (${r.conversation})` : r.conversation),
       h('span', { class: 'k' }, 'Folder'), h('span', {}, r.directory),
       h('span', { class: 'k' }, 'Runs'), h('code', {}, ownOptionsOnly(a.command))),
-    h('div', { class: 'k dim' }, 'Its first prompt'),
-    h('pre', { class: 'spawn-prompt' }, r.prompt),
+    (!resumes || r.prompt) && h('div', { class: 'k dim' }, resumes ? 'Then sends' : 'Its first prompt'),
+    (!resumes || r.prompt) && h('pre', { class: 'spawn-prompt' }, r.prompt),
     h('div', { class: 'perms-radios' },
       choice('once', 'Just this once'),
       choice('session', `Whenever “${a.name}” starts a session`, 'A rule on its card in Permissions'),
