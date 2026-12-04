@@ -6,7 +6,9 @@ The keys and clicks that get you around LlamaTree. On macOS, <kbd>⌘</kbd> does
 
 | Action | Shortcut |
 |---|---|
-| Open a session full size | <kbd>Ctrl</kbd>+<kbd>1</kbd> … <kbd>Ctrl</kbd>+<kbd>9</kbd>, or click its tile or tab |
+| Open a session full size | <kbd>Ctrl</kbd>+<kbd>1</kbd> … <kbd>Ctrl</kbd>+<kbd>9</kbd> (the number on its tab, which it keeps until it's closed), or click its tile or tab |
+| Give a session another number, or none | Right-click it › *Shortcut ▸* |
+| Pin a session first in its project | Right-click it › *Pin to the start of this project* |
 | Back to all sessions | <kbd>Shift</kbd>+<kbd>Esc</kbd>, click the open session's tab again, the collapse button in the tile header, or the mouse Back button |
 | Next / previous session | <kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd> (side by side: round the sessions shown) |
 | Open a session side by side, or take it out | <kbd>Ctrl</kbd>+click its tab or tile, or right-click › *Side by side…* |
@@ -16,6 +18,8 @@ The keys and clicks that get you around LlamaTree. On macOS, <kbd>⌘</kbd> does
 | Side by side: start another view | With one session open on its own, <kbd>Ctrl</kbd>+click another's tab or tile |
 | Side by side: swap two sessions / change the shape | Drag one's header onto the other / right-click a header › *Arrange* |
 | New session | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd> |
+| Another session like the one you're on (same folder, agent and project; a new conversation; the next free name) | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>, or the **+** at the end of a project's tabs › *Another like "…"* |
+| New session resuming a saved conversation, in the project you're on (the list starts on its folder's conversations) | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> |
 | Close a session | The × on its tab, or middle-click the tab |
 | Project view | Click the project's name at the start of its tab group (again to go back) |
 | Show only one project | <kbd>Ctrl</kbd>+click its name in the Projects row, or right-click it › *Show only this project* |

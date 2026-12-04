@@ -119,8 +119,10 @@ internal sealed partial class AppHost
         conversationTimer = new System.Threading.Timer(_ => RunOnUi(FollowConversations), null, 10_000, 10_000);
         countTimer = new System.Threading.Timer(_ => RunOnUi(() => _ = TelemetryService.PingIfDueAsync(CountUsage())), null, Timeout.Infinite, Timeout.Infinite);
 
-        var tidied = false;
-        foreach (var info in SessionStore.Load())
+        var saved = SessionStore.Load();
+        // Each session's Ctrl+1…9: those saved before sessions had one get the keys they had, by where they were shown.
+        var tidied = SessionSlots.Settle(saved, projects.Select(p => p.Id));
+        foreach (var info in saved)
         {
             // A session whose project no longer exists (e.g. projects.json was lost) just has no project.
             if (info.Project != null && !projects.Any(p => p.Id == info.Project)) info.Project = null;
@@ -175,6 +177,23 @@ internal sealed partial class AppHost
         var noted = TerminalSession.IsConversationId(s.ResumeOnce) ? s.ResumeOnce : null;
         s.Info.Conversation = noted ?? Guid.NewGuid().ToString();
         return noted == null;
+    }
+
+    /// <summary>
+    /// Puts the sessions named that have no project (none, or one that's gone) into a project. One given a project
+    /// meanwhile, say by dragging it while the dialog was open, keeps it.
+    /// </summary>
+    /// <returns>How many were moved.</returns>
+    internal static int GiveProject(IEnumerable<SessionInfo> sessions, IEnumerable<string> ids, IReadOnlySet<string> projects, string project)
+    {
+        var wanted = ids.ToHashSet();
+        var moved = 0;
+        foreach (var s in sessions.Where(s => wanted.Contains(s.Id) && (s.Project == null || !projects.Contains(s.Project))))
+        {
+            s.Project = project;
+            moved++;
+        }
+        return moved;
     }
 
     private readonly System.Threading.Timer conversationTimer;
@@ -712,6 +731,7 @@ internal sealed partial class AppHost
 
     private TerminalSession AddSessionRuntime(SessionInfo info)
     {
+        info.Slot ??= SessionSlots.Free(Infos());   // a new session: the lowest Ctrl+1…9 free (saved ones have theirs)
         var s = new TerminalSession(info);
         var tail = tails[info.Id] = new OutputTail();
         s.Output += (session, text) =>
@@ -870,6 +890,8 @@ internal sealed partial class AppHost
     {
         if (!quitClosed.Remove(id, out var closed))
             throw new InvalidOperationException("It can't be brought back now. Resume its conversation from New session.");
+        // Its Ctrl+number went to the next new session once it closed: if one took it meanwhile, it gets a free one.
+        if (closed.Info.Slot is > 0 and var slot && Infos().Any(i => i.Slot == slot)) closed.Info.Slot = null;
         AddSessionRuntime(closed.Info);
         order.Remove(id);
         order.Insert(Math.Clamp(closed.At, 0, order.Count), id);
@@ -877,9 +899,16 @@ internal sealed partial class AppHost
         Post(SessionList());
     }
 
-    private void SaveSessions() => SessionStore.Save(WithClosed(
-        order.Select(id => sessions.TryGetValue(id, out var s) ? s.Info : serverSessions[id].Info).ToList(),
-        quitClosed.Values.Select(c => (c.Info, c.At))));
+    private void SaveSessions() => SessionStore.Save(WithClosed(Infos().ToList(), quitClosed.Values.Select(c => (c.Info, c.At))));
+
+    /// <summary>Every session's saved details, local and on servers, in their order.</summary>
+    private IEnumerable<SessionInfo> Infos() => order.Select(id => sessions.TryGetValue(id, out var s) ? s.Info : serverSessions[id].Info);
+
+    /// <summary>A session's saved details by the id in <paramref name="msg"/>, whether it runs here or on a server.</summary>
+    private SessionInfo InfoOf(JsonElement msg) =>
+        sessions.TryGetValue(Str(msg, "id"), out var s) ? s.Info
+        : serverSessions.TryGetValue(Str(msg, "id"), out var ss) ? ss.Info
+        : throw new KeyNotFoundException("Unknown session");
 
     /// <summary>
     /// The sessions to save: <paramref name="kept"/>, with the ones just closed because their program quit put back where
@@ -916,6 +945,8 @@ internal sealed partial class AppHost
             server = x.Info.Server,
             startedBy = x.Info.StartedBy,
             startWithApp = x.Info.StartWithApp,
+            slot = x.Info.Slot ?? 0,
+            pinned = x.Info.Pinned,
             autoStart = startWithApp.Contains(x.Info.Id),   // start now, rather than when first opened
         }),
         servers = ServersState(),
@@ -1200,6 +1231,21 @@ internal sealed partial class AppHost
             case "moveSession":
                 await MoveSessionFolderAsync(Get(msg), Str(msg, "directory").Trim(), Bool(msg, "stop"));
                 return null;
+            case "session.shortcut":
+            {
+                // Its Ctrl+1…9, or 0 for none; the session that had that one takes this one's in exchange.
+                SessionSlots.Assign(Infos(), InfoOf(msg), msg.TryGetProperty("slot", out var n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt32(out var slot) ? slot : 0);
+                SaveSessions();
+                Post(SessionList());
+                return null;
+            }
+            case "session.pin":
+            {
+                InfoOf(msg).Pinned = Bool(msg, "pinned");
+                SaveSessions();
+                Post(SessionList());
+                return null;
+            }
 
             // ---- projects (a grouping of sessions; deleting one never removes sessions)
             case "projects.add":
@@ -1209,8 +1255,16 @@ internal sealed partial class AppHost
                     Name = ProjectName(msg), Color = ProjectInfo.NormalizeColor(OptStr(msg, "color")),
                     StartWithApp = ProjectInfo.StartWithAppValue(OptStr(msg, "startWithApp")),
                 };
+                var known = projects.Select(p => p.Id).ToHashSet();
                 projects.Add(project);
                 ProjectStore.Save(projects);
+                // From No project's "Make a project of these sessions": they go into it. Projects first, so a failure
+                // saving the sessions leaves them in No project rather than in a project that isn't there.
+                if (msg.TryGetProperty("sessions", out var ids) && ids.ValueKind == JsonValueKind.Array)
+                {
+                    var all = sessions.Values.Select(s => s.Info).Concat(serverSessions.Values.Select(s => s.Info));
+                    if (GiveProject(all, ids.EnumerateArray().Select(x => x.GetString()).OfType<string>(), known, project.Id) > 0) SaveSessions();
+                }
                 Post(SessionList());
                 return project.Id;
             }

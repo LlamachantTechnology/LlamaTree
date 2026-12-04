@@ -302,6 +302,9 @@ svg.ic { width: 16px; height: 16px; flex: none; display: block; }
 /* Side by side, the other open sessions: open, but without the keyboard. */
 .session-tab.in-pane { border-color: var(--border); border-style: dashed; color: var(--text); }
 .session-tab .key { color: var(--text-faint); font-size: 11px; }
+/* A pinned session's pin, before its name (sessionTab in app.js) */
+.session-tab .tab-pin { display: inline-flex; flex: none; margin: 0 -3px; color: var(--text-faint); }
+.session-tab .tab-pin svg.ic { width: 11px; height: 11px; }
 .session-tab .tab-label {
   display: inline-flex; align-items: center; gap: 7px; height: 100%; padding: 0; border: 0; background: none; cursor: pointer;
 }
@@ -1229,6 +1232,8 @@ img.plugin-ic { width: 16px; height: 16px; flex: none; object-fit: contain; }
 .conv-picker { display: flex; flex-direction: column; gap: 6px; }
 .conv-picker input { height: 28px; background: var(--chrome-2); color: var(--text); border: 1px solid var(--border); border-radius: 4px; font: inherit; padding: 4px 6px; outline: none; user-select: text; }
 .conv-picker input:focus { border-color: var(--focus); }
+.conv-within { align-self: flex-start; max-width: 100%; border-color: var(--border); font: inherit; font-size: 11px; }
+.conv-within > span { overflow: hidden; text-overflow: ellipsis; }
 .conv-list { border: 1px solid var(--border); border-radius: 4px; background: var(--chrome-2); height: 300px; overflow: auto; }
 .conv-item { padding: 6px 10px; border-bottom: 1px solid var(--border-soft); cursor: pointer; border-left: 2px solid transparent; }
 .conv-item:hover { background: var(--hover); }
@@ -1552,6 +1557,7 @@ body.no-nav-branches #navList .tab-branch { display: none; }   /* Layout ▸ Sho
 .session-group .session-add { color: var(--proj); border-color: color-mix(in srgb, var(--proj) 45%, transparent); }
 .session-add:hover { color: var(--text); border-color: var(--border-strong); }
 .session-group .session-add:hover { border-color: color-mix(in srgb, var(--proj) 75%, transparent); background: color-mix(in srgb, var(--proj) 16%, transparent); }
+/* Split: the + adds a session like the project's at once; the narrow ▾ beside it has the other choices */
 
 /* Drag to reorder tabs: an accent bar on the side the dragged tab will land. */
 .session-tab.dragging, .project-tab.dragging, .doc-tab.dragging { opacity: .4; }
