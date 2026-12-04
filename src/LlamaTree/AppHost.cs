@@ -953,7 +953,9 @@ internal sealed partial class AppHost
             // check and restart run on the UI thread, so the comparison can't race a Start.
             if (generation != session.Generation) return;
             FlushOutput();
-            Post(new { type = "exited", id = session.Id, code });
+            // Lent to another session's agent when it ended: never closed for quitting (see RemoveSession).
+            session.ExitedLent = session.Info.Borrowed != null;
+            Post(new { type = "exited", id = session.Id, code, lent = session.ExitedLent });
             GiveBack(session.Info);   // borrowed by another session's agent until it stopped
             RunningChanged?.Invoke();
             // Quit on its own (/exit): no longer in use. Not straight away: signing out ends the sessions' programs
@@ -1053,6 +1055,8 @@ internal sealed partial class AppHost
     private bool RemoveSession(TerminalSession s, bool quit = false)
     {
         if (quit && s.IsRunning) return false;   // started again meanwhile
+        // Lent when it quit: close_session promises a borrowed tab is never removed, and quitting must not do it either.
+        if (quit && s.ExitedLent) return false;
         CatchUpConversation(s);
         var at = order.IndexOf(s.Id);
         s.Dispose();
