@@ -63,6 +63,10 @@ public sealed class BranchDeleteTests : IDisposable
         repo.Git(["push", "-q", "-u", "origin", "main", .. branches]);
     }
 
+    /// <summary>What the page sends back with "also delete on remote" ticked: the remote branch the dialog named.</summary>
+    private static RemoteBranchTarget? Shown(BranchDeleteInfo info) =>
+        info.Remote == null ? null : new RemoteBranchTarget(info.Remote, "refs/heads/" + info.RemoteBranch, info.RemoteTip!);
+
     [Fact]
     public async Task A_merged_branch_loses_nothing_and_is_deleted()
     {
@@ -159,7 +163,10 @@ public sealed class BranchDeleteTests : IDisposable
 
         var info = await GitService.BranchDeleteInfoAsync(repo.Root, "unmerged");
         Assert.Equal(("origin", "unmerged", 0), (info.Remote, info.RemoteBranch, info.Lost));
-        var both = await GitService.DeleteBranchAsync(repo.Root, "unmerged", deleteRemote: true, info.Tip);
+        var unnamed = await GitService.DeleteBranchAsync(repo.Root, "unmerged", deleteRemote: true, info.Tip);   // which remote branch was never said
+        Assert.False(unnamed.Ok);
+        Assert.True(HasRef("refs/heads/unmerged") && OnOrigin("unmerged"));
+        var both = await GitService.DeleteBranchAsync(repo.Root, "unmerged", deleteRemote: true, info.Tip, Shown(info));
 
         Assert.True(both.Ok, both.Message);
         Assert.True(both.RemoteDeleted, both.RemoteError);
@@ -169,13 +176,83 @@ public sealed class BranchDeleteTests : IDisposable
     }
 
     [Fact]
+    public async Task A_branch_tracking_another_name_never_takes_that_remote_branch_with_it()
+    {
+        AddOrigin();
+        repo.Git("push", "-q", "origin", "unmerged:develop");
+        repo.Git("branch", "-q", "--track", "fix", "origin/develop");   // a local fix tracking origin/develop
+
+        // The dialog has no remote branch to offer: origin/develop isn't fix's copy.
+        var info = await GitService.BranchDeleteInfoAsync(repo.Root, "fix");
+        Assert.Equal((null, null, null), (info.Remote, info.RemoteBranch, info.RemoteTip));
+
+        // A page that names origin/develop anyway is refused, and nothing goes.
+        var develop = new RemoteBranchTarget("origin", "refs/heads/develop", repo.Git("rev-parse", "refs/remotes/origin/develop").Trim());
+        var named = await GitService.DeleteBranchAsync(repo.Root, "fix", deleteRemote: true, info.Tip, develop);
+        Assert.False(named.Ok);
+        Assert.True(HasRef("refs/heads/fix") && OnOrigin("develop"));
+
+        // With "also delete on remote" still ticked from last time, only the local branch goes.
+        var result = await GitService.DeleteBranchAsync(repo.Root, "fix", deleteRemote: true, info.Tip);
+
+        Assert.True(result.Ok, result.Message);
+        Assert.False(result.RemoteDeleted);
+        Assert.False(HasRef("refs/heads/fix"));
+        Assert.True(OnOrigin("develop") && HasRef("refs/remotes/origin/develop"));
+    }
+
+    [Fact]
+    public async Task A_remote_copy_that_moved_since_the_dialog_is_not_deleted()
+    {
+        AddOrigin("unmerged");
+        var info = await GitService.BranchDeleteInfoAsync(repo.Root, "unmerged");
+        repo.Git("checkout", "-q", "-b", "teammate", "unmerged");
+        repo.Commit(("late.txt", "late\n"));
+        repo.Git("checkout", "-q", "main");
+        repo.Git("push", "-q", "origin", "teammate:unmerged");   // origin/unmerged has a commit the dialog never counted
+
+        var result = await GitService.DeleteBranchAsync(repo.Root, "unmerged", deleteRemote: true, info.Tip, Shown(info));
+
+        Assert.False(result.Ok);
+        Assert.Contains("Nothing was deleted", result.Message);
+        Assert.True(HasRef("refs/heads/unmerged") && OnOrigin("unmerged"));
+    }
+
+    [Fact]
+    public async Task A_remote_copy_someone_pushed_to_since_the_last_fetch_stays_on_the_remote()
+    {
+        AddOrigin("unmerged");
+        repo.Git("checkout", "-q", "-b", "teammate", "unmerged");
+        repo.Commit(("late.txt", "late\n"));
+        repo.Git("checkout", "-q", "main");
+        repo.Git("push", "-q", "origin", "teammate");
+        // A teammate's push this repository hasn't fetched: origin's branch moves, git's copy of it here doesn't.
+        repo.Git("--git-dir", bare!, "update-ref", "refs/heads/unmerged", "refs/heads/teammate");
+        var info = await GitService.BranchDeleteInfoAsync(repo.Root, "unmerged");
+
+        var result = await GitService.DeleteBranchAsync(repo.Root, "unmerged", deleteRemote: true, info.Tip, Shown(info));
+
+        Assert.True(result.Ok, result.Message);   // the local branch goes; the lease keeps the remote one
+        Assert.False(result.RemoteDeleted);
+        Assert.NotNull(result.RemoteError);
+        Assert.True(OnOrigin("unmerged"));
+
+        // The same for a branch deleted on the remote by name.
+        var remote = await GitService.RemoteBranchDeleteInfoAsync(repo.Root, "origin/unmerged");
+        Assert.False((await GitService.DeleteRemoteBranchAsync(repo.Root, "origin/unmerged", "0000000000000000000000000000000000000000")).Ok);
+        Assert.False((await GitService.DeleteRemoteBranchAsync(repo.Root, "origin/unmerged", remote.Tip)).Ok);
+        Assert.True(OnOrigin("unmerged"));
+    }
+
+    [Fact]
     public async Task A_remote_that_fails_leaves_the_local_delete_done_and_says_so()
     {
         AddOrigin("unmerged");
         FileSystemFixtures.DeleteTree(bare!);   // the remote can't be reached
         bare = null;
+        var info = await GitService.BranchDeleteInfoAsync(repo.Root, "unmerged");
 
-        var result = await GitService.DeleteBranchAsync(repo.Root, "unmerged", deleteRemote: true);
+        var result = await GitService.DeleteBranchAsync(repo.Root, "unmerged", deleteRemote: true, info.Tip, Shown(info));
 
         Assert.True(result.Ok, result.Message);
         Assert.False(result.RemoteDeleted);

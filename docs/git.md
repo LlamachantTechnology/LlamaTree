@@ -54,10 +54,10 @@ Click the branch name on the Git toolbar, or in Git Changes' status bar, for the
 Any local branch can be deleted, merged or not: from the bin on its row in the branch picker (or its right-click menu), a branch card's ⋯ menu in In flight, a branch badge's right-click menu in the graph, **Delete…** in an open branch's summary, or a merged branch's ⋯ menu under Reviews' *Done*.
 
 - **It says what goes with it first.** A merged branch loses nothing. For one that isn't merged, the dialog counts the commits that would be lost: those neither main nor the branch's copy on the remote has.
-- **Also delete its remote copy.** When the branch is on the remote (its upstream, or the same name on `origin`), a box offers to delete that too, and remembers your choice. If the remote can't be reached, the local branch is still deleted and the message says why the remote one wasn't.
+- **Also delete its remote copy.** When the remote has a branch of the same name (on the remote the branch tracks, else `origin`), a box offers to delete that too, and remembers your choice. A branch it tracks under another name, such as a `fix` that tracks `origin/develop`, is never offered or deleted. The remote branch is deleted only if it's still the one the dialog named, at the same commit: if it changed here while the dialog was open, nothing is deleted, and if someone pushed to it since your last fetch, the remote keeps it. If the remote can't be reached or keeps the branch, the local branch is still deleted and the message says why the remote one wasn't.
 - **Not while it's checked out.** A branch checked out in a worktree can't be deleted; the dialog names the worktree, so you can switch it to another branch first.
 - **main can go too**, after a stronger warning: In flight, Reviews and the graph compare every branch with it.
-- **A branch only on the remote** (In flight's *On the remote only*, or the picker's *Remotes* tab) can be deleted there, after a confirm. It goes for everyone who uses that remote.
+- **A branch only on the remote** (In flight's *On the remote only*, or the picker's *Remotes* tab) can be deleted there, after a confirm. It goes for everyone who uses that remote, unless someone has pushed to it since your last fetch: then the remote keeps it.
 
 ## Repositories that can run programs
 

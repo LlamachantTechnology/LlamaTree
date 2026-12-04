@@ -2323,12 +2323,15 @@ internal sealed partial class AppHost
                 var branch = Str(msg, "branch");
                 if (Bool(msg, "remote"))
                 {
-                    var pushed = NeedsTrust(await GitService.DeleteRemoteBranchAsync(dir, branch));
+                    var pushed = NeedsTrust(await GitService.DeleteRemoteBranchAsync(dir, branch, OptStr(msg, "tip")));
                     foreach (var x in sessions.Values) _ = x.RefreshStatusAsync();
                     if (!pushed.Ok) throw new InvalidOperationException(pushed.Error.Trim().Length > 0 ? pushed.Error.Trim() : "The push failed.");
                     return new { ok = true, message = $"Deleted {branch} on the remote.", deleted = false, remoteDeleted = true, remoteError = (string?)null };
                 }
-                var result = await GitService.DeleteBranchAsync(dir, branch, Bool(msg, "deleteRemote"), OptStr(msg, "tip"));
+                // The remote branch the dialog named, when it offered one: the delete is held to exactly that.
+                var shown = OptStr(msg, "remoteName") is { } remoteName && OptStr(msg, "remoteRef") is { } remoteRef && OptStr(msg, "remoteTip") is { } remoteTip
+                    ? new RemoteBranchTarget(remoteName, remoteRef, remoteTip) : null;
+                var result = await GitService.DeleteBranchAsync(dir, branch, Bool(msg, "deleteRemote"), OptStr(msg, "tip"), shown);
                 if (result.NeedsTrust) throw new RepoTrustRequiredException(result.Message);
                 // Whichever worktree tracked it, and every history that showed it, follow.
                 foreach (var x in sessions.Values) _ = x.RefreshStatusAsync();

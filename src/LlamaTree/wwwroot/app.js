@@ -7589,7 +7589,8 @@ async function deleteBranch(s, name, remote = false) {
       : 'Every commit on it is on a branch you have here.'));
   } else {
     const base = info.baseBranch;
-    const copy = info.remote ? `${info.remote}/${info.remoteBranch}` : null;
+    // Its copy on the remote is a branch of its own name, never one it tracks under another (a fix tracking origin/develop).
+    const copy = info.remote && info.remoteBranch === name && info.remoteTip ? `${info.remote}/${info.remoteBranch}` : null;
     body.push(h('div', {}, `Delete the branch ${name}?`));
     if (info.isBase) {
       body.push(h('div', { class: 'form-error' }, `${name} is the base branch: In flight, Reviews and the graph compare every branch with it. Delete it only if you mean to stop using it.`));
@@ -7623,8 +7624,11 @@ async function deleteBranch(s, name, remote = false) {
     ok.disabled = true;
     ok.textContent = 'Deleting…';
     try {
-      const r = await request('git.deleteBranch', remote ? { id: s.id, branch: name, remote: true }
-        : { id: s.id, branch: name, deleteRemote: !!alsoRemote?.checked, tip: info.tip });
+      // With what the dialog showed: the host deletes on the remote only if that is still exactly what it would delete.
+      const r = await request('git.deleteBranch', remote ? { id: s.id, branch: name, remote: true, tip: info.tip }
+        : alsoRemote?.checked ? { id: s.id, branch: name, deleteRemote: true, tip: info.tip,
+          remoteName: info.remote, remoteRef: 'refs/heads/' + info.remoteBranch, remoteTip: info.remoteTip }
+        : { id: s.id, branch: name, deleteRemote: false, tip: info.tip });
       closeModal();
       if (r.remoteError) toast(`${r.message}\n${r.remoteError}`, true);
       else toast(r.message);
