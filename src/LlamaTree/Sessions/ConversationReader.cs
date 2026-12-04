@@ -105,7 +105,8 @@ internal static partial class ConversationReader
 
     /// <summary>
     /// Reads ~/.claude/sessions/&lt;pid&gt;.json for each process. A Claude started from inside the session (a nested
-    /// claude run by a tool) has its own file, so the earliest-started interactive one is the session's own.
+    /// claude run by a tool) has its own file, so the earliest-started interactive one is the session's own. A claude -p
+    /// (run by a hook, say) is never it, though its file says "interactive" too: its entrypoint is an SDK one.
     /// </summary>
     internal static (string SessionId, string? Cwd)? FindLiveSession(IEnumerable<int> processIds)
     {
@@ -125,7 +126,7 @@ internal static partial class ConversationReader
             {
                 continue;
             }
-            if (Str(e, "sessionId") is not { } sessionId) continue;
+            if (Str(e, "sessionId") is not { } sessionId || IsPrintMode(e)) continue;
             // Process ids are reused: the file must belong to this process, not an earlier one with the same id.
             var procStart = Int64(e, "procStart");
             if (!StartedAt(pid, procStart, file)) continue;
@@ -137,6 +138,9 @@ internal static partial class ConversationReader
         }
         return best == null ? null : (best.Value.SessionId, best.Value.Cwd);
     }
+
+    /// <summary>Whether the file is a claude -p's or an SDK app's ("sdk-cli", "sdk-ts"...): it saves a conversation of its own.</summary>
+    private static bool IsPrintMode(JsonElement e) => Str(e, "entrypoint")?.StartsWith("sdk", StringComparison.OrdinalIgnoreCase) == true;
 
     /// <summary>A whole number written as a JSON number or, as Claude Code writes procStart (too big for JavaScript), a string; 0 otherwise.</summary>
     private static long Int64(JsonElement e, string name)
