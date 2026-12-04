@@ -11,7 +11,7 @@ Click a session's tile, or its tab (in the list down the left, or across the top
 - **Close a session** with the × on its tab, or middle-click the tab. After you confirm, the session is removed and its process stopped. The folder isn't touched.
 - **Reorder tabs** by dragging session, project or diff tabs, or right-click › *Move left/right*. Unknown stays last.
 - **Each session keeps its number.** A new session takes the lowest of <kbd>Ctrl</kbd>+<kbd>1</kbd>…<kbd>9</kbd> that's free, shown on its tab, and keeps it until it's closed: closing, reordering, pinning or hiding other sessions never moves it, and a closed session's number goes to the next new one. <kbd>Ctrl</kbd>+number opens that session wherever it is, showing its project if it was hidden. Right-click a session › *Shortcut ▸* to give it another number (the session that had it gets this one's in exchange) or *None*. Past nine sessions, a new one has none until you give it one. Sessions from before LlamaTree had this keep the numbers they had.
-- **Pin a session** you come back to all day: right-click › *Pin to the start of its project*. Pinned sessions come first in their project's group, with a small pin on the tab, and stay pinned when LlamaTree restarts. Right-click › *Unpin* puts it back among the others.
+- **Pin a session** you come back to all day: right-click › *Pin to the start of its project*. Pinned sessions come first in their project's group, with a small pin on the tab, and stay pinned when LlamaTree restarts. Right-click › *Unpin* puts it back among the others. Dragging does both too: drop a tab among the pinned ones to pin it there, or drag a pinned tab in among the others to unpin it.
 
 ## Side by side
 

@@ -13444,6 +13444,12 @@ const sessionDrag = {
       s.project = projectOf(target)?.id ?? null;   // shown at once; the host's reply confirms it
       request('updateSession', { id, project: s.project ?? '' }).catch((e) => toast(e.message, true));
     }
+    // Dropped among the pinned tabs it's pinned, among the others unpinned (as a browser's tabs): it takes after the
+    // tab it was dropped beside, so it stays where it was put instead of going back to its own side.
+    if (s.pinned !== target.pinned) {
+      s.pinned = target.pinned;   // shown at once; the host's reply confirms it
+      pinSession(s, s.pinned);
+    }
     applyProjectFilter();
   },
 };
