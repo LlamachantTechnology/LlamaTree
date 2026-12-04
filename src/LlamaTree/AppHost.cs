@@ -184,6 +184,7 @@ internal sealed partial class AppHost
     /// Follows the conversation each running Claude is in, so the session reopens that one: it changes with /clear or
     /// /resume inside Claude, and a session started with --continue only learns its conversation once Claude has picked
     /// it. Only conversations Claude has saved count (an unsaved one can't be resumed).
+    /// The name the conversation is given there (/rename) becomes the session's.
     /// </summary>
     private async void FollowConversations()
     {
@@ -202,6 +203,10 @@ internal sealed partial class AppHost
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (s, id) in live)
                 if (id != null && seen.Add(id)) changed |= AdoptConversation(s, id);
+            // A name given in the agent (Claude's /rename) becomes the session's. Read after the conversations are
+            // caught up, so a session moved to another (/resume) takes that one's name.
+            var named = await Task.Run(() => running.Select(r => (r.Session, Name: AgentName(r.Session))).ToList());
+            foreach (var (s, name) in named) changed |= TakeAgentName(s, name);
             if (changed) { SaveSessions(); Post(SessionList()); }
         }
         finally
@@ -218,6 +223,16 @@ internal sealed partial class AppHost
         s.Info.Command = TerminalSession.StripContinue(s.Info.Command);
         return true;
     }
+
+    /// <summary>
+    /// The name the session's conversation was given in its agent (<see cref="ConversationInfo.Name"/>): "" for none,
+    /// null while that isn't known (not saved yet, or an agent that doesn't keep such names apart).
+    /// </summary>
+    private static string? AgentName(TerminalSession s) =>
+        s.Agent is { } agent && s.Info.Conversation is { } id ? agent.FindConversation(id, s.Info.Directory)?.Name?.Trim() : null;
+
+    /// <summary>See <see cref="SessionInfo.TakeAgentName"/>.</summary>
+    private bool TakeAgentName(TerminalSession s, string? name) => sessions.ContainsKey(s.Id) && s.Info.TakeAgentName(name);
 
     /// <summary>Catches up on the session's conversation right now (before it's stopped or restarted).</summary>
     private void CatchUpConversation(TerminalSession s)
@@ -336,7 +351,7 @@ internal sealed partial class AppHost
             var info = new SessionInfo
             {
                 Name = name, Directory = confined.Folder, Command = CommandLike(p.Info.Command), Project = p.Info.Project, StartedBy = parent,
-                Within = confined.Root,
+                Within = confined.Root, AgentName = "",   // a new conversation: a name given in it later is taken
             };
             if (TerminalSession.NeedsOwnConversation(info)) info.Conversation = Guid.NewGuid().ToString();
             var session = app.AddSessionRuntime(info);
@@ -1087,6 +1102,8 @@ internal sealed partial class AppHost
                         Project = item.Project,
                         Within = item.Within,   // as resolved and checked above; checked again at each start
                         StartWithApp = item.StartWithApp,
+                        // A new conversation: a name given in it later is taken. One picked here keeps the name it has.
+                        AgentName = item.Conversation == null ? "" : null,
                     };
                     TidyConversation(info);   // a "claude --resume X" typed as the command: conversation X
                     if (item.Conversation != null && TerminalSession.CanTrackConversation(info.Command))
@@ -1109,7 +1126,7 @@ internal sealed partial class AppHost
             case "updateSession":
             {
                 var s = Get(msg);
-                if (msg.TryGetProperty("name", out var n) && !string.IsNullOrWhiteSpace(n.GetString())) s.Info.Name = n.GetString()!.Trim();
+                var name = OptStr(msg, "name")?.Trim();
                 if (msg.TryGetProperty("command", out var c) && !string.IsNullOrWhiteSpace(c.GetString()))
                 {
                     // A --resume typed into the command becomes the session's conversation.
@@ -1132,6 +1149,8 @@ internal sealed partial class AppHost
                         : TerminalSession.IsConversationId(pick) ? pick : throw new ArgumentException("That isn't a conversation id.");
                     s.Info.Command = TerminalSession.StripContinue(s.Info.Command);
                 }
+                // Renamed here: its conversation is named the same, now if its agent isn't running, else before it next starts.
+                if (!string.IsNullOrEmpty(name) && s.Info.Rename(name, s.Agent?.NamesConversations == true)) s.NameConversation();
                 if (msg.TryGetProperty("project", out _)) s.Info.Project = ProjectId(msg);
                 if (msg.TryGetProperty("startWithApp", out _)) s.Info.StartWithApp = SessionInfo.StartWithAppValue(OptStr(msg, "startWithApp"));
                 SaveSessions();

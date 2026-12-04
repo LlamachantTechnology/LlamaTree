@@ -82,6 +82,7 @@ internal sealed partial class TerminalSession : IDisposable
         if (process != null) return;
         if (Info.StartedBy != null && Info.Within == null)
             throw new IOException("An agent started this session before LlamaTree held such sessions to their folder, so it isn't started. Remove it, and start it again if it's still needed.");
+        NameConversation();   // a name given here while it ran, before the agent reads its conversation
         var generation = ++Generation;
         var p = PtyProcess.Create();
         p.Output += text => Output?.Invoke(this, text);
@@ -124,6 +125,15 @@ internal sealed partial class TerminalSession : IDisposable
     }
 
     public void Write(string data) => process?.Write(data);
+
+    /// <summary>
+    /// Gives the session's saved conversation the name it was given in LlamaTree (see <see cref="SessionInfo.NameConversation"/>),
+    /// only while its agent isn't running: a running one keeps its own name in memory and writes it again at each prompt.
+    /// </summary>
+    /// <returns>Whether it did.</returns>
+    public bool NameConversation() =>
+        !IsRunning && Agent is { } agent && Info.Conversation is { } id &&
+        Info.NameConversation(name => agent.RenameConversation(id, Info.Directory, name));
 
 
     /// <summary>The agent the session's command runs, or null for any other command.</summary>

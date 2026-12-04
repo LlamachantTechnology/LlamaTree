@@ -168,6 +168,12 @@ internal abstract class AgentProfile
     /// <inheritdoc cref="IConversationStore.Find"/>
     public ConversationInfo? FindConversation(string id, string directory) => Conversations?.Find(id, directory);
 
+    /// <inheritdoc cref="IConversationStore.Renames"/>
+    public bool NamesConversations => Conversations?.Renames == true;
+
+    /// <inheritdoc cref="IConversationStore.Rename"/>
+    public bool RenameConversation(string id, string directory, string name) => Conversations?.Rename(id, directory, name) == true;
+
     /// <inheritdoc cref="IConversationStore.Shows"/>
     public bool ShowsConversation => Conversations?.Shows == true;
 

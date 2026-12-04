@@ -18,6 +18,18 @@ internal sealed class SessionInfo
     /// </summary>
     public string? Conversation { get; set; }
     /// <summary>
+    /// The agent's name for the session's conversation (<see cref="ConversationInfo.Name"/>) as last seen or given, ""
+    /// for none. Only a different one renames the session (<see cref="TakeAgentName"/>). Null for a session from before
+    /// LlamaTree followed these names, until its agent's is first seen: that one is noted, not taken, so it doesn't undo
+    /// a name given in LlamaTree since.
+    /// </summary>
+    public string? AgentName { get; set; }
+    /// <summary>
+    /// Renamed in LlamaTree, and its conversation not named the same yet: that's done while its agent isn't running
+    /// (<see cref="TerminalSession.NameConversation"/>), straight away or before it next starts.
+    /// </summary>
+    public bool RenameConversation { get; set; }
+    /// <summary>
     /// The repository Git Changes shows, when the person picked one other than the folder's own (e.g. a session one
     /// folder above several repositories). Null for the default: the folder's repository, or the first one inside it.
     /// </summary>
@@ -50,6 +62,52 @@ internal sealed class SessionInfo
     /// closing (or signing out, which may end it without warning) leaves it, so it says what was running at the end.
     /// </summary>
     public bool WasRunning { get; set; }
+
+    /// <summary>
+    /// Follows the agent's name for the session's conversation, <paramref name="name"/> ("" for none, null if not known):
+    /// a new one becomes the session's <see cref="Name"/>, and the newest rename, so one made in LlamaTree and not yet
+    /// passed on is dropped. Its own name coming back after LlamaTree gave it changes nothing.
+    /// </summary>
+    /// <returns>Whether anything changed (to be saved).</returns>
+    public bool TakeAgentName(string? name)
+    {
+        if (name == null || name == AgentName) return false;
+        var seenBefore = AgentName != null;
+        AgentName = name;
+        if (seenBefore && name.Length > 0)
+        {
+            Name = name;
+            RenameConversation = false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Renames the session in LlamaTree to <paramref name="name"/>; its conversation is to be named the same too
+    /// (<see cref="NameConversation"/>) when <paramref name="agentNames"/> says its agent's conversations can be.
+    /// </summary>
+    /// <returns>Whether the name changed.</returns>
+    public bool Rename(string name, bool agentNames)
+    {
+        if (name == Name) return false;
+        Name = name;
+        RenameConversation = agentNames;
+        return true;
+    }
+
+    /// <summary>
+    /// Gives the conversation the session's name when it was renamed here since (<see cref="RenameConversation"/>), with
+    /// <paramref name="rename"/>, which names it and says whether it could (not while the conversation isn't saved yet).
+    /// That name is then the agent's, so it coming back changes nothing.
+    /// </summary>
+    /// <returns>Whether it was named.</returns>
+    public bool NameConversation(Func<string, bool> rename)
+    {
+        if (!RenameConversation || !rename(Name)) return false;
+        RenameConversation = false;
+        AgentName = Name;
+        return true;
+    }
 
     /// <summary>A <see cref="StartWithApp"/> from the page: "always", "running", "click", or null (its project's) for anything else.</summary>
     public static string? StartWithAppValue(string? value) => value is "always" or "running" or "click" ? value : null;

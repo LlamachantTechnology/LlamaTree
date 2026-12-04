@@ -81,6 +81,16 @@ Change the **Folder** in *Edit session* (or *Browse…* to the folder to move it
 
 The Claude and Codex conversations had in the folder go with it, so each session reopens its conversation in the new place. The new folder must not exist yet, and has to be on the same drive. Claude may ask once whether you trust the new folder.
 
+### Session and conversation names
+
+Naming a Claude conversation with `/rename` renames the session to match, within about ten seconds. The titles Claude makes up on its own don't count. Moving the session to another named conversation (`/resume`) takes that conversation's name.
+
+It works the other way too: renaming a Claude session in *Edit session* names its conversation the same, as `/rename` would, so Claude's own `/resume` list shows it. A session that isn't running has its conversation renamed straight away. A running Claude keeps its name in memory (and writes it again at each prompt), so its conversation is renamed just before the session next starts. A conversation with nothing saved in it yet is renamed at the first start after something has been. If you rename the conversation in Claude in the meantime, Claude's name wins.
+
+Sessions saved before this version keep their names until the conversation is next renamed in Claude.
+
+Codex isn't included either way: it saves the titles it makes up in the same place as the names you give, so the two can't be told apart.
+
 ### Sessions started by another session
 
 A session another session's agent started (`start_session`) is listed beneath the one that started it, indented a step, in the list down the left. Its tooltip says which session started it.
