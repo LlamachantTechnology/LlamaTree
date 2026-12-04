@@ -260,6 +260,82 @@ public sealed class RepoTrustTests : IDisposable
         Assert.Equal([("filter.a=b.clean", ""), ("filter.a=b.smudge", ""), ("filter.a=b.process", ""), ("filter.a=b.required", "false")], RepoTrust.TurnedOff(["a=b"]));
     }
 
+    // ---- N-M7: a git older than 2.31 ignores the overrides, and doesn't find the settings
+
+    [Theory]
+    [InlineData("git version 2.51.1.windows.1\n", "2.51.1")]
+    [InlineData("git version 2.39.5 (Apple Git-154)", "2.39.5")]
+    [InlineData("git version 2.25.1", "2.25.1")]
+    [InlineData("git version 2.31", "2.31")]
+    [InlineData("git: command not understood", null)]
+    [InlineData("", null)]
+    public void Gits_version_is_read_from_what_it_prints(string printed, string? version) =>
+        Assert.Equal(version == null ? null : Version.Parse(version), GitService.ParseVersion(printed));
+
+    [Theory]
+    [InlineData("2.31", true)]
+    [InlineData("2.31.0", true)]
+    [InlineData("2.51.1", true)]
+    [InlineData("3.0", true)]
+    [InlineData("2.30.9", false)]
+    [InlineData("2.25.1", false)]    // Ubuntu 20.04
+    [InlineData("1.8.3", false)]
+    [InlineData(null, false)]        // unreadable: not taken for a new one
+    public void Git_is_run_in_repositories_from_2_31_on(string? version, bool runs)
+    {
+        var why = GitService.TooOld(version == null ? null : Version.Parse(version));
+        Assert.Equal(runs, why == null);
+        if (!runs) Assert.Contains("2.31", why);
+    }
+
+    [Fact]
+    public async Task The_git_here_is_new_enough()
+    {
+        Assert.NotNull(await GitService.VersionAsync());
+        Assert.Null(await GitService.UnsupportedAsync());
+    }
+
+    [Theory]
+    [InlineData("2.30.2")]
+    [InlineData(null)]
+    public async Task With_a_git_too_old_to_turn_settings_off_nothing_runs_in_a_repository(string? version)
+    {
+        var marker = FilterTrap();
+        repo.Git("remote", "add", "origin", "ssh://git@example.invalid/x.git");
+        GitService.VersionOverride.Value = () => version == null ? null : Version.Parse(version);
+        try
+        {
+            Retouch("a.dat");
+            var status = await GitService.GetStatusAsync(repo.Root);
+            var run = await GitService.RunAsync(repo.Root, ["status", "--porcelain"]);
+            var fetch = await GitService.FetchAsync(repo.Root);
+            var commit = await GitService.CommitAsync(repo.Root, "msg", all: true);
+
+            Assert.False(File.Exists(marker), "an automatic status ran the repository's filter on a git that ignores the overrides");
+            Assert.False(status.IsRepo);
+            Assert.Null(status.Trust);
+            Assert.Contains("2.31", status.Error);   // what Git Changes shows in place of the changes
+            if (version != null) Assert.Contains($"Git {version} is too old", status.Error);
+            foreach (var r in new[] { run, fetch, commit })
+            {
+                Assert.False(r.Ok);
+                Assert.Equal(status.Error, r.Error);
+            }
+            Assert.Equal(status.Error, await RepoTrust.RefusalAsync(repo.Root, "fetch"));
+        }
+        finally
+        {
+            GitService.VersionOverride.Value = null;
+        }
+
+        // The git that's really here runs as before.
+        Retouch("a.dat");
+        var real = await GitService.GetStatusAsync(repo.Root);
+        Assert.True(real.IsRepo, real.Error);
+        Assert.False(File.Exists(marker));
+        Assert.False(real.Trust!.Trusted);
+    }
+
     // ---- Unaffected
 
     [Fact]

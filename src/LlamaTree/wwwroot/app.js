@@ -7263,7 +7263,8 @@ async function gitOp(s, type, paths) {
 
 async function renderRepo(s, body) {
   if (!s.git?.isRepo) {
-    body.replaceChildren(h('div', { class: 'git-message' }, s.git ? `${s.directory} is not inside a Git repository.` : 'Loading…'));
+    // A git error (a Git too old to run here, say) is said as it is in Git Changes, not passed off as "no repository".
+    body.replaceChildren(h('div', { class: 'git-message' }, !s.git ? 'Loading…' : s.git.error ? `Git error: ${s.git.error}` : `${s.directory} is not inside a Git repository.`));
     return;
   }
   // An unborn branch has no history to load, and git log would only fail.
@@ -10943,7 +10944,7 @@ function projectRows(projectId) {
     const o = s.git?.root && projectView.repos.get(s.git.root.toLowerCase());
     rows.push({
       path: s.directory, branch: s.git?.branch ?? null, main: false, missing: false, ahead: 0, behind: 0, changes: 0, merged: false,
-      repo: null, sessions: [s], noRepo: s.git ? !s.git.isRepo : false, pending: !s.git || (s.git.isRepo && !o), error: o?.error ?? null,
+      repo: null, sessions: [s], noRepo: s.git ? !s.git.isRepo : false, gitError: s.git?.isRepo ? null : s.git?.error ?? null, pending: !s.git || (s.git.isRepo && !o), error: o?.error ?? null,
     });
   }
   return rows;
@@ -11024,7 +11025,7 @@ function renderProjectView() {
     },
     h('span', { class: 'dot ' + (lead ? statusClass(lead) : 'exited'), title: lead ? statusText(lead) : 'No session in this worktree' }),
     h('div', { class: 'pv-branch' },
-      h('b', { title: row.branch ?? '' }, row.branch ?? (row.noRepo ? 'not a Git repository' : row.pending ? '…' : '(detached)')),
+      h('b', { title: row.branch ?? row.gitError ?? '' }, row.branch ?? (row.gitError ? 'Git can’t be used here' : row.noRepo ? 'not a Git repository' : row.pending ? '…' : '(detached)')),
       h('span', { title: row.path }, row.path, row.main ? ' · main worktree' : '', row.missing ? ' · folder missing' : '')),
     h('div', { class: 'pv-session' }, row.sessions.length
       ? row.sessions.map((s, i) => [i > 0 && ', ', h('span', { class: 'pv-name', title: s.name }, s.name)])
@@ -11108,7 +11109,7 @@ function projectRowDetail(row, files, overlapOf, pr) {
 
   // Worth knowing
   const hints = [];
-  if (row.noRepo) hints.push({ text: 'This folder isn\'t in a Git repository, so there\'s nothing to compare.' });
+  if (row.noRepo) hints.push({ text: row.gitError ?? 'This folder isn\'t in a Git repository, so there\'s nothing to compare.' });
   if (row.pending) hints.push({ text: 'Reading the repository…' });
   if (row.error) hints.push({ text: row.error, warn: true });
   if (row.behind && base) hints.push({ text: `${row.behind} commit${row.behind === 1 ? '' : 's'} behind ${base}: bring ${base} in before opening or updating a pull request.` });

@@ -122,6 +122,10 @@ internal sealed class RepoTrustStore
 /// branches, adding a worktree) are refused with <see cref="RepoTrustRequiredException"/>, and the page asks.</item>
 /// </list>
 /// Repositories with none of these settings behave exactly as before.
+/// <para>
+/// All of it needs git 2.31 (<see cref="GitService.MinimumVersion"/>). On an older one the overrides would be ignored
+/// and the settings never found, so <see cref="GitService.RunAsync"/> runs nothing in a repository and says why.
+/// </para>
 /// </summary>
 internal static class RepoTrust
 {
@@ -196,10 +200,12 @@ internal static class RepoTrust
 
     /// <summary>
     /// Why the person's <paramref name="action"/> ("fetch", say) can't run in <paramref name="dir"/> yet, or null if it can:
-    /// the repository has risky settings they haven't trusted.
+    /// the repository has risky settings they haven't trusted. With a git too old to turn settings off
+    /// (<see cref="GitService.UnsupportedAsync"/>) no repository's settings can be read or trusted, so every one is refused.
     /// </summary>
     public static async Task<string?> RefusalAsync(string dir, string action)
     {
+        if (await GitService.UnsupportedAsync() is { } old) return old;
         var s = await GetSettingsAsync(dir);
         if (s is not { Risky: true } || Store.IsTrusted(s.CommonDir, s.Hash)) return null;
         return $"This repository's own settings can run programs ({ShortList(s.Keys)}), so LlamaTree didn't {action}. Trust the repository to {action}.";
