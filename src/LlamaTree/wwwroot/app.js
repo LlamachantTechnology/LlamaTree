@@ -2617,11 +2617,18 @@ function sessionPlus(sessions, where, projectId = null) {
     title: `New session ${where}: it has none yet`,
     onclick: () => showAddDialog('new', { project: projectId === UNKNOWN ? null : projectId }),
   }, iconEl('plus'));
-  return h('button', {
-    class: 'icon-btn small session-add', 'aria-label': `New session ${where}`,
-    title: `New session ${where}: in the same folder as ${like.name}${like.git?.isRepo ? ", in a new worktree" : ""}, in a different folder, or resuming a conversation`,
-    onclick: (e) => quickAddMenu(like, e.currentTarget),
-  }, iconEl('plus'));
+  // Split: the + adds one like it straight away (as Ctrl+Shift+T does for the session you're on); its ▾ has the choices.
+  return h('span', { class: 'session-add-split' },
+    h('button', {
+      class: 'icon-btn small session-add', 'aria-label': `New session ${where}, like ${like.name}`,
+      title: `New session ${where}: another like ${like.name}, in its folder with a conversation of its own (Ctrl+Shift+T for the session you're on)`,
+      onclick: () => newSessionLike(like),
+    }, iconEl('plus')),
+    h('button', {
+      class: 'icon-btn small session-add more', 'aria-label': `More ways to add a session ${where}`, 'aria-haspopup': 'menu',
+      title: `New session ${where}: in the same folder${like.git?.isRepo ? ', in a new worktree' : ''}, in a different folder, or resuming a conversation (Ctrl+Shift+R)`,
+      onclick: (e) => quickAddMenu(like, e.currentTarget.parentElement),
+    }, iconEl('chevD')));
 }
 
 function renderSessionTabs() {
@@ -3501,6 +3508,9 @@ function handleShortcut(e) {
   if (e.ctrlKey && k === 'Tab') { cycle(e.shiftKey ? -1 : 1); return true; }
   if (mod(e) && e.shiftKey && (k === 'G' || k === 'g')) { toggleGit(); return true; }
   if (mod(e) && e.shiftKey && (k === 'N' || k === 'n')) { showAddDialog(); return true; }
+  // Ctrl+Shift+T: another session like the one you're on, at once. Ctrl+Shift+R: a new session resuming a conversation.
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'T' || k === 't')) { if ($('#modalHost').hidden) newSessionLikeCurrent(); return true; }
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'R' || k === 'r')) { resumeLikeCurrent(); return true; }
   if (mod(e) && !e.shiftKey && (k === '=' || k === '+')) { setFontSize(state.fontSize + 1); return true; }
   if (mod(e) && !e.shiftKey && k === '-') { setFontSize(state.fontSize - 1); return true; }
   if (mod(e) && !e.shiftKey && k === '0') { setFontSize(14); return true; }
@@ -4842,11 +4852,12 @@ function newSessionItems(s) {
   const p = projectOf(s);
   return [
     { header: p ? `New session in ${p.name}` : 'New session with no project' },
+    { label: `Another like "${s.name}"`, kbd: s.id === currentSession()?.id ? 'Ctrl+Shift+T' : null, action: () => newSessionLike(s) },
     { label: 'In the same folder…', action: () => quickSession(s) },
     s.git?.isRepo && { label: 'In a new worktree…', action: () => showWorktreeDialog(s) },   // worktrees need a Git repository
     '-',
     { label: 'A different folder…', action: () => showAddDialog('new', { directory: s.directory, project: s.project ?? null, server: s.server ?? null }) },
-    { label: 'Resume an existing conversation…', action: () => showAddDialog('resume', { project: s.project ?? null, server: s.server ?? null }) },
+    { label: 'Resume an existing conversation…', kbd: s.id === currentSession()?.id ? 'Ctrl+Shift+R' : null, action: () => resumeLike(s) },
   ];
 }
 
@@ -4904,17 +4915,50 @@ async function addAndOpen(item) {
   if (added) expand(added.id);
 }
 
+/** The next free name after `s`'s: "checkout-api 2" after "checkout-api", and "checkout-api 3" (not "… 2 2") after that. */
+const nameLike = (s) => freeName(s.name.replace(/ \d{1,3}$/, '') || s.name);
+
+/** A new session like `s`: its folder, project, computer and command, with a conversation of its own. */
+const sessionLike = (s, name) => ({ directory: s.directory, name, command: ownOptionsOnly(s.command), project: s.project ?? '', server: s.server ?? undefined });
+
+/**
+ * Another session like `s` straight away, under the next free name: a project's + and Ctrl+Shift+T. One at a time, so
+ * a double click or a held key doesn't add several under the same name before the first arrives.
+ */
+let addingLike = false;
+function newSessionLike(s) {
+  if (addingLike) return;
+  addingLike = true;
+  addAndOpen(sessionLike(s, nameLike(s))).catch((e) => toast(e.message, true)).finally(() => { addingLike = false; });
+}
+
+/** New session on Resume existing conversation, with `s`'s project and computer chosen. */
+function resumeLike(s) {
+  showAddDialog('resume', { project: s.project ?? null, server: s.server ?? null });
+}
+
+/** Ctrl+Shift+T: another session like the current one; with none, New session. */
+function newSessionLikeCurrent() {
+  const s = currentSession();
+  if (s) newSessionLike(s); else showAddDialog();
+}
+
+/** Ctrl+Shift+R: a new session resuming a saved conversation, in the current session's project; with none, in any. */
+function resumeLikeCurrent() {
+  const s = currentSession();
+  if (s) resumeLike(s); else showAddDialog('resume');
+}
+
 /**
  * Another session in the same folder and project, with a conversation of its own: it only asks for a name, offering
  * the next free one ("checkout-api 2"), selected so typing replaces it and Enter takes it.
  */
 function quickSession(s) {
-  const suggested = freeName(s.name);
+  const suggested = nameLike(s);
   const name = h('input', { value: suggested, spellcheck: 'false' });
   const add = () => {
     closeModal();
-    addAndOpen({ directory: s.directory, name: name.value.trim() || suggested, command: ownOptionsOnly(s.command), project: s.project ?? '', server: s.server ?? undefined })
-      .catch((e) => toast(e.message, true));
+    addAndOpen(sessionLike(s, name.value.trim() || suggested)).catch((e) => toast(e.message, true));
   };
   name.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
   openModal('New session', [field('Name', name, `In ${s.directory}`)],
