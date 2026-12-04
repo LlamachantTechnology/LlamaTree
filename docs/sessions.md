@@ -85,7 +85,16 @@ The Claude and Codex conversations had in the folder go with it, so each session
 
 Naming a Claude conversation with `/rename` renames the session to match, within about ten seconds. The titles Claude makes up on its own don't count. Moving the session to another named conversation (`/resume`) takes that conversation's name.
 
-It works the other way too: renaming a Claude session in *Edit session* names its conversation the same, as `/rename` would, so Claude's own `/resume` list shows it. A session that isn't running has its conversation renamed straight away. A running Claude keeps its name in memory (and writes it again at each prompt), so its conversation is renamed just before the session next starts. A conversation with nothing saved in it yet is renamed at the first start after something has been. If you rename the conversation in Claude in the meantime, Claude's name wins.
+It works the other way too: renaming a Claude session in *Edit session* names its conversation the same, as `/rename` would, so Claude's own `/resume` list shows it. A session that isn't running has its conversation renamed straight away. A running Claude keeps its name in memory (and writes it again at each prompt), so its conversation is renamed just before the session next starts. A conversation with nothing saved in it yet is renamed at the first start after something has been. LlamaTree says so when you rename a running session.
+
+The name is for the conversation the session was in when you renamed it, and it ends up as if it had been written at once:
+
+- If you rename that same conversation in Claude (`/rename`) before the session next starts, Claude's name wins, being the newer one.
+- If the session moves to another conversation first (`/resume`, `/clear`), the conversation you renamed still gets its name at the next start. The session meanwhile takes the other conversation's name if it has one, and keeps the name you gave it if it has none. That other conversation's own name isn't changed.
+- Move back before the next start, and the session has the name you gave it again.
+- A conversation the session left with nothing saved in it has nothing to name, so the rename is dropped.
+
+Only the latest rename is kept waiting: rename a running session twice, in two conversations, and the second one is the one passed on.
 
 Sessions saved before this version keep their names until the conversation is next renamed in Claude.
 

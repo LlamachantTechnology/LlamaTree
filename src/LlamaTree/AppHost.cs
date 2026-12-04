@@ -1132,7 +1132,7 @@ internal sealed partial class AppHost
                     // A --resume typed into the command becomes the session's conversation.
                     var (command, conversation) = TerminalSession.TakeConversation(c.GetString()!.Trim());
                     // Another agent can't open the old one's conversation.
-                    if (Agents.For(command) != s.Agent) s.Info.Conversation = null;
+                    if (Agents.For(command) != s.Agent) { s.Info.Conversation = null; s.Info.ForgetRename(); }
                     s.Info.Command = command;
                     if (conversation != null) s.Info.Conversation = conversation;
                     // A command that is now a plain claude (e.g. --continue taken out) gets a conversation of its own
@@ -1150,7 +1150,14 @@ internal sealed partial class AppHost
                     s.Info.Command = TerminalSession.StripContinue(s.Info.Command);
                 }
                 // Renamed here: its conversation is named the same, now if its agent isn't running, else before it next starts.
-                if (!string.IsNullOrEmpty(name) && s.Info.Rename(name, s.Agent?.NamesConversations == true)) s.NameConversation();
+                if (!string.IsNullOrEmpty(name) && name != s.Info.Name)
+                {
+                    var names = s.Agent?.NamesConversations == true;
+                    // The name is for the conversation it's in right now, which the follower may not have caught up on.
+                    if (names) CatchUpConversation(s);
+                    s.Info.Rename(name, names);
+                    s.NameConversation();
+                }
                 if (msg.TryGetProperty("project", out _)) s.Info.Project = ProjectId(msg);
                 if (msg.TryGetProperty("startWithApp", out _)) s.Info.StartWithApp = SessionInfo.StartWithAppValue(OptStr(msg, "startWithApp"));
                 SaveSessions();

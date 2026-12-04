@@ -105,7 +105,7 @@ public sealed class AgentNameTests : IDisposable
 
         // Renamed in LlamaTree afterwards (not passed on): Claude keeps writing its own name, which doesn't undo it.
         s.Rename("mine", agentNames: false);
-        Assert.False(s.RenameConversation);
+        Assert.Null(s.RenamedTo);
         Assert.False(s.TakeAgentName("daves app test"));
         Assert.Equal("mine", s.Name);
     }
@@ -128,24 +128,24 @@ public sealed class AgentNameTests : IDisposable
     [Fact]
     public void A_name_given_in_LlamaTree_is_written_once_the_conversation_is_free_and_comes_back_as_no_change()
     {
-        var s = new SessionInfo { Name = "github", AgentName = "github" };
+        var s = new SessionInfo { Name = "github", Conversation = Id, AgentName = "github", AgentNameOf = Id };
         Assert.False(s.Rename("github", agentNames: true));   // the same name: nothing to do
         Assert.True(s.Rename("daves app test", agentNames: true));
-        Assert.True(s.RenameConversation);
+        Assert.NotNull(s.RenamedTo);
 
         // While Claude runs it keeps writing the old name: nothing changes.
         Assert.False(s.TakeAgentName("github"));
         Assert.Equal("daves app test", s.Name);
 
         // Not saved yet: tried again later.
-        Assert.False(s.NameConversation(_ => false));
-        Assert.True(s.RenameConversation);
+        Assert.False(s.NameConversation((_, _) => false));
+        Assert.NotNull(s.RenamedTo);
 
         var given = new List<string>();
-        Assert.True(s.NameConversation(n => { given.Add(n); return true; }));
+        Assert.True(s.NameConversation((_, n) => { given.Add(n); return true; }));
         Assert.Equal(["daves app test"], given);
-        Assert.False(s.RenameConversation);
-        Assert.False(s.NameConversation(n => { given.Add(n); return true; }));   // once
+        Assert.Null(s.RenamedTo);
+        Assert.False(s.NameConversation((_, n) => { given.Add(n); return true; }));   // once
 
         // Claude reads it as the conversation's name and writes it back: no change, so no loop.
         Assert.False(s.TakeAgentName("daves app test"));
@@ -159,8 +159,116 @@ public sealed class AgentNameTests : IDisposable
         s.Rename("from LlamaTree", agentNames: true);
         Assert.True(s.TakeAgentName("from Claude"));
         Assert.Equal("from Claude", s.Name);
-        Assert.False(s.RenameConversation);
-        Assert.False(s.NameConversation(_ => true));
+        Assert.Null(s.RenamedTo);
+        Assert.False(s.NameConversation((_, _) => true));
+    }
+
+    private const string Other = "11111111-2222-3333-4444-555555555555";
+
+    /// <summary>A running session in conversation <see cref="Id"/>, named "github" there, renamed "mine" in LlamaTree.</summary>
+    private static SessionInfo RenamedWhileRunning()
+    {
+        var s = new SessionInfo { Name = "github", Conversation = Id, AgentName = "github", AgentNameOf = Id };
+        Assert.True(s.Rename("mine", agentNames: true));
+        return s;
+    }
+
+    private static List<(string Id, string Name)> NameAtNextStart(SessionInfo s, bool saved = true)
+    {
+        var given = new List<(string, string)>();
+        s.NameConversation((id, name) => { given.Add((id, name)); return saved; });
+        return given;
+    }
+
+    [Fact]
+    public void Moving_to_a_named_conversation_takes_its_name_and_keeps_the_rename_for_the_one_it_was_made_in()
+    {
+        var s = RenamedWhileRunning();
+        s.Conversation = Other;   // /resume
+        Assert.True(s.TakeAgentName("another"));
+        Assert.Equal("another", s.Name);
+        Assert.Equal("mine", s.RenamedTo);
+
+        // At the next start the conversation it was renamed in gets the name; the one it's in keeps its own.
+        Assert.Equal([(Id, "mine")], NameAtNextStart(s));
+        Assert.Null(s.RenamedTo);
+        Assert.Equal("another", s.Name);
+        Assert.Equal("another", s.AgentName);
+        Assert.False(s.TakeAgentName("another"));
+    }
+
+    [Fact]
+    public void Moving_back_before_the_next_start_gives_the_session_the_name_it_was_given_here()
+    {
+        var s = RenamedWhileRunning();
+        s.Conversation = Other;
+        s.TakeAgentName("another");
+        s.Conversation = Id;   // /resume, back again: Claude still has its old name saved
+        Assert.True(s.TakeAgentName("github"));
+        Assert.Equal("mine", s.Name);
+        Assert.False(s.TakeAgentName("github"));
+
+        Assert.Equal([(Id, "mine")], NameAtNextStart(s));
+        Assert.Equal("mine", s.AgentName);
+        Assert.False(s.TakeAgentName("mine"));
+    }
+
+    [Fact]
+    public void Moving_to_an_unnamed_conversation_keeps_the_sessions_name_and_the_rename()
+    {
+        var s = RenamedWhileRunning();
+        s.Conversation = Other;   // /clear
+        Assert.True(s.TakeAgentName(""));
+        Assert.Equal("mine", s.Name);
+        Assert.Equal([(Id, "mine")], NameAtNextStart(s));
+        Assert.Equal("", s.AgentName);   // the new one still has no name of its own
+        Assert.Equal("mine", s.Name);
+    }
+
+    [Fact]
+    public void Only_a_rename_in_claude_of_the_conversation_it_was_made_in_drops_the_rename()
+    {
+        // /rename in the conversation the session moved to: its name, and the rename is still owed to the first.
+        var moved = RenamedWhileRunning();
+        moved.Conversation = Other;
+        moved.TakeAgentName("another");
+        Assert.True(moved.TakeAgentName("renamed in Claude"));
+        Assert.Equal("renamed in Claude", moved.Name);
+        Assert.Equal([(Id, "mine")], NameAtNextStart(moved));
+
+        // /rename in the conversation it was made in: Claude's is the newest, so nothing is written.
+        var same = RenamedWhileRunning();
+        Assert.True(same.TakeAgentName("renamed in Claude"));
+        Assert.Equal("renamed in Claude", same.Name);
+        Assert.Null(same.RenamedTo);
+        Assert.Empty(NameAtNextStart(same));
+    }
+
+    [Fact]
+    public void A_rename_for_a_conversation_never_saved_waits_while_the_session_is_in_it_and_is_given_up_once_it_left()
+    {
+        var s = RenamedWhileRunning();
+        Assert.Equal([(Id, "mine")], NameAtNextStart(s, saved: false));
+        Assert.Equal("mine", s.RenamedTo);   // tried again at the next start
+
+        s.Conversation = Other;
+        s.TakeAgentName("");
+        Assert.Equal([(Id, "mine")], NameAtNextStart(s, saved: false));
+        Assert.Null(s.RenamedTo);
+        Assert.Equal("mine", s.Name);
+    }
+
+    [Fact]
+    public void A_rename_before_the_conversation_is_known_is_for_the_one_the_session_turns_out_to_be_in()
+    {
+        var s = new SessionInfo { Name = "github", AgentName = "" };   // claude --continue, not caught up yet
+        s.Rename("mine", agentNames: true);
+        Assert.Empty(NameAtNextStart(s));
+        s.Conversation = Id;
+        Assert.True(s.TakeAgentName("github"));   // seen for the first time there: a name it already had
+        Assert.Equal("mine", s.Name);
+        Assert.Equal(Id, s.RenamedConversation);
+        Assert.Equal([(Id, "mine")], NameAtNextStart(s));
     }
 
     [Fact]

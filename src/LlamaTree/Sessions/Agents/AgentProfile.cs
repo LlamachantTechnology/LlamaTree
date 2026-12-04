@@ -189,6 +189,7 @@ internal abstract class AgentProfile
         id = Id, name = Name, programs = Programs, color = Color, choosesId = ChoosesConversationId, follows = Follows,
         ownConversation = Command.OwnConversationPattern, @continue = Command.ContinuePattern, showsConversation = ShowsConversation, asks = Asks,
         suggests = HeadlessCommand != null, compact = Conversations != null ? CompactCommand : null,
+        renames = NamesConversations,
     };
 
     /// <summary>The start's questions answered from the agent's store (or, without one, as for a conversation never saved).</summary>

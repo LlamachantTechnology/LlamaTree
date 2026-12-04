@@ -127,13 +127,14 @@ internal sealed partial class TerminalSession : IDisposable
     public void Write(string data) => process?.Write(data);
 
     /// <summary>
-    /// Gives the session's saved conversation the name it was given in LlamaTree (see <see cref="SessionInfo.NameConversation"/>),
-    /// only while its agent isn't running: a running one keeps its own name in memory and writes it again at each prompt.
+    /// Gives the saved conversation the session was renamed in the name it was given in LlamaTree (see
+    /// <see cref="SessionInfo.NameConversation"/>), only while its agent isn't running: a running one keeps its own name
+    /// in memory and writes it again at each prompt.
     /// </summary>
     /// <returns>Whether it did.</returns>
     public bool NameConversation() =>
-        !IsRunning && Agent is { } agent && Info.Conversation is { } id &&
-        Info.NameConversation(name => agent.RenameConversation(id, Info.Directory, name));
+        !IsRunning && Agent is { } agent &&
+        Info.NameConversation((id, name) => agent.RenameConversation(id, Info.Directory, name));
 
 
     /// <summary>The agent the session's command runs, or null for any other command.</summary>
