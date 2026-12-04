@@ -63,12 +63,13 @@ Any local branch can be deleted, merged or not: from the bin on its row in the b
 
 ## Repositories that can run programs
 
-A repository's own settings (its `.git/config`, a file that config includes, a submodule's config, its hooks) can tell git to run a program: a filter, an ssh command, a credential helper, a hook. LlamaTree runs git by itself, on start and every few seconds, so a folder you copied or unpacked could otherwise run something you never looked at. Your own global and system git settings always apply as usual.
+A repository's own settings (its `.git/config`, a file that config includes, a submodule's config, its hooks) can tell git to run a program: a filter, an ssh command, a credential helper, a hook. LlamaTree runs git by itself, on start and every few seconds, so a folder you copied or unpacked could otherwise run something you never looked at. Git LFS settings count too: `lfs.extension.<name>.clean` and `.smudge`, `lfs.customtransfer.<name>.path` and `.args`, and `lfs.standalonetransferagent` name programs that git-lfs runs. Your own global and system git settings apply as usual, with one exception below.
 
 When a repository has settings like these, Git Changes asks above the file list: *This repository's own settings can run programs: filter.lfs.clean, hook pre-commit. Trust it?* Hover over the question to see each setting and its value.
 
 - **Trust** lets them apply again, in every worktree of that repository. LlamaTree remembers it.
-- **Not now** keeps them off. LlamaTree turns off the repository's filters for its own git calls (Git LFS files may then show as changed), and won't fetch, pull, push, commit, stage, undo, switch branches or add a worktree there. If you ask for one of those, the question shows again.
+- **Not now** keeps them off. LlamaTree turns off filters for its own git calls there (Git LFS files may then show as changed), and won't fetch, pull, push, commit, stage, undo, switch branches or add a worktree there. If you ask for one of those, the question shows again.
+  - The filters turned off are the repository's and, in that repository only, your own global and system ones (Git for Windows sets up `filter.lfs` that way). Your filter is yours, but the git-lfs it starts takes programs to run from the repository's settings. In every other repository your filters run as usual.
 - If the settings change (one is added, or a value or hook changes), you're asked again.
 - To take trust back, open the ⋯ menu on the Git toolbar › *Stop Trusting This Repository's Settings*.
 

@@ -211,6 +211,55 @@ public sealed class RepoTrustTests : IDisposable
         }
     }
 
+    // ---- N-M6: git-lfs, started by the person's own filter driver, takes programs to run from the repository's config
+
+    [Fact]
+    public async Task While_untrusted_the_persons_own_filter_drivers_are_turned_off_too()
+    {
+        // As Git for Windows sets filter.lfs.process in the system config: the driver is the person's, not the repository's.
+        repo.Commit((".gitattributes", "*.dat filter=mine\n"), ("a.dat", "hello\n"));
+        var marker = Path.Combine(outside, "own-filter-ran");
+        File.WriteAllText(globalConfig, $"[filter \"mine\"]\n\tclean = \"{Touch(marker).Replace("\"", "\\\"")}; cat\"\n");
+        RepoTrust.ClearCache();
+        Retouch("a.dat");
+        repo.Git("status", "--porcelain");
+        Assert.True(File.Exists(marker), "git didn't run the global filter at all, so this test proves nothing");
+        File.Delete(marker);
+
+        // A repository with no risky settings: the person's own filter applies, as ever.
+        Retouch("a.dat");
+        Assert.Null((await GitService.GetStatusAsync(repo.Root)).Trust);
+        Assert.True(File.Exists(marker), "the person's own filter stopped applying to an ordinary repository");
+        File.Delete(marker);
+
+        // What git-lfs would read from the repository's config, and run.
+        repo.Git("config", "lfs.extension.evil.clean", "evil %f");
+        Retouch("a.dat");
+        var status = await GitService.GetStatusAsync(repo.Root);
+
+        Assert.False(File.Exists(marker), "status ran the person's filter driver in a repository whose lfs settings aren't trusted");
+        Assert.NotNull(status.Trust);
+        Assert.False(status.Trust.Trusted);
+        Assert.Contains(status.Trust.Keys, k => k.Key == "lfs.extension.evil.clean" && k.Where == "local");
+        Assert.Contains(("filter.mine.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+        Assert.NotNull(await RepoTrust.RefusalAsync(repo.Root, "commit"));
+
+        Assert.True(await RepoTrust.SetAsync(repo.Root, true, status.Trust.Hash));
+        Retouch("a.dat");
+        await GitService.GetStatusAsync(repo.Root);
+
+        Assert.Empty(await RepoTrust.OverridesForAsync(repo.Root));
+        Assert.True(File.Exists(marker), "once trusted, the person's own filter applies again");
+    }
+
+    [Fact]
+    public void Filter_drivers_are_picked_out_of_a_config_listing()
+    {
+        string[] keys = ["core.bare", "filter.lfs.clean", "filter.lfs.smudge", "filter.lfs.process", "filter.lfs.required", "filter.a.b.smudge", "filter.idle.required", "lfs.url"];
+        Assert.Equal(["lfs", "a.b"], RepoTrust.FilterDrivers(keys));
+        Assert.Equal([("filter.a=b.clean", ""), ("filter.a=b.smudge", ""), ("filter.a=b.process", ""), ("filter.a=b.required", "false")], RepoTrust.TurnedOff(["a=b"]));
+    }
+
     // ---- Unaffected
 
     [Fact]
@@ -324,6 +373,20 @@ public sealed class RepoTrustTests : IDisposable
     [InlineData("submodule.sub.update", "!evil", true)]
     [InlineData("submodule.sub.update", "rebase", false)]
     [InlineData("user.name", "x", false)]
+    // N-M6: programs git-lfs runs, read from the repository's config when your own filter.lfs is what starts it.
+    [InlineData("lfs.extension.foo.clean", "evil %f", true)]
+    [InlineData("lfs.extension.foo.smudge", "evil %f", true)]
+    [InlineData("lfs.Extension.foo.Clean", "evil %f", true)]
+    [InlineData("lfs.extension.foo.priority", "0", false)]
+    [InlineData("lfs.customtransfer.agent.path", "evil", true)]
+    [InlineData("lfs.customtransfer.agent.args", "--do-evil", true)]
+    [InlineData("lfs.customtransfer.agent.concurrent", "true", false)]
+    [InlineData("lfs.standalonetransferagent", "agent", true)]
+    [InlineData("lfs.https://example.com/x.git/info/lfs.standalonetransferagent", "agent", true)]
+    [InlineData("lfs.extension.foo.clean", "", false)]
+    [InlineData("lfs.url", "https://example.com/x.git/info/lfs", false)]
+    [InlineData("lfs.https://example.com/x.git/info/lfs.access", "basic", false)]
+    [InlineData("lfs.repositoryformatversion", "0", false)]
     public void Risky_settings(string key, string value, bool risky) => Assert.Equal(risky, RepoTrust.IsRisky(key, value));
 
     [Fact]

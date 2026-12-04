@@ -13,7 +13,7 @@ internal sealed record RiskyKey(string Key, string? Value, string Where);
 /// <summary>What <see cref="RepoTrust"/> found in one repository (all its worktrees and submodules share it).</summary>
 /// <param name="CommonDir">The repository's common git dir; trust is kept under it.</param>
 /// <param name="Hash">Of <paramref name="Keys"/> and their values: trust holds only while this is unchanged.</param>
-/// <param name="Overrides">Config given to every git call while the repository isn't trusted (see <see cref="RepoTrust.OverridesFor"/>).</param>
+/// <param name="Overrides">Config given to every git call while the repository isn't trusted: its own filter drivers turned off (see <see cref="RepoTrust.OverridesForAsync"/>).</param>
 internal sealed record RepoSettings(string CommonDir, IReadOnlyList<RiskyKey> Keys, string Hash, IReadOnlyList<(string Key, string Value)> Overrides)
 {
     public bool Risky => Keys.Count > 0;
@@ -113,9 +113,11 @@ internal sealed class RepoTrustStore
 /// system config are theirs and always apply; the repository's own are found here by reading its config files, which
 /// runs nothing. Until the person trusts the repository:
 /// <list type="bullet">
-/// <item>every git call the app makes in it gets <see cref="RepoSettings.Overrides"/>: each filter driver the repository
-/// defines is turned off (an LFS file may then show as changed), the one kind of setting an automatic call (status, on
-/// start, on change, every 15 s) would still run;</item>
+/// <item>every git call the app makes in it gets <see cref="OverridesForAsync"/>: each filter driver is turned off (an
+/// LFS file may then show as changed), the one kind of setting an automatic call (status, on start, on change, every
+/// 15 s) would still run. That is the drivers the repository defines and, for as long as it isn't trusted, the
+/// person's own global and system ones too: their filter.lfs is theirs, but the git-lfs it starts reads programs to
+/// run (lfs.extension.*.clean, lfs.customtransfer.*.path) from the repository's config (security finding N-M6);</item>
 /// <item>commands the person starts that would run the others (fetch, pull, push, commit, stage, undo, switching
 /// branches, adding a worktree) are refused with <see cref="RepoTrustRequiredException"/>, and the page asks.</item>
 /// </list>
@@ -140,12 +142,14 @@ internal static class RepoTrust
 
     private static readonly ConcurrentDictionary<string, Location> Locations = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, Cached> Settings = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, (DateTime At, IReadOnlyList<string> Drivers)> AllDrivers = new(StringComparer.Ordinal);
 
     /// <summary>Forgets every repository read so far (tests).</summary>
     internal static void ClearCache()
     {
         Locations.Clear();
         Settings.Clear();
+        AllDrivers.Clear();
     }
 
     /// <summary>
@@ -170,13 +174,19 @@ internal static class RepoTrust
         return s is { Risky: true } ? new RepoTrustInfo(s.CommonDir, s.Hash, Store.IsTrusted(s.CommonDir, s.Hash), s.Keys) : null;
     }
 
-    /// <summary>The config every git call in <paramref name="dir"/> gets: none once trusted, or when there's nothing to turn off.</summary>
+    /// <summary>
+    /// The config every git call in <paramref name="dir"/> gets: none once trusted, or when the repository has no risky
+    /// settings. Otherwise <see cref="RepoSettings.Overrides"/>, and the same for every other filter driver git would
+    /// find there (the person's global and system ones: see <see cref="FilterDriversAsync"/>).
+    /// </summary>
     public static async Task<IReadOnlyList<(string Key, string Value)>> OverridesForAsync(string dir, CancellationToken ct = default)
     {
         try
         {
             var s = await GetSettingsAsync(dir, ct);
-            return s is { Risky: true } && !Store.IsTrusted(s.CommonDir, s.Hash) ? s.Overrides : [];
+            if (s is not { Risky: true } || Store.IsTrusted(s.CommonDir, s.Hash)) return [];
+            var all = await FilterDriversAsync(dir, s.CommonDir, ct);
+            return all.Count == 0 ? s.Overrides : s.Overrides.Concat(TurnedOff(all)).Distinct().ToList();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
@@ -217,6 +227,32 @@ internal static class RepoTrust
         var names = keys.Select(k => k.Where == "hook" ? "hook " + k.Key : k.Key).Distinct().ToList();
         return names.Count <= max ? string.Join(", ", names) : string.Join(", ", names.Take(max)) + $" and {names.Count - max} more";
     }
+
+    /// <summary>How long <see cref="FilterDriversAsync"/>'s answer is used for: the person's own config has no one place to watch for changes.</summary>
+    internal static readonly TimeSpan DriversAge = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Every filter driver git would use in <paramref name="dir"/>, wherever it's defined: the repository's config, and the
+    /// person's global and system config with what those include. Asked of git itself (config --list, which reads the
+    /// files and runs nothing), since only git knows where they all are; asked again after <see cref="DriversAge"/>. Used
+    /// only for a repository with risky settings that isn't trusted. If git can't say, the last answer stands.
+    /// </summary>
+    private static async Task<IReadOnlyList<string>> FilterDriversAsync(string dir, string commonDir, CancellationToken ct)
+    {
+        var key = RepoTrustStore.Key(commonDir);
+        var known = AllDrivers.TryGetValue(key, out var hit) ? hit : ((DateTime At, IReadOnlyList<string> Drivers)?)null;
+        if (known is { } k && DateTime.UtcNow - k.At < DriversAge) return k.Drivers;
+        var r = await GitService.RunUnguardedAsync(dir, ["config", "--list", "-z", "--name-only"], ct: ct, timeout: TimeSpan.FromSeconds(20));
+        if (!r.Ok) return known?.Drivers ?? [];
+        var drivers = FilterDrivers(r.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries));
+        AllDrivers[key] = (DateTime.UtcNow, drivers);
+        return drivers;
+    }
+
+    /// <summary>The filter drivers among config keys (as <c>git config --list --name-only</c> names them) that run a program.</summary>
+    internal static IReadOnlyList<string> FilterDrivers(IEnumerable<string> keys) =>
+        keys.Select(Split).Where(k => k.Section == "filter" && k.Sub != null && k.Name is "clean" or "smudge" or "process")
+            .Select(k => k.Sub!).Distinct(StringComparer.Ordinal).ToList();
 
     // ---- Finding the repository
 
@@ -438,6 +474,11 @@ internal static class RepoTrust
             "uploadpack" => sub == null && name == "packobjectshook" && v.Length > 0,
             "submodule" => sub != null && name == "update" && v.StartsWith('!'),
             "hook" => sub != null && name == "command" && v.Length > 0,
+            // Read by git-lfs, which the person's own filter.lfs starts: a filter to pass files through, a program
+            // to transfer with (and what it's told), and which such program does every transfer.
+            "lfs" => v.Length > 0 && (name == "standalonetransferagent" || sub != null
+                && (sub.StartsWith("extension.", StringComparison.OrdinalIgnoreCase) && name is "clean" or "smudge"
+                    || sub.StartsWith("customtransfer.", StringComparison.OrdinalIgnoreCase) && name is "path" or "args")),
             _ => false,
         };
     }
@@ -458,14 +499,19 @@ internal static class RepoTrust
     /// <summary>
     /// What turns the risky settings off for the app's own git calls. Each filter driver the repository defines is
     /// emptied (git then reads and writes the file as it is) and made not required, which an automatic status would
-    /// otherwise run. The rest are never reached by an automatic call (no network, no hooks, no editor, no merge; diffs
+    /// otherwise run; <see cref="OverridesForAsync"/> adds the person's own drivers, which could start a program
+    /// (git-lfs) that takes its orders from the repository. The rest are never reached by an automatic call (no network, no hooks, no editor, no merge; diffs
     /// pass --no-ext-diff and --no-textconv; fsmonitor and the pager are off for every call), and the person's own
     /// commands that would reach them are refused until the repository is trusted.
     /// </summary>
-    internal static IReadOnlyList<(string Key, string Value)> Overrides(IReadOnlyList<RiskyKey> keys)
+    internal static IReadOnlyList<(string Key, string Value)> Overrides(IReadOnlyList<RiskyKey> keys) =>
+        TurnedOff(keys.Select(k => Split(k.Key)).Where(k => k.Section == "filter" && k.Sub != null).Select(k => k.Sub!).Distinct(StringComparer.Ordinal));
+
+    /// <summary>The config that empties each of these filter drivers and makes it not required.</summary>
+    internal static IReadOnlyList<(string Key, string Value)> TurnedOff(IEnumerable<string> drivers)
     {
         var list = new List<(string, string)>();
-        foreach (var driver in keys.Select(k => Split(k.Key)).Where(k => k.Section == "filter" && k.Sub != null).Select(k => k.Sub!).Distinct(StringComparer.Ordinal))
+        foreach (var driver in drivers)
         {
             list.Add(($"filter.{driver}.clean", ""));
             list.Add(($"filter.{driver}.smudge", ""));
