@@ -73,6 +73,40 @@ public sealed class ConversationReaderTests : IDisposable
     }
 
     [Fact]
+    public void The_last_reply_is_the_text_after_the_last_tool_call()
+    {
+        // As Claude Code writes them: a line for each block of an answer, with thinking between blocks of text.
+        var path = Transcript("s-reply",
+            User("Draft the email to Sam") +
+            Assistant(Text("Let me read the thread first.")) +
+            Assistant(Tool("Read", new { file_path = "thread.txt" })) +
+            User(new object[] { new { type = "tool_result", tool_use_id = "t1", content = "…" } }) +
+            Assistant(new { type = "thinking", thinking = "hidden" }) +
+            Assistant(Text("Here's the draft:")) +
+            Assistant(new { type = "thinking", thinking = "hidden" }) +
+            Assistant(Text("Hi Sam,\n\nThanks for the notes.\n\n- Dave")));
+        const string draft = "Here's the draft:\n\nHi Sam,\n\nThanks for the notes.\n\n- Dave";
+
+        Assert.Equal(new LastReply(draft, Earlier: false), ConversationReader.Read("s-reply", path).LastReply());
+
+        // A prompt nothing has been said to yet: still the draft, said to be the earlier prompt's.
+        File.AppendAllText(path, User("Thanks. Now file it."));
+        Assert.Equal(new LastReply(draft, Earlier: true), ConversationReader.Read("s-reply", path).LastReply());
+
+        // While it works, the latest thing it said.
+        File.AppendAllText(path, Assistant(Text("Filing it."), Tool("Bash", new { command = "mv draft.txt sent/" })));
+        Assert.Equal(new LastReply("Filing it.", Earlier: false), ConversationReader.Read("s-reply", path).LastReply());
+    }
+
+    [Fact]
+    public void There_is_no_last_reply_until_the_agent_has_said_something()
+    {
+        Assert.Null(ConversationReader.Read("s-none", Transcript("s-none", "")).LastReply());
+        var path = Transcript("s-tools", User("Run the tests") + Assistant(Tool("Bash", new { command = "dotnet test" })));
+        Assert.Null(ConversationReader.Read("s-tools", path).LastReply());
+    }
+
+    [Fact]
     public void Meta_sidechain_compact_interrupt_and_notification_entries_are_not_prompts()
     {
         var path = Transcript("s2",

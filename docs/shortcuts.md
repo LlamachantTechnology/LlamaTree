@@ -33,6 +33,7 @@ The keys and clicks that get you around LlamaTree. On macOS, <kbd>⌘</kbd> does
 | Terminals solid or see-through | The small slider in the terminal's bottom-right corner (on the open terminal; on a tile while the pointer is over it), under a theme that allows it, such as Matrix or Tron; remembered for the theme you're on |
 | Open a file or folder named in the output | Click its path (underlined on hover once it's found to exist); right-click for *Open containing folder* and *Copy path*. Files open to view or edit, never run |
 | Read back through the conversation | Hover the ticks at the right edge; click one (or right-click › *Show conversation*) to open the Conversation tab there |
+| Copy the agent's last reply | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>, right-click › *Copy last reply*, or the copy button above the ticks. It's copied as the agent wrote it (Markdown), without the terminal's line breaks and frames; see [Copying a reply](sessions.md#copying-a-reply) |
 
 ## Git and diffs
 

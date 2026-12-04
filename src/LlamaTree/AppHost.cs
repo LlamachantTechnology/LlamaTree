@@ -228,6 +228,23 @@ internal sealed partial class AppHost
     /// <summary>The saved conversation the running session's agent is in now, or null when that isn't known.</summary>
     private string? LiveConversation(TerminalSession s) => s.Agent?.LiveConversation(s, s.ProcessIds(), OthersConversations(s));
 
+    /// <summary>
+    /// The conversation the rail and the Conversation tab show for a session, as it is on disk now: the one its agent is
+    /// in, or null when its agent's conversations can't be read or there's none yet.
+    /// </summary>
+    private async Task<Conversation?> ShownConversationAsync(TerminalSession s)
+    {
+        if (s.Agent is not { ShowsConversation: true } agent) return null;
+        // Follow the agent to the conversation it's in now, so a new session's first prompt, or the conversation
+        // after /new or /clear, shows straight away rather than once the next round of following finds it.
+        var pids = s.ProcessIds();
+        var others = OthersConversations(s);
+        var live = s.IsRunning ? await Task.Run(() => agent.LiveConversation(s, pids, others)) : null;
+        if (AdoptConversation(s, live)) { SaveSessions(); Post(SessionList()); }
+        // A stopped session shows the conversation it would resume, so a prompt can still be jumped to in it.
+        return await Task.Run(() => agent.ReadConversation(s, pids) ?? (s.IsRunning ? null : agent.ReadSavedConversation(s)));
+    }
+
     /// <summary>The conversations the other sessions are in, which <paramref name="s"/> can't be in.</summary>
     private HashSet<string> OthersConversations(TerminalSession s) =>
         sessions.Values.Where(x => x != s).Select(x => x.Info.Conversation).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -1408,17 +1425,8 @@ internal sealed partial class AppHost
                 // The conversation the session's agent is in: a light outline for the rail, or everything for the
                 // Conversation tab (full). Nothing is sent again while the page already has this version, and a page
                 // that has `count` turns of this conversation only gets its last one (which may have grown) and newer.
-                var s = Get(msg);
                 var full = Bool(msg, "full");
-                if (s.Agent is not { ShowsConversation: true } agent) return new { found = false };
-                // Follow the agent to the conversation it's in now, so a new session's first prompt, or the conversation
-                // after /new or /clear, shows straight away rather than once the next round of following finds it.
-                var pids = s.ProcessIds();
-                var others = OthersConversations(s);
-                var live = s.IsRunning ? await Task.Run(() => agent.LiveConversation(s, pids, others)) : null;
-                if (AdoptConversation(s, live)) { SaveSessions(); Post(SessionList()); }
-                // A stopped session shows the conversation it would resume, so a prompt can still be jumped to in it.
-                var conv = await Task.Run(() => agent.ReadConversation(s, pids) ?? (s.IsRunning ? null : agent.ReadSavedConversation(s)));
+                var conv = await ShownConversationAsync(Get(msg));
                 if (conv == null) return new { found = false };
                 var same = OptStr(msg, "sessionId") == conv.SessionId;
                 if (same && msg.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.Number && v.GetInt64() == conv.Version)
@@ -1442,6 +1450,13 @@ internal sealed partial class AppHost
                             tools = t.Items.Count(i => i.Kind == "tool"),
                         }),
                 };
+            }
+            case "lastReply":
+            {
+                // The agent's latest reply as it wrote it (Markdown), to copy. Read from the agent's files now rather
+                // than taken from what the page last fetched, so a reply that has only just finished is the one copied.
+                var reply = (await ShownConversationAsync(Get(msg)))?.LastReply();
+                return reply == null ? new { found = false } : new { found = true, text = reply.Text, earlier = reply.Earlier };
             }
             case "agents.installed":
                 // The agents a session here could start (their program is on the sessions' PATH), for the welcome screen.
