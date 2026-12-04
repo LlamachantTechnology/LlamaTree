@@ -82,4 +82,21 @@ public sealed class ProjectStoreTests : IDisposable
         Assert.Equal("Alice", sessions.Single().Name);
         Assert.Null(sessions.Single().Project);
     }
+
+    [Fact]
+    public void Making_a_project_of_No_project_moves_only_the_sessions_still_without_one()
+    {
+        var none = new SessionInfo { Name = "github", Directory = "." };
+        var gone = new SessionInfo { Name = "old", Directory = ".", Project = "deleted" };
+        var moved = new SessionInfo { Name = "dragged", Directory = ".", Project = "web" };
+        var other = new SessionInfo { Name = "unasked", Directory = "." };
+
+        var n = AppHost.GiveProject([none, gone, moved, other], [none.Id, gone.Id, moved.Id], new HashSet<string> { "web" }, "new");
+
+        Assert.Equal(2, n);
+        Assert.Equal("new", none.Project);
+        Assert.Equal("new", gone.Project);
+        Assert.Equal("web", moved.Project);   // given a project while the dialog was open: kept
+        Assert.Null(other.Project);           // not one of the group's when it was asked
+    }
 }

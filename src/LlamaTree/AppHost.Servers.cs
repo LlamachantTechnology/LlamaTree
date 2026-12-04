@@ -38,6 +38,7 @@ internal sealed partial class AppHost
 
     private void AddServerSession(SessionInfo info)
     {
+        info.Slot ??= SessionSlots.Free(Infos());   // as a session here (see AddSessionRuntime)
         serverSessions[info.Id] = new ServerSession(info);
         order.Add(info.Id);
         ServerFor(info.Server!);
@@ -266,6 +267,7 @@ internal sealed partial class AppHost
     {
         serverSessions.Remove(ss.Info.Id);
         order.Remove(ss.Info.Id);
+        GiveBackFrom(ss.Info.Id);
     }
 
     /// <summary>
@@ -295,6 +297,7 @@ internal sealed partial class AppHost
                 if (FindServerSession(c.Target, obj["id"]?.GetValue<string>()) is not { } ss) break;
                 obj["id"] = ss.Info.Id;
                 if (type == "exited" && ss.Running) { ss.Running = false; relay.SetPeers(RelayPeers()); }
+                if (type == "exited") GiveBack(ss.Info);   // borrowed by a session here until it stopped
                 if (type == "git.status") ss.RepoRoot = obj["root"] is JsonValue root && root.TryGetValue<string>(out var r) ? r : null;
                 window.PostJson(obj.ToJsonString());
                 break;
@@ -348,7 +351,9 @@ internal sealed partial class AppHost
                 (i.Name, i.Directory, i.Command, i.Conversation) = (Text("name"), Text("directory"), Text("command"), Maybe("conversation"));
                 save = true;
             }
+            var was = ss.Running;
             ss.Running = item["running"] is JsonValue r && r.TryGetValue<bool>(out var running) && running;
+            if (was && !ss.Running && i.GiveBack()) save = true;   // borrowed until it stopped
         }
         foreach (var gone in serverSessions.Values.Where(x => string.Equals(x.Info.Server, c.Target, StringComparison.OrdinalIgnoreCase) && !seen.Contains(x.Info.RemoteId!)).ToList())
         {
