@@ -6,8 +6,8 @@
 #            every file (the Mac disk images too), and creates a draft GitHub release with them attached. Publishing the
 #            draft (after checking its notes) is what makes the in-app updater offer it.
 #
-# Run by hand (Run pipeline) on main or on a version tag. On a tag, the tag must be v<Version> from
-# LlamaTree.csproj; the release is created for v<Version> either way. Untick "Create the GitHub release" for a
+# Run by hand (Run pipeline) on main or on a version tag; the Guard job stops a run on anything else. On a tag,
+# the tag must be v<Version> from LlamaTree.csproj; the release is created for v<Version> either way. Untick "Create the GitHub release" for a
 # trial run that only builds and signs, keeping the files on the run (Artifacts).
 #
 # Platforms: Windows, Linux and macOS are each a tickbox. A new release has all three: the one-line installs, and
@@ -65,9 +65,29 @@ variables:
   appleNotaryIssuer: '4718c1df-d56b-4160-92d4-2fc3dd984485'
 
 jobs:
+  # Before anything signs: only main or a version tag (v1.2.3) is released. A guard in this file is one a branch can
+  # take out of its own copy, so it stops a run on the wrong branch by mistake; what stops one on purpose is Azure
+  # DevOps: branch control (refs/heads/main, refs/tags/v*) and an approval on the signing pool, the GitHub service
+  # connection and the Apple secure files.
+  - job: Guard
+    displayName: 'Only main or a version tag'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+      - checkout: none
+      - script: |
+          case "$SOURCE_BRANCH" in
+            refs/heads/main|refs/tags/v[0-9]*) echo "Releasing from $SOURCE_BRANCH" ;;
+            *) echo "##vso[task.logissue type=error]Releases are made from main or a version tag (v1.2.3), not $SOURCE_BRANCH."; exit 1 ;;
+          esac
+        displayName: 'Check the branch'
+        env:
+          SOURCE_BRANCH: $(Build.SourceBranch)
+
   - ${{ if parameters.macOS }}:
     - job: macOS
       displayName: 'macOS: build, sign and notarize'
+      dependsOn: Guard
       timeoutInMinutes: 120   # notarizing is usually minutes, but Apple's queue can be slow
       pool:
         vmImage: 'macOS-15'
@@ -130,7 +150,9 @@ jobs:
   - job: Release
     displayName: 'Sign and release'   # Windows and Linux too, when ticked
     ${{ if parameters.macOS }}:
-      dependsOn: macOS
+      dependsOn: [Guard, macOS]
+    ${{ else }}:
+      dependsOn: Guard
     pool:
       name: 'SelfHostedPool'                     # the pool with the code signing agent (SafeNet token)
     steps:
