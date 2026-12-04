@@ -2260,8 +2260,9 @@ internal sealed partial class AppHost
                 return null;
             }
             case "git.suggestMessage":
-                // Visual Studio-style "Generate commit message": the session's agent describes what Commit would take.
-                return await CommitMessageService.SuggestAsync(GitDir(msg), OptStr(msg, "detail"), Get(msg).Agent);
+                // Visual Studio-style "Generate commit message": Claude (no tools) or Codex (read-only) describes what Commit
+                // would take, whichever agent the session runs.
+                return await CommitMessageService.SuggestAsync(GitDir(msg), OptStr(msg, "detail"));
             case "git.pr":
             {
                 // The open pull request for the session's branch (GitHub or Azure DevOps), plus links for its menu.

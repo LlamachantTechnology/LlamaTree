@@ -6987,7 +6987,7 @@ function commitArea(s) {
     suggest.disabled = level.disabled = total === 0 || !!s.suggesting;
     suggest.classList.toggle('busy', !!s.suggesting);
     suggest.title = s.suggesting ? 'Writing a commit message…'
-      : `Suggest a ${SUGGEST_LEVELS[suggestLevel()].toLowerCase()} commit message for the ${g?.staged.length ? 'staged changes' : 'changes'} (${suggestedBy(s)})`;
+      : `Suggest a ${SUGGEST_LEVELS[suggestLevel()].toLowerCase()} commit message for the ${g?.staged.length ? 'staged changes' : 'changes'} (${suggestedBy()})`;
   };
   msg.addEventListener('input', () => { s.commitDraft = msg.value; s.commitEdits = (s.commitEdits || 0) + 1; update(); });
   msg.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.ctrlKey && !btn.disabled) btn.click(); });
@@ -7011,14 +7011,16 @@ function suggestLevelMenu(s, x, y) {
   ]);
 }
 
-/** Who writes a session's suggested commit message: its agent, or the first installed one that can (the host says which) for a session whose agent can't. */
-function suggestedBy(s) {
-  const agent = agentOf(s.command);
-  return agent?.suggests ? agent.name : state.suggestFallback ?? 'Claude';
+/**
+ * Who writes a suggested commit message, whichever agent the session runs: Claude (with no tools), or Codex (read-only)
+ * when Claude Code isn't installed. The host says which. Never an agent that would run with its tools over the diff.
+ */
+function suggestedBy() {
+  return state.suggestFallback ?? 'Claude';
 }
 
 /**
- * Visual Studio's "Generate commit message": the session's agent writes one for what Commit would take. It replaces the box's text
+ * Visual Studio's "Generate commit message": Claude or Codex (see suggestedBy) writes one for what Commit would take. It replaces the box's text
  * as an edit, so Ctrl+Z brings back what was there.
  */
 async function suggestCommitMessage(s) {

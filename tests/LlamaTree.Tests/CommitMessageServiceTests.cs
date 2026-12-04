@@ -107,38 +107,52 @@ public sealed class CommitMessageServiceTests : IDisposable
     public void The_resolved_command_line_splits_into_program_and_arguments(string line, string program, string arguments) =>
         Assert.Equal((program, arguments), Sessions.HeadlessAgent.SplitProgram(line));
 
-    [Theory]
-    [InlineData("codex", "codex")]
-    [InlineData("claude --model opus", "claude")]
-    [InlineData("agy", "agy")]
-    [InlineData("grok", "grok")]
-    [InlineData("pwsh", "claude")]   // a session with no agent
-    public void The_sessions_own_agent_writes_the_message(string command, string writer) =>
-        Assert.Equal(writer, Sessions.HeadlessAgent.Writer(Sessions.Agents.For(command), _ => true).Id);
+    // Security finding N-M1: the diff is text from the change, so no agent that keeps its tools reads it.
 
     [Theory]
-    [InlineData("pwsh", "agy", "agy")]               // no agent of its own: the one installed
-    [InlineData("pwsh", "agy grok", "agy")]          // Antigravity before Grok, as the agents are listed
-    [InlineData("pwsh", "codex agy", "codex")]       // one that saves no conversation first
-    [InlineData("grok", "claude", "claude")]         // its own agent isn't installed here
-    [InlineData("agy", "claude agy", "agy")]         // its own when it is
-    [InlineData("pwsh", "", "claude")]               // none installed: running it says Claude wasn't found
-    [InlineData("grok", "", "grok")]                 // ...or its own wasn't
-    public void Without_its_own_agent_the_first_installed_writes_it(string command, string installed, string writer)
+    [InlineData("claude codex agy grok opencode", "claude")]   // the one with no tools
+    [InlineData("codex agy grok opencode", "codex")]           // then Codex, read-only
+    [InlineData("codex", "codex")]
+    public void Claude_then_Codex_writes_the_message_whatever_the_sessions_agent(string installed, string writer)
     {
         var here = installed.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
-        Assert.Equal(writer, Sessions.HeadlessAgent.Writer(Sessions.Agents.For(command), a => here.Contains(a.Id)).Id);
+        Assert.Equal(writer, CommitMessageService.Writer(a => here.Contains(a.Id)).Id);
+    }
+
+    [Theory]
+    [InlineData("agy grok opencode")]
+    [InlineData("opencode")]
+    [InlineData("")]
+    public void Without_Claude_or_Codex_no_other_agent_writes_it(string installed)
+    {
+        var here = installed.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+        var error = Assert.Throws<InvalidOperationException>(() => CommitMessageService.Writer(a => here.Contains(a.Id)));
+        Assert.Contains("Claude", error.Message);
+        Assert.Contains("Codex", error.Message);
+        Assert.Contains("tools", error.Message);
     }
 
     [Fact]
-    public void Writers_go_tool_less_first_then_those_that_save_nothing()
+    public void Writers_are_the_tool_less_agent_then_Codex_and_none_that_keeps_its_tools()
     {
-        Assert.Equal([Sessions.Agents.Claude, Sessions.Agents.Codex, Sessions.Agents.Antigravity, Sessions.Agents.Grok, Sessions.Agents.OpenCode], Sessions.HeadlessAgent.Writers);
-        Assert.False(Sessions.Agents.Claude.HeadlessSavesConversation);
-        Assert.False(Sessions.Agents.Codex.HeadlessSavesConversation);
-        Assert.True(Sessions.Agents.Antigravity.HeadlessSavesConversation);   // run in the app's own folder, so no session adopts it
-        Assert.True(Sessions.Agents.Grok.HeadlessSavesConversation);
-        Assert.True(Sessions.Agents.OpenCode.HeadlessSavesConversation);
+        Assert.Equal([Sessions.Agents.Claude, Sessions.Agents.Codex], Sessions.HeadlessAgent.Writers);
+        Assert.True(Sessions.Agents.Claude.HeadlessHasNoTools);
+        Assert.Contains("-s read-only", Sessions.Agents.Codex.HeadlessCommand);
+        Assert.DoesNotContain(Sessions.Agents.OpenCode, Sessions.HeadlessAgent.Writers);   // opencode run keeps its tools
+        Assert.DoesNotContain(Sessions.Agents.Antigravity, Sessions.HeadlessAgent.Writers);
+        Assert.DoesNotContain(Sessions.Agents.Grok, Sessions.HeadlessAgent.Writers);
+    }
+
+    [Theory]
+    [InlineData("opencode")]
+    [InlineData("agy")]
+    [InlineData("grok")]
+    public async Task An_agent_that_isnt_a_writer_is_refused_before_anything_starts(string command)
+    {
+        var agent = Sessions.Agents.For(command)!;
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Sessions.HeadlessAgent.RunAsync(agent, repo.Root, "Write a git commit message", "suggest a message", CancellationToken.None));
+        Assert.Contains("keep its tools", error.Message);
     }
 
     [Fact]

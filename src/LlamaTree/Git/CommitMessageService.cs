@@ -4,11 +4,15 @@ using LlamaTree.Sessions;
 namespace LlamaTree.Git;
 
 /// <summary>
-/// Suggests a commit message for a repository's changes, like Visual Studio's "Generate commit message": the session's
-/// agent runs headless (<see cref="AgentProfile.HeadlessCommand"/>, such as claude -p) with the user's own sign-in, or
-/// the first agent installed that can (<see cref="HeadlessAgent.Writer(AgentProfile?)"/>) for a session that runs
-/// something else, or whose agent isn't installed. It describes what Commit would take: the staged changes, or
-/// everything when nothing is staged.
+/// Suggests a commit message for a repository's changes, like Visual Studio's "Generate commit message": an agent runs
+/// headless (<see cref="AgentProfile.HeadlessCommand"/>) with the user's own sign-in. It describes what Commit would
+/// take: the staged changes, or everything when nothing is staged.
+/// <para>
+/// The diff and the new files' text are whatever is in the change (a pull request's file, a vendored README), so they
+/// can hold instructions meant for the agent. The writer is therefore the first installed of
+/// <see cref="HeadlessAgent.Writers"/> (Claude with no tools, then Codex read-only), whichever agent the session runs:
+/// never one that keeps its tools, as opencode run does (security finding N-M1).
+/// </para>
 /// </summary>
 internal static partial class CommitMessageService
 {
@@ -16,18 +20,21 @@ internal static partial class CommitMessageService
     private const int MaxNewFileChars = 2_000;
 
     /// <param name="detail">"short" (one line), "standard" (a line, and brief points only when needed) or "detailed".</param>
-    /// <param name="agent">The session's agent, which writes it if it can (see <see cref="Writer"/>).</param>
-    public static async Task<string> SuggestAsync(string dir, string? detail = null, AgentProfile? agent = null, CancellationToken ct = default)
+    public static async Task<string> SuggestAsync(string dir, string? detail = null, CancellationToken ct = default)
     {
         detail = NormalizeDetail(detail);
-        var writer = Writer(agent);
+        var writer = Writer(HeadlessAgent.IsInstalled);
         var prompt = await BuildPromptAsync(dir, detail) ?? throw new InvalidOperationException("There are no changes to describe.");
         var message = Finish(await HeadlessAgent.RunAsync(writer, dir, prompt, "suggest a message", ct), detail);
         return message.Length > 0 ? message : throw new InvalidOperationException($"{writer.Name} didn't suggest a message. Try again.");
     }
 
-    /// <summary>Who writes the message for a session: its agent, or the first installed that can (see <see cref="HeadlessAgent.Writer(AgentProfile?)"/>).</summary>
-    internal static AgentProfile Writer(AgentProfile? agent) => HeadlessAgent.Writer(agent);
+    /// <summary>Who writes the message, for every session: the first of <see cref="HeadlessAgent.Writers"/> that's installed.</summary>
+    /// <param name="installed">Whether an agent's headless command can be run here.</param>
+    internal static AgentProfile Writer(Func<AgentProfile, bool> installed) =>
+        HeadlessAgent.Writer(installed) ?? throw new InvalidOperationException(
+            $"Suggest needs {string.Join(" or ", HeadlessAgent.Writers.Select(a => $"{a.Name} ({a.Programs[0]})"))}, and neither was found on PATH. " +
+            "Other agents aren't used for it: they would run with their tools over the text of the change.");
 
     internal static string NormalizeDetail(string? detail) => detail is "short" or "detailed" ? detail : "standard";
 

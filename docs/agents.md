@@ -31,7 +31,7 @@ A session's command decides what it runs: `claude` for [Claude Code](https://doc
 | The agent itself started in matching light or dark colours | ✓ | not yet | not yet | not yet | not yet | No |
 | **Git** | | | | | | |
 | Git Changes, Git Repository, diffs, fetch/pull/push, pull requests, Project view | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| **Suggest** writes the commit message | ✓ Claude Code | ✓ Codex | ✓ Antigravity | ✓ Grok | ✓ OpenCode | ✓ the first installed of Claude Code, Codex, Antigravity, Grok and OpenCode |
+| **Suggest** writes the commit message (Claude Code writes it, or else Codex) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **App** | | | | | | |
 | Plugins | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Updates: sessions carry on in their conversations | ✓ | ✓ | ✓ | ✓ | ✓ | restarted |
@@ -45,7 +45,7 @@ Each Claude session is started with:
 - `--mcp-config` pointing at LlamaTree's MCP server for [panels and messages](panels.md) (your own MCP servers still load; a command that passes its own `--mcp-config` is left alone);
 - `--settings` with the app's light or dark theme, since Claude can't detect the terminal's colours on Windows (left alone if you pass your own).
 
-The conversation rail and tab read Claude's saved transcript, so they work in Claude's full-screen mode too. **Suggest** runs Claude Code as `claude -p` (see [Suggest](git.md#suggest)).
+The conversation rail and tab read Claude's saved transcript, so they work in Claude's full-screen mode too. **Suggest** runs Claude Code as `claude -p`, for every agent's sessions (see [Suggest](git.md#suggest)).
 
 ## Codex
 
@@ -54,7 +54,7 @@ The conversation rail and tab read Claude's saved transcript, so they work in Cl
 - **Saved conversations** are read from `~/.codex/sessions`, or `CODEX_HOME` when it's set.
 - **Panels and messages:** the app adds its MCP server to Codex's command line (`-c mcp_servers.llamatree.…`), with the session's token in an environment variable rather than on the command line. A command that sets that server itself is left alone.
 - **Needs your answer:** Codex reports in the terminal when it's waiting on you, so the dot doesn't depend on reading its screen (see [below](#other-agents-the-needs-your-answer-dot)).
-- **Suggest** runs `codex exec --ephemeral -s read-only` with low reasoning: read-only and not saved as a conversation, using a little of your Codex plan.
+- **Suggest** is written by Claude Code when it's installed, in Codex sessions too. Without it, Suggest runs `codex exec --ephemeral -s read-only` with low reasoning: read-only and not saved as a conversation, using a little of your Codex plan.
 - **Commands that choose for themselves:** `codex resume …` and `codex fork …` keep their own choice of conversation, and Codex's other subcommands (`codex exec`, say) run as they are.
 
 ## Antigravity
@@ -64,7 +64,7 @@ The conversation rail and tab read Claude's saved transcript, so they work in Cl
 - **Saved conversations** are read from `~/.gemini/antigravity-cli`: each conversation's transcript, the title agy gave it, and the folder of the prompt it started with (from agy's prompt history). Moving a session's folder doesn't move its agy conversations, since agy also keeps their folder in databases of its own.
 - **Panels and messages:** agy can't be given an MCP server for one session, so before its first session LlamaTree adds itself to agy's MCP servers (`agy mcp add llamatree <LlamaTree> mcp-bridge`) unless it's there already. That server finds the session from the session's environment, and offers nothing to an agy started outside LlamaTree. Each session also starts with `--settings` allowing LlamaTree's tools without asking, keeping your own permissions from agy's `settings.json` (which is only read). A command that passes its own `--settings` is left alone.
 - **Commands that choose for themselves:** `agy --conversation <id>` keeps its choice, and `agy -p` and agy's subcommands run as they are.
-- **Suggest** runs `agy -p` with low effort and slash commands off, the diff sent as stream-json on its standard input. agy has no way to save nothing, so each run is kept as an agy conversation; it runs in a folder of LlamaTree's own (`headless` in its local data folder), so no session takes it for its conversation.
+- **Suggest** isn't written by agy: Claude Code or Codex writes it (see [Suggest](git.md#suggest)).
 
 ## Grok
 
@@ -73,7 +73,7 @@ The conversation rail and tab read Claude's saved transcript, so they work in Cl
 - **Saved conversations** are read from `~/.grok/sessions`, or `GROK_HOME` when it's set. `grok -p` runs aren't listed. Moving a session's folder doesn't move its Grok conversations yet.
 - **Panels and messages:** as for agy, LlamaTree adds itself to grok's MCP servers once (`grok mcp add llamatree -- <LlamaTree> mcp-bridge`), and each session starts with `--allow mcp__llamatree` so LlamaTree's tools don't ask each time.
 - **Commands that choose for themselves:** `grok --resume …`, `--session-id` and `--fork-session` keep their own choice, and `grok -p` and grok's subcommands run as they are.
-- **Suggest** runs `grok -p` with every tool denied (`--deny "*"`), no web search and no subagents, the diff on its standard input. As for agy, it runs in LlamaTree's own folder, since grok keeps each run.
+- **Suggest** isn't written by grok: Claude Code or Codex writes it (see [Suggest](git.md#suggest)).
 
 ## OpenCode
 
@@ -85,7 +85,7 @@ OpenCode keeps its conversations in a database of its own. LlamaTree doesn't ope
 - **Conversation rail, tab and context meter** are read from the running OpenCode. A stopped session's conversation, the resume picker and conversation titles come from `opencode export` and `opencode db`, which take most of a second each, so LlamaTree asks again only once OpenCode's database (`~/.local/share/opencode/opencode.db`, or `XDG_DATA_HOME`/`OPENCODE_DB`) has changed. The picker shows OpenCode's conversations once OpenCode has run on this computer.
 - **Panels and messages:** LlamaTree adds its MCP server through `OPENCODE_CONFIG_CONTENT`, which OpenCode merges with its own config, with the session's token taken from the environment (`{env:LLAMATREE_PANEL_TOKEN}`) and its tools (`llamatree_*`) allowed without asking. Config of your own in that variable is kept, and so is an MCP server named `llamatree` you set up yourself.
 - **Commands that choose for themselves:** `opencode --session …` and `--continue` keep their own choice, `--port` keeps its port (with `--port 0` the session can't follow OpenCode), and `opencode run` and OpenCode's other subcommands run as they are.
-- **Suggest** runs `opencode run --format json`, the diff on its standard input. It runs with OpenCode's tools: with every tool denied or turned off, OpenCode never answers. As for agy, it runs in LlamaTree's own folder, since OpenCode keeps each run.
+- **Suggest** isn't written by OpenCode: `opencode run` never answers with its tools denied, and with them a diff's text could have it run commands. Claude Code or Codex writes it (see [Suggest](git.md#suggest)).
 
 LlamaTree only adds its MCP server to agy or grok when it's missing, or when the LlamaTree it names has been moved or deleted, so two copies of LlamaTree don't keep changing it. To take it out, run `agy mcp remove llamatree` or `grok mcp remove llamatree`; LlamaTree adds it again the next time it starts a session of that agent.
 

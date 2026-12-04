@@ -6,38 +6,37 @@ namespace LlamaTree.Sessions;
 
 /// <summary>
 /// Runs an agent once, headless, with a prompt on its standard input and its answer on standard output
-/// (<see cref="AgentProfile.HeadlessCommand"/>: claude -p with no tools, codex exec read-only, agy -p, grok -p or opencode run). It
-/// runs with the user's own sign-in, in the same clean environment sessions get. The commit message suggester and the
-/// plugins' ask request use it (ask with a tool-less agent when one is installed, see <see cref="SessionAssistant.WriterFor"/>).
+/// (<see cref="AgentProfile.HeadlessCommand"/>: claude -p with no tools, or codex exec read-only). It runs with the
+/// user's own sign-in, in the same clean environment sessions get. The commit message suggester and the plugins' ask
+/// request use it. What it's sent isn't the person's own words (a diff, sessions' conversations), so only an agent of
+/// <see cref="Writers"/> is run, whichever agent the session has.
 /// </summary>
 internal static class HeadlessAgent
 {
     public static readonly TimeSpan Timeout = TimeSpan.FromMinutes(2);
 
     /// <summary>
-    /// The agents that can answer, best first: those with no tools (Claude), then those that save no conversation (Codex),
-    /// then the rest (Antigravity, Grok, OpenCode), each group in <see cref="Agents.All"/> order.
+    /// The agents that may be run headless, best first: those with no tools (<see cref="AgentProfile.HeadlessHasNoTools"/>:
+    /// Claude), then Codex, whose read-only sandbox can change nothing. Not the session's own agent, and never
+    /// Antigravity, Grok or OpenCode (<see cref="AgentProfile.HeadlessSavesConversation"/>): opencode run keeps its
+    /// tools, so text in a diff could have it run commands (security finding N-M1), and each of the three keeps what
+    /// it's sent as a conversation of its own.
     /// </summary>
-    internal static IReadOnlyList<AgentProfile> Writers { get; } = Agents.All.Where(a => a.HeadlessCommand != null)
-        .OrderByDescending(a => a.HeadlessHasNoTools).ThenBy(a => a.HeadlessSavesConversation).ToList();
+    internal static IReadOnlyList<AgentProfile> Writers { get; } = Agents.All.Where(a => a.HeadlessCommand != null && !a.HeadlessSavesConversation)
+        .OrderByDescending(a => a.HeadlessHasNoTools).ToList();
+
+    /// <summary>The first of <see cref="Writers"/> that's installed, or null when none is.</summary>
+    /// <param name="installed">Whether an agent's headless command can be run here.</param>
+    internal static AgentProfile? Writer(Func<AgentProfile, bool> installed) => Writers.FirstOrDefault(installed);
+
+    /// <summary>Who writes a suggested commit message, for the button's tooltip: the first installed, checked once a run.</summary>
+    public static string FallbackName => fallback.Value.Name;
+    private static readonly Lazy<AgentProfile> fallback = new(() => Writer(IsInstalled) ?? Writers[0]);
 
     /// <summary>
-    /// The agent that answers for a session: its own when it can and is installed, else the first of <see cref="Writers"/>
-    /// that's installed, so a session with no agent, or whose agent isn't installed here, still gets an answer.
+    /// The folder runs that save a conversation went in, while Antigravity, Grok and OpenCode still wrote commit
+    /// messages: the app's own, empty. A conversation had there is no session's (see <see cref="OpenCodeConversations"/>).
     /// </summary>
-    public static AgentProfile Writer(AgentProfile? agent) => Writer(agent, IsInstalled);
-
-    /// <param name="installed">Whether an agent's headless command can be run here.</param>
-    internal static AgentProfile Writer(AgentProfile? agent, Func<AgentProfile, bool> installed) =>
-        agent?.HeadlessCommand != null && installed(agent) ? agent
-        : Writers.FirstOrDefault(installed)
-          ?? (agent?.HeadlessCommand != null ? agent : Agents.Claude);   // none installed: running it says what wasn't found
-
-    /// <summary>Who writes for a session with no agent of its own that can: the first installed, checked once a run.</summary>
-    public static string FallbackName => fallback.Value.Name;
-    private static readonly Lazy<AgentProfile> fallback = new(() => Writer(null));
-
-    /// <summary>The folder a run that saves a conversation goes in (<see cref="AgentProfile.HeadlessSavesConversation"/>): the app's own, empty.</summary>
     internal static string ScratchFolder()
     {
         var folder = Path.Combine(AppProfile.CustomFolder ?? AppProfile.LocalFolder, "headless");
@@ -64,15 +63,14 @@ internal static class HeadlessAgent
         catch (InvalidOperationException) { return true; }   // found, but can't be run safely: RunAsync says why
     }
 
-    /// <param name="dir">
-    /// The folder to run in: one the user already trusts, such as a session's. An agent that saves what it's asked runs in
-    /// <see cref="ScratchFolder"/> instead, so no session in <paramref name="dir"/> takes the run for its conversation.
-    /// </param>
+    /// <param name="agent">One of <see cref="Writers"/>; any other is refused before anything is started.</param>
+    /// <param name="dir">The folder to run in: one the user already trusts, such as a session's.</param>
     /// <param name="task">What the agent was asked to do, for the error when it can't: "suggest a message", "answer".</param>
     public static async Task<string> RunAsync(AgentProfile agent, string dir, string prompt, string task, CancellationToken ct)
     {
-        var where = agent.HeadlessSavesConversation ? ScratchFolder() : dir;
-        var output = await RunCommandAsync(agent, agent.HeadlessCommand!, where, agent.HeadlessInput(prompt), task, ct);
+        if (!Writers.Contains(agent))
+            throw new InvalidOperationException($"{agent.Name} isn't used to {task}: run this way it would keep its tools.");
+        var output = await RunCommandAsync(agent, agent.HeadlessCommand!, dir, agent.HeadlessInput(prompt), task, ct);
         try { return agent.HeadlessAnswer(output); }
         catch (InvalidOperationException ex) { throw new InvalidOperationException($"{agent.Name} couldn't {task}: {ex.Message}"); }
     }
