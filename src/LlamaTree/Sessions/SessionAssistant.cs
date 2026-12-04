@@ -14,8 +14,8 @@ internal sealed record AssistantAnswer(string Answer, string Writer, IReadOnlyLi
 /// <summary>
 /// Answers a question about your sessions ("what is Checkout waiting on?", "which session touched the import?") from their
 /// conversations: the prompts you sent, what each agent answered and the tools it used. The answer is written by an agent
-/// run headless with your own sign-in (see <see cref="HeadlessAgent"/>): Claude with no tools, or Codex read-only when
-/// Claude isn't installed (<see cref="WriterFor"/>). Nothing here types into a session or changes a file.
+/// run headless with your own sign-in (see <see cref="HeadlessAgent"/>): Claude with no tools, and no other agent
+/// (<see cref="WriterFor"/>). Nothing here types into a session or changes a file.
 /// </summary>
 internal static class SessionAssistant
 {
@@ -41,22 +41,25 @@ internal static class SessionAssistant
     }
 
     /// <summary>
-    /// The agents that may answer, best first: those whose headless command has no tools (<see cref="AgentProfile.HeadlessHasNoTools"/>:
-    /// Claude), then the rest (Codex), each group in <see cref="Agents.All"/> order. Not one that keeps what it's asked
-    /// (<see cref="AgentProfile.HeadlessSavesConversation"/>: Antigravity, Grok, OpenCode), which would keep the sessions' conversations
-    /// in its own history. Not the sessions' own agent: a plugin names the sessions, so it would be choosing the agent too.
+    /// The agents that may answer: only those whose headless command has no tools (<see cref="AgentProfile.HeadlessHasNoTools"/>:
+    /// Claude). A plugin writes the question and sees the answer, so an agent that can read a file would read it for the
+    /// plugin: codex exec has no switch that takes all its tools away, and its read-only sandbox still reads any file
+    /// (~/.ssh, the panel tokens). Not the sessions' own agent either: a plugin names the sessions, so it would be
+    /// choosing the agent too.
     /// </summary>
-    internal static IReadOnlyList<AgentProfile> Writers { get; } =
-        HeadlessAgent.Writers.Where(a => !a.HeadlessSavesConversation).ToList();
+    internal static IReadOnlyList<AgentProfile> Writers { get; } = HeadlessAgent.Writers.Where(a => a.HeadlessHasNoTools).ToList();
 
     /// <summary>
-    /// The first of <see cref="Writers"/> that's installed, whichever agent the sessions run. One with tools (Codex) answers
-    /// only when no tool-less one is installed: codex exec has no switch that takes all its tools away, and its read-only
-    /// sandbox still reads any file (~/.ssh, the panel tokens). The grant dialog says so.
+    /// The first of <see cref="Writers"/> that's installed, whichever agent the sessions run. With none installed the
+    /// question is refused, whatever else is (security finding H1): no agent with tools stands in. The grant dialog says so.
     /// </summary>
     internal static AgentProfile WriterFor(Func<AgentProfile, bool> installed) =>
         Writers.FirstOrDefault(installed) ?? throw new InvalidOperationException(
-            $"No agent that can answer was found on PATH ({string.Join(", ", Writers.Select(a => $"{a.Name}: {a.Programs[0]}"))}).");
+            $"Questions about your sessions are answered by {WriterNames}, which runs with no tools, and it wasn't found on PATH. " +
+            "No other agent answers them: it could read your files, and the plugin that asked would see what it read.");
+
+    /// <summary>"Claude Code (claude)": who may answer, for the message when none is installed.</summary>
+    private static string WriterNames => string.Join(" or ", Writers.Select(a => $"{(a == Agents.Claude ? "Claude Code" : a.Name)} ({a.Programs[0]})"));
 
     /// <summary>The request for the agent: the rules, the sessions and their conversations, earlier questions, then the question.</summary>
     internal static string BuildPrompt(string question, IReadOnlyList<AssistantExchange> history, IReadOnlyList<SessionBrief> sessions, DateTime now)
