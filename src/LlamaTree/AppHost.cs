@@ -815,6 +815,9 @@ internal sealed partial class AppHost
     /// </summary>
     private void StartProcess(TerminalSession s, JsonElement msg)
     {
+        // Its conversation is being rewritten for the new folder: what it wrote meanwhile would be lost in the swap.
+        if (movingSessions.Contains(s.Id))
+            throw new InvalidOperationException($"“{s.Info.Name}” is moving to another folder. Start it again once the move has finished.");
         var i = s.Info;
         var before = (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation);
         try { s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)); }
@@ -1037,6 +1040,8 @@ internal sealed partial class AppHost
         }
         // Every session's Git watch lets go: one in another worktree of a repository being moved watches inside it too.
         foreach (var x in sessions.Values) x.StopGitWatch();
+        // None of them starts until the move, conversations included, has finished (see StartProcess).
+        foreach (var x in moving) movingSessions.Add(x.Id);
         try
         {
             await FolderMove.MoveAsync(from, to);
@@ -1060,9 +1065,13 @@ internal sealed partial class AppHost
         }
         finally
         {
+            foreach (var x in moving) movingSessions.Remove(x.Id);
             foreach (var x in sessions.Values.ToList()) _ = x.InitGitAsync();
         }
     }
+
+    /// <summary>The sessions whose folder is moving, which can't start until it has (see MoveFolder).</summary>
+    private readonly HashSet<string> movingSessions = [];
 
     /// <summary>
     /// Removes a session here: its process ends, its panels go with it (its conversation stays, to resume).
