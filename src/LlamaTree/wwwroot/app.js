@@ -416,14 +416,15 @@ function projectTag(s) {
 }
 
 /**
- * Visible sessions, grouped by project in project order (no project last), keeping their own order within a group,
- * except that a session another started (start_session) comes straight after the one that started it, and its siblings.
+ * Visible sessions, grouped by project in project order (no project last), pinned ones first in their group, keeping
+ * their own order otherwise, except that a session another started (start_session) comes straight after the one that
+ * started it, and its siblings.
  */
 function visibleSessions() {
   return nestStarted(state.sessions
     .map((s, i) => ({ s, i }))
     .filter(({ s }) => isVisible(s))
-    .sort((a, b) => projectIndex(a.s) - projectIndex(b.s) || a.i - b.i)
+    .sort((a, b) => projectIndex(a.s) - projectIndex(b.s) || b.s.pinned - a.s.pinned || a.i - b.i)
     .map(({ s }) => s));
 }
 
@@ -780,7 +781,7 @@ function renderNav() {
   // Sessions folded away beneath a collapsed starter aren't listed; they still have their tiles and Ctrl+1…9.
   const shown = all.filter((s) => !foldedAway(s));
   const tabOf = (s) => {
-    const tab = sessionTab(s, all.indexOf(s), true);   // the index gives its Ctrl+1…9, as in the tab row
+    const tab = sessionTab(s, true);
     // One another session started sits beneath it (see nestStarted).
     if (s.nestDepth > 0) {
       tab.classList.add('nested');
@@ -1808,6 +1809,8 @@ function syncSessions(list, projects) {
     }
     s.project = info.project || null;
     s.startWithApp = info.startWithApp || null;   // see showEditDialog
+    s.slot = info.slot || 0;   // its own Ctrl+1…9, 0 for none (see goToSlot)
+    s.pinned = !!info.pinned;   // first in its project's group
     s.autoStart = !!info.autoStart;   // the app has just opened, and this session starts with it
     // Running already: it ran on in the session host while no window was open (its output follows as a replay).
     if (info.running && !s.running) s.started = true;
@@ -2536,12 +2539,12 @@ async function loadConversationInfo(s) {
 }
 
 /**
- * A session's tab, `i` its place among the visible sessions (for its Ctrl+1…9). The label and the close button are
- * sibling buttons, since one button can't contain another: both stay reachable with Tab, and Enter or Space on the label
+ * A session's tab, with its Ctrl+1…9 (its own, see SessionSlots) and a pin when it's pinned. The label and the close
+ * button are sibling buttons, since one button can't contain another: both stay reachable with Tab, and Enter or Space on the label
  * switches sessions. A click elsewhere on the tab counts as the label's. With `marks` (the list down the left), it also
  * shows which agent the session runs and where (see sessionMarks).
  */
-function sessionTab(s, i, marks = false) {
+function sessionTab(s, marks = false) {
   return h('div', {
     class: 'session-tab' + (state.expandedId === s.id ? ' active' : isOpen(s) ? ' in-pane' : '') + (['working', 'asking'].includes(statusClass(s)) ? ' ' + statusClass(s) : ''),
     'data-id': s.id,
@@ -2561,11 +2564,12 @@ function sessionTab(s, i, marks = false) {
     oncontextmenu: (e) => { e.preventDefault(); sessionMenu(s, e.clientX, e.clientY, 'sessionTab'); },
   }, h('button', { class: 'tab-label' },
     statusDot(s),
+    s.pinned && h('span', { class: 'tab-pin', title: 'Pinned: first in its project (right-click › Unpin)' }, iconEl('pin')),
     // Down the left, its branch beneath the name.
     marks ? h('span', { class: 'tab-text' }, h('span', { class: 'tab-name' }, s.name), tabBranch(s)) : h('span', { class: 'tab-name' }, s.name),
     // Down the left, icons for its agent and where it runs; across the top, the server's name for a session on one.
     marks ? sessionMarks(s) : s.server &&h('span', { class: 'tab-server' + (serverDown(s) ? ' down' : ''), title: serverTitle(serverOf(s)) }, iconEl('server'), h('span', {}, serverName(serverOf(s)))),
-    i < 9 ? h('span', { class: 'key' }, `Ctrl+${i + 1}`) : null),
+    s.slot ? h('span', { class: 'key' }, `Ctrl+${s.slot}`) : null),
   // Closing a session tab removes the session, after the same confirmation as "Remove session…".
   h('button', { class: 'icon-btn small tab-close', title: 'Close session…', onclick: () => confirmRemove(s) }, iconEl('close')));
 }
@@ -2629,7 +2633,7 @@ function renderSessionTabs() {
   // Visible sessions only, grouped by project. Each group is outlined in its project's colour and named once at its
   // start, so the tabs themselves carry no project tag. In the Left layout they're listed down the left instead.
   const shown = state.navLayout === 'left' ? [] : visibleSessions();
-  const tabs = shown.map((s, i) => sessionTab(s, i));
+  const tabs = shown.map((s) => sessionTab(s));
   if (state.navLayout === 'left') {
     host.replaceChildren();
     renderNav();
@@ -3489,11 +3493,7 @@ function handleShortcut(e) {
     if (v) showView(v.id);
     return true;
   }
-  if (mod(e) && !e.altKey && !e.shiftKey && digit) {
-    const s = visibleSessions()[+digit - 1];   // matches the Ctrl+N hints on the visible tabs
-    if (s) expand(s.id);
-    return true;
-  }
+  if (mod(e) && !e.altKey && !e.shiftKey && digit) { goToSlot(+digit); return true; }
   if (mod(e) && !e.shiftKey && (k === 'PageUp' || k === 'PageDown')) { cycleDoc(k === 'PageUp' ? -1 : 1); return true; }
   if (mod(e) && k === 'F4') { if (docHasKeys()) closeDoc(docs.active); return true; }
   // Ctrl+W closes a diff or Conversation tab. On the terminal it isn't taken: it deletes a word in Claude's prompt.
@@ -3793,10 +3793,45 @@ function sessionMenu(s, x, y, from = 'session') {
     '-',
     { label: 'Move left', action: () => moveSession(s, -1) },
     { label: 'Move right', action: () => moveSession(s, 1) },
+    { label: s.pinned ? 'Unpin' : 'Pin to the start of its project', icon: 'pin', action: () => pinSession(s, !s.pinned) },
+    shortcutItem(s),
     '-',
     { label: 'Remove session…', danger: true, action: () => confirmRemove(s) },
     ...pluginMenuItems(from, pluginSessionContext(s)),
   ]);
+}
+
+/**
+ * Ctrl+1…9: the session with that number, which it keeps for its lifetime (SessionSlots in SessionStore.cs), so closing
+ * another doesn't move it. One in a hidden project is shown, its project with it.
+ */
+function goToSlot(n) {
+  const s = state.sessions.find((x) => x.slot === n);
+  if (!s) return;
+  if (!isVisible(s)) toggleProject(groupOf(s));
+  expand(s.id);
+}
+
+/** Shortcut ▸ in a session's menu: Ctrl+1…9 for it (taking one another has swaps theirs for its own), or none. */
+function shortcutItem(s) {
+  const holder = (n) => state.sessions.find((x) => x !== s && x.slot === n);
+  const set = (slot) => request('session.shortcut', { id: s.id, slot }).catch((e) => toast(e.message, true));
+  return {
+    label: 'Shortcut', kbd: s.slot ? `Ctrl+${s.slot}` : '',
+    submenu: [
+      ...Array.from({ length: 9 }, (_, i) => i + 1).map((n) => ({
+        label: `Ctrl+${n}`, checked: s.slot === n || undefined, kbd: holder(n)?.name ?? '',
+        title: holder(n) ? `“${holder(n).name}” has it now; it gets ${s.slot ? `Ctrl+${s.slot}` : 'none'} instead` : null,
+        action: () => set(n),
+      })),
+      '-',
+      { label: 'None', checked: !s.slot || undefined, action: () => set(0) },
+    ],
+  };
+}
+
+function pinSession(s, pinned) {
+  request('session.pin', { id: s.id, pinned }).catch((e) => toast(e.message, true));
 }
 
 function terminalMenu(s, x, y) {
@@ -4012,10 +4047,11 @@ function openTermPath(s, link, inFolder = false) {
 }
 
 function moveSession(s, delta) {
-  // Swap with the neighbour shown next to it, within its own project group (tabs are grouped by project).
+  // Swap with the neighbour shown next to it, within its own project group (tabs are grouped by project), and among the
+  // pinned or the unpinned, since pinned ones stay first.
   const shown = visibleSessions();
   const neighbour = shown[shown.indexOf(s) + delta];
-  if (!neighbour || projectIndex(neighbour) !== projectIndex(s)) return;
+  if (!neighbour || projectIndex(neighbour) !== projectIndex(s) || neighbour.pinned !== s.pinned) return;
   const ids = state.sessions.map((x) => x.id);
   const i = ids.indexOf(s.id), j = ids.indexOf(neighbour.id);
   [ids[i], ids[j]] = [ids[j], ids[i]];

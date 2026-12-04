@@ -302,6 +302,9 @@ svg.ic { width: 16px; height: 16px; flex: none; display: block; }
 /* Side by side, the other open sessions: open, but without the keyboard. */
 .session-tab.in-pane { border-color: var(--border); border-style: dashed; color: var(--text); }
 .session-tab .key { color: var(--text-faint); font-size: 11px; }
+/* A pinned session's pin, before its name (sessionTab in app.js) */
+.session-tab .tab-pin { display: inline-flex; flex: none; margin: 0 -3px; color: var(--text-faint); }
+.session-tab .tab-pin svg.ic { width: 11px; height: 11px; }
 .session-tab .tab-label {
   display: inline-flex; align-items: center; gap: 7px; height: 100%; padding: 0; border: 0; background: none; cursor: pointer;
 }

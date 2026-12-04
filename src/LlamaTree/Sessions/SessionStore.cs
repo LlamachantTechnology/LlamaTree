@@ -50,6 +50,14 @@ internal sealed class SessionInfo
     /// closing (or signing out, which may end it without warning) leaves it, so it says what was running at the end.
     /// </summary>
     public bool WasRunning { get; set; }
+    /// <summary>
+    /// The session's Ctrl+1…9: kept for its lifetime, so closing another doesn't move it (see <see cref="SessionSlots"/>).
+    /// 0 for none (all nine were taken when it was made, or you took it off); null only in a file saved before sessions
+    /// had one, until it's given one as LlamaTree opens.
+    /// </summary>
+    public int? Slot { get; set; }
+    /// <summary>Pinned: listed first in its project's group.</summary>
+    public bool Pinned { get; set; }
 
     /// <summary>A <see cref="StartWithApp"/> from the page: "always", "running", "click", or null (its project's) for anything else.</summary>
     public static string? StartWithAppValue(string? value) => value is "always" or "running" or "click" ? value : null;
@@ -64,6 +72,60 @@ internal sealed class SessionInfo
         "running" => WasRunning,
         _ => false,
     };
+}
+
+/// <summary>
+/// Each session's Ctrl+1…9 (<see cref="SessionInfo.Slot"/>): a new session takes the lowest one free and keeps it until
+/// it's closed, which frees it for the next new one; you can give a session another one, or none.
+/// </summary>
+internal static class SessionSlots
+{
+    public const int Count = 9;
+
+    /// <summary>The lowest slot none of <paramref name="sessions"/> has, or 0 when all nine are taken.</summary>
+    public static int Free(IEnumerable<SessionInfo> sessions)
+    {
+        var taken = sessions.Select(s => s.Slot ?? 0).ToHashSet();
+        for (var n = 1; n <= Count; n++) if (!taken.Contains(n)) return n;
+        return 0;
+    }
+
+    /// <summary>
+    /// As LlamaTree opens: a slot that isn't 0…9, or that an earlier session already has, is dropped, and each session
+    /// without one (saved before sessions had them) gets the lowest free, in the order they're shown (by project, in
+    /// <paramref name="projectOrder"/>, then their own order, no project last), so they keep the keys they had.
+    /// </summary>
+    /// <returns>Whether any changed, so the file is saved.</returns>
+    public static bool Settle(IReadOnlyList<SessionInfo> sessions, IEnumerable<string> projectOrder)
+    {
+        var changed = false;
+        var seen = new HashSet<int>();
+        foreach (var s in sessions)
+        {
+            if (s.Slot is not { } n) continue;
+            if (n is < 0 or > Count || (n > 0 && !seen.Add(n))) (s.Slot, changed) = (null, true);
+        }
+        var place = projectOrder.Select((p, i) => (p, i)).DistinctBy(x => x.p).ToDictionary(x => x.p, x => x.i);
+        int Place(SessionInfo s) => s.Project is { } p && place.TryGetValue(p, out var i) ? i : int.MaxValue;
+        foreach (var s in sessions.Select((s, i) => (s, i)).OrderBy(x => Place(x.s)).ThenBy(x => x.i).Select(x => x.s))
+        {
+            if (s.Slot != null) continue;
+            s.Slot = Free(sessions);
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// <summary>
+    /// Gives <paramref name="session"/> slot <paramref name="slot"/> (0, or anything outside 1…9, for none). The session
+    /// that had it takes this one's old slot in exchange, so neither key goes to two sessions.
+    /// </summary>
+    public static void Assign(IEnumerable<SessionInfo> sessions, SessionInfo session, int slot)
+    {
+        if (slot is < 1 or > Count) { session.Slot = 0; return; }
+        if (sessions.FirstOrDefault(s => s != session && s.Slot == slot) is { } holder) holder.Slot = session.Slot ?? 0;
+        session.Slot = slot;
+    }
 }
 
 internal sealed partial class ProjectInfo
