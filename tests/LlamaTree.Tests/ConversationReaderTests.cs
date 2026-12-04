@@ -288,4 +288,47 @@ public sealed class ConversationReaderTests : IDisposable
 
         Assert.Equal("good", ConversationReader.FindLiveSession([1, 2, pid])?.SessionId);
     }
+
+    /// <summary>Writes the file Claude Code writes for a process; a claude -p's says "interactive" too, with entrypoint "sdk-cli".</summary>
+    private void WriteSessionFile(int pid, string sessionId, string entrypoint)
+    {
+        using var p = Process.GetProcessById(pid);
+        var sessions = Path.Combine(config, "sessions");
+        Directory.CreateDirectory(sessions);
+        File.WriteAllText(Path.Combine(sessions, $"{pid}.json"), JsonSerializer.Serialize(new
+        {
+            pid, sessionId, kind = "interactive", entrypoint, procStart = p.StartTime.ToUniversalTime().ToFileTimeUtc().ToString(),
+        }));
+    }
+
+    [Fact]
+    public void A_claude_p_run_from_inside_the_session_is_never_its_conversation()
+    {
+        // A hook's background claude -p, while the session's own file can't be read (Claude is rewriting it, say).
+        WriteSessionFile(Environment.ProcessId, "haiku-call", "sdk-cli");
+
+        Assert.Null(ConversationReader.FindLiveSession([Environment.ProcessId]));
+        Assert.Null(ConversationReader.ResumableConversation([Environment.ProcessId]));
+    }
+
+    [Fact]
+    public void The_sessions_own_claude_wins_over_a_claude_p_whatever_started_first()
+    {
+        using var own = Process.Start(OperatingSystem.IsWindows()
+            ? new ProcessStartInfo("cmd", "/c ping -n 30 127.0.0.1 >nul") { CreateNoWindow = true }
+            : new ProcessStartInfo("sleep", "30"))!;
+        try
+        {
+            // This test's process started before the stand-in for the session's Claude, so by start time alone it would win.
+            WriteSessionFile(Environment.ProcessId, "haiku-call", "sdk-cli");
+            WriteSessionFile(own.Id, "real", "cli");
+
+            Assert.Equal("real", ConversationReader.FindLiveSession([Environment.ProcessId, own.Id])?.SessionId);
+            Assert.Equal("real", ConversationReader.FindLiveSession([own.Id, Environment.ProcessId])?.SessionId);
+        }
+        finally
+        {
+            own.Kill(entireProcessTree: true);
+        }
+    }
 }

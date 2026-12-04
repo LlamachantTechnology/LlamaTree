@@ -126,6 +126,23 @@ function initialNavLayout() {
   return layout;
 }
 
+// Terminal text (see showTermTextDialog): the font LlamaTree's terminals have unless you pick one, which then goes first.
+const TERM_FONT_DEFAULT = '"Cascadia Mono", "Cascadia Code", Consolas, Menlo, "DejaVu Sans Mono", "Courier New", monospace';
+/** The one of those that's on this computer, so it can be named. */
+const termFontOwn = () => (termFontOwn.found ??= ['Cascadia Mono', 'Cascadia Code', 'Consolas', 'Menlo', 'DejaVu Sans Mono', 'Courier New'].find(fontInstalled) ?? 'monospace');
+/** Monospaced fonts to offer; only those on this computer are listed. */
+const TERM_FONTS = ['Cascadia Mono', 'Cascadia Code', 'Consolas', 'JetBrains Mono', 'Fira Code', 'Source Code Pro', 'IBM Plex Mono', 'Hack',
+  'SF Mono', 'Menlo', 'Monaco', 'DejaVu Sans Mono', 'Ubuntu Mono', 'Liberation Mono', 'Lucida Console', 'Courier New'];
+const FONT_MIN = 8, FONT_MAX = 28, FONT_DEFAULT = 14;
+const LINE_HEIGHTS = [1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6];
+const clampFontSize = (n) => Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(+n) || FONT_DEFAULT));
+const clampLineHeight = (n) => Math.max(1, Math.min(1.6, Math.round(+n * 10) / 10 || 1));
+/** A font typed in, as kept: its name (or names, with commas), without quotes or anything else CSS would read. */
+const cleanTermFont = (v) => String(v ?? '').replace(/["'\\;{}()<>]/g, '').split(',').map((f) => f.trim()).filter(Boolean).join(', ').slice(0, 80);
+const termFontNames = () => state.termFont.split(',').map((f) => f.trim()).filter(Boolean);
+/** The terminals' font-family: the font picked, then LlamaTree's own, so a missing font or glyph still has one. */
+const termFontFamily = () => [...termFontNames().map((f) => `"${f}"`), TERM_FONT_DEFAULT].join(', ');
+
 function debounce(fn, ms) {
   let t;
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
@@ -144,6 +161,7 @@ function toast(message, isError = false, ms = isError ? 7000 : 3500) {
   const el = h('div', { class: 'toast' + (isError ? ' error' : '') }, message);
   $('#toastHost').append(el);
   setTimeout(() => el.remove(), ms);
+  return el;
 }
 
 // ------------------------------------------------------------------ host bridge
@@ -290,7 +308,8 @@ host.addEventListener('message', (e) => {
     case 'agent.ready': { const s = state.byId.get(m.id); if (s) s.readyAt = performance.now(); break; }
     // What an agent that serves its own API (OpenCode) is doing, read from it by the host: as if it had said so in OSC 7501.
     case 'agent.state': { const s = state.byId.get(m.id); if (s?.running) reportState(s, m.state); break; }
-    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); break; }
+    // restart: a stopped session an agent starts again (start_session with the conversation it holds), as Enter in it would.
+    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); else if (s && m.restart && !s.running) restartSession(s); break; }
     case 'control.prompt': controlPrompt(m.id, m.text); break;
     case 'plugins.grants': applyGrants(m.grants); break;
     case 'plugins.changed': loadPlugins().then(() => renderGit()); break;   // a server's plugins arrived or changed
@@ -346,7 +365,10 @@ const state = {
   gitWidth: store.get('gitWidth', 400),
   panels: [],                // shown by Claude through the app's MCP server (their tabs live in the dock)
   panelsLoaded: false,       // until the host sends them, saved panel tabs keep their place
-  fontSize: store.get('fontSize', 14),
+  fontSize: clampFontSize(store.get('fontSize', FONT_DEFAULT)),
+  paneFontSize: store.get('paneFontSize', null),   // side by side's own text size, or null for the same as fontSize
+  termFont: cleanTermFont(store.get('termFont', '')),               // the terminals' font, or '' for the app's own (see Terminal text)
+  termLineHeight: clampLineHeight(store.get('termLineHeight', 1)),   // their line spacing: 1 to 1.6
   surface: { w: 0, h: 0 },
   projects: [],                                        // [{ id, name }] in display order
   hiddenProjects: new Set(store.get('hiddenProjects', [])),   // hidden rather than shown, so new projects start visible
@@ -364,9 +386,12 @@ const state = {
 
 // ------------------------------------------------------------------ projects: which sessions are visible
 
-/** The "Unknown" group: sessions with no project, shown and hidden like a project of their own. */
+/**
+ * The "No project" group: sessions with no project, shown and hidden like a project of their own. Its id is kept from
+ * when it was called Unknown, as stored hidden and unpinned projects name it.
+ */
 const UNKNOWN = '__unknown__';
-const UNKNOWN_NAME = 'Unknown';
+const UNKNOWN_NAME = 'No project';
 
 const projectIndex = (s) => {
   const i = state.projects.findIndex((p) => p.id === s.project);
@@ -415,15 +440,101 @@ function projectTag(s) {
   return h('span', { class: 'proj-tag', style: `--proj:${projectColor(p)}`, title: `Project: ${p.name}` }, p.name);
 }
 
+// ---- telling the terminals apart
+//
+// So you type in the one you meant: each session has a colour (its own, else its project's), on its name strip under
+// the terminal, its cursor and its border while it has the keyboard; the panes side by side that don't have it are dimmed;
+// and its name shows for a moment when the keyboard moves to it. Each of those but the colour can be turned off (Theme menu).
+
+/** The session's colour: its own, else its project's; null for one in Unknown with none (the accent colour then). */
+const sessionColor = (s) => s.color ?? (projectOf(s) ? projectColor(projectOf(s)) : null);
+
 /**
- * Visible sessions, grouped by project in project order (no project last), keeping their own order within a group,
- * except that a session another started (start_session) comes straight after the one that started it, and its siblings.
+ * A session with a colour of its own has a stripe in it on its tab, its row down the left and its line in a view, to
+ * match its pane. Not one in its project's colour: its project's group and tag already show that.
+ */
+const ownColorClass = (s) => (s.color ? ' own-color' : '');
+const ownColorStyle = (s) => (s.color ? `--own:${s.color}` : null);
+
+/** The colours a session can pick (Colour ▸), named. */
+const COLOR_NAMES = ['Blue', 'Amber', 'Green', 'Pink', 'Red', 'Teal', 'Yellow', 'Violet'];
+
+const cues = {
+  strip: store.get('cueStrip', true),   // the name strip under each open terminal
+  dim: store.get('cueDim', true),       // side by side, the panes without the keyboard dimmed
+  flash: store.get('cueFlash', true),   // the name shown for a moment when the keyboard moves to another session
+};
+function applyCues() {
+  document.documentElement.toggleAttribute('data-name-strip', cues.strip);
+  document.documentElement.toggleAttribute('data-dim-panes', cues.dim);
+}
+applyCues();
+function setCue(name, on) {
+  cues[name] = on;
+  store.set('cue' + name[0].toUpperCase() + name.slice(1), on);
+  applyCues();
+  layout(true);   // the strip takes its height from the terminal, or gives it back
+}
+
+/** The strip's height under each open terminal, when it's on. */
+const stripH = () => (cues.strip ? STRIP_H : 0);
+
+/** Puts the session's colour on its tile (strip and border) and cursor, when it has changed. */
+function applySessionColor(s) {
+  const c = sessionColor(s);
+  if (s.shownColor === c) return;
+  s.shownColor = c;
+  if (c) s.tile.style.setProperty('--session', c); else s.tile.style.removeProperty('--session');
+  if (s.term) dressCursor(s);
+}
+
+/** The strip under an open terminal: its colour, name, project and branch, and, side by side, which one you're typing in. */
+function renderStrip(s) {
+  const p = projectOf(s), gs = gitSummary(s);
+  fill(s.strip,
+    h('span', { class: 'strip-dot' }),
+    h('span', { class: 'strip-name' }, s.name),
+    p && h('span', { class: 'strip-sub' }, p.name),
+    gs && h('span', { class: 'strip-sub' }, iconEl('branch'), gs.branch),
+    h('span', { class: 'strip-asking' }, 'needs your answer'),   // shown while it's asking (.tile.asking)
+    h('span', { class: 'strip-typing' }, 'typing here'),
+  );
+  s.strip.title = `${s.name}: right-click for its options, including its colour`;
+}
+
+/** Shows the session's name in its terminal for a moment: the keyboard has just moved to it. */
+function flashName(s) {
+  for (const el of document.querySelectorAll('.name-flash')) el.remove();   // only where the keyboard is now
+  const el = h('div', { class: 'name-flash' }, h('span', { class: 'strip-dot' }), s.name);
+  el.addEventListener('animationend', () => el.remove());
+  s.body.append(el);
+}
+
+/** Colour ▸ in a session's menu: its project's, a named colour, or one of your own (Edit session). */
+function sessionColorItem(s) {
+  const dot = (c) => h('span', { class: 'accent-dot', style: c ? `background:${c}` : 'background:var(--accent-strong)' });
+  const set = (color) => request('updateSession', { id: s.id, color }).catch((e) => toast(e.message, true));
+  const p = projectOf(s);
+  return {
+    label: 'Colour', icon: dot(sessionColor(s)), submenu: [
+      { icon: dot(p ? projectColor(p) : null), label: p ? `${p.name}’s (the project’s)` : 'None (the accent colour)', checked: !s.color, action: () => set('') },
+      '-',
+      ...PROJECT_COLORS.map((c, i) => ({ icon: dot(c), label: COLOR_NAMES[i], checked: s.color === c, action: () => set(c) })),
+      { label: 'Your own…', checked: !!s.color && !PROJECT_COLORS.includes(s.color), action: () => showEditDialog(s, 'color') },
+    ],
+  };
+}
+
+/**
+ * Visible sessions, grouped by project in project order (no project last), pinned ones first in their group, keeping
+ * their own order otherwise, except that a session another started (start_session) comes straight after the one that
+ * started it, and its siblings.
  */
 function visibleSessions() {
   return nestStarted(state.sessions
     .map((s, i) => ({ s, i }))
     .filter(({ s }) => isVisible(s))
-    .sort((a, b) => projectIndex(a.s) - projectIndex(b.s) || a.i - b.i)
+    .sort((a, b) => projectIndex(a.s) - projectIndex(b.s) || b.s.pinned - a.s.pinned || a.i - b.i)
     .map(({ s }) => s));
 }
 
@@ -528,7 +639,7 @@ function applyProjectFilter(instant = false) {
   $('#empty').hidden = shown.length > 0;
   $('#empty .empty-title').textContent = anySessions ? 'No sessions in the selected projects' : 'No sessions yet';
   $('#empty .empty-sub').textContent = anySessions
-    ? `${tabbedProjects() ? 'Pick' : 'Tick'} a project ${state.navLayout === 'top' ? 'above' : 'on the left'} (Unknown holds sessions with no project), or choose All.`
+    ? `${tabbedProjects() ? 'Pick' : 'Tick'} a project ${state.navLayout === 'top' ? 'above' : 'on the left'} (${UNKNOWN_NAME} holds sessions with no project), or choose All.`
     : 'Add a session for each worktree you want Claude to work in.';
   renderWelcome(!anySessions);
   layout(instant);
@@ -605,7 +716,7 @@ function onlyShownProject() {
 function projectTabRow(groups) {
   const unpinned = groups.filter((g) => !isPinned(g.id));
   return [
-    h('button', { class: 'project-all' + (allProjectsShown() ? ' active' : ''), title: 'Show every project, Unknown included', onclick: showAllProjects }, 'All'),
+    h('button', { class: 'project-all' + (allProjectsShown() ? ' active' : ''), title: `Show every project, ${UNKNOWN_NAME} included`, onclick: showAllProjects }, 'All'),
     ...groups.filter((g) => isPinned(g.id) || (!state.hiddenProjects.has(g.id) && !allProjectsShown())).map((g) => projectTabbed(g)),
     unpinned.length ? projectMoreButton(unpinned) : null,
   ];
@@ -759,8 +870,8 @@ function projectAllButtons(groups) {
   const allShown = groups.every((g) => !state.hiddenProjects.has(g.id));
   const noneShown = groups.every((g) => state.hiddenProjects.has(g.id));
   return [
-    h('button', { class: 'project-all' + (allShown ? ' active' : ''), title: 'Show every project, Unknown included', onclick: showAllProjects }, 'All'),
-    h('button', { class: 'project-all' + (noneShown ? ' active' : ''), title: 'Hide every project, Unknown included', onclick: hideAllProjects }, 'None'),
+    h('button', { class: 'project-all' + (allShown ? ' active' : ''), title: `Show every project, ${UNKNOWN_NAME} included`, onclick: showAllProjects }, 'All'),
+    h('button', { class: 'project-all' + (noneShown ? ' active' : ''), title: `Hide every project, ${UNKNOWN_NAME} included`, onclick: hideAllProjects }, 'None'),
   ];
 }
 
@@ -780,7 +891,7 @@ function renderNav() {
   // Sessions folded away beneath a collapsed starter aren't listed; they still have their tiles and Ctrl+1…9.
   const shown = all.filter((s) => !foldedAway(s));
   const tabOf = (s) => {
-    const tab = sessionTab(s, all.indexOf(s), true);   // the index gives its Ctrl+1…9, as in the tab row
+    const tab = sessionTab(s, true);
     // One another session started sits beneath it (see nestStarted).
     if (s.nestDepth > 0) {
       tab.classList.add('nested');
@@ -828,7 +939,7 @@ function renderNav() {
 }
 
 function projectMenu(p, x, y) {
-  if (p.unknown) {   // a group, not a project: nothing to rename, move or delete
+  if (p.unknown) {   // a group, not a project: nothing to move or delete, but it can become one
     showMenu(x, y, [
       ...projectNewSessionItems(UNKNOWN),
       ...stopProjectItems(UNKNOWN),
@@ -838,6 +949,8 @@ function projectMenu(p, x, y) {
       { label: 'Show only sessions with no project', action: () => showOnlyProject(UNKNOWN) },
       { label: state.hiddenProjects.has(UNKNOWN) ? 'Show alongside the others' : 'Hide', action: () => toggleProject(UNKNOWN) },
       ...pinMenuItems(UNKNOWN),
+      '-',
+      { label: 'Make a project of these sessions…', action: showMakeProjectDialog },
       ...pluginMenuItems('project', { project: null }, NO_PROJECT),
     ]);
     return;
@@ -881,44 +994,53 @@ function projectDialog(title, initial, okLabel, onOk) {
   const starts = h('select', {}, START_CHOICES.map(([value, label]) =>
     h('option', { value, selected: (initial.startWithApp || 'click') === value }, label)));
   const error = h('div', { class: 'form-error', hidden: true });
-  let color = initial.color ?? null;
-  const automatic = initial.id ? autoProjectColor(initial.id) : PROJECT_COLORS[0];
-
   const preview = h('span', { class: 'proj-tag' });
-  const custom = h('input', { type: 'color', class: 'swatch-custom-input', tabindex: '-1' });
-  const customBtn = h('button', { class: 'swatch swatch-custom', title: 'Custom colour…', onclick: () => custom.click() }, '…');
-  const autoBtn = h('button', { class: 'swatch-auto', title: 'Use the automatic colour', onclick: () => pick(null) }, 'Automatic');
-  const swatches = PROJECT_COLORS.map((c) => h('button', { class: 'swatch', style: `--swatch:${c}`, title: c, onclick: () => pick(c) }));
-  custom.addEventListener('input', () => pick(custom.value));
+  const colour = colourField(initial.color, initial.id ? autoProjectColor(initial.id) : PROJECT_COLORS[0], 'Automatic', 'Use the automatic colour',
+    (shown) => { preview.style.setProperty('--proj', shown); preview.textContent = name.value.trim() || 'Project'; });
+  colour.el.append(preview);
+  name.addEventListener('input', colour.refresh);
 
+  const ok = async () => {
+    if (!name.value.trim()) { error.hidden = false; error.textContent = 'Enter a name.'; return; }
+    const startWithApp = starts.value === 'click' ? '' : starts.value;
+    try { await onOk(name.value.trim(), colour.value(), startWithApp); closeModal(); } catch (e) { error.hidden = false; error.textContent = e.message; }
+  };
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') ok(); });
+  openModal(title, [
+    field('Name', name),
+    field('Colour', colour.el),
+    field('Its sessions start', comboSelect(starts),
+      'For its agent sessions on this computer, unless a session has its own (in New session, or its ⋯ menu › Rename / edit command…). ' + STARTS_HELP),
+    error,
+  ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), h('button', { class: 'btn primary', onclick: ok }, okLabel)]);
+}
+
+/**
+ * A row of colour swatches: `autoLabel` (null, `automatic` shown), the named colours, and one of your own. `initial` is
+ * the colour picked, or null for the automatic one; onShow(colour) is told the colour shown whenever it changes.
+ * value() is the pick, or null for the automatic one.
+ */
+function colourField(initial, automatic, autoLabel, autoTitle, onShow) {
+  let color = initial ?? null;
+  const custom = h('input', { type: 'color', class: 'swatch-custom-input', tabindex: '-1' });
+  const customBtn = h('button', { class: 'swatch swatch-custom', title: 'Your own colour…', onclick: () => custom.click() }, '…');
+  const autoBtn = h('button', { class: 'swatch-auto', title: autoTitle, onclick: () => pick(null) }, autoLabel);
+  const swatches = PROJECT_COLORS.map((c, i) => h('button', { class: 'swatch', style: `--swatch:${c}`, title: COLOR_NAMES[i], 'data-color': c, onclick: () => pick(c) }));
+  custom.addEventListener('input', () => pick(custom.value));
   function pick(c) {
     color = c;
     const shown = c ?? automatic;
-    for (const s of swatches) s.classList.toggle('selected', c !== null && s.title === c);
+    for (const s of swatches) s.classList.toggle('selected', c !== null && s.dataset.color === c);
     const isCustom = c !== null && !PROJECT_COLORS.includes(c);
     customBtn.classList.toggle('selected', isCustom);
     customBtn.style.setProperty('--swatch', isCustom ? c : 'transparent');
     autoBtn.classList.toggle('selected', c === null);
     custom.value = shown;
-    preview.style.setProperty('--proj', shown);
-    preview.textContent = name.value.trim() || 'Project';
+    onShow?.(shown);
   }
-  name.addEventListener('input', () => pick(color));
-
-  const ok = async () => {
-    if (!name.value.trim()) { error.hidden = false; error.textContent = 'Enter a name.'; return; }
-    const startWithApp = starts.value === 'click' ? '' : starts.value;
-    try { await onOk(name.value.trim(), color, startWithApp); closeModal(); } catch (e) { error.hidden = false; error.textContent = e.message; }
-  };
-  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') ok(); });
-  openModal(title, [
-    field('Name', name),
-    field('Colour', h('div', { class: 'swatch-row' }, autoBtn, swatches, customBtn, custom, preview)),
-    field('Its sessions start', comboSelect(starts),
-      'For its agent sessions on this computer, unless a session has its own (in New session, or its ⋯ menu › Rename / edit command…). ' + STARTS_HELP),
-    error,
-  ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), h('button', { class: 'btn primary', onclick: ok }, okLabel)]);
+  const el = h('div', { class: 'swatch-row' }, autoBtn, swatches, customBtn, custom);
   pick(color);
+  return { el, value: () => color, refresh: () => pick(color), openCustom: () => custom.click() };
 }
 
 function showNewProjectDialog() {
@@ -926,6 +1048,21 @@ function showNewProjectDialog() {
     await request('projects.add', { name, color, startWithApp });
     if (!state.sessions.length) return;
     toast(`Project "${name}" created. Put sessions in it with right-click → Move to project…, or pick it when adding a session.`);
+  });
+}
+
+/**
+ * No project's sessions put in a new project, named for their folder when they share one. It takes the group's
+ * place: hidden or unpinned if the group was.
+ */
+function showMakeProjectDialog() {
+  const members = groupMembers(UNKNOWN);
+  const folders = [...new Set(members.map((s) => leafName(s.directory)))];
+  projectDialog('Make a project', { name: folders.length === 1 ? folders[0] : '', color: null }, 'Create', async (name, color, startWithApp) => {
+    const id = await request('projects.add', { name, color, startWithApp, sessions: members.map((s) => s.id) });
+    if (state.hiddenProjects.has(UNKNOWN)) { state.hiddenProjects.add(id); saveHiddenProjects(); }
+    if (state.unpinnedProjects.has(UNKNOWN)) { state.unpinnedProjects.add(id); saveUnpinnedProjects(); }
+    applyProjectFilter();
   });
 }
 
@@ -941,7 +1078,7 @@ function confirmDeleteProject(p) {
     'Delete', true, () => request('projects.remove', { id: p.id }).catch((e) => toast(e.message, true)));
 }
 
-const PAD = 8, GAP = 8, HEADER_H = 30;
+const PAD = 8, GAP = 8, HEADER_H = 30, STRIP_H = 22;   // STRIP_H: the name strip under an open terminal (.tile-strip)
 const RAIL_W = 16;   // the conversation rail's gutter at the right of each terminal
 const DEFAULT_COMMAND = 'claude';   // each new session gets a conversation of its own (the host gives it one)
 // The shells a session's command box suggests after the agents: Command Prompt on Windows, zsh (macOS's own) elsewhere,
@@ -1682,6 +1819,10 @@ function dressCursor(s) {
   const theme = { ...t };
   const look = themeLook();
   if (seeThrough(look)) theme.background = 'rgba(0, 0, 0, 0)';
+  // The cursor, where you type, in the session's colour: its own always, its project's unless the theme has a cursor
+  // colour of its own. Under it, a character in the terminal's background, so it reads.
+  const colour = s.color ?? (look?.terminal?.cursor ? null : sessionColor(s));
+  if (colour) { theme.cursor = colour; theme.cursorAccent = t.background; }
   if (s.cycle && cycleIsCursor()) theme.cursor = theme.cursorAccent = 'rgba(0, 0, 0, 0)';
   s.term.options.theme = theme;
   s.term.options.cursorStyle = s.cycle ? 'bar' : 'block';   // a bar beside the cycle (or hidden under it): the cell stays readable
@@ -1807,11 +1948,15 @@ function syncSessions(list, projects) {
       Object.assign(s, { name: info.name, directory: info.directory, command: info.command, conversation: info.conversation, server: info.server ?? null });
     }
     s.project = info.project || null;
+    s.color = cssColor(info.color);   // its own, or null for its project's (see sessionColor)
     s.startWithApp = info.startWithApp || null;   // see showEditDialog
+    s.slot = info.slot || 0;   // its own Ctrl+1…9, 0 for none (see goToSlot)
+    s.pinned = !!info.pinned;   // first in its project's group
     s.autoStart = !!info.autoStart;   // the app has just opened, and this session starts with it
     // Running already: it ran on in the session host while no window was open (its output follows as a replay).
     if (info.running && !s.running) s.started = true;
     s.startedBy = info.startedBy || null;   // the session whose agent started this one (start_session)
+    s.borrowed = !!info.borrowed;   // startedBy only started it again, and drives it until it stops: then it's as it was
     // A server's list is its word on what runs there. Its sessions can end without an "exited" reaching here: its
     // LlamaTree restarting on a new version stops them as the connection closes, and so does the server restarting.
     // Taken as exited, the terminal says so, and Enter starts it again there, rather than typing into nothing.
@@ -1828,6 +1973,7 @@ function syncSessions(list, projects) {
     if (!seen.has(s.id)) disposeSession(s);
   }
   state.sessions = list.map((i) => state.byId.get(i.id));
+  for (const s of state.sessions) applySessionColor(s);   // its own colour, or its project's, which may have changed
   // Move only the tiles that are out of order: moving a tile takes the keyboard focus from its terminal, and the list
   // comes again whenever a session changes (the conversation Claude is in, say). If one has to move, focus goes back.
   const grid = $('#grid');
@@ -1904,12 +2050,16 @@ function createSession(info) {
   s.rail = h('div', { class: 'chat-rail' });
   attachRail(s.rail);
   s.veil = veilSlider();
-  s.tile = h('div', { class: 'tile', 'data-id': s.id }, s.header, h('div', { class: 'tile-body' }, s.surface, s.rail, s.cover, s.exitedBadge, s.veil));
+  s.body = h('div', { class: 'tile-body' }, s.surface, s.rail, s.cover, s.exitedBadge, s.veil);
+  s.strip = h('div', { class: 'tile-strip' });   // its name under the terminal, where you type (see renderStrip)
+  s.strip.addEventListener('click', () => { if (isOpen(s)) { focusPane(s.id); s.term.focus(); } });
+  s.strip.addEventListener('contextmenu', (e) => { e.preventDefault(); sessionMenu(s, e.clientX, e.clientY); });
+  s.tile = h('div', { class: 'tile', 'data-id': s.id }, s.header, s.body, s.strip);
 
   const term = new Terminal({
-    fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, Menlo, "DejaVu Sans Mono", "Courier New", monospace',
+    fontFamily: termFontFamily(),
     fontSize: state.fontSize,
-    lineHeight: 1.0,
+    lineHeight: state.termLineHeight,
     cursorBlink: true,
     allowTransparency: true,   // so a theme with a Grid floor can show it under the text (dressCursor); must be set before open()
     scrollback: 10000,
@@ -1947,6 +2097,8 @@ function createSession(info) {
     // as it starts) through here too.
     // A prompt of yours makes the turn yours, even one LlamaTree started for messages from another session.
     if (data.includes('\r')) { s.act.starting = false; s.act.forMessages = false; }
+    // Ctrl+C or Ctrl+D: if that ends it (Claude's twice), it stays, ready to start again (see onExited).
+    if (data.includes('\x03') || data.includes('\x04')) s.interruptedAt = performance.now();
     noteTyped(s, data);
     post({ type: 'input', id: s.id, data });
   });
@@ -2132,6 +2284,54 @@ function onExited(id, code) {
   s.term.write(`\r\n\x1b[90m[${what} — press Enter to restart]\x1b[0m\r\n`);
   renderTileHeader(s);
   renderSessionTabs();
+  // Quit on its own (/exit, or exit in a shell): code 0, where LlamaTree stopping it says null and a crash another code.
+  // Not ended with Ctrl+C or Ctrl+D just now: that leaves it at the prompt to start again (with Enter).
+  const interrupted = s.interruptedAt != null && performance.now() - s.interruptedAt < INTERRUPT_KEEPS_MS;
+  s.interruptedAt = null;
+  if (code === 0 && !interrupted && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
+}
+
+/** How long after Ctrl+C or Ctrl+D a session that ends stays open: Claude quits on the second within a few seconds. */
+const INTERRUPT_KEEPS_MS = 5000;
+
+/** Whether a session closes when its program quits, as a terminal's tab does (the version menu turns it off). */
+const closeOnQuit = () => store.get('closeOnQuit', true);
+
+/**
+ * Shells: `exit` in one closes its session, as in other terminals. Not one running a command (`bash -c …`, `cmd /c …`):
+ * that is a command of its own.
+ */
+const SHELLS = new Set(['cmd', 'powershell', 'pwsh', 'bash', 'zsh', 'sh', 'fish', 'nu', 'dash', 'ksh', 'tcsh', 'csh', 'wsl']);
+const isPlainShell = (command) => {
+  const [program = '', ...args] = (command || '').trim().split(/\s+/);
+  const name = program.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+  return SHELLS.has(name) && args.every((a) => /^[-/]/.test(a) && !/^[-/](c|command|file)$/i.test(a));
+};
+
+/**
+ * An agent's session, or a plain shell's, closes when it quits: its conversation can be resumed later. Any other
+ * command (a dev server, a script) stays, with what it printed, ready to run again.
+ */
+const closesWhenItQuits = (s) => !!agentOf(s.command) || isPlainShell(s.command);
+
+/**
+ * Closes a session whose program quit, as closing its tab does (the conversation stays, to resume from New session).
+ * The host keeps it saved for a few seconds, in case the quitting was the computer signing out; meanwhile Undo brings
+ * it back, starting it again in the same conversation. Not for a session on a server: its server keeps that.
+ */
+function closeQuitSession(s) {
+  const agent = agentOf(s.command);
+  request('removeSession', { id: s.id, quit: true }).then((closed) => {
+    if (closed === false) return;   // started again meanwhile
+    const what = agent ? `${agent.name} quit` : 'Its shell exited';
+    if (s.server) { toast(`“${s.name}” closed: ${what}.`); return; }
+    const undo = h('button', { class: 'toast-action', onclick: () => {
+      el.remove();
+      request('reopenSession', { id: s.id }).catch((e) => toast(e.message, true));
+    } }, 'Undo');
+    // Shorter than the host's 10 seconds, which started before this answer came back.
+    const el = toast(h('span', {}, `“${s.name}” closed: ${what}.${agent ? ' Its conversation can be resumed from New session.' : ''} `, undo), false, 9000);
+  }).catch((e) => toast(e.message, true));
 }
 
 /**
@@ -2436,6 +2636,7 @@ function renderTileHeader(s) {
   s.exitedBadge.hidden = !away && (s.running || !(s.started || s.startsOnOpen));
   s.exitedBadge.textContent = away ? serverStateText(serverOf(s))
     : s.startsOnOpen ? 'Starts when you click it' : s.exitCode === null ? 'Not running' : `Exited (${s.exitCode})`;
+  renderStrip(s);
   renderTileState(s);
   syncControlStatus(s);
 }
@@ -2518,7 +2719,7 @@ function compactNow(s) {
 
 function sessionTabTitle(s) {
   const by = s.startedBy && state.byId.get(s.startedBy);
-  return [s.directory, s.git?.branch && `Branch: ${s.git.branch}`, by && `Started by “${by.name}”`, s.server && serverTitle(serverOf(s)), statusText(s), conversationLine(s), contextLine(s), 'Click again to go back to all sessions · middle-click to close'].filter(Boolean).join('\n');
+  return [s.directory, s.git?.branch && `Branch: ${s.git.branch}`, by && (s.borrowed ? `Borrowed by “${by.name}” until it stops` : `Started by “${by.name}”`), s.server && serverTitle(serverOf(s)), statusText(s), conversationLine(s), contextLine(s), 'Click again to go back to all sessions · middle-click to close'].filter(Boolean).join('\n');
 }
 
 /**
@@ -2549,14 +2750,15 @@ async function loadConversationInfo(s) {
 }
 
 /**
- * A session's tab, `i` its place among the visible sessions (for its Ctrl+1…9). The label and the close button are
- * sibling buttons, since one button can't contain another: both stay reachable with Tab, and Enter or Space on the label
+ * A session's tab, with its Ctrl+1…9 (its own, see SessionSlots) and a pin when it's pinned. The label and the close
+ * button are sibling buttons, since one button can't contain another: both stay reachable with Tab, and Enter or Space on the label
  * switches sessions. A click elsewhere on the tab counts as the label's. With `marks` (the list down the left), it also
  * shows which agent the session runs and where (see sessionMarks).
  */
-function sessionTab(s, i, marks = false) {
+function sessionTab(s, marks = false) {
   return h('div', {
-    class: 'session-tab' + (state.expandedId === s.id ? ' active' : isOpen(s) ? ' in-pane' : '') + (['working', 'asking'].includes(statusClass(s)) ? ' ' + statusClass(s) : ''),
+    class: 'session-tab' + (state.expandedId === s.id ? ' active' : isOpen(s) ? ' in-pane' : '') + (['working', 'asking'].includes(statusClass(s)) ? ' ' + statusClass(s) : '') + ownColorClass(s),
+    style: ownColorStyle(s),
     'data-id': s.id,
     title: sessionTabTitle(s),
     onmouseenter: () => loadConversationInfo(s),
@@ -2574,11 +2776,12 @@ function sessionTab(s, i, marks = false) {
     oncontextmenu: (e) => { e.preventDefault(); sessionMenu(s, e.clientX, e.clientY, 'sessionTab'); },
   }, h('button', { class: 'tab-label' },
     statusDot(s),
+    s.pinned && h('span', { class: 'tab-pin', title: 'Pinned: first in its project (right-click › Unpin)' }, iconEl('pin')),
     // Down the left, its branch beneath the name.
     marks ? h('span', { class: 'tab-text' }, h('span', { class: 'tab-name' }, s.name), tabBranch(s)) : h('span', { class: 'tab-name' }, s.name),
     // Down the left, icons for its agent and where it runs; across the top, the server's name for a session on one.
     marks ? sessionMarks(s) : s.server &&h('span', { class: 'tab-server' + (serverDown(s) ? ' down' : ''), title: serverTitle(serverOf(s)) }, iconEl('server'), h('span', {}, serverName(serverOf(s)))),
-    i < 9 ? h('span', { class: 'key' }, `Ctrl+${i + 1}`) : null),
+    s.slot ? h('span', { class: 'key' }, `Ctrl+${s.slot}`) : null),
   // Closing a session tab removes the session, after the same confirmation as "Remove session…".
   h('button', { class: 'icon-btn small tab-close', title: 'Close session…', onclick: () => confirmRemove(s) }, iconEl('close')));
 }
@@ -2630,9 +2833,10 @@ function sessionPlus(sessions, where, projectId = null) {
     title: `New session ${where}: it has none yet`,
     onclick: () => showAddDialog('new', { project: projectId === UNKNOWN ? null : projectId }),
   }, iconEl('plus'));
+  // Its menu starts with another like it (as Ctrl+Shift+T does for the session you're on), then the other ways.
   return h('button', {
-    class: 'icon-btn small session-add', 'aria-label': `New session ${where}`,
-    title: `New session ${where}: in the same folder as ${like.name}${like.git?.isRepo ? ", in a new worktree" : ""}, in a different folder, or resuming a conversation`,
+    class: 'icon-btn small session-add', 'aria-label': `New session ${where}`, 'aria-haspopup': 'menu',
+    title: `New session ${where}: another like ${like.name}, in the same folder${like.git?.isRepo ? ', in a new worktree' : ''}, in a different folder, or resuming a conversation`,
     onclick: (e) => quickAddMenu(like, e.currentTarget),
   }, iconEl('plus'));
 }
@@ -2642,7 +2846,7 @@ function renderSessionTabs() {
   // Visible sessions only, grouped by project. Each group is outlined in its project's colour and named once at its
   // start, so the tabs themselves carry no project tag. In the Left layout they're listed down the left instead.
   const shown = state.navLayout === 'left' ? [] : visibleSessions();
-  const tabs = shown.map((s, i) => sessionTab(s, i));
+  const tabs = shown.map((s) => sessionTab(s));
   if (state.navLayout === 'left') {
     host.replaceChildren();
     renderNav();
@@ -2688,7 +2892,7 @@ function renderSessionTabs() {
 // ------------------------------------------------------------------ layout
 
 /** The terminal's size inside a tile placed at `r` (its border, padding, header and rail taken off). */
-const surfaceFor = (r) => ({ w: Math.max(200, Math.floor(r.w - 2 - 8 - RAIL_W)), h: Math.max(100, Math.floor(r.h - HEADER_H - 2 - 4)) });
+const surfaceFor = (r) => ({ w: Math.max(200, Math.floor(r.w - 2 - 8 - RAIL_W)), h: Math.max(100, Math.floor(r.h - HEADER_H - stripH() - 2 - 4)) });
 
 /** The size of a terminal open on its own; every session not side by side keeps it, so its tile is a true preview. */
 function surfaceSize() {
@@ -2704,7 +2908,13 @@ function surfaceSize() {
 // open on its own. One open session is simply the case with one pane.
 
 /** A pane's narrowest width: MIN_PANE_COLS of the terminal's text, plus its rail and border. */
-const paneMinWidth = () => Math.ceil(MIN_PANE_COLS * state.fontSize * 0.6) + RAIL_W + 12;
+const paneMinWidth = () => Math.ceil(MIN_PANE_COLS * paneFontSize() * 0.6) + RAIL_W + 12;
+
+/** Side by side's text size: its own (Ctrl+= there), else the one sessions open on their own have. */
+const paneFontSize = () => state.paneFontSize ?? state.fontSize;
+
+/** The text size session `s`'s terminal wants: side by side's in a pane, else (on its own, filling the area, a tile) the usual. */
+const fontSizeFor = (s) => (sideBySide() && state.paneIds.includes(s.id) && state.paneZoom !== s.id ? paneFontSize() : state.fontSize);
 
 /**
  * The shapes n sessions can take side by side (Arrange): groups of indexes into paneIds, as rows of panes ('rows') or as
@@ -2932,6 +3142,7 @@ function layout(instant = false) {
   for (const s of state.sessions) {
     const r = state.paneRects.get(s.id), want = r ? surfaceFor(r) : sz;
     const w = want.w + 'px', hh = want.h + 'px';
+    if (s.term && setTermText(s)) resized = true;
     if (s.surface.style.width !== w || s.surface.style.height !== hh) {
       s.surface.style.width = w;
       s.surface.style.height = hh;
@@ -2979,6 +3190,12 @@ function layout(instant = false) {
     s.surface.style.transform = `translate(${offX}px, 0) scale(${scale})`;
   });
   placePaneDoc();
+
+  // The keyboard moved from one open session to another (a click, Ctrl+Tab, a tab): its name shows for a moment.
+  // Opening one from the tiles doesn't: you've just picked it.
+  const was = state.keyboardId;
+  state.keyboardId = state.expandedId;
+  if (was && state.expandedId && was !== state.expandedId && cues.flash) flashName(state.byId.get(state.expandedId));
 
   if (instant) requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.remove('no-anim')));
 }
@@ -3341,7 +3558,7 @@ function viewTab(v, i, down) {
         // Across the top, one with no name of its own says how many sessions, its names in its tooltip.
         h('span', { class: 'view-title' }, down || v.name ? viewName(v) : `${members.length} sessions`),
         !open && h('span', { class: 'view-dots' }, members.map((x) => h('span', { class: 'view-member', 'data-sid': x.id }, dot(x))))),
-      open && h('span', { class: 'view-members' }, members.map((x) => h('span', { class: 'view-member', 'data-sid': x.id },
+      open && h('span', { class: 'view-members' }, members.map((x) => h('span', { class: 'view-member' + ownColorClass(x), style: ownColorStyle(x), 'data-sid': x.id },
         dot(x), h('span', { class: 'view-name' }, x.name)))))),
   h('button', { class: 'icon-btn small tab-close', title: 'Close the view (its sessions keep running)', onclick: () => closeView(v.id) }, iconEl('close')));
 }
@@ -3352,6 +3569,7 @@ function viewMenu(v, x, y) {
   showMenu(x, y, [
     showing ? { label: 'Back to all sessions', kbd: 'Shift+Esc', action: collapse } : { label: 'Show side by side', action: () => showView(v.id) },
     arrangeItem(v),   // showing or not: one in its tab takes the shape next time it shows
+    showing && paneFontItem(),
     '-',
     { label: 'Change sessions…', action: () => showSideBySideDialog(anyone, v.id) },
     { label: 'Rename…', action: () => renameView(v.id) },
@@ -3461,11 +3679,130 @@ function cycle(delta) {
   expand(next.id);
 }
 
-function setFontSize(size) {
-  state.fontSize = Math.max(8, Math.min(28, size));
-  store.set('fontSize', state.fontSize);
-  for (const s of state.sessions) s.term.options.fontSize = state.fontSize;
-  refit();
+// ---- terminal text: the font, size and line spacing (Terminal text under the palette button)
+
+/** Gives a terminal the font, size and line spacing it should have now; true when any changed, so it needs fitting again. */
+function setTermText(s) {
+  const options = s.term.options;
+  const want = { fontFamily: termFontFamily(), fontSize: fontSizeFor(s), lineHeight: state.termLineHeight };
+  let changed = false;
+  for (const [name, value] of Object.entries(want)) if (options[name] !== value) { options[name] = value; changed = true; }
+  return changed;
+}
+
+/** Whether a font is on this computer: text set in it is the same width whatever comes after it in the list. */
+function fontInstalled(name) {
+  const ctx = (fontInstalled.ctx ??= document.createElement('canvas').getContext('2d'));
+  const width = (after) => { ctx.font = `72px "${name}", ${after}`; return ctx.measureText('mmmmmmmmmmlliW@10').width; };
+  return width('monospace') === width('serif');
+}
+
+/** The dialog's fields, set again from the sizes when the keys change them while it's open. */
+let termTextSync = null;
+
+/**
+ * Terminal text: the terminals' font, text size (the one Ctrl+= and Ctrl+- change, and side by side's own) and line
+ * spacing. Each change shows on every terminal straight away; Cancel puts back what was there.
+ */
+function showTermTextDialog() {
+  const before = { termFont: state.termFont, fontSize: state.fontSize, paneFontSize: state.paneFontSize, termLineHeight: state.termLineHeight };
+  const key = IS_MAC ? '⌘' : 'Ctrl';
+  const font = h('input', { type: 'text', placeholder: `LlamaTree’s own (${termFontOwn()})`, spellcheck: 'false', maxlength: '80', 'aria-label': 'Font' });
+  const fontNote = h('div', { class: 'help' });
+  const size = h('input', { type: 'number', min: String(FONT_MIN), max: String(FONT_MAX), step: '1', 'aria-label': 'Text size' });
+  const sizes = Array.from({ length: FONT_MAX - FONT_MIN + 1 }, (_, i) => FONT_MIN + i);
+  const pane = h('select', { 'aria-label': 'Text size side by side' }, h('option', { value: '' }, 'Same'), sizes.map((n) => h('option', { value: n }, String(n))));
+  const line = h('select', { 'aria-label': 'Line spacing' }, LINE_HEIGHTS.map((n) => h('option', { value: n }, n === 1 ? '1.0 (closest)' : n.toFixed(1))));
+
+  const show = () => {   // the fields, from what's set
+    font.value = state.termFont;
+    size.value = state.fontSize;
+    pane.value = state.paneFontSize ?? '';
+    line.value = state.termLineHeight;
+    const missing = termFontNames().filter((f) => !fontInstalled(f));
+    fontNote.textContent = missing.length
+      ? `${missing.join(', ')} ${missing.length === 1 ? 'isn’t' : 'aren’t'} on this computer, so the next font in line is used.`
+      : 'A font on this computer: pick one or type its name. LlamaTree’s own stay after it, for anything it can’t draw.';
+  };
+  const apply = () => {   // what's set, from the fields, on every terminal
+    state.termFont = cleanTermFont(font.value);
+    if (size.value !== '') state.fontSize = clampFontSize(size.value);   // while it's being typed over, the size stays
+    state.paneFontSize = pane.value === '' || +pane.value === state.fontSize ? null : clampFontSize(pane.value);
+    state.termLineHeight = clampLineHeight(line.value);
+    layout();
+  };
+  const fonts = () => {
+    const r = font.getBoundingClientRect();
+    const item = (label, value) => ({ label, checked: state.termFont.toLowerCase() === value.toLowerCase(), action: () => { state.termFont = value; show(); apply(); font.focus(); } });
+    showMenu(r.left, r.bottom + 2, [item(`LlamaTree’s own (${termFontOwn()})`, ''), '-', ...TERM_FONTS.filter(fontInstalled).map((f) => item(f, f))]);
+    openMenuEl.style.minWidth = r.width + 'px';
+  };
+  font.addEventListener('input', apply);
+  font.addEventListener('change', () => { apply(); show(); });   // tidied, and the note about it, once it's typed
+  font.addEventListener('keydown', (e) => { if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); fonts(); } });
+  size.addEventListener('input', apply);
+  size.addEventListener('change', () => { apply(); show(); });
+  pane.addEventListener('change', () => { apply(); show(); });
+  line.addEventListener('change', apply);
+
+  let saved = false;
+  const save = () => {
+    apply();
+    for (const name of Object.keys(before)) store.set(name, state[name]);
+    saved = true;
+    closeModal();
+  };
+  for (const i of [font, size]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+  openModal('Terminal text', [
+    h('div', { class: 'field' }, h('label', {}, 'Font'),
+      h('div', { class: 'combo' }, font, h('button', { class: 'combo-btn', title: 'Fonts on this computer (Alt+Down)', tabindex: '-1', onclick: fonts }, iconEl('chevD'))), fontNote),
+    h('div', { class: 'term-text-row' },
+      field('Size', size),
+      field('Size side by side', comboSelect(pane)),
+      field('Line spacing', comboSelect(line))),
+    h('div', { class: 'field help' }, `${key}+= and ${key}+- change the size too: side by side's while sessions are side by side, the usual one otherwise. More line spacing makes long replies easier to read, and fits fewer lines.`),
+  ], [
+    h('button', { class: 'btn', style: 'margin-right:auto', title: `${termFontOwn()}, ${FONT_DEFAULT}, line spacing 1.0`,
+      onclick: () => { Object.assign(state, { termFont: '', fontSize: FONT_DEFAULT, paneFontSize: null, termLineHeight: 1 }); show(); layout(); } }, 'Defaults'),
+    h('button', { class: 'btn', onclick: closeModal }, 'Cancel'),
+    h('button', { class: 'btn primary', onclick: save }, 'OK'),
+  ]);
+  termTextSync = show;
+  // Cancel, Esc or a click outside: put back the text from before.
+  onModalClose = () => { termTextSync = null; if (!saved) { Object.assign(state, before); layout(); } };
+  show();
+}
+
+/**
+ * Ctrl+= / Ctrl+- / Ctrl+0: the text size of what's showing. Side by side has its own, so panes can have larger text
+ * than a session on its own; `step` 0 puts it back (side by side's to the same as on its own, that one to 14).
+ */
+function stepFontSize(step) {
+  if (sideBySide()) {
+    state.paneFontSize = step ? clampFontSize(paneFontSize() + step) : null;
+    if (state.paneFontSize === state.fontSize) state.paneFontSize = null;
+    store.set('paneFontSize', state.paneFontSize);
+    stepFontSize.toast?.remove();   // one at a time, however often the keys are pressed
+    stepFontSize.toast = toast(`Text side by side: ${paneFontSize()}${state.paneFontSize === null ? ', as on its own' : ''}`);
+  } else {
+    state.fontSize = step ? clampFontSize(state.fontSize + step) : FONT_DEFAULT;
+    store.set('fontSize', state.fontSize);
+  }
+  layout();
+  termTextSync?.();
+}
+
+/** Text size ▸ for the side by side menus. */
+function paneFontItem() {
+  const key = IS_MAC ? '⌘' : 'Ctrl';
+  return {
+    label: 'Text size', submenu: [
+      { header: `Side by side: ${paneFontSize()}${state.paneFontSize === null ? ' (as on its own)' : ''}` },
+      { label: 'Larger', kbd: `${key}+=`, action: () => stepFontSize(1) },
+      { label: 'Smaller', kbd: `${key}+-`, action: () => stepFontSize(-1) },
+      state.paneFontSize !== null && { label: 'Same as on its own', kbd: `${key}+0`, action: () => stepFontSize(0) },
+    ],
+  };
 }
 
 // ---- maximum terminal width
@@ -3563,11 +3900,7 @@ function handleShortcut(e) {
     if (v) showView(v.id);
     return true;
   }
-  if (mod(e) && !e.altKey && !e.shiftKey && digit) {
-    const s = visibleSessions()[+digit - 1];   // matches the Ctrl+N hints on the visible tabs
-    if (s) expand(s.id);
-    return true;
-  }
+  if (mod(e) && !e.altKey && !e.shiftKey && digit) { goToSlot(+digit); return true; }
   if (mod(e) && !e.shiftKey && (k === 'PageUp' || k === 'PageDown')) { cycleDoc(k === 'PageUp' ? -1 : 1); return true; }
   if (mod(e) && k === 'F4') { if (docHasKeys()) closeDoc(docs.active); return true; }
   // Ctrl+W closes a diff or Conversation tab. On the terminal it isn't taken: it deletes a word in Claude's prompt.
@@ -3575,9 +3908,12 @@ function handleShortcut(e) {
   if (e.ctrlKey && k === 'Tab') { cycle(e.shiftKey ? -1 : 1); return true; }
   if (mod(e) && e.shiftKey && (k === 'G' || k === 'g')) { toggleGit(); return true; }
   if (mod(e) && e.shiftKey && (k === 'N' || k === 'n')) { showAddDialog(); return true; }
-  if (mod(e) && !e.shiftKey && (k === '=' || k === '+')) { setFontSize(state.fontSize + 1); return true; }
-  if (mod(e) && !e.shiftKey && k === '-') { setFontSize(state.fontSize - 1); return true; }
-  if (mod(e) && !e.shiftKey && k === '0') { setFontSize(14); return true; }
+  // Ctrl+Shift+T: another session like the one you're on, at once. Ctrl+Shift+R: a new session resuming a conversation.
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'T' || k === 't')) { if ($('#modalHost').hidden) newSessionLikeCurrent(); return true; }
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'R' || k === 'r')) { resumeLikeCurrent(); return true; }
+  if (mod(e) && !e.shiftKey && (k === '=' || k === '+')) { stepFontSize(1); return true; }
+  if (mod(e) && !e.shiftKey && k === '-') { stepFontSize(-1); return true; }
+  if (mod(e) && !e.shiftKey && k === '0') { stepFontSize(0); return true; }
   return false;
 }
 
@@ -3852,6 +4188,8 @@ function sessionMenu(s, x, y, from = 'session') {
     visibleSessions().length > 1 && { label: 'Side by side…', action: () => showSideBySideDialog(s) },
     addToViewItem(s),
     isOpen(s) && sideBySide() && arrangeItem(),
+    isOpen(s) && sideBySide() && paneFontItem(),
+    sessionColorItem(s),
     '-',
     gitTabOn('changes') && { label: 'Show Git changes', action: () => showGit(s.id) },
     { label: 'Show conversation', action: () => openConversation(s) },
@@ -3867,10 +4205,45 @@ function sessionMenu(s, x, y, from = 'session') {
     '-',
     { label: 'Move left', action: () => moveSession(s, -1) },
     { label: 'Move right', action: () => moveSession(s, 1) },
+    { label: s.pinned ? 'Unpin' : 'Pin to the start of this project', icon: 'pin', action: () => pinSession(s, !s.pinned) },
+    shortcutItem(s),
     '-',
     { label: 'Remove session…', danger: true, action: () => confirmRemove(s) },
     ...pluginMenuItems(from, pluginSessionContext(s)),
   ]);
+}
+
+/**
+ * Ctrl+1…9: the session with that number, which it keeps for its lifetime (SessionSlots in SessionStore.cs), so closing
+ * another doesn't move it. One in a hidden project is shown, its project with it.
+ */
+function goToSlot(n) {
+  const s = state.sessions.find((x) => x.slot === n);
+  if (!s) return;
+  if (!isVisible(s)) toggleProject(groupOf(s));
+  expand(s.id);
+}
+
+/** Shortcut ▸ in a session's menu: Ctrl+1…9 for it (taking one another has swaps theirs for its own), or none. */
+function shortcutItem(s) {
+  const holder = (n) => state.sessions.find((x) => x !== s && x.slot === n);
+  const set = (slot) => request('session.shortcut', { id: s.id, slot }).catch((e) => toast(e.message, true));
+  return {
+    label: 'Shortcut', kbd: s.slot ? `Ctrl+${s.slot}` : '',
+    submenu: [
+      ...Array.from({ length: 9 }, (_, i) => i + 1).map((n) => ({
+        label: `Ctrl+${n}`, checked: s.slot === n || undefined, kbd: holder(n)?.name ?? '',
+        title: holder(n) ? `“${holder(n).name}” has it now; it gets ${s.slot ? `Ctrl+${s.slot}` : 'none'} instead` : null,
+        action: () => set(n),
+      })),
+      '-',
+      { label: 'None', checked: !s.slot || undefined, action: () => set(0) },
+    ],
+  };
+}
+
+function pinSession(s, pinned) {
+  request('session.pin', { id: s.id, pinned }).catch((e) => toast(e.message, true));
 }
 
 function terminalMenu(s, x, y) {
@@ -4086,10 +4459,11 @@ function openTermPath(s, link, inFolder = false) {
 }
 
 function moveSession(s, delta) {
-  // Swap with the neighbour shown next to it, within its own project group (tabs are grouped by project).
+  // Swap with the neighbour shown next to it, within its own project group (tabs are grouped by project), and among the
+  // pinned or the unpinned, since pinned ones stay first.
   const shown = visibleSessions();
   const neighbour = shown[shown.indexOf(s) + delta];
-  if (!neighbour || projectIndex(neighbour) !== projectIndex(s)) return;
+  if (!neighbour || projectIndex(neighbour) !== projectIndex(s) || neighbour.pinned !== s.pinned) return;
   const ids = state.sessions.map((x) => x.id);
   const i = ids.indexOf(s.id), j = ids.indexOf(neighbour.id);
   [ids[i], ids[j]] = [ids[j], ids[i]];
@@ -4152,7 +4526,7 @@ function field(label, input, help) {
 function projectField(selectedId) {
   const NEW = '__new__';
   const select = h('select', {},
-    h('option', { value: '' }, `No project (shown under ${UNKNOWN_NAME})`),
+    h('option', { value: '' }, 'No project'),
     state.projects.map((p) => h('option', { value: p.id, selected: p.id === selectedId }, p.name)),
     h('option', { value: NEW }, 'New project…'));
   const newName = h('input', { placeholder: 'Project name', spellcheck: 'false', hidden: true, maxlength: '60' });
@@ -4258,6 +4632,11 @@ function showEditDialog(s, focus) {
       if (parent) folder.value = parent.replace(/[\\/]+$/, '') + pathSep(parent) + leafName(s.directory.replace(/[\\/]+$/, ''));
     },
   }, 'Browse…');
+  const p = projectOf(s);
+  const sample = h('span', { class: 'colour-sample' }, h('span', { class: 'strip-dot' }), s.name);
+  const colour = colourField(s.color, p ? projectColor(p) : cssColor(getComputedStyle(document.body).getPropertyValue('--accent-strong').trim()) || '#7160e8',
+    p ? 'Its project’s' : 'None', p ? `Use ${p.name}’s colour` : 'No colour: the accent colour', (shown) => sample.style.setProperty('--session', shown));
+  colour.el.append(sample);
   const error = h('div', { class: 'form-error', hidden: true });
   const save = async () => {
     let projectId;
@@ -4271,11 +4650,20 @@ function showEditDialog(s, focus) {
     const target = folder.value.trim();
     const moving = !s.server && target && normPath(target) !== normPath(s.directory);
     request('updateSession', {
-      id: s.id, name: name.value, command: command.value, project: projectId ?? '', ...(starts && { startWithApp: starts.select.value }),
+      id: s.id, name: name.value, command: command.value, project: projectId ?? '', color: colour.value() ?? '', ...(starts && { startWithApp: starts.select.value }),
     }).catch((e) => toast(e.message, true));
     closeModal();
     if (moving) confirmMoveFolder(s, target);
-    else if (s.running && command.value.trim() !== s.command) toast('Command changes apply the next time the session starts.');
+    else if (s.running) {
+      // A running agent keeps its conversation's name in memory, so the host names the conversation before the next start.
+      const agent = agentOf(command.value);
+      const newName = name.value.trim();
+      const renames = newName && newName !== s.name && agent?.renames && agent === agentOf(s.command);
+      const commandChanged = command.value.trim() !== s.command;
+      if (commandChanged && renames) toast(`Command changes apply, and the ${agent.name} conversation takes the new name, the next time the session starts.`);
+      else if (commandChanged) toast('Command changes apply the next time the session starts.');
+      else if (renames) toast(`The ${agent.name} conversation takes the new name the next time the session starts.`);
+    }
     if (projectId && state.hiddenProjects.has(projectId)) toast(`"${s.name}" moved to a project that's hidden; tick it above to see the session.`);
   };
   for (const i of [name, command, project.newName, folder]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
@@ -4284,6 +4672,7 @@ function showEditDialog(s, focus) {
     field('Command', h('div', { class: 'combo' }, command, commandSuggestions(command, undefined, () => !!(machine || s.server))),
       `For example: claude, claude --model opus, codex, or a shell such as ${shellsFor(machine || s.server).join(' or ')}`),
     project.el,
+    field('Colour', colour.el, 'On its name under the terminal, its cursor, and its border while you’re typing in it, so you can tell it from the others.'),
     field('Folder', s.server ? folder : h('div', { class: 'inline' }, folder, browse),
       !s.server && 'Change it to move the folder itself on disk, and the session with it (a worktree is moved with git). Its conversations go along.'),
     agent && field('Conversation',
@@ -4296,6 +4685,7 @@ function showEditDialog(s, focus) {
     error,
   ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), h('button', { class: 'btn primary', onclick: save }, 'Save')]);
   if (focus === 'project') setTimeout(() => project.select.focus(), 30);
+  if (focus === 'color') setTimeout(colour.openCustom, 30);
 }
 
 /** An agent's name as a tag, in its colour (AgentProfile.Color) when it has one; the stylesheet picks the theme's. */
@@ -4354,20 +4744,28 @@ function confirmMoveFolder(s, target) {
 /**
  * Searchable list of Claude Code's and Codex's saved conversations (optionally limited to one folder, or one agent's).
  * onPick(conv, confirm) fires on click; confirm is true for a double-click. Each conversation's agent is conv.agent.
+ * within: a folder the list starts narrowed to, shown as a chip above it; clicking the chip shows them all again
+ * (onShowAll tells the caller, so a picker built again stays that way).
  */
-function conversationPicker({ directory = null, agent = null, server = null, onPick }) {
+function conversationPicker({ directory = null, agent = null, server = null, within = null, onShowAll = () => {}, onPick }) {
   const search = h('input', { placeholder: 'Search conversations by title, prompt or folder…', spellcheck: 'false' });
   const list = h('div', { class: 'conv-list' }, h('div', { class: 'conv-empty' }, 'Loading conversations…'));
   let all = [];
   let selected = null;
+  const chip = within && h('button', {
+    class: 'chip conv-within',
+    title: `Only conversations in ${within}. Click to show all of them.`,
+    onclick: () => { within = null; chip.remove(); onShowAll(); render(); search.focus(); },
+  }, h('span', {}, `In ${leafName(within)}`), iconEl('close'));
 
   const openIn = (conv) => state.sessions.find((x) => x.conversation === conv.sessionId || x.command.includes(conv.sessionId));
 
   const render = () => {
     const q = search.value.trim().toLowerCase();
-    const items = all.filter((c) => !q || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q)));
+    const items = all.filter((c) => (!within || normPath(c.cwd) === normPath(within))
+      && (!q || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q))));
     if (!items.length) {
-      list.replaceChildren(h('div', { class: 'conv-empty' }, all.length ? 'No conversations match.' : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
+      list.replaceChildren(h('div', { class: 'conv-empty' }, all.length ? (within && !q ? 'No saved conversations in this folder.' : 'No conversations match.') : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
       return;
     }
     list.replaceChildren(...items.slice(0, 200).map((c) => {
@@ -4392,7 +4790,7 @@ function conversationPicker({ directory = null, agent = null, server = null, onP
   request('conversations', { directory, agent, ...onServer(server) })
     .then((r) => { all = r || []; render(); })
     .catch((e) => list.replaceChildren(h('div', { class: 'conv-empty' }, e.message)));
-  return h('div', { class: 'conv-picker' }, search, list);
+  return h('div', { class: 'conv-picker' }, search, chip, list);
 }
 
 // ------------------------------------------------------------------ welcome: no sessions at all
@@ -4559,7 +4957,7 @@ function buildWelcomeProject() {
   const byName = (name) => state.projects.find((p) => p.name.toLowerCase() === name.toLowerCase());
   const describe = () => {
     const name = input.value.trim();
-    note.textContent = !name ? `No project: the sessions show under ${UNKNOWN_NAME}.`
+    note.textContent = !name ? 'No project: the sessions go under No project (right-click it later to make a project of them).'
       : byName(name) ? `Adds the sessions to ${byName(name).name}.`
       : `Makes a new project, "${name}", for the sessions.`;
   };
@@ -4570,7 +4968,7 @@ function buildWelcomeProject() {
     const folders = [...new Set(welcome.conversations.filter((c) => welcome.picked.has(c.sessionId)).map((c) => leafName(c.cwd)))]
       .filter((f) => !byName(f));
     showMenu(r.left, r.bottom + 2, [
-      { label: `No project (shown under ${UNKNOWN_NAME})`, checked: !current, action: () => choose('') },
+      { label: 'No project', checked: !current, action: () => choose('') },
       state.projects.length && '-',
       ...state.projects.map((p) => ({ label: p.name, checked: p.name.toLowerCase() === current, action: () => choose(p.name) })),
       folders.length && '-',
@@ -4684,7 +5082,8 @@ function commandSuggestions(command, onPick = () => {}, remote = () => !!machine
 
 /**
  * from: a panel's button { directory, name, project, prompt }: the dialog opens filled in, and the session's first start
- * is a new conversation beginning with the (editable) prompt.
+ * is a new conversation beginning with the (editable) prompt. from.within (with from.server, the computer it's on):
+ * the folder Resume existing conversation's list starts narrowed to.
  */
 function showAddDialog(mode = 'new', from = null) {
   const lastDir = store.get('lastDir', '');
@@ -4731,6 +5130,7 @@ function showAddDialog(mode = 'new', from = null) {
   startsFollowProject(starts, project);
   const showStarts = () => { starts.el.hidden = !agentOf(command.value.trim() || DEFAULT_COMMAND) || !!serverValue(); };
   let picked = null;   // the saved conversation chosen in "Resume existing conversation"
+  let within = from?.within ?? null;   // the folder its list starts narrowed to, until you show them all
   // A new conversation's folder starts as the project's last one (projectFolder), and follows the project and computer
   // picked until you type or browse to one of your own. Not on a server: what's remembered is this computer's folders.
   let filled = '';
@@ -4840,6 +5240,8 @@ function showAddDialog(mode = 'new', from = null) {
       name.value = '';
       pickerHost.replaceChildren(h('label', {}, 'Conversation (double-click to add)'), conversationPicker({
         server: serverValue(),
+        within: serverValue() === (from?.server ?? null) ? within : null,   // a folder of that computer's
+        onShowAll: () => { within = null; },
         onPick: (c, confirm) => {
           picked = c;
           dir.value = c.cwd || '';
@@ -4916,11 +5318,12 @@ function newSessionItems(s) {
   const p = projectOf(s);
   return [
     { header: p ? `New session in ${p.name}` : 'New session with no project' },
+    { label: `Another like "${s.name}"`, kbd: s.id === currentSession()?.id ? 'Ctrl+Shift+T' : null, action: () => newSessionLike(s) },
     { label: 'In the same folder…', action: () => quickSession(s) },
     s.git?.isRepo && { label: 'In a new worktree…', action: () => showWorktreeDialog(s) },   // worktrees need a Git repository
     '-',
     { label: 'A different folder…', action: () => showAddDialog('new', { directory: s.directory, project: s.project ?? null, server: s.server ?? null }) },
-    { label: 'Resume an existing conversation…', action: () => showAddDialog('resume', { project: s.project ?? null, server: s.server ?? null }) },
+    { label: 'Resume an existing conversation…', kbd: s.id === currentSession()?.id ? 'Ctrl+Shift+R' : null, action: () => resumeLike(s) },
   ];
 }
 
@@ -4978,17 +5381,56 @@ async function addAndOpen(item) {
   if (added) expand(added.id);
 }
 
+/** The next free name after `s`'s: "checkout-api 2" after "checkout-api", and "checkout-api 3" (not "… 2 2") after that. */
+const nameLike = (s) => freeName(s.name.replace(/ \d{1,3}$/, '') || s.name);
+
+/** A new session like `s`: its folder, project, computer and command, with a conversation of its own. */
+const sessionLike = (s, name) => ({ directory: s.directory, name, command: ownOptionsOnly(s.command), project: s.project ?? '', server: s.server ?? undefined });
+
+/**
+ * Another session like `s` straight away, under the next free name: a project's + and Ctrl+Shift+T. One at a time, so
+ * a double click or a held key doesn't add several under the same name before the first arrives.
+ */
+let addingLike = false;
+function newSessionLike(s) {
+  if (addingLike) return;
+  addingLike = true;
+  addAndOpen(sessionLike(s, nameLike(s))).catch((e) => toast(e.message, true)).finally(() => { addingLike = false; });
+}
+
+/**
+ * New session on Resume existing conversation, with `s`'s project and computer chosen; within: only that folder's
+ * conversations, to start with.
+ */
+function resumeLike(s, within = null) {
+  showAddDialog('resume', { project: s.project ?? null, server: s.server ?? null, within });
+}
+
+/** Ctrl+Shift+T: another session like the current one; with none, New session. */
+function newSessionLikeCurrent() {
+  const s = currentSession();
+  if (s) newSessionLike(s); else showAddDialog();
+}
+
+/**
+ * Ctrl+Shift+R: a new session resuming a saved conversation, in the current session's project, the list narrowed to
+ * its folder's conversations (the chip above the list shows them all); with no session, any conversation.
+ */
+function resumeLikeCurrent() {
+  const s = currentSession();
+  if (s) resumeLike(s, s.directory); else showAddDialog('resume');
+}
+
 /**
  * Another session in the same folder and project, with a conversation of its own: it only asks for a name, offering
  * the next free one ("checkout-api 2"), selected so typing replaces it and Enter takes it.
  */
 function quickSession(s) {
-  const suggested = freeName(s.name);
+  const suggested = nameLike(s);
   const name = h('input', { value: suggested, spellcheck: 'false' });
   const add = () => {
     closeModal();
-    addAndOpen({ directory: s.directory, name: name.value.trim() || suggested, command: ownOptionsOnly(s.command), project: s.project ?? '', server: s.server ?? undefined })
-      .catch((e) => toast(e.message, true));
+    addAndOpen(sessionLike(s, name.value.trim() || suggested)).catch((e) => toast(e.message, true));
   };
   name.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
   openModal('New session', [field('Name', name, `In ${s.directory}`)],
@@ -11213,6 +11655,8 @@ function versionMenu(x, y) {
       ({ label, checked: closeChoice() === value, action: () => store.set('closeChoice', value) })),
     { label: machine ? `Quit and stop all sessions on ${machine.remote}` : 'Quit and stop all sessions', action: () => request('app.close', { stop: true }) },
     '-',
+    { label: 'Close a session when its agent or shell quits', checked: closeOnQuit(), action: () => store.set('closeOnQuit', !closeOnQuit()) },
+    '-',
     // The app's log: what went wrong that nobody was told (see AppLog), for when something seems off.
     { icon: 'folder', label: machine ? `Open the log folder on ${machine.remote}` : 'Open the log folder', action: () => request('logs.openFolder') },
     { icon: 'info', label: `LlamaTree ${updates.current ?? ''}`.trim() + ' · release notes',
@@ -11274,6 +11718,15 @@ function themeMenu(x, y) {
     '-',
     { header: 'Terminals' },
     { label: state.maxCols ? `At most ${state.maxCols} columns wide` : 'As wide as their pane', kbd: 'Change…', action: showMaxColsDialog },
+    '-',
+    { header: 'Terminal text' },
+    { label: `${state.termFont || termFontOwn()}, ${state.fontSize}${state.termLineHeight === 1 ? '' : `, line spacing ${state.termLineHeight.toFixed(1)}`}`,
+      kbd: 'Change…', action: showTermTextDialog },
+    '-',
+    { header: 'Which terminal you’re typing in' },
+    { label: 'Name under each terminal', checked: cues.strip, action: () => setCue('strip', !cues.strip) },
+    { label: 'Dim the others side by side', checked: cues.dim, action: () => setCue('dim', !cues.dim) },
+    { label: 'Show the name when you switch', checked: cues.flash, action: () => setCue('flash', !cues.flash) },
     '-',
     ...navLayoutItems(),
     '-',
@@ -13163,7 +13616,9 @@ function startedByMark(s) {
   if (!s.startedBy) return null;
   const by = state.byId.get(s.startedBy);
   return h('button', {
-    class: 'chip started-by', title: by ? `Started by “${by.name}”, whose agent can send it prompts, answer its prompts and stop it: show “${by.name}”` : 'Started by a session since removed',
+    class: 'chip started-by', title: !by ? 'Started by a session since removed'
+      : s.borrowed ? `Borrowed by “${by.name}”, which started it again: its agent can send it prompts, answer its prompts and stop it until it stops, and then it’s as it was before. Show “${by.name}”`
+      : `Started by “${by.name}”, whose agent can send it prompts, answer its prompts and stop it: show “${by.name}”`,
     onclick: () => by && (state.expandedId ? expand(by.id) : showGit(by.id)),
   }, iconEl('agent'), by ? by.name : 'removed session');
 }
@@ -13199,16 +13654,31 @@ function showSpawnAsk() {
     closeModal();
   };
   const agent = agentOf(a.command)?.name ?? 'The agent';
-  openModal(`Let “${a.name}” start a session?`, h('div', {},
-    h('p', {}, `${agent} in “${a.name}” wants to start a new session, which it can then send prompts to and stop. It waits for your answer.`),
+  // Resuming a saved conversation (start_session with a conversation): which one, and the prompt is optional.
+  const resumes = !!r.conversation;
+  // The conversation is held by a stopped session: that one is started again (with its own command), not a new one.
+  const held = r.restarts ? state.byId.get(r.restarts) : null;
+  const restarts = !!r.restarts;
+  // One it didn't start itself (a tab of yours, say) is only borrowed: its to drive until it stops.
+  const borrows = restarts && held?.startedBy !== a.id;
+  openModal(restarts ? `Let “${a.name}” restart “${r.name}”?` : `Let “${a.name}” start a session?`, h('div', {},
+    h('p', {}, restarts
+      ? `${agent} in “${a.name}” wants to resume a saved conversation. The stopped session “${r.name}” holds that conversation, so it restarts that existing session instead of starting a new one, ${borrows
+          ? 'and can send prompts to it and stop it while it runs. Once it stops, it’s as it was before: it isn’t that agent’s to drive or remove.'
+          : 'and can then send prompts to it, stop it and close it, as it could before: it started it.'} It waits for your answer.`
+      : resumes
+      ? `${agent} in “${a.name}” wants to resume a saved conversation in a new session, which it can then send prompts to and stop. It waits for your answer.`
+      : `${agent} in “${a.name}” wants to start a new session, which it can then send prompts to and stop. It waits for your answer.`),
     controlDecide('answer', a).decision === 'allow' && h('p', { class: 'spawn-warn' },
-      `It can also approve the new session’s permission prompts (editing files, running commands) without you. To keep those for yourself, set “Answer its sessions’ permission prompts” to Not allowed in Permissions.`),
+      `It can also approve ${restarts ? 'that' : 'the new'} session’s permission prompts (editing files, running commands) without you. To keep those for yourself, set “Answer its sessions’ permission prompts” to Not allowed in Permissions.`),
     h('div', { class: 'spawn-ask' },
-      h('span', { class: 'k' }, 'Name'), h('span', {}, r.name),
+      h('span', { class: 'k' }, restarts ? 'Restarts' : 'Name'), h('span', {}, r.name),
+      resumes && h('span', { class: 'k' }, 'Resumes'),
+      resumes && h('span', { title: r.conversation }, r.conversationTitle ? `“${r.conversationTitle}” (${r.conversation})` : r.conversation),
       h('span', { class: 'k' }, 'Folder'), h('span', {}, r.directory),
-      h('span', { class: 'k' }, 'Runs'), h('code', {}, ownOptionsOnly(a.command))),
-    h('div', { class: 'k dim' }, 'Its first prompt'),
-    h('pre', { class: 'spawn-prompt' }, r.prompt),
+      h('span', { class: 'k' }, 'Runs'), h('code', {}, ownOptionsOnly((restarts ? held : a)?.command ?? a.command))),
+    (!resumes || r.prompt) && h('div', { class: 'k dim' }, resumes ? 'Then sends' : 'Its first prompt'),
+    (!resumes || r.prompt) && h('pre', { class: 'spawn-prompt' }, r.prompt),
     h('div', { class: 'perms-radios' },
       choice('once', 'Just this once'),
       choice('session', `Whenever “${a.name}” starts a session`, 'A rule on its card in Permissions'),
@@ -13484,6 +13954,12 @@ const sessionDrag = {
     if (groupOf(s) !== groupOf(target)) {
       s.project = projectOf(target)?.id ?? null;   // shown at once; the host's reply confirms it
       request('updateSession', { id, project: s.project ?? '' }).catch((e) => toast(e.message, true));
+    }
+    // Dropped among the pinned tabs it's pinned, among the others unpinned (as a browser's tabs): it takes after the
+    // tab it was dropped beside, so it stays where it was put instead of going back to its own side.
+    if (s.pinned !== target.pinned) {
+      s.pinned = target.pinned;   // shown at once; the host's reply confirms it
+      pinSession(s, s.pinned);
     }
     applyProjectFilter();
   },

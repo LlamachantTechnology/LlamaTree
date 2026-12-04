@@ -15,6 +15,16 @@ From the palette button at the top right, choose *System*, *Light*, *Dark* or on
 
 **Maximum terminal width:** on a wide monitor a terminal as wide as its pane makes for very long lines. Under the palette button, *Terminals › Change…* sets the most columns a terminal takes: *Off* (the default), 100, 120, 140, 160, or a number of your own from 40 to 500, previewed on the terminals as you click (Cancel or <kbd>Esc</kbd> puts back what you had). A terminal with room for more keeps to that many columns in the middle of its pane, with the terminal's background on either side, and the agent is told the same width, so it wraps its replies there. It holds for every terminal, open on its own, side by side, filling the area or as a tile; a pane narrower than the maximum is as it was.
 
+### Terminal text
+
+The terminals' font, text size and line spacing, to make long replies easier to read: the palette button › *Terminal text › Change…*. Each change shows on every open terminal as you make it, and the agents are told their new size in columns and rows; Cancel or <kbd>Esc</kbd> puts back what you had, and *Defaults* goes back to how the app comes.
+
+- **Font:** pick one of the monospaced fonts on this computer from the list, or type the name of any font you have installed. LlamaTree's own fonts (Cascadia Mono, then Consolas, Menlo and the like) stay in line after yours, so a font that isn't there, or a character yours can't draw, still shows. Leave it empty for LlamaTree's own.
+- **Size:** 8 to 28, the same size <kbd>Ctrl</kbd>+<kbd>=</kbd> and <kbd>Ctrl</kbd>+<kbd>-</kbd> change (see [Keyboard shortcuts](shortcuts.md)). **Size side by side** is the panes' own, when they should differ from a session open on its own; *Same* keeps them alike.
+- **Line spacing:** 1.0 (lines as close as they go, as the app comes) to 1.6. More space fits fewer lines in the same terminal.
+
+These are kept on this computer, and aren't part of a theme: a theme's `font` is for the app's own text.
+
 ### Built-in themes
 
 A theme is a JSON file of colours. The app comes with three:
