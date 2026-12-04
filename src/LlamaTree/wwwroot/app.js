@@ -4312,7 +4312,16 @@ function showEditDialog(s, focus) {
     }).catch((e) => toast(e.message, true));
     closeModal();
     if (moving) confirmMoveFolder(s, target);
-    else if (s.running && command.value.trim() !== s.command) toast('Command changes apply the next time the session starts.');
+    else if (s.running) {
+      // A running agent keeps its conversation's name in memory, so the host names the conversation before the next start.
+      const agent = agentOf(command.value);
+      const newName = name.value.trim();
+      const renames = newName && newName !== s.name && agent?.renames && agent === agentOf(s.command);
+      const commandChanged = command.value.trim() !== s.command;
+      if (commandChanged && renames) toast(`Command changes apply, and the ${agent.name} conversation takes the new name, the next time the session starts.`);
+      else if (commandChanged) toast('Command changes apply the next time the session starts.');
+      else if (renames) toast(`The ${agent.name} conversation takes the new name the next time the session starts.`);
+    }
     if (projectId && state.hiddenProjects.has(projectId)) toast(`"${s.name}" moved to a project that's hidden; tick it above to see the session.`);
   };
   for (const i of [name, command, project.newName, folder]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });

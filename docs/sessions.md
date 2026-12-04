@@ -84,6 +84,31 @@ Change the **Folder** in *Edit session* (or *Browse…* to the folder to move it
 
 The Claude and Codex conversations had in the folder go with it, so each session reopens its conversation in the new place. The new folder must not exist yet, and has to be on the same drive. Claude may ask once whether you trust the new folder.
 
+### Session and conversation names
+
+A new Claude conversation LlamaTree starts is given the session's name, as if you had typed `/rename` first: a session called `DevOps 2` is `DevOps 2` in Claude's prompt box, in its `/resume` list, and as the name of a remote control session (`/rc`). That goes for the names LlamaTree makes up too (the folder's, such as `github 2`), and for every way a session starts: the *New session* dialog, *Another like*, a panel's button, or another session's `start_session`, here or on a server. LlamaTree passes the name with `--name`, so:
+
+- a command with its own `--name` (or `-n`) keeps that name, and the session takes it as it would a `/rename`;
+- a conversation that is reopened or continued (`--resume`, `--continue`, one picked in the dialog) keeps the name it has;
+- a Claude Code too old for `--name` is started without it (LlamaTree reads `claude --help` once to find out), and the conversation is named just before the session next starts instead, once something is saved in it. The same goes for a name that can't go on a command line exactly: one starting with `-`, or, where Claude is run through `cmd` (an npm install on Windows), one with any of `% " ^ ! & | < >`.
+
+Naming a Claude conversation with `/rename` renames the session to match, within about ten seconds. The titles Claude makes up on its own don't count. Moving the session to another named conversation (`/resume`) takes that conversation's name.
+
+It works the other way too: renaming a Claude session in *Edit session* names its conversation the same, as `/rename` would, so Claude's own `/resume` list shows it. A session that isn't running has its conversation renamed straight away. A running Claude keeps its name in memory (and writes it again at each prompt), so its conversation is renamed just before the session next starts. A conversation with nothing saved in it yet is renamed at the first start after something has been (or, started again before then, simply starts under the new name). LlamaTree says so when you rename a running session.
+
+The name is for the conversation the session was in when you renamed it, and it ends up as if it had been written at once:
+
+- If you rename that same conversation in Claude (`/rename`) before the session next starts, Claude's name wins, being the newer one.
+- If the session moves to another conversation first (`/resume`, `/clear`), the conversation you renamed still gets its name at the next start. The session meanwhile takes the other conversation's name if it has one, and keeps the name you gave it if it has none. That other conversation's own name isn't changed.
+- Move back before the next start, and the session has the name you gave it again.
+- A conversation the session left with nothing saved in it has nothing to name, so the rename is dropped.
+
+Only the latest rename is kept waiting: rename a running session twice, in two conversations, and the second one is the one passed on.
+
+Sessions saved before this version take their conversation's name the first time LlamaTree sees it if they still have the name LlamaTree gave them (their folder's, such as `github` or `github 2`). One you renamed yourself keeps its name until the conversation is next renamed in Claude.
+
+Codex isn't included either way: it saves the titles it makes up in the same place as the names you give, so the two can't be told apart.
+
 ### Sessions started by another session
 
 A session another session's agent started (`start_session`) is listed beneath the one that started it, indented a step, in the list down the left. Its tooltip says which session started it.

@@ -8,9 +8,11 @@ namespace LlamaTree.Sessions;
 /// <param name="NewConversation">Start a new conversation (a session started from a panel), whatever the session was in.</param>
 /// <param name="FirstPrompt">The prompt that new conversation starts with, when it can go on the command line exactly.</param>
 /// <param name="Server">Where the agent serves its own API for this start (see <see cref="AgentProfile.NewServer"/>), or null.</param>
+/// <param name="Name">The session's name, for a new conversation the app starts to be given (claude --name); null when
+/// it can't go on the command line (an agent too old for the option, or a name that wouldn't arrive exactly).</param>
 internal sealed record Launch(
     string Directory, string? Conversation = null, string? ResumeOnce = null, string? Theme = null, PanelLink? Panels = null,
-    bool NewConversation = false, string? FirstPrompt = null, AgentServer? Server = null);
+    bool NewConversation = false, string? FirstPrompt = null, AgentServer? Server = null, string? Name = null);
 
 /// <summary>
 /// How the page tells, from the terminal's screen, that an agent is asking you something (JavaScript regex sources, tried
@@ -146,7 +148,10 @@ internal abstract class AgentProfile
     public string StripContinue(string command) => ParsedCommand.StripContinue(Command, command);
 
     /// <summary>The command line for this start of <paramref name="command"/> (see <see cref="CommandBuilder.Build"/>).</summary>
-    public string CommandLine(string command, Launch launch) => CommandBuilder.Build(this, command, launch, new StoreFacts(Conversations, launch.Directory));
+    public string CommandLine(string command, Launch launch) => Start(command, launch).Line;
+
+    /// <summary>The command line for this start of <paramref name="command"/>, and what it did about the conversation's name (see <see cref="CommandBuilder.Start"/>).</summary>
+    public BuiltCommand Start(string command, Launch launch) => CommandBuilder.Start(this, command, launch, new StoreFacts(Conversations, launch.Directory));
 
     /// <summary>Anything the agent needs in its environment for this start (e.g. the panel token).</summary>
     public void AddEnvironment(IDictionary<string, string> env, Launch launch)
@@ -168,6 +173,12 @@ internal abstract class AgentProfile
     /// <inheritdoc cref="IConversationStore.Find"/>
     public ConversationInfo? FindConversation(string id, string directory) => Conversations?.Find(id, directory);
 
+    /// <inheritdoc cref="IConversationStore.Renames"/>
+    public bool NamesConversations => Conversations?.Renames == true;
+
+    /// <inheritdoc cref="IConversationStore.Rename"/>
+    public bool RenameConversation(string id, string directory, string name) => Conversations?.Rename(id, directory, name) == true;
+
     /// <inheritdoc cref="IConversationStore.Shows"/>
     public bool ShowsConversation => Conversations?.Shows == true;
 
@@ -183,6 +194,7 @@ internal abstract class AgentProfile
         id = Id, name = Name, programs = Programs, color = Color, choosesId = ChoosesConversationId, follows = Follows,
         ownConversation = Command.OwnConversationPattern, @continue = Command.ContinuePattern, showsConversation = ShowsConversation, asks = Asks,
         suggests = HeadlessCommand != null, compact = Conversations != null ? CompactCommand : null,
+        renames = NamesConversations,
     };
 
     /// <summary>The start's questions answered from the agent's store (or, without one, as for a conversation never saved).</summary>

@@ -10,6 +10,10 @@ internal sealed class ClaudeConversationStore() : ConversationStore(new NamedByP
     public override ConversationInfo? Find(string id, string directory) => ConversationIndex.Find(id, directory);
     public override bool IsSaved(string id, string directory) => ConversationReader.IsSaved(id, directory);
 
+    /// <summary>As /rename names it.</summary>
+    public override bool Renames => true;
+    public override bool Rename(string id, string directory, string name) => ConversationIndex.Rename(id, directory, name);
+
     /// <summary>claude --continue stops with "No conversation found to continue" in a folder without one.</summary>
     public override bool FolderHasConversation(string directory) => ConversationIndex.HasConversation(directory);
 
