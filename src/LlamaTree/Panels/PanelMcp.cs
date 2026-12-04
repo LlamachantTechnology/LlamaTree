@@ -169,8 +169,14 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             case "start_session":
             {
                 var conversation = Arg("conversation");
-                var (id, dir, name) = await c.StartAsync(session, Arg("name") ?? "", Arg("prompt") ?? "", Arg("directory"), Arg("branch"), conversation, cancel);
+                var (id, dir, name, restarted) = await c.StartAsync(session, Arg("name") ?? "", Arg("prompt") ?? "", Arg("directory"), Arg("branch"), conversation, cancel);
                 var after = "stop_session when its work is done, or close_session to remove it once you have what you need.";
+                if (restarted)
+                    return $"Conversation {conversation!.Trim()} was held by the stopped session \"{name}\" (id {id}) in {dir}, so that session was started again rather than a new one (it keeps its name and its own command), and it is now this session's to drive. " +
+                           (string.IsNullOrWhiteSpace(Arg("prompt"))
+                               ? "Give it a prompt with send_prompt once it's up, or leave it for the person; "
+                               : "The prompt is sent once it has reopened the conversation. Call wait_for_session to wait for it to finish, then get_session or send_prompt; ") +
+                           "stop_session when its work is done (it was the person's tab or an earlier helper: prefer that to close_session, which removes it).";
                 if (string.IsNullOrWhiteSpace(conversation))
                     return $"Started session \"{name}\" (id {id}) in {dir}, on its first prompt. " +
                            "Call wait_for_session to wait for it to finish, then get_session or send_prompt; " + after;
@@ -493,15 +499,15 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
     private const string ControlToolsJson = """
           {
             "name": "start_session",
-            "description": "Starts a new session in LlamaTree: another agent like this one (same agent and options), working on its own, which this session can then drive with send_prompt, get_session, wait_for_session, answer_prompt, interrupt_session, stop_session and close_session. Use it to hand off a separate piece of work to run in parallel, or (with conversation) to reopen a saved conversation of this agent's in a new tab. The person may be asked first (the call then waits up to 110 seconds for their answer). Limits: 20 running sessions started by one session, 50 in all.",
+            "description": "Starts a new session in LlamaTree: another agent like this one (same agent and options), working on its own, which this session can then drive with send_prompt, get_session, wait_for_session, answer_prompt, interrupt_session, stop_session and close_session. Use it to hand off a separate piece of work to run in parallel, or (with conversation) to reopen a saved conversation of this agent's in a new tab; if a stopped session already holds that conversation, that session is started again instead and becomes this session's to drive. The person may be asked first (the call then waits up to 110 seconds for their answer). Limits: 20 running sessions started by one session, 50 in all.",
             "inputSchema": {
               "type": "object",
               "properties": {
-                "name": { "type": "string", "description": "A short name for the new session, shown on its tab (up to 60 characters). Required unless resuming a conversation, which is named after its title by default." },
+                "name": { "type": "string", "description": "A short name for the new session, shown on its tab (up to 60 characters). Required unless resuming a conversation, which is named after its title by default (a stopped session started again keeps its own name)." },
                 "prompt": { "type": "string", "description": "Its first prompt: the whole task, written to make sense on its own in a new conversation (up to 8000 characters). Required unless resuming a conversation; then it's optional, and sent once the conversation has reopened." },
                 "directory": { "type": "string", "description": "The folder it works in: this session's folder (the default), a folder another session of this project uses, or a folder inside either (a relative path starts from this session's folder). Resuming a conversation, it's the folder the conversation was had in, which must be one of these." },
                 "branch": { "type": "string", "description": "Instead of a folder: a new branch, on which it gets a new worktree of this session's repository (from this session's current commit), so its changes don't mix with others'. Not with conversation." },
-                "conversation": { "type": "string", "description": "The id of a saved conversation of this agent's to resume, instead of starting a new one: the new session reopens it, in the folder it was had in. It can't be one a session in LlamaTree is in already." }
+                "conversation": { "type": "string", "description": "The id of a saved conversation of this agent's to resume, instead of starting a new one: the new session reopens it, in the folder it was had in. If a stopped session in LlamaTree holds it, that session is started again instead (no second one is made) and its id is returned; if a running session is in it, the call is refused and names that session." }
               }
             }
           },

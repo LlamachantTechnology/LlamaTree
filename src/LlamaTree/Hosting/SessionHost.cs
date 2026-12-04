@@ -158,7 +158,8 @@ internal sealed class SessionHost : IHostWindow
                 // session added with "within" checked against that folder as resolved once, and its process started in the
                 // folder held as checked (see Terminal.ConfinedFolder). An earlier build that only checked said "within".
                 // "resume-start": findConversation, and addSessions' resumePrompt, for start_session resuming a conversation.
-                features = new[] { "confined-start", AppHost.ResumeStart },
+                // "restart-held": adoptSession, for start_session starting the stopped session that holds a conversation.
+                features = new[] { "confined-start", AppHost.ResumeStart, AppHost.RestartHeld },
             }));
             app.Attached();
         }

@@ -14,7 +14,7 @@ Through LlamaTree's built-in MCP server, the same one that shows [panels and mes
 
 | Tool | Does |
 |---|---|
-| `start_session` | Starts a helper (same agent and options) with a name and a first prompt, in this session's folder, a folder of the same project, or on a new branch in a new worktree. Given a `conversation` id instead, it resumes that saved conversation in a new tab (see below). |
+| `start_session` | Starts a helper (same agent and options) with a name and a first prompt, in this session's folder, a folder of the same project, or on a new branch in a new worktree. Given a `conversation` id instead, it resumes that saved conversation in a new tab, or restarts the stopped session that holds it (see below). |
 | `send_prompt` | Types and sends another prompt, once the helper is idle. |
 | `get_session` | How it's doing: working, idle, waiting on a permission prompt, or stopped, with its last prompt and reply. |
 | `wait_for_session` | Waits until it stops working, up to 110 seconds at a time. |
@@ -29,7 +29,9 @@ Agents only ever drive sessions they started themselves, never yours.
 
 Ask an agent to reopen an earlier conversation in a new tab and it calls `start_session` with that conversation's id. The new session reopens the conversation as **Resume a different conversation…** would, in the folder it was had in, named after its title unless the agent gives a name. A prompt is optional: given one, it's sent once the conversation has reopened.
 
-The conversation must be one the same agent saved (a Claude session resumes Claude conversations), had in a folder a helper may use (below), and not open in another session already: then the agent is told which session has it.
+The conversation must be one the same agent saved (a Claude session resumes Claude conversations), had in a folder a helper may use (below), and not open in a running session: then the agent is told which session has it.
+
+If a **stopped** session already holds the conversation, no second session is made: LlamaTree starts that session again, in its conversation, and sends the prompt once it's up. It keeps its name, folder and command, and from then on it's the asking agent's helper, as if it had started it: the agent can prompt, stop and close it, and it's held to its folder like any helper. You're asked as for any start, and the dialog says it restarts the existing session and what it runs; when that session's options differ from the asking agent's, you're asked even if a rule allows starting sessions. A stopped session is left alone, and the agent told so, when another session that's still open started it, or when it's the session that started the asking agent.
 
 ## You decide
 

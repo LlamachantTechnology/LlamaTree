@@ -264,11 +264,32 @@ internal sealed partial class AppHost
     private static object SpawnAsk(SpawnRequest r) => new
     {
         id = r.Id, from = r.From, name = r.Name, directory = r.Directory, branch = r.Branch, prompt = r.Prompt,
-        conversation = r.Conversation, conversationTitle = r.ConversationTitle,
+        conversation = r.Conversation, conversationTitle = r.ConversationTitle, restarts = r.Restarts,
     };
 
     /// <summary>What a server says it does (see SessionHost's welcome): resume a conversation in a session added there (findConversation, addSessions' resumePrompt).</summary>
     internal const string ResumeStart = "resume-start";
+
+    /// <summary>What a server says it does: hold a stopped session of its own to a folder, to be started again by a session's agent (adoptSession).</summary>
+    internal const string RestartHeld = "restart-held";
+
+    /// <summary>
+    /// Makes the stopped session <paramref name="s"/> one a session's agent may start again (start_session with the
+    /// conversation it holds): held to <paramref name="within"/> from now on, as a session an agent starts is, its
+    /// folder checked against that with links resolved (see <see cref="PathText.Confine"/>), and
+    /// <paramref name="prompt"/> typed once it's up in its conversation. Throws <see cref="InvalidOperationException"/>.
+    /// </summary>
+    private static void HoldToRestart(TerminalSession s, string within, string? prompt)
+    {
+        if (s.IsRunning) throw new InvalidOperationException($"\"{s.Info.Name}\" is running, so it isn't started again.");
+        if (s.Info.Conversation == null || !TerminalSession.CanTrackConversation(s.Info.Command))
+            throw new InvalidOperationException($"\"{s.Info.Name}\" has no conversation of its own to reopen.");
+        var confined = PathText.Confine(s.Info.Directory, within)
+            ?? throw new InvalidOperationException($"{s.Info.Directory} isn't inside {within} (a folder on the way leads elsewhere, or isn't there), so the session can't be started there.");
+        (s.Info.Directory, s.Info.Within) = (confined.Folder, confined.Root);
+        s.FirstPromptOnce = null;   // one it never got to would start a new conversation
+        s.ResumePrompt = string.IsNullOrWhiteSpace(prompt) ? null : prompt.Trim();
+    }
 
     /// <summary>
     /// The saved conversation <paramref name="id"/> of whichever agent has it (any folder; <paramref name="directory"/>
@@ -308,10 +329,10 @@ internal sealed partial class AppHost
 
         public IReadOnlyList<ControlSession> Sessions() => OnUi(() => app.order.Select(id => app.sessions.TryGetValue(id, out var s)
             ? new ControlSession(s.Id, s.Info.Name.Length > 0 ? s.Info.Name : s.Id, s.Info.Directory, s.Info.Project, s.Info.StartedBy, s.Agent != null, s.IsRunning, null,
-                s.Agent?.Id, s.Info.Conversation)
+                s.Agent?.Id, s.Info.Conversation, CommandLike(s.Info.Command))
             : app.serverSessions[id] is var x
                 ? new ControlSession(x.Info.Id, x.Info.Name.Length > 0 ? x.Info.Name : x.Info.Id, x.Info.Directory, x.Info.Project, x.Info.StartedBy, Agents.For(x.Info.Command) != null, x.Running, x.Info.Server,
-                    Agents.For(x.Info.Command)?.Id, x.Info.Conversation)
+                    Agents.For(x.Info.Command)?.Id, x.Info.Conversation, CommandLike(x.Info.Command))
                 : null!).ToList());
 
         /// <summary>The starter's own agent and options, never a command of the agent's choosing, in a conversation of its own.</summary>
@@ -378,6 +399,34 @@ internal sealed partial class AppHost
             app.Post(app.SessionList());
             app.Post(new { type = "control.start", id = info.Id });   // the page starts it, at its tile's size
             return info.Id;
+        });
+
+        public Task<string> RestartAsync(string parent, string id, string prompt, string within) => OnUiAsync(async () =>
+        {
+            if (app.serverSessions.TryGetValue(id, out var x))
+            {
+                // On a server: its LlamaTree holds it to the folder (checked there, where its links lead); whose it is, is kept here.
+                var c = app.ServerFor(x.Info.Server!);
+                await c.WhenSettledAsync(TimeSpan.FromSeconds(30));
+                if (c.IsOnline && !c.Supports(RestartHeld))
+                    throw new ControlException($"LlamaTree on {c.Target} is too old to have a session's agent start a stopped session again. Update it first (the server's badge or its sessions' menu).");
+                JsonElement held;
+                try { held = await c.RequestAsync(new { type = "adoptSession", id = x.Info.RemoteId, within, resumePrompt = prompt }); }
+                catch (InvalidOperationException ex) { throw new ControlException(ex.Message); }
+                x.Info.StartedBy = parent;
+                app.SaveSessions();
+                app.Post(app.SessionList());
+                app.Post(new { type = "control.start", id, restart = true });
+                return held.ValueKind == JsonValueKind.String ? held.GetString()! : x.Info.Directory;
+            }
+            var s = app.sessions.GetValueOrDefault(id) ?? throw new ControlException("That session isn't in LlamaTree any more.");
+            try { HoldToRestart(s, within, prompt); }
+            catch (InvalidOperationException ex) { throw new ControlException(ex.Message); }
+            s.Info.StartedBy = parent;
+            app.SaveSessions();
+            app.Post(app.SessionList());
+            app.Post(new { type = "control.start", id, restart = true });   // the page starts it, as it would when you press Enter in it
+            return s.Info.Directory;
         });
 
         public Task<FoundConversation?> FindConversationAsync(string parent, string id) => OnUiAsync(async () =>
@@ -1164,6 +1213,16 @@ internal sealed partial class AppHost
                 SaveSessions();
                 Post(SessionList());
                 return made;
+            }
+            case "adoptSession":
+            {
+                // start_session on another computer starts a stopped session here again, in the conversation it holds:
+                // held to the folder it was allowed from now on (the page there then starts it). Its folder as resolved.
+                var s = Get(msg);
+                HoldToRestart(s, Str(msg, "within"), OptStr(msg, "resumePrompt") is { Length: <= PanelSpec.MaxPrompt } rp ? rp : null);
+                SaveSessions();
+                Post(SessionList());
+                return s.Info.Directory;
             }
             case "updateSession":
             {

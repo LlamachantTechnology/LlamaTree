@@ -290,7 +290,8 @@ host.addEventListener('message', (e) => {
     case 'agent.ready': { const s = state.byId.get(m.id); if (s) s.readyAt = performance.now(); break; }
     // What an agent that serves its own API (OpenCode) is doing, read from it by the host: as if it had said so in OSC 7501.
     case 'agent.state': { const s = state.byId.get(m.id); if (s?.running) reportState(s, m.state); break; }
-    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); break; }
+    // restart: a stopped session an agent starts again (start_session with the conversation it holds), as Enter in it would.
+    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); else if (s && m.restart && !s.running) restartSession(s); break; }
     case 'control.prompt': controlPrompt(m.id, m.text); break;
     case 'plugins.grants': applyGrants(m.grants); break;
     case 'plugins.changed': loadPlugins().then(() => renderGit()); break;   // a server's plugins arrived or changed
@@ -13124,18 +13125,23 @@ function showSpawnAsk() {
   const agent = agentOf(a.command)?.name ?? 'The agent';
   // Resuming a saved conversation (start_session with a conversation): which one, and the prompt is optional.
   const resumes = !!r.conversation;
-  openModal(`Let “${a.name}” start a session?`, h('div', {},
-    h('p', {}, resumes
+  // The conversation is held by a stopped session: that one is started again (with its own command), not a new one.
+  const held = r.restarts ? state.byId.get(r.restarts) : null;
+  const restarts = !!r.restarts;
+  openModal(restarts ? `Let “${a.name}” restart “${r.name}”?` : `Let “${a.name}” start a session?`, h('div', {},
+    h('p', {}, restarts
+      ? `${agent} in “${a.name}” wants to resume a saved conversation. The stopped session “${r.name}” holds that conversation, so it restarts that existing session instead of starting a new one, and can then send prompts to it, stop it and close it, as if it had started it. It waits for your answer.`
+      : resumes
       ? `${agent} in “${a.name}” wants to resume a saved conversation in a new session, which it can then send prompts to and stop. It waits for your answer.`
       : `${agent} in “${a.name}” wants to start a new session, which it can then send prompts to and stop. It waits for your answer.`),
     controlDecide('answer', a).decision === 'allow' && h('p', { class: 'spawn-warn' },
-      `It can also approve the new session’s permission prompts (editing files, running commands) without you. To keep those for yourself, set “Answer its sessions’ permission prompts” to Not allowed in Permissions.`),
+      `It can also approve ${restarts ? 'that' : 'the new'} session’s permission prompts (editing files, running commands) without you. To keep those for yourself, set “Answer its sessions’ permission prompts” to Not allowed in Permissions.`),
     h('div', { class: 'spawn-ask' },
-      h('span', { class: 'k' }, 'Name'), h('span', {}, r.name),
+      h('span', { class: 'k' }, restarts ? 'Restarts' : 'Name'), h('span', {}, r.name),
       resumes && h('span', { class: 'k' }, 'Resumes'),
       resumes && h('span', { title: r.conversation }, r.conversationTitle ? `“${r.conversationTitle}” (${r.conversation})` : r.conversation),
       h('span', { class: 'k' }, 'Folder'), h('span', {}, r.directory),
-      h('span', { class: 'k' }, 'Runs'), h('code', {}, ownOptionsOnly(a.command))),
+      h('span', { class: 'k' }, 'Runs'), h('code', {}, ownOptionsOnly((restarts ? held : a)?.command ?? a.command))),
     (!resumes || r.prompt) && h('div', { class: 'k dim' }, resumes ? 'Then sends' : 'Its first prompt'),
     (!resumes || r.prompt) && h('pre', { class: 'spawn-prompt' }, r.prompt),
     h('div', { class: 'perms-radios' },
