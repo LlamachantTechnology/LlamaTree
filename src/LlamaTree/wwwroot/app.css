@@ -1227,6 +1227,8 @@ img.plugin-ic { width: 16px; height: 16px; flex: none; object-fit: contain; }
 .conv-picker { display: flex; flex-direction: column; gap: 6px; }
 .conv-picker input { height: 28px; background: var(--chrome-2); color: var(--text); border: 1px solid var(--border); border-radius: 4px; font: inherit; padding: 4px 6px; outline: none; user-select: text; }
 .conv-picker input:focus { border-color: var(--focus); }
+.conv-within { align-self: flex-start; max-width: 100%; border-color: var(--border); font: inherit; font-size: 11px; }
+.conv-within > span { overflow: hidden; text-overflow: ellipsis; }
 .conv-list { border: 1px solid var(--border); border-radius: 4px; background: var(--chrome-2); height: 300px; overflow: auto; }
 .conv-item { padding: 6px 10px; border-bottom: 1px solid var(--border-soft); cursor: pointer; border-left: 2px solid transparent; }
 .conv-item:hover { background: var(--hover); }

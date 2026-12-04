@@ -4290,20 +4290,28 @@ function confirmMoveFolder(s, target) {
 /**
  * Searchable list of Claude Code's and Codex's saved conversations (optionally limited to one folder, or one agent's).
  * onPick(conv, confirm) fires on click; confirm is true for a double-click. Each conversation's agent is conv.agent.
+ * within: a folder the list starts narrowed to, shown as a chip above it; clicking the chip shows them all again
+ * (onShowAll tells the caller, so a picker built again stays that way).
  */
-function conversationPicker({ directory = null, agent = null, server = null, onPick }) {
+function conversationPicker({ directory = null, agent = null, server = null, within = null, onShowAll = () => {}, onPick }) {
   const search = h('input', { placeholder: 'Search conversations by title, prompt or folder…', spellcheck: 'false' });
   const list = h('div', { class: 'conv-list' }, h('div', { class: 'conv-empty' }, 'Loading conversations…'));
   let all = [];
   let selected = null;
+  const chip = within && h('button', {
+    class: 'chip conv-within',
+    title: `Only conversations in ${within}. Click to show all of them.`,
+    onclick: () => { within = null; chip.remove(); onShowAll(); render(); search.focus(); },
+  }, h('span', {}, `In ${leafName(within)}`), iconEl('close'));
 
   const openIn = (conv) => state.sessions.find((x) => x.conversation === conv.sessionId || x.command.includes(conv.sessionId));
 
   const render = () => {
     const q = search.value.trim().toLowerCase();
-    const items = all.filter((c) => !q || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q)));
+    const items = all.filter((c) => (!within || normPath(c.cwd) === normPath(within))
+      && (!q || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q))));
     if (!items.length) {
-      list.replaceChildren(h('div', { class: 'conv-empty' }, all.length ? 'No conversations match.' : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
+      list.replaceChildren(h('div', { class: 'conv-empty' }, all.length ? (within && !q ? 'No saved conversations in this folder.' : 'No conversations match.') : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
       return;
     }
     list.replaceChildren(...items.slice(0, 200).map((c) => {
@@ -4328,7 +4336,7 @@ function conversationPicker({ directory = null, agent = null, server = null, onP
   request('conversations', { directory, agent, ...onServer(server) })
     .then((r) => { all = r || []; render(); })
     .catch((e) => list.replaceChildren(h('div', { class: 'conv-empty' }, e.message)));
-  return h('div', { class: 'conv-picker' }, search, list);
+  return h('div', { class: 'conv-picker' }, search, chip, list);
 }
 
 // ------------------------------------------------------------------ welcome: no sessions at all
@@ -4620,7 +4628,8 @@ function commandSuggestions(command, onPick = () => {}, remote = () => !!machine
 
 /**
  * from: a panel's button { directory, name, project, prompt }: the dialog opens filled in, and the session's first start
- * is a new conversation beginning with the (editable) prompt.
+ * is a new conversation beginning with the (editable) prompt. from.within (with from.server, the computer it's on):
+ * the folder Resume existing conversation's list starts narrowed to.
  */
 function showAddDialog(mode = 'new', from = null) {
   const lastDir = store.get('lastDir', '');
@@ -4667,6 +4676,7 @@ function showAddDialog(mode = 'new', from = null) {
   startsFollowProject(starts, project);
   const showStarts = () => { starts.el.hidden = !agentOf(command.value.trim() || DEFAULT_COMMAND) || !!serverValue(); };
   let picked = null;   // the saved conversation chosen in "Resume existing conversation"
+  let within = from?.within ?? null;   // the folder its list starts narrowed to, until you show them all
   // A new conversation's folder starts as the project's last one (projectFolder), and follows the project and computer
   // picked until you type or browse to one of your own. Not on a server: what's remembered is this computer's folders.
   let filled = '';
@@ -4776,6 +4786,8 @@ function showAddDialog(mode = 'new', from = null) {
       name.value = '';
       pickerHost.replaceChildren(h('label', {}, 'Conversation (double-click to add)'), conversationPicker({
         server: serverValue(),
+        within: serverValue() === (from?.server ?? null) ? within : null,   // a folder of that computer's
+        onShowAll: () => { within = null; },
         onPick: (c, confirm) => {
           picked = c;
           dir.value = c.cwd || '';
@@ -4932,9 +4944,12 @@ function newSessionLike(s) {
   addAndOpen(sessionLike(s, nameLike(s))).catch((e) => toast(e.message, true)).finally(() => { addingLike = false; });
 }
 
-/** New session on Resume existing conversation, with `s`'s project and computer chosen. */
-function resumeLike(s) {
-  showAddDialog('resume', { project: s.project ?? null, server: s.server ?? null });
+/**
+ * New session on Resume existing conversation, with `s`'s project and computer chosen; within: only that folder's
+ * conversations, to start with.
+ */
+function resumeLike(s, within = null) {
+  showAddDialog('resume', { project: s.project ?? null, server: s.server ?? null, within });
 }
 
 /** Ctrl+Shift+T: another session like the current one; with none, New session. */
@@ -4943,10 +4958,13 @@ function newSessionLikeCurrent() {
   if (s) newSessionLike(s); else showAddDialog();
 }
 
-/** Ctrl+Shift+R: a new session resuming a saved conversation, in the current session's project; with none, in any. */
+/**
+ * Ctrl+Shift+R: a new session resuming a saved conversation, in the current session's project, the list narrowed to
+ * its folder's conversations (the chip above the list shows them all); with no session, any conversation.
+ */
 function resumeLikeCurrent() {
   const s = currentSession();
-  if (s) resumeLike(s); else showAddDialog('resume');
+  if (s) resumeLike(s, s.directory); else showAddDialog('resume');
 }
 
 /**
