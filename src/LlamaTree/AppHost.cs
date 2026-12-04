@@ -177,6 +177,23 @@ internal sealed partial class AppHost
         return noted == null;
     }
 
+    /// <summary>
+    /// Puts the sessions named that have no project (none, or one that's gone) into a project. One given a project
+    /// meanwhile, say by dragging it while the dialog was open, keeps it.
+    /// </summary>
+    /// <returns>How many were moved.</returns>
+    internal static int GiveProject(IEnumerable<SessionInfo> sessions, IEnumerable<string> ids, IReadOnlySet<string> projects, string project)
+    {
+        var wanted = ids.ToHashSet();
+        var moved = 0;
+        foreach (var s in sessions.Where(s => wanted.Contains(s.Id) && (s.Project == null || !projects.Contains(s.Project))))
+        {
+            s.Project = project;
+            moved++;
+        }
+        return moved;
+    }
+
     private readonly System.Threading.Timer conversationTimer;
     private bool following;
 
@@ -1150,8 +1167,16 @@ internal sealed partial class AppHost
                     Name = ProjectName(msg), Color = ProjectInfo.NormalizeColor(OptStr(msg, "color")),
                     StartWithApp = ProjectInfo.StartWithAppValue(OptStr(msg, "startWithApp")),
                 };
+                var known = projects.Select(p => p.Id).ToHashSet();
                 projects.Add(project);
                 ProjectStore.Save(projects);
+                // From No project's "Make a project of these sessions": they go into it. Projects first, so a failure
+                // saving the sessions leaves them in No project rather than in a project that isn't there.
+                if (msg.TryGetProperty("sessions", out var ids) && ids.ValueKind == JsonValueKind.Array)
+                {
+                    var all = sessions.Values.Select(s => s.Info).Concat(serverSessions.Values.Select(s => s.Info));
+                    if (GiveProject(all, ids.EnumerateArray().Select(x => x.GetString()).OfType<string>(), known, project.Id) > 0) SaveSessions();
+                }
                 Post(SessionList());
                 return project.Id;
             }

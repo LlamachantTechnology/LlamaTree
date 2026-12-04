@@ -9,7 +9,7 @@ Click a session's tile, or its tab (in the list down the left, or across the top
 ![An expanded session with its Git Changes](images/session.png)
 
 - **Close a session** with the × on its tab, or middle-click the tab. After you confirm, the session is removed and its process stopped. The folder isn't touched.
-- **Reorder tabs** by dragging session, project or diff tabs, or right-click › *Move left/right*. Unknown stays last.
+- **Reorder tabs** by dragging session, project or diff tabs, or right-click › *Move left/right*. No project stays last.
 
 ## Side by side
 
@@ -141,7 +141,7 @@ The numbers come from each agent's own files, as the conversation rail's do.
 
 ## Projects
 
-Projects group sessions, for example one product across its worktrees. Tick projects on and off in the Projects row; **All** and **None** do what they say, and <kbd>Ctrl</kbd>+click (or right-click › *Show only this project*) shows only one. Sessions with no project are grouped under **Unknown**, which you tick and untick like a project; it's there only while it has sessions. Each session's tab and tile carry a tag in its project's colour, so two sessions with the same name in different projects can be told apart. Hidden sessions keep running, and each project's tab counts its sessions waiting for you, so a hidden project still gets noticed.
+Projects group sessions, for example one product across its worktrees. Tick projects on and off in the Projects row; **All** and **None** do what they say, and <kbd>Ctrl</kbd>+click (or right-click › *Show only this project*) shows only one. Sessions with no project are grouped under **No project**, which you tick and untick like a project; it's there only while it has sessions. Right-click it › *Make a project of these sessions…* to put them all in a new project (named for their folder when they share one). Each session's tab and tile carry a tag in its project's colour, so two sessions with the same name in different projects can be told apart. Hidden sessions keep running, and each project's tab counts its sessions waiting for you, so a hidden project still gets noticed.
 
 ![Sessions grouped by project, with Git Changes for the selected worktree](images/overview.png)
 
