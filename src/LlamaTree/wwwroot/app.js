@@ -126,6 +126,23 @@ function initialNavLayout() {
   return layout;
 }
 
+// Terminal text (see showTermTextDialog): the font LlamaTree's terminals have unless you pick one, which then goes first.
+const TERM_FONT_DEFAULT = '"Cascadia Mono", "Cascadia Code", Consolas, Menlo, "DejaVu Sans Mono", "Courier New", monospace';
+/** The one of those that's on this computer, so it can be named. */
+const termFontOwn = () => (termFontOwn.found ??= ['Cascadia Mono', 'Cascadia Code', 'Consolas', 'Menlo', 'DejaVu Sans Mono', 'Courier New'].find(fontInstalled) ?? 'monospace');
+/** Monospaced fonts to offer; only those on this computer are listed. */
+const TERM_FONTS = ['Cascadia Mono', 'Cascadia Code', 'Consolas', 'JetBrains Mono', 'Fira Code', 'Source Code Pro', 'IBM Plex Mono', 'Hack',
+  'SF Mono', 'Menlo', 'Monaco', 'DejaVu Sans Mono', 'Ubuntu Mono', 'Liberation Mono', 'Lucida Console', 'Courier New'];
+const FONT_MIN = 8, FONT_MAX = 28, FONT_DEFAULT = 14;
+const LINE_HEIGHTS = [1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6];
+const clampFontSize = (n) => Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(+n) || FONT_DEFAULT));
+const clampLineHeight = (n) => Math.max(1, Math.min(1.6, Math.round(+n * 10) / 10 || 1));
+/** A font typed in, as kept: its name (or names, with commas), without quotes or anything else CSS would read. */
+const cleanTermFont = (v) => String(v ?? '').replace(/["'\\;{}()<>]/g, '').split(',').map((f) => f.trim()).filter(Boolean).join(', ').slice(0, 80);
+const termFontNames = () => state.termFont.split(',').map((f) => f.trim()).filter(Boolean);
+/** The terminals' font-family: the font picked, then LlamaTree's own, so a missing font or glyph still has one. */
+const termFontFamily = () => [...termFontNames().map((f) => `"${f}"`), TERM_FONT_DEFAULT].join(', ');
+
 function debounce(fn, ms) {
   let t;
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
@@ -347,8 +364,10 @@ const state = {
   gitWidth: store.get('gitWidth', 400),
   panels: [],                // shown by Claude through the app's MCP server (their tabs live in the dock)
   panelsLoaded: false,       // until the host sends them, saved panel tabs keep their place
-  fontSize: store.get('fontSize', 14),
+  fontSize: clampFontSize(store.get('fontSize', FONT_DEFAULT)),
   paneFontSize: store.get('paneFontSize', null),   // side by side's own text size, or null for the same as fontSize
+  termFont: cleanTermFont(store.get('termFont', '')),               // the terminals' font, or '' for the app's own (see Terminal text)
+  termLineHeight: clampLineHeight(store.get('termLineHeight', 1)),   // their line spacing: 1 to 1.6
   surface: { w: 0, h: 0 },
   projects: [],                                        // [{ id, name }] in display order
   hiddenProjects: new Set(store.get('hiddenProjects', [])),   // hidden rather than shown, so new projects start visible
@@ -2013,9 +2032,9 @@ function createSession(info) {
   s.tile = h('div', { class: 'tile', 'data-id': s.id }, s.header, s.body, s.strip);
 
   const term = new Terminal({
-    fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, Menlo, "DejaVu Sans Mono", "Courier New", monospace',
+    fontFamily: termFontFamily(),
     fontSize: state.fontSize,
-    lineHeight: 1.0,
+    lineHeight: state.termLineHeight,
     cursorBlink: true,
     allowTransparency: true,   // so a theme with a Grid floor can show it under the text (dressCursor); must be set before open()
     scrollback: 10000,
@@ -3033,8 +3052,7 @@ function layout(instant = false) {
   for (const s of state.sessions) {
     const r = state.paneRects.get(s.id), want = r ? surfaceFor(r) : sz;
     const w = want.w + 'px', hh = want.h + 'px';
-    const font = fontSizeFor(s);
-    if (s.term && s.term.options.fontSize !== font) { s.term.options.fontSize = font; resized = true; }
+    if (s.term && setTermText(s)) resized = true;
     if (s.surface.style.width !== w || s.surface.style.height !== hh) {
       s.surface.style.width = w;
       s.surface.style.height = hh;
@@ -3571,23 +3589,117 @@ function cycle(delta) {
   expand(next.id);
 }
 
+// ---- terminal text: the font, size and line spacing (Terminal text under the palette button)
+
+/** Gives a terminal the font, size and line spacing it should have now; true when any changed, so it needs fitting again. */
+function setTermText(s) {
+  const options = s.term.options;
+  const want = { fontFamily: termFontFamily(), fontSize: fontSizeFor(s), lineHeight: state.termLineHeight };
+  let changed = false;
+  for (const [name, value] of Object.entries(want)) if (options[name] !== value) { options[name] = value; changed = true; }
+  return changed;
+}
+
+/** Whether a font is on this computer: text set in it is the same width whatever comes after it in the list. */
+function fontInstalled(name) {
+  const ctx = (fontInstalled.ctx ??= document.createElement('canvas').getContext('2d'));
+  const width = (after) => { ctx.font = `72px "${name}", ${after}`; return ctx.measureText('mmmmmmmmmmlliW@10').width; };
+  return width('monospace') === width('serif');
+}
+
+/** The dialog's fields, set again from the sizes when the keys change them while it's open. */
+let termTextSync = null;
+
+/**
+ * Terminal text: the terminals' font, text size (the one Ctrl+= and Ctrl+- change, and side by side's own) and line
+ * spacing. Each change shows on every terminal straight away; Cancel puts back what was there.
+ */
+function showTermTextDialog() {
+  const before = { termFont: state.termFont, fontSize: state.fontSize, paneFontSize: state.paneFontSize, termLineHeight: state.termLineHeight };
+  const key = IS_MAC ? '⌘' : 'Ctrl';
+  const font = h('input', { type: 'text', placeholder: `LlamaTree’s own (${termFontOwn()})`, spellcheck: 'false', maxlength: '80', 'aria-label': 'Font' });
+  const fontNote = h('div', { class: 'help' });
+  const size = h('input', { type: 'number', min: String(FONT_MIN), max: String(FONT_MAX), step: '1', 'aria-label': 'Text size' });
+  const sizes = Array.from({ length: FONT_MAX - FONT_MIN + 1 }, (_, i) => FONT_MIN + i);
+  const pane = h('select', { 'aria-label': 'Text size side by side' }, h('option', { value: '' }, 'Same'), sizes.map((n) => h('option', { value: n }, String(n))));
+  const line = h('select', { 'aria-label': 'Line spacing' }, LINE_HEIGHTS.map((n) => h('option', { value: n }, n === 1 ? '1.0 (closest)' : n.toFixed(1))));
+
+  const show = () => {   // the fields, from what's set
+    font.value = state.termFont;
+    size.value = state.fontSize;
+    pane.value = state.paneFontSize ?? '';
+    line.value = state.termLineHeight;
+    const missing = termFontNames().filter((f) => !fontInstalled(f));
+    fontNote.textContent = missing.length
+      ? `${missing.join(', ')} ${missing.length === 1 ? 'isn’t' : 'aren’t'} on this computer, so the next font in line is used.`
+      : 'A font on this computer: pick one or type its name. LlamaTree’s own stay after it, for anything it can’t draw.';
+  };
+  const apply = () => {   // what's set, from the fields, on every terminal
+    state.termFont = cleanTermFont(font.value);
+    if (size.value !== '') state.fontSize = clampFontSize(size.value);   // while it's being typed over, the size stays
+    state.paneFontSize = pane.value === '' || +pane.value === state.fontSize ? null : clampFontSize(pane.value);
+    state.termLineHeight = clampLineHeight(line.value);
+    layout();
+  };
+  const fonts = () => {
+    const r = font.getBoundingClientRect();
+    const item = (label, value) => ({ label, checked: state.termFont.toLowerCase() === value.toLowerCase(), action: () => { state.termFont = value; show(); apply(); font.focus(); } });
+    showMenu(r.left, r.bottom + 2, [item(`LlamaTree’s own (${termFontOwn()})`, ''), '-', ...TERM_FONTS.filter(fontInstalled).map((f) => item(f, f))]);
+    openMenuEl.style.minWidth = r.width + 'px';
+  };
+  font.addEventListener('input', apply);
+  font.addEventListener('change', () => { apply(); show(); });   // tidied, and the note about it, once it's typed
+  font.addEventListener('keydown', (e) => { if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); fonts(); } });
+  size.addEventListener('input', apply);
+  size.addEventListener('change', () => { apply(); show(); });
+  pane.addEventListener('change', () => { apply(); show(); });
+  line.addEventListener('change', apply);
+
+  let saved = false;
+  const save = () => {
+    apply();
+    for (const name of Object.keys(before)) store.set(name, state[name]);
+    saved = true;
+    closeModal();
+  };
+  for (const i of [font, size]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+  openModal('Terminal text', [
+    h('div', { class: 'field' }, h('label', {}, 'Font'),
+      h('div', { class: 'combo' }, font, h('button', { class: 'combo-btn', title: 'Fonts on this computer (Alt+Down)', tabindex: '-1', onclick: fonts }, iconEl('chevD'))), fontNote),
+    h('div', { class: 'term-text-row' },
+      field('Size', size),
+      field('Size side by side', comboSelect(pane)),
+      field('Line spacing', comboSelect(line))),
+    h('div', { class: 'field help' }, `${key}+= and ${key}+- change the size too: side by side's while sessions are side by side, the usual one otherwise. More line spacing makes long replies easier to read, and fits fewer lines.`),
+  ], [
+    h('button', { class: 'btn', style: 'margin-right:auto', title: `${termFontOwn()}, ${FONT_DEFAULT}, line spacing 1.0`,
+      onclick: () => { Object.assign(state, { termFont: '', fontSize: FONT_DEFAULT, paneFontSize: null, termLineHeight: 1 }); show(); layout(); } }, 'Defaults'),
+    h('button', { class: 'btn', onclick: closeModal }, 'Cancel'),
+    h('button', { class: 'btn primary', onclick: save }, 'OK'),
+  ]);
+  termTextSync = show;
+  // Cancel, Esc or a click outside: put back the text from before.
+  onModalClose = () => { termTextSync = null; if (!saved) { Object.assign(state, before); layout(); } };
+  show();
+}
+
 /**
  * Ctrl+= / Ctrl+- / Ctrl+0: the text size of what's showing. Side by side has its own, so panes can have larger text
  * than a session on its own; `step` 0 puts it back (side by side's to the same as on its own, that one to 14).
  */
 function stepFontSize(step) {
-  const clamp = (n) => Math.max(8, Math.min(28, n));
   if (sideBySide()) {
-    state.paneFontSize = step ? clamp(paneFontSize() + step) : null;
+    state.paneFontSize = step ? clampFontSize(paneFontSize() + step) : null;
     if (state.paneFontSize === state.fontSize) state.paneFontSize = null;
     store.set('paneFontSize', state.paneFontSize);
     stepFontSize.toast?.remove();   // one at a time, however often the keys are pressed
     stepFontSize.toast = toast(`Text side by side: ${paneFontSize()}${state.paneFontSize === null ? ', as on its own' : ''}`);
   } else {
-    state.fontSize = step ? clamp(state.fontSize + step) : 14;
+    state.fontSize = step ? clampFontSize(state.fontSize + step) : FONT_DEFAULT;
     store.set('fontSize', state.fontSize);
   }
   layout();
+  termTextSync?.();
 }
 
 /** Text size ▸ for the side by side menus. */
@@ -11354,6 +11466,10 @@ function themeMenu(x, y) {
     { icon: h('span', { class: 'menu-dot', 'data-dots': shownDotStyle() }, h('span', { class: 'dot attention' })),   // the style in use, waiting for you
       label: shownDotStyle() === 'theme' ? `${themeLook().name}’s own` : DOT_STYLES.find((d) => d.id === dotStyle.id).name,
       kbd: 'Change…', action: showDotStyleDialog },
+    '-',
+    { header: 'Terminal text' },
+    { label: `${state.termFont || termFontOwn()}, ${state.fontSize}${state.termLineHeight === 1 ? '' : `, line spacing ${state.termLineHeight.toFixed(1)}`}`,
+      kbd: 'Change…', action: showTermTextDialog },
     '-',
     { header: 'Which terminal you’re typing in' },
     { label: 'Name under each terminal', checked: cues.strip, action: () => setCue('strip', !cues.strip) },

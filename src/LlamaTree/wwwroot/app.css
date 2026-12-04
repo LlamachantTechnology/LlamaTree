@@ -1279,6 +1279,9 @@ img.plugin-ic { width: 16px; height: 16px; flex: none; object-fit: contain; }
 
 /* ---------------------------------------------------------------- new session / resume */
 .modal.wide { width: 760px; }
+/* Terminal text: its sizes and line spacing in one row. */
+.term-text-row { display: flex; gap: 12px; }
+.term-text-row .field { flex: 1 1 0; min-width: 0; }
 .seg { display: flex; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; align-self: flex-start; }
 .seg-btn { border: none; background: transparent; color: var(--text-dim); padding: 6px 14px; cursor: pointer; }
 .seg-btn + .seg-btn { border-left: 1px solid var(--border); }
