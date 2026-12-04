@@ -13895,9 +13895,11 @@ function relayNotify(s) {
     s.wokenAt = null;
   }
   relay.told[s.id] = n;
-  const names = [...(relay.from[s.id] ?? [])].map((id) => `"${relayName(id)}"`);
+  // A name is someone else's text (a plugin's title, a name another agent gave its conversation): typed with no keys of
+  // its own, so it can't end the paste and have the rest typed as keys, and no longer than a name needs to be.
+  const names = [...(relay.from[s.id] ?? [])].map((id) => `"${typeable(relayName(id)).slice(0, 100)}"`);
   const text = `[LlamaTree] ${n === 1 ? 'A message has' : `${n} messages have`} come from ${names.length ? names.join(' and ') : 'another session'}. Read ${n === 1 ? 'it' : 'them'} with the read_messages tool, and answer with send_message: the sender doesn't see what you write here.`;
-  s.term.paste(text);
+  s.term.paste(typeable(text));
   // The turn this starts answers the other session, so its end doesn't flag this one (see turnEnded).
   s.act.forMessages = true;
   s.act.waitingBefore = s.attention;
