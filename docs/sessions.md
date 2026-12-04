@@ -96,7 +96,7 @@ The name is for the conversation the session was in when you renamed it, and it 
 
 Only the latest rename is kept waiting: rename a running session twice, in two conversations, and the second one is the one passed on.
 
-Sessions saved before this version keep their names until the conversation is next renamed in Claude.
+Sessions saved before this version take their conversation's name the first time LlamaTree sees it if they still have the name LlamaTree gave them (their folder's, such as `github` or `github 2`). One you renamed yourself keeps its name until the conversation is next renamed in Claude.
 
 Codex isn't included either way: it saves the titles it makes up in the same place as the names you give, so the two can't be told apart.
 

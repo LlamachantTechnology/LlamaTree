@@ -143,6 +143,19 @@ public sealed class AgentNameTests : IDisposable
         Assert.Equal("daves app test", unnamed.Name);
     }
 
+    [Theory]
+    [InlineData("github", true)]
+    [InlineData("GitHub 2", true)]
+    [InlineData("github 12", true)]
+    [InlineData("MCP brainstorming", false)]
+    [InlineData("github test", false)]
+    public void A_session_from_before_still_named_for_its_folder_takes_its_conversations_name(string name, bool taken)
+    {
+        var s = new SessionInfo { Name = name, Directory = Path.Combine(Path.GetTempPath(), "github") };   // AgentName null: from before
+        Assert.True(s.TakeAgentName("Revolt Workflow Hub Design"));
+        Assert.Equal(taken ? "Revolt Workflow Hub Design" : name, s.Name);
+    }
+
     [Fact]
     public void A_name_given_in_LlamaTree_is_written_once_the_conversation_is_free_and_comes_back_as_no_change()
     {

@@ -102,7 +102,13 @@ internal sealed class SessionInfo
         var differs = name != AgentName;
         AgentName = name;
         AgentNameOf = Conversation;
-        if (!seenBefore) return true;   // noted, not taken
+        // First seen for a session from before: noted, and taken only while the session still has the name LlamaTree
+        // gave it (its folder's), so a name you gave it here isn't undone.
+        if (!seenBefore)
+        {
+            if (name.Length > 0 && HasDefaultName()) Name = name;
+            return true;
+        }
         var owedHere = RenamedTo != null && RenamedConversation == Conversation;
         if (moved)
         {
@@ -137,6 +143,18 @@ internal sealed class SessionInfo
     /// for a session made on a conversation that has one, so the first name a later /rename gives it is taken.
     /// </summary>
     public void NoteAgentName(string name) => (AgentName, AgentNameOf) = (name, Conversation);
+
+    /// <summary>Whether the session's name is still one LlamaTree made up: its folder's name, perhaps with a number ("github 2").</summary>
+    internal bool HasDefaultName()
+    {
+        var folder = Path.GetFileName(Directory.TrimEnd('/', '\\'));
+        if (folder.Length == 0) return false;
+        var name = Name.Trim();
+        if (name.Equals(folder, StringComparison.OrdinalIgnoreCase)) return true;
+        var space = name.LastIndexOf(' ');
+        return space > 0 && name[..space].Equals(folder, StringComparison.OrdinalIgnoreCase)
+            && name[(space + 1)..] is { Length: >= 1 and <= 3 } n && n.All(char.IsAsciiDigit);
+    }
 
     /// <summary>Gives up a rename that was still to be passed on to its conversation.</summary>
     public void ForgetRename() => (RenamedTo, RenamedConversation) = (null, null);
