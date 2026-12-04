@@ -6,7 +6,9 @@ The keys and clicks that get you around LlamaTree. On macOS, <kbd>⌘</kbd> does
 
 | Action | Shortcut |
 |---|---|
-| Open a session full size | <kbd>Ctrl</kbd>+<kbd>1</kbd> … <kbd>Ctrl</kbd>+<kbd>9</kbd>, or click its tile or tab |
+| Open a session full size | <kbd>Ctrl</kbd>+<kbd>1</kbd> … <kbd>Ctrl</kbd>+<kbd>9</kbd> (the number on its tab, which it keeps until it's closed), or click its tile or tab |
+| Give a session another number, or none | Right-click it › *Shortcut ▸* |
+| Pin a session first in its project | Right-click it › *Pin to the start of this project* |
 | Back to all sessions | <kbd>Shift</kbd>+<kbd>Esc</kbd>, click the open session's tab again, the collapse button in the tile header, or the mouse Back button |
 | Next / previous session | <kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd> (side by side: round the sessions shown) |
 | Open a session side by side, or take it out | <kbd>Ctrl</kbd>+click its tab or tile, or right-click › *Side by side…* |
@@ -16,6 +18,8 @@ The keys and clicks that get you around LlamaTree. On macOS, <kbd>⌘</kbd> does
 | Side by side: start another view | With one session open on its own, <kbd>Ctrl</kbd>+click another's tab or tile |
 | Side by side: swap two sessions / change the shape | Drag one's header onto the other / right-click a header › *Arrange* |
 | New session | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd> |
+| Another session like the one you're on (same folder, agent and project; a new conversation; the next free name) | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>, or the **+** at the end of a project's tabs › *Another like "…"* |
+| New session resuming a saved conversation, in the project you're on (the list starts on its folder's conversations) | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> |
 | Close a session | The × on its tab, or middle-click the tab |
 | Project view | Click the project's name at the start of its tab group (again to go back) |
 | Show only one project | <kbd>Ctrl</kbd>+click its name in the Projects row, or right-click it › *Show only this project* |
@@ -32,10 +36,11 @@ The keys and clicks that get you around LlamaTree. On macOS, <kbd>⌘</kbd> does
 | Scrolled up | A copy of the agent's input box stays at the bottom, so you can read back and type at once; typing doesn't scroll you down, <kbd>Enter</kbd> does. Click the copy to go back down. Turn it off with right-click › *Keep the input box in view* |
 | Paste a screenshot | <kbd>Ctrl</kbd>+<kbd>V</kbd> with an image on the clipboard: it pastes the path of a PNG saved from it, which Claude Code and Codex attach |
 | Drop files on a terminal | Drag files from Explorer, Finder or the file manager onto a terminal (the open one or a tile) to paste their paths there; dropped text pastes as it is. On macOS and Linux, where the window isn't told where a dropped file is, a copy is saved (up to 25 MB each) and its path pasted |
-| Font size | <kbd>Ctrl</kbd>+<kbd>=</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd> / <kbd>Ctrl</kbd>+<kbd>0</kbd> |
+| Font size | <kbd>Ctrl</kbd>+<kbd>=</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd> / <kbd>Ctrl</kbd>+<kbd>0</kbd>. Side by side has its own size, so the panes can have larger text than a session on its own: the keys there change only it (<kbd>Ctrl</kbd>+<kbd>0</kbd> makes it the same again), as does right-click a header › *Text size*. Both sizes, the font and the line spacing are under the palette button › [*Terminal text*](customize.md#terminal-text) |
 | Terminals solid or see-through | The small slider in the terminal's bottom-right corner (on the open terminal; on a tile while the pointer is over it), under a theme that allows it, such as Matrix or Tron; remembered for the theme you're on |
 | Open a file or folder named in the output | Click its path (underlined on hover once it's found to exist); right-click for *Open containing folder* and *Copy path*. Files open to view or edit, never run |
 | Read back through the conversation | Hover the ticks at the right edge; click one (or right-click › *Show conversation*) to open the Conversation tab there |
+| Copy the agent's last reply | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>, right-click › *Copy last reply*, or the copy button above the ticks. It's copied as the agent wrote it (Markdown), without the terminal's line breaks and frames; see [Copying a reply](sessions.md#copying-a-reply) |
 
 ## Git and diffs
 

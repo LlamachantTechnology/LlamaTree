@@ -21,6 +21,7 @@ A session's command decides what it runs: `claude` for [Claude Code](https://doc
 | Conversation title on hover, and in the closing question | ✓ | ✓ | ✓ | ✓ | ✓ | No |
 | **Conversation rail and tab** | | | | | | |
 | Rail of prompts and the Conversation tab | ✓ | ✓ | ✓ | ✓ | ✓ | No |
+| [Copy last reply](sessions.md#copying-a-reply), and a copy button on each reply | ✓ | ✓ | ✓ | ✓ | ✓ | No |
 | Works in full-screen mode | ✓ | ✓ | ✓ | ✓ | ✓ | No |
 | Project view: latest prompt and answer | ✓ | ✓ | ✓ | ✓ | ✓ | status only |
 | **Panels and messages** | | | | | | |
@@ -40,6 +41,7 @@ A session's command decides what it runs: `claude` for [Claude Code](https://doc
 Each Claude session is started with:
 
 - `--session-id` or `--resume`, so it keeps its own conversation (see [Each session has its own conversation](sessions.md#each-session-has-its-own-conversation));
+- `--name` with the session's name, for a new conversation, so Claude calls it what its tab does (see [Session and conversation names](sessions.md#session-and-conversation-names)); left out if you pass your own `--name`, or if your Claude Code doesn't have the option yet;
 - `--mcp-config` pointing at LlamaTree's MCP server for [panels and messages](panels.md) (your own MCP servers still load; a command that passes its own `--mcp-config` is left alone);
 - `--settings` with the app's light or dark theme, since Claude can't detect the terminal's colours on Windows (left alone if you pass your own).
 

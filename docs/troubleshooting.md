@@ -26,6 +26,10 @@ sudo apt install libwebkit2gtk-4.1-0 libnotify4
 
 Pasting images or copied files into a terminal uses `wl-paste` (Wayland) or `xclip` (X11), if they're installed.
 
+## A terminal's text is mostly missing
+
+After the PC sleeps, a monitor or graphics driver change, or Remote Desktop, the graphics card can lose the images a terminal draws its characters from, and most letters show blank. The session itself is fine. LlamaTree redraws its terminals when it comes back into view or the PC wakes; if one still looks wrong, right-click it › **Redraw**.
+
 ## The pink "needs your answer" dot doesn't show
 
 It shows for every [supported agent](agents.md). For other programs, they need to report it themselves with [OSC 7501](agents.md#other-agents-the-needs-your-answer-dot). Check the palette button › **Status dots** to see each state in your chosen style.

@@ -14,20 +14,28 @@ Through LlamaTree's built-in MCP server, the same one that shows [panels and mes
 
 | Tool | Does |
 |---|---|
-| `start_session` | Starts a helper (same agent and options) with a name and a first prompt, in this session's folder, a folder of the same project, or on a new branch in a new worktree. |
+| `start_session` | Starts a helper (same agent and options) with a name and a first prompt, in this session's folder, a folder of the same project, or on a new branch in a new worktree. Given a `conversation` id instead, it resumes that saved conversation in a new tab, or restarts the stopped session that holds it (see below). |
 | `send_prompt` | Types and sends another prompt, once the helper is idle. |
 | `get_session` | How it's doing: working, idle, waiting on a permission prompt, or stopped, with its last prompt and reply. |
 | `wait_for_session` | Waits until it stops working, up to 110 seconds at a time. |
 | `answer_prompt` | Approves (this once) or declines a permission prompt the helper is waiting on. |
 | `interrupt_session` | Presses Esc in it. |
 | `stop_session` | Ends its agent, leaving the session for you to look at. |
-| `close_session` | Stops it and removes it from LlamaTree. Its conversation is kept to resume, and a worktree made for it stays. |
+| `close_session` | Stops it and removes it from LlamaTree. Its conversation is kept to resume, and a worktree made for it stays. A borrowed session (below) is only stopped. |
 
-Agents only ever drive sessions they started themselves, never yours.
+Agents only ever drive sessions they started themselves, never yours; except one of yours an agent restarts to resume its conversation, which it borrows until it stops (below).
+
+### Resuming a conversation
+
+Ask an agent to reopen an earlier conversation in a new tab and it calls `start_session` with that conversation's id. The new session reopens the conversation as **Resume a different conversation…** would, in the folder it was had in, named after its title unless the agent gives a name. A prompt is optional: given one, it's sent once the conversation has reopened.
+
+The conversation must be one the same agent saved (a Claude session resumes Claude conversations), had in a folder a helper may use (below), and not open in a running session: then the agent is told which session has it.
+
+If a **stopped** session already holds the conversation, no second session is made: LlamaTree starts that session again, in its conversation, and sends the prompt once it's up. It keeps its name, folder and command. A session the asking agent started itself is its helper again, as before. Any other, such as a tab you made, is only **borrowed**: while it runs the agent can prompt it, answer its prompts and stop it, it's listed under the agent's session, and it's held to its folder like any helper. Once it stops (the agent stops it, its agent exits, you stop or restart it, or LlamaTree restarts) it's as it was before: yours, in its place in the list, with no hold on its folder, and the agent can't drive it any more. `close_session` on a borrowed session stops it and gives it back; it's never removed. You're asked as for any start, and the dialog says it restarts the existing session and what it runs; when that session's options differ from the asking agent's, you're asked even if a rule allows starting sessions. A stopped session is left alone, and the agent told so, when another session that's still open started it, or when it's the session that started the asking agent.
 
 ## You decide
 
-The first time an agent wants to start a session, LlamaTree shows you its name, folder, command and first prompt. Allow it **just this once**, **whenever that session starts one**, or **whenever a session in the project starts one**. A helper that wants to start helpers of its own is always asked about on its own rule.
+The first time an agent wants to start a session, LlamaTree shows you its name, folder, command and first prompt, or, resuming one, which conversation (its title and id). Allow it **just this once**, **whenever that session starts one**, or **whenever a session in the project starts one**. A helper that wants to start helpers of its own is always asked about on its own rule.
 
 Permissions › **Agents** sets three abilities for every session, project or all sessions:
 
