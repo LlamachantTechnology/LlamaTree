@@ -7526,7 +7526,7 @@ function inFlightCard(s, r, b, base, next) {
     h('div', { class: 'if-line' },
       h('button', { class: 'if-name focusable', title: `${b.name}${b.worktree ? `\nChecked out in ${b.worktree}` : ''}\nClick to show it in the graph`,
         onclick: () => expandBranch(s, { ref, name: b.name }) }, b.name),
-      ...sessions.map((x) => h('button', { class: 'if-session', title: `${x.name}: ${statusText(x)}\nClick to go to it`, onclick: () => expand(x.id) }, statusDot(x), x.name)),
+      ...sessions.map((x) => h('button', { class: 'if-session', title: `${x.name}: ${statusText(x)}\nClick to go to it`, onclick: () => { revealSession(x); expand(x.id); } }, statusDot(x), x.name)),
       !sessions.length && b.worktree && h('span', { class: 'if-dim', title: b.worktree }, b.worktree.split(/[\\/]/).pop()),
       h('span', { class: 'if-spacer' }),
       h('button', { class: 'icon-btn if-more-btn', title: 'More', onclick: more, html: icon('more') })),
@@ -9329,11 +9329,26 @@ const review = { editor: null, zones: [], hover: [], loadedKey: null, seq: 0 };
 
 /** Opens a branch's review (ref: refs/heads/x or refs/remotes/origin/x), as a tab of the session it's opened from. */
 function openReview(s, ref, name) {
+  revealSession(s);
   const key = `review|${s.id}|${ref}`;
   if (!docs.tabs.some((t) => t.key === key)) docs.tabs.push({ key, kind: 'review', sessionId: s.id, ref, name, mode: 'all', file: null });
   activateDoc(key);
   // From now on it's in the list of reviews.
   request('git.reviewUpdate', { id: s.id, ref, op: 'start' }).then(() => loadAllReviews(true), () => {});
+}
+
+/**
+ * Before going to a session or opening a review from it (its tabs are shown only with its project, see tabShown): its
+ * project is shown if it's hidden, and it becomes the current session if it's in another project.
+ */
+function revealSession(s) {
+  if (!isVisible(s)) {
+    state.hiddenProjects.delete(groupOf(s));
+    saveHiddenProjects();
+    applyProjectFilter();
+  }
+  const cur = currentSession();
+  if (cur && groupOf(cur) !== groupOf(s) && !(sideBySide() && state.paneIds.includes(s.id))) expand(s.id);
 }
 
 const REVIEWS_STALE_MS = 30_000;   // anything done in a review asks again at once (reviewTouched)
@@ -9427,26 +9442,39 @@ setInterval(() => {
   if (!document.hidden && state.gitVisible && dock.groups.some((g) => groupTabs(g).includes('reviews'))) loadAllReviews();
 }, 60_000);
 
-/** How many reviews are waiting on you, in every repository: the Reviews tab's count. */
+/** How many reviews are waiting on you, in every repository with a session in a shown project: the Reviews tab's count. */
 function reviewsYours() {
   let n = 0;
-  for (const e of allReviews.repos.values()) for (const rs of Object.values(e.data.reviews)) if (reviewStage(rs).stage === 'yours') n++;
+  for (const e of allReviews.repos.values()) {
+    if (!repoShown(e)) continue;
+    for (const rs of Object.values(e.data.reviews)) if (reviewStage(rs).stage === 'yours') n++;
+  }
   return n;
 }
 
-/** The session a repository's review opens in: one on that branch, else any in the repository. */
+const repoSessions = (e) => [...state.byId.values()].filter((x) => x.git?.root && e.roots.has(normPath(x.git.root)));
+
+/** Whether any of a repository's sessions is in a shown project; if none is, its reviews are filtered out. */
+const repoShown = (e) => repoSessions(e).some(isVisible);
+
+/** The session a repository's review opens in: one on that branch, else any in the repository; shown ones first. */
 function repoSession(e, branch) {
-  const inRepo = [...state.byId.values()].filter((x) => x.git?.root && e.roots.has(normPath(x.git.root)));
-  return inRepo.find((x) => x.git.branch === branch) || inRepo[0] || null;
+  const inRepo = repoSessions(e).sort((a, b) => isVisible(b) - isVisible(a));
+  return inRepo.find((x) => isVisible(x) && x.git.branch === branch) || inRepo.find(isVisible)
+    || inRepo.find((x) => x.git.branch === branch) || inRepo[0] || null;
 }
 
 function renderReviewsTab(body) {
   loadAllReviews();
   const by = store.get('reviewsBy', 'status') === 'repo' ? 'repo' : 'status';
-  const repos = [...allReviews.repos.values()].sort((a, b) => a.name.localeCompare(b.name));
-  const several = repos.length > 1;
+  const every = [...allReviews.repos.values()].sort((a, b) => a.name.localeCompare(b.name));
+  // A repository with no session in a shown project goes to Filtered out, at the bottom: its review would open hidden.
+  const repos = every.filter(repoShown);
+  const hidden = every.filter((e) => !repoShown(e));
+  const several = every.length > 1;
   const base = (e) => e.data.baseBranch?.replace(/^[^/]+\//, '') || 'main';
-  const rows = repos.flatMap((e) => Object.entries(e.data.reviews).map(([branch, rs]) => ({ e, branch, rs, ...reviewStage(rs, base(e)) })));
+  const rowsOf = (list) => list.flatMap((e) => Object.entries(e.data.reviews).map(([branch, rs]) => ({ e, branch, rs, ...reviewStage(rs, base(e)) })));
+  const rows = rowsOf(repos);
   const active = rows.filter((r) => r.stage !== 'done').length;
   const yours = rows.filter((r) => r.stage === 'yours').length;
   const switchTo = (v) => { store.set('reviewsBy', v); renderGit(); };
@@ -9461,7 +9489,9 @@ function renderReviewsTab(body) {
   const section = (title, count, sub) => h('div', { class: 'if-head' }, title, count != null && h('span', { class: 'count' }, `(${count})`), sub && h('span', { class: 'if-dim review-sub' }, sub));
 
   if (!allReviews.at) wrap.append(h('div', { class: 'git-message' }, 'Checking…'));
-  else if (!repos.length) wrap.append(h('div', { class: 'git-message' }, 'No session is in a Git repository.'));
+  else if (!every.length) wrap.append(h('div', { class: 'git-message' }, 'No session is in a Git repository.'));
+  else if (!repos.length) wrap.append(h('div', { class: 'git-message' }, 'No session in the projects shown is in a Git repository.'));
+  else if (!rows.length && hidden.some((e) => Object.keys(e.data.reviews).length)) wrap.append(h('div', { class: 'git-message' }, 'No reviews in the projects shown. The others are under Filtered out, at the bottom.'));
   else if (!rows.length) wrap.append(h('div', { class: 'git-message' }, 'No reviews yet. Start one below, or with Review this branch in Git Changes, or Review on a branch in In flight.'));
 
   const order = Object.fromEntries(REVIEW_STAGES.map(([st], i) => [st, i]));
@@ -9479,9 +9509,7 @@ function renderReviewsTab(body) {
   }
 
   // Branches with work of their own and no review yet, in each repository: the newest first.
-  const starts = repos.filter((e) => e.data.unreviewed.length);
-  if (starts.length) {
-    wrap.append(section('Start a review', starts.reduce((n, e) => n + e.data.unreviewed.length, 0)));
+  const startRows = (starts) => {
     for (const e of starts) {
       const all = allReviews.more.has(e.data.repo);
       const list = all ? e.data.unreviewed : e.data.unreviewed.slice(0, 6);
@@ -9496,6 +9524,31 @@ function renderReviewsTab(body) {
         wrap.append(h('button', { class: 'if-more-btn-text', onclick: () => { allReviews.more.add(e.data.repo); renderGit(); } },
           `${e.data.unreviewed.length - list.length} more`));
       }
+    }
+  };
+  const unreviewed = (list) => list.reduce((n, e) => n + e.data.unreviewed.length, 0);
+  const starts = repos.filter((e) => e.data.unreviewed.length);
+  if (starts.length) {
+    wrap.append(section('Start a review', unreviewed(starts)));
+    startRows(starts);
+  }
+
+  // Last, folded away: the reviews and branches of repositories whose sessions are all in hidden projects. Opening one
+  // shows its project again.
+  const hiddenRows = rowsOf(hidden).sort((a, b) => order[a.stage] - order[b.stage] || newest(a, b));
+  const hiddenStarts = hidden.filter((e) => e.data.unreviewed.length);
+  if (hiddenRows.length || hiddenStarts.length) {
+    const open = store.get('reviewsFilteredOpen', false);
+    wrap.append(h('button', {
+      class: 'if-head review-filtered-head', 'aria-expanded': String(open),
+      title: 'Reviews in repositories whose sessions are all in hidden projects. Opening one shows its project.',
+      onclick: () => { store.set('reviewsFilteredOpen', !open); renderGit(); },
+    }, iconEl(open ? 'chevD' : 'chevR'), 'Filtered out',
+    h('span', { class: 'count' }, `(${hiddenRows.length + unreviewed(hiddenStarts)})`),
+    h('span', { class: 'if-dim review-sub' }, 'in hidden projects')));
+    if (open) {
+      wrap.append(...hiddenRows.map((r) => reviewCard(r, true)));
+      startRows(hiddenStarts);
     }
   }
 
@@ -9525,7 +9578,7 @@ function reviewCard(r, showRepo) {
     h('div', { class: 'if-line' },
       showRepo && h('span', { class: 'review-repo', title: r.e.data.repo }, r.e.name),
       h('button', { class: 'if-name focusable', disabled: !r.rs.ref || !s, title: r.rs.ref ? `Open the review of ${r.branch}` : r.branch, onclick: open }, r.branch),
-      ...sessions.map((x) => h('button', { class: 'if-session', title: `${x.name}: ${statusText(x)}\nClick to go to it`, onclick: () => expand(x.id) }, statusDot(x), x.name)),
+      ...sessions.map((x) => h('button', { class: 'if-session', title: `${x.name}: ${statusText(x)}\nClick to go to it`, onclick: () => { revealSession(x); expand(x.id); } }, statusDot(x), x.name)),
       h('span', { class: 'if-spacer' }),
       h('button', { class: 'icon-btn if-more-btn', title: 'More', onclick: more, html: icon('more') })),
     h('div', { class: 'if-line if-next' },
@@ -9660,7 +9713,7 @@ function renderReview(tab) {
   fill(bar,
     h('span', { class: 'diff-summary' }, 'Review'),
     h('b', { class: 'review-branch' }, d.branch),
-    ...sessions.map((x) => h('button', { class: 'if-session', title: `${x.name}: ${statusText(x)}\nClick to go to it`, onclick: () => expand(x.id) }, statusDot(x), x.name)),
+    ...sessions.map((x) => h('button', { class: 'if-session', title: `${x.name}: ${statusText(x)}\nClick to go to it`, onclick: () => { revealSession(x); expand(x.id); } }, statusDot(x), x.name)),
     h('span', { class: 'dim', title: `${plural(d.ahead, 'commit')} ${base} doesn't have; ${plural(d.behind, 'commit')} on ${base} it doesn't have` }, `↑${d.ahead} ↓${d.behind} against ${base}`),
     d.approvedTip && h('span', { class: 'review-badge ok' }, d.approvedTip === d.tip ? 'Approved' : 'Approved earlier'),
     h('span', { class: 'spacer' }),
