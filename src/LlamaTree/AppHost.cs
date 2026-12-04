@@ -598,6 +598,34 @@ internal sealed partial class AppHost
     /// For an agent whose panels are registered in its own settings: registers the bridge before its first session
     /// starts (see <see cref="Panels.PanelRegistration"/>). False if the session was removed meanwhile.
     /// </summary>
+    /// <summary>
+    /// What a start waits for: the panel server registered (<see cref="PanelsReady"/>), and, for a session that would
+    /// start a new conversation, whether its agent can be given the session's name for it (<see cref="NameOptionSupport"/>,
+    /// asked once for each program). False if the session was removed meanwhile.
+    /// </summary>
+    private async Task<bool> AgentReady(TerminalSession s)
+    {
+        if (!await PanelsReady(s)) return false;
+        if (s.Agent is { ChoosesConversationId: true } agent && s.Info.Conversation != null)
+            await NameOptionSupport.EnsureAsync(agent, s.Info.Command);
+        return sessions.TryGetValue(s.Id, out var now) && now == s;
+    }
+
+    /// <summary>
+    /// Starts the session's process, saving what the start noted about its conversation's name (given on the command
+    /// line, owed, or a rename passed on; see <see cref="TerminalSession.Start"/>).
+    /// </summary>
+    private void StartProcess(TerminalSession s, JsonElement msg)
+    {
+        var i = s.Info;
+        var before = (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation);
+        try { s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)); }
+        finally
+        {
+            if (before != (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation) && sessions.ContainsKey(s.Id)) SaveSessions();
+        }
+    }
+
     private async Task<bool> PanelsReady(TerminalSession s)
     {
         if (panelServer == null || s.Agent is not { Panels: Sessions.PanelConnection.Registered } agent) return true;
@@ -991,10 +1019,10 @@ internal sealed partial class AppHost
             case "start":
             {
                 var s = Get(msg);
-                if (!await PanelsReady(s)) return new { prompted = false };
+                if (!await AgentReady(s)) return new { prompted = false };
                 tails[s.Id].Clear();
                 var prompted = s.FirstPromptOnce != null;   // starts on a prompt: its first output is work, not start-up
-                s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s));
+                StartProcess(s, msg);
                 FollowAgent(s);
                 NoteRunning(s, true);
                 RunningChanged?.Invoke();
@@ -1022,7 +1050,7 @@ internal sealed partial class AppHost
             case "restart":
             {
                 var s = Get(msg);
-                if (!await PanelsReady(s)) return new { prompted = false };
+                if (!await AgentReady(s)) return new { prompted = false };
                 CatchUpConversation(s);   // a session with its own conversation restarts in the one it's in now
                 // Restarting to pick up a new theme: carry on in the exact conversation the session is in.
                 if (Bool(msg, "resume") && s.IsRunning && LiveConversation(s) is { } live)
@@ -1030,7 +1058,7 @@ internal sealed partial class AppHost
                 s.Stop();
                 tails[s.Id].Clear();
                 var prompted = s.FirstPromptOnce != null;
-                s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s));
+                StartProcess(s, msg);
                 FollowAgent(s);
                 NoteRunning(s, true);
                 RunningChanged?.Invoke();

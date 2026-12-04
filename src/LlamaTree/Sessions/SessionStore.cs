@@ -144,6 +144,25 @@ internal sealed class SessionInfo
     /// </summary>
     public void NoteAgentName(string name) => (AgentName, AgentNameOf) = (name, Conversation);
 
+    /// <summary>
+    /// Follows a start of a new conversation the app could name on the command line (<see cref="BuiltCommand.Nameable"/>).
+    /// <paramref name="named"/>: the agent was given the session's name for it (claude --name), so that's the agent's
+    /// name from now on: its coming back changes nothing, a later /rename is taken, and a rename made here to that very
+    /// name has been passed on. Otherwise (an agent too old for the option, or a name that can't go on a command line)
+    /// the name is owed like a rename made here, written once something is saved and the agent isn't running, unless
+    /// a rename is already waiting.
+    /// </summary>
+    public void StartedNewConversation(bool named)
+    {
+        if (named)
+        {
+            NoteAgentName(Name);
+            if (RenamedTo == Name && (RenamedConversation ?? Conversation) == Conversation) ForgetRename();
+        }
+        else if (RenamedTo == null && !string.IsNullOrWhiteSpace(Name))
+            (RenamedTo, RenamedConversation) = (Name, Conversation);
+    }
+
     /// <summary>Whether the session's name is still one LlamaTree made up: its folder's name, perhaps with a number ("github 2").</summary>
     internal bool HasDefaultName()
     {
