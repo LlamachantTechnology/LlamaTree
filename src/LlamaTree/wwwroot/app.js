@@ -7535,14 +7535,16 @@ function branchPr(s, name) {
   return entry.data;
 }
 
-async function pushBranch(s, name) {
+/** In flight's Push: the branch goes to the remote under its own name (`to`: origin/feature, say), never into the branch it was started from. */
+async function pushBranch(s, name, to) {
   s.pushing ??= new Set();
   if (s.pushing.has(name)) return;
   s.pushing.add(name);
   renderGit();
   try {
     const out = (await request('git.pushBranch', { id: s.id, branch: name }))?.trim();
-    toast(out ? `Pushed ${name}.\n${out}` : `Pushed ${name}.`);
+    const done = to ? `Pushed ${name} to ${to}.` : `Pushed ${name}.`;
+    toast(out ? `${done}\n${out}` : done);
     s.branchPrs?.delete(name);   // a first push makes "Create pull request" the next step
   } catch (e) {
     toast(e.message, true);
@@ -7671,6 +7673,9 @@ function branchDeleted(s, localName, refs) {
   renderGit();
 }
 
+/** A local branch whose upstream has another name than its own: Push publishes it under its own name, and tracks that. */
+const tracksAnother = (b) => !b.remote && !!b.upstream && !!b.pushTo && b.upstream !== b.pushTo;
+
 /**
  * What a branch needs next: its group (attention, progress, stale, push, review, remote), what to say, and the one
  * action that moves it on.
@@ -7682,7 +7687,8 @@ function branchNext(s, r, b, base) {
   const days = b.date ? (Date.now() - Date.parse(b.date)) / 86_400_000 : 0;
   const goTo = (x) => ({ label: `Go to ${x.name}`, run: () => expand(x.id) });
   const show = { label: 'Show in graph', run: () => expandBranch(s, { ref: (b.remote ? 'refs/remotes/' : 'refs/heads/') + b.name, name: b.name }) };
-  const pushIt = { label: s.pushing?.has(b.name) ? 'Pushing…' : 'Push', run: () => pushBranch(s, b.name), busy: s.pushing?.has(b.name) };
+  const pushIt = { label: s.pushing?.has(b.name) ? 'Pushing…' : 'Push', run: () => pushBranch(s, b.name, b.pushTo), busy: s.pushing?.has(b.name),
+    title: b.pushTo ? `Push to ${b.pushTo}. Never forced` : 'Push. Never forced' };
 
   if (b.remote) return { group: 'remote', text: `Only on ${b.name.split('/')[0]}: nobody has it here`, action: show };
   if (asking) return { group: 'attention', tone: 'bad', text: `${asking.name} needs your answer`, action: goTo(asking) };
@@ -7696,6 +7702,8 @@ function branchNext(s, r, b, base) {
   }
   if (days > STALE_DAYS && !sessions.length) return { group: 'stale', text: `No commits for ${Math.floor(days)} days`, action: show };
   if (!b.upstream) return { group: 'push', text: `Not pushed: only on this computer`, action: pushIt };
+  // It tracks a branch of another name (started from origin/main, say): Push doesn't send it there.
+  if (tracksAnother(b)) return { group: 'push', text: `Not pushed: it tracks ${b.upstream}, and Push sends it to ${b.pushTo} instead`, action: pushIt };
   if (b.unpushed > 0) return { group: 'push', text: `${plural(b.unpushed, 'commit')} not pushed yet`, action: pushIt };
 
   // Ready for review: reviewing it here comes first, then its pull request once you've approved it.
@@ -7826,7 +7834,7 @@ function inFlightCard(s, r, b, base, next) {
   const clashes = r.overlaps.filter((o) => (o.a === b.name || o.b === b.name) && o.conflicts?.length).map((o) => (o.a === b.name ? o.b : o.a));
   const pr = !b.remote && b.upstream ? s.branchPrs?.get(b.name)?.data : null;
   const rv = reviewStatus(s, b);
-  const push = b.remote ? null : b.upstream ? (b.unpushed ? `${b.unpushed} to push` : 'pushed') : (b.ahead ? 'not pushed' : null);
+  const push = b.remote ? null : b.upstream && !tracksAnother(b) ? (b.unpushed ? `${b.unpushed} to push` : 'pushed') : (b.ahead ? 'not pushed' : null);
   const more = (e) => {
     e.stopPropagation();
     const rect = e.currentTarget.getBoundingClientRect();
@@ -7834,7 +7842,7 @@ function inFlightCard(s, r, b, base, next) {
       { label: 'Review', action: () => openReview(s, ref, b.name) },
       { label: 'Show in graph', action: () => expandBranch(s, { ref, name: b.name }) },
       ...sessions.map((x) => ({ label: `Go to ${x.name}`, action: () => expand(x.id) })),
-      !b.remote && (b.ahead > 0 || b.unpushed > 0) && { label: 'Push', action: () => pushBranch(s, b.name) },
+      !b.remote && (b.ahead > 0 || b.unpushed > 0) && { label: b.pushTo ? `Push to ${b.pushTo}` : 'Push', action: () => pushBranch(s, b.name, b.pushTo) },
       pr?.pr && { label: `Open pull request #${pr.pr.number}`, action: () => request('openUrl', { uri: pr.pr.url }) },
       pr && !pr.pr && { label: 'Create pull request', action: () => request('openUrl', { uri: pr.newUrl }) },
       '-',
@@ -7854,7 +7862,7 @@ function inFlightCard(s, r, b, base, next) {
     h('div', { class: 'if-line if-next' },
       h('span', { class: 'if-status' + (next.tone ? ' ' + next.tone : '') }, next.text),
       next.action && h('button', { class: 'btn if-action' + (next.group === 'push' || next.group === 'review' ? ' primary' : ''), disabled: !!next.action.busy,
-        onclick: next.action.run }, next.action.label),
+        title: next.action.title, onclick: next.action.run }, next.action.label),
       // Any branch with work of its own can be reviewed, whatever it needs next.
       b.ahead > 0 && !/^Review/.test(next.action?.label || '') && h('button', {
         class: 'btn if-action', title: 'Its changes file by file: tick them off, and comment for the agent working on it',

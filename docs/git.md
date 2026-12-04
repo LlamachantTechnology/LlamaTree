@@ -97,7 +97,7 @@ Each branch is a card: its sessions (click one to go to it), what it needs next 
 
 - **Needs attention**: a session waiting for your answer, or a branch that conflicts with main.
 - **In progress**: a session is working on it, or it has changes not committed yet.
-- **Not pushed**: commits only on this computer (**Push**).
+- **Not pushed**: commits only on this computer (**Push**). Push sends a branch to the remote under its own name and never forces; point at the button to see where. A branch started from `origin/main` tracks `origin/main`, and plain `git push` refuses to push it; Push publishes it as `origin/<branch>` and tracks that from then on, so it never goes into main.
 - **Ready for review**: pushed and up to date; **Review** opens its [review](#review), and once approved, its pull request.
 - **Stale**: no commits for three weeks, and no session on it.
 - **On the remote only**: a branch nobody has here.

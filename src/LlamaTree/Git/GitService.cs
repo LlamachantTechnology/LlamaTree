@@ -1238,23 +1238,31 @@ internal static class GitService
     }
 
     /// <summary>
-    /// Pushes a local branch that needn't be checked out here (In flight's Push, for another worktree's branch): to its
-    /// upstream when it has one, else to the default remote under its own name, which becomes its upstream. Never forced.
+    /// Pushes a local branch that needn't be checked out here (In flight's Push, for another worktree's branch), always
+    /// under its own name (see <see cref="PushTargetAsync"/>): a branch started from origin/main tracks origin/main, and
+    /// must not be pushed into it. A branch that didn't track its own name there does afterwards. Never forced.
     /// </summary>
     public static async Task<GitResult> PushBranchAsync(string dir, string branch)
     {
         if (await TrustGateAsync(dir, "push") is { } refused) return refused;
         if (branch.StartsWith('-') || !(await RunAsync(dir, ["rev-parse", "--verify", "--quiet", "refs/heads/" + branch])).Ok)
             return Failed($"There's no local branch named \"{branch}\".");
+        if (await PushTargetAsync(dir, branch) is not { } target) return Failed("This repository has no remote to push to.");
+        // A full refspec, so the branch name is never read as an option or a pattern.
+        return await RunRemoteAsync(dir, ["push", .. target.Tracked ? Array.Empty<string>() : ["--set-upstream"], "--end-of-options",
+            target.Remote, $"refs/heads/{branch}:refs/heads/{branch}"]);
+    }
+
+    /// <summary>
+    /// Where <see cref="PushBranchAsync"/> sends a local branch: its own name, on the remote it tracks a branch of, else on
+    /// the default remote. Tracked: that is its upstream already. Null when the repository has no remote. Read-only.
+    /// </summary>
+    public static async Task<(string Remote, bool Tracked)?> PushTargetAsync(string dir, string branch)
+    {
         var upstream = (await RunAsync(dir, ["config", "--get", $"branch.{branch}.remote"])).Text.Trim();
         var merge = (await RunAsync(dir, ["config", "--get", $"branch.{branch}.merge"])).Text.Trim();
-        // A full refspec, so the branch name is never read as an option or a pattern.
-        if (upstream.Length > 0 && upstream != "." && merge.StartsWith("refs/heads/"))
-            return await RunRemoteAsync(dir, ["push", "--end-of-options", upstream, $"refs/heads/{branch}:{merge}"]);
-        var remote = await DefaultRemoteAsync(dir);
-        return remote == null
-            ? Failed("This repository has no remote to push to.")
-            : await RunRemoteAsync(dir, ["push", "--set-upstream", "--end-of-options", remote, $"refs/heads/{branch}:refs/heads/{branch}"]);
+        if (upstream.Length > 0 && upstream != "." && merge.StartsWith("refs/heads/")) return (upstream, merge == "refs/heads/" + branch);
+        return await DefaultRemoteAsync(dir) is { } remote ? (remote, false) : null;
     }
 
     /// <summary>
