@@ -2641,9 +2641,10 @@ function sessionPlus(sessions, where, projectId = null) {
     title: `New session ${where}: it has none yet`,
     onclick: () => showAddDialog('new', { project: projectId === UNKNOWN ? null : projectId }),
   }, iconEl('plus'));
+  // Its menu starts with another like it (as Ctrl+Shift+T does for the session you're on), then the other ways.
   return h('button', {
-    class: 'icon-btn small session-add', 'aria-label': `New session ${where}`,
-    title: `New session ${where}: in the same folder as ${like.name}${like.git?.isRepo ? ", in a new worktree" : ""}, in a different folder, or resuming a conversation`,
+    class: 'icon-btn small session-add', 'aria-label': `New session ${where}`, 'aria-haspopup': 'menu',
+    title: `New session ${where}: another like ${like.name}, in the same folder${like.git?.isRepo ? ', in a new worktree' : ''}, in a different folder, or resuming a conversation`,
     onclick: (e) => quickAddMenu(like, e.currentTarget),
   }, iconEl('plus'));
 }
@@ -3521,6 +3522,9 @@ function handleShortcut(e) {
   if (e.ctrlKey && k === 'Tab') { cycle(e.shiftKey ? -1 : 1); return true; }
   if (mod(e) && e.shiftKey && (k === 'G' || k === 'g')) { toggleGit(); return true; }
   if (mod(e) && e.shiftKey && (k === 'N' || k === 'n')) { showAddDialog(); return true; }
+  // Ctrl+Shift+T: another session like the one you're on, at once. Ctrl+Shift+R: a new session resuming a conversation.
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'T' || k === 't')) { if ($('#modalHost').hidden) newSessionLikeCurrent(); return true; }
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'R' || k === 'r')) { resumeLikeCurrent(); return true; }
   if (mod(e) && !e.shiftKey && (k === '=' || k === '+')) { setFontSize(state.fontSize + 1); return true; }
   if (mod(e) && !e.shiftKey && k === '-') { setFontSize(state.fontSize - 1); return true; }
   if (mod(e) && !e.shiftKey && k === '0') { setFontSize(14); return true; }
@@ -4336,20 +4340,28 @@ function confirmMoveFolder(s, target) {
 /**
  * Searchable list of Claude Code's and Codex's saved conversations (optionally limited to one folder, or one agent's).
  * onPick(conv, confirm) fires on click; confirm is true for a double-click. Each conversation's agent is conv.agent.
+ * within: a folder the list starts narrowed to, shown as a chip above it; clicking the chip shows them all again
+ * (onShowAll tells the caller, so a picker built again stays that way).
  */
-function conversationPicker({ directory = null, agent = null, server = null, onPick }) {
+function conversationPicker({ directory = null, agent = null, server = null, within = null, onShowAll = () => {}, onPick }) {
   const search = h('input', { placeholder: 'Search conversations by title, prompt or folder…', spellcheck: 'false' });
   const list = h('div', { class: 'conv-list' }, h('div', { class: 'conv-empty' }, 'Loading conversations…'));
   let all = [];
   let selected = null;
+  const chip = within && h('button', {
+    class: 'chip conv-within',
+    title: `Only conversations in ${within}. Click to show all of them.`,
+    onclick: () => { within = null; chip.remove(); onShowAll(); render(); search.focus(); },
+  }, h('span', {}, `In ${leafName(within)}`), iconEl('close'));
 
   const openIn = (conv) => state.sessions.find((x) => x.conversation === conv.sessionId || x.command.includes(conv.sessionId));
 
   const render = () => {
     const q = search.value.trim().toLowerCase();
-    const items = all.filter((c) => !q || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q)));
+    const items = all.filter((c) => (!within || normPath(c.cwd) === normPath(within))
+      && (!q || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q))));
     if (!items.length) {
-      list.replaceChildren(h('div', { class: 'conv-empty' }, all.length ? 'No conversations match.' : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
+      list.replaceChildren(h('div', { class: 'conv-empty' }, all.length ? (within && !q ? 'No saved conversations in this folder.' : 'No conversations match.') : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
       return;
     }
     list.replaceChildren(...items.slice(0, 200).map((c) => {
@@ -4374,7 +4386,7 @@ function conversationPicker({ directory = null, agent = null, server = null, onP
   request('conversations', { directory, agent, ...onServer(server) })
     .then((r) => { all = r || []; render(); })
     .catch((e) => list.replaceChildren(h('div', { class: 'conv-empty' }, e.message)));
-  return h('div', { class: 'conv-picker' }, search, list);
+  return h('div', { class: 'conv-picker' }, search, chip, list);
 }
 
 // ------------------------------------------------------------------ welcome: no sessions at all
@@ -4666,7 +4678,8 @@ function commandSuggestions(command, onPick = () => {}, remote = () => !!machine
 
 /**
  * from: a panel's button { directory, name, project, prompt }: the dialog opens filled in, and the session's first start
- * is a new conversation beginning with the (editable) prompt.
+ * is a new conversation beginning with the (editable) prompt. from.within (with from.server, the computer it's on):
+ * the folder Resume existing conversation's list starts narrowed to.
  */
 function showAddDialog(mode = 'new', from = null) {
   const lastDir = store.get('lastDir', '');
@@ -4713,6 +4726,7 @@ function showAddDialog(mode = 'new', from = null) {
   startsFollowProject(starts, project);
   const showStarts = () => { starts.el.hidden = !agentOf(command.value.trim() || DEFAULT_COMMAND) || !!serverValue(); };
   let picked = null;   // the saved conversation chosen in "Resume existing conversation"
+  let within = from?.within ?? null;   // the folder its list starts narrowed to, until you show them all
   // A new conversation's folder starts as the project's last one (projectFolder), and follows the project and computer
   // picked until you type or browse to one of your own. Not on a server: what's remembered is this computer's folders.
   let filled = '';
@@ -4822,6 +4836,8 @@ function showAddDialog(mode = 'new', from = null) {
       name.value = '';
       pickerHost.replaceChildren(h('label', {}, 'Conversation (double-click to add)'), conversationPicker({
         server: serverValue(),
+        within: serverValue() === (from?.server ?? null) ? within : null,   // a folder of that computer's
+        onShowAll: () => { within = null; },
         onPick: (c, confirm) => {
           picked = c;
           dir.value = c.cwd || '';
@@ -4898,11 +4914,12 @@ function newSessionItems(s) {
   const p = projectOf(s);
   return [
     { header: p ? `New session in ${p.name}` : 'New session with no project' },
+    { label: `Another like "${s.name}"`, kbd: s.id === currentSession()?.id ? 'Ctrl+Shift+T' : null, action: () => newSessionLike(s) },
     { label: 'In the same folder…', action: () => quickSession(s) },
     s.git?.isRepo && { label: 'In a new worktree…', action: () => showWorktreeDialog(s) },   // worktrees need a Git repository
     '-',
     { label: 'A different folder…', action: () => showAddDialog('new', { directory: s.directory, project: s.project ?? null, server: s.server ?? null }) },
-    { label: 'Resume an existing conversation…', action: () => showAddDialog('resume', { project: s.project ?? null, server: s.server ?? null }) },
+    { label: 'Resume an existing conversation…', kbd: s.id === currentSession()?.id ? 'Ctrl+Shift+R' : null, action: () => resumeLike(s) },
   ];
 }
 
@@ -4960,17 +4977,56 @@ async function addAndOpen(item) {
   if (added) expand(added.id);
 }
 
+/** The next free name after `s`'s: "checkout-api 2" after "checkout-api", and "checkout-api 3" (not "… 2 2") after that. */
+const nameLike = (s) => freeName(s.name.replace(/ \d{1,3}$/, '') || s.name);
+
+/** A new session like `s`: its folder, project, computer and command, with a conversation of its own. */
+const sessionLike = (s, name) => ({ directory: s.directory, name, command: ownOptionsOnly(s.command), project: s.project ?? '', server: s.server ?? undefined });
+
+/**
+ * Another session like `s` straight away, under the next free name: a project's + and Ctrl+Shift+T. One at a time, so
+ * a double click or a held key doesn't add several under the same name before the first arrives.
+ */
+let addingLike = false;
+function newSessionLike(s) {
+  if (addingLike) return;
+  addingLike = true;
+  addAndOpen(sessionLike(s, nameLike(s))).catch((e) => toast(e.message, true)).finally(() => { addingLike = false; });
+}
+
+/**
+ * New session on Resume existing conversation, with `s`'s project and computer chosen; within: only that folder's
+ * conversations, to start with.
+ */
+function resumeLike(s, within = null) {
+  showAddDialog('resume', { project: s.project ?? null, server: s.server ?? null, within });
+}
+
+/** Ctrl+Shift+T: another session like the current one; with none, New session. */
+function newSessionLikeCurrent() {
+  const s = currentSession();
+  if (s) newSessionLike(s); else showAddDialog();
+}
+
+/**
+ * Ctrl+Shift+R: a new session resuming a saved conversation, in the current session's project, the list narrowed to
+ * its folder's conversations (the chip above the list shows them all); with no session, any conversation.
+ */
+function resumeLikeCurrent() {
+  const s = currentSession();
+  if (s) resumeLike(s, s.directory); else showAddDialog('resume');
+}
+
 /**
  * Another session in the same folder and project, with a conversation of its own: it only asks for a name, offering
  * the next free one ("checkout-api 2"), selected so typing replaces it and Enter takes it.
  */
 function quickSession(s) {
-  const suggested = freeName(s.name);
+  const suggested = nameLike(s);
   const name = h('input', { value: suggested, spellcheck: 'false' });
   const add = () => {
     closeModal();
-    addAndOpen({ directory: s.directory, name: name.value.trim() || suggested, command: ownOptionsOnly(s.command), project: s.project ?? '', server: s.server ?? undefined })
-      .catch((e) => toast(e.message, true));
+    addAndOpen(sessionLike(s, name.value.trim() || suggested)).catch((e) => toast(e.message, true));
   };
   name.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
   openModal('New session', [field('Name', name, `In ${s.directory}`)],
