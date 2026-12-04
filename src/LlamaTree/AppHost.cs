@@ -1102,8 +1102,8 @@ internal sealed partial class AppHost
                         Project = item.Project,
                         Within = item.Within,   // as resolved and checked above; checked again at each start
                         StartWithApp = item.StartWithApp,
-                        // A new conversation: a name given in it later is taken. One picked here keeps the name it has.
-                        AgentName = item.Conversation == null ? "" : null,
+                        // A name given in its conversation from now on is taken (one it has already is noted below).
+                        AgentName = "",
                     };
                     TidyConversation(info);   // a "claude --resume X" typed as the command: conversation X
                     if (item.Conversation != null && TerminalSession.CanTrackConversation(info.Command))
@@ -1116,6 +1116,8 @@ internal sealed partial class AppHost
                     // (--continue) learns its conversation once Claude has picked it.
                     if (TerminalSession.NeedsOwnConversation(info)) info.Conversation = Guid.NewGuid().ToString();
                     var added = AddSessionRuntime(info);
+                    // A conversation picked (or typed as --resume X) keeps the name it has: only a later /rename is taken.
+                    if (AgentName(added) is { } name) info.NoteAgentName(name);
                     added.FirstPromptOnce = item.Prompt;   // from a panel's button: its first start is a new conversation with this prompt
                     made.Add(info.Id);
                 }

@@ -111,6 +111,24 @@ public sealed class AgentNameTests : IDisposable
     }
 
     [Fact]
+    public void A_session_made_on_a_picked_conversation_takes_the_first_rename()
+    {
+        // Made from the resume picker on a conversation named "old": that name is noted as the session is made.
+        var s = new SessionInfo { Name = "DevOps", AgentName = "", Conversation = "c1" };
+        s.NoteAgentName("old");
+        Assert.False(s.TakeAgentName("old"));
+        Assert.Equal("DevOps", s.Name);
+        Assert.True(s.TakeAgentName("Something else"));
+        Assert.Equal("Something else", s.Name);
+
+        // One with no name yet takes its first.
+        var unnamed = new SessionInfo { Name = "DevOps", AgentName = "", Conversation = "c2" };
+        unnamed.NoteAgentName("");
+        Assert.True(unnamed.TakeAgentName("Something else"));
+        Assert.Equal("Something else", unnamed.Name);
+    }
+
+    [Fact]
     public void A_session_from_before_notes_its_conversations_name_without_taking_it()
     {
         var s = new SessionInfo { Name = "named in LlamaTree" };   // AgentName null, as saved by an older version

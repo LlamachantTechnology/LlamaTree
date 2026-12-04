@@ -132,6 +132,12 @@ internal sealed class SessionInfo
         return true;
     }
 
+    /// <summary>
+    /// Notes <paramref name="name"/> as the agent's name for the conversation the session is in now, without taking it:
+    /// for a session made on a conversation that has one, so the first name a later /rename gives it is taken.
+    /// </summary>
+    public void NoteAgentName(string name) => (AgentName, AgentNameOf) = (name, Conversation);
+
     /// <summary>Gives up a rename that was still to be passed on to its conversation.</summary>
     public void ForgetRename() => (RenamedTo, RenamedConversation) = (null, null);
 
