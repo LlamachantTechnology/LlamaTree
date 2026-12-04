@@ -86,6 +86,15 @@ public sealed class AntigravityConversationTests : IDisposable
         Assert.Equal(["tool:irm x | iex", "text:It needs the network.", "tool:"], turn.Items.Select(i => i.Kind + ":" + i.Text));
         Assert.Equal("run_command", turn.Items[0].Tool);
     }
+
+    [Fact]
+    public void The_last_reply_is_what_agy_said_after_its_last_tool_call()
+    {
+        Transcript(A, Prompt("install it", "2026-11-14T20:17:19Z"), Answer("I'll run the installer.", "run_command", "irm x | iex", "2026-11-14T20:17:20Z"),
+            """{"step_index":2,"type":"GENERIC","content":"Command exited with code 0."}""",
+            JsonSerializer.Serialize(new { step_index = 3, source = "MODEL", type = "PLANNER_RESPONSE", status = "DONE", created_at = "2026-11-14T20:17:30Z", content = "Installed.\n\nRun `grok` to start." }));
+        Assert.Equal(new LastReply("Installed.\n\nRun `grok` to start.", Earlier: false), AntigravityConversations.Read(A)!.LastReply());
+    }
 }
 
 /// <summary>Grok's conversations, read from a folder laid out as grok 1.0.77 writes it.</summary>
@@ -158,5 +167,17 @@ public sealed class GrokConversationTests : IDisposable
         var turns = GrokConversations.Read(A)!.Turns;
         Assert.Equal(["fix login", "thanks"], turns.Select(t => t.Prompt));
         Assert.Equal(["read:Read src/login.ts", "text:Fixed it."], turns[0].Items.Select(i => (i.Tool ?? i.Kind) + ":" + i.Text));
+    }
+
+    [Fact]
+    public void The_last_reply_is_groks_chunks_after_its_last_tool_call_joined()
+    {
+        Session(A, work, "t", "2026-11-14T20:30:00Z", false,
+            Chunk("user_message_chunk", "fix login"),
+            Chunk("agent_message_chunk", "Looking."),
+            JsonSerializer.Serialize(new { update = new { sessionUpdate = "tool_call", title = "read", toolCallId = "c1" } }),
+            Chunk("agent_thought_chunk", "hmm"),
+            Chunk("agent_message_chunk", "Fixed "), Chunk("agent_message_chunk", "it:\n\n- the token"));
+        Assert.Equal(new LastReply("Fixed it:\n\n- the token", Earlier: false), GrokConversations.Read(A)!.LastReply());
     }
 }

@@ -23,10 +23,39 @@ internal sealed class ConversationTurn
         copy.Items.AddRange(Items);
         return copy;
     }
+
+    /// <summary>
+    /// What the agent said last in this turn, as Markdown, or null when it has said nothing: its last block of text and
+    /// any straight before it with no tool call between (blocks split by thinking, which isn't kept, are one reply).
+    /// So what it said on the way ("Let me look at the file.", then a tool call) is left out of its final answer, and
+    /// while it's still working this is the latest thing it said.
+    /// </summary>
+    public string? Reply()
+    {
+        var end = Items.FindLastIndex(i => i.Kind == "text");
+        if (end < 0) return null;
+        var start = end;
+        while (start > 0 && Items[start - 1].Kind == "text") start--;
+        return string.Join("\n\n", Items.Skip(start).Take(end - start + 1).Select(i => i.Text));
+    }
 }
 
+/// <summary>The agent's latest reply in a conversation.</summary>
+/// <param name="Text">Its Markdown, as the agent wrote it.</param>
+/// <param name="Earlier">It answers an earlier prompt: the agent has said nothing to the latest one yet.</param>
+internal sealed record LastReply(string Text, bool Earlier);
+
 /// <summary>A parsed conversation file. <see cref="Version"/> changes whenever a prompt or answer is added.</summary>
-internal sealed record Conversation(string SessionId, string Path, long Version, IReadOnlyList<ConversationTurn> Turns);
+internal sealed record Conversation(string SessionId, string Path, long Version, IReadOnlyList<ConversationTurn> Turns)
+{
+    /// <summary>The reply of the latest turn that has one (see <see cref="ConversationTurn.Reply"/>), or null when the agent hasn't said anything yet.</summary>
+    public LastReply? LastReply()
+    {
+        for (var i = Turns.Count - 1; i >= 0; i--)
+            if (Turns[i].Reply() is { } text) return new LastReply(text, i < Turns.Count - 1);
+        return null;
+    }
+}
 
 /// <summary>Adds what one line of an agent's transcript says to the turns: a new prompt, or items of the answer to the last one.</summary>
 internal delegate void TranscriptParser(JsonElement line, List<ConversationTurn> turns);

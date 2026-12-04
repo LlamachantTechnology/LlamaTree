@@ -1656,11 +1656,15 @@ body.tab-dragging, body.tab-dragging * { cursor: grabbing !important; user-selec
 .tile.expanded .chat-rail { display: block; }
 .chat-rail i {
   position: absolute; right: 4px; width: 8px; height: 2px; border-radius: 1px; background: var(--tick); pointer-events: none;
-  top: calc(50% + var(--k) * min(10px, (100% - 24px) / var(--n)));
+  top: calc(50% + var(--k) * min(10px, (100% - 48px) / var(--n)));   /* 48px: RAIL_PAD in app.js */
   transition: width .08s ease, background-color .08s ease;
 }
 .chat-rail i.active { width: 11px; background: var(--tick-active); }
 .chat-rail i.hot { width: 13px; background: var(--tick-hot); }
+/* Copy last reply, at the head of a terminal's rail (the ticks keep clear of it) */
+.icon-btn.rail-copy { position: absolute; top: 3px; right: 0; z-index: 4; width: 16px; height: 16px; color: var(--text-faint); }
+.icon-btn.rail-copy:hover { color: var(--text); }
+.tile:not(.expanded) .rail-copy { display: none; }
 #railCard {
   position: fixed; z-index: 60; width: 340px; padding: 10px 12px; border-radius: 10px; pointer-events: none;
   background: var(--card-bg); border: 1px solid var(--card-border); box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
@@ -1680,6 +1684,10 @@ body.tab-dragging, body.tab-dragging * { cursor: grabbing !important; user-selec
 .chat-meta { font-size: 11px; color: var(--text-faint); margin-bottom: 3px; }
 .chat-prompt-text { white-space: pre-wrap; word-break: break-word; }
 .chat-answer { line-height: 1.5; word-break: break-word; }
+/* A reply's Copy button sits in the margin beside its first line: faint until the pointer is on the reply */
+.chat-reply { position: relative; }
+.chat-copy { position: absolute; top: 1px; right: -22px; color: var(--text-dim); opacity: .4; transition: opacity .1s ease; }
+.chat-reply:hover > .chat-copy, .chat-copy:focus-visible { opacity: 1; }
 .chat-tools { margin: 6px 0; color: var(--text-dim); font-size: 12px; }
 .chat-tools summary { cursor: pointer; width: fit-content; }
 .chat-tools summary:hover { color: var(--text); }

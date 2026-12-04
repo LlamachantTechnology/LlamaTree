@@ -151,6 +151,19 @@ Clicking a tick (or right-click › *Show conversation*) opens the session's **C
 
 Both come from the agent's saved transcript (a Claude session's process names it in `~/.claude/sessions`), so they work in Claude's full-screen mode, which keeps no terminal scrollback. Nothing is sent anywhere.
 
+### Copying a reply
+
+Selecting an answer in the terminal picks up its line breaks, indents and frames. Since LlamaTree reads the agent's own transcript, it can copy the answer as the agent wrote it instead: the Markdown, and nothing else. A draft email comes out as just the email.
+
+- **Copy last reply** copies the agent's latest reply in a session: press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> (<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> on macOS), right-click the terminal › *Copy last reply*, or click the small copy button above the rail's ticks. It's also on a session's ⋯ menu, so it works from a tile without opening it. In the Conversation tab, the shortcut copies that conversation's last reply.
+- **In the Conversation tab**, each reply has its own copy button in the margin beside it, for one further back.
+
+A reply is what the agent said after its last tool call, so *Let me read the file first* and the calls that follow aren't part of the answer that comes after them. Tool calls, their output and the agent's thinking are never copied. While the agent is still working, the last reply is the latest thing it said; if it hasn't said anything to your latest prompt yet, you get its reply to the one before, and the message says so.
+
+The transcript is read at the moment you copy, so a reply that has only just finished is the one you get. An agent writes a reply to its transcript as it finishes it, so one still being written may be missing or incomplete.
+
+This works for every agent whose conversation the rail shows: Claude Code, Codex, Antigravity, Grok and OpenCode, on this computer or a [server](servers.md) (whose LlamaTree needs to be up to date). For any other command there's no transcript to read, so select the text in the terminal as before. A block of text longer than 100,000 characters is cut there, as it is in the Conversation tab.
+
 ## Context meter
 
 A long conversation answers worse well before it is full: early detail gets crowded out, and each automatic compaction is a summary of a summary. The chip on a session's tile shows how full its conversation is: a bar, a percentage, and ↻ with the number of times it has been compacted. It turns amber at 50% and red at 80%. Hovering shows the tokens the agent holds and what they are measured against:

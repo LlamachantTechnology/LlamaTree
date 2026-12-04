@@ -85,6 +85,7 @@ const PATHS = {
   checkOff: 'M2.5 2.5h11v11h-11z',
   pin: 'M5.5 2h5M6.5 2v4.2L4.5 9h7l-2-2.8V2M8 9v5',   // a pushpin: a project tab kept on the row
   chat: 'M2.5 3h11v7.5H7.5l-3 2.5v-2.5h-2z',
+  copy: 'M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3',
   bulb: 'M6 12.5h4M6.5 14.5h3M8 1.5a4.5 4.5 0 0 0-2.6 8.2c.4.3.6.7.6 1.2v.6h4v-.6c0-.5.2-.9.6-1.2A4.5 4.5 0 0 0 8 1.5z',
   gift: 'M2.5 6h11v2.5h-11zM3.5 8.5h9v6h-9zM8 6v8.5M8 6C6.5 3 4 3.5 4.5 5c.3.8 2 1 3.5 1zM8 6c1.5-3 4-2.5 3.5-1-.3.8-2 1-3.5 1z',
   info: 'M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 1 0 0-13M8 7v4.5M8 4.8h.01',
@@ -2049,8 +2050,14 @@ function createSession(info) {
   s.header.addEventListener('mouseenter', () => loadConversationInfo(s));
   s.rail = h('div', { class: 'chat-rail' });
   attachRail(s.rail);
+  // At the head of the rail: the agent's last reply, copied as it wrote it (shown for an agent whose conversation is read; see renderTileHeader).
+  s.railCopy = h('button', {
+    class: 'icon-btn small rail-copy', title: 'Copy the last reply (Ctrl+Shift+L)', hidden: true,
+    onmousedown: (e) => e.preventDefault(),   // keep the keyboard in the terminal
+    onclick: () => copyLastReply(s),
+  }, iconEl('copy'));
   s.veil = veilSlider();
-  s.body = h('div', { class: 'tile-body' }, s.surface, s.rail, s.cover, s.exitedBadge, s.veil);
+  s.body = h('div', { class: 'tile-body' }, s.surface, s.rail, s.railCopy, s.cover, s.exitedBadge, s.veil);
   s.strip = h('div', { class: 'tile-strip' });   // its name under the terminal, where you type (see renderStrip)
   s.strip.addEventListener('click', () => { if (isOpen(s)) { focusPane(s.id); s.term.focus(); } });
   s.strip.addEventListener('contextmenu', (e) => { e.preventDefault(); sessionMenu(s, e.clientX, e.clientY); });
@@ -2608,6 +2615,7 @@ function renderTileHeader(s) {
   const expanded = isOpen(s);
   const paired = expanded && sideBySide();
   const gs = gitSummary(s);
+  if (s.railCopy) s.railCopy.hidden = !readsReplies(s);   // its command may have changed, or the agents only just been told
   fill(s.header,
     h('span', { class: 'dot ' + statusClass(s), title: statusText(s) }),
     h('span', { class: 'tile-name', title: conversationLine(s) }, s.name),
@@ -3911,6 +3919,9 @@ function handleShortcut(e) {
   // Ctrl+Shift+T: another session like the one you're on, at once. Ctrl+Shift+R: a new session resuming a conversation.
   if (mod(e) && e.shiftKey && !e.altKey && (k === 'T' || k === 't')) { if ($('#modalHost').hidden) newSessionLikeCurrent(); return true; }
   if (mod(e) && e.shiftKey && !e.altKey && (k === 'R' || k === 'r')) { resumeLikeCurrent(); return true; }
+  // Ctrl+Shift+L copies the agent's last reply. Ctrl+Shift+C is taken (copy the selection), and the agents' own keys
+  // are Ctrl or Alt with a letter: a terminal sends Ctrl+Shift+L as the same byte as Ctrl+L, which still reaches them.
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'L' || k === 'l')) { copyLastReply(replySession()); return true; }
   if (mod(e) && !e.shiftKey && (k === '=' || k === '+')) { stepFontSize(1); return true; }
   if (mod(e) && !e.shiftKey && k === '-') { stepFontSize(-1); return true; }
   if (mod(e) && !e.shiftKey && k === '0') { stepFontSize(0); return true; }
@@ -4193,6 +4204,7 @@ function sessionMenu(s, x, y, from = 'session') {
     '-',
     gitTabOn('changes') && { label: 'Show Git changes', action: () => showGit(s.id) },
     { label: 'Show conversation', action: () => openConversation(s) },
+    readsReplies(s) && { label: 'Copy last reply', action: () => copyLastReply(s) },
     { label: 'Permissions…', action: () => openPermissions('session', s.id) },
     { label: `Project view: ${projectName(groupOf(s))}${projectName(groupOf(s)).endsWith('s') ? '’' : '’s'} worktrees side by side`, action: () => openProjectView(groupOf(s)) },
     '-',
@@ -4259,6 +4271,7 @@ function terminalMenuItems(s) {
     { label: 'Select all', action: inTerminal(() => s.term.selectAll()) },
     { label: 'Clear scrollback', action: inTerminal(() => s.term.clear()) },
     '-',
+    readsReplies(s) && { label: 'Copy last reply', kbd: 'Ctrl+Shift+L', action: inTerminal(() => copyLastReply(s)) },
     { label: 'Show conversation', action: () => openConversation(s) },
     { label: 'Back to all sessions', kbd: 'Shift+Esc', action: collapse },
   ];
@@ -10018,6 +10031,7 @@ function typeReview(target, text, tries = 0) {
 // as text the app can scroll.
 
 const CONV_POLL_MS = 3000;
+const RAIL_PAD = 48;   // kept clear of ticks, half at each end of a rail (Copy last reply is at a terminal's rail's head); as in app.css
 const convKey = (sessionId) => 'conv|' + sessionId;
 const isConvTab = (t) => t?.kind === 'conv';
 
@@ -10064,6 +10078,58 @@ setInterval(async () => {
   }
 }, CONV_POLL_MS);
 
+// ---- copying a reply
+
+/** Whether the session runs an agent whose conversation the app reads, so its replies can be copied. */
+const readsReplies = (s) => !!agentOf(s?.command)?.showsConversation;
+
+/** The session Ctrl+Shift+L is about: the Conversation tab's while you're in it, else the open one. */
+function replySession() {
+  const tab = activeTab();
+  if (isConvTab(tab) && docHasKeys()) return state.byId.get(tab.sessionId);
+  return state.byId.get(state.expandedId ?? state.currentId);
+}
+
+/**
+ * Copies the agent's last reply, as the agent wrote it (Markdown, without the terminal's wrapping and frames). The app
+ * reads it from the agent's own files as it's asked for (see lastReply in AppHost.cs), not from what the rail last
+ * fetched, so a reply that has only just finished is the one copied.
+ */
+async function copyLastReply(s) {
+  if (!s) return toast('Open a session first, to copy its last reply.');
+  if (!readsReplies(s)) return toast(`No reply to copy: “${s.name}” isn’t running an agent whose conversation LlamaTree reads.`);
+  const none = new Error('No reply to copy yet: the agent hasn’t answered in this conversation.');
+  let earlier = false;
+  const text = request('lastReply', { id: s.id }).then((r) => {
+    if (!r?.found) throw none;
+    earlier = !!r.earlier;
+    return r.text;
+  });
+  try {
+    await copyWhenReady(text);
+    toast(earlier ? 'Copied the last reply. It answers an earlier prompt: your latest has no reply yet.' : 'Copied the last reply.');
+  } catch (e) {
+    toast(e.message, e !== none);
+  }
+}
+
+/**
+ * Copies text that is still on its way (a promise of it). A WebKit window (macOS, Linux) only lets a page write to the
+ * clipboard during the click or key press itself, so the clipboard is handed the promise there and then; where that
+ * isn't supported, the text is written once it has arrived, which WebView2 allows. Rejects as the promise does.
+ */
+async function copyWhenReady(text) {
+  if (typeof ClipboardItem === 'function') {
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then((t) => new Blob([t], { type: 'text/plain' })) })]);
+      return;
+    } catch {
+      // Try the plain way; if it was the text that failed, the await below says why.
+    }
+  }
+  await navigator.clipboard.writeText(await text);
+}
+
 async function refreshTermRail(s) {
   if (await loadConversation(s, false)) renderTermRail(s);
 }
@@ -10098,7 +10164,7 @@ function railIndexAt(rail, clientY) {
   const n = rail.rail?.n || 0;
   if (!n) return -1;
   const r = rail.getBoundingClientRect();
-  const gap = Math.min(10, (r.height - 24) / n);
+  const gap = Math.min(10, (r.height - RAIL_PAD) / n);
   const i = Math.round((clientY - r.top - r.height / 2) / gap + (n - 1) / 2);
   return Math.max(0, Math.min(n - 1, i));
 }
@@ -10139,7 +10205,7 @@ function showRailCard(rail, i) {
   card.hidden = false;
   const r = rail.getBoundingClientRect();
   const n = rail.rail.n;
-  const gap = Math.min(10, (r.height - 24) / n);
+  const gap = Math.min(10, (r.height - RAIL_PAD) / n);
   const y = r.top + r.height / 2 + (i - (n - 1) / 2) * gap;
   card.style.right = `${Math.max(8, innerWidth - r.left + 6)}px`;
   card.style.top = `${Math.max(8, Math.min(innerHeight - card.offsetHeight - 8, y - 20))}px`;
@@ -10298,11 +10364,26 @@ function fillTurn(el) {
     }
     tools = [];
   };
+  // A reply is the text between tool calls (blocks split only by thinking, which isn't shown, are one reply), with a
+  // button that copies it as the agent wrote it. ConversationTurn.Reply (ConversationReader.cs) takes the last one the same way.
+  let reply = [];
+  const flushReply = () => {
+    if (!reply.length) return;
+    const text = reply.join('\n\n');
+    answer.push(h('div', { class: 'chat-reply' },
+      h('button', {
+        class: 'icon-btn small chat-copy', title: 'Copy this reply, as the agent wrote it (Markdown)',
+        onclick: () => navigator.clipboard.writeText(text).then(() => toast('Copied the reply.'), (e) => toast(e.message, true)),
+      }, iconEl('copy')),
+      reply.map((md) => h('div', { class: 'md' }, renderMarkdown(md)))));
+    reply = [];
+  };
   for (const it of t.items) {
-    if (it.kind === 'tool') { tools.push(it); continue; }
+    if (it.kind === 'tool') { flushReply(); tools.push(it); continue; }
     flushTools();
-    answer.push(h('div', { class: 'md' }, renderMarkdown(it.text)));
+    reply.push(it.text);
   }
+  flushReply();
   flushTools();
   el.replaceChildren(
     h('div', { class: 'chat-prompt' },

@@ -21,6 +21,7 @@ A session's command decides what it runs: `claude` for [Claude Code](https://doc
 | Conversation title on hover, and in the closing question | ✓ | ✓ | ✓ | ✓ | ✓ | No |
 | **Conversation rail and tab** | | | | | | |
 | Rail of prompts and the Conversation tab | ✓ | ✓ | ✓ | ✓ | ✓ | No |
+| [Copy last reply](sessions.md#copying-a-reply), and a copy button on each reply | ✓ | ✓ | ✓ | ✓ | ✓ | No |
 | Works in full-screen mode | ✓ | ✓ | ✓ | ✓ | ✓ | No |
 | Project view: latest prompt and answer | ✓ | ✓ | ✓ | ✓ | ✓ | status only |
 | **Panels and messages** | | | | | | |
