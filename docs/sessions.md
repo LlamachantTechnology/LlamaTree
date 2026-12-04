@@ -62,7 +62,7 @@ With your OS's animation effects turned off, the dots stay still, and in every s
 
 A new Claude session's command is just `claude` (plus any options you add). LlamaTree gives it a conversation id of its own and starts it with `--session-id <id>`, then with `--resume <id>` once something is saved, so restarting the app or the session always reopens the same conversation, even with several sessions in one folder.
 
-- When you `/clear` or `/resume` inside Claude, LlamaTree follows it to the new conversation once Claude has saved it.
+- When you `/clear` or `/resume` inside Claude, LlamaTree follows it to the new conversation once Claude has saved it. A `claude -p` run from inside the session (by a hook or script, say) is never taken for it, even when it saves a conversation in the same folder.
 - Hover a session's tab, or the name on its tile, for its conversation's title, when it started and when it was last used (or that it's a new one, with nothing in it yet). *Edit session* shows the id.
 - Commands with their own `--resume`, `--session-id` or `--fork-session` are left alone.
 - **Older sessions:** a session made with `claude --continue` (the previous default) starts on the folder's latest conversation once, then keeps that one. A plain `claude` session saved before 1.1.0 never told the app which conversation it was in, so it gets a new one of its own, and the app says once which sessions those are; *Resume a different conversation…* takes one back to an earlier conversation.
