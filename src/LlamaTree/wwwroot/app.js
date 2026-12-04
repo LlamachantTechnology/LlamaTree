@@ -2617,18 +2617,12 @@ function sessionPlus(sessions, where, projectId = null) {
     title: `New session ${where}: it has none yet`,
     onclick: () => showAddDialog('new', { project: projectId === UNKNOWN ? null : projectId }),
   }, iconEl('plus'));
-  // Split: the + adds one like it straight away (as Ctrl+Shift+T does for the session you're on); its ▾ has the choices.
-  return h('span', { class: 'session-add-split' },
-    h('button', {
-      class: 'icon-btn small session-add', 'aria-label': `New session ${where}, like ${like.name}`,
-      title: `New session ${where}: another like ${like.name}, in its folder with a conversation of its own (Ctrl+Shift+T for the session you're on)`,
-      onclick: () => newSessionLike(like),
-    }, iconEl('plus')),
-    h('button', {
-      class: 'icon-btn small session-add more', 'aria-label': `More ways to add a session ${where}`, 'aria-haspopup': 'menu',
-      title: `New session ${where}: in the same folder${like.git?.isRepo ? ', in a new worktree' : ''}, in a different folder, or resuming a conversation (Ctrl+Shift+R)`,
-      onclick: (e) => quickAddMenu(like, e.currentTarget.parentElement),
-    }, iconEl('chevD')));
+  // Its menu starts with another like it (as Ctrl+Shift+T does for the session you're on), then the other ways.
+  return h('button', {
+    class: 'icon-btn small session-add', 'aria-label': `New session ${where}`, 'aria-haspopup': 'menu',
+    title: `New session ${where}: another like ${like.name}, in the same folder${like.git?.isRepo ? ', in a new worktree' : ''}, in a different folder, or resuming a conversation`,
+    onclick: (e) => quickAddMenu(like, e.currentTarget),
+  }, iconEl('plus'));
 }
 
 function renderSessionTabs() {

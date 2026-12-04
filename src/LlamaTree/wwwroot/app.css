@@ -1553,12 +1553,6 @@ body.no-nav-branches #navList .tab-branch { display: none; }   /* Layout ▸ Sho
 .session-add:hover { color: var(--text); border-color: var(--border-strong); }
 .session-group .session-add:hover { border-color: color-mix(in srgb, var(--proj) 75%, transparent); background: color-mix(in srgb, var(--proj) 16%, transparent); }
 /* Split: the + adds a session like the project's at once; the narrow ▾ beside it has the other choices */
-.session-add-split { display: inline-flex; flex: none; margin: 0 3px; }
-#navList .session-add-split { align-self: flex-start; margin: 2px 0 2px 6px; }
-.session-add-split > .session-add, #navList .session-add-split > .session-add { margin: 0; }
-.session-add-split > .session-add:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
-.session-add-split > .session-add.more { width: 13px; border-left: none; border-top-left-radius: 0; border-bottom-left-radius: 0; }
-.session-add-split > .session-add.more svg.ic { width: 9px; height: 9px; }
 
 /* Drag to reorder tabs: an accent bar on the side the dragged tab will land. */
 .session-tab.dragging, .project-tab.dragging, .doc-tab.dragging { opacity: .4; }

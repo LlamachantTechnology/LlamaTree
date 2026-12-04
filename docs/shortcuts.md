@@ -16,7 +16,7 @@ The keys and clicks that get you around LlamaTree. On macOS, <kbd>⌘</kbd> does
 | Side by side: start another view | With one session open on its own, <kbd>Ctrl</kbd>+click another's tab or tile |
 | Side by side: swap two sessions / change the shape | Drag one's header onto the other / right-click a header › *Arrange* |
 | New session | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd> |
-| Another session like the one you're on (same folder, agent and project; a new conversation; the next free name) | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>, or the **+** at the end of a project's tabs (its **▾** has the other choices) |
+| Another session like the one you're on (same folder, agent and project; a new conversation; the next free name) | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>, or the **+** at the end of a project's tabs › *Another like "…"* |
 | New session resuming a saved conversation, in the project you're on (the list starts on its folder's conversations) | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> |
 | Close a session | The × on its tab, or middle-click the tab |
 | Project view | Click the project's name at the start of its tab group (again to go back) |
