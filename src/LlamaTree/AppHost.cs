@@ -2292,11 +2292,11 @@ internal sealed partial class AppHost
                     // the app reopens once it has closed.
                     var mac = UpdateService.Install == InstallKind.Mac;
                     string finish;
-                    try { finish = mac ? await MacUpdate.PrepareAsync(installer) : await LinuxUpdate.PrepareAsync(UpdateService.Install, installer); }
+                    try { finish = mac ? await MacUpdate.PrepareAsync(installer, processes) : await LinuxUpdate.PrepareAsync(UpdateService.Install, installer, processes); }
                     finally { try { Directory.Delete(Path.GetDirectoryName(installer)!, true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
                     NoteConversationsForResume();
-                    if (mac) MacUpdate.FinishAfterExit(finish, processes);
-                    else LinuxUpdate.FinishAfterExit(finish, processes);
+                    if (mac) MacUpdate.FinishAfterExit(finish);
+                    else LinuxUpdate.FinishAfterExit(finish);
                 }
                 // Close once this reply is on its way, and end the host: setup waits for both.
                 RunOnUi(() => { window.Close(); QuitRequested?.Invoke(); });

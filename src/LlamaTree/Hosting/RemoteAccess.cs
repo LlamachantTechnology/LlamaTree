@@ -298,19 +298,50 @@ internal static class RemoteAccess
     public static Task EnableAsync(bool keysOnly, bool publicNetworks) => RunElevatedAsync(EnableScript(keysOnly, publicNetworks));
 
     /// <summary>
-    /// The script for <see cref="EnableAsync"/>. Password sign-in is turned off with a line put first in sshd's settings
-    /// (its first value counts), unless the first already says so; sshd then restarts.
+    /// Turns off password sign-in, and nothing else: the firewall rule is left as it is, on the networks it's on. (It
+    /// used to go through <see cref="EnableAsync"/>, which rewrote the rule for private networks only and so cut SSH
+    /// off on a PC whose only network is a public one, a cloud VM's say.)
+    /// </summary>
+    public static Task DisablePasswordsAsync() => RunElevatedAsync(PasswordsOffScript);
+
+    /// <summary>
+    /// Password sign-in turned off: a line put first in sshd's settings (its first value counts), unless the first
+    /// already says so; sshd then restarts.
+    /// </summary>
+    internal static string PasswordsOffScript => $$"""
+        $c = {{Quote(SshdConfig)}}
+        $first = Get-Content $c | Where-Object { $_ -match '^\s*(PasswordAuthentication|Match)\b' } | Select-Object -First 1
+        if ($first -notmatch '^\s*PasswordAuthentication\s+no\s*$') { Set-Content -Path $c -Value (@('PasswordAuthentication no') + (Get-Content $c)) -Encoding ascii }
+        Restart-Service sshd
+        """;
+
+    /// <summary>
+    /// Run before the firewall rule is kept to private networks: stops, having changed nothing, when that would cut off
+    /// SSH that works now. That is when sshd is running, the rule is on and covers public networks (by name, or as
+    /// "Any"), and every network this PC is on is one Windows calls public.
+    /// </summary>
+    internal const string NarrowingGuard = """
+        $rule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+        $sshd = Get-Service sshd -ErrorAction SilentlyContinue
+        if ($rule -and $sshd -and "$($sshd.Status)" -eq 'Running' -and "$($rule.Enabled)" -eq 'True' -and "$($rule.Profile)" -match 'Any|Public') {
+            $nets = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)
+            if ($nets.Count -gt 0 -and -not ($nets | Where-Object { "$($_.NetworkCategory)" -ne 'Public' })) {
+                throw 'This PC is only on a network Windows calls public, and SSH is open on it now. Leaving public networks out would cut SSH off, so nothing was changed. Tick "Also on networks Windows calls public" to keep it, or use Turn off.'
+            }
+        }
+        """;
+
+    /// <summary>
+    /// The script for <see cref="EnableAsync"/>. Without <paramref name="publicNetworks"/> the rule is kept to private
+    /// networks, which is refused first if it would cut off SSH in use (see <see cref="NarrowingGuard"/>).
     /// </summary>
     internal static string EnableScript(bool keysOnly, bool publicNetworks)
     {
         var profiles = publicNetworks ? "Domain,Private,Public" : "Domain,Private";
-        var passwords = keysOnly ? $$"""
-            $c = {{Quote(SshdConfig)}}
-            $first = Get-Content $c | Where-Object { $_ -match '^\s*(PasswordAuthentication|Match)\b' } | Select-Object -First 1
-            if ($first -notmatch '^\s*PasswordAuthentication\s+no\s*$') { Set-Content -Path $c -Value (@('PasswordAuthentication no') + (Get-Content $c)) -Encoding ascii }
-            Restart-Service sshd
-            """ : "";
+        var guard = publicNetworks ? "" : NarrowingGuard;
+        var passwords = keysOnly ? PasswordsOffScript : "";
         return $$"""
+            {{guard}}
             $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
             if (-not $cap) { throw 'This Windows has no OpenSSH Server to install.' }
             if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name $cap.Name | Out-Null }
