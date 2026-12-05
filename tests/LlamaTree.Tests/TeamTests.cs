@@ -521,7 +521,8 @@ public class TeamTests
 
         // The lead ended its turn (it told the person a collaborator needed an answer), and the review then came in.
         await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
-        await Task.Delay(1200);
+        // However slow the machine: it's told once the step has ended and the lead has had its time to ask by itself.
+        for (var i = 0; i < 400 && !host.Typed.Any(t => t.Id == "lead"); i++) await Task.Delay(50);
         var told = Assert.Single(host.Typed, t => t.Id == "lead");
         Assert.Contains("team_wait", told.Text);
 
