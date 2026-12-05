@@ -7083,13 +7083,15 @@ const consentBlocked = (who) => consentAsking.has(who)
  * for a minute (and isn't sent to the host meanwhile either).
  */
 async function withConsent(who, send, dialog) {
-  if (who.startsWith('plugin:') && consentBlocked(who)) return CONSENT_NO;
-  let res = await send(undefined);
-  if (!res?.consent) return res;
+  // Marked before the first await: a plugin posting many questions at once gets one to the host, the rest refused.
   if (consentBlocked(who)) return CONSENT_NO;
   consentAsking.add(who);
   try {
-    if (!$('#modalHost').hidden) {
+    let res = await send(undefined);
+    if (!res?.consent) return res;
+    // Wait for any open dialog to close, asking the host again after a wait (for a fresh token), and again until no dialog
+    // opened meanwhile: the person's own dialog is never replaced by this one.
+    while (!$('#modalHost').hidden) {
       while (!$('#modalHost').hidden) await new Promise((r) => setTimeout(r, 250));
       res = await send(undefined);
       if (!res?.consent) return res;
@@ -7114,7 +7116,7 @@ async function withConsent(who, send, dialog) {
     const again = await send(res.consent.token);
     if (again?.consent) {
       throw new Error(Date.now() - issued > 4.5 * 60_000 ? 'That yes came too late: it’s good for five minutes. Try again.'
-        : 'The agents installed changed meanwhile. Try again.');
+        : 'That yes couldn’t be used: the agents installed changed, or it was replaced by a newer question. Try again.');
     }
     return again;
   } finally {

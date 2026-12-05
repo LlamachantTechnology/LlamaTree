@@ -67,21 +67,30 @@ internal static class HeadlessAgent
     {
         internal static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
 
-        /// <summary>The most tokens kept: past it, the oldest goes (a plugin asking in a loop gets no further than that).</summary>
-        internal const int MaxIssued = 64;
+        /// <summary>
+        /// The most tokens kept for one requester (the operation and who asks: a plugin, a session's Suggest): past it, that
+        /// requester's oldest goes. One requester asking in a loop never pushes out another's.
+        /// </summary>
+        internal const int MaxPerRequester = 4;
 
-        private static readonly ConcurrentDictionary<string, (string Agent, string Request, DateTime Until)> issued = new();
+        private static readonly ConcurrentDictionary<string, (string Agent, string Requester, string Request, DateTime Until)> issued = new();
+        private static readonly Lock issuing = new();
 
-        /// <param name="request">What the yes is for: the operation and everything that makes it this request, each part
-        /// whole (they're kept as a hash of their JSON array, so no two different lists of parts are the same request).</param>
+        /// <param name="request">What the yes is for: the operation, who asks, and everything else that makes it this
+        /// request, each part whole (kept as a hash of their JSON array, so no two different lists are the same request).</param>
         public static string Issue(AgentProfile agent, IReadOnlyList<string> request)
         {
-            foreach (var (old, t) in issued)
-                if (t.Until < DateTime.UtcNow) issued.TryRemove(old, out _);
-            foreach (var (old, _) in issued.OrderBy(x => x.Value.Until).Take(Math.Max(0, issued.Count - MaxIssued + 1)))
-                issued.TryRemove(old, out _);
+            var requester = Key(request.Take(2).ToList());
             var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-            issued[token] = (agent.Id, Key(request), DateTime.UtcNow + Lifetime);
+            lock (issuing)
+            {
+                foreach (var (old, t) in issued)
+                    if (t.Until < DateTime.UtcNow) issued.TryRemove(old, out _);
+                var theirs = issued.Where(x => x.Value.Requester == requester).OrderBy(x => x.Value.Until).ToList();
+                foreach (var (old, _) in theirs.Take(Math.Max(0, theirs.Count - MaxPerRequester + 1)))
+                    issued.TryRemove(old, out _);
+                issued[token] = (agent.Id, requester, Key(request), DateTime.UtcNow + Lifetime);
+            }
             return token;
         }
 

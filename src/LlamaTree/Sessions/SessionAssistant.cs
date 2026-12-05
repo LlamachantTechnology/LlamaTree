@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace LlamaTree.Sessions;
@@ -68,11 +69,14 @@ internal static partial class SessionAssistant
     /// </summary>
     internal static string Shown(string question)
     {
-        var text = question.Replace("\r\n", "\n").Replace('\r', '\n');
+        // Clipped first: what's shown is all that's sent, never more than the person read (round 7).
+        var text = ConversationReader.Clip(question.Replace("\r\n", "\n").Replace('\r', '\n').Trim(), MaxQuestionChars);
         var b = new StringBuilder(text.Length);
         var afterSelector = true;
-        foreach (var r in text.EnumerateRunes())
+        var runes = text.EnumerateRunes().ToArray();
+        for (var i = 0; i < runes.Length; i++)
         {
+            var r = runes[i];
             var v = r.Value;
             var selector = v is >= 0xFE00 and <= 0xFE0F or >= 0xE0100 and <= 0xE01EF;
             var hidden = v is >= 0xE0000 and <= 0xE007F                            // tag characters
@@ -81,7 +85,13 @@ internal static partial class SessionAssistant
                 or >= 0x2028 and <= 0x202E                                          // line/paragraph separators, embeddings
                 or >= 0x2060 and <= 0x206F                                          // word joiner, invisible operators, isolates
                 or >= 0xFFF9 and <= 0xFFFB                                          // interlinear annotation
+                or >= 0x1BCA0 and <= 0x1BCA3                                        // shorthand format controls
+                or >= 0x1D173 and <= 0x1D17A                                        // musical format controls
                 || selector && (afterSelector || v > 0xFE0F || (v != 0xFE0E && v != 0xFE0F));
+            // A zero-width joiner between two emoji makes them one (👨‍👩‍👧): there, and only there, it stays.
+            if (v == 0x200D && i > 0 && i + 1 < runes.Length && IsEmojiPart(runes[i - 1])
+                && Rune.GetUnicodeCategory(runes[i + 1]) == UnicodeCategory.OtherSymbol)
+                hidden = false;
             if (hidden) b.Append($"⟨U+{v:X4}⟩");
             else b.Append(r.ToString());
             afterSelector = selector || v == '\n';
@@ -89,8 +99,14 @@ internal static partial class SessionAssistant
         return BlankRuns().Replace(b.ToString(), m => $"\n\n⟨{m.Value.Count(c => c == '\n') - 1} blank lines⟩\n\n");
     }
 
-    /// <summary>Four or more line breaks with only spaces between: three or more blank lines.</summary>
-    [System.Text.RegularExpressions.GeneratedRegex(@"\n(?:[ \t]*\n){3,}")]
+    private static bool IsEmojiPart(Rune r) =>
+        Rune.GetUnicodeCategory(r) == UnicodeCategory.OtherSymbol || r.Value is 0xFE0F or >= 0x1F3FB and <= 0x1F3FF;   // skin tones
+
+    /// <summary>
+    /// Four or more line breaks with only space between: three or more blank lines. Any space counts (no-break space,
+    /// U+3000), and the Braille blank U+2800, which shows nothing either.
+    /// </summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"\n(?:[\s\p{Zs}⠀-[\n]]*\n){3,}")]
     private static partial System.Text.RegularExpressions.Regex BlankRuns();
 
     /// <summary>
@@ -142,7 +158,7 @@ internal static partial class SessionAssistant
         }
         p.AppendLine();
         p.AppendLine("Question:");
-        p.AppendLine(ConversationReader.Clip(question.Trim(), MaxQuestionChars));
+        p.AppendLine(question.Trim());   // clipped before it was shown (Shown): what the person read is what's sent
         return p.ToString();
     }
 
