@@ -295,7 +295,7 @@ host.addEventListener('message', (e) => {
     case 'files.opened': toast(`Opened a read-only copy of ${m.name} from ${m.server}. Changes to it aren’t saved on the server: edit the file there, through the session.`); break;
     case 'files.browse': browseServerFolder(m.path, m.select, m.server); break;
     case 'fileProblem': toast(m.text, true, 20000); break;   // a damaged file of the app's, set aside (JsonFile)
-    case 'exited': onExited(m.id, m.code); break;
+    case 'exited': onExited(m.id, m.code, m.lent); break;
     case 'git.status': onGitStatus(m); break;
     case 'panels': onPanels(m); break;
     case 'typePrompt': typePrompt(m.id, m.text); break;
@@ -2303,7 +2303,7 @@ function onReplay(id, data) {
   s.term.write(data, () => { s.act.drawnAt = performance.now(); s.replaying = false; });
 }
 
-function onExited(id, code) {
+function onExited(id, code, lent) {
   const s = state.byId.get(id);
   if (!s) return;
   s.running = false;
@@ -2317,10 +2317,17 @@ function onExited(id, code) {
   renderSessionTabs();
   // Quit on its own (/exit, or exit in a shell): code 0, where LlamaTree stopping it says null and a crash another code.
   // Not ended with Ctrl+C or Ctrl+D just now: that leaves it at the prompt to start again (with Enter).
-  const interrupted = s.interruptedAt != null && performance.now() - s.interruptedAt < INTERRUPT_KEEPS_MS;
+  const now = performance.now();
+  const interrupted = s.interruptedAt != null && now - s.interruptedAt < INTERRUPT_KEEPS_MS;
   s.interruptedAt = null;
-  if (code === 0 && !interrupted && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
+  // Only a quit you made: Enter at the keyboard just before (/exit, exit), not one another session's agent caused by
+  // sending it a prompt. Never one lent to another session (lent): close_session promises that tab is never removed.
+  const yours = s.enterKeyAt != null && now - s.enterKeyAt < QUIT_BY_YOU_MS;
+  if (code === 0 && yours && !lent && !interrupted && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
 }
+
+/** How soon after your Enter a quit counts as yours (see onExited): /exit or exit ends it within a second or two. */
+const QUIT_BY_YOU_MS = 30000;
 
 /** How long after Ctrl+C or Ctrl+D a session that ends stays open: Claude quits on the second within a few seconds. */
 const INTERRUPT_KEEPS_MS = 5000;
@@ -3963,6 +3970,8 @@ function terminalKey(s, e) {
   }
   // Sending a prompt from further up goes back down to see the answer (typing there doesn't: see pinInput).
   if (e.type === 'keydown' && e.key === 'Enter' && !e.shiftKey && s.pin) s.term.scrollToBottom();
+  // Your own Enter, at the keyboard (a paste, or a notice LlamaTree types, isn't): see onExited.
+  if (e.type === 'keydown' && e.key === 'Enter' && !e.shiftKey) s.enterKeyAt = performance.now();
   if (handleShortcut(e)) { e.preventDefault(); e.stopPropagation(); return false; }
   // Shift+Enter inserts a newline in Claude Code's prompt (same as Alt+Enter). Cancel the keydown and swallow the
   // keypress as well: xterm turns an uncancelled Enter keypress into a second CR, which submits the prompt.

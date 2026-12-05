@@ -216,7 +216,8 @@ internal sealed partial class AppHost
         try
         {
             // Off the window's thread: finding each session's processes reads the process table (on macOS, runs ps).
-            var live = await Task.Run(() => running.Select(r => (r.Session, Id: r.Session.Agent?.LiveConversation(r.Session, r.Session.ProcessIds(), r.Others))).ToList());
+            // Each session on its own: one agent's files it can't make sense of mustn't stop the others being followed.
+            var live = await Task.Run(() => running.Select(r => (r.Session, Id: Safely(() => r.Session.Agent?.LiveConversation(r.Session, r.Session.ProcessIds(), r.Others)))).ToList());
             var changed = false;
             // Two sessions started together in one folder could both see the same new conversation (Codex's are told
             // apart only by folder and time): the first takes it.
@@ -225,7 +226,7 @@ internal sealed partial class AppHost
                 if (id != null && seen.Add(id)) changed |= AdoptConversation(s, id);
             // A name given in the agent (Claude's /rename) becomes the session's. Read after the conversations are
             // caught up, so a session moved to another (/resume) takes that one's name.
-            var named = await Task.Run(() => running.Select(r => (r.Session, Name: AgentName(r.Session))).ToList());
+            var named = await Task.Run(() => running.Select(r => (r.Session, Name: Safely(() => AgentName(r.Session)))).ToList());
             foreach (var (s, name) in named) changed |= TakeAgentName(s, name);
             if (changed) { SaveSessions(); Post(SessionList()); }
         }
@@ -234,6 +235,24 @@ internal sealed partial class AppHost
             following = false;
         }
     }
+
+    /// <summary>
+    /// What reading one session's agent files gave, or null when that failed: a file it can't make sense of is logged
+    /// and that session is skipped this round, instead of ending the round for every session.
+    /// </summary>
+    private static string? Safely(Func<string?> read)
+    {
+        try { return read(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Once for each failure, not every round while the file stays as it is.
+            var what = "Following a session's conversation failed: " + AppLog.Describe(ex);
+            if (Interlocked.Exchange(ref lastFollowError, what) != what) AppLog.Error(what);
+            return null;
+        }
+    }
+
+    private static string? lastFollowError;
 
     /// <summary>Makes <paramref name="live"/> the session's conversation (dropping --continue, which it no longer needs).</summary>
     private bool AdoptConversation(TerminalSession s, string? live)
@@ -796,6 +815,9 @@ internal sealed partial class AppHost
     /// </summary>
     private void StartProcess(TerminalSession s, JsonElement msg)
     {
+        // Its conversation is being rewritten for the new folder: what it wrote meanwhile would be lost in the swap.
+        if (movingSessions.Contains(s.Id))
+            throw new InvalidOperationException($"“{s.Info.Name}” is moving to another folder. Start it again once the move has finished.");
         var i = s.Info;
         var before = (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation);
         try { s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)); }
@@ -953,7 +975,9 @@ internal sealed partial class AppHost
             // check and restart run on the UI thread, so the comparison can't race a Start.
             if (generation != session.Generation) return;
             FlushOutput();
-            Post(new { type = "exited", id = session.Id, code });
+            // Lent to another session's agent when it ended: never closed for quitting (see RemoveSession).
+            session.ExitedLent = session.Info.Borrowed != null;
+            Post(new { type = "exited", id = session.Id, code, lent = session.ExitedLent });
             GiveBack(session.Info);   // borrowed by another session's agent until it stopped
             RunningChanged?.Invoke();
             // Quit on its own (/exit): no longer in use. Not straight away: signing out ends the sessions' programs
@@ -991,6 +1015,17 @@ internal sealed partial class AppHost
     /// </summary>
     private async Task MoveSessionFolderAsync(TerminalSession s, string to, bool stop)
     {
+        // One move at a time: a second one, of the folder the first has just put in place, could take the same
+        // sessions, and the first's end would let them start while the second still rewrites their conversations.
+        // Checked and taken on the app's thread before anything is awaited, so two can't both get past it.
+        await folderMoves.RunAsync(() => MoveOneSessionFolderAsync(s, to, stop));
+    }
+
+    /// <summary>The folder move under way (<see cref="MoveSessionFolderAsync"/>), conversations included: one at a time.</summary>
+    private readonly OneAtATime folderMoves = new("Another folder is still moving. Try again once it has finished.");
+
+    private async Task MoveOneSessionFolderAsync(TerminalSession s, string to, bool stop)
+    {
         var from = PathText.TrimEnd(Path.GetFullPath(s.Info.Directory));
         if (FolderMove.Problem(from, to) is { } problem) throw new InvalidOperationException(problem);
         to = PathText.TrimEnd(Path.GetFullPath(to));
@@ -1016,6 +1051,8 @@ internal sealed partial class AppHost
         }
         // Every session's Git watch lets go: one in another worktree of a repository being moved watches inside it too.
         foreach (var x in sessions.Values) x.StopGitWatch();
+        // None of them starts until the move, conversations included, has finished (see StartProcess).
+        foreach (var x in moving) movingSessions.Add(x.Id);
         try
         {
             await FolderMove.MoveAsync(from, to);
@@ -1039,9 +1076,13 @@ internal sealed partial class AppHost
         }
         finally
         {
+            foreach (var x in moving) movingSessions.Remove(x.Id);
             foreach (var x in sessions.Values.ToList()) _ = x.InitGitAsync();
         }
     }
+
+    /// <summary>The sessions whose folder is moving, which can't start until it has (see MoveFolder).</summary>
+    private readonly HashSet<string> movingSessions = [];
 
     /// <summary>
     /// Removes a session here: its process ends, its panels go with it (its conversation stays, to resume).
@@ -1053,6 +1094,8 @@ internal sealed partial class AppHost
     private bool RemoveSession(TerminalSession s, bool quit = false)
     {
         if (quit && s.IsRunning) return false;   // started again meanwhile
+        // Lent when it quit: close_session promises a borrowed tab is never removed, and quitting must not do it either.
+        if (quit && s.ExitedLent) return false;
         CatchUpConversation(s);
         var at = order.IndexOf(s.Id);
         s.Dispose();
