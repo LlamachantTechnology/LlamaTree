@@ -313,7 +313,9 @@ internal static class RepoTrust
         var configs = new List<(string, string)>();
         var unread = new List<RiskyKey>();
         var gitDirs = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Compared exactly, as PathText.IsInside does: a/.git and A/.git are two repositories on Linux, on a case-sensitive
+        // volume and in a case-sensitive Windows folder. At worst one spelt two ways is read twice.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         var left = MaxSubmodules;
 
         async Task WalkAsync(string top, string root, string gitDir, string prefix, int depth)
@@ -559,7 +561,7 @@ internal static class RepoTrust
     {
         var keys = new List<RiskyKey>();
         var included = new List<string>();
-        var read = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var read = new HashSet<string>(StringComparer.Ordinal);   // exactly: a/.git/config and A/.git/config can be two files (see FindSubmodulesAsync)
         var queue = new Queue<(string File, string Where)>(ConfigFiles(commonDir).Where(f => File.Exists(f.File)));
         while (queue.Count > 0)
         {
@@ -571,7 +573,7 @@ internal static class RepoTrust
             if (!r.Ok) continue;
             foreach (var (origin, key, value) in ParseList(r.Text))
             {
-                if (origin != null && !string.Equals(Path.GetFullPath(origin), Path.GetFullPath(file), StringComparison.OrdinalIgnoreCase))
+                if (origin != null && !string.Equals(Path.GetFullPath(origin), Path.GetFullPath(file), StringComparison.Ordinal))
                     included.Add(Path.GetFullPath(origin));
                 if (IsInclude(key) && value is { Length: > 0 } target)
                 {
@@ -598,7 +600,7 @@ internal static class RepoTrust
         SubmoduleScans.TryGetValue(RepoTrustStore.Key(commonDir), out var found);
         if (found != null) keys.AddRange(found.Unread);
         keys =keys.DistinctBy(k => (k.Key, k.Value, k.Where)).OrderBy(k => k.Where == "hook" ? 1 : 0).ThenBy(k => k.Key, StringComparer.Ordinal).ToList();
-        IncludedFiles[RepoTrustStore.Key(commonDir)] = included.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        IncludedFiles[RepoTrustStore.Key(commonDir)] = included.Distinct(StringComparer.Ordinal).ToList();
         return new RepoSettings(commonDir, keys, Hash(keys, found?.GitDirs ?? []), Overrides(keys));
     }
 
