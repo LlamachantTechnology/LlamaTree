@@ -2939,8 +2939,8 @@ function surfaceSize() {
 // state.expandedId the one with the keyboard; the Git panel, the tabs and the rail follow it, as they follow a session
 // open on its own. One open session is simply the case with one pane.
 
-/** A pane's narrowest width: MIN_PANE_COLS of the terminal's text, plus its rail and border. */
-const paneMinWidth = () => Math.ceil(MIN_PANE_COLS * paneFontSize() * 0.6) + RAIL_W + 12;
+/** A pane's narrowest width: MIN_PANE_COLS of the terminal's text (side by side's size, unless given), plus its rail and border. */
+const paneMinWidth = (fontSize = paneFontSize()) => Math.ceil(MIN_PANE_COLS * fontSize * 0.6) + RAIL_W + 12;
 
 /** Side by side's text size: its own (Ctrl+= there), else the one sessions open on their own have. */
 const paneFontSize = () => state.paneFontSize ?? state.fontSize;
@@ -3159,6 +3159,7 @@ const refit = debounce(() => {
 
 function layout(instant = false) {
   if (instant) document.body.classList.add('no-anim');
+  applySplit();   // the text size may have changed how narrow the terminal can go beside a tab
   const stage = $('#termPane').getBoundingClientRect();
   const W = stage.width, H = stage.height;
   const sz = surfaceSize();
@@ -9243,6 +9244,22 @@ const shownDoc = () => activeTab() || sideTab();
 const canSplit = (t) => !!t && !isProjectTab(t);   // a Project view stands alone
 
 /**
+ * Gives the terminal its share of the area beside a tab: the one you set (docs.at), but never so little that it's
+ * narrower than a pane can be (MIN_PANE_COLS) or shorter than MIN_PANE_H. The agent wraps its replies at the terminal's
+ * width and the terminal can't wrap them again, so a terminal squeezed to a fifth of the area left a column of narrow
+ * text in its history when it widened. The tab keeps at least a fifth, unless the area is too small for both.
+ */
+function applySplit() {
+  const area = $('#docArea'), r = area.getBoundingClientRect();
+  const across = docs.dir === 'left' || docs.dir === 'right';
+  const size = across ? r.width : r.height;
+  const least = (across ? paneMinWidth(state.fontSize) : MIN_PANE_H) + 2 * PAD;
+  const share = size > 0 ? Math.max(docs.at, Math.min(0.8, least / size)) : docs.at;
+  area.style.setProperty('--split', share * 100 + '%');
+}
+new ResizeObserver(applySplit).observe($('#docArea'));
+
+/**
  * Diff and Conversation tabs belong to their session's project, and only the current session's project's tabs are
  * shown (the session the Git panel is on, which expanding a session also makes current). Others wait until you're back.
  */
@@ -9328,7 +9345,7 @@ function showDocs() {
   $('#termPane').classList.toggle('behind', !!tab && !split && !docs.paneOf);
   const area = $('#docArea');
   for (const dir in DOCK_SIDES) area.classList.toggle('split-' + dir, split && docs.dir === dir);
-  area.style.setProperty('--split', docs.at * 100 + '%');
+  applySplit();
   placePaneDoc();
   hideRailCard();
   renderDocTabs();
@@ -14639,7 +14656,7 @@ for (const type of ['pointerdown', 'focusin']) $('#termPane').addEventListener(t
   const sp = $('#docSplitter');
   const set = (at) => {
     docs.at = Math.max(0.2, Math.min(0.8, at));
-    $('#docArea').style.setProperty('--split', docs.at * 100 + '%');
+    applySplit();
   };
   sp.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;

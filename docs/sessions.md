@@ -37,7 +37,7 @@ Work in up to four sessions at once, each a full working terminal rather than a 
 - **Fill the area with one** for a moment with the ⛶ button in its header, or a double-click on the header; do it again to go back.
 - A plain click on a session's tab, <kbd>Ctrl</kbd>+number or <kbd>Shift</kbd>+<kbd>Esc</kbd> works as usual: the first two open one session on its own, the last goes back to all sessions.
 
-Putting a tab beside the terminal is only offered while one session is open on its own.
+Putting a tab beside the terminal is only offered while one session is open on its own. The terminal beside a tab is never narrower than about 40 columns either: the agent lays out its replies for the width it has, and they stay that narrow in the history after the terminal widens again, so the divider stops there.
 
 ## Status dots
 
