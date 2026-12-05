@@ -2321,16 +2321,18 @@ internal sealed partial class AppHost
             {
                 var dir = GitDir(msg);
                 var branch = Str(msg, "branch");
+                // The remote branch the dialog named, when it showed one: the delete is held to exactly that.
+                var shown = OptStr(msg, "remoteName") is { } remoteName && OptStr(msg, "remoteRef") is { } remoteRef && OptStr(msg, "remoteTip") is { } remoteTip
+                    ? new RemoteBranchTarget(remoteName, remoteRef, remoteTip) : null;
                 if (Bool(msg, "remote"))
                 {
-                    var pushed = NeedsTrust(await GitService.DeleteRemoteBranchAsync(dir, branch, OptStr(msg, "tip")));
+                    // The name alone can mean another remote and branch by now, so nothing is deleted on its word.
+                    if (shown == null) throw new InvalidOperationException($"The page didn't say which remote branch it showed for {branch}. Nothing was deleted; try again.");
+                    var pushed = NeedsTrust(await GitService.DeleteRemoteBranchAsync(dir, branch, shown));
                     foreach (var x in sessions.Values) _ = x.RefreshStatusAsync();
                     if (!pushed.Ok) throw new InvalidOperationException(pushed.Error.Trim().Length > 0 ? pushed.Error.Trim() : "The push failed.");
                     return new { ok = true, message = $"Deleted {branch} on the remote.", deleted = false, remoteDeleted = true, remoteError = (string?)null };
                 }
-                // The remote branch the dialog named, when it offered one: the delete is held to exactly that.
-                var shown = OptStr(msg, "remoteName") is { } remoteName && OptStr(msg, "remoteRef") is { } remoteRef && OptStr(msg, "remoteTip") is { } remoteTip
-                    ? new RemoteBranchTarget(remoteName, remoteRef, remoteTip) : null;
                 var result = await GitService.DeleteBranchAsync(dir, branch, Bool(msg, "deleteRemote"), OptStr(msg, "tip"), shown);
                 if (result.NeedsTrust) throw new RepoTrustRequiredException(result.Message);
                 // Whichever worktree tracked it, and every history that showed it, follow.

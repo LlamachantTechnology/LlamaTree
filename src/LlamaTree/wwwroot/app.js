@@ -7560,6 +7560,12 @@ async function pushBranch(s, name, to) {
 // on the remote too (the last choice is remembered). A branch that's only on the remote can be deleted there.
 
 /**
+ * Whether "Also delete origin/<branch>" starts ticked: the choice remembered from the last delete, but never for the base
+ * branch, nor when the remote copy is the base. Deleting origin/main takes it from everyone, so that is ticked by hand.
+ */
+const preTickRemoteDelete = (info, remembered) => !!remembered && !info.isBase && !info.remoteIsBase;
+
+/**
  * Asks, then deletes a branch: a local one by its name, or with remote set, a remote one by In flight's name for it
  * ("origin/feature/x"). The host checks it again, and refuses a branch checked out in a worktree.
  */
@@ -7580,6 +7586,8 @@ async function deleteBranch(s, name, remote = false) {
   const error = h('div', { class: 'form-error', hidden: true });
   const ok = h('button', { class: 'btn danger primary' }, remote ? 'Delete on remote' : 'Delete branch');
   let alsoRemote = null;
+  // The base branch's box is never ticked for you, and ticking it there isn't remembered for other branches either.
+  const remembers = !info.isBase && !info.remoteIsBase;
   const body = [];
   if (remote) {
     body.push(h('div', {}, `Delete ${info.branch} on ${info.remote}? It goes for everyone who uses ${info.remote}.`));
@@ -7608,7 +7616,7 @@ async function deleteBranch(s, name, remote = false) {
       body.push(h('div', { class: 'dim' }, base && copy ? `It isn't merged into ${base}, but ${copy} has all its commits.` : 'Every commit on it is on another branch too.'));
     }
     if (copy) {
-      alsoRemote = h('input', { type: 'checkbox', checked: !!store.get('deleteRemoteBranch', false) });
+      alsoRemote = h('input', { type: 'checkbox', checked: preTickRemoteDelete(info, store.get('deleteRemoteBranch', false)) });
       // Deleting the copy that keeps the commits loses them after all.
       const keeps = !info.isBase && !info.merged && !info.lost;
       const note = h('div', { class: 'form-error', hidden: true }, `Then nothing keeps its commits that ${base} doesn't have.`);
@@ -7620,12 +7628,13 @@ async function deleteBranch(s, name, remote = false) {
   }
   body.push(error);
   ok.onclick = async () => {
-    if (alsoRemote) store.set('deleteRemoteBranch', alsoRemote.checked);
+    if (alsoRemote && remembers) store.set('deleteRemoteBranch', alsoRemote.checked);
     ok.disabled = true;
     ok.textContent = 'Deleting…';
     try {
       // With what the dialog showed: the host deletes on the remote only if that is still exactly what it would delete.
-      const r = await request('git.deleteBranch', remote ? { id: s.id, branch: name, remote: true, tip: info.tip }
+      const r = await request('git.deleteBranch', remote ? { id: s.id, branch: name, remote: true,
+          remoteName: info.remote, remoteRef: 'refs/heads/' + info.branch, remoteTip: info.tip }
         : alsoRemote?.checked ? { id: s.id, branch: name, deleteRemote: true, tip: info.tip,
           remoteName: info.remote, remoteRef: 'refs/heads/' + info.remoteBranch, remoteTip: info.remoteTip }
         : { id: s.id, branch: name, deleteRemote: false, tip: info.tip });
