@@ -108,6 +108,16 @@ internal static class JsonFile
         File.Move(temp, path, overwrite: true);
     }
 
+    /// <summary>
+    /// Sets aside a file that parses but doesn't hold what its store keeps (null, or an object without its fields), as
+    /// <see cref="Read{T}(string, out bool, JsonSerializerOptions?, bool)"/> does one that can't be parsed.
+    /// </summary>
+    public static void SetAside(string path)
+    {
+        var moved = Quarantine(path);
+        Note($"{Path.GetFileName(path)} was damaged" + (moved != null ? $"; it's kept as {moved}" : "") + ", so it starts empty.");
+    }
+
     /// <summary>What's been set aside or recovered since last asked, to tell the person (each told once).</summary>
     public static List<string> TakeProblems()
     {
