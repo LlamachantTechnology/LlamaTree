@@ -127,6 +127,9 @@ internal sealed class SessionControl
 
     /// <summary>Sessions being started for each session, not yet in the host's list.</summary>
     private readonly Dictionary<string, int> starting = [];
+
+    /// <summary>The conversations being resumed right now (see <see cref="Reserve"/>), from the last check to the session being in the host's list.</summary>
+    private readonly HashSet<string> resuming = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TaskCompletionSource> statusChanged = [];
     private readonly Dictionary<string, (SpawnRequest Request, TaskCompletionSource<bool> Answer)> asks = [];
     private readonly Dictionary<string, Queue<DateTime>> rate = [];
@@ -258,17 +261,21 @@ internal sealed class SessionControl
             if (!await AskAsync(new SpawnRequest(Guid.NewGuid().ToString("N")[..12], from, name, folder, branch, prompt, resume?.Id, resume?.Title, held?.Id), cancel))
                 throw new ControlException("The person didn't allow it, so no session was started.");
         }
-        if (held != null)
+        // One at a time for a conversation, from the check below until its session is in the list: two resumes of it
+        // at once would both find it free, and both open it (or both take the stopped session that holds it).
+        var reserved = resume != null ? Reserve(me, resume) : null;
+        try
         {
-            // A while may have passed: still there, still stopped, still in that conversation.
-            var still = host.Sessions().FirstOrDefault(s => s.Id == held.Id);
-            if (still == null || still.Running || !string.Equals(still.Conversation, held.Conversation, StringComparison.OrdinalIgnoreCase))
-                throw new ControlException($"\"{held.Name}\" changed meanwhile (it was started, removed, or given another conversation), so it wasn't started. Try again.");
+            if (resume != null) CheckStillResumable(me, conversation!, resume, held);
+            me = Me(from);   // a while may have passed: still there, still within the limits
+            // Held from here until the new session is in the list, so two at once can't both pass the limits.
+            CheckLimits(me, hold: true);
         }
-
-        me = Me(from);   // a while may have passed: still there, still within the limits
-        // Held from here until the new session is in the list, so two at once can't both pass the limits.
-        CheckLimits(me, hold: true);
+        catch
+        {
+            Release(reserved);
+            throw;
+        }
         string? dir = null;
         try
         {
@@ -298,7 +305,53 @@ internal sealed class SessionControl
         finally
         {
             lock (gate) if (--starting[from] == 0) starting.Remove(from);
+            Release(reserved);
         }
+    }
+
+    /// <summary>
+    /// Takes the conversation for one start (see <see cref="resuming"/>), until <see cref="Release"/>; refused while
+    /// another start has it. Conversations are a computer's own, so the same id on another isn't the same one.
+    /// </summary>
+    private string Reserve(ControlSession me, FoundConversation resume)
+    {
+        var key = me.Server + "\n" + resume.Id;
+        lock (gate)
+        {
+            if (!resuming.Add(key))
+                throw new ControlException($"Conversation {resume.Id} is being resumed for another session right now, and two sessions can't be in one conversation. " +
+                    "See which session has it with list_sessions.");
+        }
+        return key;
+    }
+
+    private void Release(string? reserved)
+    {
+        if (reserved == null) return;
+        lock (gate) resuming.Remove(reserved);
+    }
+
+    /// <summary>
+    /// What <see cref="Resumable"/> found, checked again just before the start (a while may have passed, waiting for
+    /// your answer), with the conversation reserved: no session has opened it meanwhile, and the stopped session that
+    /// holds it is as it was: still there, stopped, in that conversation, and not started or borrowed by another since.
+    /// </summary>
+    private void CheckStillResumable(ControlSession me, string asked, FoundConversation resume, ControlSession? held)
+    {
+        var all = host.Sessions();
+        if (held == null)
+        {
+            bool Same(string? c) => c != null && (string.Equals(c, asked, StringComparison.OrdinalIgnoreCase) || string.Equals(c, resume.Id, StringComparison.OrdinalIgnoreCase));
+            if (all.FirstOrDefault(s => s.Server == me.Server && Same(s.Conversation)) is { } open)
+                throw new ControlException($"Conversation {resume.Id} was opened meanwhile, in \"{open.Name}\" (id {open.Id}), and two sessions can't be in one conversation, so no session was started.");
+            return;
+        }
+        var still = all.FirstOrDefault(s => s.Id == held.Id);
+        if (still == null || still.Running || !string.Equals(still.Conversation, held.Conversation, StringComparison.OrdinalIgnoreCase)
+            || still.StartedBy != held.StartedBy || still.Borrowed != held.Borrowed)
+            throw new ControlException($"\"{held.Name}\" changed meanwhile (it was started, removed, given another conversation, or taken by another session), so it wasn't started. Try again.");
+        if (still.Borrowed && still.StartedBy != me.Id)
+            throw new ControlException($"\"{held.Name}\" is borrowed by another session already, so it isn't this session's to start.");
     }
 
     /// <summary>

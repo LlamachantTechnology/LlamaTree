@@ -25,14 +25,21 @@ public class SessionControlTests
         /// <summary>The saved conversations on this computer, by id.</summary>
         public readonly Dictionary<string, FoundConversation> Saved = [];
 
-        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null)
+        /// <summary>Awaited before a session is started (or started again): the start takes a while, as on a server.</summary>
+        public Task? Hold;
+
+        /// <summary>A session started again isn't running yet when that returns (the page starts it), as in the app.</summary>
+        public bool StartsLater;
+
+        public async Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null)
         {
+            if (Hold != null) await Hold;
             Within.Add(within);
             var p = List.First(s => s.Id == parent);
             var id = "c" + (List.Count + 1);
             List.Add(new ControlSession(id, name, directory, p.Project, parent, true, true, p.Server, p.Agent, conversation));
             Started.Add((id, prompt, conversation));
-            return Task.FromResult(id);
+            return id;
         }
 
         public readonly List<(string Parent, string Id, string Prompt, string Within)> Restarted = [];
@@ -45,7 +52,7 @@ public class SessionControlTests
             var i = List.FindIndex(s => s.Id == id);
             if (List[i].Running) throw new ControlException("It's running.");
             if (List[i].StartedBy != parent) lent.TryAdd(id, List[i].StartedBy);   // not one it started: borrowed
-            List[i] = List[i] with { StartedBy = parent, Running = true, Borrowed = lent.ContainsKey(id) };
+            List[i] = List[i] with { StartedBy = parent, Running = !StartsLater, Borrowed = lent.ContainsKey(id) };
             Restarted.Add((parent, id, prompt, within));
             return Task.FromResult(List[i].Directory);
         }
@@ -746,5 +753,89 @@ public class SessionControlTests
 
         var refused = (await mcp.HandleAsync("b", Msg("""{ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "stop_session", "arguments": { "session": "Helper" } } }""")))!;
         Assert.True(refused["result"]!["isError"]!.GetValue<bool>());
+    }
+
+    // ---- R2 / L-R4: two resumes of one conversation at once
+
+    [Fact]
+    public async Task Two_resumes_of_one_conversation_at_once_start_one_session()
+    {
+        policy.Set(ControlAbility.Spawn, ControlPolicy.Everyone, RelayDecision.Allow);
+        host.List.Add(new ControlSession("a2", "Second lead", @"D:\repo", "p1", null, true, true, Agent: "claude"));
+        host.Saved[Old] = new FoundConversation(Old, "claude", @"D:\repo", "Fix the login page");
+        var hold = new TaskCompletionSource();
+        host.Hold = hold.Task;   // the first is still being started (on a server, say) when the second asks
+
+        var first = control.StartAsync("a", "", "", null, null, Old);
+        var second = await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a2", "", "", null, null, Old));
+        Assert.Contains("being resumed", second.Message);
+        hold.SetResult();
+        await first;
+
+        Assert.Single(host.Started);
+        // Once it's there, the conversation is open in it, and it's free again when that session is gone.
+        Assert.Contains("open already", (await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a2", "", "", null, null, Old))).Message);
+        host.List.RemoveAll(s => s.Conversation == Old);
+        await control.StartAsync("a2", "", "", null, null, Old);
+    }
+
+    [Fact]
+    public async Task A_conversation_opened_while_the_person_is_asked_isnt_opened_again()
+    {
+        host.List.Add(new ControlSession("a2", "Second lead", @"D:\repo", "p1", null, true, true, Agent: "claude"));
+        host.Saved[Old] = new FoundConversation(Old, "claude", @"D:\repo", "Fix the login page");
+        var asked = new List<SpawnRequest>();
+        control.Asked += asked.Add;
+
+        // Both found it free, and both are waiting for your answer.
+        var first = control.StartAsync("a", "", "", null, null, Old);
+        var second = control.StartAsync("a2", "", "", null, null, Old);
+        Assert.Equal(2, asked.Count);
+        control.AnswerSpawn(asked[0].Id, true, "once");
+        await first;
+        control.AnswerSpawn(asked[1].Id, true, "once");
+
+        Assert.Contains("opened meanwhile", (await Assert.ThrowsAsync<ControlException>(() => second)).Message);
+        Assert.Single(host.Started);
+    }
+
+    [Fact]
+    public async Task A_stopped_session_borrowed_while_the_person_is_asked_isnt_borrowed_by_a_second()
+    {
+        host.List.Add(new ControlSession("a2", "Second lead", @"D:\repo", "p1", null, true, true, Agent: "claude"));
+        host.Saved[Old] = new FoundConversation(Old, "claude", @"D:\repo", "Fix the login page");
+        host.List.Add(new ControlSession("t", "Login work", @"D:\repo", "p1", null, true, false, Agent: "claude", Conversation: Old));
+        host.StartsLater = true;   // as in the app: held to its borrower at once, running once the page has started it
+        var asked = new List<SpawnRequest>();
+        control.Asked += asked.Add;
+
+        var first = control.StartAsync("a", "", "", null, null, Old);
+        var second = control.StartAsync("a2", "", "", null, null, Old);
+        control.AnswerSpawn(asked[0].Id, true, "once");
+        Assert.True((await first).Borrowed);
+        control.AnswerSpawn(asked[1].Id, true, "once");
+
+        await Assert.ThrowsAsync<ControlException>(() => second);
+        Assert.Equal("a", host.Restarted.Single().Parent);
+        var t = host.List.Single(s => s.Id == "t");
+        Assert.Equal(("a", true), (t.StartedBy, t.Borrowed));   // still the first's, and it still goes back to you
+        host.Exit("t");
+        Assert.Null(host.List.Single(s => s.Id == "t").StartedBy);
+    }
+
+    [Fact]
+    public void A_session_lent_to_one_isnt_anothers_to_take()
+    {
+        var yours = new SessionInfo { Name = "Yours", Directory = @"D:\repo" };
+        Assert.False(yours.LentToAnother("a"));
+        yours.Lend("a");
+        yours.StartedBy = "a";
+
+        Assert.False(yours.LentToAnother("a"));   // asked again before it ran
+        Assert.True(yours.LentToAnother("a2"));
+        yours.GiveBack();
+        Assert.False(yours.LentToAnother("a2"));
+        // One a session started itself isn't lent: another may borrow it once its starter is gone (see Resumable).
+        Assert.False(new SessionInfo { StartedBy = "a" }.LentToAnother("a2"));
     }
 }

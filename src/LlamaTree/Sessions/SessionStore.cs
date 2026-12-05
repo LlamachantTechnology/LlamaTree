@@ -85,6 +85,12 @@ internal sealed class SessionInfo
         if (Borrowed == null && (to == null || StartedBy != to)) Borrowed = new SessionLoan(StartedBy, Within, keepFolder ? Directory : null);
     }
 
+    /// <summary>
+    /// Lent to a session other than <paramref name="to"/>, which holds it until it stops: not <paramref name="to"/>'s to
+    /// take as well (whose it goes back to would be lost, and two would drive it).
+    /// </summary>
+    public bool LentToAnother(string to) => Borrowed != null && StartedBy != to;
+
     /// <summary>Ends a loan (see <see cref="Borrowed"/>): the session is as it was before it. False when it wasn't borrowed.</summary>
     public bool GiveBack()
     {
