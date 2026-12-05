@@ -275,7 +275,13 @@ internal static class RepoTrust
     // ---- Submodules checked out in the work trees
 
     /// <summary>Submodules looked at per repository, checked out or not; past this the rest are reported as not read.</summary>
-    private const int MaxSubmodules = 500;
+    internal static int MaxSubmodules = 500;
+
+    /// <summary>The most of an index's listing that's read, and how long git gets to list it; past either, its submodules are reported as not listed. Tests lower these.</summary>
+    internal static int MaxGitlinkBytes = 64 << 20;
+
+    /// <inheritdoc cref="MaxGitlinkBytes"/>
+    internal static TimeSpan GitlinkTimeout = TimeSpan.FromSeconds(20);
 
     /// <summary>How far submodules of submodules are followed; a checked-out one below this is reported as not read.</summary>
     private const int MaxSubmoduleDepth = 4;
@@ -324,8 +330,12 @@ internal static class RepoTrust
             watched.Add(index);
             if (await GitlinksAsync(loc.CommonDir, index, ct) is not { } links)
             {
-                // The repository's own index: its status fails too. A submodule's (another hash, say) may hide more of them.
-                if (depth > 1) unread.Add(new RiskyKey("submodule", "its own submodules couldn't be listed", "submodule " + prefix.TrimEnd('/')));
+                // Git failed, took too long or listed more than is read. Whatever is checked out below may have settings
+                // of its own, so it's reported, for the repository's own index too: a listing cut short or too slow
+                // doesn't stop the person's commands (stage, commit, stash) from going into those submodules.
+                unread.Add(depth > 1
+                    ? new RiskyKey("submodule", "its own submodules couldn't be listed", "submodule " + prefix.TrimEnd('/'))
+                    : new RiskyKey("submodule", $"the submodules of {root} couldn't be listed", "submodule"));
                 return;
             }
             foreach (var path in links)
@@ -412,7 +422,8 @@ internal static class RepoTrust
     }
 
     /// <summary>
-    /// The paths an index lists as submodules (mode 160000), or null if git couldn't list it. Run in the repository's
+    /// The paths an index lists as submodules (mode 160000), or null if git couldn't list them all (it failed, the
+    /// listing passed <see cref="MaxGitlinkBytes"/>, or it took longer than <see cref="GitlinkTimeout"/>). Run in the repository's
     /// own git dir with the index named, so a submodule's index is read as a file under the repository's config, never
     /// the submodule's; and the git dir as the work tree, so core.worktree can't narrow the listing to a folder.
     /// </summary>
@@ -422,8 +433,8 @@ internal static class RepoTrust
         var stamp = Probe([index]);
         if (Gitlinks.TryGetValue(index, out var hit) && hit.Stamp == stamp) return hit.Paths;
         var r = await GitService.RunUnguardedAsync(commonDir, ["--git-dir", commonDir, "--work-tree", commonDir, "ls-files", "--stage", "-z"], ct: ct,
-            maxOutputBytes: 64 << 20, environment: new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index }, timeout: TimeSpan.FromSeconds(20));
-        if (!r.Ok) return null;
+            maxOutputBytes: MaxGitlinkBytes, environment: new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index }, timeout: GitlinkTimeout);
+        if (!r.Ok || r.Truncated) return null;   // the caller reports it: a listing that failed, was cut short or ran out of time hides submodules
         var paths = new List<string>();
         foreach (var entry in r.Text.Split('\0'))
             if (entry.StartsWith("160000 ", StringComparison.Ordinal) && entry.IndexOf('\t') is > 0 and var tab) paths.Add(entry[(tab + 1)..]);
