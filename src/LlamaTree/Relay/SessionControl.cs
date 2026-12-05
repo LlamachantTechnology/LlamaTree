@@ -130,6 +130,12 @@ internal sealed class SessionControl
 
     /// <summary>The conversations being resumed right now (see <see cref="Reserve"/>), from the last check to the session being in the host's list.</summary>
     private readonly HashSet<string> resuming = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The stopped sessions started again whose process isn't running yet (the page starts it), and when each was: not
+    /// started a second time meanwhile (see <see cref="StartingAgain"/>).
+    /// </summary>
+    private readonly Dictionary<string, DateTime> restarting = [];
     private readonly Dictionary<string, TaskCompletionSource> statusChanged = [];
     private readonly Dictionary<string, (SpawnRequest Request, TaskCompletionSource<bool> Answer)> asks = [];
     private readonly Dictionary<string, Queue<DateTime>> rate = [];
@@ -163,6 +169,7 @@ internal sealed class SessionControl
         TaskCompletionSource? tcs;
         lock (gate)
         {
+            if (state != Exited) restarting.Remove(id);   // the page says so only once its process is running
             if (status.TryGetValue(id, out var was) && was == state) return;
             status[id] = state;
             if (state == Working && prompted.TryGetValue(id, out var p)) prompted[id] = p with { SawWorking = true };
@@ -287,8 +294,12 @@ internal sealed class SessionControl
             string id;
             if (held != null) (id, dir) = (held.Id, await host.RestartAsync(from, held.Id, prompt, within));
             else id = await host.StartAsync(from, name, dir, prompt, within, resume?.Id);
+            // Started again, it isn't running until the page has started it, and nothing else about it need have changed
+            // (one this session started itself is as it was): marked, so a second start_session doesn't start it over the first.
+            var pending = held != null && host.Sessions().FirstOrDefault(s => s.Id == id) is { Running: false };
             lock (gate)
             {
+                if (pending) restarting[id] = now();
                 // Resumed without a prompt, it has nothing to work on: idle is done.
                 prompted[id] = (now(), prompt.Length == 0, FirstStartGrace);
                 if (held != null) status.Remove(id);   // what it was doing when it stopped says nothing now
@@ -355,7 +366,27 @@ internal sealed class SessionControl
             throw new ControlException($"\"{held.Name}\" changed meanwhile (it was started, removed, given another conversation, or taken by another session), so it wasn't started. Try again.");
         if (still.Borrowed && still.StartedBy != me.Id)
             throw new ControlException($"\"{held.Name}\" is borrowed by another session already, so it isn't this session's to start.");
+        if (StartingAgain(still)) throw BeingStarted(still);
     }
+
+    /// <summary>
+    /// Whether the stopped session <paramref name="s"/> (as the host has it now) was started again and its process
+    /// isn't up yet. Until it is, or <see cref="FirstStartGrace"/> has passed (a start that failed), it isn't started
+    /// again: the second start would stop the first's process.
+    /// </summary>
+    private bool StartingAgain(ControlSession s)
+    {
+        lock (gate)
+        {
+            if (!restarting.TryGetValue(s.Id, out var at)) return false;
+            if (!s.Running && now() - at < FirstStartGrace) return true;
+            restarting.Remove(s.Id);
+            return false;
+        }
+    }
+
+    private static ControlException BeingStarted(ControlSession s) =>
+        new($"\"{s.Name}\" (id {s.Id}) is being started again right now, so it isn't started a second time. Wait for it with wait_for_session, or try again in a minute if it didn't start.");
 
     /// <summary>
     /// A prompt is typed into a terminal as text, so it may hold no control characters (Esc would break out of the
@@ -442,6 +473,7 @@ internal sealed class SessionControl
                     ? open.Borrowed ? "This session has it already, until it stops: drive it with send_prompt."
                     : "This session started it: drive it with send_prompt, or close_session it first to resume it in a new one."
                     : "Ask the person to carry on in that session, or message it with send_message."));
+        if (StartingAgain(open)) throw BeingStarted(open);
         var held = $"Conversation {id} is held by \"{open.Name}\" (id {open.Id}, stopped), ";
         if (open.StartedBy is { } by && by != me.Id && all.FirstOrDefault(s => s.Id == by) is { } owner)
             throw new ControlException(held + $"which \"{owner.Name}\" started and drives, so it isn't this session's to start. Ask the person to start it, or message \"{owner.Name}\" with send_message.");
@@ -639,6 +671,7 @@ internal sealed class SessionControl
         {
             status.Remove(id);
             prompted.Remove(id);
+            restarting.Remove(id);
             statusChanged.Remove(id, out var tcs);
             tcs?.TrySetResult();
         }

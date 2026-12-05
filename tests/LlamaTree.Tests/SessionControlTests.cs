@@ -837,6 +837,43 @@ public class SessionControlTests
         Assert.Null(host.List.Single(s => s.Id == "t").StartedBy);
     }
 
+    /// <summary>
+    /// A stopped session the agent started itself is as it was once it's started again (whose it is, not borrowed), and
+    /// not running until the page has started it: a second start_session must not start it over the first.
+    /// </summary>
+    [Fact]
+    public async Task A_stopped_session_of_its_own_being_started_again_isnt_started_a_second_time()
+    {
+        policy.Set(ControlAbility.Spawn, "a", RelayDecision.Allow);
+        var at = DateTime.UtcNow;
+        var timed = new SessionControl(policy, host, () => paused, () => at);
+        host.Saved[Old] = new FoundConversation(Old, "claude", @"D:\repo", "Fix the login page");
+        host.List.Add(new ControlSession("t", "Login work", @"D:\repo", "p1", "a", true, false, Agent: "claude", Conversation: Old));
+        host.StartsLater = true;   // as in the app: running once the page has started it
+        void Runs(bool running) { var i = host.List.FindIndex(s => s.Id == "t"); host.List[i] = host.List[i] with { Running = running }; }
+
+        var first = await timed.StartAsync("a", "", "carry on", null, null, Old);
+        Assert.Equal((true, false), (first.Restarted, first.Borrowed));
+        var second = await Assert.ThrowsAsync<ControlException>(() => timed.StartAsync("a", "", "carry on", null, null, Old));
+        Assert.Contains("being started again", second.Message);
+        Assert.Single(host.Restarted);
+
+        // Up, it's refused as any running session is; stopped after that, it can be started again.
+        Runs(true);
+        timed.SetStatus("t", SessionControl.Working);
+        Assert.Contains("open already", (await Assert.ThrowsAsync<ControlException>(() => timed.StartAsync("a", "", "", null, null, Old))).Message);
+        Runs(false);
+        timed.SetStatus("t", SessionControl.Exited);
+        await timed.StartAsync("a", "", "", null, null, Old);
+        Assert.Equal(2, host.Restarted.Count);
+
+        // A start that never came up doesn't hold it for good.
+        await Assert.ThrowsAsync<ControlException>(() => timed.StartAsync("a", "", "", null, null, Old));
+        at += SessionControl.FirstStartGrace;
+        await timed.StartAsync("a", "", "", null, null, Old);
+        Assert.Equal(3, host.Restarted.Count);
+    }
+
     [Fact]
     public void A_session_lent_to_one_isnt_anothers_to_take()
     {

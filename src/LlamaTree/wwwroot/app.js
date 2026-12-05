@@ -310,7 +310,8 @@ host.addEventListener('message', (e) => {
     // What an agent that serves its own API (OpenCode) is doing, read from it by the host: as if it had said so in OSC 7501.
     case 'agent.state': { const s = state.byId.get(m.id); if (s?.running) reportState(s, m.state); break; }
     // restart: a stopped session an agent starts again (start_session with the conversation it holds), as Enter in it would.
-    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); else if (s && m.restart && !s.running) restartSession(s); break; }
+    // Not while a start of it is still on its way: the host's restart would stop the process that one started.
+    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); else if (s && m.restart && !s.running && !s.startPending) restartSession(s); break; }
     case 'control.prompt': controlPrompt(m.id, m.text); break;
     case 'plugins.grants': applyGrants(m.grants); break;
     case 'plugins.changed': loadPlugins().then(() => renderGit()); break;   // a server's plugins arrived or changed
@@ -2239,8 +2240,10 @@ function syncPtySize(s) {
 function requestStart(s, type, extra) {
   const { cols, rows } = s.term;
   s.ptySize = { cols, rows };
+  s.startPending = true;   // until the host answers (see control.start)
   return request(type, { id: s.id, cols, rows, theme: s.startedTheme, ...extra })
-    .then((r) => { if (r?.prompted) s.act.starting = false; s.running = true; s.exitCode = null; syncPtySize(s); renderTileHeader(s); renderSessionTabs(); });
+    .then((r) => { if (r?.prompted) s.act.starting = false; s.running = true; s.exitCode = null; syncPtySize(s); renderTileHeader(s); renderSessionTabs(); })
+    .finally(() => { s.startPending = false; });
 }
 
 /** The coding agent a command runs (one of state.agents, as the host's Agents.For), or null for any other command. */
