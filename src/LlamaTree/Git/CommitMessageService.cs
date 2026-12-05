@@ -40,11 +40,28 @@ internal static partial class CommitMessageService
 
     internal static string NormalizeDetail(string? detail) => detail is "short" or "detailed" ? detail : "standard";
 
-    /// <summary>The answer tidied; a short message is its summary line, whatever else came back.</summary>
+    /// <summary>
+    /// The longest message Suggest puts in the commit box. A detailed message is a few hundred characters; far more
+    /// isn't one. Codex, read-only, can still read files, and text in a diff can ask it to quote one in its answer:
+    /// the person reading the message before committing is what stops that, and a short message is one they can read.
+    /// </summary>
+    internal const int MaxMessageChars = 2000;
+
+    /// <summary>The answer tidied and kept to <see cref="MaxMessageChars"/>; a short message is its summary line, whatever else came back.</summary>
     internal static string Finish(string answer, string detail)
     {
-        var message = Clean(answer);
+        var message = Cap(Clean(answer));
         return detail == "short" ? message.Split('\n')[0].Trim() : message;
+    }
+
+    /// <summary>At most <see cref="MaxMessageChars"/> of the message: whole lines where that keeps most of it, and "…" to show it was cut.</summary>
+    internal static string Cap(string message)
+    {
+        if (message.Length <= MaxMessageChars) return message;
+        var room = MaxMessageChars - 2;   // for the line break and the "…"
+        var cut = message.LastIndexOf('\n', room);
+        if (cut < room / 2) cut = char.IsHighSurrogate(message[room - 1]) ? room - 1 : room;   // one long line: not through a character
+        return message[..cut].TrimEnd() + "\n…";
     }
 
     /// <summary>The request for the agent, or null when there is nothing to commit.</summary>

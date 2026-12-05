@@ -84,6 +84,30 @@ public sealed class CommitMessageServiceTests : IDisposable
     }
 
     [Fact]
+    public void A_message_is_kept_to_a_length_a_person_reads_before_committing()
+    {
+        // Codex, read-only, can be talked by a diff into quoting a file: what comes back isn't put in the box whole.
+        var lines = string.Join("\n", Enumerable.Range(0, 400).Select(i => $"- line {i:000} of a file that isn't a commit message"));
+        var answer = "Add tax rounding\n\n" + lines;
+
+        var message = CommitMessageService.Finish(answer, "detailed");
+
+        Assert.Equal(2000, CommitMessageService.MaxMessageChars);
+        Assert.True(message.Length <= CommitMessageService.MaxMessageChars, $"{message.Length} chars");
+        Assert.StartsWith("Add tax rounding\n\n- line 000 ", message);
+        Assert.EndsWith("isn't a commit message\n…", message);       // whole lines, and a sign that it was cut
+        Assert.Equal("Add tax rounding", CommitMessageService.Finish(answer, "short"));
+
+        var oneLine = CommitMessageService.Cap("x\n" + string.Concat(Enumerable.Repeat("\U0001F999", 3000)));
+        Assert.True(oneLine.Length <= CommitMessageService.MaxMessageChars);
+        Assert.False(char.IsHighSurrogate(oneLine[^3]), "cut through a character");
+        Assert.EndsWith("\U0001F999\n…", oneLine);
+
+        var ordinary = "Add tax rounding\n\n" + new string('a', 60);
+        Assert.Equal(ordinary, CommitMessageService.Finish(ordinary, "detailed"));   // an ordinary message is untouched
+    }
+
+    [Fact]
     public async Task A_clean_repository_has_nothing_to_describe()
     {
         repo.Commit(("a.txt", "one\n"));
