@@ -159,7 +159,7 @@ internal static class HeadlessAgent
     {
         var agent = Allowed(choice, allowed);
         var psi = WriterStartInfo(agent, task, SessionEnvironment.Build());
-        var output = await RunAsync(agent, psi, agent.HeadlessInput(Input(agent, prompt)), task, ct);
+        var output = await RunAsync(agent, psi, agent.HeadlessInput(Input(agent, prompt)), task, ct).ConfigureAwait(false);
         try { return Answer(agent, agent.HeadlessAnswer(output)); }
         catch (InvalidOperationException ex) { throw new InvalidOperationException($"{agent.Name} couldn't {task}: {ex.Message}"); }
     }
@@ -211,6 +211,48 @@ internal static class HeadlessAgent
     public static Task<string> RunCommandAsync(AgentProfile agent, string command, string dir, string task, CancellationToken ct) =>
         RunAsync(agent, StartInfo(agent, command, dir, task, SessionEnvironment.Build(), null), "", task, ct);
 
+    /// <summary>
+    /// <see cref="RunCommandAsync"/> for a caller that can't await, such as what a session's start asks on the app's
+    /// thread: the calling thread waits, at most <paramref name="timeout"/>, and nothing is awaited. (Waiting for
+    /// RunCommandAsync's task instead would hang a thread whose awaits come back to it, as the host's do.) The command
+    /// gets nothing on its standard input.
+    /// </summary>
+    public static string RunCommand(AgentProfile agent, string command, string dir, string task, TimeSpan timeout)
+    {
+        var psi = StartInfo(agent, command, dir, task, SessionEnvironment.Build(), null);
+        using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Could not start {agent.Name}.");
+        try
+        {
+            process.StandardInput.Close();
+            // Read on threads of their own: the command can't fill one pipe while the other is read, and a pipe something
+            // it started keeps open can't hold this thread past the timeout.
+            string output = "", error = "";
+            Thread[] readers = [ReadAll(process.StandardOutput, text => output = text), ReadAll(process.StandardError, text => error = text)];
+            var watch = Stopwatch.StartNew();
+            TimeSpan Left() => timeout - watch.Elapsed is { Ticks: > 0 } left ? left : TimeSpan.Zero;
+            if (!process.WaitForExit(Left()) || !readers.All(r => r.Join(Left())))
+                throw new InvalidOperationException($"{agent.Name} didn't answer within {timeout.TotalSeconds:0} seconds.");
+            if (process.ExitCode != 0) throw Failed(agent, task, output, error);
+            return output;
+        }
+        finally
+        {
+            Kill(process);
+        }
+    }
+
+    /// <summary>Reads all of <paramref name="from"/> on a thread of its own, which ends once the pipe does.</summary>
+    private static Thread ReadAll(StreamReader from, Action<string> done)
+    {
+        var thread = new Thread(() =>
+        {
+            try { done(from.ReadToEnd()); }
+            catch (Exception) { }   // the pipe closed under it (the run timed out): nothing to say, and nothing to end the app for
+        }) { IsBackground = true, Name = "LlamaTree command output" };
+        thread.Start();
+        return thread;
+    }
+
     /// <summary>How a command of the agent's is started: in <paramref name="dir"/>, with nothing but <paramref name="env"/> and <paramref name="environment"/> around it.</summary>
     /// <param name="environment">Variables set on top of <paramref name="env"/>.</param>
     internal static ProcessStartInfo StartInfo(AgentProfile agent, string command, string dir, string task, IReadOnlyDictionary<string, string> env,
@@ -260,16 +302,12 @@ internal static class HeadlessAgent
         {
             var stdout = process.StandardOutput.ReadToEndAsync(timer.Token);
             var stderr = process.StandardError.ReadToEndAsync(timer.Token);
-            await process.StandardInput.WriteAsync(input.AsMemory(), timer.Token);
+            await process.StandardInput.WriteAsync(input.AsMemory(), timer.Token).ConfigureAwait(false);
             process.StandardInput.Close();
-            var output = await stdout;
-            var error = await stderr;
-            await process.WaitForExitAsync(timer.Token);
-            if (process.ExitCode != 0)
-            {
-                var why = (error.Trim().Length > 0 ? error : output).Trim();
-                throw new InvalidOperationException($"{agent.Name} couldn't {task}: " + (why.Length > 400 ? why[..400] + "…" : why));
-            }
+            var output = await stdout.ConfigureAwait(false);
+            var error = await stderr.ConfigureAwait(false);
+            await process.WaitForExitAsync(timer.Token).ConfigureAwait(false);
+            if (process.ExitCode != 0) throw Failed(agent, task, output, error);
             return output;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -278,9 +316,22 @@ internal static class HeadlessAgent
         }
         finally
         {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            Kill(process);
         }
+    }
+
+    /// <summary>The error for a command that ended with a failure: what it wrote, shortened.</summary>
+    private static InvalidOperationException Failed(AgentProfile agent, string task, string output, string error)
+    {
+        var why = (error.Trim().Length > 0 ? error : output).Trim();
+        return new InvalidOperationException($"{agent.Name} couldn't {task}: " + (why.Length > 400 ? why[..400] + "…" : why));
+    }
+
+    /// <summary>Ends the command, and anything it started, if it's still running.</summary>
+    private static void Kill(Process process)
+    {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
     }
 
     /// <summary>CommandLineResolver gives a whole command line; the program is its first (possibly quoted) token.</summary>

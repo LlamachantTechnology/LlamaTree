@@ -397,7 +397,7 @@ internal static class ReviewService
     internal static async Task<(int Line, bool Changed)> MapLineAsync(string dir, string from, string to, string path, int line)
     {
         if (!Sha.IsMatch(from)) return (line, false);
-        var r = await GitService.RunAsync(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "--end-of-options", from, to, "--", path],
+        var r = await GitService.RunAsync(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", GitService.PlainSubmoduleDiff, "--end-of-options", from, to, "--", path],
             maxOutputBytes: 8 << 20);
         if (!r.Ok) return (line, false);
         var hunks = Hunk.Matches(r.Text);

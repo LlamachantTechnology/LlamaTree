@@ -552,13 +552,13 @@ svg.ic { width: 16px; height: 16px; flex: none; display: block; }
 
 /* A tab shown beside the terminal (or below it): --split is the terminal's share, and a divider sits between them. */
 #docArea.split-right #termPane { right: auto; width: var(--split); }
-#docArea.split-right :is(#diffDoc, #convDoc, #pluginDoc) { left: calc(var(--split) + 5px); }
+#docArea.split-right :is(#diffDoc, #convDoc, #pluginDoc, #reviewDoc, #permsDoc, #galleryDoc) { left: calc(var(--split) + 5px); }
 #docArea.split-bottom #termPane { bottom: auto; height: var(--split); }
-#docArea.split-bottom :is(#diffDoc, #convDoc, #pluginDoc) { top: calc(var(--split) + 5px); }
+#docArea.split-bottom :is(#diffDoc, #convDoc, #pluginDoc, #reviewDoc, #permsDoc, #galleryDoc) { top: calc(var(--split) + 5px); }
 #docArea.split-left #termPane { left: auto; width: var(--split); }
-#docArea.split-left :is(#diffDoc, #convDoc, #pluginDoc) { right: calc(var(--split) + 5px); }
+#docArea.split-left :is(#diffDoc, #convDoc, #pluginDoc, #reviewDoc, #permsDoc, #galleryDoc) { right: calc(var(--split) + 5px); }
 #docArea.split-top #termPane { top: auto; height: var(--split); }
-#docArea.split-top :is(#diffDoc, #convDoc, #pluginDoc) { bottom: calc(var(--split) + 5px); }
+#docArea.split-top :is(#diffDoc, #convDoc, #pluginDoc, #reviewDoc, #permsDoc, #galleryDoc) { bottom: calc(var(--split) + 5px); }
 #docSplitter { display: none; position: absolute; z-index: 21; background: var(--chrome); }
 #docArea.split-right #docSplitter { display: block; top: 0; bottom: 0; left: var(--split); width: 5px; cursor: col-resize; border-left: 1px solid var(--border-soft); }
 #docArea.split-bottom #docSplitter { display: block; left: 0; right: 0; top: var(--split); height: 5px; cursor: row-resize; border-top: 1px solid var(--border-soft); }

@@ -393,6 +393,10 @@ internal static partial class ConversationReader
         return false;
     }
 
+    /// <summary>The whole number in the field <paramref name="name"/> of <paramref name="e"/>; null when either isn't what's expected.</summary>
+    internal static long? Long(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : null;
+
     /// <summary>The date written as a string in the field <paramref name="name"/>; null when it's missing, of another type or not a date.</summary>
     internal static DateTime? Time(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && v.TryGetDateTime(out var t) ? t : null;

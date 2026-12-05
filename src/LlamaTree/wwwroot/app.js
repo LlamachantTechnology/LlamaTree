@@ -295,7 +295,7 @@ host.addEventListener('message', (e) => {
     case 'files.opened': toast(`Opened a read-only copy of ${m.name} from ${m.server}. Changes to it aren’t saved on the server: edit the file there, through the session.`); break;
     case 'files.browse': browseServerFolder(m.path, m.select, m.server); break;
     case 'fileProblem': toast(m.text, true, 20000); break;   // a damaged file of the app's, set aside (JsonFile)
-    case 'exited': onExited(m.id, m.code); break;
+    case 'exited': onExited(m.id, m.code, m.lent); break;
     case 'git.status': onGitStatus(m); break;
     case 'panels': onPanels(m); break;
     case 'typePrompt': typePrompt(m.id, m.text); break;
@@ -2303,7 +2303,7 @@ function onReplay(id, data) {
   s.term.write(data, () => { s.act.drawnAt = performance.now(); s.replaying = false; });
 }
 
-function onExited(id, code) {
+function onExited(id, code, lent) {
   const s = state.byId.get(id);
   if (!s) return;
   s.running = false;
@@ -2317,10 +2317,17 @@ function onExited(id, code) {
   renderSessionTabs();
   // Quit on its own (/exit, or exit in a shell): code 0, where LlamaTree stopping it says null and a crash another code.
   // Not ended with Ctrl+C or Ctrl+D just now: that leaves it at the prompt to start again (with Enter).
-  const interrupted = s.interruptedAt != null && performance.now() - s.interruptedAt < INTERRUPT_KEEPS_MS;
+  const now = performance.now();
+  const interrupted = s.interruptedAt != null && now - s.interruptedAt < INTERRUPT_KEEPS_MS;
   s.interruptedAt = null;
-  if (code === 0 && !interrupted && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
+  // Only a quit you made: Enter at the keyboard just before (/exit, exit), not one another session's agent caused by
+  // sending it a prompt. Never one lent to another session (lent): close_session promises that tab is never removed.
+  const yours = s.enterKeyAt != null && now - s.enterKeyAt < QUIT_BY_YOU_MS;
+  if (code === 0 && yours && !lent && !interrupted && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
 }
+
+/** How soon after your Enter a quit counts as yours (see onExited): /exit or exit ends it within a second or two. */
+const QUIT_BY_YOU_MS = 30000;
 
 /** How long after Ctrl+C or Ctrl+D a session that ends stays open: Claude quits on the second within a few seconds. */
 const INTERRUPT_KEEPS_MS = 5000;
@@ -2939,8 +2946,8 @@ function surfaceSize() {
 // state.expandedId the one with the keyboard; the Git panel, the tabs and the rail follow it, as they follow a session
 // open on its own. One open session is simply the case with one pane.
 
-/** A pane's narrowest width: MIN_PANE_COLS of the terminal's text, plus its rail and border. */
-const paneMinWidth = () => Math.ceil(MIN_PANE_COLS * paneFontSize() * 0.6) + RAIL_W + 12;
+/** A pane's narrowest width: MIN_PANE_COLS of the terminal's text (side by side's size, unless given), plus its rail and border. */
+const paneMinWidth = (fontSize = paneFontSize()) => Math.ceil(MIN_PANE_COLS * fontSize * 0.6) + RAIL_W + 12;
 
 /** Side by side's text size: its own (Ctrl+= there), else the one sessions open on their own have. */
 const paneFontSize = () => state.paneFontSize ?? state.fontSize;
@@ -3159,6 +3166,7 @@ const refit = debounce(() => {
 
 function layout(instant = false) {
   if (instant) document.body.classList.add('no-anim');
+  applySplit();   // the text size may have changed how narrow the terminal can go beside a tab
   const stage = $('#termPane').getBoundingClientRect();
   const W = stage.width, H = stage.height;
   const sz = surfaceSize();
@@ -3962,6 +3970,8 @@ function terminalKey(s, e) {
   }
   // Sending a prompt from further up goes back down to see the answer (typing there doesn't: see pinInput).
   if (e.type === 'keydown' && e.key === 'Enter' && !e.shiftKey && s.pin) s.term.scrollToBottom();
+  // Your own Enter, at the keyboard (a paste, or a notice LlamaTree types, isn't): see onExited.
+  if (e.type === 'keydown' && e.key === 'Enter' && !e.shiftKey) s.enterKeyAt = performance.now();
   if (handleShortcut(e)) { e.preventDefault(); e.stopPropagation(); return false; }
   // Shift+Enter inserts a newline in Claude Code's prompt (same as Alt+Enter). Cancel the keydown and swallow the
   // keypress as well: xterm turns an uncancelled Enter keypress into a second CR, which submits the prompt.
@@ -7618,14 +7628,16 @@ function branchPr(s, name) {
   return entry.data;
 }
 
-async function pushBranch(s, name) {
+/** In flight's Push: the branch goes to the remote under its own name (`to`: origin/feature, say), never into the branch it was started from. */
+async function pushBranch(s, name, to) {
   s.pushing ??= new Set();
   if (s.pushing.has(name)) return;
   s.pushing.add(name);
   renderGit();
   try {
     const out = (await request('git.pushBranch', { id: s.id, branch: name }))?.trim();
-    toast(out ? `Pushed ${name}.\n${out}` : `Pushed ${name}.`);
+    const done = to ? `Pushed ${name} to ${to}.` : `Pushed ${name}.`;
+    toast(out ? `${done}\n${out}` : done);
     s.branchPrs?.delete(name);   // a first push makes "Create pull request" the next step
   } catch (e) {
     toast(e.message, true);
@@ -7639,6 +7651,12 @@ async function pushBranch(s, name) {
 // ---- Delete branch
 // Any local branch can go, merged or not: the dialog says first what would be lost with it, and offers to delete its copy
 // on the remote too (the last choice is remembered). A branch that's only on the remote can be deleted there.
+
+/**
+ * Whether "Also delete origin/<branch>" starts ticked: the choice remembered from the last delete, but never for the base
+ * branch, nor when the remote copy is the base. Deleting origin/main takes it from everyone, so that is ticked by hand.
+ */
+const preTickRemoteDelete = (info, remembered) => !!remembered && !info.isBase && !info.remoteIsBase;
 
 /**
  * Asks, then deletes a branch: a local one by its name, or with remote set, a remote one by In flight's name for it
@@ -7661,6 +7679,8 @@ async function deleteBranch(s, name, remote = false) {
   const error = h('div', { class: 'form-error', hidden: true });
   const ok = h('button', { class: 'btn danger primary' }, remote ? 'Delete on remote' : 'Delete branch');
   let alsoRemote = null;
+  // The base branch's box is never ticked for you, and ticking it there isn't remembered for other branches either.
+  const remembers = !info.isBase && !info.remoteIsBase;
   const body = [];
   if (remote) {
     body.push(h('div', {}, `Delete ${info.branch} on ${info.remote}? It goes for everyone who uses ${info.remote}.`));
@@ -7670,7 +7690,8 @@ async function deleteBranch(s, name, remote = false) {
       : 'Every commit on it is on a branch you have here.'));
   } else {
     const base = info.baseBranch;
-    const copy = info.remote ? `${info.remote}/${info.remoteBranch}` : null;
+    // Its copy on the remote is a branch of its own name, never one it tracks under another (a fix tracking origin/develop).
+    const copy = info.remote && info.remoteBranch === name && info.remoteTip ? `${info.remote}/${info.remoteBranch}` : null;
     body.push(h('div', {}, `Delete the branch ${name}?`));
     if (info.isBase) {
       body.push(h('div', { class: 'form-error' }, `${name} is the base branch: In flight, Reviews and the graph compare every branch with it. Delete it only if you mean to stop using it.`));
@@ -7688,7 +7709,7 @@ async function deleteBranch(s, name, remote = false) {
       body.push(h('div', { class: 'dim' }, base && copy ? `It isn't merged into ${base}, but ${copy} has all its commits.` : 'Every commit on it is on another branch too.'));
     }
     if (copy) {
-      alsoRemote = h('input', { type: 'checkbox', checked: !!store.get('deleteRemoteBranch', false) });
+      alsoRemote = h('input', { type: 'checkbox', checked: preTickRemoteDelete(info, store.get('deleteRemoteBranch', false)) });
       // Deleting the copy that keeps the commits loses them after all.
       const keeps = !info.isBase && !info.merged && !info.lost;
       const note = h('div', { class: 'form-error', hidden: true }, `Then nothing keeps its commits that ${base} doesn't have.`);
@@ -7700,12 +7721,16 @@ async function deleteBranch(s, name, remote = false) {
   }
   body.push(error);
   ok.onclick = async () => {
-    if (alsoRemote) store.set('deleteRemoteBranch', alsoRemote.checked);
+    if (alsoRemote && remembers) store.set('deleteRemoteBranch', alsoRemote.checked);
     ok.disabled = true;
     ok.textContent = 'Deleting…';
     try {
-      const r = await request('git.deleteBranch', remote ? { id: s.id, branch: name, remote: true }
-        : { id: s.id, branch: name, deleteRemote: !!alsoRemote?.checked, tip: info.tip });
+      // With what the dialog showed: the host deletes on the remote only if that is still exactly what it would delete.
+      const r = await request('git.deleteBranch', remote ? { id: s.id, branch: name, remote: true,
+          remoteName: info.remote, remoteRef: 'refs/heads/' + info.branch, remoteTip: info.tip }
+        : alsoRemote?.checked ? { id: s.id, branch: name, deleteRemote: true, tip: info.tip,
+          remoteName: info.remote, remoteRef: 'refs/heads/' + info.remoteBranch, remoteTip: info.remoteTip }
+        : { id: s.id, branch: name, deleteRemote: false, tip: info.tip });
       closeModal();
       if (r.remoteError) toast(`${r.message}\n${r.remoteError}`, true);
       else toast(r.message);
@@ -7754,6 +7779,9 @@ function branchDeleted(s, localName, refs) {
   renderGit();
 }
 
+/** A local branch whose upstream has another name than its own: Push publishes it under its own name, and tracks that. */
+const tracksAnother = (b) => !b.remote && !!b.upstream && !!b.pushTo && b.upstream !== b.pushTo;
+
 /**
  * What a branch needs next: its group (attention, progress, stale, push, review, remote), what to say, and the one
  * action that moves it on.
@@ -7765,7 +7793,8 @@ function branchNext(s, r, b, base) {
   const days = b.date ? (Date.now() - Date.parse(b.date)) / 86_400_000 : 0;
   const goTo = (x) => ({ label: `Go to ${x.name}`, run: () => expand(x.id) });
   const show = { label: 'Show in graph', run: () => expandBranch(s, { ref: (b.remote ? 'refs/remotes/' : 'refs/heads/') + b.name, name: b.name }) };
-  const pushIt = { label: s.pushing?.has(b.name) ? 'Pushing…' : 'Push', run: () => pushBranch(s, b.name), busy: s.pushing?.has(b.name) };
+  const pushIt = { label: s.pushing?.has(b.name) ? 'Pushing…' : 'Push', run: () => pushBranch(s, b.name, b.pushTo), busy: s.pushing?.has(b.name),
+    title: b.pushTo ? `Push to ${b.pushTo}. Never forced` : 'Push. Never forced' };
 
   if (b.remote) return { group: 'remote', text: `Only on ${b.name.split('/')[0]}: nobody has it here`, action: show };
   if (asking) return { group: 'attention', tone: 'bad', text: `${asking.name} needs your answer`, action: goTo(asking) };
@@ -7779,6 +7808,8 @@ function branchNext(s, r, b, base) {
   }
   if (days > STALE_DAYS && !sessions.length) return { group: 'stale', text: `No commits for ${Math.floor(days)} days`, action: show };
   if (!b.upstream) return { group: 'push', text: `Not pushed: only on this computer`, action: pushIt };
+  // It tracks a branch of another name (started from origin/main, say): Push doesn't send it there.
+  if (tracksAnother(b)) return { group: 'push', text: `Not pushed: it tracks ${b.upstream}, and Push sends it to ${b.pushTo} instead`, action: pushIt };
   if (b.unpushed > 0) return { group: 'push', text: `${plural(b.unpushed, 'commit')} not pushed yet`, action: pushIt };
 
   // Ready for review: reviewing it here comes first, then its pull request once you've approved it.
@@ -7909,7 +7940,7 @@ function inFlightCard(s, r, b, base, next) {
   const clashes = r.overlaps.filter((o) => (o.a === b.name || o.b === b.name) && o.conflicts?.length).map((o) => (o.a === b.name ? o.b : o.a));
   const pr = !b.remote && b.upstream ? s.branchPrs?.get(b.name)?.data : null;
   const rv = reviewStatus(s, b);
-  const push = b.remote ? null : b.upstream ? (b.unpushed ? `${b.unpushed} to push` : 'pushed') : (b.ahead ? 'not pushed' : null);
+  const push = b.remote ? null : b.upstream && !tracksAnother(b) ? (b.unpushed ? `${b.unpushed} to push` : 'pushed') : (b.ahead ? 'not pushed' : null);
   const more = (e) => {
     e.stopPropagation();
     const rect = e.currentTarget.getBoundingClientRect();
@@ -7917,7 +7948,7 @@ function inFlightCard(s, r, b, base, next) {
       { label: 'Review', action: () => openReview(s, ref, b.name) },
       { label: 'Show in graph', action: () => expandBranch(s, { ref, name: b.name }) },
       ...sessions.map((x) => ({ label: `Go to ${x.name}`, action: () => expand(x.id) })),
-      !b.remote && (b.ahead > 0 || b.unpushed > 0) && { label: 'Push', action: () => pushBranch(s, b.name) },
+      !b.remote && (b.ahead > 0 || b.unpushed > 0) && { label: b.pushTo ? `Push to ${b.pushTo}` : 'Push', action: () => pushBranch(s, b.name, b.pushTo) },
       pr?.pr && { label: `Open pull request #${pr.pr.number}`, action: () => request('openUrl', { uri: pr.pr.url }) },
       pr && !pr.pr && { label: 'Create pull request', action: () => request('openUrl', { uri: pr.newUrl }) },
       '-',
@@ -7937,7 +7968,7 @@ function inFlightCard(s, r, b, base, next) {
     h('div', { class: 'if-line if-next' },
       h('span', { class: 'if-status' + (next.tone ? ' ' + next.tone : '') }, next.text),
       next.action && h('button', { class: 'btn if-action' + (next.group === 'push' || next.group === 'review' ? ' primary' : ''), disabled: !!next.action.busy,
-        onclick: next.action.run }, next.action.label),
+        title: next.action.title, onclick: next.action.run }, next.action.label),
       // Any branch with work of its own can be reviewed, whatever it needs next.
       b.ahead > 0 && !/^Review/.test(next.action?.label || '') && h('button', {
         class: 'btn if-action', title: 'Its changes file by file: tick them off, and comment for the agent working on it',
@@ -9326,6 +9357,22 @@ const shownDoc = () => activeTab() || sideTab();
 const canSplit = (t) => !!t && !isProjectTab(t);   // a Project view stands alone
 
 /**
+ * Gives the terminal its share of the area beside a tab: the one you set (docs.at), but never so little that it's
+ * narrower than a pane can be (MIN_PANE_COLS) or shorter than MIN_PANE_H. The agent wraps its replies at the terminal's
+ * width and the terminal can't wrap them again, so a terminal squeezed to a fifth of the area left a column of narrow
+ * text in its history when it widened. The tab keeps at least a fifth, unless the area is too small for both.
+ */
+function applySplit() {
+  const area = $('#docArea'), r = area.getBoundingClientRect();
+  const across = docs.dir === 'left' || docs.dir === 'right';
+  const size = across ? r.width : r.height;
+  const least = (across ? paneMinWidth(state.fontSize) : MIN_PANE_H) + 2 * PAD;
+  const share = size > 0 ? Math.max(docs.at, Math.min(0.8, least / size)) : docs.at;
+  area.style.setProperty('--split', share * 100 + '%');
+}
+new ResizeObserver(applySplit).observe($('#docArea'));
+
+/**
  * Diff and Conversation tabs belong to their session's project, and only the current session's project's tabs are
  * shown (the session the Git panel is on, which expanding a session also makes current). Others wait until you're back.
  */
@@ -9411,7 +9458,7 @@ function showDocs() {
   $('#termPane').classList.toggle('behind', !!tab && !split && !docs.paneOf);
   const area = $('#docArea');
   for (const dir in DOCK_SIDES) area.classList.toggle('split-' + dir, split && docs.dir === dir);
-  area.style.setProperty('--split', docs.at * 100 + '%');
+  applySplit();
   placePaneDoc();
   hideRailCard();
   renderDocTabs();
@@ -11676,7 +11723,7 @@ async function showRemoteAccessDialog() {
       if (st.addresses.length) parts.push(h('ul', { class: 'remote-access-list' }, st.addresses.map((a) =>
         h('li', {}, code(a.address), ` on ${a.network}`, a.tailscale ? ' (Tailscale: reachable from your other networks too)' : ''))));
       if (st.passwordSignIn) parts.push(h('p', { class: 'remote-access-warn' }, 'Password sign-in is on, so anyone who can reach this PC can try passwords. LlamaTree only needs keys. ',
-        h('button', { class: 'btn', disabled: !!busy, onclick: () => run('Turning off password sign-in…', 'remoteAccess.enable', { keysOnly: true, publicNetworks: false }) }, 'Turn off password sign-in')));
+        h('button', { class: 'btn', disabled: !!busy, onclick: () => run('Turning off password sign-in…', 'remoteAccess.passwordsOff', {}) }, 'Turn off password sign-in')));   // only that: the firewall rule stays on the networks it's on
       if (st.defaultShell) parts.push(h('p', { class: 'remote-access-warn' }, `OpenSSH Server runs commands in ${st.defaultShell} (its DefaultShell setting). LlamaTree needs cmd, its default: remove that setting for LlamaTree to connect.`));
     } else {
       parts.push(h('p', {}, 'Turning it on installs Windows’ own OpenSSH Server (from Windows Update; it can take a few minutes), starts it now and with Windows, and opens it in the firewall. Windows may ask for your permission once. Your sessions here keep running in your desktop session, and your other computers show them beside their own.'));
@@ -14751,7 +14798,7 @@ for (const type of ['pointerdown', 'focusin']) $('#termPane').addEventListener(t
   const sp = $('#docSplitter');
   const set = (at) => {
     docs.at = Math.max(0.2, Math.min(0.8, at));
-    $('#docArea').style.setProperty('--split', docs.at * 100 + '%');
+    applySplit();
   };
   sp.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
