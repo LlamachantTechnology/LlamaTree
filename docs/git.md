@@ -68,7 +68,8 @@ When a repository has settings like these, Git Changes asks above the file list:
 
 - **Trust** lets them apply again, in every worktree of that repository. LlamaTree remembers it.
 - **Not now** keeps them off. LlamaTree turns off the repository's filters for its own git calls (Git LFS files may then show as changed), and won't fetch, pull, push, commit, stage, undo, switch branches or add a worktree there. If you ask for one of those, the question shows again.
-- If the settings change (one is added, or a value or hook changes), you're asked again.
+- If the settings change (one is added, a value or hook changes, or a submodule's git folder is somewhere else), you're asked again.
+- A submodule LlamaTree couldn't read counts too: one whose git folder is outside the repository or behind a link, or a repository whose submodules couldn't be listed. The question names it.
 - To take trust back, open the ⋯ menu on the Git toolbar › *Stop Trusting This Repository's Settings*.
 
 Repositories without such settings, such as a plain clone, never ask.
