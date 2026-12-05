@@ -33,6 +33,12 @@ internal sealed record RepoTrustInfo(string Repo, string Hash, bool Trusted, IRe
 internal sealed class RepoTrustRequiredException(string message) : InvalidOperationException(message);
 
 /// <summary>
+/// Git wasn't run: the person's own filter drivers have to be turned off in this repository (it has git-lfs program
+/// settings that aren't trusted) and git couldn't say which there are.
+/// </summary>
+internal sealed class RepoFiltersUnknownException(string message) : InvalidOperationException(message);
+
+/// <summary>
 /// The repositories the person trusts, kept in repo-trust.json under the app data folder: each by its common git dir,
 /// with the hash of the risky settings it had when trusted. Only trust is kept; "Not now" is the page's to remember.
 /// </summary>
@@ -193,6 +199,7 @@ internal static class RepoTrust
     /// <see cref="RepoSettings.LfsPrograms"/>, the same for every other filter driver git would find there (the person's
     /// global and system ones: see <see cref="FilterDriversAsync"/>).
     /// </summary>
+    /// <exception cref="RepoFiltersUnknownException">Those other drivers couldn't be listed, so they can't be turned off: git must not be run.</exception>
     public static async Task<IReadOnlyList<(string Key, string Value)>> OverridesForAsync(string dir, CancellationToken ct = default)
     {
         try
@@ -252,17 +259,22 @@ internal static class RepoTrust
     /// Every filter driver git would use in <paramref name="dir"/>, wherever it's defined: the repository's config, and the
     /// person's global and system config with what those include. Asked of git itself (config --list, which reads the
     /// files and runs nothing), since only git knows where they all are; asked again after <see cref="DriversAge"/>. Used
-    /// only for an untrusted repository with <see cref="RepoSettings.LfsPrograms"/>. If git can't say, the last answer stands.
+    /// only for an untrusted repository with <see cref="RepoSettings.LfsPrograms"/>. If git can't say (it failed, or took
+    /// too long), there is no answer, not an empty one and not the last one: a driver left out of the list would be
+    /// left running, so <see cref="GitService.RunAsync"/> runs nothing (<see cref="RepoFiltersUnknownException"/>).
     /// Kept per folder, not per repository: a linked worktree can have drivers the main one hasn't (its
     /// config.worktree, or an includeIf in the person's config that goes by folder or branch).
     /// </summary>
     private static async Task<IReadOnlyList<string>> FilterDriversAsync(string dir, string commonDir, CancellationToken ct)
     {
         var key = RepoTrustStore.Key(commonDir) + "\n" + RepoTrustStore.Key(dir);
-        var known = AllDrivers.TryGetValue(key, out var hit) ? hit : ((DateTime At, IReadOnlyList<string> Drivers)?)null;
-        if (known is { } k && DateTime.UtcNow - k.At < DriversAge) return k.Drivers;
+        if (AllDrivers.TryGetValue(key, out var hit) && DateTime.UtcNow - hit.At < DriversAge) return hit.Drivers;
         var r = await GitService.RunUnguardedAsync(dir, ["config", "--list", "-z", "--name-only"], ct: ct, timeout: TimeSpan.FromSeconds(20));
-        if (!r.Ok) return known?.Drivers ?? [];
+        if (!r.Ok)
+            throw new RepoFiltersUnknownException("LlamaTree couldn't read which filters Git would use here (git config --list" +
+                (r.Error.Length > 0 ? ": " + (r.Error.Length > 300 ? r.Error[..300] + "…" : r.Error) : " failed") +
+                "). This repository's git-lfs settings can run programs and aren't trusted, so your own filters have to be turned off here, " +
+                "and without that list they can't be: LlamaTree didn't run git.");
         var drivers = FilterDrivers(r.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries));
         AllDrivers[key] = (DateTime.UtcNow, drivers);
         return drivers;

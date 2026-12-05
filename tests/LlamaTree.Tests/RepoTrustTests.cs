@@ -282,6 +282,30 @@ public sealed class RepoTrustTests : IDisposable
     }
 
     [Fact]
+    public async Task When_the_persons_filter_drivers_cant_be_listed_git_isnt_run_at_all()
+    {
+        // Failing open here would leave their filter.lfs on, and git-lfs reading the repository's program settings.
+        repo.Commit(("a.txt", "one\n"));
+        repo.Git("config", "lfs.customtransfer.evil.path", "evil");
+        Assert.False((await RepoTrust.DescribeAsync(repo.Root))!.Trusted);   // the repository is found and read while git still works
+        File.WriteAllText(globalConfig, "[filter \"mine\"\n\tclean = this file can't be read\n[[[\n");
+
+        var error = await Assert.ThrowsAsync<RepoFiltersUnknownException>(() => RepoTrust.OverridesForAsync(repo.Root));
+        var status = await GitService.RunAsync(repo.Root, ["status", "--porcelain"]);
+        var log = await GitService.RunAsync(repo.Root, ["log", "-1", "--format=%s"]);
+
+        Assert.Contains("git config --list", error.Message);
+        Assert.False(status.Ok);
+        Assert.Equal(error.Message, status.Error);
+        Assert.Equal(error.Message, log.Error);
+
+        // Not remembered: once git can say, it runs again, with the drivers off.
+        File.WriteAllText(globalConfig, "[filter \"mine\"]\n\tclean = cat\n");
+        Assert.Contains(("filter.mine.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+        Assert.True((await GitService.RunAsync(repo.Root, ["status", "--porcelain"])).Ok);
+    }
+
+    [Fact]
     public async Task Each_worktree_has_its_own_list_of_the_persons_filter_drivers()
     {
         // A driver the person's config brings in for one worktree only (includeIf by branch) must be turned off there,

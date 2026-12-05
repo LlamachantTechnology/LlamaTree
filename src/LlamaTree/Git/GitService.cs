@@ -122,12 +122,15 @@ internal static class GitService
     /// In a repository whose own settings can run programs and that the person hasn't trusted, git also gets
     /// <see cref="RepoTrust.OverridesForAsync"/>: its filter drivers turned off. A git too old to honour those
     /// (<see cref="MinimumVersion"/>) isn't run at all: the result is a failure that says why (<see cref="UnsupportedAsync"/>).
+    /// Nor is git run when the drivers to turn off couldn't be listed (<see cref="RepoFiltersUnknownException"/>).
     /// </remarks>
     public static async Task<GitResult> RunAsync(string dir, IEnumerable<string> args, string? stdin = null, CancellationToken ct = default,
         int? maxOutputBytes = null, IReadOnlyDictionary<string, string?>? environment = null, TimeSpan? timeout = null)
     {
         if (await UnsupportedAsync(ct) is { } why) return new GitResult(1, [], why);
-        var overrides = await RepoTrust.OverridesForAsync(dir, ct);
+        IReadOnlyList<(string Key, string Value)> overrides;
+        try { overrides = await RepoTrust.OverridesForAsync(dir, ct); }
+        catch (RepoFiltersUnknownException ex) { return new GitResult(1, [], ex.Message); }   // can't be turned off: not run
         return await RunUnguardedAsync(dir, args, stdin, ct, maxOutputBytes, WithOverrides(environment, overrides), timeout);
     }
 
