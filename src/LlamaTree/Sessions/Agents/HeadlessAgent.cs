@@ -6,41 +6,45 @@ namespace LlamaTree.Sessions;
 
 /// <summary>
 /// Runs an agent once, headless, with a prompt on its standard input and its answer on standard output
-/// (<see cref="AgentProfile.HeadlessCommand"/>: claude -p with no tools, or codex exec read-only). It runs with the
-/// user's own sign-in, in the same clean environment sessions get. The commit message suggester and the plugins' ask
-/// request use it. What it's sent isn't the person's own words (a diff, sessions' conversations, a plugin's
-/// question), so only an agent of <see cref="Writers"/> is run, whichever agent the session has, and the prompt
-/// reaches Claude Code with no "@" in it (<see cref="WithoutMentions"/>): it would read the file an @path names.
+/// (<see cref="AgentProfile.HeadlessCommand"/>: claude -p with no tools, codex exec read-only, agy -p, grok -p or opencode run).
+/// It runs with the user's own sign-in, in the same clean environment sessions get, in a folder of the app's own
+/// (<see cref="ScratchFolder"/>). The commit message suggester and the plugins' ask request use it. What it's sent isn't
+/// the person's own words (a diff, sessions' conversations, a plugin's question), so the prompt reaches Claude Code with
+/// no "@" in it (<see cref="WithoutMentions"/>): it would read the file an @path names.
 /// </summary>
 internal static class HeadlessAgent
 {
     public static readonly TimeSpan Timeout = TimeSpan.FromMinutes(2);
 
     /// <summary>
-    /// The agents that may be run headless, best first: those with no tools (<see cref="AgentProfile.HeadlessHasNoTools"/>:
-    /// Claude), then Codex, whose read-only sandbox can change nothing. Not the session's own agent, and never
-    /// Antigravity, Grok or OpenCode (<see cref="AgentProfile.HeadlessSavesConversation"/>): opencode run keeps its
-    /// tools, so text in a diff could have it run commands (security finding N-M1), and each of the three keeps what
-    /// it's sent as a conversation of its own.
+    /// The agents that can answer, best first: those with no tools (<see cref="AgentProfile.HeadlessHasNoTools"/>: Claude),
+    /// then those that save no conversation (Codex, read-only), then the rest (Antigravity, Grok, OpenCode), each group in
+    /// <see cref="Agents.All"/> order. Used when the session's own agent can't answer: the person's choice is that their
+    /// session's agent writes, and else whatever is installed. opencode run keeps its tools (security finding N-M1), so
+    /// it comes last.
     /// </summary>
-    internal static IReadOnlyList<AgentProfile> Writers { get; } = Agents.All.Where(a => a.HeadlessCommand != null && !a.HeadlessSavesConversation)
-        .OrderByDescending(a => a.HeadlessHasNoTools).ToList();
+    internal static IReadOnlyList<AgentProfile> Writers { get; } = Agents.All.Where(a => a.HeadlessCommand != null)
+        .OrderByDescending(a => a.HeadlessHasNoTools).ThenBy(a => a.HeadlessSavesConversation).ToList();
 
-    /// <summary>The first of <see cref="Writers"/> that's installed, or null when none is.</summary>
+    /// <summary>
+    /// The agent that answers for a session: its own when it can and is installed, else the first of <see cref="Writers"/>
+    /// that's installed; null when none is.
+    /// </summary>
     /// <param name="installed">Whether an agent's headless command can be run here.</param>
-    internal static AgentProfile? Writer(Func<AgentProfile, bool> installed) => Writers.FirstOrDefault(installed);
+    internal static AgentProfile? Writer(AgentProfile? agent, Func<AgentProfile, bool> installed) =>
+        agent?.HeadlessCommand != null && installed(agent) ? agent : Writers.FirstOrDefault(installed);
 
-    /// <summary>Who writes a suggested commit message, for the button's tooltip: the first installed, checked once a run.</summary>
+    /// <summary>Who writes for a session whose own agent can't: the first installed, checked once a run.</summary>
     public static string FallbackName => fallback.Value.Name;
-    private static readonly Lazy<AgentProfile> fallback = new(() => Writer(IsInstalled) ?? Writers[0]);
+    private static readonly Lazy<AgentProfile> fallback = new(() => Writer(null, IsInstalled) ?? Writers[0]);
 
     /// <summary>
     /// The folder every <see cref="RunAsync"/> run is in: the app's own, empty. Never a session's folder or a repository:
     /// the prompt carries all the agent needs (the diff, the conversations), and an agent run in a folder takes that
     /// folder's own settings as the person's. claude -p shows no trust question, so a repository's
     /// .claude/settings.json hooks would run there, and Codex would follow its AGENTS.md (review B2).
-    /// It's also where runs that save a conversation went while Antigravity, Grok and OpenCode still wrote commit
-    /// messages: a conversation had there is no session's (see <see cref="OpenCodeConversations"/>).
+    /// It's also why a run that saves a conversation (Antigravity, Grok, OpenCode) isn't taken by a session for its own:
+    /// a conversation had there is no session's (see <see cref="OpenCodeConversations"/>).
     /// </summary>
     internal static string ScratchFolder()
     {
@@ -68,7 +72,7 @@ internal static class HeadlessAgent
         catch (InvalidOperationException) { return true; }   // found, but can't be run safely: RunAsync says why
     }
 
-    /// <param name="agent">One of <see cref="Writers"/>; any other is refused before anything is started.</param>
+    /// <param name="agent">An agent with a <see cref="AgentProfile.HeadlessCommand"/>; any other is refused before anything is started.</param>
     /// <param name="task">What the agent was asked to do, for the error when it can't: "suggest a message", "answer".</param>
     /// <remarks>It runs in <see cref="ScratchFolder"/>, whatever the prompt is about: there is no folder to pass.</remarks>
     public static async Task<string> RunAsync(AgentProfile agent, string prompt, string task, CancellationToken ct)
@@ -81,14 +85,13 @@ internal static class HeadlessAgent
 
     /// <summary>
     /// How <see cref="RunAsync"/> starts <paramref name="agent"/>: its <see cref="AgentProfile.HeadlessCommand"/>, in
-    /// <see cref="ScratchFolder"/>, with <see cref="AgentProfile.HeadlessEnvironment"/>. An agent that isn't one of
-    /// <see cref="Writers"/> is refused.
+    /// <see cref="ScratchFolder"/>, with <see cref="AgentProfile.HeadlessEnvironment"/>. An agent with no headless command is refused.
     /// </summary>
     /// <param name="env">The environment sessions get (<see cref="SessionEnvironment.Build"/>); its PATH finds the program.</param>
     internal static ProcessStartInfo WriterStartInfo(AgentProfile agent, string task, IReadOnlyDictionary<string, string> env)
     {
-        if (!Writers.Contains(agent))
-            throw new InvalidOperationException($"{agent.Name} isn't used to {task}: run this way it would keep its tools.");
+        if (agent.HeadlessCommand == null)
+            throw new InvalidOperationException($"{agent.Name} can't {task}: it has no way to answer once.");
         return StartInfo(agent, agent.HeadlessCommand!, ScratchFolder(), task, env, agent.HeadlessEnvironment);
     }
 

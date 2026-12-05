@@ -97,15 +97,15 @@ internal abstract class AgentProfile
 
     /// <summary>
     /// A command that answers one prompt read from standard input (as <see cref="HeadlessInput"/> writes it) on standard
-    /// output (read with <see cref="HeadlessAnswer"/>), changing nothing, or null. Only the agents of
-    /// <see cref="HeadlessAgent.Writers"/> are run with it (Suggest writes commit messages that way).
+    /// output (read with <see cref="HeadlessAnswer"/>), changing nothing (Suggest writes commit messages with it), or null.
     /// </summary>
     public virtual string? HeadlessCommand => null;
 
     /// <summary>
     /// Whether <see cref="HeadlessCommand"/> keeps what it was asked as a conversation of the agent's own, there being no
-    /// switch to save nothing (agy, grok, opencode). Neither Suggest nor Ask runs such an agent (see
-    /// <see cref="HeadlessAgent.Writers"/>): it would keep the diff, or the sessions' conversations, in its own history.
+    /// switch to save nothing (agy, grok, opencode). Such a run goes in a folder of the app's own, as every run does
+    /// (<see cref="HeadlessAgent.ScratchFolder"/>), so no session takes it for its conversation; and it comes after the
+    /// agents that keep nothing in <see cref="HeadlessAgent.Writers"/>.
     /// </summary>
     public virtual bool HeadlessSavesConversation => false;
 
@@ -205,7 +205,7 @@ internal abstract class AgentProfile
     {
         id = Id, name = Name, programs = Programs, color = Color, choosesId = ChoosesConversationId, follows = Follows,
         ownConversation = Command.OwnConversationPattern, @continue = Command.ContinuePattern, showsConversation = ShowsConversation, asks = Asks,
-        compact = Conversations != null ? CompactCommand : null,
+        suggests = HeadlessCommand != null, compact = Conversations != null ? CompactCommand : null,
         renames = NamesConversations,
     };
 

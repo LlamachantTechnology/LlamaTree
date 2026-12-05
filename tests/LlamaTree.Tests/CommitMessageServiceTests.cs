@@ -148,52 +148,40 @@ public sealed class CommitMessageServiceTests : IDisposable
     public void The_resolved_command_line_splits_into_program_and_arguments(string line, string program, string arguments) =>
         Assert.Equal((program, arguments), Sessions.HeadlessAgent.SplitProgram(line));
 
-    // Security finding N-M1: the diff is text from the change, so no agent that keeps its tools reads it.
+    // The writer is the session's own agent, else whatever is installed, best first (Dave's call on security finding N-M1).
 
     [Theory]
-    [InlineData("claude codex agy grok opencode", "claude")]   // the one with no tools
-    [InlineData("codex agy grok opencode", "codex")]           // then Codex, read-only
-    [InlineData("codex", "codex")]
-    public void Claude_then_Codex_writes_the_message_whatever_the_sessions_agent(string installed, string writer)
+    [InlineData("opencode", "claude codex agy grok opencode", "opencode")]   // the session's own agent, when it can
+    [InlineData("grok", "claude grok", "grok")]
+    [InlineData("codex", "claude codex", "codex")]
+    [InlineData("opencode", "claude codex", "claude")]                       // not installed: the first that is
+    [InlineData("opencode", "codex agy", "codex")]
+    [InlineData("opencode", "agy grok", "agy")]
+    [InlineData(null, "grok opencode", "grok")]                              // a session with no agent
+    public void The_sessions_agent_writes_the_message_or_else_the_first_installed(string? session, string installed, string writer)
     {
         var here = installed.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
-        Assert.Equal(writer, CommitMessageService.Writer(a => here.Contains(a.Id)).Id);
-    }
-
-    [Theory]
-    [InlineData("agy grok opencode")]
-    [InlineData("opencode")]
-    [InlineData("")]
-    public void Without_Claude_or_Codex_no_other_agent_writes_it(string installed)
-    {
-        var here = installed.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
-        var error = Assert.Throws<InvalidOperationException>(() => CommitMessageService.Writer(a => here.Contains(a.Id)));
-        Assert.Contains("Claude", error.Message);
-        Assert.Contains("Codex", error.Message);
-        Assert.Contains("tools", error.Message);
+        var agent = session == null ? null : Sessions.Agents.For(session);
+        Assert.Equal(writer, CommitMessageService.Writer(agent, a => here.Contains(a.Id)).Id);
     }
 
     [Fact]
-    public void Writers_are_the_tool_less_agent_then_Codex_and_none_that_keeps_its_tools()
+    public void With_no_agent_installed_Suggest_says_which_it_needs()
     {
-        Assert.Equal([Sessions.Agents.Claude, Sessions.Agents.Codex], Sessions.HeadlessAgent.Writers);
-        Assert.True(Sessions.Agents.Claude.HeadlessHasNoTools);
-        Assert.Contains("-s read-only", Sessions.Agents.Codex.HeadlessCommand);
-        Assert.DoesNotContain(Sessions.Agents.OpenCode, Sessions.HeadlessAgent.Writers);   // opencode run keeps its tools
-        Assert.DoesNotContain(Sessions.Agents.Antigravity, Sessions.HeadlessAgent.Writers);
-        Assert.DoesNotContain(Sessions.Agents.Grok, Sessions.HeadlessAgent.Writers);
+        var error = Assert.Throws<InvalidOperationException>(() => CommitMessageService.Writer(Sessions.Agents.Claude, _ => false));
+        Assert.Contains("Claude", error.Message);
+        Assert.Contains("OpenCode", error.Message);
     }
 
-    [Theory]
-    [InlineData("opencode")]
-    [InlineData("agy")]
-    [InlineData("grok")]
-    public async Task An_agent_that_isnt_a_writer_is_refused_before_anything_starts(string command)
+    [Fact]
+    public void Writers_are_best_first_no_tools_then_nothing_kept_then_the_rest()
     {
-        var agent = Sessions.Agents.For(command)!;
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            Sessions.HeadlessAgent.RunAsync(agent, "Write a git commit message", "suggest a message", CancellationToken.None));
-        Assert.Contains("keep its tools", error.Message);
+        Assert.Equal([Sessions.Agents.Claude, Sessions.Agents.Codex], Sessions.HeadlessAgent.Writers.Take(2));
+        Assert.True(Sessions.Agents.Claude.HeadlessHasNoTools);
+        Assert.Contains("-s read-only", Sessions.Agents.Codex.HeadlessCommand);
+        Assert.Equal(Sessions.Agents.OpenCode, Sessions.HeadlessAgent.Writers[^1]);   // opencode run keeps its tools: last
+        Assert.Contains(Sessions.Agents.Antigravity, Sessions.HeadlessAgent.Writers);
+        Assert.Contains(Sessions.Agents.Grok, Sessions.HeadlessAgent.Writers);
     }
 
     // Review B2: claude -p asks no trust question, so in a repository it would run that repository's
@@ -202,6 +190,9 @@ public sealed class CommitMessageServiceTests : IDisposable
     [Theory]
     [InlineData("claude")]
     [InlineData("codex")]
+    [InlineData("agy")]
+    [InlineData("grok")]
+    [InlineData("opencode")]
     public void The_writer_is_started_in_the_apps_own_folder_never_the_repository(string id)
     {
         var agent = Sessions.Agents.For(id)!;

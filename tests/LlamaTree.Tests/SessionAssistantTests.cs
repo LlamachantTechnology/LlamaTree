@@ -87,22 +87,22 @@ public sealed class SessionAssistantTests
     public void Claude_answers_when_installed_even_with_Codex_installed() =>
         Assert.Same(Agents.Claude, SessionAssistant.WriterFor(_ => true));
 
-    [Fact]
-    public void Without_a_tool_less_agent_asking_is_refused_whatever_else_is_installed()
+    [Theory]
+    [InlineData("codex agy grok opencode", "codex")]   // without Claude Code, whatever is installed answers, best first
+    [InlineData("grok opencode", "grok")]
+    [InlineData("opencode", "opencode")]
+    public void Without_Claude_the_first_other_agent_installed_answers(string installed, string writer)
     {
-        // H1, what was left: Codex read-only can still read any file, so it doesn't stand in for Claude.
-        var error = Assert.Throws<InvalidOperationException>(() => SessionAssistant.WriterFor(a => a != Agents.Claude));
-        Assert.Contains("Claude Code", error.Message);
-        Assert.Contains("no tools", error.Message);
-        Assert.Equal(error.Message, Assert.Throws<InvalidOperationException>(() => SessionAssistant.WriterFor(_ => false)).Message);
+        var here = installed.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+        Assert.Equal(writer, SessionAssistant.WriterFor(a => here.Contains(a.Id)).Id);
     }
 
     [Fact]
-    public void Only_tool_less_agents_answer()
+    public void With_no_agent_installed_asking_says_which_it_needs()
     {
-        Assert.Equal([Agents.Claude], SessionAssistant.Writers);
-        Assert.All(SessionAssistant.Writers, a => Assert.True(a.HeadlessHasNoTools));
-        Assert.False(Agents.Codex.HeadlessHasNoTools);   // codex exec -s read-only still reads files
+        var error = Assert.Throws<InvalidOperationException>(() => SessionAssistant.WriterFor(_ => false));
+        Assert.Contains("Claude", error.Message);
+        Assert.Contains("Codex", error.Message);
     }
 
     [Fact]

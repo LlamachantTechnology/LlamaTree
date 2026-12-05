@@ -9,9 +9,11 @@ namespace LlamaTree.Git;
 /// take: the staged changes, or everything when nothing is staged.
 /// <para>
 /// The diff and the new files' text are whatever is in the change (a pull request's file, a vendored README), so they
-/// can hold instructions meant for the agent. The writer is therefore the first installed of
-/// <see cref="HeadlessAgent.Writers"/> (Claude with no tools, then Codex read-only), whichever agent the session runs:
-/// never one that keeps its tools, as opencode run does (security finding N-M1).
+/// can hold instructions meant for the agent. The writer is the session's own agent, as the person chose, or the first
+/// installed of <see cref="HeadlessAgent.Writers"/> (Claude with no tools first). What limits a run: an empty folder of
+/// the app's own (no repository settings or hooks), no "@" for Claude Code to read a file by, and a message kept to
+/// <see cref="MaxMessageChars"/>. opencode run keeps its tools (security finding N-M1), so in an OpenCode session text in
+/// a change could have it run commands: read a change you didn't write before suggesting a message for it there.
 /// </para>
 /// </summary>
 internal static partial class CommitMessageService
@@ -20,10 +22,11 @@ internal static partial class CommitMessageService
     private const int MaxNewFileChars = 2_000;
 
     /// <param name="detail">"short" (one line), "standard" (a line, and brief points only when needed) or "detailed".</param>
-    public static async Task<string> SuggestAsync(string dir, string? detail = null, CancellationToken ct = default)
+    /// <param name="agent">The session's agent, which writes it if it can (see <see cref="Writer"/>).</param>
+    public static async Task<string> SuggestAsync(string dir, string? detail = null, AgentProfile? agent = null, CancellationToken ct = default)
     {
         detail = NormalizeDetail(detail);
-        var writer = Writer(HeadlessAgent.IsInstalled);
+        var writer = Writer(agent, HeadlessAgent.IsInstalled);
         var prompt = await BuildPromptAsync(dir, detail) ?? throw new InvalidOperationException("There are no changes to describe.");
         // Not run in the repository: the prompt has the diff, and there the writer would take the repository's own
         // agent settings (.claude/settings.json hooks, AGENTS.md) as the person's.
@@ -31,19 +34,19 @@ internal static partial class CommitMessageService
         return message.Length > 0 ? message : throw new InvalidOperationException($"{writer.Name} didn't suggest a message. Try again.");
     }
 
-    /// <summary>Who writes the message, for every session: the first of <see cref="HeadlessAgent.Writers"/> that's installed.</summary>
+    /// <summary>Who writes the message for a session: its agent when it can and is installed, else the first installed of <see cref="HeadlessAgent.Writers"/>.</summary>
     /// <param name="installed">Whether an agent's headless command can be run here.</param>
-    internal static AgentProfile Writer(Func<AgentProfile, bool> installed) =>
-        HeadlessAgent.Writer(installed) ?? throw new InvalidOperationException(
-            $"Suggest needs {string.Join(" or ", HeadlessAgent.Writers.Select(a => $"{a.Name} ({a.Programs[0]})"))}, and neither was found on PATH. " +
-            "Other agents aren't used for it: they would run with their tools over the text of the change.");
+    internal static AgentProfile Writer(AgentProfile? agent, Func<AgentProfile, bool> installed) =>
+        HeadlessAgent.Writer(agent, installed) ?? throw new InvalidOperationException(
+            $"Suggest needs one of {string.Join(", ", HeadlessAgent.Writers.Select(a => $"{a.Name} ({a.Programs[0]})"))}, and none was found on PATH.");
 
     internal static string NormalizeDetail(string? detail) => detail is "short" or "detailed" ? detail : "standard";
 
     /// <summary>
     /// The longest message Suggest puts in the commit box. A detailed message is a few hundred characters; far more
-    /// isn't one. Codex, read-only, can still read files, and text in a diff can ask it to quote one in its answer:
-    /// the person reading the message before committing is what stops that, and a short message is one they can read.
+    /// isn't one. An agent that keeps its tools (Codex read-only, and the others) can still read files, and text in a
+    /// diff can ask it to quote one in its answer: the person reading the message before committing is what stops that,
+    /// and a short message is one they can read.
     /// </summary>
     internal const int MaxMessageChars = 2000;
 
