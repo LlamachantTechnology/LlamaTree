@@ -9,7 +9,8 @@ namespace LlamaTree.Panels;
 /// </summary>
 /// <param name="relay">Messages between sessions (list_sessions, send_message, read_messages), or null for none.</param>
 /// <param name="control">Starting and driving other sessions (start_session and the rest), or null for none; needs <paramref name="relay"/>.</param>
-internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, Relay.SessionControl? control = null)
+/// <param name="teams">Teams and their hand-offs (team_run and the rest), offered to a session that leads one; needs <paramref name="control"/>.</param>
+internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, Relay.SessionControl? control = null, Teams.TeamRunner? teams = null)
 {
     public const string ServerName = "llamatree";
 
@@ -46,6 +47,9 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
 
     private bool HasControl => relay != null && control != null;
 
+    /// <summary>Whether <paramref name="session"/> leads a team, so gets the team tools.</summary>
+    private bool LeadsTeam(string session) => HasControl && teams?.IsLead(session) == true;
+
     /// <summary>The reply to <paramref name="message"/>, or null for a notification (which gets none).</summary>
     public JsonObject? Handle(string session, JsonElement message) => HandleAsync(session, message).GetAwaiter().GetResult();
 
@@ -71,13 +75,14 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                     ["protocolVersion"] = ProtocolVersions.Contains(asked) ? asked : ProtocolVersions[1],
                     ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = false } },
                     ["serverInfo"] = new JsonObject { ["name"] = ServerName, ["version"] = Updates.UpdateService.CurrentVersion.ToString() },
-                    ["instructions"] = relay == null ? Instructions : Instructions + RelayInstructions + (HasControl ? ControlInstructions : ""),
+                    ["instructions"] = relay == null ? Instructions : Instructions + RelayInstructions + (HasControl ? ControlInstructions : "") +
+                        (LeadsTeam(session) ? teams!.Store.Read(session, Teams.TeamPrompts.Note) : ""),
                 });
             }
             case "ping":
                 return Result(id, new JsonObject());
             case "tools/list":
-                return Result(id, new JsonObject { ["tools"] = JsonNode.Parse(relay == null ? ToolsJson : HasControl ? ToolsWithControlJson : ToolsWithRelayJson) });
+                return Result(id, new JsonObject { ["tools"] = JsonNode.Parse(relay == null ? ToolsJson : LeadsTeam(session) ? ToolsWithTeamJson : HasControl ? ToolsWithControlJson : ToolsWithRelayJson) });
             case "tools/call":
             {
                 if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
@@ -89,6 +94,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                         ? await WaitForReplyAsync(relay, session, args, cancel)
                         : HasControl && args.ValueKind == JsonValueKind.Object && await ControlAsync(session, name.GetString()!, args, cancel) is { } done
                         ? done
+                        : HasControl && teams != null && args.ValueKind == JsonValueKind.Object && await TeamAsync(session, name.GetString()!, args, cancel) is { } handed
+                        ? handed
                         : Call(session, name.GetString()!, args);
                     return Result(id, ToolResult(text, isError: false));
                 }
@@ -218,6 +225,47 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                 return c.Close(session, Target())
                     ? "Closed: the session is stopped and gone from LlamaTree. Its conversation is kept, and a worktree made for it is left for the person."
                     : "Stopped and given back, not removed: it was borrowed (not a session this one started), so it stays in LlamaTree as it was before, and is no longer this session's to drive.";
+            default:
+                return null;
+        }
+    }
+
+    // ---- a team's hand-offs (see Teams.TeamRunner)
+
+    /// <summary>A team tool's answer, or null when <paramref name="tool"/> isn't one.</summary>
+    private async Task<string?> TeamAsync(string session, string tool, JsonElement args, CancellationToken cancel)
+    {
+        var t = teams!;
+        string? Arg(string name) => args.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        bool Flag(string name, bool fallback) => args.TryGetProperty(name, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : fallback;
+        switch (tool)
+        {
+            case "team_status":
+                return t.Status(session);
+            case "team_run":
+            {
+                List<(string, string)>? assignments = null;
+                if (args.TryGetProperty("assignments", out var list) && list.ValueKind == JsonValueKind.Array)
+                    assignments = list.EnumerateArray().Where(a => a.ValueKind == JsonValueKind.Object).Select(a => (
+                        a.TryGetProperty("to", out var to) && to.ValueKind == JsonValueKind.String ? to.GetString()! : "",
+                        a.TryGetProperty("work", out var work) && work.ValueKind == JsonValueKind.String ? work.GetString()! : "")).ToList();
+                return await t.RunAsync(session, Arg("task"), Arg("notes"), assignments, Flag("again", false));
+            }
+            case "team_ask":
+            {
+                var to = args.TryGetProperty("to", out var who)
+                    ? who.ValueKind == JsonValueKind.Array ? who.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
+                    : who.ValueKind == JsonValueKind.String ? [who.GetString()!] : []
+                    : new List<string>();
+                return t.Ask(session, to, Arg("prompt"), Flag("include_changes", true));
+            }
+            case "team_wait":
+            {
+                var seconds = args.TryGetProperty("timeout_seconds", out var s) && s.ValueKind == JsonValueKind.Number ? s.GetDouble() : DefaultWaitSeconds;
+                return await t.WaitAsync(session, TimeSpan.FromSeconds(Math.Clamp(seconds, 0, Relay.SessionControl.MaxWait.TotalSeconds)), cancel);
+            }
+            case "team_retry":
+                return t.Retry(session, Arg("member"));
             default:
                 return null;
         }
@@ -502,6 +550,73 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
     private static readonly string ToolsWithRelayJson = ToolsJson[..ToolsJson.LastIndexOf(']')] + "," + RelayToolsJson + "]";
 
     private static readonly string ToolsWithControlJson = ToolsJson[..ToolsJson.LastIndexOf(']')] + "," + RelayToolsJson + "," + ControlToolsJson + "]";
+
+    private static readonly string ToolsWithTeamJson = ToolsWithControlJson[..ToolsWithControlJson.LastIndexOf(']')] + "," + TeamToolsJson + "]";
+
+    private const string TeamToolsJson = """
+          {
+            "name": "team_status",
+            "description": "This session leads a team of AI agents the person chose when opening it. Shows the team (each participant's name, role and state), how it collaborates and what that means for you step by step, the task it's on, and the results of the last step. Call it when you need to recall how the team works, or after this conversation was resumed.",
+            "inputSchema": { "type": "object", "properties": {} }
+          },
+          {
+            "name": "team_run",
+            "description": "Runs the next step of the team's workflow. LlamaTree decides who is asked what and in which order (by the workflow the person chose), starts each collaborator in a session of its own with its own AI, gives them the task and a snapshot of the current changes (uncommitted edits and new files included), and collects their answers. It returns at once: call team_wait for the results. team_status says when to call it for this team's workflow.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "task": { "type": "string", "description": "The person's task, in full, written to make sense on its own to an agent that hasn't seen this conversation. Give it when a task starts; leave it out to carry on with the same task (the recheck after fixes, or the next step of a sequence)." },
+                "notes": { "type": "string", "description": "Your own part, for the others: what you changed; for a recheck, what you fixed and what you disagree with and why; in a sequence, your step's output." },
+                "assignments": {
+                  "type": "array",
+                  "description": "For a team that works in parallel: each collaborator's piece.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "to": { "type": "string", "description": "The collaborator's name." },
+                      "work": { "type": "string", "description": "Its piece of the task, written to make sense on its own." }
+                    },
+                    "required": ["to", "work"]
+                  }
+                },
+                "again": { "type": "boolean", "description": "Only when the person asks for another review round after the one review and one recheck." }
+              }
+            }
+          },
+          {
+            "name": "team_ask",
+            "description": "Asks one or more collaborators something outside the workflow's own steps (a disputed finding to look into, a follow-up question, or a hand-off the person described in their own words). They're asked at the same time, each in its own session; call team_wait for the answers.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "to": { "type": "array", "items": { "type": "string" }, "description": "Collaborators' names (team_status lists them), or [\"all\"]." },
+                "prompt": { "type": "string", "description": "What to do or answer, written to make sense on its own." },
+                "include_changes": { "type": "boolean", "default": true, "description": "Give them a snapshot of the current changes to read." }
+              },
+              "required": ["to", "prompt"]
+            }
+          },
+          {
+            "name": "team_wait",
+            "description": "Waits for the team's step under way and returns each participant's result, attributed, with what to do next; or says who is still working when the time is up (then call it again). A participant that failed is named with its unfinished step and the reason.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "timeout_seconds": { "type": "number", "description": "How long to wait, up to 110 seconds. Default 50, which suits agents whose tool calls are cut off at 60 seconds." }
+              }
+            }
+          },
+          {
+            "name": "team_retry",
+            "description": "Runs the failed participants of the last step again (or only the one named), keeping the results the others already gave, then carries on with the rest of the step. Then call team_wait.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "member": { "type": "string", "description": "The collaborator to retry; leave it out for everyone who failed." }
+              }
+            }
+          }
+        """;
 
     private const string ControlToolsJson = """
           {

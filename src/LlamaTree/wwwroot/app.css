@@ -1984,6 +1984,23 @@ svg.sparkline circle { fill: var(--accent); }
 }
 .field textarea.first-prompt:focus { border-color: var(--focus); }
 
+/* New Session's collaborators (teamControls): the team's rows, and what will happen. */
+.team-body { display: flex; flex-direction: column; gap: 10px; padding: 10px; border: 1px solid var(--border); border-radius: 5px; background: var(--chrome-2); }
+.team-body[hidden] { display: none; }
+.team-list { display: flex; flex-direction: column; gap: 6px; }
+.team-body .inline > .btn { display: inline-flex; align-items: center; gap: 6px; }
+.team-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 26px; gap: 6px; align-items: center; }
+.team-row:has(.team-order) { grid-template-columns: 20px minmax(0, 1fr) minmax(0, 1fr) 26px 26px 26px; }
+.team-row > input { grid-column: 1 / -1; }
+.team-row > input[hidden] { display: none; }
+.team-order { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.team-lead { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border: 1px solid var(--border-soft); border-radius: 4px; min-width: 0; }
+.team-lead-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.team-tag { margin-left: auto; padding: 0 6px; border-radius: 8px; font-size: 11px; color: #fff; background: var(--accent-strong); }
+.team-preview { padding: 6px 8px; border-left: 3px solid var(--accent-strong); color: var(--text); }
+.team-question .seg-btn:disabled { opacity: .5; cursor: default; }
+.chip.team-mark { white-space: nowrap; }
+
 /* ---------------------------------------------------------------- notices */
 /* A suggestion under the title bar: quiet, one line, closed with the ×. Its colour is the accent unless the notice
    names another (data-color) or brings a #rrggbb of its own (--notice, set on the element); the text stays the

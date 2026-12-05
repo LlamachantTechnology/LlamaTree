@@ -25,7 +25,7 @@ public class SessionControlTests
         /// <summary>The saved conversations on this computer, by id.</summary>
         public readonly Dictionary<string, FoundConversation> Saved = [];
 
-        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null)
+        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null, string? command = null)
         {
             Within.Add(within);
             var p = List.First(s => s.Id == parent);
