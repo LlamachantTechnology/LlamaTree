@@ -257,7 +257,7 @@ internal sealed partial class AppHost
     /// <summary>Makes <paramref name="live"/> the session's conversation (dropping --continue, which it no longer needs).</summary>
     private bool AdoptConversation(TerminalSession s, string? live)
     {
-        if (!sessions.ContainsKey(s.Id) || live == null || live == s.Info.Conversation || !TerminalSession.CanTrackConversation(s.Info.Command)) return false;
+        if (!sessions.ContainsKey(s.Id) || live == null || live == s.Info.Conversation || !TerminalSession.IsConversationId(live) || !TerminalSession.CanTrackConversation(s.Info.Command)) return false;
         s.Info.Conversation = live;
         s.Info.Command = TerminalSession.StripContinue(s.Info.Command);
         return true;
@@ -355,6 +355,7 @@ internal sealed partial class AppHost
     private static void HoldToRestart(TerminalSession s, string within, string? prompt, string? by, bool borrowed)
     {
         if (s.IsRunning) throw new InvalidOperationException($"\"{s.Info.Name}\" is running, so it isn't started again.");
+        if (by != null && s.Info.LentToAnother(by)) throw new InvalidOperationException($"\"{s.Info.Name}\" is borrowed by another session already, so it isn't started again for this one.");
         if (s.Info.Conversation == null || !TerminalSession.CanTrackConversation(s.Info.Command))
             throw new InvalidOperationException($"\"{s.Info.Name}\" has no conversation of its own to reopen.");
         var confined = PathText.Confine(s.Info.Directory, within)
@@ -504,6 +505,7 @@ internal sealed partial class AppHost
                 await c.WhenSettledAsync(TimeSpan.FromSeconds(30));
                 if (c.IsOnline && !c.Supports(RestartHeld))
                     throw new ControlException($"LlamaTree on {c.Target} is too old to have a session's agent start a stopped session again. Update it first (the server's badge or its sessions' menu).");
+                if (x.Info.LentToAnother(parent)) throw new ControlException($"\"{x.Info.Name}\" is borrowed by another session already, so it isn't started again for this one.");
                 var borrowed = x.Info.Borrowed != null || x.Info.StartedBy != parent;
                 JsonElement held;
                 try { held = await c.RequestAsync(new { type = "adoptSession", id = x.Info.RemoteId, within, resumePrompt = prompt, borrowed }); }

@@ -127,6 +127,15 @@ internal sealed class SessionControl
 
     /// <summary>Sessions being started for each session, not yet in the host's list.</summary>
     private readonly Dictionary<string, int> starting = [];
+
+    /// <summary>The conversations being resumed right now (see <see cref="Reserve"/>), from the last check to the session being in the host's list.</summary>
+    private readonly HashSet<string> resuming = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The stopped sessions started again whose process isn't running yet (the page starts it), and when each was: not
+    /// started a second time meanwhile (see <see cref="StartingAgain"/>).
+    /// </summary>
+    private readonly Dictionary<string, DateTime> restarting = [];
     private readonly Dictionary<string, TaskCompletionSource> statusChanged = [];
     private readonly Dictionary<string, (SpawnRequest Request, TaskCompletionSource<bool> Answer)> asks = [];
     private readonly Dictionary<string, Queue<DateTime>> rate = [];
@@ -160,6 +169,7 @@ internal sealed class SessionControl
         TaskCompletionSource? tcs;
         lock (gate)
         {
+            if (state != Exited) restarting.Remove(id);   // the page says so only once its process is running
             if (status.TryGetValue(id, out var was) && was == state) return;
             status[id] = state;
             if (state == Working && prompted.TryGetValue(id, out var p)) prompted[id] = p with { SawWorking = true };
@@ -233,6 +243,9 @@ internal sealed class SessionControl
         var (folder, within) = branch != null ? ($"a new worktree on the branch {branch}", null)
             : held != null ? ResumeFolder(me, resume!, held.Directory, directory)   // where that session is
             : resume?.Folder is { } had ? ResumeFolder(me, resume, had, directory)
+            // Where it was had isn't known, so it can't be checked: any project's conversation could be read back by its id.
+            : resume != null ? throw new ControlException($"Conversation {resume.Id} doesn't say which folder it was had in, so it can't be checked to be one a session " +
+                "started from this one may use, and it isn't resumed from here. The person can resume it with \"Resume a different conversation…\".")
             : AllowedFolder(me, directory);
         CheckLimits(me);
 
@@ -258,17 +271,21 @@ internal sealed class SessionControl
             if (!await AskAsync(new SpawnRequest(Guid.NewGuid().ToString("N")[..12], from, name, folder, branch, prompt, resume?.Id, resume?.Title, held?.Id), cancel))
                 throw new ControlException("The person didn't allow it, so no session was started.");
         }
-        if (held != null)
+        // One at a time for a conversation, from the check below until its session is in the list: two resumes of it
+        // at once would both find it free, and both open it (or both take the stopped session that holds it).
+        var reserved = resume != null ? Reserve(me, resume) : null;
+        try
         {
-            // A while may have passed: still there, still stopped, still in that conversation.
-            var still = host.Sessions().FirstOrDefault(s => s.Id == held.Id);
-            if (still == null || still.Running || !string.Equals(still.Conversation, held.Conversation, StringComparison.OrdinalIgnoreCase))
-                throw new ControlException($"\"{held.Name}\" changed meanwhile (it was started, removed, or given another conversation), so it wasn't started. Try again.");
+            if (resume != null) CheckStillResumable(me, conversation!, resume, held);
+            me = Me(from);   // a while may have passed: still there, still within the limits
+            // Held from here until the new session is in the list, so two at once can't both pass the limits.
+            CheckLimits(me, hold: true);
         }
-
-        me = Me(from);   // a while may have passed: still there, still within the limits
-        // Held from here until the new session is in the list, so two at once can't both pass the limits.
-        CheckLimits(me, hold: true);
+        catch
+        {
+            Release(reserved);
+            throw;
+        }
         string? dir = null;
         try
         {
@@ -277,8 +294,12 @@ internal sealed class SessionControl
             string id;
             if (held != null) (id, dir) = (held.Id, await host.RestartAsync(from, held.Id, prompt, within));
             else id = await host.StartAsync(from, name, dir, prompt, within, resume?.Id);
+            // Started again, it isn't running until the page has started it, and nothing else about it need have changed
+            // (one this session started itself is as it was): marked, so a second start_session doesn't start it over the first.
+            var pending = held != null && host.Sessions().FirstOrDefault(s => s.Id == id) is { Running: false };
             lock (gate)
             {
+                if (pending) restarting[id] = now();
                 // Resumed without a prompt, it has nothing to work on: idle is done.
                 prompted[id] = (now(), prompt.Length == 0, FirstStartGrace);
                 if (held != null) status.Remove(id);   // what it was doing when it stopped says nothing now
@@ -298,8 +319,74 @@ internal sealed class SessionControl
         finally
         {
             lock (gate) if (--starting[from] == 0) starting.Remove(from);
+            Release(reserved);
         }
     }
+
+    /// <summary>
+    /// Takes the conversation for one start (see <see cref="resuming"/>), until <see cref="Release"/>; refused while
+    /// another start has it. Conversations are a computer's own, so the same id on another isn't the same one.
+    /// </summary>
+    private string Reserve(ControlSession me, FoundConversation resume)
+    {
+        var key = me.Server + "\n" + resume.Id;
+        lock (gate)
+        {
+            if (!resuming.Add(key))
+                throw new ControlException($"Conversation {resume.Id} is being resumed for another session right now, and two sessions can't be in one conversation. " +
+                    "See which session has it with list_sessions.");
+        }
+        return key;
+    }
+
+    private void Release(string? reserved)
+    {
+        if (reserved == null) return;
+        lock (gate) resuming.Remove(reserved);
+    }
+
+    /// <summary>
+    /// What <see cref="Resumable"/> found, checked again just before the start (a while may have passed, waiting for
+    /// your answer), with the conversation reserved: no session has opened it meanwhile, and the stopped session that
+    /// holds it is as it was: still there, stopped, in that conversation, and not started or borrowed by another since.
+    /// </summary>
+    private void CheckStillResumable(ControlSession me, string asked, FoundConversation resume, ControlSession? held)
+    {
+        var all = host.Sessions();
+        if (held == null)
+        {
+            bool Same(string? c) => c != null && (string.Equals(c, asked, StringComparison.OrdinalIgnoreCase) || string.Equals(c, resume.Id, StringComparison.OrdinalIgnoreCase));
+            if (all.FirstOrDefault(s => s.Server == me.Server && Same(s.Conversation)) is { } open)
+                throw new ControlException($"Conversation {resume.Id} was opened meanwhile, in \"{open.Name}\" (id {open.Id}), and two sessions can't be in one conversation, so no session was started.");
+            return;
+        }
+        var still = all.FirstOrDefault(s => s.Id == held.Id);
+        if (still == null || still.Running || !string.Equals(still.Conversation, held.Conversation, StringComparison.OrdinalIgnoreCase)
+            || still.StartedBy != held.StartedBy || still.Borrowed != held.Borrowed)
+            throw new ControlException($"\"{held.Name}\" changed meanwhile (it was started, removed, given another conversation, or taken by another session), so it wasn't started. Try again.");
+        if (still.Borrowed && still.StartedBy != me.Id)
+            throw new ControlException($"\"{held.Name}\" is borrowed by another session already, so it isn't this session's to start.");
+        if (StartingAgain(still)) throw BeingStarted(still);
+    }
+
+    /// <summary>
+    /// Whether the stopped session <paramref name="s"/> (as the host has it now) was started again and its process
+    /// isn't up yet. Until it is, or <see cref="FirstStartGrace"/> has passed (a start that failed), it isn't started
+    /// again: the second start would stop the first's process.
+    /// </summary>
+    private bool StartingAgain(ControlSession s)
+    {
+        lock (gate)
+        {
+            if (!restarting.TryGetValue(s.Id, out var at)) return false;
+            if (!s.Running && now() - at < FirstStartGrace) return true;
+            restarting.Remove(s.Id);
+            return false;
+        }
+    }
+
+    private static ControlException BeingStarted(ControlSession s) =>
+        new($"\"{s.Name}\" (id {s.Id}) is being started again right now, so it isn't started a second time. Wait for it with wait_for_session, or try again in a minute if it didn't start.");
 
     /// <summary>
     /// A prompt is typed into a terminal as text, so it may hold no control characters (Esc would break out of the
@@ -386,6 +473,7 @@ internal sealed class SessionControl
                     ? open.Borrowed ? "This session has it already, until it stops: drive it with send_prompt."
                     : "This session started it: drive it with send_prompt, or close_session it first to resume it in a new one."
                     : "Ask the person to carry on in that session, or message it with send_message."));
+        if (StartingAgain(open)) throw BeingStarted(open);
         var held = $"Conversation {id} is held by \"{open.Name}\" (id {open.Id}, stopped), ";
         if (open.StartedBy is { } by && by != me.Id && all.FirstOrDefault(s => s.Id == by) is { } owner)
             throw new ControlException(held + $"which \"{owner.Name}\" started and drives, so it isn't this session's to start. Ask the person to start it, or message \"{owner.Name}\" with send_message.");
@@ -583,6 +671,7 @@ internal sealed class SessionControl
         {
             status.Remove(id);
             prompted.Remove(id);
+            restarting.Remove(id);
             statusChanged.Remove(id, out var tcs);
             tcs?.TrySetResult();
         }

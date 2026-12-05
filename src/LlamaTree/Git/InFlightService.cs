@@ -48,7 +48,7 @@ internal static class InFlightService
     public const int MaxBranches = 30;
     public const int MaxFilesListed = 50;
     private const int MaxLanded = 30;
-    private const int Parallel = 4;
+    internal const int Parallel = 4;
 
     private sealed record Work(InFlightBranch Info, string Ref, HashSet<string> Committed, HashSet<string> Dirty)
     {
@@ -203,7 +203,8 @@ internal static class InFlightService
         return r.Ok ? r.Text.Trim() : null;
     }
 
-    private static async Task<T[]> Throttled<TIn, T>(IEnumerable<TIn> items, Func<TIn, Task<T>> work)
+    /// <summary>The work for each item, <see cref="Parallel"/> at a time (each starts a git process), in the items' order.</summary>
+    internal static async Task<T[]> Throttled<TIn, T>(IEnumerable<TIn> items, Func<TIn, Task<T>> work)
     {
         using var gate = new SemaphoreSlim(Parallel);
         return await Task.WhenAll(items.Select(async x =>

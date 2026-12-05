@@ -147,6 +147,202 @@ public sealed class JsonFileTests : IDisposable
     }
 
     [Fact]
+    public void A_relay_file_that_does_not_say_whether_agents_are_paused_pauses_them()
+    {
+        var relay = Path.Combine(folder, "relay.json");
+        File.WriteAllText(relay, """{ "rules": [] }""");
+        Assert.True(new RelayPolicy(relay).Paused);
+
+        File.WriteAllText(relay, """{ "paused": false, "rules": [] }""");
+        Assert.False(new RelayPolicy(relay).Paused);
+    }
+
+    /// <summary>L-A3: what a damaged file held isn't known, so nothing it might have refused is allowed.</summary>
+    [Fact]
+    public void A_damaged_control_file_denies_answering_and_closing_until_the_person_says()
+    {
+        var control = Path.Combine(folder, "control.json");
+        Assert.Equal(RelayDecision.Allow, new ControlPolicy(control).Decide(ControlAbility.Answer, "a", "p1").Decision);   // no file: as ever
+        File.WriteAllText(control, "{ damaged");
+
+        var policy = new ControlPolicy(control);
+
+        Assert.True(policy.Damaged);
+        Assert.Equal(RelayDecision.Deny, policy.Decide(ControlAbility.Answer, "a", "p1").Decision);
+        Assert.Equal(RelayDecision.Deny, policy.Decide(ControlAbility.Close, "a", "p1").Decision);
+        Assert.Equal(RelayDecision.Ask, policy.Decide(ControlAbility.Spawn, "a", "p1").Decision);
+        Assert.Single(SetAside(control));
+        Assert.Contains(JsonFile.TakeProblems(), p => p.Contains("control.json couldn't be read"));
+        // Still so after a restart, and yours to change.
+        var again = new ControlPolicy(control);
+        Assert.False(again.Damaged);
+        Assert.Equal(RelayDecision.Deny, again.Decide(ControlAbility.Close, "a", "p1").Decision);
+        again.Set(ControlAbility.Answer, ControlPolicy.Everyone, RelayDecision.Allow);
+        Assert.Equal(RelayDecision.Allow, new ControlPolicy(control).Decide(ControlAbility.Answer, "a", "p1").Decision);
+    }
+
+    [Fact]
+    public void A_damaged_relay_file_leaves_the_agents_paused_until_the_person_resumes_them()
+    {
+        var relay = Path.Combine(folder, "relay.json");
+        Assert.False(new RelayPolicy(relay).Paused);   // no file: as ever
+        File.WriteAllText(relay, "{ damaged");
+
+        Assert.True(new RelayPolicy(relay).Paused);
+        Assert.Single(SetAside(relay));
+        var again = new RelayPolicy(relay);   // still so after a restart
+        Assert.True(again.Paused);
+        Assert.Empty(again.Rules());
+        again.Paused = false;
+        Assert.False(new RelayPolicy(relay).Paused);
+    }
+
+    /// <summary>A file that parses but isn't one the store wrote (null, or an object without its rules) is as damaged as one that doesn't.</summary>
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{ "paused": false }""")]
+    public void A_permission_file_holding_null_or_an_empty_object_is_damaged_too(string text)
+    {
+        var control = Path.Combine(folder, "control.json");
+        File.WriteAllText(control, text);
+        var policy = new ControlPolicy(control);
+        Assert.True(policy.Damaged);
+        Assert.Equal(RelayDecision.Deny, policy.Decide(ControlAbility.Answer, "a", "p1").Decision);
+        Assert.Equal(RelayDecision.Deny, policy.Decide(ControlAbility.Close, "a", "p1").Decision);
+        Assert.Single(SetAside(control));
+        Assert.Equal(RelayDecision.Deny, new ControlPolicy(control).Decide(ControlAbility.Answer, "a", "p1").Decision);   // still so after a restart
+
+        var relay = Path.Combine(folder, "relay.json");
+        File.WriteAllText(relay, text);
+        Assert.True(new RelayPolicy(relay).Paused);
+        Assert.Single(SetAside(relay));
+        Assert.True(new RelayPolicy(relay).Paused);
+        JsonFile.TakeProblems();
+    }
+
+    [Fact]
+    public void Permission_files_with_no_rules_arent_damaged()
+    {
+        var control = Path.Combine(folder, "control.json");
+        File.WriteAllText(control, "[]");
+        var policy = new ControlPolicy(control);
+        Assert.False(policy.Damaged);
+        Assert.Equal(RelayDecision.Allow, policy.Decide(ControlAbility.Answer, "a", "p1").Decision);
+
+        var relay = Path.Combine(folder, "relay.json");
+        File.WriteAllText(relay, """{ "paused": false, "rules": [] }""");
+        Assert.False(new RelayPolicy(relay).Paused);
+        Assert.Empty(SetAside(control).Concat(SetAside(relay)));
+    }
+
+    /// <summary>
+    /// A file that's there but can't be read (locked by a sync client, say) may hold the person's rules: it isn't saved
+    /// over, and is read again before the next change.
+    /// </summary>
+    [Fact]
+    public void An_unreadable_relay_file_isnt_saved_over_and_is_read_again_before_a_change()
+    {
+        var relay = Path.Combine(folder, "relay.json");
+        var saved = new RelayPolicy(relay);
+        saved.Set("a", "b", RelayDecision.Allow);
+        saved.Set("a", "c", RelayDecision.Allow);
+        var text = File.ReadAllText(relay);
+
+        RelayPolicy policy;
+        using (new FileStream(relay, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            policy = new RelayPolicy(relay);
+            Assert.True(policy.Paused);   // what it holds isn't known
+            Assert.Empty(policy.Rules());
+            policy.Set("a", "c", RelayDecision.Deny);   // still locked: kept for now, not saved
+        }
+        Assert.Equal(text, File.ReadAllText(relay));
+        Assert.False(File.Exists(relay + ".tmp"));
+
+        policy.Paused = false;   // Resume, now that it can be read
+
+        Assert.Equal(RelayDecision.Allow, policy.Decide("a", "b", false).Decision);   // the rules it held, not none
+        Assert.Equal(RelayDecision.Deny, policy.Decide("a", "c", false).Decision);    // and what was changed meanwhile
+        var again = new RelayPolicy(relay);
+        Assert.False(again.Paused);
+        Assert.Equal(RelayDecision.Allow, again.Decide("a", "b", false).Decision);
+        Assert.Equal(RelayDecision.Deny, again.Decide("a", "c", false).Decision);
+        Assert.Empty(SetAside(relay));
+        JsonFile.TakeProblems();
+    }
+
+    [Fact]
+    public void An_unreadable_control_file_isnt_saved_over_and_is_read_again_before_a_change()
+    {
+        var control = Path.Combine(folder, "control.json");
+        new ControlPolicy(control).Set(ControlAbility.Spawn, "a", RelayDecision.Allow);
+        var text = File.ReadAllText(control);
+
+        ControlPolicy policy;
+        using (new FileStream(control, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            policy = new ControlPolicy(control);
+            Assert.True(policy.Damaged);
+            Assert.Equal(RelayDecision.Deny, policy.Decide(ControlAbility.Answer, "a", "p1").Decision);
+            policy.Set(ControlAbility.Close, "b", RelayDecision.Deny);   // still locked: kept for now, not saved
+            Assert.Equal(RelayDecision.Deny, policy.Decide(ControlAbility.Answer, "a", "p1").Decision);
+        }
+        Assert.Equal(text, File.ReadAllText(control));
+
+        policy.Set(ControlAbility.Spawn, "b", RelayDecision.Deny);   // readable by now
+
+        var again = new ControlPolicy(control);
+        Assert.False(again.Damaged);
+        Assert.Equal(RelayDecision.Allow, again.Decide(ControlAbility.Spawn, "a", null).Decision);   // the rule it held
+        Assert.Equal(RelayDecision.Deny, again.Decide(ControlAbility.Close, "b", null).Decision);    // what was changed meanwhile
+        Assert.Equal(RelayDecision.Deny, again.Decide(ControlAbility.Spawn, "b", null).Decision);
+        Assert.Equal(RelayDecision.Allow, again.Decide(ControlAbility.Answer, "a", "p1").Decision);  // as the file says: no rule
+        Assert.Equal(again.Rules(), policy.Rules());
+        Assert.Empty(SetAside(control));
+        JsonFile.TakeProblems();
+    }
+
+    /// <summary>Reviews are saved as sessions are: in one step, keeping the copy before, which a damaged file falls back to.</summary>
+    [Fact]
+    public void Reviews_keep_the_copy_before_and_a_damaged_file_falls_back_to_it()
+    {
+        var file = Path.Combine(folder, "reviews.json");
+        var store = new LlamaTree.Git.ReviewStore(file);
+        store.Update(folder, "feature", s => s.ReviewedTip = "one");
+        store.Update(folder, "feature", s => s.ReviewedTip = "two");
+
+        Assert.False(File.Exists(file + ".tmp"));
+        Assert.Equal("two", new LlamaTree.Git.ReviewStore(file).Get(folder, "feature").ReviewedTip);
+        File.WriteAllText(file, "{ damaged");
+        Assert.Equal("one", new LlamaTree.Git.ReviewStore(file).Get(folder, "feature").ReviewedTip);
+        Assert.Single(SetAside(file));
+    }
+
+    /// <summary>Trust and control rules are saved in one step too, with no older copy left to hold what was taken back.</summary>
+    [Fact]
+    public void Trust_and_control_rules_are_replaced_in_one_step_and_keep_no_older_copy()
+    {
+        var trust = Path.Combine(folder, "repo-trust.json");
+        var trusted = new LlamaTree.Git.RepoTrustStore(trust);
+        trusted.Trust(folder, "abc");
+        trusted.Revoke(folder);
+        Assert.False(new LlamaTree.Git.RepoTrustStore(trust).IsTrusted(folder, "abc"));
+
+        var control = Path.Combine(folder, "control.json");
+        var policy = new ControlPolicy(control);
+        policy.Set(ControlAbility.Spawn, "a", RelayDecision.Allow);
+        policy.Set(ControlAbility.Spawn, "a", RelayDecision.Deny);
+        Assert.Equal(RelayDecision.Deny, new ControlPolicy(control).Decide(ControlAbility.Spawn, "a", null).Decision);
+
+        foreach (var file in new[] { trust, control })
+        {
+            Assert.False(File.Exists(file + ".tmp"));
+            Assert.False(File.Exists(JsonFile.BackupPath(file)));
+        }
+    }
+
+    [Fact]
     public void A_corrupt_permission_file_is_set_aside_and_asks_again_rather_than_using_the_older_copy()
     {
         var file = Path.Combine(folder, "plugin-grants.json");

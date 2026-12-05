@@ -33,11 +33,18 @@ public class OpenCodeTests
     public void It_reopens_its_conversation_with_session_on_its_own_port()
     {
         var server = new AgentServer(43117, "pw");
-        Assert.Equal($"opencode --session {Id} --port 43117", Build("opencode -c", Plain with { Conversation = Id, Server = server }, saved: true));
-        Assert.Equal("opencode --port 43117", Build("opencode", Plain with { Conversation = Id, Server = server }));   // not saved: a new one
-        Assert.Equal("opencode --port 4096", Build("opencode --port 4096", Plain with { Server = server }));
+        Assert.Equal($"opencode --session {Id} --port 43117 --hostname 127.0.0.1", Build("opencode -c", Plain with { Conversation = Id, Server = server }, saved: true));
+        Assert.Equal("opencode --port 43117 --hostname 127.0.0.1", Build("opencode", Plain with { Conversation = Id, Server = server }));   // not saved: a new one
+        Assert.Equal("opencode --port 4096 --hostname 127.0.0.1", Build("opencode --port 4096", Plain with { Server = server }));
         Assert.Equal("opencode run hello", Build("opencode run hello", Plain with { Conversation = Id, Server = server }, saved: true));
     }
+
+    [Theory]
+    [InlineData("opencode --hostname 0.0.0.0", "opencode --hostname 0.0.0.0 --port 43117")]
+    [InlineData("opencode --hostname=localhost", "opencode --hostname=localhost --port 43117")]
+    [InlineData("opencode --mdns", "opencode --mdns --port 43117")]
+    public void Its_api_is_served_to_this_computer_unless_the_command_says_where(string command, string built) =>
+        Assert.Equal(built, Build(command, Plain with { Server = new AgentServer(43117, "pw") }));
 
     [Fact]
     public void A_command_that_opens_a_conversation_hands_it_to_the_session()

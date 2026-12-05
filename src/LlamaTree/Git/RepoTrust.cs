@@ -102,9 +102,8 @@ internal sealed class RepoTrustStore
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var temp = path + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(entries, Options));
-            File.Move(temp, path, true);
+            // Flushed to the disk, then swapped in. No older copy is kept: it could hold trust since taken back.
+            Platform.JsonFile.Write(path, JsonSerializer.Serialize(entries, Options), keepBackup: false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

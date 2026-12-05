@@ -212,4 +212,23 @@ public sealed class InFlightTests : IDisposable
         Assert.All(report.Overlaps, o => Assert.Null(o.Conflicts));
         Assert.NotEmpty(report.Overlaps);   // the overlaps themselves still show
     }
+
+    /// <summary>L-G3: a review's comments are placed with this too (up to 200 of them, a git diff each), not all at once.</summary>
+    [Fact]
+    public async Task Throttled_work_runs_a_few_at_a_time_and_keeps_its_order()
+    {
+        int running = 0, most = 0;
+        var gate = new Lock();
+
+        var results = await InFlightService.Throttled(Enumerable.Range(0, 200), async i =>
+        {
+            lock (gate) most = Math.Max(most, ++running);
+            await Task.Delay(i % 7 == 0 ? 3 : 1);
+            lock (gate) running--;
+            return i * 2;
+        });
+
+        Assert.Equal(Enumerable.Range(0, 200).Select(i => i * 2), results);
+        Assert.InRange(most, 1, InFlightService.Parallel);
+    }
 }
