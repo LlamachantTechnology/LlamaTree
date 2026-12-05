@@ -8,8 +8,9 @@ namespace LlamaTree.Sessions;
 /// Runs an agent once, headless, with a prompt on its standard input and its answer on standard output
 /// (<see cref="AgentProfile.HeadlessCommand"/>: claude -p with no tools, or codex exec read-only). It runs with the
 /// user's own sign-in, in the same clean environment sessions get. The commit message suggester and the plugins' ask
-/// request use it. What it's sent isn't the person's own words (a diff, sessions' conversations), so only an agent of
-/// <see cref="Writers"/> is run, whichever agent the session has.
+/// request use it. What it's sent isn't the person's own words (a diff, sessions' conversations, a plugin's
+/// question), so only an agent of <see cref="Writers"/> is run, whichever agent the session has, and the prompt
+/// reaches Claude Code with no "@" in it (<see cref="WithoutMentions"/>): it would read the file an @path names.
 /// </summary>
 internal static class HeadlessAgent
 {
@@ -70,13 +71,42 @@ internal static class HeadlessAgent
     {
         if (!Writers.Contains(agent))
             throw new InvalidOperationException($"{agent.Name} isn't used to {task}: run this way it would keep its tools.");
-        var output = await RunCommandAsync(agent, agent.HeadlessCommand!, dir, agent.HeadlessInput(prompt), task, ct);
-        try { return agent.HeadlessAnswer(output); }
+        var output = await RunCommandAsync(agent, agent.HeadlessCommand!, dir, agent.HeadlessInput(Input(agent, prompt)), task, ct, agent.HeadlessEnvironment);
+        try { return Answer(agent, agent.HeadlessAnswer(output)); }
         catch (InvalidOperationException ex) { throw new InvalidOperationException($"{agent.Name} couldn't {task}: {ex.Message}"); }
     }
 
+    /// <summary>The "@" the prompt is sent with, for an agent that reads @path: U+FF20, the full-width one.</summary>
+    internal const char MentionStandIn = '＠';
+
+    /// <summary>
+    /// The text with every "@" written as <see cref="MentionStandIn"/>, so nothing in it names a file for Claude Code to
+    /// read. With no tools at all, claude -p still replaces @path in its prompt with that file's text: a plugin's
+    /// question, a line of a conversation or of a diff could have ~/.ssh/id_ed25519 sent to the model and written into
+    /// the answer (security finding H1, review B1).
+    /// <para>
+    /// Every "@" goes, not only one before something that looks like a path. What counts as a mention is Claude Code's
+    /// to decide and has changed (in 2.1.337: at the start, or after white space or one of 。、？！, then a word or a
+    /// quoted path), but each form starts with this one character, and Claude Code doesn't take the full-width one for
+    /// it. A zero-width character after the "@" was the other choice: it works today only because the name it leaves
+    /// isn't a file's, and it would stay, unseen, in a commit message. The stand-in reads the same to the model
+    /// (an address, a decorator, a diff's "@@") and <see cref="WithMentions"/> puts "@" back in what it answers.
+    /// </para>
+    /// </summary>
+    internal static string WithoutMentions(string text) => text.Replace('@', MentionStandIn);
+
+    /// <summary>An answer to a prompt sent <see cref="WithoutMentions"/>, with "@" where the stand-in was copied from it.</summary>
+    internal static string WithMentions(string text) => text.Replace(MentionStandIn, '@');
+
+    /// <summary>The prompt as it's sent to <paramref name="agent"/>: all of it <see cref="WithoutMentions"/> for one that reads @path.</summary>
+    internal static string Input(AgentProfile agent, string prompt) => agent.HeadlessReadsMentions ? WithoutMentions(prompt) : prompt;
+
+    private static string Answer(AgentProfile agent, string answer) => agent.HeadlessReadsMentions ? WithMentions(answer) : answer;
+
     /// <summary>Runs another of the agent's own commands (such as "agy mcp list") the same way, with <paramref name="input"/> on its standard input.</summary>
-    public static async Task<string> RunCommandAsync(AgentProfile agent, string command, string dir, string input, string task, CancellationToken ct)
+    /// <param name="environment">Variables set on top of a session's environment.</param>
+    public static async Task<string> RunCommandAsync(AgentProfile agent, string command, string dir, string input, string task, CancellationToken ct,
+        IReadOnlyDictionary<string, string>? environment = null)
     {
         var env = SessionEnvironment.Build();
         var psi = new ProcessStartInfo
@@ -109,6 +139,8 @@ internal static class HeadlessAgent
         // The same clean environment sessions get, not this app's (which may have been started from a Claude session).
         psi.Environment.Clear();
         foreach (var (name, value) in env) psi.Environment[name] = value;
+        if (environment != null)
+            foreach (var (name, value) in environment) psi.Environment[name] = value;
 
         using var timer = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timer.CancelAfter(Timeout);

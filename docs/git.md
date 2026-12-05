@@ -33,6 +33,8 @@ It runs an agent headless with your own sign-in, sending it the diff, so it uses
 
 The diff is whatever is in the change, including files you didn't write (a pull request's file, a vendored README), and such text can hold instructions aimed at the agent. So the writer is never an agent that would run with its tools: Antigravity, Grok and OpenCode don't write commit messages, even in their own sessions. With neither Claude Code nor Codex installed, Suggest says so and writes nothing.
 
+No tools doesn't stop Claude Code reading a file itself: it replaces an `@path` in what it's asked with that file's text. So the diff goes to it with every `@` written as the full-width `＠`, which it doesn't take for a mention, and an `＠` in its answer comes back as `@`. Codex, read-only, can still read files: text in a change could have it quote one in the message it suggests, so read a suggested message before you commit it.
+
 ## Fetch, pull and push
 
 They sit on the Git panel's toolbar, next to the branch and its outgoing and incoming counts.

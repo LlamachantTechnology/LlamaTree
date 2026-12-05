@@ -116,10 +116,21 @@ internal abstract class AgentProfile
     public virtual string HeadlessAnswer(string output) => output;
 
     /// <summary>
-    /// Whether <see cref="HeadlessCommand"/> runs with no tools at all, so it sees only the prompt it's given and can't read
-    /// a file (claude -p --tools ""). A read-only sandbox isn't enough: codex exec -s read-only still reads any file.
+    /// Whether <see cref="HeadlessCommand"/> runs with no tools at all, so the model can't read a file or run anything
+    /// (claude -p --tools ""). A read-only sandbox isn't enough: codex exec -s read-only still reads any file. No tools
+    /// doesn't mean the program reads nothing itself: see <see cref="HeadlessReadsMentions"/>.
     /// </summary>
     public virtual bool HeadlessHasNoTools => false;
+
+    /// <summary>
+    /// Whether the agent's program itself puts a file's text into the prompt wherever the prompt says @path, tools or
+    /// no tools (Claude Code does). <see cref="HeadlessAgent.RunAsync"/> then sends no "@" at all
+    /// (<see cref="HeadlessAgent.WithoutMentions"/>).
+    /// </summary>
+    public virtual bool HeadlessReadsMentions => false;
+
+    /// <summary>Environment variables <see cref="HeadlessCommand"/> is run with, on top of a session's.</summary>
+    public virtual IReadOnlyDictionary<string, string> HeadlessEnvironment { get; } = new Dictionary<string, string>();
 
     // ---------------------------------------------------------------- the same for every agent
 

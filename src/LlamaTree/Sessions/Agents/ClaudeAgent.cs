@@ -41,6 +41,17 @@ internal sealed class ClaudeAgent(Func<string?, string?>? themeFile = null) : Ag
     public override bool HeadlessHasNoTools => true;
 
     /// <summary>
+    /// Even with no tools, claude -p reads the file named by an @path in the prompt and sends its text along (checked
+    /// with Claude Code 2.1.337: @path, @"a path", after a space or 。、？！, with / or \). So the prompt goes without
+    /// any "@" (<see cref="HeadlessAgent.WithoutMentions"/>), and Claude Code is told not to read mentions as well.
+    /// </summary>
+    public override bool HeadlessReadsMentions => true;
+
+    /// <summary>CLAUDE_CODE_DISABLE_FILE_MENTIONS: newer Claude Code (2.1.337 has it) then leaves an @path as text. Older ones ignore it.</summary>
+    public override IReadOnlyDictionary<string, string> HeadlessEnvironment { get; } =
+        new Dictionary<string, string> { ["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] = "1" };
+
+    /// <summary>
     /// Claude asks by putting a menu where its prompt box was: a permission prompt, a question (AskUserQuestion), a plan
     /// to approve, the folder trust check. Each has a picked numbered choice ("❯ 1. Yes") or an "Esc to cancel" hint.
     /// </summary>
