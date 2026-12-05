@@ -36,8 +36,10 @@ internal static class UpdateSwap
     /// started from there (see <see cref="MoveBack"/>).</item>
     /// </list>
     /// Something else turning up where the app was, between the two moves, counts as a move that failed: mv would put
-    /// the copy inside it and call that a success. It's looked for before each move and after it; an old copy that went
-    /// inside it is taken back out to where the log says it is.
+    /// the copy inside it and call that a success. It's looked for before each move, and after it by identity: the
+    /// folder at the app's place must be the one that was moved (the same inode, which a rename keeps). Not by name: a
+    /// Linux install holds a LlamaTree program of its own, named as its folder is. An old copy that went inside what
+    /// turned up is taken back out to where the log says it is; if it can't be, the log says where it is instead.
     /// <para>
     /// A hang-up or a request to end is ignored during the swap, so only a kill or the power going can stop it between
     /// the two moves; that leaves the old copy in the folder, as the last case does, and the log already says where:
@@ -57,6 +59,9 @@ internal static class UpdateSwap
             say() { { printf '%s update %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$log"; } 2>/dev/null; }
             running() { {{running}}; }
             vacant() { [ ! -e "$app" ] && [ ! -L "$app" ]; }
+            inode() { ls -di "$1" 2>/dev/null | { read -r n rest; echo "$n"; }; }
+            is() { n=$(inode "$1"); [ -n "$n" ] && [ "$n" = "$2" ]; }
+            was=
             unused() { rm -rf "$new"; rmdir "$kept" "$staging" 2>/dev/null; }
             i=0
             while running && [ $i -lt {{tries}} ]; do sleep 0.2; i=$((i+1)); done
@@ -69,19 +74,22 @@ internal static class UpdateSwap
                 if ! { mkdir -p "$kept" && mv "$app" "$old"; }; then
                     say "WARN $app couldn't be moved aside, so the update wasn't installed."
                     unused
-                elif vacant && mv "$new" "$app" && [ ! -e "$app"/{{q(newName)}} ]; then
+                elif vacant && was=$(inode "$new") && mv "$new" "$app" && is "$app" "$was"; then
                     rm -rf "$staging"
                     say "INFO The update is installed."
-                elif vacant && mv "$old" "$app" && [ ! -e "$app"/{{q(Path.GetFileName(app))}} ]; then
+                elif vacant && was=$(inode "$old") && mv "$old" "$app" && is "$app" "$was"; then
                     say "WARN The update couldn't be put in place, so the LlamaTree that was there was put back."
                     unused
                 else
                     vacant || say "WARN Something else turned up at $app during the update, so the swap was stopped."
                     # Put inside what turned up there: taken back out to where the log says it is, if it can be.
-                    if [ -e "$app"/{{q(Path.GetFileName(app))}} ] && [ ! -e "$old" ] && ! mv "$app"/{{q(Path.GetFileName(app))}} "$old"; then
-                        old="$app"/{{q(Path.GetFileName(app))}}
+                    inside="$app"/{{q(Path.GetFileName(app))}}
+                    if [ ! -e "$old" ] && is "$inside" "$was" && ! mv "$inside" "$old"; then
+                        say "ERROR The update couldn't be put in place, and the LlamaTree that was there went inside what turned up at $app. It is at $inside: move it back to $app yourself, once what's there has been moved away."
+                        old=$inside
+                    else
+                        say "ERROR The update couldn't be put in place, and the LlamaTree that was there couldn't be put back. It is kept at $old: move it back to $app, or open it where it is and it moves itself back."
                     fi
-                    say "ERROR The update couldn't be put in place, and the LlamaTree that was there couldn't be put back. It is kept at $old: move it back to $app, or open it where it is and it moves itself back."
                     app=$old
                 fi
             fi

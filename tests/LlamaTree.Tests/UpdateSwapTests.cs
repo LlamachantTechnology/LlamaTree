@@ -81,8 +81,8 @@ public abstract class UpdateSwapTests : IDisposable
         var script = Text(123);
         var delete = "rm -rf \"$staging\"";
         At(script, delete);
-        // In its place, and not inside something else that turned up there.
-        Assert.Contains($"elif vacant && mv \"$new\" \"$app\" && [ ! -e \"$app\"/'{NewName}' ]; then\n        {delete}\n", script);
+        // In its place, and not inside something else that turned up there: the folder there is the one moved.
+        Assert.Contains($"elif vacant && was=$(inode \"$new\") && mv \"$new\" \"$app\" && is \"$app\" \"$was\"; then\n        {delete}\n", script);
         // Everywhere else only the unused new copy goes, and folders only if they're empty.
         Assert.Contains("unused() { rm -rf \"$new\"; rmdir \"$kept\" \"$staging\" 2>/dev/null; }\n", script);
         Assert.DoesNotContain("rm -rf \"$old\"", script);
@@ -99,7 +99,8 @@ public abstract class UpdateSwapTests : IDisposable
         // Both moves to "$app" (the new copy in, the old one back) ask first, on the same line.
         var into = script.Split('\n').Where(l => System.Text.RegularExpressions.Regex.IsMatch(l, "mv \"\\$\\w+\" \"\\$app\"")).ToArray();
         Assert.Equal(2, into.Length);
-        Assert.All(into, l => Assert.Contains("elif vacant && mv \"$", l));
+        Assert.All(into, l => Assert.Contains("elif vacant && was=$(inode \"$", l));
+        Assert.All(into, l => Assert.EndsWith("&& is \"$app\" \"$was\"; then", l.Trim()));   // and the folder there is the one moved
         // GNU's mv -T would refuse an occupied destination, but macOS's mv doesn't have it.
         Assert.DoesNotContain("mv -", script);
     }
@@ -276,7 +277,8 @@ public abstract class UpdateSwapTests : IDisposable
         var inside = Path.Combine(App, Path.GetFileName(App));
         Assert.Equal("old", VersionOf(inside));
         Assert.DoesNotContain("was put back", Said);
-        Assert.Contains("It is kept at " + inside, Said);
+        Assert.Contains("It is at " + inside + ": move it back to " + App + " yourself", Said);
+        Assert.DoesNotContain("moves itself back", Said.Split('\n').Last(l => l.Length > 0));   // HomeOf doesn't know that place
         Assert.Equal(Started(inside), File.ReadAllText(Opened));
     }
 
