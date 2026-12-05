@@ -82,7 +82,7 @@ public abstract class UpdateSwapTests : IDisposable
         var delete = "rm -rf \"$staging\"";
         At(script, delete);
         // In its place, and not inside something else that turned up there: the folder there is the one moved.
-        Assert.Contains($"elif vacant && was=$(inode \"$new\") && mv \"$new\" \"$app\" && is \"$app\" \"$was\"; then\n        {delete}\n", script);
+        Assert.Contains($"elif vacant && was=$(inode \"$new\") && [ -n \"$was\" ] && mv \"$new\" \"$app\" && is \"$app\" \"$was\"; then\n        {delete}\n", script);
         // Everywhere else only the unused new copy goes, and folders only if they're empty.
         Assert.Contains("unused() { rm -rf \"$new\"; rmdir \"$kept\" \"$staging\" 2>/dev/null; }\n", script);
         Assert.DoesNotContain("rm -rf \"$old\"", script);
@@ -170,6 +170,8 @@ public abstract class UpdateSwapTests : IDisposable
             "if [ \"$n\" = \"$APPEARS_AFTER\" ]; then mkdir \"$1\"; fi\n" +
             "exit 0\n");
         Tool(Path.Combine(Bin, "open"), "printf '%s' \"$1\" > \"$OPENED\"\n");
+        // A stat that can't say what a folder is, when STAT_FAILS is set.
+        Tool(Path.Combine(Bin, "stat"), "[ -n \"$STAT_FAILS\" ] && exit 1\nexec /usr/bin/stat \"$@\"\n");
 
         var psi = new ProcessStartInfo("/bin/sh") { UseShellExecute = false, RedirectStandardError = true };
         psi.ArgumentList.Add("-c");
@@ -266,6 +268,19 @@ public abstract class UpdateSwapTests : IDisposable
         Assert.Equal("old", VersionOf(Kept));
         Assert.DoesNotContain("was put back", Said);
         Assert.Contains(" update WARN Something else turned up at " + App, Said);
+        Assert.Contains("It is kept at " + Kept, Said);
+        Assert.Equal(Started(Kept), File.ReadAllText(Opened));
+    }
+
+    [UnixFact]
+    public void A_folder_whose_identity_cant_be_read_isnt_moved_to_the_apps_place()
+    {
+        // Without its identity, a move into a folder that turned up couldn't be told from one in place: no move is made.
+        Swap(mv: ("STAT_FAILS", "1"));
+        Assert.Equal("1", File.ReadAllText(Moves).Trim());   // only the move aside
+        Assert.False(Directory.Exists(App));
+        Assert.Equal("old", VersionOf(Kept));
+        Assert.Equal("new", VersionOf(New));
         Assert.Contains("It is kept at " + Kept, Said);
         Assert.Equal(Started(Kept), File.ReadAllText(Opened));
     }

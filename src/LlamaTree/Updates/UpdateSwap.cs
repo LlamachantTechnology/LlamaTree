@@ -37,7 +37,8 @@ internal static class UpdateSwap
     /// </list>
     /// Something else turning up where the app was, between the two moves, counts as a move that failed: mv would put
     /// the copy inside it and call that a success. It's looked for before each move, and after it by identity: the
-    /// folder at the app's place must be the one that was moved (the same inode, which a rename keeps). Not by name: a
+    /// folder at the app's place must be the one that was moved (the same device and inode, which a rename keeps; a
+    /// folder whose identity can't be read counts as not the one, and is never moved). Not by name: a
     /// Linux install holds a LlamaTree program of its own, named as its folder is. An old copy that went inside what
     /// turned up is taken back out to where the log says it is; if it can't be, the log says where it is instead.
     /// <para>
@@ -59,7 +60,7 @@ internal static class UpdateSwap
             say() { { printf '%s update %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$log"; } 2>/dev/null; }
             running() { {{running}}; }
             vacant() { [ ! -e "$app" ] && [ ! -L "$app" ]; }
-            inode() { ls -di "$1" 2>/dev/null | { read -r n rest; echo "$n"; }; }
+            inode() { stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null; }
             is() { n=$(inode "$1"); [ -n "$n" ] && [ "$n" = "$2" ]; }
             was=
             unused() { rm -rf "$new"; rmdir "$kept" "$staging" 2>/dev/null; }
@@ -74,10 +75,10 @@ internal static class UpdateSwap
                 if ! { mkdir -p "$kept" && mv "$app" "$old"; }; then
                     say "WARN $app couldn't be moved aside, so the update wasn't installed."
                     unused
-                elif vacant && was=$(inode "$new") && mv "$new" "$app" && is "$app" "$was"; then
+                elif vacant && was=$(inode "$new") && [ -n "$was" ] && mv "$new" "$app" && is "$app" "$was"; then
                     rm -rf "$staging"
                     say "INFO The update is installed."
-                elif vacant && was=$(inode "$old") && mv "$old" "$app" && is "$app" "$was"; then
+                elif vacant && was=$(inode "$old") && [ -n "$was" ] && mv "$old" "$app" && is "$app" "$was"; then
                     say "WARN The update couldn't be put in place, so the LlamaTree that was there was put back."
                     unused
                 else
