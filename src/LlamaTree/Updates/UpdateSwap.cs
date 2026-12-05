@@ -36,7 +36,8 @@ internal static class UpdateSwap
     /// started from there (see <see cref="MoveBack"/>).</item>
     /// </list>
     /// Something else turning up where the app was, between the two moves, counts as a move that failed: mv would put
-    /// the copy inside it and call that a success. It's looked for before each move and, for the new copy, after it.
+    /// the copy inside it and call that a success. It's looked for before each move and after it; an old copy that went
+    /// inside it is taken back out to where the log says it is.
     /// <para>
     /// A hang-up or a request to end is ignored during the swap, so only a kill or the power going can stop it between
     /// the two moves; that leaves the old copy in the folder, as the last case does, and the log already says where:
@@ -71,11 +72,15 @@ internal static class UpdateSwap
                 elif vacant && mv "$new" "$app" && [ ! -e "$app"/{{q(newName)}} ]; then
                     rm -rf "$staging"
                     say "INFO The update is installed."
-                elif vacant && mv "$old" "$app"; then
+                elif vacant && mv "$old" "$app" && [ ! -e "$app"/{{q(Path.GetFileName(app))}} ]; then
                     say "WARN The update couldn't be put in place, so the LlamaTree that was there was put back."
                     unused
                 else
                     vacant || say "WARN Something else turned up at $app during the update, so the swap was stopped."
+                    # Put inside what turned up there: taken back out to where the log says it is, if it can be.
+                    if [ -e "$app"/{{q(Path.GetFileName(app))}} ] && [ ! -e "$old" ] && ! mv "$app"/{{q(Path.GetFileName(app))}} "$old"; then
+                        old="$app"/{{q(Path.GetFileName(app))}}
+                    fi
                     say "ERROR The update couldn't be put in place, and the LlamaTree that was there couldn't be put back. It is kept at $old: move it back to $app, or open it where it is and it moves itself back."
                     app=$old
                 fi

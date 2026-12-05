@@ -255,6 +255,32 @@ public abstract class UpdateSwapTests : IDisposable
     }
 
     [UnixFact]
+    public void An_old_copy_put_back_inside_something_that_turned_up_isnt_taken_for_restored()
+    {
+        // The new copy can't go in, and between the look and the move back something turns up: the move back succeeds,
+        // into it. The old copy is taken back out to where the log says it is.
+        Swap(mv: [("FAIL_MOVES", "2"), ("APPEARS_BEFORE", "3")]);
+        Assert.Equal("4", File.ReadAllText(Moves).Trim());
+        Assert.Empty(Directory.GetFileSystemEntries(App));
+        Assert.Equal("old", VersionOf(Kept));
+        Assert.DoesNotContain("was put back", Said);
+        Assert.Contains(" update WARN Something else turned up at " + App, Said);
+        Assert.Contains("It is kept at " + Kept, Said);
+        Assert.Equal(Started(Kept), File.ReadAllText(Opened));
+    }
+
+    [UnixFact]
+    public void An_old_copy_that_cant_be_taken_back_out_is_logged_where_it_is()
+    {
+        Swap(mv: [("FAIL_MOVES", "2 4"), ("APPEARS_BEFORE", "3")]);
+        var inside = Path.Combine(App, Path.GetFileName(App));
+        Assert.Equal("old", VersionOf(inside));
+        Assert.DoesNotContain("was put back", Said);
+        Assert.Contains("It is kept at " + inside, Said);
+        Assert.Equal(Started(inside), File.ReadAllText(Opened));
+    }
+
+    [UnixFact]
     public void A_swap_killed_between_its_moves_has_already_said_where_the_old_copy_is_and_it_moves_back()
     {
         Assert.NotEqual(0, Swap(mv: ("KILL_AT", "2")));
