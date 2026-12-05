@@ -164,8 +164,9 @@ internal abstract class AgentProfile
     public bool PanelsFromFile => Panels.NeedsConfigFile;
 
     /// <inheritdoc cref="IConversationStore.Live"/>
+    /// <remarks>The id is read from the agent's files, and goes on a command line later: only one that's a conversation id is taken.</remarks>
     public string? LiveConversation(TerminalSession session, int[] processIds, IReadOnlySet<string> others) =>
-        Conversations?.Live(session, processIds, others);
+        Conversations?.Live(session, processIds, others) is { } id && TerminalSession.IsConversationId(id) ? id : null;
 
     /// <inheritdoc cref="IConversationStore.List"/>
     public List<ConversationInfo> ListConversations(string? directory, int max) => Conversations?.List(directory, max) ?? [];

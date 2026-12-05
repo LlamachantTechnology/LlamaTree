@@ -238,7 +238,7 @@ internal sealed partial class AppHost
     /// <summary>Makes <paramref name="live"/> the session's conversation (dropping --continue, which it no longer needs).</summary>
     private bool AdoptConversation(TerminalSession s, string? live)
     {
-        if (!sessions.ContainsKey(s.Id) || live == null || live == s.Info.Conversation || !TerminalSession.CanTrackConversation(s.Info.Command)) return false;
+        if (!sessions.ContainsKey(s.Id) || live == null || live == s.Info.Conversation || !TerminalSession.IsConversationId(live) || !TerminalSession.CanTrackConversation(s.Info.Command)) return false;
         s.Info.Conversation = live;
         s.Info.Command = TerminalSession.StripContinue(s.Info.Command);
         return true;

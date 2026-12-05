@@ -222,17 +222,17 @@ public sealed class UpdateServiceTests
     }
 
     [Theory]
-    [InlineData("claude", "claude --resume abc-123")]
-    [InlineData("claude --model opus", "claude --model opus --resume abc-123")]
-    [InlineData("Claude.exe", "Claude.exe --resume abc-123")]
-    [InlineData("claude --continue", "claude --resume abc-123")]       // the exact conversation, not just the folder's latest
-    [InlineData("claude -c --model opus", "claude --model opus --resume abc-123")]
+    [InlineData("claude", "claude --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7")]
+    [InlineData("claude --model opus", "claude --model opus --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7")]
+    [InlineData("Claude.exe", "Claude.exe --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7")]
+    [InlineData("claude --continue", "claude --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7")]       // the exact conversation, not just the folder's latest
+    [InlineData("claude -c --model opus", "claude --model opus --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7")]
     [InlineData("claude --resume other", "claude --resume other")]     // already picks its conversation
     [InlineData("claude -p hello", "claude -p hello")]
     [InlineData("pwsh", "pwsh")]                                       // not Claude
     [InlineData("node fake.mjs", "node fake.mjs")]
     public void After_an_update_a_claude_session_resumes_its_conversation(string command, string expected) =>
-        Assert.Equal(expected, ClaudeAgent.PrepareCommand(command, "abc-123", () => true));
+        Assert.Equal(expected, ClaudeAgent.PrepareCommand(command, "7c9e6679-7425-40de-944b-e07fc1f90ae7", () => true));
 
     [Theory]
     [InlineData(null)]
@@ -267,7 +267,7 @@ public sealed class UpdateServiceTests
     [WindowsFact]
     public void A_theme_restart_resumes_the_conversation_and_sets_the_theme()
     {
-        Assert.Equal("claude --resume abc-123 --settings \"T.json\"", ClaudeAgent.PrepareCommand("claude --continue", "abc-123", () => true, "T.json"));
+        Assert.Equal("claude --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7 --settings \"T.json\"", ClaudeAgent.PrepareCommand("claude --continue", "7c9e6679-7425-40de-944b-e07fc1f90ae7", () => true, "T.json"));
         Assert.Null(ClaudeAgent.ThemeSettingsFile("solarized"));
         Assert.Null(ClaudeAgent.ThemeSettingsFile(null));
     }
