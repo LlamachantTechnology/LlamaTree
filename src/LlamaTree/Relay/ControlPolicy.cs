@@ -130,9 +130,8 @@ internal sealed class ControlPolicy
         try
         {
             Platform.PrivateFiles.CreateDirectory(Path.GetDirectoryName(path)!);
-            var temp = path + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(rules, Options));
-            File.Move(temp, path, true);
+            // Flushed to the disk, then swapped in. No older copy is kept: it could hold a rule since taken back.
+            JsonFile.Write(path, JsonSerializer.Serialize(rules, Options), keepBackup: false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

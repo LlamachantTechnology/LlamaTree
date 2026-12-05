@@ -186,6 +186,45 @@ public sealed class JsonFileTests : IDisposable
         Assert.False(new RelayPolicy(relay).Paused);
     }
 
+    /// <summary>Reviews are saved as sessions are: in one step, keeping the copy before, which a damaged file falls back to.</summary>
+    [Fact]
+    public void Reviews_keep_the_copy_before_and_a_damaged_file_falls_back_to_it()
+    {
+        var file = Path.Combine(folder, "reviews.json");
+        var store = new LlamaTree.Git.ReviewStore(file);
+        store.Update(folder, "feature", s => s.ReviewedTip = "one");
+        store.Update(folder, "feature", s => s.ReviewedTip = "two");
+
+        Assert.False(File.Exists(file + ".tmp"));
+        Assert.Equal("two", new LlamaTree.Git.ReviewStore(file).Get(folder, "feature").ReviewedTip);
+        File.WriteAllText(file, "{ damaged");
+        Assert.Equal("one", new LlamaTree.Git.ReviewStore(file).Get(folder, "feature").ReviewedTip);
+        Assert.Single(SetAside(file));
+    }
+
+    /// <summary>Trust and control rules are saved in one step too, with no older copy left to hold what was taken back.</summary>
+    [Fact]
+    public void Trust_and_control_rules_are_replaced_in_one_step_and_keep_no_older_copy()
+    {
+        var trust = Path.Combine(folder, "repo-trust.json");
+        var trusted = new LlamaTree.Git.RepoTrustStore(trust);
+        trusted.Trust(folder, "abc");
+        trusted.Revoke(folder);
+        Assert.False(new LlamaTree.Git.RepoTrustStore(trust).IsTrusted(folder, "abc"));
+
+        var control = Path.Combine(folder, "control.json");
+        var policy = new ControlPolicy(control);
+        policy.Set(ControlAbility.Spawn, "a", RelayDecision.Allow);
+        policy.Set(ControlAbility.Spawn, "a", RelayDecision.Deny);
+        Assert.Equal(RelayDecision.Deny, new ControlPolicy(control).Decide(ControlAbility.Spawn, "a", null).Decision);
+
+        foreach (var file in new[] { trust, control })
+        {
+            Assert.False(File.Exists(file + ".tmp"));
+            Assert.False(File.Exists(JsonFile.BackupPath(file)));
+        }
+    }
+
     [Fact]
     public void A_corrupt_permission_file_is_set_aside_and_asks_again_rather_than_using_the_older_copy()
     {

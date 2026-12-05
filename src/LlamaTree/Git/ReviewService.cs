@@ -121,20 +121,9 @@ internal sealed class ReviewStore
         Viewed = new(s.Viewed), Comments = [.. s.Comments],
     };
 
-    private static Dictionary<string, Dictionary<string, ReviewState>> Load(string? path)
-    {
-        try
-        {
-            if (path != null && File.Exists(path)
-                && JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, ReviewState>>>(File.ReadAllText(path), Options) is { } read)
-                return read;
-        }
-        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            // A damaged file starts the reviews over; nothing else depends on them.
-        }
-        return [];
-    }
+    /// <summary>A damaged file is set aside, and the copy saved before it used (see <see cref="Platform.JsonFile"/>); with neither, the reviews start over.</summary>
+    private static Dictionary<string, Dictionary<string, ReviewState>> Load(string? path) =>
+        path == null ? [] : Platform.JsonFile.Read<Dictionary<string, Dictionary<string, ReviewState>>>(path, Options) ?? [];
 
     private void Save()
     {
@@ -142,9 +131,7 @@ internal sealed class ReviewStore
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var tmp = path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(repos, Options));
-            File.Move(tmp, path, overwrite: true);
+            Platform.JsonFile.Write(path, JsonSerializer.Serialize(repos, Options));   // flushed to the disk, then swapped in
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
