@@ -159,7 +159,7 @@ internal static class InFlightService
     private static async Task<HashSet<string>> UncommittedAsync(string worktree)
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
-        var r = await GitService.RunAsync(worktree, ["status", "--porcelain", "-z", "--untracked-files=normal"], maxOutputBytes: 4 << 20);
+        var r = await GitService.RunAsync(worktree, ["status", "--porcelain", "-z", "--untracked-files=normal", GitService.IgnoreSubmoduleFiles], maxOutputBytes: 4 << 20);
         if (!r.Ok || r.Truncated) return set;
         var entries = r.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
         for (var k = 0; k < entries.Length; k++)

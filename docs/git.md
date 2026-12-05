@@ -10,6 +10,7 @@ The side panel shows the selected session's repository, laid out like Visual Stu
 - **Commit** what's staged, or everything when nothing is.
 - **Undo Changes**, as in Visual Studio (right-click a file or folder, or the ↶ on a section header): new files go to the Recycle Bin (the Trash on macOS and Linux). It refuses rather than guesses if the files changed after you confirmed, or if restoring would overwrite a file that now exists at a deleted or renamed file's old name.
 - Right-click a folder for **Open in File Explorer** (your file manager on macOS and Linux).
+- **A submodule** is listed when it's at a different commit from the one the repository records, so you can stage and commit that. Uncommitted files inside it aren't listed, here or in the change counts of the Project view and In flight: LlamaTree doesn't run git inside submodules by itself.
 
 ## Diffs
 
