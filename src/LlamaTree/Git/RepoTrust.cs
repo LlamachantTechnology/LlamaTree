@@ -15,7 +15,10 @@ internal sealed record RiskyKey(string Key, string? Value, string Where);
 
 /// <summary>What <see cref="RepoTrust"/> found in one repository (all its worktrees and submodules share it).</summary>
 /// <param name="CommonDir">The repository's common git dir; trust is kept under it.</param>
-/// <param name="Hash">Of <paramref name="Keys"/> and their values: trust holds only while this is unchanged.</param>
+/// <param name="Hash">
+/// Of <paramref name="Keys"/> and their values, and of the git dir each checked-out submodule's settings were read from:
+/// trust holds only while this is unchanged.
+/// </param>
 /// <param name="Overrides">Config given to every git call while the repository isn't trusted (see <see cref="RepoTrust.OverridesFor"/>).</param>
 internal sealed record RepoSettings(string CommonDir, IReadOnlyList<RiskyKey> Keys, string Hash, IReadOnlyList<(string Key, string Value)> Overrides)
 {
@@ -278,9 +281,16 @@ internal static class RepoTrust
     private const int MaxSubmoduleDepth = 4;
 
     /// <summary>What the last look through the work trees found (see <see cref="FindSubmodulesAsync"/>).</summary>
-    /// <param name="Watched">The index files and .git entries it came from: it stands while <paramref name="Stamp"/> still describes them.</param>
+    /// <param name="Watched">
+    /// What it came from: the index files, the .git entries, each git dir and the files that name another (a .git file,
+    /// gitdir, commondir, there or not). It stands while <paramref name="Stamp"/> still describes them.
+    /// </param>
     /// <param name="Unread">Submodules whose settings weren't read, reported like settings so the person is asked about them.</param>
-    private sealed record Submodules(string Stamp, List<string> Watched, List<(string File, string Where)> Configs, List<RiskyKey> Unread);
+    /// <param name="GitDirs">
+    /// Each submodule read, with its git dir and the one that holds its config. Part of the trust hash: a submodule
+    /// pointed at another git dir is asked about again, even if that one's settings read the same.
+    /// </param>
+    private sealed record Submodules(string Stamp, List<string> Watched, List<(string File, string Where)> Configs, List<RiskyKey> Unread, List<string> GitDirs);
 
     private static readonly ConcurrentDictionary<string, Submodules> SubmoduleScans = new(StringComparer.Ordinal);
 
@@ -302,6 +312,7 @@ internal static class RepoTrust
         var watched = new List<string>();
         var configs = new List<(string, string)>();
         var unread = new List<RiskyKey>();
+        var gitDirs = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var left = MaxSubmodules;
 
@@ -345,16 +356,31 @@ internal static class RepoTrust
                     if (Resolve(line[7..].Trim(), folder) is not { } named) continue;
                     real = named;
                 }
-                // A git dir that shares another's (a worktree of the submodule) keeps its config there.
-                var common = FirstLine(Path.Combine(real, "commondir")) is { Length: > 0 } shared ? Resolve(shared, real) : real;
-                bool Ours(string? gitDir) => gitDir != null && (IsInside(gitDir, top) || IsInside(gitDir, loc.CommonDir));
-                if (!Ours(real) || !Ours(common))
+                bool Ours(string gitDir) => IsInside(gitDir, top) || IsInside(gitDir, loc.CommonDir);
+                if (!Ours(real))
                 {
                     unread.Add(new RiskyKey("gitdir", real, where));
                     continue;
                 }
+                // A git dir that shares another's (a worktree of the submodule) keeps its config there. The file that says
+                // so is watched whether or not it's there yet: once it's written or changed, git reads another config.
+                var pointer = Path.Combine(real, "commondir");
+                watched.Add(pointer);
+                watched.Add(real);
+                var common = real;
+                if (FirstLine(pointer) is { Length: > 0 } shared)
+                {
+                    if (Resolve(shared, real) is not { } named || !Ours(named))
+                    {
+                        unread.Add(new RiskyKey("gitdir", Resolve(shared, real) ?? shared, where));
+                        continue;
+                    }
+                    common = named;
+                    watched.Add(common);
+                }
+                gitDirs.Add($"{where}\0{real}\0{common}");
                 if (!seen.Add(real)) continue;
-                configs.Add((Path.Combine(common!, "config"), where));
+                configs.Add((Path.Combine(common, "config"), where));
                 configs.Add((Path.Combine(real, "config.worktree"), where));
                 await WalkAsync(top, folder, real, prefix + path + "/", depth + 1);
             }
@@ -362,7 +388,7 @@ internal static class RepoTrust
 
         foreach (var (root, gitDir) in WorkTrees(dir, loc, watched)) await WalkAsync(root, root, gitDir, "", 1);
         // Stamped after looking, as the settings are: something that changed meanwhile is looked at again next time.
-        SubmoduleScans[key] = new Submodules(ScanStamp(loc.CommonDir, watched), watched, configs, unread);
+        SubmoduleScans[key] = new Submodules(ScanStamp(loc.CommonDir, watched), watched, configs, unread, gitDirs);
     }
 
     /// <summary>Each work tree of the repository with its own git dir (which holds its index), from the files git keeps about them.</summary>
@@ -517,7 +543,10 @@ internal static class RepoTrust
             sb.Append('\n');
         }
         if (SubmoduleScans.TryGetValue(RepoTrustStore.Key(commonDir), out var found))
+        {
             foreach (var u in found.Unread) sb.Append(u.Where).Append('|').Append(u.Key).Append('|').Append(u.Value).Append('\n');
+            foreach (var g in found.GitDirs) sb.Append(g).Append('\n');
+        }
         return sb.ToString();
     }
 
@@ -566,10 +595,11 @@ internal static class RepoTrust
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { digest = "?"; }
             keys.Add(new RiskyKey(Path.GetFileName(hook), digest, "hook"));
         }
-        if (SubmoduleScans.TryGetValue(RepoTrustStore.Key(commonDir), out var found)) keys.AddRange(found.Unread);
-        keys = keys.DistinctBy(k => (k.Key, k.Value, k.Where)).OrderBy(k => k.Where == "hook" ? 1 : 0).ThenBy(k => k.Key, StringComparer.Ordinal).ToList();
+        SubmoduleScans.TryGetValue(RepoTrustStore.Key(commonDir), out var found);
+        if (found != null) keys.AddRange(found.Unread);
+        keys =keys.DistinctBy(k => (k.Key, k.Value, k.Where)).OrderBy(k => k.Where == "hook" ? 1 : 0).ThenBy(k => k.Key, StringComparer.Ordinal).ToList();
         IncludedFiles[RepoTrustStore.Key(commonDir)] = included.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        return new RepoSettings(commonDir, keys, Hash(keys), Overrides(keys));
+        return new RepoSettings(commonDir, keys, Hash(keys, found?.GitDirs ?? []), Overrides(keys));
     }
 
     /// <summary>Parses <c>git config --list -z --show-origin</c>: origin NUL, then key, a newline and the value (none for a bare key) NUL.</summary>
@@ -658,10 +688,12 @@ internal static class RepoTrust
         || url.StartsWith("file:", StringComparison.OrdinalIgnoreCase) || url.StartsWith('/') || url.StartsWith('\\') || url.StartsWith('.')
         || url.StartsWith('~') || url.Length >= 2 && char.IsAsciiLetter(url[0]) && url[1] == ':' && (url.Length == 2 || url[2] is '/' or '\\');
 
-    private static string Hash(IReadOnlyList<RiskyKey> keys)
+    /// <param name="gitDirs">Where each checked-out submodule's settings were read from (see <see cref="Submodules"/>). With none, the hash is as it was before these counted.</param>
+    private static string Hash(IReadOnlyList<RiskyKey> keys, IReadOnlyList<string> gitDirs)
     {
         var sb = new StringBuilder();
         foreach (var k in keys) sb.Append(k.Where).Append('\0').Append(k.Key).Append('\0').Append(k.Value ?? "\u0001").Append('\n');
+        foreach (var g in gitDirs.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)) sb.Append("gitdir\0").Append(g).Append('\n');
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
     }
 
