@@ -213,10 +213,15 @@ internal static class FolderMove
         var replacement = "$1" + JsonText(PathText.TrimEnd(Path.GetFullPath(to))).Replace("$", "$$");
         var temp = file + ".llamatree-move";
         var changed = false;
+        // The copy is made with the file's mode (a transcript kept to its owner is never open to others, even for a
+        // moment). A copy left by a move that was cut short goes first: an existing file would keep the mode it had.
+        var create = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows()) create.UnixCreateMode = File.GetUnixFileMode(file);
+        File.Delete(temp);
         using (var input = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), Encoding.UTF8))
-        using (var output = new StreamWriter(temp, false, new UTF8Encoding(false)))
+        using (var output = new StreamWriter(temp, new UTF8Encoding(false), create))
         {
-            // The copy takes the file's mode before anything is written to it (a transcript kept to its owner stays so).
+            // The umask may have taken bits off the mode it was made with: the file's own, before anything is written.
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, File.GetUnixFileMode(file));
             // Lines are copied with "\n" whatever they ended with; the agents write "\n".
             while (input.ReadLine() is { } line)
