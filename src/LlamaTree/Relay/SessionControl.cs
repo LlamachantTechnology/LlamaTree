@@ -236,6 +236,9 @@ internal sealed class SessionControl
         var (folder, within) = branch != null ? ($"a new worktree on the branch {branch}", null)
             : held != null ? ResumeFolder(me, resume!, held.Directory, directory)   // where that session is
             : resume?.Folder is { } had ? ResumeFolder(me, resume, had, directory)
+            // Where it was had isn't known, so it can't be checked: any project's conversation could be read back by its id.
+            : resume != null ? throw new ControlException($"Conversation {resume.Id} doesn't say which folder it was had in, so it can't be checked to be one a session " +
+                "started from this one may use, and it isn't resumed from here. The person can resume it with \"Resume a different conversation…\".")
             : AllowedFolder(me, directory);
         CheckLimits(me);
 

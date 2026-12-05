@@ -755,6 +755,20 @@ public class SessionControlTests
         Assert.True(refused["result"]!["isError"]!.GetValue<bool>());
     }
 
+    [Fact]
+    public async Task A_conversation_that_doesnt_say_its_folder_isnt_resumed_in_a_new_session()
+    {
+        // N-M11: with no folder to check, an allowed session could read back any project's conversation by its id.
+        policy.Set(ControlAbility.Spawn, "a", RelayDecision.Allow);
+        host.Saved[Old] = new FoundConversation(Old, "claude", null, "Had who knows where");
+
+        var refused = await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "", "", null, null, Old));
+        Assert.Contains("which folder", refused.Message);
+        await Assert.ThrowsAsync<ControlException>(() => control.StartAsync("a", "", "", @"D:\repo", null, Old));   // nor in a folder it names
+
+        Assert.Empty(host.Started);
+    }
+
     // ---- R2 / L-R4: two resumes of one conversation at once
 
     [Fact]
