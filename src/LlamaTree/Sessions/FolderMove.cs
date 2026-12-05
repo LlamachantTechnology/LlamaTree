@@ -216,6 +216,8 @@ internal static class FolderMove
         using (var input = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), Encoding.UTF8))
         using (var output = new StreamWriter(temp, false, new UTF8Encoding(false)))
         {
+            // The copy takes the file's mode before anything is written to it (a transcript kept to its owner stays so).
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, File.GetUnixFileMode(file));
             // Lines are copied with "\n" whatever they ended with; the agents write "\n".
             while (input.ReadLine() is { } line)
             {
