@@ -146,7 +146,7 @@ internal sealed class RelayPolicy
     private static bool Valid(string? from, string? to) =>
         !string.IsNullOrEmpty(from) && !string.IsNullOrEmpty(to) && from != SameProject && (from == Anyone ? to is SameProject or Anyone : from != to);
 
-    private sealed record Saved(bool Paused, List<RelayRule> Rules);
+    private sealed record Saved(bool? Paused, List<RelayRule> Rules);
 
     private static (List<RelayRule>, bool) Load(string path, out bool damaged)
     {
@@ -173,8 +173,15 @@ internal sealed class RelayPolicy
             JsonFile.SetAside(path);
         }
         if (damaged || s?.Rules == null) return null;
+        // Every file this writes says whether agents are paused: one that doesn't isn't one this wrote, so paused, until you resume them.
+        if (s.Paused == null)
+        {
+            const string told = "relay.json doesn't say whether agents are paused, so they are (no messages between sessions, and none starting or driving another) until you resume them.";
+            AppLog.Warn(told);
+            JsonFile.Note(told);
+        }
         return (s.Rules.Where(r => r != null && Valid(r.From, r.To) && r.Decision != RelayDecision.Ask)
-            .DistinctBy(r => (r.From, r.To)).ToList(), s.Paused);
+            .DistinctBy(r => (r.From, r.To)).ToList(), s.Paused ?? true);
     }
 
     private void Save()

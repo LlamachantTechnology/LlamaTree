@@ -146,6 +146,17 @@ public sealed class JsonFileTests : IDisposable
         Assert.Empty(new RelayHub(new RelayPolicy(null), path: messages).Log());
     }
 
+    [Fact]
+    public void A_relay_file_that_does_not_say_whether_agents_are_paused_pauses_them()
+    {
+        var relay = Path.Combine(folder, "relay.json");
+        File.WriteAllText(relay, """{ "rules": [] }""");
+        Assert.True(new RelayPolicy(relay).Paused);
+
+        File.WriteAllText(relay, """{ "paused": false, "rules": [] }""");
+        Assert.False(new RelayPolicy(relay).Paused);
+    }
+
     /// <summary>L-A3: what a damaged file held isn't known, so nothing it might have refused is allowed.</summary>
     [Fact]
     public void A_damaged_control_file_denies_answering_and_closing_until_the_person_says()
