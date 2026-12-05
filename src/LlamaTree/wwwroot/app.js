@@ -7039,7 +7039,7 @@ async function suggestCommitMessage(s) {
       ],
       ok: `Use ${name}`,
     }));
-    if (text === CONSENT_NO) return;
+    if (typeof text === 'symbol') return;   // said no (or asked already, which the busy button doesn't let happen)
     const msg = s.commitUi?.msg;
     if (msg?.isConnected) {
       msg.focus();
@@ -7067,28 +7067,33 @@ const consentRefused = new Map();
 const CONSENT_QUIET_MS = 60_000;
 /** The Yes button waits this long, so a click or Enter meant for something else doesn't answer it. */
 const CONSENT_ARM_MS = 1_000;
-/** What withConsent gives back when the person said no (or wasn't asked, a plugin being quiet after a no). */
+/** What withConsent gives back when the person said no. */
 const CONSENT_NO = Symbol('no');
+/** What it gives back when the person wasn't asked: the same asker's question is waiting for their answer already. */
+const CONSENT_BUSY = Symbol('busy');
+/** What it gives back when a plugin was told no within the last minute: not asked again, and not sent to the host. */
+const CONSENT_QUIET = Symbol('quiet');
 
-/** Whether `who` may not ask for a yes now: it's asking already, or it's a plugin told no within the last minute. */
-const consentBlocked = (who) => consentAsking.has(who)
-  || (who.startsWith('plugin:') && Date.now() - (consentRefused.get(who) ?? 0) < CONSENT_QUIET_MS);
+const consentQuiet = (who) => who.startsWith('plugin:') && Date.now() - (consentRefused.get(who) ?? 0) < CONSENT_QUIET_MS;
 
 /**
  * Sends a request that may need the person's yes: Suggest, or a plugin's question, when no agent that answers without asking is
  * installed. send(allow) makes the request; when the host answers { consent }, the person is asked (dialog(consent) gives the
- * title, body and Yes label) and, on yes, it's sent again with the one-use token. Gives back the host's answer, or CONSENT_NO.
- * The dialog waits for an open dialog to close rather than replace it; when it had to wait, the host is asked again first, so
- * the token (good for five minutes) is a fresh one. One asker has one question at a time; after a no, a plugin isn't asked again
- * for a minute (and isn't sent to the host meanwhile either).
+ * title, body and Yes label) and, on yes, it's sent again with the one-use token. Gives back the host's answer, or CONSENT_NO,
+ * CONSENT_BUSY or CONSENT_QUIET. A request that needs no yes always just runs. The dialog waits for an open dialog to close rather
+ * than replace it; when it had to wait, the host is asked again first, so the token (good for five minutes) is a fresh one. One
+ * asker has one question waiting at a time (the host keeps a few tokens per asker, never pushing out another's); after a no, a
+ * plugin isn't asked again for a minute, nor sent to the host meanwhile.
  */
 async function withConsent(who, send, dialog) {
-  // Marked before the first await: a plugin posting many questions at once gets one to the host, the rest refused.
-  if (consentBlocked(who)) return CONSENT_NO;
+  if (consentQuiet(who)) return CONSENT_QUIET;
+  let res = await send(undefined);
+  if (!res?.consent) return res;
+  // Taken only now, with a question for the person: with Claude installed, a plugin's questions all just run (round 8).
+  if (consentAsking.has(who)) return CONSENT_BUSY;
+  if (consentQuiet(who)) return CONSENT_QUIET;
   consentAsking.add(who);
   try {
-    let res = await send(undefined);
-    if (!res?.consent) return res;
     // Wait for any open dialog to close, asking the host again after a wait (for a fresh token), and again until no dialog
     // opened meanwhile: the person's own dialog is never replaced by this one.
     while (!$('#modalHost').hidden) {
@@ -14382,6 +14387,8 @@ async function pluginRequest(p, m) {
           title: `Let ${name} answer ${p.title}?`, body: consentQuestionBody(p, name, tools, shown, about), ok: `Let ${name} answer`,
         }));
       if (res === CONSENT_NO) throw new Error('You didn’t let an agent other than Claude answer.');
+      if (res === CONSENT_BUSY) throw new Error('Another of its questions is waiting for your answer: ask again after that.');
+      if (res === CONSENT_QUIET) throw new Error('You said no to its last question in the past minute, so you weren’t asked again.');
       return res;
     }
   }

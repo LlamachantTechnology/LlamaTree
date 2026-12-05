@@ -80,6 +80,7 @@ internal static partial class SessionAssistant
             var v = r.Value;
             var selector = v is >= 0xFE00 and <= 0xFE0F or >= 0xE0100 and <= 0xE01EF;
             var hidden = v is >= 0xE0000 and <= 0xE007F                            // tag characters
+                or < 0x20 and not ('\t' or '\n') or >= 0x7F and <= 0x9F             // C0 and C1 controls
                 or 0x00AD or 0x034F or 0x061C or 0x115F or 0x1160 or 0x17B4 or 0x17B5 or 0x180E or 0x3164 or 0xFFA0 or 0xFEFF
                 or >= 0x200B and <= 0x200F                                          // zero-width, LRM, RLM
                 or >= 0x2028 and <= 0x202E                                          // line/paragraph separators, embeddings
@@ -89,8 +90,7 @@ internal static partial class SessionAssistant
                 or >= 0x1D173 and <= 0x1D17A                                        // musical format controls
                 || selector && (afterSelector || v > 0xFE0F || (v != 0xFE0E && v != 0xFE0F));
             // A zero-width joiner between two emoji makes them one (👨‍👩‍👧): there, and only there, it stays.
-            if (v == 0x200D && i > 0 && i + 1 < runes.Length && IsEmojiPart(runes[i - 1])
-                && Rune.GetUnicodeCategory(runes[i + 1]) == UnicodeCategory.OtherSymbol)
+            if (v == 0x200D && i > 0 && i + 1 < runes.Length && IsEmojiPart(runes[i - 1]) && IsEmoji(runes[i + 1]))
                 hidden = false;
             if (hidden) b.Append($"⟨U+{v:X4}⟩");
             else b.Append(r.ToString());
@@ -99,8 +99,14 @@ internal static partial class SessionAssistant
         return BlankRuns().Replace(b.ToString(), m => $"\n\n⟨{m.Value.Count(c => c == '\n') - 1} blank lines⟩\n\n");
     }
 
-    private static bool IsEmojiPart(Rune r) =>
-        Rune.GetUnicodeCategory(r) == UnicodeCategory.OtherSymbol || r.Value is 0xFE0F or >= 0x1F3FB and <= 0x1F3FF;   // skin tones
+    /// <summary>
+    /// An emoji a zero-width joiner may join: a symbol (So) from the blocks emoji come from, not one that shows nothing or
+    /// any other symbol (.NET has no Extended_Pictographic): Braille's blank U+2800 is So too (round 8).
+    /// </summary>
+    private static bool IsEmoji(Rune r) => Rune.GetUnicodeCategory(r) == UnicodeCategory.OtherSymbol
+        && r.Value is >= 0x1F000 and <= 0x1FAFF or >= 0x2600 and <= 0x27BF or >= 0x2B00 and <= 0x2BFF;
+
+    private static bool IsEmojiPart(Rune r) => IsEmoji(r) || r.Value is 0xFE0F or >= 0x1F3FB and <= 0x1F3FF;   // skin tones
 
     /// <summary>
     /// Four or more line breaks with only space between: three or more blank lines. Any space counts (no-break space,

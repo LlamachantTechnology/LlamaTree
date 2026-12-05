@@ -75,6 +75,9 @@ public sealed class HeadlessConsentTests
     [InlineData("x\U0001BCA0y\U0001D173z", "x⟨U+1BCA0⟩y⟨U+1D173⟩z")]           // shorthand and musical format controls
     [InlineData("family 👨‍👩‍👧 ok", "family 👨‍👩‍👧 ok")]   // a joiner between emoji stays
     [InlineData("👨‍secret", "👨⟨U+200D⟩secret")]                          // anywhere else it's written out
+    [InlineData("coder 👨🏽‍💻", "coder 👨🏽‍💻")]                            // after a skin tone too
+    [InlineData("⠀‍⠀", "⠀⟨U+200D⟩⠀")]                   // Braille blanks aren't emoji
+    [InlineData("a\u0001b\u001Bc\u007Fd\u0085e\u009Ff\tg", "a⟨U+0001⟩b⟨U+001B⟩c⟨U+007F⟩d⟨U+0085⟩e⟨U+009F⟩f\tg")]   // C0 and C1 controls, not tab
     [InlineData("What is Checkout waiting on?", "What is Checkout waiting on?")]
     [InlineData("naïve café, 日本語, emoji 🎉", "naïve café, 日本語, emoji 🎉")]
     public void Characters_that_show_nothing_are_written_out(string question, string shown) =>
@@ -99,11 +102,13 @@ public sealed class HeadlessConsentTests
     }
 
     [Fact]
-    public void A_plugin_is_marked_as_asking_before_its_question_goes_to_the_host()
+    public void A_plugin_holds_its_place_in_line_only_once_theres_a_question_for_the_person()
     {
+        // Round 8: held from the first send, a second question was refused as a "no" even with Claude answering.
         var with = Case(Source("src/LlamaTree/wwwroot/app.js"), "async function withConsent(");
-        Assert.True(with.IndexOf("consentAsking.add(who)", StringComparison.Ordinal) < with.IndexOf("await send(", StringComparison.Ordinal));
-        Assert.Contains("while (!$('#modalHost').hidden) {", with);   // asked again until no dialog opened meanwhile
+        Assert.True(with.IndexOf("if (!res?.consent) return res;", StringComparison.Ordinal) < with.IndexOf("consentAsking.add(who)", StringComparison.Ordinal));
+        Assert.Contains("if (consentAsking.has(who)) return CONSENT_BUSY;", with);   // waiting already: busy, not a no
+        Assert.Contains("while (!$('#modalHost').hidden) {", with);                  // asked again until no dialog opened meanwhile
     }
 
     [Fact]
