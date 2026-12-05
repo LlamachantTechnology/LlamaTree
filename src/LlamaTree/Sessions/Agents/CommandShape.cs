@@ -45,6 +45,12 @@ internal sealed record CommandShape
     /// <summary>The option that starts a new conversation with an id the app picks (claude --session-id), or null when the agent picks it.</summary>
     public string? NewConversationWithId { get; init; }
 
+    /// <summary>
+    /// The options that name the conversation a start is in (claude --name, -n), or none. The first is the one the app
+    /// writes, to give a new conversation it starts the session's name (see <see cref="Launch.Name"/>).
+    /// </summary>
+    public IReadOnlyList<string> NameOptions { get; init; } = [];
+
     /// <summary>The option a first prompt follows (agy -i), or null when it's an argument straight after the program.</summary>
     public string? FirstPromptOption { get; init; }
 
@@ -149,6 +155,13 @@ internal interface IConversationFacts
     bool FolderHasConversation();
 }
 
+/// <summary>A start's command line, and what it did about the conversation's name.</summary>
+/// <param name="Line">The command line.</param>
+/// <param name="Nameable">Whether it starts a new conversation the app could name on the command line: one with an id
+/// the app picked, for an agent with <see cref="CommandShape.NameOptions"/>, in a command that doesn't name it itself.</param>
+/// <param name="Named">Whether it did, with <see cref="Launch.Name"/>.</param>
+internal sealed record BuiltCommand(string Line, bool Nameable = false, bool Named = false);
+
 /// <summary>Builds each start's command line from the agent's <see cref="CommandShape"/>, the same way for every agent.</summary>
 internal static class CommandBuilder
 {
@@ -162,15 +175,25 @@ internal static class CommandBuilder
     /// - --continue in a folder with nothing to continue, for an agent that would stop: dropped.
     /// Then the first prompt (unless a conversation was reopened), the agent's own arguments, and the panel server.
     /// </summary>
-    public static string Build(AgentProfile agent, string command, Launch launch, IConversationFacts facts)
+    public static string Build(AgentProfile agent, string command, Launch launch, IConversationFacts facts) =>
+        Start(agent, command, launch, facts).Line;
+
+    /// <summary>
+    /// <see cref="Build"/>, also saying what it did about the name of a new conversation the app starts with an id it
+    /// picked: given the session's (<see cref="Launch.Name"/>, with the agent's <see cref="CommandShape.NameOptions"/>)
+    /// unless the command names it itself. Never for a conversation reopened or continued, or anything but the
+    /// interactive interface.
+    /// </summary>
+    public static BuiltCommand Start(AgentProfile agent, string command, Launch launch, IConversationFacts facts)
     {
-        if (Agents.For(command)?.Id != agent.Id) return command;
+        if (Agents.For(command)?.Id != agent.Id) return new(command);
         var shape = agent.Command;
         var parsed = ParsedCommand.Parse(shape, command);
-        if (!parsed.IsInteractive) return command;
+        if (!parsed.IsInteractive) return new(command);
 
         var result = command.Trim();
         var reopened = false;
+        bool nameable = false, named = false;
         if (!parsed.PicksOwnConversation)
         {
             var own = TerminalSession.IsConversationId(launch.Conversation) ? launch.Conversation : null;
@@ -178,7 +201,15 @@ internal static class CommandBuilder
             if (reopen != null && facts.IsSaved(reopen))
                 (result, reopened) = (Resume(shape, result, reopen), true);
             else if (own != null && shape.NewConversationWithId != null)
+            {
                 result = ParsedCommand.StripContinue(shape, result) + " " + shape.NewConversationWithId + " " + own;
+                nameable = shape.NameOptions.Count > 0 && !parsed.Has(shape.NameOptions);
+                if (nameable && !string.IsNullOrWhiteSpace(launch.Name))
+                {
+                    result += " " + shape.NameOptions[0] + " " + CommandLineResolver.QuoteArgument(launch.Name);
+                    named = true;
+                }
+            }
             else if (launch.NewConversation)
                 result = ParsedCommand.StripContinue(shape, result);
             else if (launch.ResumeOnce is { } once && TerminalSession.IsPlainId(once) && facts.ResumeTarget(once) is { } then && facts.IsSaved(then))
@@ -192,7 +223,7 @@ internal static class CommandBuilder
         foreach (var argument in agent.ExtraArguments(launch, parsed))
             result = result.TrimEnd() + " " + argument;
         if (launch.Panels != null) result = agent.Panels.AddTo(result, parsed, launch.Panels);
-        return result;
+        return new(result, nameable, named);
     }
 
     private static string Resume(CommandShape shape, string command, string id) =>

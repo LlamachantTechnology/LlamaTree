@@ -66,14 +66,16 @@ internal sealed partial class TerminalSession : IDisposable
     /// </summary>
     public string? FirstPromptOnce { get; set; }
 
+    /// <summary>
+    /// A prompt to send once, after the conversation the session reopens: set when another session's agent resumed a
+    /// conversation in a new session (start_session with a conversation), or a team handed a stopped collaborator its
+    /// next step, or briefed a lead in a conversation picked to carry on. Unlike <see cref="FirstPromptOnce"/> it
+    /// doesn't start a new conversation; it's typed like <see cref="PromptToType"/>.
+    /// </summary>
+    public string? ResumePrompt { get; set; }
+
     /// <summary>A first prompt that couldn't go on the command line: typed into the terminal once Claude has connected to the app.</summary>
     public string? PromptToType { get; set; }
-
-    /// <summary>
-    /// A prompt for the next start, once, typed once the agent is up in the conversation it reopens (a team's hand-off
-    /// to a collaborator that had stopped, or a lead's briefing in a conversation picked to carry on).
-    /// </summary>
-    public string? PromptAfterStart { get; set; }
 
     /// <summary>
     /// Whether <see cref="PromptToType"/> is sent as well as typed: a team's hand-offs are (nobody is there to press
@@ -94,6 +96,7 @@ internal sealed partial class TerminalSession : IDisposable
         if (process != null) return;
         if (Info.StartedBy != null && Info.Within == null)
             throw new IOException("An agent started this session before LlamaTree held such sessions to their folder, so it isn't started. Remove it, and start it again if it's still needed.");
+        NameConversation();   // a name given here while it ran, before the agent reads its conversation
         var generation = ++Generation;
         var p = PtyProcess.Create();
         p.Output += text => Output?.Invoke(this, text);
@@ -116,15 +119,19 @@ internal sealed partial class TerminalSession : IDisposable
             {
                 var server = agent.NewServer(command);
                 var launch = new Launch(Info.Directory, Info.Conversation, ResumeOnce, theme, panels,
-                    NewConversation: firstPrompt != null, FirstPrompt: onCommandLine ? firstPrompt : null, Server: server);
-                command = agent.CommandLine(command, launch);
+                    NewConversation: firstPrompt != null, FirstPrompt: onCommandLine ? firstPrompt : null, Server: server,
+                    Name: NameForCommandLine(agent, env));
+                var start = agent.Start(command, launch);
+                command = start.Line;
+                // A new conversation takes the session's name: given on the command line, or else owed like a rename.
+                if (start.Nameable) Info.StartedNewConversation(start.Named);
                 agent.AddEnvironment(env, launch);
                 Server = server;
             }
             ResumeOnce = null;
             FirstPromptOnce = null;
-            PromptToType = (onCommandLine ? null : firstPrompt) ?? PromptAfterStart;
-            PromptAfterStart = null;
+            PromptToType = onCommandLine ? null : firstPrompt ?? ResumePrompt;
+            ResumePrompt = null;
             if (PromptToType == null) SendPromptOnce = false;   // on the command line: sent as it starts
             StartedUtc = DateTime.UtcNow;
             p.Start(command, Info.Directory, env, cols, rows, Info.Within);
@@ -138,6 +145,35 @@ internal sealed partial class TerminalSession : IDisposable
     }
 
     public void Write(string data) => process?.Write(data);
+
+    /// <summary>
+    /// The session's name as a new conversation's (<see cref="Launch.Name"/>), when it can go on the agent's command
+    /// line: the agent is known to take the option (<see cref="NameOptionSupport"/>) and the name would arrive exactly
+    /// (<see cref="CanBeArgument"/>). Null otherwise; the name is then owed to the conversation instead.
+    /// </summary>
+    private string? NameForCommandLine(AgentProfile agent, IReadOnlyDictionary<string, string> env) =>
+        agent.Command.NameOptions.Count > 0 && NameOptionSupport.Known(agent, Info.Command, env) == true &&
+        CanBeArgument(Info.Name.Trim(), CommandLineResolver.RunsDirectly(Info.Command, env)) ? Info.Name.Trim() : null;
+
+    /// <summary>
+    /// Whether <paramref name="name"/> reaches a program exactly as an option's value: not empty, one line, and not
+    /// starting with a dash (it would read as an option). On Windows a command that isn't run directly
+    /// (<paramref name="direct"/>: npm's claude.cmd) goes through cmd, which would expand % and trip on quotes and
+    /// its own operators, so a name with any of those doesn't.
+    /// </summary>
+    internal static bool CanBeArgument(string name, bool direct, bool? windows = null) =>
+        name.Length > 0 && !name.StartsWith('-') && !name.Any(char.IsControl) &&
+        (direct || !(windows ?? OperatingSystem.IsWindows()) || name.IndexOfAny(['%', '"', '^', '!', '&', '|', '<', '>']) < 0);
+
+    /// <summary>
+    /// Gives the saved conversation the session was renamed in the name it was given in LlamaTree (see
+    /// <see cref="SessionInfo.NameConversation"/>), only while its agent isn't running: a running one keeps its own name
+    /// in memory and writes it again at each prompt.
+    /// </summary>
+    /// <returns>Whether it did.</returns>
+    public bool NameConversation() =>
+        !IsRunning && Agent is { } agent &&
+        Info.NameConversation((id, name) => agent.RenameConversation(id, Info.Directory, name));
 
 
     /// <summary>The agent the session's command runs, or null for any other command.</summary>

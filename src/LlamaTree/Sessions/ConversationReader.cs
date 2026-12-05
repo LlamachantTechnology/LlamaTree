@@ -23,10 +23,39 @@ internal sealed class ConversationTurn
         copy.Items.AddRange(Items);
         return copy;
     }
+
+    /// <summary>
+    /// What the agent said last in this turn, as Markdown, or null when it has said nothing: its last block of text and
+    /// any straight before it with no tool call between (blocks split by thinking, which isn't kept, are one reply).
+    /// So what it said on the way ("Let me look at the file.", then a tool call) is left out of its final answer, and
+    /// while it's still working this is the latest thing it said.
+    /// </summary>
+    public string? Reply()
+    {
+        var end = Items.FindLastIndex(i => i.Kind == "text");
+        if (end < 0) return null;
+        var start = end;
+        while (start > 0 && Items[start - 1].Kind == "text") start--;
+        return string.Join("\n\n", Items.Skip(start).Take(end - start + 1).Select(i => i.Text));
+    }
 }
 
+/// <summary>The agent's latest reply in a conversation.</summary>
+/// <param name="Text">Its Markdown, as the agent wrote it.</param>
+/// <param name="Earlier">It answers an earlier prompt: the agent has said nothing to the latest one yet.</param>
+internal sealed record LastReply(string Text, bool Earlier);
+
 /// <summary>A parsed conversation file. <see cref="Version"/> changes whenever a prompt or answer is added.</summary>
-internal sealed record Conversation(string SessionId, string Path, long Version, IReadOnlyList<ConversationTurn> Turns);
+internal sealed record Conversation(string SessionId, string Path, long Version, IReadOnlyList<ConversationTurn> Turns)
+{
+    /// <summary>The reply of the latest turn that has one (see <see cref="ConversationTurn.Reply"/>), or null when the agent hasn't said anything yet.</summary>
+    public LastReply? LastReply()
+    {
+        for (var i = Turns.Count - 1; i >= 0; i--)
+            if (Turns[i].Reply() is { } text) return new LastReply(text, i < Turns.Count - 1);
+        return null;
+    }
+}
 
 /// <summary>Adds what one line of an agent's transcript says to the turns: a new prompt, or items of the answer to the last one.</summary>
 internal delegate void TranscriptParser(JsonElement line, List<ConversationTurn> turns);
@@ -76,7 +105,8 @@ internal static partial class ConversationReader
 
     /// <summary>
     /// Reads ~/.claude/sessions/&lt;pid&gt;.json for each process. A Claude started from inside the session (a nested
-    /// claude run by a tool) has its own file, so the earliest-started interactive one is the session's own.
+    /// claude run by a tool) has its own file, so the earliest-started interactive one is the session's own. A claude -p
+    /// (run by a hook, say) is never it, though its file says "interactive" too: its entrypoint is an SDK one.
     /// </summary>
     internal static (string SessionId, string? Cwd)? FindLiveSession(IEnumerable<int> processIds)
     {
@@ -96,7 +126,7 @@ internal static partial class ConversationReader
             {
                 continue;
             }
-            if (Str(e, "sessionId") is not { } sessionId) continue;
+            if (Str(e, "sessionId") is not { } sessionId || IsPrintMode(e)) continue;
             // Process ids are reused: the file must belong to this process, not an earlier one with the same id.
             var procStart = Int64(e, "procStart");
             if (!StartedAt(pid, procStart, file)) continue;
@@ -108,6 +138,9 @@ internal static partial class ConversationReader
         }
         return best == null ? null : (best.Value.SessionId, best.Value.Cwd);
     }
+
+    /// <summary>Whether the file is a claude -p's or an SDK app's ("sdk-cli", "sdk-ts"...): it saves a conversation of its own.</summary>
+    private static bool IsPrintMode(JsonElement e) => Str(e, "entrypoint")?.StartsWith("sdk", StringComparison.OrdinalIgnoreCase) == true;
 
     /// <summary>A whole number written as a JSON number or, as Claude Code writes procStart (too big for JavaScript), a string; 0 otherwise.</summary>
     private static long Int64(JsonElement e, string name)

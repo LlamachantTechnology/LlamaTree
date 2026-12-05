@@ -3,7 +3,7 @@ using LlamaTree.Terminal;
 namespace LlamaTree.Sessions;
 
 /// <summary>
-/// Claude Code. The app gives a new session's conversation its id (--session-id), reopens it with --resume, and follows
+/// Claude Code. The app gives a new session's conversation its id (--session-id) and the session's name (--name), reopens it with --resume, and follows
 /// Claude to another one (/clear, /resume) through ~/.claude/sessions/&lt;pid&gt;.json (see <see cref="ClaudeConversationStore"/>).
 /// Panels reach it through an --mcp-config file written for each session.
 /// </summary>
@@ -24,6 +24,7 @@ internal sealed class ClaudeAgent(Func<string?, string?>? themeFile = null) : Ag
         Resume = new(["--resume", "-r"]),
         OwnConversationOptions = ["--session-id", "--fork-session"],
         NewConversationWithId = "--session-id",
+        NameOptions = ["--name", "-n"],
         OwnConversationPattern = @"\s+(?:-r|--resume|--session-id|--fork-session)(?:=\S+|\s+[^-\s]\S*)?(?=\s|$)",
     };
 
@@ -65,13 +66,19 @@ internal sealed class ClaudeAgent(Func<string?, string?>? themeFile = null) : Ag
     /// <param name="mcpConfig">The file connecting Claude to the app's panel server.</param>
     internal static string PrepareCommand(string command, string? resumeId, Func<bool> hasConversation, string? themeSettings = null,
         string? mcpConfig = null, bool newConversation = false, string? firstPrompt = null,
-        string? conversation = null, Func<string, bool>? isSaved = null)
+        string? conversation = null, Func<string, bool>? isSaved = null) =>
+        PrepareStart(command, resumeId, hasConversation, themeSettings, mcpConfig, newConversation, firstPrompt, conversation, isSaved).Line;
+
+    /// <summary><see cref="PrepareCommand"/>, with the session's <paramref name="name"/> for a new conversation (see <see cref="CommandBuilder.Start"/>).</summary>
+    internal static BuiltCommand PrepareStart(string command, string? resumeId, Func<bool> hasConversation, string? themeSettings = null,
+        string? mcpConfig = null, bool newConversation = false, string? firstPrompt = null,
+        string? conversation = null, Func<string, bool>? isSaved = null, string? name = null)
     {
         var agent = new ClaudeAgent(_ => themeSettings);
         var launch = new Launch("", conversation, resumeId, null,
-            mcpConfig == null ? null : new PanelLink(mcpConfig, "", ""), newConversation, firstPrompt);
+            mcpConfig == null ? null : new PanelLink(mcpConfig, "", ""), newConversation, firstPrompt, Name: name);
         // A session resumed after an update was in that conversation, so Claude had saved it.
-        return CommandBuilder.Build(agent, command, launch, new Facts(id => id == resumeId || isSaved?.Invoke(id) == true, hasConversation));
+        return CommandBuilder.Start(agent, command, launch, new Facts(id => id == resumeId || isSaved?.Invoke(id) == true, hasConversation));
     }
 
     private sealed class Facts(Func<string, bool> isSaved, Func<bool> hasConversation) : IConversationFacts

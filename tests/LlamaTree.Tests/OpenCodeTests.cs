@@ -155,6 +155,27 @@ public class OpenCodeTests
         Assert.Null(OpenCodeConversations.Parse(Id, Encoding.UTF8.GetBytes("[]")));
     }
 
+    [Fact]
+    public void Its_last_reply_is_the_text_after_its_last_tool_call()
+    {
+        const string messages = """
+            [
+              {"info":{"id":"msg_a","role":"user","time":{"created":1795636344905}},"parts":[{"type":"text","text":"Draft the email"}]},
+              {"info":{"id":"msg_b","role":"assistant","time":{"created":1795636344969}},"parts":[
+                {"type":"step-start"},
+                {"type":"text","text":"Let me read the thread."},
+                {"type":"tool","tool":"read","callID":"c1","state":{"status":"completed","title":"thread.txt"}},
+                {"type":"step-finish","reason":"tool-calls"}]},
+              {"info":{"id":"msg_c","role":"assistant","time":{"created":1795636346000}},"parts":[
+                {"type":"step-start"},
+                {"type":"reasoning","text":"Keep it short."},
+                {"type":"text","text":"Hi Sam,\n\nThanks for the notes."},
+                {"type":"step-finish","reason":"stop"}]}
+            ]
+            """;
+        Assert.Equal(new LastReply("Hi Sam,\n\nThanks for the notes.", Earlier: false), OpenCodeConversations.Parse(Id, Encoding.UTF8.GetBytes(messages))!.LastReply());
+    }
+
     [WindowsFact]   // OpenCode writes a Windows folder with forward slashes
     public void Its_list_leaves_out_what_suggest_ran()
     {

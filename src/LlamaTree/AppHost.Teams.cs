@@ -57,7 +57,7 @@ internal sealed partial class AppHost
         if (lead.FirstPromptOnce is { Length: > 0 } task)
             briefing = TeamPrompts.Plain(briefing[..briefing.LastIndexOf("For now,", StringComparison.Ordinal)] + "The person's task:\n" + task, Relay.SessionControl.MaxPrompt);
         // A new conversation starts with it; a conversation picked to carry on gets it typed once its agent is up.
-        if (resumes) lead.PromptAfterStart = briefing;
+        if (resumes) lead.ResumePrompt = briefing;
         else lead.FirstPromptOnce = briefing;
         lead.SendPromptOnce = true;
         _ = teams.CreateAsync(team, lead.Info.Directory);

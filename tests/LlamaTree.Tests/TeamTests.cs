@@ -39,7 +39,12 @@ public class TeamTests
             lock (List) return [.. List];
         }
 
-        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? command = null)
+        // A team never reopens a saved conversation or borrows a session: these are start_session's.
+        public Task<string> RestartAsync(string parent, string id, string prompt, string within) => throw new ControlException("Not in a team.");
+        public void Return(string id) { }
+        public Task<FoundConversation?> FindConversationAsync(string parent, string id) => Task.FromResult<FoundConversation?>(null);
+
+        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null, string? command = null)
         {
             string id;
             lock (List)

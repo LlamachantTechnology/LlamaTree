@@ -244,6 +244,24 @@ public sealed class CodexConversationTests : IDisposable
         new { type = "message", role, content = new[] { new { type = kind, text } } };
 
     [Fact]
+    public void The_last_reply_of_a_codex_conversation_is_what_it_said_after_its_last_tool_call()
+    {
+        var id = NewId();
+        var path = Rollout(id, DateTime.UtcNow.AddMinutes(-1), work, "Fix the login bug");
+        File.AppendAllText(path,
+            Item(Message("assistant", "I'll look at the login code first.", "output_text")) +
+            Item(new { type = "function_call", name = "shell", arguments = "{\"command\":[\"dotnet\",\"test\"]}" }) +
+            Item(new { type = "function_call_output", output = "ok" }) +
+            Item(new { type = "reasoning", summary = Array.Empty<object>() }) +
+            Item(Message("assistant", "Fixed: the token was never refreshed.\n\n- `Login.cs`: refresh it", "output_text")));
+
+        Assert.Equal(new LastReply("Fixed: the token was never refreshed.\n\n- `Login.cs`: refresh it", Earlier: false), CodexConversations.Read(id)!.LastReply());
+
+        File.AppendAllText(path, Item(Message("user", "Thanks", "input_text")));
+        Assert.True(CodexConversations.Read(id)!.LastReply()!.Earlier);
+    }
+
+    [Fact]
     public void The_rail_reads_a_codex_conversation_as_prompts_and_answers()
     {
         // Shapes as Codex 0.154 writes them (see a rollout in ~/.codex/sessions).

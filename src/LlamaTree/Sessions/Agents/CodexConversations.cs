@@ -147,6 +147,8 @@ internal static class CodexConversations
 
     private static ConversationInfo ToInfo(FileInfo file, Meta meta)
     {
+        // No Name: Codex writes its own titles to thread_name as well as those given with /rename, so a thread_name
+        // doesn't mean the person named the conversation (and must not rename the session).
         var title = Names().GetValueOrDefault(meta.Id) ?? Truncate(meta.FirstPrompt, 120) ?? "(untitled)";
         return new ConversationInfo(meta.Id, meta.Cwd, null, title, Truncate(meta.FirstPrompt, 300), null, file.LastWriteTime,
             file.Length, meta.Started.ToLocalTime(), "codex");
