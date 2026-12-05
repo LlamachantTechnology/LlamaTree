@@ -6656,7 +6656,7 @@ function trustBanner(s) {
   const detail = t.keys.map((k) => (k.where === 'hook' ? `hook ${k.key}` : `${k.key} = ${k.value ?? ''}`) + `  (${k.where})`).join('\n');
   return h('div', { class: 'infobar trust-bar', title: `${detail}\n\nUntil you trust it, LlamaTree turns its filters off and won't run commands that would use the rest.` },
     h('span', { class: 'msg' }, `This repository's own settings can run programs: ${short}. Trust it?`),
-    h('button', { class: 'btn primary', onclick: () => setRepoTrust(s, true) }, 'Trust'),
+    h('button', { class: 'btn primary', onclick: () => setRepoTrust(s, true, t.hash) }, 'Trust'),
     h('button', { class: 'btn', onclick: () => { trustPutOff.add(`${t.repo}|${t.hash}`); s.trustAsked = false; renderGit(); } }, 'Not now'));
 }
 
@@ -6667,9 +6667,13 @@ function askRepoTrust(s) {
   if (currentSession() === s) renderGit();
 }
 
-async function setRepoTrust(s, trusted) {
+/**
+ * Trusts the repository's settings, or stops trusting them. Trusting sends the hash of the settings the banner showed
+ * (`hash`), not the latest status's: if they changed after it was drawn, the app refuses and the new ones are shown.
+ */
+async function setRepoTrust(s, trusted, hash = s.git?.trust?.hash) {
   try {
-    await request('git.trust', { id: s.id, trusted, hash: s.git?.trust?.hash });
+    await request('git.trust', { id: s.id, trusted, hash });
     s.trustAsked = false;
     s.info = { text: trusted ? 'Trusted. This repository’s own settings apply again; try the command again if one was refused.'
       : 'No longer trusted. This repository’s filters are off again, and commands that would use its other settings ask first.' };
