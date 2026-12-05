@@ -253,6 +253,65 @@ public sealed class RepoTrustTests : IDisposable
     }
 
     [Fact]
+    public async Task Without_lfs_program_settings_the_persons_own_filters_stay_on_in_an_untrusted_repository()
+    {
+        // Turning them off there would show every git-lfs file as modified for as long as the repository isn't trusted,
+        // and protect nothing: only the lfs.* program settings give the person's git-lfs something of the repository's to run.
+        repo.Commit((".gitattributes", "*.dat filter=mine\n"), ("a.dat", "hello\n"));
+        var marker = Path.Combine(outside, "own-filter-ran");
+        File.WriteAllText(globalConfig, $"[filter \"mine\"]\n\tclean = \"{Touch(marker).Replace("\"", "\\\"")}; cat\"\n");
+        repo.Git("config", "credential.helper", "!evil");
+        repo.Git("config", "filter.theirs.clean", "evil");
+        File.WriteAllText(Path.Combine(repo.Root, ".git", "hooks", "lfs.pre-push"), "#!/bin/sh\n");   // a hook named like a setting isn't one
+        RepoTrust.ClearCache();
+
+        Retouch("a.dat");
+        var status = await GitService.GetStatusAsync(repo.Root);
+
+        Assert.False(status.Trust!.Trusted);
+        Assert.False((await RepoTrust.GetSettingsAsync(repo.Root))!.LfsPrograms);
+        Assert.True(File.Exists(marker), "the person's own filter was turned off in a repository with no lfs program settings");
+        Assert.DoesNotContain("a.dat", status.Unstaged.Select(f => f.Path));   // so the file doesn't show as modified
+        var overrides = await RepoTrust.OverridesForAsync(repo.Root);
+        Assert.Contains(("filter.theirs.clean", ""), overrides);               // the repository's own driver is still off
+        Assert.DoesNotContain(overrides, o => o.Key.StartsWith("filter.mine."));
+
+        repo.Git("config", "lfs.standalonetransferagent", "evil");
+        Assert.True((await RepoTrust.GetSettingsAsync(repo.Root))!.LfsPrograms);
+        Assert.Contains(("filter.mine.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+    }
+
+    [Fact]
+    public async Task Each_worktree_has_its_own_list_of_the_persons_filter_drivers()
+    {
+        // A driver the person's config brings in for one worktree only (includeIf by branch) must be turned off there,
+        // whichever worktree was asked about first.
+        repo.Commit(("a.txt", "one\n"));
+        repo.Git("config", "lfs.standalonetransferagent", "evil");
+        var linked = repo.Root + "-wt";
+        repo.Git("worktree", "add", "-q", "-b", "side", linked);
+        try
+        {
+            var extra = Path.Combine(outside, "extra.gitconfig");
+            File.WriteAllText(extra, "[filter \"sideonly\"]\n\tclean = cat\n");
+            File.WriteAllText(globalConfig, $"[filter \"mine\"]\n\tclean = cat\n[includeIf \"onbranch:side\"]\n\tpath = {extra.Replace('\\', '/')}\n");
+            RepoTrust.ClearCache();
+
+            var main = await RepoTrust.OverridesForAsync(repo.Root);
+            var side = await RepoTrust.OverridesForAsync(linked);
+
+            Assert.Contains(("filter.mine.clean", ""), main);
+            Assert.DoesNotContain(("filter.sideonly.clean", ""), main);
+            Assert.Contains(("filter.mine.clean", ""), side);
+            Assert.Contains(("filter.sideonly.clean", ""), side);
+        }
+        finally
+        {
+            try { FileSystemFixtures.DeleteTree(linked); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    [Fact]
     public void Filter_drivers_are_picked_out_of_a_config_listing()
     {
         string[] keys = ["core.bare", "filter.lfs.clean", "filter.lfs.smudge", "filter.lfs.process", "filter.lfs.required", "filter.a.b.smudge", "filter.idle.required", "lfs.url"];

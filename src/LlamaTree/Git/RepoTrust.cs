@@ -17,6 +17,13 @@ internal sealed record RiskyKey(string Key, string? Value, string Where);
 internal sealed record RepoSettings(string CommonDir, IReadOnlyList<RiskyKey> Keys, string Hash, IReadOnlyList<(string Key, string Value)> Overrides)
 {
     public bool Risky => Keys.Count > 0;
+
+    /// <summary>
+    /// Whether the repository's config names a program for git-lfs to run (lfs.extension.*.clean, lfs.customtransfer.*.path,
+    /// lfs.standalonetransferagent). Only then are the person's own filter drivers turned off as well: see
+    /// <see cref="RepoTrust.OverridesForAsync"/>.
+    /// </summary>
+    public bool LfsPrograms => Keys.Any(k => k.Where != "hook" && RepoTrust.Split(k.Key).Section == "lfs");
 }
 
 /// <summary>What the page is told: the risky settings and whether the person trusts them. Null when there are none.</summary>
@@ -113,11 +120,13 @@ internal sealed class RepoTrustStore
 /// system config are theirs and always apply; the repository's own are found here by reading its config files, which
 /// runs nothing. Until the person trusts the repository:
 /// <list type="bullet">
-/// <item>every git call the app makes in it gets <see cref="OverridesForAsync"/>: each filter driver is turned off (an
-/// LFS file may then show as changed), the one kind of setting an automatic call (status, on start, on change, every
-/// 15 s) would still run. That is the drivers the repository defines and, for as long as it isn't trusted, the
-/// person's own global and system ones too: their filter.lfs is theirs, but the git-lfs it starts reads programs to
-/// run (lfs.extension.*.clean, lfs.customtransfer.*.path) from the repository's config (security finding N-M6);</item>
+/// <item>every git call the app makes in it gets <see cref="OverridesForAsync"/>: the filter drivers the repository
+/// defines are turned off, the one kind of setting an automatic call (status, on start, on change, every 15 s) would
+/// still run. The person's own global and system drivers stay on, with one exception: a repository whose config names
+/// a program for git-lfs to run (<see cref="RepoSettings.LfsPrograms"/>). Their filter.lfs is theirs, but the git-lfs
+/// it starts would read that program from the repository's config (security finding N-M6), so there every driver is
+/// off until the repository is trusted, and an LFS file shows as changed meanwhile. Anywhere else that would only
+/// make every LFS file look modified, for nothing: a hook or a credential helper gives git-lfs no program to run;</item>
 /// <item>commands the person starts that would run the others (fetch, pull, push, commit, stage, undo, switching
 /// branches, adding a worktree) are refused with <see cref="RepoTrustRequiredException"/>, and the page asks.</item>
 /// </list>
@@ -180,8 +189,9 @@ internal static class RepoTrust
 
     /// <summary>
     /// The config every git call in <paramref name="dir"/> gets: none once trusted, or when the repository has no risky
-    /// settings. Otherwise <see cref="RepoSettings.Overrides"/>, and the same for every other filter driver git would
-    /// find there (the person's global and system ones: see <see cref="FilterDriversAsync"/>).
+    /// settings. Otherwise <see cref="RepoSettings.Overrides"/>; and, only when the repository has
+    /// <see cref="RepoSettings.LfsPrograms"/>, the same for every other filter driver git would find there (the person's
+    /// global and system ones: see <see cref="FilterDriversAsync"/>).
     /// </summary>
     public static async Task<IReadOnlyList<(string Key, string Value)>> OverridesForAsync(string dir, CancellationToken ct = default)
     {
@@ -189,6 +199,7 @@ internal static class RepoTrust
         {
             var s = await GetSettingsAsync(dir, ct);
             if (s is not { Risky: true } || Store.IsTrusted(s.CommonDir, s.Hash)) return [];
+            if (!s.LfsPrograms) return s.Overrides;
             var all = await FilterDriversAsync(dir, s.CommonDir, ct);
             return all.Count == 0 ? s.Overrides : s.Overrides.Concat(TurnedOff(all)).Distinct().ToList();
         }
@@ -241,11 +252,13 @@ internal static class RepoTrust
     /// Every filter driver git would use in <paramref name="dir"/>, wherever it's defined: the repository's config, and the
     /// person's global and system config with what those include. Asked of git itself (config --list, which reads the
     /// files and runs nothing), since only git knows where they all are; asked again after <see cref="DriversAge"/>. Used
-    /// only for a repository with risky settings that isn't trusted. If git can't say, the last answer stands.
+    /// only for an untrusted repository with <see cref="RepoSettings.LfsPrograms"/>. If git can't say, the last answer stands.
+    /// Kept per folder, not per repository: a linked worktree can have drivers the main one hasn't (its
+    /// config.worktree, or an includeIf in the person's config that goes by folder or branch).
     /// </summary>
     private static async Task<IReadOnlyList<string>> FilterDriversAsync(string dir, string commonDir, CancellationToken ct)
     {
-        var key = RepoTrustStore.Key(commonDir);
+        var key = RepoTrustStore.Key(commonDir) + "\n" + RepoTrustStore.Key(dir);
         var known = AllDrivers.TryGetValue(key, out var hit) ? hit : ((DateTime At, IReadOnlyList<string> Drivers)?)null;
         if (known is { } k && DateTime.UtcNow - k.At < DriversAge) return k.Drivers;
         var r = await GitService.RunUnguardedAsync(dir, ["config", "--list", "-z", "--name-only"], ct: ct, timeout: TimeSpan.FromSeconds(20));

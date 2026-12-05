@@ -71,7 +71,7 @@ When a repository has settings like these, Git Changes asks above the file list:
 
 - **Trust** lets them apply again, in every worktree of that repository. LlamaTree remembers it.
 - **Not now** keeps them off. LlamaTree turns off filters for its own git calls there (Git LFS files may then show as changed), and won't fetch, pull, push, commit, stage, undo, switch branches or add a worktree there. If you ask for one of those, the question shows again.
-  - The filters turned off are the repository's and, in that repository only, your own global and system ones (Git for Windows sets up `filter.lfs` that way). Your filter is yours, but the git-lfs it starts takes programs to run from the repository's settings. In every other repository your filters run as usual.
+  - The filters turned off are the repository's own. Your global and system ones (Git for Windows sets up `filter.lfs` that way) keep running, with one exception: a repository whose settings name a program for git-lfs to run (the `lfs.` settings above). Your filter is yours, but the git-lfs it starts would take that program from the repository's settings, so in that repository, until you trust it, your filters are off too and its LFS files show as changed. In every other repository your filters run as usual.
 - If the settings change (one is added, or a value or hook changes), you're asked again.
 - To take trust back, open the ⋯ menu on the Git toolbar › *Stop Trusting This Repository's Settings*.
 
