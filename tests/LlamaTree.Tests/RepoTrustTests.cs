@@ -399,9 +399,36 @@ public sealed class RepoTrustTests : IDisposable
     }
 
     [Fact]
+    public async Task With_no_git_installed_the_message_says_so()
+    {
+        var why = GitService.TooOld(GitService.NotInstalled);
+        Assert.Contains("Git isn't installed, or LlamaTree can't find it", why);
+        Assert.Contains("PATH", why);
+        Assert.Contains("2.31", why);                    // what to install
+        Assert.DoesNotContain("too old", why);
+        Assert.DoesNotContain("couldn't tell which version", why);
+
+        repo.Commit(("a.txt", "one\n"));
+        GitService.VersionOverride.Value = () => GitService.NotInstalled;
+        try
+        {
+            var status = await GitService.GetStatusAsync(repo.Root);
+            Assert.False(status.IsRepo);
+            Assert.Equal(why, status.Error);             // what Git Changes shows
+            Assert.Equal(why, (await GitService.RunAsync(repo.Root, ["log", "-1"])).Error);
+            Assert.Equal(why, await RepoTrust.RefusalAsync(repo.Root, "fetch"));
+        }
+        finally
+        {
+            GitService.VersionOverride.Value = null;
+        }
+    }
+
+    [Fact]
     public async Task The_git_here_is_new_enough()
     {
         Assert.NotNull(await GitService.VersionAsync());
+        Assert.NotEqual(GitService.NotInstalled, await GitService.VersionAsync());
         Assert.Null(await GitService.UnsupportedAsync());
     }
 

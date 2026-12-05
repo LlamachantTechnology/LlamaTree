@@ -171,14 +171,25 @@ internal static class GitService
         }
     }
 
+    /// <summary>What <see cref="VersionAsync"/> gives when git couldn't be started at all: it isn't installed, or isn't on PATH.</summary>
+    internal static readonly Version NotInstalled = new(0, 0);
+
     private static readonly VersionCache InstalledVersion = new(async ct =>
     {
-        var r = await RunUnguardedAsync(Path.GetTempPath(), ["--version"], ct: ct, timeout: TimeSpan.FromSeconds(20));
-        return r.Ok ? ParseVersion(r.Text) : null;
+        try
+        {
+            var r = await RunUnguardedAsync(Path.GetTempPath(), ["--version"], ct: ct, timeout: TimeSpan.FromSeconds(20));
+            return r.Ok ? ParseVersion(r.Text) : null;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return NotInstalled;   // Process.Start found no git to run; asked again like any version the app can't use
+        }
     }, VersionRecheck);
 
     /// <summary>
-    /// The version of the git on PATH (git --version reads no repository); null when its answer can't be read. Asked
+    /// The version of the git on PATH (git --version reads no repository); null when its answer can't be read, and
+    /// <see cref="NotInstalled"/> when there's no git to ask. Asked
     /// once if it's one the app runs, and again every <see cref="VersionRecheck"/> while it isn't (see <see cref="VersionCache"/>).
     /// </summary>
     internal static Task<Version?> VersionAsync(CancellationToken ct = default) =>
@@ -197,6 +208,9 @@ internal static class GitService
     internal static string? TooOld(Version? version)
     {
         var need = $"Git {MinimumVersion} or newer";
+        if (version == NotInstalled)
+            return $"Git isn't installed, or LlamaTree can't find it: there's no git on its PATH to run. Install {need}, or add it to PATH. " +
+                   "LlamaTree looks again within half a minute, with no need to restart it.";
         if (version == null)
             return $"LlamaTree couldn't tell which version of Git this is (git --version). It needs {need} to check a repository's own settings, which can run programs, " +
                    "so it doesn't run git in your repositories.";
