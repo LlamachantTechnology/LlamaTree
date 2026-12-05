@@ -63,13 +63,14 @@ Any local branch can be deleted, merged or not: from the bin on its row in the b
 
 ## Repositories that can run programs
 
-A repository's own settings (its `.git/config`, a file that config includes, a submodule's config, its hooks) can tell git to run a program: a filter, an ssh command, a credential helper, a hook. LlamaTree runs git by itself, on start and every few seconds, so a folder you copied or unpacked could otherwise run something you never looked at. Your own global and system git settings always apply as usual.
+A repository's own settings (its `.git/config`, a file that config includes, the config of a submodule or of a repository checked out inside it, its hooks) can tell git to run a program: a filter, an ssh command, a credential helper, a hook. LlamaTree runs git by itself, on start and every few seconds, so a folder you copied or unpacked could otherwise run something you never looked at. Your own global and system git settings always apply as usual.
 
 When a repository has settings like these, Git Changes asks above the file list: *This repository's own settings can run programs: filter.lfs.clean, hook pre-commit. Trust it?* Hover over the question to see each setting and its value.
 
 - **Trust** lets them apply again, in every worktree of that repository. LlamaTree remembers it.
 - **Not now** keeps them off. LlamaTree turns off the repository's filters for its own git calls (Git LFS files may then show as changed), and won't fetch, pull, push, commit, stage, undo, switch branches or add a worktree there. If you ask for one of those, the question shows again.
-- If the settings change (one is added, or a value or hook changes), you're asked again.
+- If the settings change (one is added, a value or hook changes, or a submodule's git folder is somewhere else), you're asked again.
+- A submodule LlamaTree couldn't read counts too: one whose git folder is outside the repository or behind a link, or a repository whose submodules couldn't be listed. The question names it.
 - To take trust back, open the ⋯ menu on the Git toolbar › *Stop Trusting This Repository's Settings*.
 
 Repositories without such settings, such as a plain clone, never ask.

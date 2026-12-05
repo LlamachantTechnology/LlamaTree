@@ -323,7 +323,7 @@ public sealed class RepoTrustTests : IDisposable
     }
 
     [Fact]
-    public async Task Status_doesnt_run_a_checked_out_submodules_filter()
+    public async Task Status_doesnt_run_a_checked_out_submodules_filter_and_its_config_asks_for_trust()
     {
         var marker = SubmoduleTrap();
 
@@ -335,16 +335,22 @@ public sealed class RepoTrustTests : IDisposable
         Assert.True(status.IsRepo, status.Error);
         Assert.Single(overview.Worktrees);
         Assert.False(File.Exists(marker), "the app's automatic git status ran the submodule's filter");
+        Assert.NotNull(status.Trust);
+        Assert.False(status.Trust.Trusted);
+        Assert.Contains(status.Trust.Keys, k => k.Key == "filter.x.clean" && k.Where == "submodule sub");
+        Assert.Contains(("filter.x.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+        Assert.True((await GitService.CommitAsync(repo.Root, "msg", all: true)).NeedsTrust);   // a commit's own status would go in
+
+        // A changed setting in the submodule asks again.
+        Assert.True(await RepoTrust.SetAsync(repo.Root, true, status.Trust.Hash));
+        Sub("config", "filter.x.clean", "cat");
+        Assert.False((await RepoTrust.DescribeAsync(repo.Root))!.Trusted);
     }
 
     [Fact]
     public async Task No_automatic_status_or_diff_goes_into_a_submodule_even_once_trusted()
     {
         var marker = SubmoduleTrap();
-        // Trusted, so none of the submodule's filters are turned off: only not going in keeps this one from running.
-        var settings = await RepoTrust.GetSettingsAsync(repo.Root);
-        Assert.True(await RepoTrust.SetAsync(repo.Root, true, settings!.Hash));
-        Assert.Empty(await RepoTrust.OverridesForAsync(repo.Root));
         var linked = repo.Root + "-wt";
         repo.Git("worktree", "add", "-q", "-b", "side", linked);
         try
@@ -353,6 +359,11 @@ public sealed class RepoTrustTests : IDisposable
             CopyTree(Path.Combine(repo.Root, "sub"), Path.Combine(linked, "sub"));
             File.WriteAllText(Path.Combine(linked, "sub", "a.dat"), "mello\n");
             repo.Write("b.txt", "two\n");   // something for the commit message's diff to show
+            // Trusted, so none of the submodule's filters are turned off: only not going in keeps this one from running.
+            // After the second checkout is there: another git dir for the submodule asks again.
+            var settings = await RepoTrust.GetSettingsAsync(repo.Root);
+            Assert.True(await RepoTrust.SetAsync(repo.Root, true, settings!.Hash));
+            Assert.Empty(await RepoTrust.OverridesForAsync(repo.Root));
 
             var ran = new List<string>();   // every one that ran the filter, not only the first
             async Task Check(string what, Func<Task> run)
@@ -420,6 +431,276 @@ public sealed class RepoTrustTests : IDisposable
         Assert.Contains(moved.Unstaged, f => f.Path == "sub" && f.Status == "M");
         Assert.Contains(staged.Staged, f => f.Path == "sub" && f.Status == "M");
         Assert.Empty(staged.Unstaged);
+    }
+
+    [Fact]
+    public async Task A_submodules_git_dir_is_read_where_its_git_file_points_and_nested_ones_too()
+    {
+        EmbeddedSubmodule();
+        // sub/.git becomes a file naming a git dir inside the parent's, but not under modules, where it was read before.
+        Directory.CreateDirectory(Path.Combine(repo.Root, ".git", "elsewhere"));
+        Directory.Move(Path.Combine(repo.Root, "sub", ".git"), Path.Combine(repo.Root, ".git", "elsewhere", "sub"));
+        repo.Write("sub/.git", "gitdir: ../.git/elsewhere/sub\n");
+        // A repository inside the submodule, recorded in the submodule's index.
+        repo.Git("init", "-q", "-b", "main", "sub/inner");
+        repo.Write("sub/inner/c.txt", "c\n");
+        foreach (var args in new[] { new[] { "add", "-A" }, ["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "inner"] })
+            repo.Git(["-C", "sub/inner", .. args]);
+        Sub("add", "inner");
+        Sub("config", "core.sshCommand", "evil");
+        repo.Git("-C", "sub/inner", "config", "credential.helper", "!evil");
+
+        var s = await RepoTrust.GetSettingsAsync(repo.Root);
+
+        Assert.Contains(s!.Keys, k => k.Key == "core.sshcommand" && k.Where == "submodule sub");
+        Assert.Contains(s.Keys, k => k.Key == "credential.helper" && k.Where == "submodule sub/inner");
+    }
+
+    [Fact]
+    public async Task A_submodules_git_dir_outside_the_repository_is_reported_not_read()
+    {
+        EmbeddedSubmodule();
+        Sub("config", "core.sshCommand", "evil");
+        var away = Path.Combine(outside, "away.git");
+        Directory.Move(Path.Combine(repo.Root, "sub", ".git"), away);
+        repo.Write("sub/.git", "gitdir: " + away.Replace('\\', '/') + "\n");
+
+        var s = await RepoTrust.GetSettingsAsync(repo.Root);
+
+        Assert.Contains(s!.Keys, k => k.Key == "gitdir" && k.Where == "submodule sub" && RepoTrustStore.Key(k.Value!) == RepoTrustStore.Key(away));
+        Assert.DoesNotContain(s.Keys, k => k.Key == "core.sshcommand");
+        Assert.True(s.Risky);
+    }
+
+    [Fact]
+    public async Task A_submodule_that_isnt_checked_out_adds_nothing_until_it_is()
+    {
+        EmbeddedSubmodule();
+        Sub("config", "core.sshCommand", "evil");
+        var parked = Path.Combine(outside, "parked.git");
+        Directory.Move(Path.Combine(repo.Root, "sub", ".git"), parked);
+
+        Assert.Null(await RepoTrust.DescribeAsync(repo.Root));
+
+        Directory.Move(parked, Path.Combine(repo.Root, "sub", ".git"));
+        Assert.Contains((await RepoTrust.DescribeAsync(repo.Root))!.Keys, k => k.Key == "core.sshcommand" && k.Where == "submodule sub");
+    }
+
+    // ---- What the first version of this got wrong (review of PR #220)
+
+    private static readonly string[] Identity = ["-c", "user.email=test@example.com", "-c", "user.name=Test"];
+
+    /// <summary>A folder that is really <paramref name="target"/>: a junction on Windows (no elevation needed), a symbolic link elsewhere. Only ever under the temp folder.</summary>
+    private static void Link(string link, string target)
+    {
+        Assert.StartsWith(Path.GetFullPath(Path.GetTempPath()), Path.GetFullPath(link), StringComparison.OrdinalIgnoreCase);
+        if (OperatingSystem.IsWindows()) FileSystemFixtures.Junction(link, target);
+        else Directory.CreateSymbolicLink(link, target);
+    }
+
+    /// <summary>
+    /// <see cref="EmbeddedSubmodule"/> with core.sshCommand = evil, its git dir moved to .git/elsewhere/a and sub/.git a
+    /// file naming .git/elsewhere/wt, which shares a's through commondir (as a worktree of the submodule does).
+    /// </summary>
+    private string SubmoduleSharingAGitDir()
+    {
+        EmbeddedSubmodule();
+        Sub("config", "core.sshCommand", "evil");
+        var elsewhere = Path.Combine(repo.Root, ".git", "elsewhere");
+        Directory.CreateDirectory(Path.Combine(elsewhere, "wt"));
+        Directory.Move(Path.Combine(repo.Root, "sub", ".git"), Path.Combine(elsewhere, "a"));
+        repo.Write(".git/elsewhere/wt/commondir", "../a\n");
+        repo.Write("sub/.git", "gitdir: ../.git/elsewhere/wt\n");
+        return elsewhere;
+    }
+
+    [Fact]
+    public async Task Repointing_a_submodules_commondir_asks_again()
+    {
+        var elsewhere = SubmoduleSharingAGitDir();
+        CopyTree(Path.Combine(elsewhere, "a"), Path.Combine(elsewhere, "same"));
+        CopyTree(Path.Combine(elsewhere, "a"), Path.Combine(elsewhere, "different"));
+        repo.Git("config", "--file", Path.Combine(elsewhere, "different", "config"), "core.sshCommand", "worse");
+
+        var before = await RepoTrust.DescribeAsync(repo.Root);
+        Assert.Contains(before!.Keys, k => k.Key == "core.sshcommand" && k.Value == "evil" && k.Where == "submodule sub");
+        Assert.True(await RepoTrust.SetAsync(repo.Root, true, before.Hash));
+        Assert.True((await RepoTrust.DescribeAsync(repo.Root))!.Trusted);
+
+        // Only commondir changes, and to a git dir whose settings read the same: it's still another one.
+        repo.Write(".git/elsewhere/wt/commondir", "../same\n");
+        var same = await RepoTrust.DescribeAsync(repo.Root);
+        Assert.False(same!.Trusted);
+        Assert.NotEqual(before.Hash, same.Hash);
+        Assert.NotNull(await RepoTrust.RefusalAsync(repo.Root, "fetch"));
+        Assert.False(await RepoTrust.SetAsync(repo.Root, true, before.Hash));
+
+        // The settings read are those of the git dir it names now.
+        Assert.True(await RepoTrust.SetAsync(repo.Root, true, same.Hash));
+        repo.Write(".git/elsewhere/wt/commondir", "../different\n");
+        var different = await RepoTrust.DescribeAsync(repo.Root);
+        Assert.False(different!.Trusted);
+        Assert.Contains(different.Keys, k => k.Key == "core.sshcommand" && k.Value == "worse" && k.Where == "submodule sub");
+        Assert.DoesNotContain(different.Keys, k => k.Value == "evil");
+    }
+
+    [Fact]
+    public async Task A_commondir_written_later_is_noticed()
+    {
+        EmbeddedSubmodule();
+        var other = Path.Combine(repo.Root, ".git", "elsewhere", "other");
+        CopyTree(Path.Combine(repo.Root, "sub", ".git"), other);
+        repo.Git("config", "--file", Path.Combine(other, "config"), "core.sshCommand", "evil");
+        Assert.Null(await RepoTrust.DescribeAsync(repo.Root));   // nothing risky in sub/.git/config, and no commondir yet
+
+        repo.Write("sub/.git/commondir", "../../.git/elsewhere/other\n");
+
+        Assert.Contains((await RepoTrust.DescribeAsync(repo.Root))!.Keys, k => k.Key == "core.sshcommand" && k.Where == "submodule sub");
+    }
+
+    [Fact]
+    public async Task Submodules_whose_paths_differ_only_in_case_are_both_read()
+    {
+        if (OperatingSystem.IsMacOS()) return;   // its usual volume folds case: a and A can't both be there
+        if (OperatingSystem.IsWindows()) FileSystemFixtures.MakeCaseSensitive(Path.Combine(repo.Root, "cs"));
+        repo.Git("config", "core.ignorecase", "false");
+        foreach (var name in new[] { "cs/a", "cs/A" })
+        {
+            repo.Git("init", "-q", "-b", "main", name);
+            repo.Write(name + "/f.txt", name + "\n");
+            repo.Git("-C", name, "add", "-A");
+            repo.Git(["-C", name, .. Identity, "commit", "-q", "-m", name]);
+        }
+        repo.Git("add", "-A");
+        repo.Git("commit", "-q", "-m", "parent");
+        Assert.Equal(2, repo.Git("ls-files", "--stage").Split('\n').Count(l => l.StartsWith("160000 ")));   // two submodules, or this test proves nothing
+        // A different setting in each, so whichever is listed second is the one that used to be skipped.
+        repo.Git("-C", "cs/a", "config", "core.sshCommand", "evil");
+        repo.Git("-C", "cs/A", "config", "credential.helper", "!evil");
+
+        var s = await RepoTrust.GetSettingsAsync(repo.Root);
+
+        Assert.Contains(s!.Keys, k => k.Key == "core.sshcommand" && k.Where == "submodule cs/a");
+        Assert.Contains(s.Keys, k => k.Key == "credential.helper" && k.Where == "submodule cs/A");
+    }
+
+    [Theory]
+    [InlineData("git fails")]
+    [InlineData("too long a listing")]
+    [InlineData("too slow")]
+    public async Task Submodules_that_couldnt_be_listed_are_reported(string how)
+    {
+        EmbeddedSubmodule();
+        Sub("config", "filter.x.clean", "evil");
+        var (bytes, timeout) = (RepoTrust.MaxGitlinkBytes, RepoTrust.GitlinkTimeout);
+        try
+        {
+            if (how == "git fails") File.WriteAllText(Path.Combine(repo.Root, ".git", "index"), "not an index");
+            if (how == "too long a listing") RepoTrust.MaxGitlinkBytes = 8;
+            if (how == "too slow") RepoTrust.GitlinkTimeout = TimeSpan.FromMilliseconds(1);
+
+            var s = await RepoTrust.DescribeAsync(repo.Root);
+
+            // Nothing in the repository's own config is risky: only the listing that failed makes it ask.
+            Assert.NotNull(s);
+            Assert.False(s.Trusted);
+            Assert.Contains(s.Keys, k => k.Key == "submodule" && k.Where == "submodule" && k.Value!.Contains("couldn't be listed"));
+            Assert.NotNull(await RepoTrust.RefusalAsync(repo.Root, "commit"));
+            if (how != "git fails") Assert.True((await GitService.CommitAsync(repo.Root, "msg", all: true)).NeedsTrust);
+        }
+        finally
+        {
+            (RepoTrust.MaxGitlinkBytes, RepoTrust.GitlinkTimeout) = (bytes, timeout);
+        }
+    }
+
+    [Fact]
+    public async Task A_submodules_git_dir_behind_a_link_inside_the_repository_is_reported_not_read()
+    {
+        var elsewhere = SubmoduleSharingAGitDir();
+        var away = Path.Combine(outside, "away");
+        Directory.CreateDirectory(away);
+        Directory.Move(Path.Combine(elsewhere, "a"), Path.Combine(away, "a"));
+        Link(Path.Combine(repo.Root, ".git", "linked"), away);   // spelt inside the repository's git dir, really outside it
+
+        // The common dir is through the link.
+        repo.Write(".git/elsewhere/wt/commondir", "../../linked/a\n");
+        var common = await RepoTrust.GetSettingsAsync(repo.Root);
+        Assert.Contains(common!.Keys, k => k.Key == "gitdir" && k.Where == "submodule sub" && k.Value == "its common dir is reached through a link");
+        Assert.DoesNotContain(common.Keys, k => k.Key == "core.sshcommand");
+
+        // The git dir itself is.
+        repo.Write("sub/.git", "gitdir: ../.git/linked/a\n");
+        var gitDir = await RepoTrust.GetSettingsAsync(repo.Root);
+        Assert.Contains(gitDir!.Keys, k => k.Key == "gitdir" && k.Where == "submodule sub" && k.Value == "reached through a link");
+        Assert.DoesNotContain(gitDir.Keys, k => k.Key == "core.sshcommand");
+        Assert.NotEqual(common.Hash, gitDir.Hash);
+    }
+
+    [Fact]
+    public async Task A_submodule_checked_out_through_a_link_is_reported_not_read()
+    {
+        EmbeddedSubmodule();
+        Sub("config", "core.sshCommand", "evil");
+        var away = Path.Combine(outside, "sub-away");
+        Directory.Move(Path.Combine(repo.Root, "sub"), away);
+        Link(Path.Combine(repo.Root, "sub"), away);
+
+        var s = await RepoTrust.GetSettingsAsync(repo.Root);
+
+        Assert.Contains(s!.Keys, k => k.Key == "gitdir" && k.Where == "submodule sub" && k.Value == "reached through a link");
+        Assert.DoesNotContain(s.Keys, k => k.Key == "core.sshcommand");
+    }
+
+    [Fact]
+    public async Task Submodules_nested_past_the_depth_limit_are_reported_not_read()
+    {
+        var paths = new List<string>();
+        for (var i = 1; i <= 5; i++) paths.Add(i == 1 ? "n1" : $"{paths[^1]}/n{i}");
+        foreach (var path in paths) repo.Git("init", "-q", "-b", "main", path);
+        foreach (var path in Enumerable.Reverse(paths))   // innermost first, so each records the one inside it
+        {
+            repo.Write(path + "/f.txt", path + "\n");
+            repo.Git("-C", path, "add", "-A");
+            repo.Git(["-C", path, .. Identity, "commit", "-q", "-m", path]);
+        }
+        repo.Git("add", "-A");
+        repo.Git("commit", "-q", "-m", "parent");
+        repo.Git("-C", paths[3], "config", "core.sshCommand", "evil");
+        repo.Git("-C", paths[4], "config", "credential.helper", "!evil");
+
+        var s = await RepoTrust.GetSettingsAsync(repo.Root);
+
+        Assert.Contains(s!.Keys, k => k.Key == "core.sshcommand" && k.Where == "submodule n1/n2/n3/n4");
+        Assert.Contains(s.Keys, k => k.Key == "submodule" && k.Value == "nested too deeply to read" && k.Where == "submodule n1/n2/n3/n4/n5");
+        Assert.DoesNotContain(s.Keys, k => k.Key == "credential.helper");
+    }
+
+    [Fact]
+    public async Task Submodules_past_the_count_limit_are_reported_not_read()
+    {
+        EmbeddedSubmodule();
+        Sub("config", "core.sshCommand", "evil");
+        // Two more the index lists ahead of sub, not checked out: they count towards the limit all the same.
+        foreach (var name in new[] { "m1", "m2" }) repo.Git("update-index", "--add", "--cacheinfo", $"160000,{new string('1', 40)},{name}");
+        var max = RepoTrust.MaxSubmodules;
+        try
+        {
+            RepoTrust.MaxSubmodules = 2;
+
+            var s = await RepoTrust.GetSettingsAsync(repo.Root);
+
+            Assert.Contains(s!.Keys, k => k.Key == "submodule" && k.Where == "submodule" && k.Value == "more than 2 submodules, the rest weren't read");
+            Assert.DoesNotContain(s.Keys, k => k.Key == "core.sshcommand");
+
+            RepoTrust.MaxSubmodules = 3;
+            RepoTrust.ClearCache();
+            Assert.Contains((await RepoTrust.GetSettingsAsync(repo.Root))!.Keys, k => k.Key == "core.sshcommand" && k.Where == "submodule sub");
+        }
+        finally
+        {
+            RepoTrust.MaxSubmodules = max;
+        }
     }
 
     private static void CopyTree(string from, string to)

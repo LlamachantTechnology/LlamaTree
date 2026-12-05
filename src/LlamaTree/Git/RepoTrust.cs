@@ -6,13 +6,19 @@ using LlamaTree.Sessions;
 
 namespace LlamaTree.Git;
 
-/// <summary>A setting of the repository's own that can make git run a program.</summary>
+/// <summary>
+/// A setting of the repository's own that can make git run a program. Also a checked-out submodule whose settings
+/// weren't read, as "gitdir" (its git dir is outside the repository, or behind a link) or "submodule" (past the limits).
+/// </summary>
 /// <param name="Where">Which of the repository's files it's in: "local", "worktree", "worktree name", "submodule name", or "hook".</param>
 internal sealed record RiskyKey(string Key, string? Value, string Where);
 
 /// <summary>What <see cref="RepoTrust"/> found in one repository (all its worktrees and submodules share it).</summary>
 /// <param name="CommonDir">The repository's common git dir; trust is kept under it.</param>
-/// <param name="Hash">Of <paramref name="Keys"/> and their values: trust holds only while this is unchanged.</param>
+/// <param name="Hash">
+/// Of <paramref name="Keys"/> and their values, and of the git dir each checked-out submodule's settings were read from:
+/// trust holds only while this is unchanged.
+/// </param>
 /// <param name="Overrides">Config given to every git call while the repository isn't trusted (see <see cref="RepoTrust.OverridesFor"/>).</param>
 internal sealed record RepoSettings(string CommonDir, IReadOnlyList<RiskyKey> Keys, string Hash, IReadOnlyList<(string Key, string Value)> Overrides)
 {
@@ -146,6 +152,8 @@ internal static class RepoTrust
     {
         Locations.Clear();
         Settings.Clear();
+        SubmoduleScans.Clear();
+        Gitlinks.Clear();
     }
 
     /// <summary>
@@ -156,6 +164,7 @@ internal static class RepoTrust
     {
         if (await LocateAsync(dir, ct) is not { } loc) return null;
         var key = RepoTrustStore.Key(loc.CommonDir);
+        await FindSubmodulesAsync(dir, loc, ct);   // a few file stats unless an index or a submodule's .git changed
         if (Settings.TryGetValue(key, out var hit) && hit.Stamp == Stamp(loc.CommonDir)) return hit.Settings;
         var settings = await ReadAsync(dir, loc.CommonDir, ct);
         // Stamped after reading, from the files this read found, so an included file it added is watched from now on.
@@ -237,7 +246,10 @@ internal static class RepoTrust
         return loc;
     }
 
-    /// <summary>The repository's own config files: its config, each worktree's config.worktree and each submodule's config.</summary>
+    /// <summary>
+    /// The repository's own config files: its config, each worktree's config.worktree and each submodule's config, both
+    /// those kept under modules and those <see cref="FindSubmodulesAsync"/> last found checked out in a work tree.
+    /// </summary>
     private static List<(string File, string Where)> ConfigFiles(string commonDir)
     {
         var list = new List<(string, string)> { (Path.Combine(commonDir, "config"), "local"), (Path.Combine(commonDir, "config.worktree"), "worktree") };
@@ -256,7 +268,256 @@ internal static class RepoTrust
             }
         }
         Modules(Path.Combine(commonDir, "modules"), "", 0);
+        if (SubmoduleScans.TryGetValue(RepoTrustStore.Key(commonDir), out var found)) list.AddRange(found.Configs);
         return list;
+    }
+
+    // ---- Submodules checked out in the work trees
+
+    /// <summary>Submodules looked at per repository, checked out or not; past this the rest are reported as not read.</summary>
+    internal static int MaxSubmodules = 500;
+
+    /// <summary>The most of an index's listing that's read, and how long git gets to list it; past either, its submodules are reported as not listed. Tests lower these.</summary>
+    internal static int MaxGitlinkBytes = 64 << 20;
+
+    /// <inheritdoc cref="MaxGitlinkBytes"/>
+    internal static TimeSpan GitlinkTimeout = TimeSpan.FromSeconds(20);
+
+    /// <summary>How far submodules of submodules are followed; a checked-out one below this is reported as not read.</summary>
+    private const int MaxSubmoduleDepth = 4;
+
+    /// <summary>What the last look through the work trees found (see <see cref="FindSubmodulesAsync"/>).</summary>
+    /// <param name="Watched">
+    /// What it came from: the index files, the .git entries, each git dir and the files that name another (a .git file,
+    /// gitdir, commondir, there or not). It stands while <paramref name="Stamp"/> still describes them.
+    /// </param>
+    /// <param name="Unread">Submodules whose settings weren't read, reported like settings so the person is asked about them.</param>
+    /// <param name="GitDirs">
+    /// Each submodule read, with its git dir and the one that holds its config. Part of the trust hash: a submodule
+    /// pointed at another git dir is asked about again, even if that one's settings read the same.
+    /// </param>
+    private sealed record Submodules(string Stamp, List<string> Watched, List<(string File, string Where)> Configs, List<RiskyKey> Unread, List<string> GitDirs);
+
+    private static readonly ConcurrentDictionary<string, Submodules> SubmoduleScans = new(StringComparer.Ordinal);
+
+    /// <summary>The submodule paths each index lists, kept until that index file changes.</summary>
+    private static readonly ConcurrentDictionary<string, (string Stamp, List<string> Paths)> Gitlinks = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Finds the config of every submodule checked out in one of the repository's work trees: <c>sub/.git</c> as a folder
+    /// (an extracted archive, a copied project, a repository added with git add), or the git dir a <c>sub/.git</c> file
+    /// names. Git goes into these whenever a command looks at a submodule's files, whether or not they're also under
+    /// modules, so their settings count as the repository's. Which paths are submodules comes from each index, listed by
+    /// git from the repository's own git dir; nothing is run inside a submodule. A git dir outside the work tree and the
+    /// repository isn't read, nor one reached through a link, nor those past the limits: each is reported instead.
+    /// </summary>
+    private static async Task FindSubmodulesAsync(string dir, Location loc, CancellationToken ct)
+    {
+        var key = RepoTrustStore.Key(loc.CommonDir);
+        if (SubmoduleScans.TryGetValue(key, out var known) && known.Stamp == ScanStamp(loc.CommonDir, known.Watched)) return;
+        var watched = new List<string>();
+        var configs = new List<(string, string)>();
+        var unread = new List<RiskyKey>();
+        var gitDirs = new List<string>();
+        // Compared exactly, as PathText.IsInside does: a/.git and A/.git are two repositories on Linux, on a case-sensitive
+        // volume and in a case-sensitive Windows folder. At worst one spelt two ways is read twice.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var left = MaxSubmodules;
+
+        async Task WalkAsync(string top, string root, string gitDir, string prefix, int depth)
+        {
+            var index = Path.Combine(gitDir, "index");
+            watched.Add(index);
+            if (await GitlinksAsync(loc.CommonDir, index, ct) is not { } links)
+            {
+                // Git failed, took too long or listed more than is read. Whatever is checked out below may have settings
+                // of its own, so it's reported, for the repository's own index too: a listing cut short or too slow
+                // doesn't stop the person's commands (stage, commit, stash) from going into those submodules.
+                unread.Add(depth > 1
+                    ? new RiskyKey("submodule", "its own submodules couldn't be listed", "submodule " + prefix.TrimEnd('/'))
+                    : new RiskyKey("submodule", $"the submodules of {root} couldn't be listed", "submodule"));
+                return;
+            }
+            foreach (var path in links)
+            {
+                var where = "submodule " + prefix + path;
+                if (left <= 0)
+                {
+                    unread.Add(new RiskyKey("submodule", $"more than {MaxSubmodules} submodules, the rest weren't read", "submodule"));
+                    return;
+                }
+                left--;
+                if (Resolve(path, root) is not { } folder || !IsInside(folder, root)) continue;
+                var dotGit = Path.Combine(folder, ".git");
+                watched.Add(dotGit);
+                if (!Path.Exists(dotGit)) continue;   // not checked out: git doesn't go in
+                if (depth > MaxSubmoduleDepth)
+                {
+                    unread.Add(new RiskyKey("submodule", "nested too deeply to read", where));
+                    continue;
+                }
+                if (IsLink(dotGit) || IsBelowLink(folder, root))
+                {
+                    unread.Add(new RiskyKey("gitdir", "reached through a link", where));
+                    continue;
+                }
+                var real = dotGit;
+                if (!Directory.Exists(dotGit))
+                {
+                    if (FirstLine(dotGit) is not { } line || !line.StartsWith("gitdir:", StringComparison.Ordinal)) continue;   // no repository to git either
+                    if (Resolve(line[7..].Trim(), folder) is not { } named) continue;
+                    real = named;
+                }
+                bool Ours(string gitDir) => IsInside(gitDir, top) || IsInside(gitDir, loc.CommonDir);
+                if (!Ours(real))
+                {
+                    unread.Add(new RiskyKey("gitdir", real, where));
+                    continue;
+                }
+                // Inside by its spelling only: a link among its folders (.git/linked/x, say) leads anywhere. Looked at
+                // before anything is read through it.
+                bool Linked(string gitDir) => IsBelowLink(gitDir, top) || IsBelowLink(gitDir, loc.CommonDir);
+                if (Linked(real))
+                {
+                    unread.Add(new RiskyKey("gitdir", "reached through a link", where));
+                    continue;
+                }
+                // A git dir that shares another's (a worktree of the submodule) keeps its config there. The file that says
+                // so is watched whether or not it's there yet: once it's written or changed, git reads another config.
+                var pointer = Path.Combine(real, "commondir");
+                watched.Add(pointer);
+                watched.Add(real);
+                var common = real;
+                if (FirstLine(pointer) is { Length: > 0 } shared)
+                {
+                    if (Resolve(shared, real) is not { } named || !Ours(named))
+                    {
+                        unread.Add(new RiskyKey("gitdir", Resolve(shared, real) ?? shared, where));
+                        continue;
+                    }
+                    if (Linked(named))
+                    {
+                        unread.Add(new RiskyKey("gitdir", "its common dir is reached through a link", where));
+                        continue;
+                    }
+                    common = named;
+                    watched.Add(common);
+                }
+                gitDirs.Add($"{where}\0{real}\0{common}");
+                if (!seen.Add(real)) continue;
+                configs.Add((Path.Combine(common, "config"), where));
+                configs.Add((Path.Combine(real, "config.worktree"), where));
+                await WalkAsync(top, folder, real, prefix + path + "/", depth + 1);
+            }
+        }
+
+        foreach (var (root, gitDir) in WorkTrees(dir, loc, watched)) await WalkAsync(root, root, gitDir, "", 1);
+        // Stamped after looking, as the settings are: something that changed meanwhile is looked at again next time.
+        SubmoduleScans[key] = new Submodules(ScanStamp(loc.CommonDir, watched), watched, configs, unread, gitDirs);
+    }
+
+    /// <summary>Each work tree of the repository with its own git dir (which holds its index), from the files git keeps about them.</summary>
+    private static List<(string Root, string GitDir)> WorkTrees(string dir, Location loc, List<string> watched)
+    {
+        var list = new List<(string Root, string GitDir)>();
+        if (Path.GetFileName(loc.CommonDir) == ".git" && Path.GetDirectoryName(loc.CommonDir) is { } main) list.Add((main, loc.CommonDir));
+        foreach (var wt in SafeDirectories(Path.Combine(loc.CommonDir, "worktrees")))
+        {
+            var pointer = Path.Combine(wt, "gitdir");   // holds the path of that work tree's .git file
+            watched.Add(pointer);
+            if (FirstLine(pointer) is { Length: > 0 } dotGit && Path.GetDirectoryName(Resolve(dotGit, wt)) is { } root) list.Add((root, wt));
+        }
+        // Neither of those (core.worktree, or a submodule opened as a project): the work tree this folder is in.
+        if (!list.Any(x => IsSame(x.GitDir, loc.GitDir)))
+            for (var d = Path.GetFullPath(dir); d != null; d = Path.GetDirectoryName(d))
+                if (Path.Exists(Path.Combine(d, ".git"))) { list.Add((d, loc.GitDir)); break; }
+        return list;
+    }
+
+    /// <summary>
+    /// The paths an index lists as submodules (mode 160000), or null if git couldn't list them all (it failed, the
+    /// listing passed <see cref="MaxGitlinkBytes"/>, or it took longer than <see cref="GitlinkTimeout"/>). Run in the repository's
+    /// own git dir with the index named, so a submodule's index is read as a file under the repository's config, never
+    /// the submodule's; and the git dir as the work tree, so core.worktree can't narrow the listing to a folder.
+    /// </summary>
+    private static async Task<List<string>?> GitlinksAsync(string commonDir, string index, CancellationToken ct)
+    {
+        if (!File.Exists(index)) return [];
+        var stamp = Probe([index]);
+        if (Gitlinks.TryGetValue(index, out var hit) && hit.Stamp == stamp) return hit.Paths;
+        // Load-bearing: GitService.SafeConfig gives this call -c core.fsmonitor=false. Reading an index asks the file system
+        // monitor, so without it a core.fsmonitor in the repository's own config (untrusted here) would be run by this listing.
+        var r = await GitService.RunUnguardedAsync(commonDir, ["--git-dir", commonDir, "--work-tree", commonDir, "ls-files", "--stage", "-z"], ct: ct,
+            maxOutputBytes: MaxGitlinkBytes, environment: new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index }, timeout: GitlinkTimeout);
+        if (!r.Ok || r.Truncated) return null;   // the caller reports it: a listing that failed, was cut short or ran out of time hides submodules
+        var paths = new List<string>();
+        foreach (var entry in r.Text.Split('\0'))
+            if (entry.StartsWith("160000 ", StringComparison.Ordinal) && entry.IndexOf('\t') is > 0 and var tab) paths.Add(entry[(tab + 1)..]);
+        Gitlinks[index] = (stamp, paths);
+        return paths;
+    }
+
+    /// <summary>The watched files as they are now, and the worktrees git lists (a new one has an index of its own).</summary>
+    private static string ScanStamp(string commonDir, List<string> watched) =>
+        Probe(watched) + string.Join('\n', SafeDirectories(Path.Combine(commonDir, "worktrees")));
+
+    /// <summary>
+    /// Each path with a file's time and size, "d" for a folder or "-" for nothing there. A folder's time isn't used:
+    /// a submodule's .git changes with every file git writes in it.
+    /// </summary>
+    private static string Probe(IEnumerable<string> paths)
+    {
+        var sb = new StringBuilder();
+        foreach (var p in paths)
+        {
+            sb.Append(p).Append('|');
+            try
+            {
+                var info = new FileInfo(p);
+                if (info.Exists) sb.Append(info.LastWriteTimeUtc.Ticks).Append('|').Append(info.Length);
+                else sb.Append(Directory.Exists(p) ? 'd' : '-');
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { sb.Append('?'); }
+            sb.Append('\n');
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>The first line of a small file git keeps a path in (a .git file, gitdir, commondir); null if it can't be read.</summary>
+    private static string? FirstLine(string file)
+    {
+        try
+        {
+            if (!File.Exists(file)) return null;
+            using var reader = new StreamReader(file);
+            var buffer = new char[4096];
+            return new string(buffer, 0, reader.ReadBlock(buffer)).Split('\n')[0].Trim();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>A path git wrote, relative to <paramref name="folder"/> unless it's a full one; null if it isn't a path.</summary>
+    private static string? Resolve(string path, string folder)
+    {
+        try { return Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(folder, path)); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+    }
+
+    private static bool IsSame(string a, string b) => RepoTrustStore.Key(a) == RepoTrustStore.Key(b);
+
+    /// <summary>A symbolic link or junction (not a cloud folder's placeholder, which is also a reparse point). One that can't be looked at counts.</summary>
+    private static bool IsLink(string path)
+    {
+        try { return (Directory.Exists(path) ? new DirectoryInfo(path) : (FileSystemInfo)new FileInfo(path)).LinkTarget != null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+    }
+
+    /// <summary>Whether <paramref name="folder"/>, or a folder between it and <paramref name="root"/>, is a link.</summary>
+    private static bool IsBelowLink(string folder, string root)
+    {
+        for (var d = folder; d != null && IsInside(d, root); d = Path.GetDirectoryName(d))
+            if (IsLink(d)) return true;
+        return false;
     }
 
     private static IEnumerable<string> SafeDirectories(string folder)
@@ -309,6 +570,11 @@ internal static class RepoTrust
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { sb.Append('?'); }
             sb.Append('\n');
         }
+        if (SubmoduleScans.TryGetValue(RepoTrustStore.Key(commonDir), out var found))
+        {
+            foreach (var u in found.Unread) sb.Append(u.Where).Append('|').Append(u.Key).Append('|').Append(u.Value).Append('\n');
+            foreach (var g in found.GitDirs) sb.Append(g).Append('\n');
+        }
         return sb.ToString();
     }
 
@@ -321,7 +587,7 @@ internal static class RepoTrust
     {
         var keys = new List<RiskyKey>();
         var included = new List<string>();
-        var read = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var read = new HashSet<string>(StringComparer.Ordinal);   // exactly: a/.git/config and A/.git/config can be two files (see FindSubmodulesAsync)
         var queue = new Queue<(string File, string Where)>(ConfigFiles(commonDir).Where(f => File.Exists(f.File)));
         while (queue.Count > 0)
         {
@@ -333,7 +599,7 @@ internal static class RepoTrust
             if (!r.Ok) continue;
             foreach (var (origin, key, value) in ParseList(r.Text))
             {
-                if (origin != null && !string.Equals(Path.GetFullPath(origin), Path.GetFullPath(file), StringComparison.OrdinalIgnoreCase))
+                if (origin != null && !string.Equals(Path.GetFullPath(origin), Path.GetFullPath(file), StringComparison.Ordinal))
                     included.Add(Path.GetFullPath(origin));
                 if (IsInclude(key) && value is { Length: > 0 } target)
                 {
@@ -357,9 +623,11 @@ internal static class RepoTrust
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { digest = "?"; }
             keys.Add(new RiskyKey(Path.GetFileName(hook), digest, "hook"));
         }
-        keys = keys.DistinctBy(k => (k.Key, k.Value, k.Where)).OrderBy(k => k.Where == "hook" ? 1 : 0).ThenBy(k => k.Key, StringComparer.Ordinal).ToList();
-        IncludedFiles[RepoTrustStore.Key(commonDir)] = included.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        return new RepoSettings(commonDir, keys, Hash(keys), Overrides(keys));
+        SubmoduleScans.TryGetValue(RepoTrustStore.Key(commonDir), out var found);
+        if (found != null) keys.AddRange(found.Unread);
+        keys =keys.DistinctBy(k => (k.Key, k.Value, k.Where)).OrderBy(k => k.Where == "hook" ? 1 : 0).ThenBy(k => k.Key, StringComparer.Ordinal).ToList();
+        IncludedFiles[RepoTrustStore.Key(commonDir)] = included.Distinct(StringComparer.Ordinal).ToList();
+        return new RepoSettings(commonDir, keys, Hash(keys, found?.GitDirs ?? []), Overrides(keys));
     }
 
     /// <summary>Parses <c>git config --list -z --show-origin</c>: origin NUL, then key, a newline and the value (none for a bare key) NUL.</summary>
@@ -448,10 +716,12 @@ internal static class RepoTrust
         || url.StartsWith("file:", StringComparison.OrdinalIgnoreCase) || url.StartsWith('/') || url.StartsWith('\\') || url.StartsWith('.')
         || url.StartsWith('~') || url.Length >= 2 && char.IsAsciiLetter(url[0]) && url[1] == ':' && (url.Length == 2 || url[2] is '/' or '\\');
 
-    private static string Hash(IReadOnlyList<RiskyKey> keys)
+    /// <param name="gitDirs">Where each checked-out submodule's settings were read from (see <see cref="Submodules"/>). With none, the hash is as it was before these counted.</param>
+    private static string Hash(IReadOnlyList<RiskyKey> keys, IReadOnlyList<string> gitDirs)
     {
         var sb = new StringBuilder();
         foreach (var k in keys) sb.Append(k.Where).Append('\0').Append(k.Key).Append('\0').Append(k.Value ?? "\u0001").Append('\n');
+        foreach (var g in gitDirs.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)) sb.Append("gitdir\0").Append(g).Append('\n');
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
     }
 
