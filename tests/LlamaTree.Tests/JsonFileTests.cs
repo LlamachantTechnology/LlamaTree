@@ -146,6 +146,46 @@ public sealed class JsonFileTests : IDisposable
         Assert.Empty(new RelayHub(new RelayPolicy(null), path: messages).Log());
     }
 
+    /// <summary>L-A3: what a damaged file held isn't known, so nothing it might have refused is allowed.</summary>
+    [Fact]
+    public void A_damaged_control_file_denies_answering_and_closing_until_the_person_says()
+    {
+        var control = Path.Combine(folder, "control.json");
+        Assert.Equal(RelayDecision.Allow, new ControlPolicy(control).Decide(ControlAbility.Answer, "a", "p1").Decision);   // no file: as ever
+        File.WriteAllText(control, "{ damaged");
+
+        var policy = new ControlPolicy(control);
+
+        Assert.True(policy.Damaged);
+        Assert.Equal(RelayDecision.Deny, policy.Decide(ControlAbility.Answer, "a", "p1").Decision);
+        Assert.Equal(RelayDecision.Deny, policy.Decide(ControlAbility.Close, "a", "p1").Decision);
+        Assert.Equal(RelayDecision.Ask, policy.Decide(ControlAbility.Spawn, "a", "p1").Decision);
+        Assert.Single(SetAside(control));
+        Assert.Contains(JsonFile.TakeProblems(), p => p.Contains("control.json couldn't be read"));
+        // Still so after a restart, and yours to change.
+        var again = new ControlPolicy(control);
+        Assert.False(again.Damaged);
+        Assert.Equal(RelayDecision.Deny, again.Decide(ControlAbility.Close, "a", "p1").Decision);
+        again.Set(ControlAbility.Answer, ControlPolicy.Everyone, RelayDecision.Allow);
+        Assert.Equal(RelayDecision.Allow, new ControlPolicy(control).Decide(ControlAbility.Answer, "a", "p1").Decision);
+    }
+
+    [Fact]
+    public void A_damaged_relay_file_leaves_the_agents_paused_until_the_person_resumes_them()
+    {
+        var relay = Path.Combine(folder, "relay.json");
+        Assert.False(new RelayPolicy(relay).Paused);   // no file: as ever
+        File.WriteAllText(relay, "{ damaged");
+
+        Assert.True(new RelayPolicy(relay).Paused);
+        Assert.Single(SetAside(relay));
+        var again = new RelayPolicy(relay);   // still so after a restart
+        Assert.True(again.Paused);
+        Assert.Empty(again.Rules());
+        again.Paused = false;
+        Assert.False(new RelayPolicy(relay).Paused);
+    }
+
     [Fact]
     public void A_corrupt_permission_file_is_set_aside_and_asks_again_rather_than_using_the_older_copy()
     {

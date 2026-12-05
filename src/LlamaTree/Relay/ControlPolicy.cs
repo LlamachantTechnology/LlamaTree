@@ -45,8 +45,16 @@ internal sealed class ControlPolicy
     public ControlPolicy(string? path)
     {
         this.path = path;
-        rules = path == null ? [] : Load(path);
+        rules = path == null ? [] : Load(path, out Damaged);
+        // Kept, so it's still so after a restart (the damaged file is set aside by now); one that couldn't be read is left alone.
+        if (Damaged && !File.Exists(path)) Save();
     }
+
+    /// <summary>
+    /// control.json was there but couldn't be read: the rules it held aren't known, so nobody may answer prompts or close
+    /// sessions (see <see cref="Load"/>) until you say otherwise in Permissions.
+    /// </summary>
+    public readonly bool Damaged;
 
     /// <summary>Raised after any change, on whichever thread made it.</summary>
     public event Action? Changed;
@@ -97,11 +105,21 @@ internal sealed class ControlPolicy
         Changed?.Invoke();
     }
 
-    private static List<ControlRule> Load(string path)
+    private static List<ControlRule> Load(string path, out bool damaged)
     {
         // A damaged file is set aside and loses the rules: starting sessions asks again, which is the safe way round (so
         // not the older copy, which could hold a rule since taken back). Null rules are dropped.
-        return (JsonFile.Read<List<ControlRule>>(path, Options, useBackup: false) ?? [])
+        var read = JsonFile.Read<List<ControlRule>>(path, out damaged, Options, useBackup: false);
+        if (damaged)
+        {
+            // With no rule, answering prompts and closing sessions are allowed, and a rule against them may be what was
+            // lost: until you say, nobody may (shown in Permissions as rules for every session, yours to change).
+            const string told = "control.json couldn't be read, so sessions can't answer the prompts of the sessions they start, or close them, until you allow it again in Permissions.";
+            AppLog.Warn(told);
+            JsonFile.Note(told);
+            return [new(ControlAbility.Answer, Everyone, RelayDecision.Deny), new(ControlAbility.Close, Everyone, RelayDecision.Deny)];
+        }
+        return (read ?? [])
             .Where(r => r != null && !string.IsNullOrWhiteSpace(r.Scope) && r.Decision != RelayDecision.Ask)
             .DistinctBy(r => (r.Ability, r.Scope)).ToList();
     }

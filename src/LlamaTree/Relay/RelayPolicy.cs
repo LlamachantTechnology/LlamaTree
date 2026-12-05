@@ -36,7 +36,10 @@ internal sealed class RelayPolicy
     public RelayPolicy(string? path)
     {
         this.path = path;
-        (rules, paused) = path == null ? (new List<RelayRule>(), false) : Load(path);
+        var damaged = false;
+        (rules, paused) = path == null ? (new List<RelayRule>(), false) : Load(path, out damaged);
+        // Kept, so it's still paused after a restart (the damaged file is set aside by now); one that couldn't be read is left alone.
+        if (damaged && !File.Exists(path)) Save();
     }
 
     /// <summary>Raised after any change, on whichever thread made it.</summary>
@@ -109,14 +112,19 @@ internal sealed class RelayPolicy
 
     private sealed record Saved(bool Paused, List<RelayRule> Rules);
 
-    private static (List<RelayRule>, bool) Load(string path)
+    private static (List<RelayRule>, bool) Load(string path, out bool damaged)
     {
         // A damaged file is set aside and loses the rules: every session asks again, which is the safe way round (so not
         // the older copy, which could hold a rule since taken back). Null rules are dropped.
-        if (JsonFile.Read<Saved>(path, Options, useBackup: false) is { } s)
+        if (JsonFile.Read<Saved>(path, out damaged, Options, useBackup: false) is { } s)
             return ((s.Rules ?? []).Where(r => r != null && Valid(r.From, r.To) && r.Decision != RelayDecision.Ask)
                 .DistinctBy(r => (r.From, r.To)).ToList(), s.Paused);
-        return ([], false);
+        if (!damaged) return ([], false);
+        // Whether you had paused the agents is lost with it: paused, until you resume them.
+        const string told = "relay.json couldn't be read, so agents are paused (no messages between sessions, and none starting or driving another) until you resume them.";
+        AppLog.Warn(told);
+        JsonFile.Note(told);
+        return ([], true);
     }
 
     private void Save()

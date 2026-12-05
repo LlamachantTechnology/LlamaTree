@@ -31,8 +31,17 @@ internal static class JsonFile
     /// False for a store where the older copy could undo something the person took back (e.g. a permission they
     /// withdrew): a damaged file there means starting again from nothing, which asks again.
     /// </param>
-    public static T? Read<T>(string path, JsonSerializerOptions? options = null, bool useBackup = true) where T : class
+    public static T? Read<T>(string path, JsonSerializerOptions? options = null, bool useBackup = true) where T : class =>
+        Read<T>(path, out _, options, useBackup);
+
+    /// <summary>
+    /// As <see cref="Read{T}(string, JsonSerializerOptions?, bool)"/>, also saying whether the file was there but couldn't
+    /// be read or parsed (<paramref name="damaged"/>): what it held isn't known, which for a store of permissions is a
+    /// reason to start from the safest values rather than the usual ones.
+    /// </summary>
+    public static T? Read<T>(string path, out bool damaged, JsonSerializerOptions? options = null, bool useBackup = true) where T : class
     {
+        damaged = false;
         string text;
         try
         {
@@ -41,6 +50,7 @@ internal static class JsonFile
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            damaged = true;
             var kept = useBackup ? TryRead<T>(BackupPath(path), options) : null;
             Note($"{path} couldn't be read ({ex.Message})" + (kept != null ? "; the copy saved before it was used instead." : "."));
             return kept;
@@ -52,6 +62,7 @@ internal static class JsonFile
         }
         catch (Exception)   // JsonException mostly; anything the text makes deserializing throw means the same
         {
+            damaged = true;
             var moved = Quarantine(path);
             var backup = BackupPath(path);
             var restored = useBackup ? TryRead<T>(backup, options) : null;
@@ -157,7 +168,8 @@ internal static class JsonFile
         }
     }
 
-    private static void Note(string problem)
+    /// <summary>Something about a kept file to tell the person (see <see cref="TakeProblems"/>).</summary>
+    internal static void Note(string problem)
     {
         if (problems.Count < 20) problems.Enqueue(problem);
     }
