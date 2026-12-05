@@ -69,6 +69,18 @@ internal sealed partial class TerminalSession : IDisposable
     /// <summary>A first prompt that couldn't go on the command line: typed into the terminal once Claude has connected to the app.</summary>
     public string? PromptToType { get; set; }
 
+    /// <summary>
+    /// A prompt for the next start, once, typed once the agent is up in the conversation it reopens (a team's hand-off
+    /// to a collaborator that had stopped, or a lead's briefing in a conversation picked to carry on).
+    /// </summary>
+    public string? PromptAfterStart { get; set; }
+
+    /// <summary>
+    /// Whether <see cref="PromptToType"/> is sent as well as typed: a team's hand-offs are (nobody is there to press
+    /// Enter in a collaborator's session), while a panel's prompt waits for the person. Cleared once it's typed.
+    /// </summary>
+    public bool SendPromptOnce { get; set; }
+
     /// <summary>When the current process started (UTC): a Codex conversation started after it is this session's (see <see cref="CodexConversations.Live"/>).</summary>
     public DateTime StartedUtc { get; private set; }
 
@@ -111,7 +123,9 @@ internal sealed partial class TerminalSession : IDisposable
             }
             ResumeOnce = null;
             FirstPromptOnce = null;
-            PromptToType = onCommandLine ? null : firstPrompt;
+            PromptToType = (onCommandLine ? null : firstPrompt) ?? PromptAfterStart;
+            PromptAfterStart = null;
+            if (PromptToType == null) SendPromptOnce = false;   // on the command line: sent as it starts
             StartedUtc = DateTime.UtcNow;
             p.Start(command, Info.Directory, env, cols, rows, Info.Within);
         }

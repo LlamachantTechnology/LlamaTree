@@ -96,6 +96,7 @@ git clone https://github.com/LlamachantTechnology/LlamaTree && cd LlamaTree
 2. Pick where it runs (*Computer*: this one, or a [server](servers.md)) and the folder of a project. The command is `claude` by default; change it to `codex` for Codex, or to anything else (a shell, a dev server). The ▾ beside the box (or <kbd>Alt</kbd>+<kbd>Down</kbd>) lists each AI agent's command, then the shells: `cmd` (Command Prompt) on Windows, `zsh` on macOS and Linux, and `bash` on all of them (all three for a session on a server). Any other shell, such as `pwsh`, can be typed in.
 3. Choose **New conversation**, or resume one of your saved conversations.
 4. Optionally, put the session in a **project** so it's grouped with related sessions.
+5. **Do you want collaborators?** stays on *No, use one AI* for an ordinary session. *Yes, add collaborators* opens it with a [team](teams.md): other AIs that review the change, write its tests or share the work.
 
 Add two or three more. To give each task its own branch, use the **+** at the end of a project's tabs › *In a new worktree…*: LlamaTree creates the worktree on a new branch and starts a session in it.
 

@@ -264,7 +264,8 @@ host.addEventListener('message', (e) => {
       p.reject(Object.assign(new Error(m.error), { code: m.code }));
       break;
     }
-    case 'sessions': state.agents = m.agents || state.agents; state.suggestFallback = m.suggestFallback || state.suggestFallback; setServers(m.servers); syncSessions(m.sessions, m.projects || []); break;
+    case 'teams': onTeams(m.teams || []); break;
+    case 'sessions': state.agents = m.agents || state.agents; state.teamOptions = m.teamOptions || state.teamOptions; state.suggestFallback = m.suggestFallback || state.suggestFallback; setServers(m.servers); syncSessions(m.sessions, m.projects || []); break;
     case 'servers': setServers(m.servers); break;
     case 'output': onOutput(m.id, m.data); break;
     case 'replay': onReplay(m.id, m.data); break;
@@ -279,7 +280,7 @@ host.addEventListener('message', (e) => {
     case 'exited': onExited(m.id, m.code); break;
     case 'git.status': onGitStatus(m); break;
     case 'panels': onPanels(m); break;
-    case 'typePrompt': typePrompt(m.id, m.text); break;
+    case 'typePrompt': if (m.send) controlPrompt(m.id, m.text); else typePrompt(m.id, m.text); break;   // send: a team's hand-off or briefing
     case 'newConversations': showNewConversations(m.ids); break;
     case 'relay': relayChanged(m.state); break;
     case 'relay.ask': askRelay(m.from, m.to); break;
@@ -290,7 +291,8 @@ host.addEventListener('message', (e) => {
     case 'agent.ready': { const s = state.byId.get(m.id); if (s) s.readyAt = performance.now(); break; }
     // What an agent that serves its own API (OpenCode) is doing, read from it by the host: as if it had said so in OSC 7501.
     case 'agent.state': { const s = state.byId.get(m.id); if (s?.running) reportState(s, m.state); break; }
-    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); break; }
+    // A session an agent started, or a team's collaborator given its next step after it had stopped (started again).
+    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); else if (s && !s.running) restartSession(s); break; }
     case 'control.prompt': controlPrompt(m.id, m.text); break;
     case 'plugins.grants': applyGrants(m.grants); break;
     case 'plugins.changed': loadPlugins().then(() => renderGit()); break;   // a server's plugins arrived or changed
@@ -324,6 +326,8 @@ function newViewId() { return 'v' + Date.now().toString(36) + Math.random().toSt
 
 const state = {
   sessions: [],              // ordered session objects
+  teamOptions: null,         // what New Session offers for collaborators: roles, workflows and limits (the host's TeamRoles, TeamWorkflows)
+  teams: new Map(),          // lead session id -> its team (workflow, preview, members), as the host tells it
   agents: [],                // the coding agents the host knows (AgentProfile.Describe): id, name, programs, choosesId, follows, …
   byId: new Map(),
   expandedId: null,          // the open session with the keyboard: one of paneIds, or null on the tiles
@@ -2402,6 +2406,7 @@ function renderTileHeader(s) {
     projectTag(s),
     relayTileMark(s),
     startedByMark(s),
+    teamMark(s),
     h('span', { class: 'tile-title', title: s.title }, s.title),
     contextChip(s),
     gs && h(gitTabOn('changes') ? 'button' : 'span', {
@@ -4608,6 +4613,226 @@ function commandSuggestions(command, onPick = () => {}, remote = () => !!machine
   return h('button', { class: 'combo-btn', title: 'Suggested commands (Alt+Down)', tabindex: '-1', onclick: show }, iconEl('chevD'));
 }
 
+// ------------------------------------------------------------------ collaborators (a team), chosen in New Session
+
+/** The teams changed (one was made, a collaborator started or answered): the tiles' marks follow. */
+function onTeams(teams) {
+  state.teams = new Map(teams.map((t) => [t.lead, t]));
+  for (const s of state.sessions) renderTileHeader(s);
+}
+
+/** The team a session belongs to: { team, member } for its lead or one of its collaborators, else null. */
+function teamOf(s) {
+  const led = state.teams.get(s.id);
+  if (led) return { team: led, member: led.members.find((m) => m.lead) };
+  const team = s.startedBy && state.teams.get(s.startedBy);
+  const member = team?.members.find((m) => m.session === s.id);
+  return member ? { team, member } : null;
+}
+
+/** The tile's mark for a team: on the lead, how many take part; on a collaborator, its role. */
+function teamMark(s) {
+  const t = teamOf(s);
+  if (!t) return null;
+  const others = t.team.members.filter((m) => !m.lead).map((m) => `${m.name} (${m.role})`).join(', ');
+  return t.member.lead
+    ? h('span', { class: 'chip team-mark', title: `Leads a team: ${t.team.workflowName}.\n${t.team.preview}\nCollaborators: ${others}.\nThe Team panel beside the terminal shows each one’s state and answer.` }, iconEl('agent'), `Team of ${t.team.members.length}`)
+    : h('span', { class: 'chip team-mark', title: `${t.member.name} is the ${t.member.role.toLowerCase()} in this team (${t.team.workflowName}). LlamaTree hands it its steps and takes its answers back to the lead.` }, t.member.role);
+}
+
+const TEAM_WORKFLOW_HELP = {
+  review: 'Whoever writes makes the change. Each reviewer then inspects the same snapshot of it on its own (uncommitted edits and new files included) and reports back; the writer fixes what’s confirmed, and the reviewers recheck once.',
+  compare: 'Each AI proposes an approach on its own. The lead sets out the options and their trade-offs for you before any file is edited.',
+  parallel: 'The lead splits the task into separate pieces. The collaborators work at the same time (one that changes files gets a worktree of its own), and the lead brings the results together.',
+  sequence: 'They act in the order listed above (the arrows change it). Each gets the task and the output of the one before.',
+  custom: 'Describe the hand-offs in your own words. The lead carries them out.',
+};
+
+/**
+ * New Session's collaborators: the question ("Do you want collaborators?"), and, for Yes, the team (the lead, which is
+ * the Command box's AI, and a row for each collaborator with its AI and role) and how they collaborate, with a sentence
+ * saying what will happen. Choosing only configures: Start session launches it.
+ * leadCommand(): the Command box's value; blocked(): why this session can't have collaborators (a server, say), or null.
+ */
+function teamControls(leadCommand, blocked) {
+  const opts = state.teamOptions ?? { roles: [], workflows: [], maxCollaborators: 8, maxNote: 400, maxInstructions: 2000 };
+  const roleName = (id) => opts.roles.find((r) => r.id === id)?.name ?? id;
+  const writes = (id) => !!opts.roles.find((r) => r.id === id)?.writes;
+  let on = false;
+  let installed = null;   // agent ids found on this computer, once the host has looked
+  // Everyone in order, the lead among them: { lead: true, role, note } or { command, role, note }.
+  const rows = [{ lead: true, role: 'lead', note: '' }];
+  let workflow = 'review';
+
+  const segNo = h('button', { class: 'seg-btn active', type: 'button' }, 'No, use one AI');
+  const segYes = h('button', { class: 'seg-btn', type: 'button' }, 'Yes, add collaborators');
+  const why = h('div', { class: 'help' });
+  const question = h('div', { class: 'field team-question' }, h('label', {}, 'Do you want collaborators?'), h('div', { class: 'seg' }, segNo, segYes), why);
+  const list = h('div', { class: 'team-list' });
+  const addBtn = h('button', { class: 'btn', type: 'button' }, iconEl('plus'), 'Add collaborator');
+  const missing = h('div', { class: 'help' });
+  const workflowSelect = h('select', {}, opts.workflows.map((w) => h('option', { value: w.id }, w.name)));
+  const workflowHelp = h('div', { class: 'help' });
+  const instructions = h('textarea', { class: 'first-prompt', spellcheck: 'false', maxlength: String(opts.maxInstructions), hidden: true,
+    placeholder: 'For example: Claude and Codex should review each other’s changes. Ask the test reviewer to investigate any disputed findings.' });
+  const preview = h('div', { class: 'team-preview' });
+  const body = h('div', { class: 'team-body', hidden: true },
+    h('div', { class: 'field' }, h('label', {}, 'Team'), list, h('div', { class: 'inline' }, addBtn), missing),
+    h('div', { class: 'field' }, h('label', {}, 'How should they collaborate?'), comboSelect(workflowSelect), workflowHelp, instructions),
+    preview);
+
+  const agentFor = (row) => agentOf(row.lead ? leadCommand() : row.command);
+  const available = (a) => !installed || installed.includes(a.id);
+  /** Named after their agents, numbered when the team has two of one, the lead first (as the host names them). */
+  const names = () => {
+    const out = new Map();
+    const seen = new Map();
+    for (const row of [...rows].sort((a, b) => (b.lead ? 1 : 0) - (a.lead ? 1 : 0))) {
+      const base = agentFor(row)?.name ?? (row.lead ? leadCommand() : row.command) ?? 'AI';
+      const n = (seen.get(base) ?? 0) + 1;
+      seen.set(base, n);
+      out.set(row, n === 1 ? base : `${base} ${n}`);
+    }
+    return out;
+  };
+  const joined = (list) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`);
+
+  /** What will happen, in a sentence (as the host's TeamPrompts.Preview says it once the team exists). */
+  const previewText = () => {
+    const name = names();
+    const lead = rows.find((r) => r.lead);
+    const others = rows.filter((r) => !r.lead);
+    if (!others.length) return 'Add a collaborator to make a team.';
+    const n = (list) => joined(list.map((r) => name.get(r)));
+    const writers = others.filter((r) => writes(r.role));
+    const reviewers = others.filter((r) => !writes(r.role));
+    switch (workflow) {
+      case 'review': {
+        const makers = writes(lead.role) ? [lead, ...writers] : writers;
+        const checkers = reviewers.length ? reviewers : [lead];
+        if (!makers.length) return `${n(checkers)} will review the changes for your task. ${name.get(lead)} will report back here.`;
+        return `${n(makers)} will ${makers.length === 1 ? 'implement' : 'work on'} your task. ${n(checkers)} will review ${makers.length === 1 ? 'its' : 'their'} changes. ${name.get(lead)} will report back here.`;
+      }
+      case 'compare': return `${n(rows)} will each propose an approach. ${name.get(lead)} will set out the options here before any file is edited.`;
+      case 'parallel': return `${name.get(lead)} will split your task into pieces. ${n(others)} will work on ${others.length === 1 ? 'its piece' : 'theirs at the same time'}, and ${name.get(lead)} will bring the results together here.`;
+      case 'sequence': return `${rows.map((r) => name.get(r)).join(', then ')} will act in turn, each with the output of the one before. ${name.get(lead)} will report back here.`;
+      default: return `${name.get(lead)} will hand work to ${n(others)} as you describe, and report back here.`;
+    }
+  };
+
+  const render = () => {
+    const name = names();
+    const sequence = workflow === 'sequence';
+    list.replaceChildren(...rows.map((row, i) => {
+      const role = h('select', { title: 'Role: what this AI does' }, opts.roles.map((r) => h('option', { value: r.id, selected: r.id === row.role, title: r.does }, r.name)));
+      const note = h('input', { value: row.note, placeholder: 'What should it do? A short instruction', spellcheck: 'false', maxlength: String(opts.maxNote), hidden: row.role !== 'custom' });
+      role.addEventListener('change', () => { row.role = role.value; note.hidden = row.role !== 'custom'; if (!note.hidden) note.focus(); refresh(); });
+      note.addEventListener('input', () => { row.note = note.value; });
+      let ai;
+      if (row.lead) {
+        ai = h('div', { class: 'team-lead', title: 'The lead is the AI in the Command box above: you give it the task, and it reports back in this session.' },
+          h('span', { class: 'team-lead-name' }, name.get(row)), h('span', { class: 'team-tag' }, 'Lead'));
+      } else {
+        const select = h('select', { title: 'The AI this collaborator runs' }, state.agents.map((a) => h('option', {
+          value: a.programs[0], selected: agentOf(row.command)?.id === a.id, disabled: !available(a),
+        }, available(a) ? a.name : `${a.name} (not installed)`)));
+        select.addEventListener('change', () => { row.command = select.value; refresh(); });
+        ai = comboSelect(select);
+      }
+      const move = (by) => h('button', {
+        class: 'icon-btn', type: 'button', title: by < 0 ? 'Earlier in the sequence' : 'Later in the sequence', disabled: i + by < 0 || i + by >= rows.length,
+        onclick: () => { rows.splice(i + by, 0, rows.splice(i, 1)[0]); render(); },
+      }, iconEl(by < 0 ? 'chevU' : 'chevD'));
+      return h('div', { class: 'team-row' + (row.lead ? ' lead' : '') },
+        sequence && h('span', { class: 'team-order' }, `${i + 1}.`),
+        ai, comboSelect(role),
+        sequence && move(-1), sequence && move(1),
+        row.lead ? h('span', { class: 'team-remove' })
+          : h('button', { class: 'icon-btn team-remove', type: 'button', title: `Remove ${name.get(row)}`, onclick: () => { rows.splice(i, 1); render(); } }, iconEl('close')),
+        note);
+    }));
+    addBtn.disabled = rows.length - 1 >= opts.maxCollaborators;
+    addBtn.title = addBtn.disabled ? `A team can have up to ${opts.maxCollaborators} collaborators` : 'Another AI for the team, with a role of its own';
+    refresh();
+  };
+
+  /** The words that follow the choices, without rebuilding the rows (which would take the focus from one). */
+  const refresh = () => {
+    const stop = blocked();
+    segYes.disabled = !!stop && !on;
+    why.textContent = stop ?? (on
+      ? 'The AI in the Command box leads: you give it the task once, in this session. LlamaTree starts each collaborator with its own AI when its turn comes, hands the work between them, and brings the results back here.'
+      : 'Collaborators are other AIs that work with this one on your task (one writes and another reviews, say). LlamaTree starts them, hands the work between them, and brings the results back to this session.');
+    why.classList.toggle('form-error', !!stop && on);
+    const gone = state.agents.filter((a) => !available(a)).map((a) => a.name);
+    missing.textContent = gone.length ? `${joined(gone)} ${gone.length === 1 ? 'isn’t' : 'aren’t'} installed on this computer (${gone.length === 1 ? 'its command wasn’t' : 'their commands weren’t'} found), so can’t be picked.` : '';
+    missing.hidden = !gone.length;
+    if (relay.paused) { missing.hidden = false; missing.textContent += `${missing.textContent ? ' ' : ''}Agents are paused in Permissions: collaborators won’t start until you resume them.`; }
+    workflowHelp.textContent = TEAM_WORKFLOW_HELP[workflow] ?? '';
+    instructions.hidden = workflow !== 'custom';
+    preview.textContent = previewText();
+    const leadRow = list.querySelector('.team-lead-name');
+    if (leadRow) leadRow.textContent = names().get(rows.find((r) => r.lead));
+  };
+
+  const set = (yes) => {
+    if (yes && blocked()) return;
+    on = yes;
+    segNo.classList.toggle('active', !on);
+    segYes.classList.toggle('active', on);
+    body.hidden = !on;
+    // The first Yes starts the team with one collaborator: another AI than the lead's when one is installed.
+    if (on && rows.length === 1) addRow();
+    else render();
+  };
+  const addRow = () => {
+    const lead = agentOf(leadCommand());
+    const taken = new Set(rows.map((r) => agentFor(r)?.id));
+    const pick = state.agents.find((a) => available(a) && !taken.has(a.id)) ?? state.agents.find((a) => available(a) && a.id !== lead?.id) ?? state.agents.find(available) ?? state.agents[0];
+    // A first collaborator reviews; later ones take the roles not yet in the team.
+    const used = new Set(rows.map((r) => r.role));
+    const role = ['reviewer', 'test-writer', 'test-reviewer', 'implementer'].find((r) => !used.has(r)) ?? 'reviewer';
+    rows.push({ command: pick?.programs[0] ?? 'claude', role, note: '' });
+    render();
+  };
+  segNo.addEventListener('click', () => set(false));
+  segYes.addEventListener('click', () => set(true));
+  addBtn.addEventListener('click', addRow);
+  workflowSelect.addEventListener('change', () => { workflow = workflowSelect.value; render(); if (workflow === 'custom') instructions.focus(); });
+  request('agents.installed', {}).then((ids) => {
+    installed = ids || [];
+    // A collaborator picked before the host had looked may not be installed: it moves to one that is.
+    for (const row of rows) if (!row.lead && agentOf(row.command) && !available(agentOf(row.command))) row.command = state.agents.find(available)?.programs[0] ?? row.command;
+    render();
+  }).catch(() => {});
+  render();
+
+  return {
+    question, body, refresh,
+    get on() { return on; },
+    /** The team to send with the session, or null for one AI. Throws, in words for the form, when it can't start as it is. */
+    spec() {
+      if (!on) return null;
+      const stop = blocked();
+      if (stop) throw new Error(stop);
+      const others = rows.filter((r) => !r.lead);
+      if (!others.length) throw new Error('Add a collaborator, or choose “No, use one AI”.');
+      for (const row of rows) {
+        if (row.role === 'custom' && !row.note.trim()) throw new Error(`Say what ${names().get(row)} should do: a custom role needs a short instruction.`);
+        const agent = agentFor(row);
+        if (!row.lead && agent && !available(agent)) throw new Error(`${agent.name} isn’t installed on this computer, so it can’t be a collaborator: pick another AI for it.`);
+      }
+      if (workflow === 'custom' && !instructions.value.trim()) throw new Error('Describe how the collaborators should work together.');
+      const lead = rows.find((r) => r.lead);
+      return {
+        workflow, instructions: workflow === 'custom' ? instructions.value.trim() : undefined,
+        leadRole: lead.role, leadNote: lead.note.trim() || undefined, leadPlace: rows.indexOf(lead),
+        collaborators: others.map((r) => ({ command: r.command, role: r.role, note: r.note.trim() || undefined })),
+      };
+    },
+  };
+}
+
 /**
  * from: a panel's button { directory, name, project, prompt }: the dialog opens filled in, and the session's first start
  * is a new conversation beginning with the (editable) prompt.
@@ -4639,6 +4864,7 @@ function showAddDialog(mode = 'new', from = null) {
     wtHost.hidden = true;
     setPlaceholder();
     showStarts();
+    team.refresh();
     if (mode === 'resume') setMode('resume');   // that computer's conversations
     else { fillFolder(); loadWorktrees(); }
   };
@@ -4656,6 +4882,11 @@ function showAddDialog(mode = 'new', from = null) {
   const starts = startsField(null, from ? from.project : defaultProjectId());   // its project's, unless you pick
   startsFollowProject(starts, project);
   const showStarts = () => { starts.el.hidden = !agentOf(command.value.trim() || DEFAULT_COMMAND) || !!serverValue(); };
+  // Collaborators: asked just above the Command box, whose AI leads the team (see teamControls).
+  const team = teamControls(() => command.value.trim() || DEFAULT_COMMAND, () => (
+    machine || serverValue() ? 'Collaborators aren’t available yet for a session on a server: they need a lead on this computer.'
+      : !agentOf(command.value.trim() || DEFAULT_COMMAND) ? 'Collaborators need an AI agent as the command (the lead), such as claude or codex.'
+      : null));
   let picked = null;   // the saved conversation chosen in "Resume existing conversation"
   // A new conversation's folder starts as the project's last one (projectFolder), and follows the project and computer
   // picked until you type or browse to one of your own. Not on a server: what's remembered is this computer's folders.
@@ -4717,9 +4948,11 @@ function showAddDialog(mode = 'new', from = null) {
     if (mode === 'resume' ? !picked : !d) { error.hidden = false; error.textContent = mode === 'resume' ? 'Choose a conversation.' : 'Choose a folder.'; return; }
     const cmd = command.value.trim() || DEFAULT_COMMAND;
     const startWithApp = starts.el.hidden ? undefined : starts.select.value;
+    let teamSpec;
+    try { teamSpec = team.spec() ?? undefined; } catch (e) { error.hidden = false; error.textContent = e.message; return; }
     const list = [{
       directory: d, name: name.value.trim(), command: cmd, prompt: firstPrompt ? firstPrompt.value.trim() : undefined,
-      conversation: mode === 'resume' ? picked?.sessionId : undefined, startWithApp,
+      conversation: mode === 'resume' ? picked?.sessionId : undefined, startWithApp, team: teamSpec,
     }];
     if (mode === 'new' && !wtHost.hidden && wtHost.dataset.for === d) {   // only ticks made for this folder
       for (const cb of wtHost.querySelectorAll('input[type=checkbox]:checked')) {
@@ -4802,6 +5035,7 @@ function showAddDialog(mode = 'new', from = null) {
     else text = `${agent.choosesId ? 'Gets a conversation of its own' : 'Starts a new conversation'} and reopens it each time the session or the app restarts, following it ${agent.follows}.`;
     commandNote.textContent = text;
     showStarts();
+    team.refresh();   // the lead is the Command box's AI
   }
   command.addEventListener('input', updateNote);
   const suggest = commandSuggestions(command, updateNote, () => !!(machine || serverValue()));   // the box's drop-down arrow
@@ -4816,12 +5050,14 @@ function showAddDialog(mode = 'new', from = null) {
     browserHost,
     field('Name', name, 'Leave it empty to use the folder\'s name.'),
     firstPrompt && field('First prompt', firstPrompt, 'From the panel. Starts a new conversation in this session; edit it first if you like.'),
+    team.question,
     field('Command', h('div', { class: 'combo' }, command, suggest), commandNote),
+    team.body,
     project.el,
     starts.el,
     wtHost,
     error,
-  ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), h('button', { class: 'btn primary', onclick: add }, firstPrompt ? 'Start session' : 'Add')]);
+  ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), h('button', { class: 'btn primary', onclick: add }, 'Start session')]);
   $('#modalHost .modal').classList.add('wide');
   setMode(mode);
 }

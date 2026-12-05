@@ -12,6 +12,7 @@ Everything about using LlamaTree, one page per topic. The same pages are on [lla
 - [Sessions and projects](sessions.md): sessions, their status dots and conversations, projects, and the Project view.
 - [Git and diffs](git.md): Git Changes, Git Repository, branches, pull requests and side-by-side diffs.
 - [Panels and messages](panels.md): panels agents show beside the terminal, and messages between sessions.
+- [Collaborators](teams.md): open a session with a team of AIs, each with a role, and a way for them to work together.
 - [Helper sessions](helpers.md): agents starting, driving and closing sessions of their own.
 - [Sessions on a server](servers.md): run sessions on another machine over SSH, beside your local ones.
 - [AI agents](agents.md): the agents LlamaTree works with, what each gets, and other commands.

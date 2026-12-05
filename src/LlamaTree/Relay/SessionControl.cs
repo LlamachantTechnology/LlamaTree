@@ -20,8 +20,9 @@ internal interface IControlHost
     /// starts with <paramref name="prompt"/>; its id. With <paramref name="within"/>, the folder must really be inside that
     /// one, links resolved, on the computer it runs on (a link inside an allowed folder can lead anywhere); the session
     /// is started in the folder as resolved. Throws <see cref="ControlException"/> when it isn't.
+    /// With <paramref name="command"/>, it runs that agent instead (a team's collaborator, which the person chose).
     /// </summary>
-    Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within);
+    Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? command = null);
 
     /// <summary>A new worktree of <paramref name="parent"/>'s repository on the new branch <paramref name="branch"/>; its folder. Throws <see cref="ControlException"/>.</summary>
     Task<string> AddWorktreeAsync(string parent, string branch);
@@ -222,6 +223,49 @@ internal sealed class SessionControl
         }
     }
 
+    /// <summary>The most prompts a minute a team's hand-offs may type for one lead (a step can ask eight collaborators at once).</summary>
+    public const int HandoffsPerMinute = 40;
+
+    /// <summary>
+    /// Starts a collaborator of the team <paramref name="from"/> leads: a session running <paramref name="command"/>, the
+    /// agent the person chose for it in New Session, starting on <paramref name="prompt"/>. It goes in the lead's folder,
+    /// in a new worktree on <paramref name="branch"/>, or in <paramref name="directory"/>, a worktree made for it before.
+    /// The person chose the team themselves, so they aren't asked again; a rule against the lead starting sessions still
+    /// holds, as do the limits. Called by LlamaTree for the team (never with an agent's own choice of command or folder).
+    /// </summary>
+    public async Task<(string Id, string Directory)> StartMemberAsync(string from, string name, string command, string prompt, string? branch = null, string? directory = null)
+    {
+        var me = Me(from);
+        name = (name ?? "").Trim();
+        if (name.Length > MaxName) name = name[..MaxName];
+        prompt = (prompt ?? "").Trim();
+        CheckPrompt(prompt);
+        if (policy.Decide(ControlAbility.Spawn, me.Id, me.Project, me.StartedBy != null).Decision == RelayDecision.Deny)
+        {
+            AddLog(from, null, "start", $"\"{name}\": not allowed", false);
+            throw new ControlException("A rule in LlamaTree's Permissions stops this session starting sessions, so its collaborators can't be started. The person can change that under Permissions › Agents.");
+        }
+        Take(from, SpawnsPerMinute, "start");
+        CheckLimits(me, hold: true);
+        try
+        {
+            var dir = branch != null ? await host.AddWorktreeAsync(from, branch) : directory ?? me.Directory;
+            var id = await host.StartAsync(from, name, dir, prompt, dir, command);
+            lock (gate) prompted[id] = (now(), false, FirstStartGrace);
+            AddLog(from, id, "start", $"\"{name}\" ({command}) in {dir}", true);
+            return (id, dir);
+        }
+        catch (ControlException e)
+        {
+            AddLog(from, null, "start", $"\"{name}\": {e.Message}", false);
+            throw;
+        }
+        finally
+        {
+            lock (gate) if (--starting[from] == 0) starting.Remove(from);
+        }
+    }
+
     /// <summary>
     /// A prompt is typed into a terminal as text, so it may hold no control characters (Esc would break out of the
     /// paste and send keys of its own: Shift+Tab, Enter on a prompt) other than new lines and tabs; and it can't be a
@@ -344,14 +388,19 @@ internal sealed class SessionControl
     public List<(ControlSession Session, string Status)> Children(string from) =>
         host.Sessions().Where(s => s.StartedBy == from).Select(s => (s, s.Running ? StatusOf(s.Id) : Exited)).ToList();
 
-    /// <summary>Types a prompt into a session <paramref name="from"/> started, which must be idle.</summary>
-    public void Prompt(string from, string target, string text)
+    /// <summary>
+    /// Types a prompt into a session <paramref name="from"/> started, which must be idle. For a team's hand-off
+    /// (<paramref name="handoff"/>) a session that isn't running is started again first, in its conversation.
+    /// </summary>
+    public void Prompt(string from, string target, string text, bool handoff = false)
     {
         var child = Child(from, target);
         text = (text ?? "").Trim();
         CheckPrompt(text);
-        switch (child.Running ? StatusOf(child.Id) : Exited)
+        var stopped = !child.Running;
+        switch (stopped ? Exited : StatusOf(child.Id))
         {
+            case Exited when handoff: break;
             case Exited: throw new ControlException($"\"{child.Name}\" isn't running.");
             case Working: throw new ControlException($"\"{child.Name}\" is still working. Wait for it (wait_for_session) before sending another prompt.");
             case Asking: throw new ControlException($"\"{child.Name}\" is waiting for an answer to a prompt. See what it asks (get_session), then answer_prompt.");
@@ -362,9 +411,10 @@ internal sealed class SessionControl
             if (prompted.TryGetValue(child.Id, out var p) && !p.SawWorking && now() - p.At < p.Grace)
                 throw new ControlException($"\"{child.Name}\" hasn't started on its last prompt yet. Wait for it (wait_for_session) before sending another.");
         }
-        Take(from, PromptsPerMinute, "prompt");
-        lock (gate) prompted[child.Id] = (now(), false, StartGrace);
-        host.TypePrompt(child.Id, text);
+        if (handoff) Take(from, HandoffsPerMinute, "handoff");
+        else Take(from, PromptsPerMinute, "prompt");
+        lock (gate) prompted[child.Id] = (now(), false, stopped ? FirstStartGrace : StartGrace);
+        host.TypePrompt(child.Id, text);   // the host starts a stopped session first
         AddLog(from, child.Id, "prompt", Clip(text, 200), true);
     }
 
@@ -405,6 +455,52 @@ internal sealed class SessionControl
             cancel.ThrowIfCancellationRequested();
         }
     }
+
+    /// <summary>
+    /// For a team's hand-off: waits until a session <paramref name="from"/> started is done with its prompt (idle after
+    /// working, or stopped), its state is no longer <paramref name="seen"/>, or <paramref name="timeout"/> has passed.
+    /// A permission prompt isn't the end of it: the state says so, and the wait goes on.
+    /// </summary>
+    public async Task<(string State, bool Done)> WaitStateAsync(string from, string target, string? seen, TimeSpan timeout, CancellationToken cancel = default)
+    {
+        var child = Child(from, target);
+        var until = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            Task changed;
+            string state;
+            bool done;
+            var current = Me(child.Id);
+            lock (gate)
+            {
+                state = current.Running ? status.GetValueOrDefault(child.Id, Idle) : Exited;
+                var p = prompted.GetValueOrDefault(child.Id, (At: DateTime.MinValue, SawWorking: true, Grace: StartGrace));
+                // Just started or prompted, it may not show as running or working yet: neither means it's done.
+                var early = !p.SawWorking && now() - p.At <= p.Grace;
+                done = state != Working && state != Asking && !early;
+                changed = (statusChanged.TryGetValue(child.Id, out var t) ? t : statusChanged[child.Id] = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            }
+            var left = until - DateTime.UtcNow;
+            if (done || state != seen || left <= TimeSpan.Zero) return (state, done);
+            await Task.WhenAny(changed, Task.Delay(left < PollEvery ? left : PollEvery, cancel));
+            cancel.ThrowIfCancellationRequested();
+        }
+    }
+
+    /// <summary>How often a wait looks again without a change of state: for the start grace, and a process that stopped.</summary>
+    public TimeSpan PollEvery { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>What a session <paramref name="from"/> started was last asked and answered, from its conversation.</summary>
+    public SessionReport? ReportOf(string from, string target) => host.Report(Child(from, target).Id);
+
+    /// <summary>Types a note from LlamaTree itself into a running session (a team's lead, told its step finished); not for an agent's use.</summary>
+    public void Tell(string id, string text)
+    {
+        if (Find(id) is { Running: true }) host.TypePrompt(id, text);
+    }
+
+    /// <summary>A session by its id, or null; no check of who asks (for LlamaTree's own use, not an agent's).</summary>
+    public ControlSession? Find(string id) => host.Sessions().FirstOrDefault(s => s.Id == id);
 
     /// <summary>Answers the permission prompt of a session <paramref name="from"/> started: its first choice (yes) or Esc (no).</summary>
     public void Answer(string from, string target, bool approve)
@@ -512,6 +608,8 @@ internal sealed class SessionControl
             if (q.Count >= perMinute)
                 throw new ControlException(what == "start"
                     ? $"This session has started {perMinute} sessions in the last minute; wait a little."
+                    : what == "handoff"
+                    ? $"This session's team has made {perMinute} hand-offs in the last minute; wait a little."
                     : $"This session has sent {perMinute} prompts in the last minute; wait a little.");
             q.Enqueue(t);
         }

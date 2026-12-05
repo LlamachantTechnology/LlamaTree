@@ -19,7 +19,7 @@ public class SessionControlTests
 
         public readonly List<string?> Within = [];
 
-        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within)
+        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? command = null)
         {
             Within.Add(within);
             var p = List.First(s => s.Id == parent);

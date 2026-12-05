@@ -2,6 +2,8 @@
 
 An agent can start sessions of its own: another agent like itself, working in parallel on a separate piece of the job. It hands over the task, waits for the result, and closes the helper when it's done, while you watch every helper in its own tile.
 
+To pick the AIs yourself, each with a role (one writes, another reviews), open the session with [collaborators](teams.md) instead.
+
 ## What it looks like
 
 Ask a session something like "split out the flaky test fix into its own branch and keep going on the webhook". The agent starts a helper named *fix-flaky-tests*, on a new branch in a worktree of its own, with the whole task as its first prompt. The helper appears as a tile in the same project, with its own Git panel. The first agent carries on, checks back when it's ready, reads what the helper did, and closes it.
