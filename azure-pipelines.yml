@@ -74,15 +74,32 @@ jobs:
     pool:
       vmImage: 'ubuntu-latest'
     steps:
-      - checkout: none
+      - checkout: self
+        fetchDepth: 0
+        fetchTags: false
+      # main itself, or the tag v<Version> exactly (v1.4.4: the project's version), on a commit main has: a tag can be put
+      # on any commit, so the commit is checked, not only the tag's name. Values come in through the environment, never
+      # pasted into the script, so a ref's name can't become code.
       - script: |
+          set -eu
+          fail() { echo "##vso[task.logissue type=error]$1"; exit 1; }
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/LlamaTree/LlamaTree.csproj | head -n 1)
+          printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "LlamaTree.csproj's <Version> isn't a version (1.2.3): '$version'."
+          git fetch --no-tags --quiet origin +refs/heads/main:refs/remotes/origin/main
           case "$SOURCE_BRANCH" in
-            refs/heads/main|refs/tags/v[0-9]*) echo "Releasing from $SOURCE_BRANCH" ;;
-            *) echo "##vso[task.logissue type=error]Releases are made from main or a version tag (v1.2.3), not $SOURCE_BRANCH."; exit 1 ;;
+            refs/heads/main) ;;
+            refs/tags/*)
+              tag=${SOURCE_BRANCH#refs/tags/}
+              [ "$tag" = "v$version" ] || fail "The tag $tag isn't v$version, the version in LlamaTree.csproj."
+              ;;
+            *) fail "Releases are made from main or a version tag (v$version), not $SOURCE_BRANCH." ;;
           esac
-        displayName: 'Check the branch'
+          git merge-base --is-ancestor "$SOURCE_VERSION" refs/remotes/origin/main || fail "Commit $SOURCE_VERSION isn't on main."
+          echo "Releasing LlamaTree $version from $SOURCE_BRANCH ($SOURCE_VERSION)"
+        displayName: 'Check the branch, tag and version'
         env:
           SOURCE_BRANCH: $(Build.SourceBranch)
+          SOURCE_VERSION: $(Build.SourceVersion)
 
   - ${{ if parameters.macOS }}:
     - job: macOS
@@ -166,14 +183,16 @@ jobs:
           targetType: inline
           script: |
             $version = ([xml](Get-Content src/LlamaTree/LlamaTree.csproj)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
-            $tag = '$(Build.SourceBranchName)'
-            if ('$(Build.SourceBranch)' -like 'refs/tags/*' -and $tag -ne "v$version") {
+            $tag = $env:SOURCE_BRANCH_NAME
+            if ($env:SOURCE_BRANCH -like 'refs/tags/*' -and $tag -ne "v$version") {
               throw "Tag $tag doesn't match the project version $version."
             }
             if ($env:WINDOWS -ne 'True' -and $env:LINUX -ne 'True' -and $env:MACOS -ne 'True') { throw 'Tick at least one platform.' }
             Write-Host "##vso[task.setvariable variable=AppVersion]$version"
             Write-Host "Building LlamaTree $version"
         env:
+          SOURCE_BRANCH: $(Build.SourceBranch)             # through the environment: a ref's name is never pasted into the script
+          SOURCE_BRANCH_NAME: $(Build.SourceBranchName)
           WINDOWS: ${{ parameters.windows }}
           LINUX: ${{ parameters.linux }}
           MACOS: ${{ parameters.macOS }}
