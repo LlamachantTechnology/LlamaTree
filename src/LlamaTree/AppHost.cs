@@ -1015,6 +1015,20 @@ internal sealed partial class AppHost
     /// </summary>
     private async Task MoveSessionFolderAsync(TerminalSession s, string to, bool stop)
     {
+        // One move at a time: a second one, of the folder the first has just put in place, could take the same
+        // sessions, and the first's end would let them start while the second still rewrites their conversations.
+        // Checked and set on the app's thread before anything is awaited, so two can't both get past it.
+        if (folderMoving) throw new InvalidOperationException("Another folder is still moving. Try again once it has finished.");
+        folderMoving = true;
+        try { await MoveOneSessionFolderAsync(s, to, stop); }
+        finally { folderMoving = false; }
+    }
+
+    /// <summary>Whether a folder move (<see cref="MoveSessionFolderAsync"/>) is under way, conversations included.</summary>
+    private bool folderMoving;
+
+    private async Task MoveOneSessionFolderAsync(TerminalSession s, string to, bool stop)
+    {
         var from = PathText.TrimEnd(Path.GetFullPath(s.Info.Directory));
         if (FolderMove.Problem(from, to) is { } problem) throw new InvalidOperationException(problem);
         to = PathText.TrimEnd(Path.GetFullPath(to));

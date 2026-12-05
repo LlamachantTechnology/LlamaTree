@@ -221,7 +221,7 @@ internal static class FolderMove
     {
         var pattern = CwdPattern(from);
         var replacement = "$1" + JsonText(PathText.TrimEnd(Path.GetFullPath(to))).Replace("$", "$$");
-        var temp = file + ".llamatree-move";
+        var temp = file + ".llamatree-move-" + Guid.NewGuid().ToString("N")[..8];   // its own: never another rewrite's
         var changed = false;
         long read;
         using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
