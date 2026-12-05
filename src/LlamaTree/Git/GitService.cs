@@ -1390,10 +1390,21 @@ internal static class GitService
         var section = "branch." + branch;
         var removed = await RunAsync(dir, ["config", "--remove-section", section]);
         if (removed.Ok) return (null, null);
-        // A branch with no settings fails too ("no such section"): only settings still there afterwards are reported.
-        var stillThere = await RunAsync(dir, ["config", "--get-regexp", "^" + System.Text.RegularExpressions.Regex.Escape(section) + "\\."]);
-        return (null, stillThere.Ok ? (removed.Error.Trim().Length > 0 ? removed.Error.Trim() : "git config failed.") : null);
+        // A branch with no settings fails too ("no such section"): only settings still there afterwards, or that can't be
+        // looked for, are reported. --get-regexp exits 1 when nothing matches; anything else that isn't 0 is a failure.
+        var stillThere = await RunAsync(dir, ["config", "--get-regexp", "^" + PosixRegexEscape(section) + "\\."]);
+        if (stillThere.ExitCode == 1) return (null, null);
+        var why = removed.Error.Trim().Length > 0 ? removed.Error.Trim() : "git config failed.";
+        return (null, stillThere.Ok ? why : $"{why} (whether any are left couldn't be checked either)");
     }
+
+    /// <summary>
+    /// <paramref name="text"/> as a POSIX extended regular expression (git config --get-regexp's) that matches only
+    /// itself: a backslash before each of ^.[$()|*+?{\, which POSIX takes as that character. Not .NET's Regex.Escape,
+    /// whose escapes (of a space or "#", say) POSIX leaves undefined.
+    /// </summary>
+    internal static string PosixRegexEscape(string text) =>
+        string.Concat(text.Select(c => "^.[$()|*+?{\\".Contains(c) ? "\\" + c : c.ToString()));
 
     /// <summary>
     /// The worktree where the branch is in the middle of a rebase or a bisect, or null. Its HEAD is detached meanwhile,

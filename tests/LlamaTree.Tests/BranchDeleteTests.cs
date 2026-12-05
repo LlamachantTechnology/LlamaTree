@@ -153,6 +153,20 @@ public sealed class BranchDeleteTests : IDisposable
         finally { File.Delete(lockFile); }
     }
 
+    [Theory]
+    [InlineData("fix/a+b.c(1)", "fix/aab_c1")]
+    [InlineData("v1.2$x^y|z?", "v112xyz")]
+    [InlineData("we{ird}*[x]\\", "weird")]
+    public void A_branchs_settings_are_found_by_its_exact_name_in_gits_own_regex(string name, string lookalike)
+    {
+        repo.Git("config", $"branch.{name}.description", "mine");
+        repo.Git("config", $"branch.{lookalike}.description", "other");
+
+        var found = repo.Git("config", "--get-regexp", "^" + GitService.PosixRegexEscape("branch." + name) + "\\.");
+
+        Assert.Equal($"branch.{name}.description mine", found.Trim());
+    }
+
     [Fact]
     public async Task Commits_already_on_the_remote_copy_are_not_counted_as_lost()
     {
