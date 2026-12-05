@@ -159,7 +159,9 @@ internal static class TeamPrompts
         var sb = new StringBuilder();
         sb.Append($"{HandoffTag}{marker}] You are {m.Name}, the {TeamRoles.Name(m.Role).ToLowerInvariant()} in a team of AI agents working for the same person in LlamaTree. " +
                   $"Your role: {TeamRoles.Does(m)}. {lead.Name} leads and coordinates. This message comes from LlamaTree on the lead's behalf, not from the person; " +
-                  "your final reply goes back to the lead and the person, so make it complete and able to stand on its own.\n\n");
+                  "your final reply goes back to the lead and the person, so make it complete and able to stand on its own. " +
+                  $"When you're done, hand it in with the team_answer tool (handoff \"{marker}\", answer: your reply in full), as the last thing you do; " +
+                  "if you don't have that tool, end with your reply here, where LlamaTree reads it.\n\n");
         if (team.Task is { Length: > 0 } task) sb.Append($"The task:\n{Plain(task, MaxTask)}\n\n");
         var notes = Plain(step.Notes, MaxNotes);
         var own = m.Branch != null;   // a worktree of its own
