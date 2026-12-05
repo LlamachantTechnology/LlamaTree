@@ -50,6 +50,9 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
     /// <summary>Whether <paramref name="session"/> leads a team, so gets the team tools.</summary>
     private bool LeadsTeam(string session) => HasControl && teams?.IsLead(session) == true;
 
+    /// <summary>Whether <paramref name="session"/> may be a team's collaborator, so gets team_answer.</summary>
+    private bool AnswersTeam(string session) => HasControl && teams?.MayAnswer(session) == true;
+
     /// <summary>The reply to <paramref name="message"/>, or null for a notification (which gets none).</summary>
     public JsonObject? Handle(string session, JsonElement message) => HandleAsync(session, message).GetAwaiter().GetResult();
 
@@ -82,7 +85,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             case "ping":
                 return Result(id, new JsonObject());
             case "tools/list":
-                return Result(id, new JsonObject { ["tools"] = JsonNode.Parse(relay == null ? ToolsJson : LeadsTeam(session) ? ToolsWithTeamJson : HasControl ? ToolsWithControlJson : ToolsWithRelayJson) });
+                return Result(id, new JsonObject { ["tools"] = JsonNode.Parse(relay == null ? ToolsJson : LeadsTeam(session) ? ToolsWithTeamJson : AnswersTeam(session) ? ToolsWithAnswerJson : HasControl ? ToolsWithControlJson : ToolsWithRelayJson) });
             case "tools/call":
             {
                 if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
@@ -266,6 +269,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             }
             case "team_retry":
                 return t.Retry(session, Arg("member"));
+            case "team_answer":
+                return t.Answer(session, Arg("handoff"), Arg("answer"));
             default:
                 return null;
         }
@@ -552,6 +557,24 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
     private static readonly string ToolsWithControlJson = ToolsJson[..ToolsJson.LastIndexOf(']')] + "," + RelayToolsJson + "," + ControlToolsJson + "]";
 
     private static readonly string ToolsWithTeamJson = ToolsWithControlJson[..ToolsWithControlJson.LastIndexOf(']')] + "," + TeamToolsJson + "]";
+
+    private static readonly string ToolsWithAnswerJson = ToolsWithControlJson[..ToolsWithControlJson.LastIndexOf(']')] + "," + AnswerToolJson + "]";
+
+    /// <summary>A collaborator's: how it hands its answer back, whatever its agent and however that saves its conversation.</summary>
+    private const string AnswerToolJson = """
+          {
+            "name": "team_answer",
+            "description": "Hands in your answer to a LlamaTree team hand-off (a prompt that starts [LlamaTree team hand-off <id>]): LlamaTree gives it to the team's lead. Call it once, when you've finished, as the last thing you do, with your reply in full.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "handoff": { "type": "string", "description": "The hand-off's id, from its first line." },
+                "answer": { "type": "string", "description": "Your reply in full, as the hand-off asked for it, written to stand on its own." }
+              },
+              "required": ["handoff", "answer"]
+            }
+          }
+        """;
 
     private const string TeamToolsJson = """
           {

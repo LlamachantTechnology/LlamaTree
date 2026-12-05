@@ -117,7 +117,10 @@ public class TeamTests
             lock (List) List.RemoveAll(s => s.Id == id);
         }
 
-        public SessionReport? Report(string id) => conversations.TryGetValue(id, out var c) ? new SessionReport(c.Prompt, c.Reply, null) : null;
+        /// <summary>Set, no conversation can be read (an agent that changed how it saves them, as agy 1.5.25 did).</summary>
+        public bool Unreadable;
+
+        public SessionReport? Report(string id) => !Unreadable && conversations.TryGetValue(id, out var c) ? new SessionReport(c.Prompt, c.Reply, null) : null;
     }
 
     /// <summary>The lead's folder as a counter: each change to it makes the next snapshot a new one.</summary>
@@ -512,6 +515,68 @@ public class TeamTests
         Assert.Contains("Codex (Test writer): finished", text);
         Assert.DoesNotContain("I'll add the tests", text);
         Assert.Contains("snapshot005", StartedAs("grok").Prompt);   // the reviewer sees the tests, not the folder as it was mid-way
+    }
+
+    /// <summary>The hand-off id in a prompt, as a collaborator reads it from the first line.</summary>
+    private static string HandoffOf(string prompt) => System.Text.RegularExpressions.Regex.Match(prompt, @"hand-off ([0-9a-f]{8})]").Groups[1].Value;
+
+    private async Task<(string Id, string Name, string Command, string Directory, string Prompt)> Asked(string command)
+    {
+        for (var i = 0; i < 200 && !host.Started.Any(s => s.Command == command); i++) await Task.Delay(20);
+        return StartedAs(command);
+    }
+
+    [Fact]
+    public async Task An_answer_handed_in_with_team_answer_counts_even_when_its_conversation_cant_be_read()
+    {
+        await Make(Spec(TeamWorkflows.Review, TeamRoles.Lead, 0, ("agy", TeamRoles.Reviewer), ("codex", TeamRoles.Reviewer)));
+        host.Unreadable = true;
+        host.List.Add(new ControlSession("solo", "Solo", @"D:other", "p1", null, true, true));
+        using var temp = new TempFolder();
+        var mcp = new PanelMcp(new PanelStore(temp.File("panels.json")), new RelayHub(new RelayPolicy(null)), control, runner);
+        static JsonElement Msg(string json) => JsonDocument.Parse(json).RootElement;
+        async Task<System.Text.Json.Nodes.JsonNode> Answer(string session, string handoff, string answer) =>
+            (await mcp.HandleAsync(session, Msg(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 9, method = "tools/call",
+                @params = new { name = "team_answer", arguments = new { handoff, answer } } }))))!["result"]!;
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var agy = await Asked("agy");
+        var codex = await Asked("codex");
+        Assert.Contains("team_answer", agy.Prompt);   // the hand-off says how to hand the answer in
+        Assert.Contains("\"team_answer\"", (await mcp.HandleAsync(agy.Id, Msg("""{ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }""")))!.ToJsonString());
+        Assert.DoesNotContain("\"team_answer\"", (await mcp.HandleAsync("solo", Msg("""{ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }""")))!.ToJsonString());
+
+        // Another session can't answer for it, nor anyone a hand-off that doesn't exist.
+        Assert.True((await Answer(codex.Id, HandoffOf(agy.Prompt), "not mine"))["isError"]!.GetValue<bool>());
+        Assert.True((await Answer(agy.Id, "0badc0de", "nothing asked"))["isError"]!.GetValue<bool>());
+
+        var handed = await Answer(agy.Id, HandoffOf(agy.Prompt), "Antigravity: no issues found.");
+        Assert.False(handed["isError"]!.GetValue<bool>());
+        Assert.False((await Answer(codex.Id, $"[LlamaTree team hand-off {HandoffOf(codex.Prompt)}]", "Codex: one finding."))["isError"]!.GetValue<bool>());
+
+        var text = await Finish();
+        Assert.Contains("Antigravity: no issues found.", text);
+        Assert.Contains("Codex: one finding.", text);
+        Assert.DoesNotContain("FAILED", text);
+        Assert.True((await Answer(agy.Id, HandoffOf(agy.Prompt), "again"))["isError"]!.GetValue<bool>());   // its answer is already in
+    }
+
+    [Fact]
+    public async Task A_lead_that_isnt_waiting_is_told_when_a_collaborator_needs_the_person()
+    {
+        await Make(Spec(TeamWorkflows.Review, TeamRoles.Lead, 0, ("codex", TeamRoles.Reviewer)));
+        var answered = new TaskCompletionSource();
+        host.StartupQuestion = answered.Task;   // the step can't end until the person answers Codex
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");   // and the lead ended its turn
+        for (var i = 0; i < 400 && !host.Typed.Any(t => t.Id == "lead"); i++) await Task.Delay(50);
+        var told = Assert.Single(host.Typed, t => t.Id == "lead");
+        Assert.Contains("Codex", told.Text);
+        Assert.Contains("waiting for the person", told.Text);
+        Assert.Contains("team_wait", told.Text);
+
+        answered.SetResult();
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
     }
 
     [Fact]
