@@ -36,9 +36,28 @@ internal sealed class ClaudeAgent(Func<string?, string?>? themeFile = null) : Ag
 
     public override string CompactCommand => "/compact";
 
-    /// <summary>Haiku with no tools or MCP servers, not saved (so it doesn't appear among the conversations to resume).</summary>
-    public override string HeadlessCommand => "claude -p --model haiku --tools \"\" --strict-mcp-config --no-session-persistence --output-format text";
+    /// <summary>
+    /// Haiku with no tools or MCP servers, not saved (so it doesn't appear among the conversations to resume), and with
+    /// no settings but the person's own: --setting-sources user leaves out a folder's .claude/settings.json and
+    /// settings.local.json, whose hooks claude -p would run with no trust question (review B2), and disableAllHooks
+    /// turns off the person's own hooks too, which have no business with a diff. Both checked with Claude Code 2.1.337.
+    /// The JSON is quoted the one way a program started directly, cmd and /bin/sh all read alike.
+    /// </summary>
+    public override string HeadlessCommand => "claude -p --model haiku --tools \"\" --strict-mcp-config --setting-sources user " +
+        "--settings \"{\\\"disableAllHooks\\\":true}\" --no-session-persistence --output-format text";
     public override bool HeadlessHasNoTools => true;
+    public override bool HeadlessChangesNothing => true;
+
+    /// <summary>
+    /// Even with no tools, claude -p reads the file named by an @path in the prompt and sends its text along (checked
+    /// with Claude Code 2.1.337: @path, @"a path", after a space or 。、？！, with / or \). So the prompt goes without
+    /// any "@" (<see cref="HeadlessAgent.WithoutMentions"/>), and Claude Code is told not to read mentions as well.
+    /// </summary>
+    public override bool HeadlessReadsMentions => true;
+
+    /// <summary>CLAUDE_CODE_DISABLE_FILE_MENTIONS: newer Claude Code (2.1.337 has it) then leaves an @path as text. Older ones ignore it.</summary>
+    public override IReadOnlyDictionary<string, string> HeadlessEnvironment { get; } =
+        new Dictionary<string, string> { ["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] = "1" };
 
     /// <summary>
     /// Claude asks by putting a menu where its prompt box was: a permission prompt, a question (AskUserQuestion), a plan

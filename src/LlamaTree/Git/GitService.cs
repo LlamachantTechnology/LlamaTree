@@ -129,14 +129,110 @@ internal static class GitService
     /// <param name="timeout">Ends git and returns a failed result if it runs longer than this.</param>
     /// <remarks>
     /// In a repository whose own settings can run programs and that the person hasn't trusted, git also gets
-    /// <see cref="RepoTrust.OverridesForAsync"/>: its filter drivers turned off.
+    /// <see cref="RepoTrust.OverridesForAsync"/>: its filter drivers turned off. A git too old to honour those
+    /// (<see cref="MinimumVersion"/>) isn't run at all: the result is a failure that says why (<see cref="UnsupportedAsync"/>).
+    /// Nor is git run when the drivers to turn off couldn't be listed (<see cref="RepoFiltersUnknownException"/>).
     /// </remarks>
     public static async Task<GitResult> RunAsync(string dir, IEnumerable<string> args, string? stdin = null, CancellationToken ct = default,
         int? maxOutputBytes = null, IReadOnlyDictionary<string, string?>? environment = null, TimeSpan? timeout = null)
     {
-        var overrides = await RepoTrust.OverridesForAsync(dir, ct);
+        if (await UnsupportedAsync(ct) is { } why) return new GitResult(1, [], why);
+        IReadOnlyList<(string Key, string Value)> overrides;
+        try { overrides = await RepoTrust.OverridesForAsync(dir, ct); }
+        catch (RepoFiltersUnknownException ex) { return new GitResult(1, [], ex.Message); }   // can't be turned off: not run
         return await RunUnguardedAsync(dir, args, stdin, ct, maxOutputBytes, WithOverrides(environment, overrides), timeout);
     }
+
+    // ---- The git that's installed
+
+    /// <summary>
+    /// The oldest git the app runs in a repository. Both things <see cref="RepoTrust"/> stands on came with 2.31: config
+    /// given in the environment (GIT_CONFIG_COUNT, see <see cref="WithOverrides"/>), which an older git ignores, and
+    /// rev-parse --path-format, without which the repository's settings aren't found at all. On an older git every
+    /// repository would count as having nothing risky, and its filters would run (security finding N-M7).
+    /// </summary>
+    internal static readonly Version MinimumVersion = new(2, 31);
+
+    /// <summary>For a test: the version to take git to be (null: unreadable), in the test's own async flow only.</summary>
+    internal static readonly AsyncLocal<Func<Version?>?> VersionOverride = new();
+
+    /// <summary>How long an answer the app can't work with (too old, unreadable) stands before git is asked again.</summary>
+    internal static readonly TimeSpan VersionRecheck = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// What git --version said, kept: for good once it's a version the app runs, otherwise for <paramref name="recheck"/>.
+    /// The app's host outlives its window, so "update Git, then restart" wouldn't be noticed by closing and opening the
+    /// window; asking again is. Not more often than that, because every git call asks first.
+    /// </summary>
+    /// <param name="read">Asks git; null when its answer can't be read.</param>
+    internal sealed class VersionCache(Func<CancellationToken, Task<Version?>> read, TimeSpan recheck, Func<DateTime>? clock = null)
+    {
+        private readonly Func<DateTime> clock = clock ?? (() => DateTime.UtcNow);
+        private sealed record Answer(Version? Version, DateTime At);
+        private volatile Answer? known;   // one reference, so git calls on other threads see a whole answer
+
+        public async Task<Version?> GetAsync(CancellationToken ct = default)
+        {
+            if (known is { } k && (k.Version >= MinimumVersion || clock() - k.At < recheck)) return k.Version;
+            var version = await read(ct);
+            known = new Answer(version, clock());
+            return version;
+        }
+    }
+
+    /// <summary>What <see cref="VersionAsync"/> gives when git couldn't be started at all: it isn't installed, or isn't on PATH.</summary>
+    internal static readonly Version NotInstalled = new(0, 0);
+
+    private static readonly VersionCache InstalledVersion = new(async ct =>
+    {
+        try
+        {
+            var r = await RunUnguardedAsync(Path.GetTempPath(), ["--version"], ct: ct, timeout: TimeSpan.FromSeconds(20));
+            return r.Ok ? ParseVersion(r.Text) : null;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return NotInstalled;   // Process.Start found no git to run; asked again like any version the app can't use
+        }
+    }, VersionRecheck);
+
+    /// <summary>
+    /// The version of the git on PATH (git --version reads no repository); null when its answer can't be read, and
+    /// <see cref="NotInstalled"/> when there's no git to ask. Asked
+    /// once if it's one the app runs, and again every <see cref="VersionRecheck"/> while it isn't (see <see cref="VersionCache"/>).
+    /// </summary>
+    internal static Task<Version?> VersionAsync(CancellationToken ct = default) =>
+        VersionOverride.Value is { } fake ? Task.FromResult(fake()) : InstalledVersion.GetAsync(ct);
+
+    /// <summary>"git version 2.51.1.windows.1", "git version 2.39.5 (Apple Git-154)": its first two or three numbers.</summary>
+    internal static Version? ParseVersion(string text)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(text, @"git version (\d{1,5})\.(\d{1,5})(?:\.(\d{1,5}))?");
+        if (!m.Success) return null;
+        int Part(int i) => int.Parse(m.Groups[i].Value, System.Globalization.CultureInfo.InvariantCulture);
+        return m.Groups[3].Success ? new Version(Part(1), Part(2), Part(3)) : new Version(Part(1), Part(2));
+    }
+
+    /// <summary>Why the app won't run this git in a repository, for the person, or null when it will.</summary>
+    internal static string? TooOld(Version? version)
+    {
+        var need = $"Git {MinimumVersion} or newer";
+        if (version == NotInstalled)
+            return $"Git isn't installed, or LlamaTree can't find it: there's no git on its PATH to run. Install {need}, or add it to PATH. " +
+                   "LlamaTree looks again within half a minute, with no need to restart it.";
+        if (version == null)
+            return $"LlamaTree couldn't tell which version of Git this is (git --version). It needs {need} to check a repository's own settings, which can run programs, " +
+                   "so it doesn't run git in your repositories.";
+        return version >= MinimumVersion ? null
+            : $"Git {version} is too old: LlamaTree needs {need}. With Git {version} it can't check a repository's own settings, which can run programs, or turn them off, " +
+              "so it doesn't run git in your repositories. Update Git: LlamaTree looks again within half a minute, with no need to restart it.";
+    }
+
+    /// <summary>
+    /// <see cref="TooOld"/> for the git on PATH: every repository is treated as untrusted, since nothing could be turned off
+    /// in it, so neither the app's own git calls nor the person's commands run there.
+    /// </summary>
+    internal static async Task<string?> UnsupportedAsync(CancellationToken ct = default) => TooOld(await VersionAsync(ct));
 
     /// <summary>
     /// The environment that adds <paramref name="overrides"/> to git's config, after any the environment already adds.

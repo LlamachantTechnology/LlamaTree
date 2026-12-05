@@ -7028,14 +7028,17 @@ function suggestLevelMenu(s, x, y) {
   ]);
 }
 
-/** Who writes a session's suggested commit message: its agent, or the first installed one that can (the host says which) for a session whose agent can't. */
+/**
+ * Who writes a session's suggested commit message: its agent when it can change nothing (Claude, Codex, Grok), else the first of those
+ * installed (the host says which). With none installed, an agent that keeps its tools writes, once you say yes (see withConsent).
+ */
 function suggestedBy(s) {
   const agent = agentOf(s.command);
   return agent?.suggests ? agent.name : state.suggestFallback ?? 'Claude';
 }
 
 /**
- * Visual Studio's "Generate commit message": the session's agent writes one for what Commit would take. It replaces the box's text
+ * Visual Studio's "Generate commit message": the session's agent (see suggestedBy) writes one for what Commit would take. It replaces the box's text
  * as an edit, so Ctrl+Z brings back what was there.
  */
 async function suggestCommitMessage(s) {
@@ -7043,7 +7046,17 @@ async function suggestCommitMessage(s) {
   s.suggesting = true;
   s.commitUi?.update();
   try {
-    const text = await request('git.suggestMessage', { id: s.id, detail: suggestLevel() });
+    const detail = suggestLevel();
+    const text = await withConsent('suggest:' + s.id, (allow) => request('git.suggestMessage', { id: s.id, detail, allow }), ({ name }) => ({
+      title: `Let ${name} write the commit message?`,
+      body: [
+        h('p', {}, 'None of Claude Code, Codex or Grok is installed: they write it with no way to change anything.'),
+        h('p', {}, `${name} would write it with its tools on. The changes are text from wherever they came from (a pull request, a vendored file), and text there could have ${name} read or change your files, or run commands.`),
+        h('p', {}, 'You’re asked each time. Read changes you didn’t write before you say yes.'),
+      ],
+      ok: `Use ${name}`,
+    }));
+    if (typeof text === 'symbol') return;   // said no (or asked already, which the busy button doesn't let happen)
     const msg = s.commitUi?.msg;
     if (msg?.isConnected) {
       msg.focus();
@@ -7061,6 +7074,75 @@ async function suggestCommitMessage(s) {
   } finally {
     s.suggesting = false;
     s.commitUi?.update();
+  }
+}
+
+/** Who is asking for a yes now ('suggest:<session id>' or 'plugin:<plugin id>'), and when each plugin was last told no. */
+const consentAsking = new Set();
+const consentRefused = new Map();
+/** After a no, a plugin's further questions are refused without asking for this long, so it can't keep the dialog coming back. */
+const CONSENT_QUIET_MS = 60_000;
+/** The Yes button waits this long, so a click or Enter meant for something else doesn't answer it. */
+const CONSENT_ARM_MS = 1_000;
+/** What withConsent gives back when the person said no. */
+const CONSENT_NO = Symbol('no');
+/** What it gives back when the person wasn't asked: the same asker's question is waiting for their answer already. */
+const CONSENT_BUSY = Symbol('busy');
+/** What it gives back when a plugin was told no within the last minute: not asked again, and not sent to the host. */
+const CONSENT_QUIET = Symbol('quiet');
+
+const consentQuiet = (who) => who.startsWith('plugin:') && Date.now() - (consentRefused.get(who) ?? 0) < CONSENT_QUIET_MS;
+
+/**
+ * Sends a request that may need the person's yes: Suggest, or a plugin's question, when no agent that answers without asking is
+ * installed. send(allow) makes the request; when the host answers { consent }, the person is asked (dialog(consent) gives the
+ * title, body and Yes label) and, on yes, it's sent again with the one-use token. Gives back the host's answer, or CONSENT_NO,
+ * CONSENT_BUSY or CONSENT_QUIET. A request that needs no yes always just runs. The dialog waits for an open dialog to close rather
+ * than replace it; when it had to wait, the host is asked again first, so the token (good for five minutes) is a fresh one. One
+ * asker has one question waiting at a time (the host keeps a few tokens per asker, never pushing out another's); after a no, a
+ * plugin isn't asked again for a minute, nor sent to the host meanwhile.
+ */
+async function withConsent(who, send, dialog) {
+  if (consentQuiet(who)) return CONSENT_QUIET;
+  let res = await send(undefined);
+  if (!res?.consent) return res;
+  // Taken only now, with a question for the person: with Claude installed, a plugin's questions all just run (round 8).
+  if (consentAsking.has(who)) return CONSENT_BUSY;
+  if (consentQuiet(who)) return CONSENT_QUIET;
+  consentAsking.add(who);
+  try {
+    // Wait for any open dialog to close, asking the host again after a wait (for a fresh token), and again until no dialog
+    // opened meanwhile: the person's own dialog is never replaced by this one.
+    while (!$('#modalHost').hidden) {
+      while (!$('#modalHost').hidden) await new Promise((r) => setTimeout(r, 250));
+      res = await send(undefined);
+      if (!res?.consent) return res;
+    }
+    const issued = Date.now();
+    const { title, body, ok: okLabel } = dialog(res.consent);
+    const yes = await new Promise((resolve) => {
+      let answered = false;
+      const answer = (v) => { if (!answered) { answered = true; resolve(v); } };
+      const ok = h('button', { class: 'btn primary', disabled: true, onclick: () => { answer(true); closeModal(); } }, okLabel);
+      openModal(title, h('div', { class: 'consent-body' }, body), [
+        h('button', { class: 'btn', 'data-autofocus': true, onclick: () => { answer(false); closeModal(); } }, 'Cancel'),
+        ok,
+      ]);
+      onModalClose = () => answer(false);   // closed any other way
+      setTimeout(() => { ok.disabled = false; }, CONSENT_ARM_MS);
+    });
+    if (!yes) {
+      consentRefused.set(who, Date.now());
+      return CONSENT_NO;
+    }
+    const again = await send(res.consent.token);
+    if (again?.consent) {
+      throw new Error(Date.now() - issued > 4.5 * 60_000 ? 'That yes came too late: it’s good for five minutes. Try again.'
+        : 'That yes couldn’t be used: the agents installed changed, or it was replaced by a newer question. Try again.');
+    }
+    return again;
+  } finally {
+    consentAsking.delete(who);
   }
 }
 
@@ -7278,7 +7360,8 @@ async function gitOp(s, type, paths) {
 
 async function renderRepo(s, body) {
   if (!s.git?.isRepo) {
-    body.replaceChildren(h('div', { class: 'git-message' }, s.git ? `${s.directory} is not inside a Git repository.` : 'Loading…'));
+    // A git error (a Git too old to run here, say) is said as it is in Git Changes, not passed off as "no repository".
+    body.replaceChildren(h('div', { class: 'git-message' }, !s.git ? 'Loading…' : s.git.error ? `Git error: ${s.git.error}` : `${s.directory} is not inside a Git repository.`));
     return;
   }
   // An unborn branch has no history to load, and git log would only fail.
@@ -10995,7 +11078,7 @@ function projectRows(projectId) {
     const o = s.git?.root && projectView.repos.get(s.git.root.toLowerCase());
     rows.push({
       path: s.directory, branch: s.git?.branch ?? null, main: false, missing: false, ahead: 0, behind: 0, changes: 0, merged: false,
-      repo: null, sessions: [s], noRepo: s.git ? !s.git.isRepo : false, pending: !s.git || (s.git.isRepo && !o), error: o?.error ?? null,
+      repo: null, sessions: [s], noRepo: s.git ? !s.git.isRepo : false, gitError: s.git?.isRepo ? null : s.git?.error ?? null, pending: !s.git || (s.git.isRepo && !o), error: o?.error ?? null,
     });
   }
   return rows;
@@ -11076,7 +11159,7 @@ function renderProjectView() {
     },
     h('span', { class: 'dot ' + (lead ? statusClass(lead) : 'exited'), title: lead ? statusText(lead) : 'No session in this worktree' }),
     h('div', { class: 'pv-branch' },
-      h('b', { title: row.branch ?? '' }, row.branch ?? (row.noRepo ? 'not a Git repository' : row.pending ? '…' : '(detached)')),
+      h('b', { title: row.branch ?? row.gitError ?? '' }, row.branch ?? (row.gitError ? 'Git can’t be used here' : row.noRepo ? 'not a Git repository' : row.pending ? '…' : '(detached)')),
       h('span', { title: row.path }, row.path, row.main ? ' · main worktree' : '', row.missing ? ' · folder missing' : '')),
     h('div', { class: 'pv-session' }, row.sessions.length
       ? row.sessions.map((s, i) => [i > 0 && ', ', h('span', { class: 'pv-name', title: s.name }, s.name)])
@@ -11160,7 +11243,7 @@ function projectRowDetail(row, files, overlapOf, pr) {
 
   // Worth knowing
   const hints = [];
-  if (row.noRepo) hints.push({ text: 'This folder isn\'t in a Git repository, so there\'s nothing to compare.' });
+  if (row.noRepo) hints.push({ text: row.gitError ?? 'This folder isn\'t in a Git repository, so there\'s nothing to compare.' });
   if (row.pending) hints.push({ text: 'Reading the repository…' });
   if (row.error) hints.push({ text: row.error, warn: true });
   if (row.behind && base) hints.push({ text: `${row.behind} commit${row.behind === 1 ? '' : 's'} behind ${base}: bring ${base} in before opening or updating a pull request.` });
@@ -12999,15 +13082,16 @@ const PLUGIN_ACCESS = {
   },
   ask: {
     verb: 'ask Claude about your sessions', title: 'Ask Claude about your sessions',
-    about: 'Put questions about the sessions it sees to Claude, run once each time with your own sign-in, over their conversations. Claude runs with no tools, so it can’t read files, run commands or change anything. Without Claude Code installed, Codex answers instead, and Codex can read your files. The plugin sees the answers. Needs “See your sessions” too.',
+    about: 'Put questions about the sessions it sees to Claude, run once each time with your own sign-in, over their conversations. Claude runs with no tools to read files, run commands or change anything with, and a file named in a question as @path isn’t read either. Without Claude Code installed, you’re asked each time before another agent answers. The plugin sees the answers. Needs “See your sessions” too.',
     dialog: (p) => [
       h('p', {}, `${p.title} is a plugin, from ${plugins.folder}\\${p.id}. It asks to put questions about your sessions to Claude:`),
       h('ul', {},
         h('li', {}, 'each question runs Claude Code once (Codex sessions too), headless, with your own sign-in, the way Suggest a commit message does, and counts against your usage;'),
         h('li', {}, 'the question goes with the sessions’ conversations: your prompts, what the agent answered and the tools it used;'),
-        h('li', {}, 'Claude runs with no tools or MCP servers and saves no conversation: it sees only what is sent to it, and can’t read a file, run a command or change anything;'),
-        h('li', {}, h('strong', {}, 'without Claude Code installed, Codex answers instead. '),
-          'It runs read-only, so it can’t change anything, but it can read any file you can (your SSH keys, say), and a plugin could ask it to and see what it read.')),
+        h('li', {}, 'Claude runs with no tools or MCP servers and saves no conversation, so it has nothing to read a file, run a command or change anything with;'),
+        h('li', {}, 'Claude Code itself reads a file named as @path in what it’s asked, even with no tools. So LlamaTree sends every @ as ＠, which Claude Code doesn’t read, and the plugin can’t have a file read that way;'),
+        h('li', {}, h('strong', {}, 'without Claude Code installed, you’re asked each time before another agent answers. '),
+          'Codex can read any file you can (your SSH keys, say) even when run read-only, and the others may keep their tools, so a plugin could have it read a file and see what it read. Allowing this doesn’t let one answer without asking.')),
       h('p', {}, 'The plugin sees the answers. Allow only a plugin you trust. You can change your answer any time in Permissions, on the palette menu.'),
     ],
   },
@@ -13947,9 +14031,11 @@ function relayNotify(s) {
     s.wokenAt = null;
   }
   relay.told[s.id] = n;
-  const names = [...(relay.from[s.id] ?? [])].map((id) => `"${relayName(id)}"`);
+  // A name is someone else's text (a plugin's title, a name another agent gave its conversation): typed with no keys of
+  // its own, so it can't end the paste and have the rest typed as keys, and no longer than a name needs to be.
+  const names = [...(relay.from[s.id] ?? [])].map((id) => `"${typeable(relayName(id)).slice(0, 100)}"`);
   const text = `[LlamaTree] ${n === 1 ? 'A message has' : `${n} messages have`} come from ${names.length ? names.join(' and ') : 'another session'}. Read ${n === 1 ? 'it' : 'them'} with the read_messages tool, and answer with send_message: the sender doesn't see what you write here.`;
-  s.term.paste(text);
+  s.term.paste(typeable(text));
   // The turn this starts answers the other session, so its end doesn't flag this one (see turnEnded).
   s.act.forMessages = true;
   s.act.waitingBefore = s.attention;
@@ -14274,8 +14360,8 @@ const pluginSessionInfo = (s) => ({
  *                          `index`, its number among the prompts, is the fallback): Claude's full-screen mode keeps no
  *                          terminal scrollback, so the conversation is where a prompt can be jumped to. { index }
  * With "ask" access (and "sessions"):
- *   ask { question, ids, history } → { answer, writer, sessions }: Claude run headless with no tools (or Codex read-only
- *                          when Claude isn't installed; writer names it) answers the question from the conversations of the sessions named; history is earlier
+ *   ask { question, ids, history } → { answer, writer, sessions }: Claude run headless with no tools (or, when Claude
+ *                          isn't installed, another agent installed, once the person says yes to it; writer names it) answers the question from the conversations of the sessions named; history is earlier
  *                          [{ question, answer }] of the same chat, so a follow-up makes sense
  * Any plugin, with no access asked for:
  *   getData → what it last saved with setData, or null
@@ -14347,9 +14433,35 @@ async function pluginRequest(p, m) {
         .filter((x) => x && typeof x.question === 'string' && typeof x.answer === 'string')
         .map((x) => ({ question: x.question.slice(0, 4000), answer: x.answer.slice(0, 4000) }));
       const about = ids.map((id) => { const i = pluginSessionInfo(state.byId.get(id)); return { id, name: i.name, project: i.project, status: i.status }; });
-      return request('plugins.ask', { question, history, sessions: about });
+      // No Claude Code: another agent answers only if you say yes, to this question, shown as the host will send it (with
+      // characters that don't show written out). The plugin's history isn't sent to it, so what you see is all it's asked.
+      const res = await withConsent('plugin:' + p.id,
+        (allow) => request('plugins.ask', { plugin: p.id, question, history: allow ? [] : history, sessions: about, allow }),
+        ({ name, tools, question: shown }) => ({
+          title: `Let ${name} answer ${p.title}?`, body: consentQuestionBody(p, name, tools, shown, about), ok: `Let ${name} answer`,
+        }));
+      if (res === CONSENT_NO) throw new Error('You didn’t let an agent other than Claude answer.');
+      if (res === CONSENT_BUSY) throw new Error('Another of its questions is waiting for your answer: ask again after that.');
+      if (res === CONSENT_QUIET) throw new Error('You said no to its last question in the past minute, so you weren’t asked again.');
+      return res;
     }
   }
+}
+
+/**
+ * What the dialog asking whether `name` may answer a plugin's question says: what that agent can do, the whole question, and the
+ * sessions it's about. Nothing else goes to the agent: not the plugin's earlier questions and answers.
+ */
+function consentQuestionBody(p, name, tools, question, about) {
+  return [
+    h('p', {}, `${p.title} asks about your sessions. Claude Code, which answers with no tools at all, isn’t installed.`),
+    h('p', {}, tools
+      ? `${name} would answer instead, over the sessions’ conversations, with its tools on: it could read or change your files, or run commands, and the plugin sees what it answers.`
+      : `${name} would answer instead, over the sessions’ conversations. It can read any file you can (your SSH keys, say), and the plugin sees what it answers.`),
+    h('p', {}, `Its question, all of it, about ${about.map((x) => x.name).join(', ')}:`),
+    h('blockquote', { class: 'consent-question' }, question),
+    h('p', {}, 'Nothing else from the plugin goes with it: its earlier questions and answers are left out. You’re asked for each question.'),
+  ];
 }
 
 // What a plugin asks for its own tab, and its requests. Only its own frame is listened to, so it can't speak for

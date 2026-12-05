@@ -99,7 +99,7 @@ public sealed class HostThreadTests : IDisposable
         // Nothing should wait like this on the host's thread; if something does, the command still ends.
         var command = OperatingSystem.IsWindows() ? "cmd /c echo hello" : "echo hello";
         using var host = new HostThread();
-        var output = host.Run(() => HeadlessAgent.RunCommandAsync(Agents.OpenCode, command, home.Path, "", "say hello", CancellationToken.None).GetAwaiter().GetResult());
+        var output = host.Run(() => HeadlessAgent.RunCommandAsync(Agents.OpenCode, command, home.Path, "say hello", CancellationToken.None).GetAwaiter().GetResult());
         Assert.Equal("hello", output.Trim());
     }
 }

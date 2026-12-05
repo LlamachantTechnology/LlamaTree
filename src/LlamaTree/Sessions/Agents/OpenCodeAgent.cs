@@ -87,7 +87,9 @@ internal sealed class OpenCodeAgent : AgentProfile
     /// <summary>
     /// opencode run reads the prompt from standard input and prints its events as JSON lines (--format json). It runs
     /// with its tools: one with every tool denied, or turned off, never answers (1.19.6). OpenCode keeps each run as a
-    /// conversation: there's no switch to save nothing.
+    /// conversation: there's no switch to save nothing. So it isn't one of <see cref="HeadlessAgent.Writers"/>: with its
+    /// tools, text in a diff could have it run commands (security finding N-M1). It writes only when none of them is
+    /// installed, and only once the person says yes, each time (<see cref="HeadlessAgent.Choose"/>).
     /// </summary>
     public override string HeadlessCommand => "opencode run --format json";
     public override bool HeadlessSavesConversation => true;

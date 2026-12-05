@@ -103,8 +103,9 @@ internal abstract class AgentProfile
 
     /// <summary>
     /// Whether <see cref="HeadlessCommand"/> keeps what it was asked as a conversation of the agent's own, there being no
-    /// switch to save nothing (agy, grok). Such a run goes in a folder of the app's own, so no session in the folder Suggest
-    /// works for takes it for its conversation, and Ask doesn't use it, which would keep the sessions' conversations.
+    /// switch to save nothing (agy, grok, opencode). Such a run goes in a folder of the app's own, as every run does
+    /// (<see cref="HeadlessAgent.ScratchFolder"/>), so no session takes it for its conversation; and it comes after the
+    /// agents that keep nothing in <see cref="HeadlessAgent.Writers"/>.
     /// </summary>
     public virtual bool HeadlessSavesConversation => false;
 
@@ -115,10 +116,29 @@ internal abstract class AgentProfile
     public virtual string HeadlessAnswer(string output) => output;
 
     /// <summary>
-    /// Whether <see cref="HeadlessCommand"/> runs with no tools at all, so it sees only the prompt it's given and can't read
-    /// a file (claude -p --tools ""). A read-only sandbox isn't enough: codex exec -s read-only still reads any file.
+    /// Whether <see cref="HeadlessCommand"/> runs with no tools at all, so the model can't read a file or run anything
+    /// (claude -p --tools ""). A read-only sandbox isn't enough: codex exec -s read-only still reads any file. No tools
+    /// doesn't mean the program reads nothing itself: see <see cref="HeadlessReadsMentions"/>.
     /// </summary>
     public virtual bool HeadlessHasNoTools => false;
+
+    /// <summary>
+    /// Whether <see cref="HeadlessCommand"/> can change nothing, whatever it is sent: no tools (claude -p --tools ""),
+    /// every tool denied (grok --deny "*") or a read-only sandbox (codex exec -s read-only, which can still read files).
+    /// Suggest runs one of these without asking; an agent that keeps its tools (agy, opencode run) runs only when the
+    /// person says so, each time (see <see cref="HeadlessAgent.Choose"/>).
+    /// </summary>
+    public virtual bool HeadlessChangesNothing => false;
+
+    /// <summary>
+    /// Whether the agent's program itself puts a file's text into the prompt wherever the prompt says @path, tools or
+    /// no tools (Claude Code does). <see cref="HeadlessAgent.RunAsync"/> then sends no "@" at all
+    /// (<see cref="HeadlessAgent.WithoutMentions"/>).
+    /// </summary>
+    public virtual bool HeadlessReadsMentions => false;
+
+    /// <summary>Environment variables <see cref="HeadlessCommand"/> is run with, on top of a session's.</summary>
+    public virtual IReadOnlyDictionary<string, string> HeadlessEnvironment { get; } = new Dictionary<string, string>();
 
     // ---------------------------------------------------------------- the same for every agent
 
@@ -194,7 +214,7 @@ internal abstract class AgentProfile
     {
         id = Id, name = Name, programs = Programs, color = Color, choosesId = ChoosesConversationId, follows = Follows,
         ownConversation = Command.OwnConversationPattern, @continue = Command.ContinuePattern, showsConversation = ShowsConversation, asks = Asks,
-        suggests = HeadlessCommand != null, compact = Conversations != null ? CompactCommand : null,
+        suggests = HeadlessChangesNothing, compact = Conversations != null ? CompactCommand : null,
         renames = NamesConversations,
     };
 

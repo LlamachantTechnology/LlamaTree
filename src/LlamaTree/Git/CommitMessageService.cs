@@ -4,11 +4,18 @@ using LlamaTree.Sessions;
 namespace LlamaTree.Git;
 
 /// <summary>
-/// Suggests a commit message for a repository's changes, like Visual Studio's "Generate commit message": the session's
-/// agent runs headless (<see cref="AgentProfile.HeadlessCommand"/>, such as claude -p) with the user's own sign-in, or
-/// the first agent installed that can (<see cref="HeadlessAgent.Writer(AgentProfile?)"/>) for a session that runs
-/// something else, or whose agent isn't installed. It describes what Commit would take: the staged changes, or
-/// everything when nothing is staged.
+/// Suggests a commit message for a repository's changes, like Visual Studio's "Generate commit message": an agent runs
+/// headless (<see cref="AgentProfile.HeadlessCommand"/>) with the user's own sign-in. It describes what Commit would
+/// take: the staged changes, or everything when nothing is staged.
+/// <para>
+/// The diff and the new files' text are whatever is in the change (a pull request's file, a vendored README), so they
+/// can hold instructions meant for the agent. The writer is the session's own agent when it can change nothing (Claude,
+/// Codex, Grok: <see cref="HeadlessAgent.Writers"/>), else the first of those installed. Antigravity and OpenCode keep
+/// their tools, so text in a change could have them run commands (security finding N-M1): one writes only when none of
+/// the three is installed, and only once the person says yes, each time (<see cref="HeadlessAgent.Choose"/>). Every run
+/// is in an empty folder of the app's own (no repository settings or hooks), with no "@" for Claude Code to read a file
+/// by, and the message is kept to <see cref="MaxMessageChars"/>.
+/// </para>
 /// </summary>
 internal static partial class CommitMessageService
 {
@@ -17,25 +24,55 @@ internal static partial class CommitMessageService
 
     /// <param name="detail">"short" (one line), "standard" (a line, and brief points only when needed) or "detailed".</param>
     /// <param name="agent">The session's agent, which writes it if it can (see <see cref="Writer"/>).</param>
-    public static async Task<string> SuggestAsync(string dir, string? detail = null, AgentProfile? agent = null, CancellationToken ct = default)
+    /// <param name="allowed">The agent the person said yes to, when one that keeps its tools would write: without it,
+    /// <see cref="HeadlessAgent.ConsentNeeded"/> is thrown before anything runs.</param>
+    public static async Task<string> SuggestAsync(string dir, string? detail = null, AgentProfile? agent = null, string? allowed = null,
+        CancellationToken ct = default)
     {
         detail = NormalizeDetail(detail);
-        var writer = Writer(agent);
+        var choice = Writer(agent, HeadlessAgent.IsInstalled);
+        var writer = HeadlessAgent.Allowed(choice, allowed);   // asked before the diff is even read
         var prompt = await BuildPromptAsync(dir, detail) ?? throw new InvalidOperationException("There are no changes to describe.");
-        var message = Finish(await HeadlessAgent.RunAsync(writer, dir, prompt, "suggest a message", ct), detail);
+        // Not run in the repository: the prompt has the diff, and there the writer would take the repository's own
+        // agent settings (.claude/settings.json hooks, AGENTS.md) as the person's.
+        var message = Finish(await HeadlessAgent.RunAsync(choice, allowed, prompt, "suggest a message", ct), detail);
         return message.Length > 0 ? message : throw new InvalidOperationException($"{writer.Name} didn't suggest a message. Try again.");
     }
 
-    /// <summary>Who writes the message for a session: its agent, or the first installed that can (see <see cref="HeadlessAgent.Writer(AgentProfile?)"/>).</summary>
-    internal static AgentProfile Writer(AgentProfile? agent) => HeadlessAgent.Writer(agent);
+    /// <summary>
+    /// Who writes the message for a session: its agent when it's one of <see cref="HeadlessAgent.Writers"/> and installed,
+    /// else the first of them installed, else (asking first) one that keeps its tools.
+    /// </summary>
+    /// <param name="installed">Whether an agent's headless command can be run here.</param>
+    internal static HeadlessAgent.Choice Writer(AgentProfile? agent, Func<AgentProfile, bool> installed) =>
+        HeadlessAgent.Choose(agent, HeadlessAgent.Writers, installed) ?? throw new InvalidOperationException(
+            $"Suggest needs one of {string.Join(", ", HeadlessAgent.Writers.Select(a => $"{a.Name} ({a.Programs[0]})"))}, and none was found on PATH.");
 
     internal static string NormalizeDetail(string? detail) => detail is "short" or "detailed" ? detail : "standard";
 
-    /// <summary>The answer tidied; a short message is its summary line, whatever else came back.</summary>
+    /// <summary>
+    /// The longest message Suggest puts in the commit box. A detailed message is a few hundred characters; far more
+    /// isn't one. Codex, read-only, can still read files (and an agent that keeps its tools, when the person lets one
+    /// write), and text in a diff can ask it to quote one in its answer: the person reading the message before committing is what stops that,
+    /// and a short message is one they can read.
+    /// </summary>
+    internal const int MaxMessageChars = 2000;
+
+    /// <summary>The answer tidied and kept to <see cref="MaxMessageChars"/>; a short message is its summary line, whatever else came back.</summary>
     internal static string Finish(string answer, string detail)
     {
-        var message = Clean(answer);
+        var message = Cap(Clean(answer));
         return detail == "short" ? message.Split('\n')[0].Trim() : message;
+    }
+
+    /// <summary>At most <see cref="MaxMessageChars"/> of the message: whole lines where that keeps most of it, and "…" to show it was cut.</summary>
+    internal static string Cap(string message)
+    {
+        if (message.Length <= MaxMessageChars) return message;
+        var room = MaxMessageChars - 2;   // for the line break and the "…"
+        var cut = message.LastIndexOf('\n', room);
+        if (cut < room / 2) cut = char.IsHighSurrogate(message[room - 1]) ? room - 1 : room;   // one long line: not through a character
+        return message[..cut].TrimEnd() + "\n…";
     }
 
     /// <summary>The request for the agent, or null when there is nothing to commit.</summary>

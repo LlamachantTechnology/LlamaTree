@@ -17,7 +17,7 @@ internal static class NameOptionSupport
 
     /// <summary>Reads a program's help ("claude --help"); tests give their own.</summary>
     internal static Func<AgentProfile, string, CancellationToken, Task<string>> Help { get; set; } = (agent, program, ct) =>
-        HeadlessAgent.RunCommandAsync(agent, program + " --help", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "", "say what options it takes", ct);
+        HeadlessAgent.RunCommandAsync(agent, program + " --help", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "say what options it takes", ct);
 
     /// <summary>Finds out, if it isn't known yet, whether <paramref name="command"/>'s program takes the agent's name option.</summary>
     public static Task EnsureAsync(AgentProfile? agent, string command) =>

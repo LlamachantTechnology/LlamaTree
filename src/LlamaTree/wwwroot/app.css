@@ -1711,6 +1711,8 @@ body.tab-dragging, body.tab-dragging * { cursor: grabbing !important; user-selec
 .md pre.md-code { padding: 8px 10px; border-radius: 6px; background: var(--code-bg); border: 1px solid var(--border-soft); overflow-x: auto; }
 .md pre.md-code code { font-family: "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", monospace; font-size: 12px; white-space: pre; }
 .md blockquote { padding-left: 10px; border-left: 3px solid var(--border); color: var(--text-dim); }
+/* A plugin's question, in the dialog asking whether an agent with tools may answer it. */
+.consent-question { margin: 0 0 8px; padding-left: 10px; border-left: 3px solid var(--border); color: var(--text-dim); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
 .md table { border-collapse: collapse; display: block; overflow-x: auto; }
 .md th, .md td { border: 1px solid var(--border); padding: 3px 8px; text-align: left; vertical-align: top; }
 .md th { background: var(--table-head); }

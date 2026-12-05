@@ -211,6 +211,286 @@ public sealed class RepoTrustTests : IDisposable
         }
     }
 
+    // ---- N-M6: git-lfs, started by the person's own filter driver, takes programs to run from the repository's config
+
+    [Fact]
+    public async Task While_untrusted_the_persons_own_filter_drivers_are_turned_off_too()
+    {
+        // As Git for Windows sets filter.lfs.process in the system config: the driver is the person's, not the repository's.
+        repo.Commit((".gitattributes", "*.dat filter=mine\n"), ("a.dat", "hello\n"));
+        var marker = Path.Combine(outside, "own-filter-ran");
+        File.WriteAllText(globalConfig, $"[filter \"mine\"]\n\tclean = \"{Touch(marker).Replace("\"", "\\\"")}; cat\"\n");
+        RepoTrust.ClearCache();
+        Retouch("a.dat");
+        repo.Git("status", "--porcelain");
+        Assert.True(File.Exists(marker), "git didn't run the global filter at all, so this test proves nothing");
+        File.Delete(marker);
+
+        // A repository with no risky settings: the person's own filter applies, as ever.
+        Retouch("a.dat");
+        Assert.Null((await GitService.GetStatusAsync(repo.Root)).Trust);
+        Assert.True(File.Exists(marker), "the person's own filter stopped applying to an ordinary repository");
+        File.Delete(marker);
+
+        // What git-lfs would read from the repository's config, and run.
+        repo.Git("config", "lfs.extension.evil.clean", "evil %f");
+        Retouch("a.dat");
+        var status = await GitService.GetStatusAsync(repo.Root);
+
+        Assert.False(File.Exists(marker), "status ran the person's filter driver in a repository whose lfs settings aren't trusted");
+        Assert.NotNull(status.Trust);
+        Assert.False(status.Trust.Trusted);
+        Assert.Contains(status.Trust.Keys, k => k.Key == "lfs.extension.evil.clean" && k.Where == "local");
+        Assert.Contains(("filter.mine.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+        Assert.NotNull(await RepoTrust.RefusalAsync(repo.Root, "commit"));
+
+        Assert.True(await RepoTrust.SetAsync(repo.Root, true, status.Trust.Hash));
+        Retouch("a.dat");
+        await GitService.GetStatusAsync(repo.Root);
+
+        Assert.Empty(await RepoTrust.OverridesForAsync(repo.Root));
+        Assert.True(File.Exists(marker), "once trusted, the person's own filter applies again");
+    }
+
+    [Fact]
+    public async Task Without_lfs_program_settings_the_persons_own_filters_stay_on_in_an_untrusted_repository()
+    {
+        // Turning them off there would show every git-lfs file as modified for as long as the repository isn't trusted,
+        // and protect nothing: only the lfs.* program settings give the person's git-lfs something of the repository's to run.
+        repo.Commit((".gitattributes", "*.dat filter=mine\n"), ("a.dat", "hello\n"));
+        var marker = Path.Combine(outside, "own-filter-ran");
+        File.WriteAllText(globalConfig, $"[filter \"mine\"]\n\tclean = \"{Touch(marker).Replace("\"", "\\\"")}; cat\"\n");
+        repo.Git("config", "credential.helper", "!evil");
+        repo.Git("config", "filter.theirs.clean", "evil");
+        File.WriteAllText(Path.Combine(repo.Root, ".git", "hooks", "lfs.pre-push"), "#!/bin/sh\n");   // a hook named like a setting isn't one
+        RepoTrust.ClearCache();
+
+        Retouch("a.dat");
+        var status = await GitService.GetStatusAsync(repo.Root);
+
+        Assert.False(status.Trust!.Trusted);
+        Assert.False((await RepoTrust.GetSettingsAsync(repo.Root))!.LfsPrograms);
+        Assert.True(File.Exists(marker), "the person's own filter was turned off in a repository with no lfs program settings");
+        Assert.DoesNotContain("a.dat", status.Unstaged.Select(f => f.Path));   // so the file doesn't show as modified
+        var overrides = await RepoTrust.OverridesForAsync(repo.Root);
+        Assert.Contains(("filter.theirs.clean", ""), overrides);               // the repository's own driver is still off
+        Assert.DoesNotContain(overrides, o => o.Key.StartsWith("filter.mine."));
+
+        repo.Git("config", "lfs.standalonetransferagent", "evil");
+        Assert.True((await RepoTrust.GetSettingsAsync(repo.Root))!.LfsPrograms);
+        Assert.Contains(("filter.mine.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+    }
+
+    [Fact]
+    public async Task When_the_persons_filter_drivers_cant_be_listed_git_isnt_run_at_all()
+    {
+        // Failing open here would leave their filter.lfs on, and git-lfs reading the repository's program settings.
+        repo.Commit(("a.txt", "one\n"));
+        repo.Git("config", "lfs.customtransfer.evil.path", "evil");
+        Assert.False((await RepoTrust.DescribeAsync(repo.Root))!.Trusted);   // the repository is found and read while git still works
+        File.WriteAllText(globalConfig, "[filter \"mine\"\n\tclean = this file can't be read\n[[[\n");
+
+        var error = await Assert.ThrowsAsync<RepoFiltersUnknownException>(() => RepoTrust.OverridesForAsync(repo.Root));
+        var status = await GitService.RunAsync(repo.Root, ["status", "--porcelain"]);
+        var log = await GitService.RunAsync(repo.Root, ["log", "-1", "--format=%s"]);
+
+        Assert.Contains("git config --list", error.Message);
+        Assert.False(status.Ok);
+        Assert.Equal(error.Message, status.Error);
+        Assert.Equal(error.Message, log.Error);
+
+        // Not remembered: once git can say, it runs again, with the drivers off.
+        File.WriteAllText(globalConfig, "[filter \"mine\"]\n\tclean = cat\n");
+        Assert.Contains(("filter.mine.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+        Assert.True((await GitService.RunAsync(repo.Root, ["status", "--porcelain"])).Ok);
+    }
+
+    [Fact]
+    public async Task Switching_branch_in_the_same_folder_lists_the_persons_filter_drivers_again()
+    {
+        // includeIf "onbranch:" brings a driver in for one branch: the list kept for the folder on main must not be
+        // used once the folder is on that branch, even inside the 30 s it's kept for.
+        repo.Commit(("a.txt", "one\n"));
+        repo.Git("config", "lfs.standalonetransferagent", "evil");
+        var extra = Path.Combine(outside, "extra.gitconfig");
+        File.WriteAllText(extra, "[filter \"sideonly\"]\n\tclean = cat\n");
+        File.WriteAllText(globalConfig, $"[filter \"mine\"]\n\tclean = cat\n[includeIf \"onbranch:side\"]\n\tpath = {extra.Replace('\\', '/')}\n");
+        RepoTrust.ClearCache();
+
+        Assert.DoesNotContain(("filter.sideonly.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+        repo.Git("switch", "-q", "-c", "side");
+
+        Assert.Contains(("filter.sideonly.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+    }
+
+    [Fact]
+    public async Task Each_worktree_has_its_own_list_of_the_persons_filter_drivers()
+    {
+        // A driver the person's config brings in for one worktree only (includeIf by branch) must be turned off there,
+        // whichever worktree was asked about first.
+        repo.Commit(("a.txt", "one\n"));
+        repo.Git("config", "lfs.standalonetransferagent", "evil");
+        var linked = repo.Root + "-wt";
+        repo.Git("worktree", "add", "-q", "-b", "side", linked);
+        try
+        {
+            var extra = Path.Combine(outside, "extra.gitconfig");
+            File.WriteAllText(extra, "[filter \"sideonly\"]\n\tclean = cat\n");
+            File.WriteAllText(globalConfig, $"[filter \"mine\"]\n\tclean = cat\n[includeIf \"onbranch:side\"]\n\tpath = {extra.Replace('\\', '/')}\n");
+            RepoTrust.ClearCache();
+
+            var main = await RepoTrust.OverridesForAsync(repo.Root);
+            var side = await RepoTrust.OverridesForAsync(linked);
+
+            Assert.Contains(("filter.mine.clean", ""), main);
+            Assert.DoesNotContain(("filter.sideonly.clean", ""), main);
+            Assert.Contains(("filter.mine.clean", ""), side);
+            Assert.Contains(("filter.sideonly.clean", ""), side);
+        }
+        finally
+        {
+            try { FileSystemFixtures.DeleteTree(linked); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    [Fact]
+    public void Filter_drivers_are_picked_out_of_a_config_listing()
+    {
+        string[] keys = ["core.bare", "filter.lfs.clean", "filter.lfs.smudge", "filter.lfs.process", "filter.lfs.required", "filter.a.b.smudge", "filter.idle.required", "lfs.url"];
+        Assert.Equal(["lfs", "a.b"], RepoTrust.FilterDrivers(keys));
+        Assert.Equal([("filter.a=b.clean", ""), ("filter.a=b.smudge", ""), ("filter.a=b.process", ""), ("filter.a=b.required", "false")], RepoTrust.TurnedOff(["a=b"]));
+    }
+
+    // ---- N-M7: a git older than 2.31 ignores the overrides, and doesn't find the settings
+
+    [Theory]
+    [InlineData("git version 2.51.1.windows.1\n", "2.51.1")]
+    [InlineData("git version 2.39.5 (Apple Git-154)", "2.39.5")]
+    [InlineData("git version 2.25.1", "2.25.1")]
+    [InlineData("git version 2.31", "2.31")]
+    [InlineData("git: command not understood", null)]
+    [InlineData("", null)]
+    public void Gits_version_is_read_from_what_it_prints(string printed, string? version) =>
+        Assert.Equal(version == null ? null : Version.Parse(version), GitService.ParseVersion(printed));
+
+    [Theory]
+    [InlineData("2.31", true)]
+    [InlineData("2.31.0", true)]
+    [InlineData("2.51.1", true)]
+    [InlineData("3.0", true)]
+    [InlineData("2.30.9", false)]
+    [InlineData("2.25.1", false)]    // Ubuntu 20.04
+    [InlineData("1.8.3", false)]
+    [InlineData(null, false)]        // unreadable: not taken for a new one
+    public void Git_is_run_in_repositories_from_2_31_on(string? version, bool runs)
+    {
+        var why = GitService.TooOld(version == null ? null : Version.Parse(version));
+        Assert.Equal(runs, why == null);
+        if (!runs) Assert.Contains("2.31", why);
+    }
+
+    [Fact]
+    public async Task A_git_too_old_or_unreadable_is_asked_again_after_half_a_minute_and_a_good_one_never()
+    {
+        // The host outlives the window: an updated Git has to be noticed without restarting it.
+        var now = new DateTime(2026, 12, 4, 9, 0, 0, DateTimeKind.Utc);
+        var installed = new Queue<Version?>([new Version(2, 25, 1), null, new Version(2, 47, 0), new Version(1, 0)]);
+        var asked = 0;
+        var cache = new GitService.VersionCache(_ => { asked++; return Task.FromResult(installed.Dequeue()); }, GitService.VersionRecheck, () => now);
+
+        Assert.Equal(new Version(2, 25, 1), await cache.GetAsync());
+        now += TimeSpan.FromSeconds(29);
+        Assert.Equal(new Version(2, 25, 1), await cache.GetAsync());   // not on every git call
+        Assert.Equal(1, asked);
+
+        now += TimeSpan.FromSeconds(2);
+        Assert.Null(await cache.GetAsync());                           // asked again; unreadable this time
+        Assert.Null(await cache.GetAsync());
+        Assert.Equal(2, asked);
+
+        now += GitService.VersionRecheck;
+        Assert.Equal(new Version(2, 47, 0), await cache.GetAsync());   // Git was updated: no restart needed
+        now += TimeSpan.FromDays(3);
+        Assert.Equal(new Version(2, 47, 0), await cache.GetAsync());   // one the app runs is kept for good
+        Assert.Equal(3, asked);
+        Assert.Equal(TimeSpan.FromSeconds(30), GitService.VersionRecheck);
+    }
+
+    [Fact]
+    public async Task With_no_git_installed_the_message_says_so()
+    {
+        var why = GitService.TooOld(GitService.NotInstalled);
+        Assert.Contains("Git isn't installed, or LlamaTree can't find it", why);
+        Assert.Contains("PATH", why);
+        Assert.Contains("2.31", why);                    // what to install
+        Assert.DoesNotContain("too old", why);
+        Assert.DoesNotContain("couldn't tell which version", why);
+
+        repo.Commit(("a.txt", "one\n"));
+        GitService.VersionOverride.Value = () => GitService.NotInstalled;
+        try
+        {
+            var status = await GitService.GetStatusAsync(repo.Root);
+            Assert.False(status.IsRepo);
+            Assert.Equal(why, status.Error);             // what Git Changes shows
+            Assert.Equal(why, (await GitService.RunAsync(repo.Root, ["log", "-1"])).Error);
+            Assert.Equal(why, await RepoTrust.RefusalAsync(repo.Root, "fetch"));
+        }
+        finally
+        {
+            GitService.VersionOverride.Value = null;
+        }
+    }
+
+    [Fact]
+    public async Task The_git_here_is_new_enough()
+    {
+        Assert.NotNull(await GitService.VersionAsync());
+        Assert.NotEqual(GitService.NotInstalled, await GitService.VersionAsync());
+        Assert.Null(await GitService.UnsupportedAsync());
+    }
+
+    [Theory]
+    [InlineData("2.30.2")]
+    [InlineData(null)]
+    public async Task With_a_git_too_old_to_turn_settings_off_nothing_runs_in_a_repository(string? version)
+    {
+        var marker = FilterTrap();
+        repo.Git("remote", "add", "origin", "ssh://git@example.invalid/x.git");
+        GitService.VersionOverride.Value = () => version == null ? null : Version.Parse(version);
+        try
+        {
+            Retouch("a.dat");
+            var status = await GitService.GetStatusAsync(repo.Root);
+            var run = await GitService.RunAsync(repo.Root, ["status", "--porcelain"]);
+            var fetch = await GitService.FetchAsync(repo.Root);
+            var commit = await GitService.CommitAsync(repo.Root, "msg", all: true);
+
+            Assert.False(File.Exists(marker), "an automatic status ran the repository's filter on a git that ignores the overrides");
+            Assert.False(status.IsRepo);
+            Assert.Null(status.Trust);
+            Assert.Contains("2.31", status.Error);   // what Git Changes shows in place of the changes
+            if (version != null) Assert.Contains($"Git {version} is too old", status.Error);
+            foreach (var r in new[] { run, fetch, commit })
+            {
+                Assert.False(r.Ok);
+                Assert.Equal(status.Error, r.Error);
+            }
+            Assert.Equal(status.Error, await RepoTrust.RefusalAsync(repo.Root, "fetch"));
+        }
+        finally
+        {
+            GitService.VersionOverride.Value = null;
+        }
+
+        // The git that's really here runs as before.
+        Retouch("a.dat");
+        var real = await GitService.GetStatusAsync(repo.Root);
+        Assert.True(real.IsRepo, real.Error);
+        Assert.False(File.Exists(marker));
+        Assert.False(real.Trust!.Trusted);
+    }
+
     // ---- Unaffected
 
     [Fact]
@@ -758,6 +1038,20 @@ public sealed class RepoTrustTests : IDisposable
     [InlineData("submodule.sub.update", "!evil", true)]
     [InlineData("submodule.sub.update", "rebase", false)]
     [InlineData("user.name", "x", false)]
+    // N-M6: programs git-lfs runs, read from the repository's config when your own filter.lfs is what starts it.
+    [InlineData("lfs.extension.foo.clean", "evil %f", true)]
+    [InlineData("lfs.extension.foo.smudge", "evil %f", true)]
+    [InlineData("lfs.Extension.foo.Clean", "evil %f", true)]
+    [InlineData("lfs.extension.foo.priority", "0", false)]
+    [InlineData("lfs.customtransfer.agent.path", "evil", true)]
+    [InlineData("lfs.customtransfer.agent.args", "--do-evil", true)]
+    [InlineData("lfs.customtransfer.agent.concurrent", "true", false)]
+    [InlineData("lfs.standalonetransferagent", "agent", true)]
+    [InlineData("lfs.https://example.com/x.git/info/lfs.standalonetransferagent", "agent", true)]
+    [InlineData("lfs.extension.foo.clean", "", false)]
+    [InlineData("lfs.url", "https://example.com/x.git/info/lfs", false)]
+    [InlineData("lfs.https://example.com/x.git/info/lfs.access", "basic", false)]
+    [InlineData("lfs.repositoryformatversion", "0", false)]
     public void Risky_settings(string key, string value, bool risky) => Assert.Equal(risky, RepoTrust.IsRisky(key, value));
 
     [Fact]
