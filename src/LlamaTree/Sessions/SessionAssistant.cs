@@ -14,8 +14,8 @@ internal sealed record AssistantAnswer(string Answer, string Writer, IReadOnlyLi
 /// <summary>
 /// Answers a question about your sessions ("what is Checkout waiting on?", "which session touched the import?") from their
 /// conversations: the prompts you sent, what each agent answered and the tools it used. The answer is written by an agent
-/// run headless with your own sign-in (see <see cref="HeadlessAgent"/>): Claude with no tools, or else whichever agent is
-/// installed (<see cref="WriterFor"/>). Nothing here types into a session or changes a file.
+/// run headless with your own sign-in (see <see cref="HeadlessAgent"/>): Claude with no tools, or, only once you say yes
+/// to it that time, another agent installed (<see cref="WriterFor"/>). Nothing here types into a session or changes a file.
 /// </summary>
 internal static class SessionAssistant
 {
@@ -28,29 +28,35 @@ internal static class SessionAssistant
     internal const int MaxHistory = 8;
 
     public static async Task<AssistantAnswer> AskAsync(string question, IReadOnlyList<AssistantExchange> history, IReadOnlyList<SessionBrief> sessions,
-        DateTime now, CancellationToken ct = default)
+        DateTime now, string? allowed = null, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(question)) throw new InvalidOperationException("There is no question.");
         if (sessions.Count == 0) throw new InvalidOperationException("There are no sessions to ask about.");
-        var writer = WriterFor(HeadlessAgent.IsInstalled);
+        var choice = WriterFor(HeadlessAgent.IsInstalled);
+        var writer = HeadlessAgent.Allowed(choice, allowed);   // asked before the conversations are read
         var prompt = BuildPrompt(question, history, sessions, now);
-        var answer = Clean(await HeadlessAgent.RunAsync(writer, prompt, "answer", ct));   // in the app's own folder, not a session's
+        var answer = Clean(await HeadlessAgent.RunAsync(choice, allowed, prompt, "answer", ct));   // in the app's own folder, not a session's
         if (answer.Length == 0) throw new InvalidOperationException($"{writer.Name} didn't answer. Try again.");
         return new AssistantAnswer(answer, writer.Name, sessions.Select(s => s.Id).ToList());
     }
 
     /// <summary>
-    /// The agents that may answer, best first: <see cref="HeadlessAgent.Writers"/>, Claude with no tools first. The person's
-    /// choice is that whatever is installed answers. One that keeps its tools (Codex read-only, and the others) can read
-    /// any file you can (~/.ssh, the panel tokens), and the plugin sees the answer: the grant dialog says so. Not the
-    /// sessions' own agent: a plugin names the sessions, so it would be choosing the agent too.
+    /// The agents that answer without asking: only those whose headless command has no tools at all
+    /// (<see cref="AgentProfile.HeadlessHasNoTools"/>: Claude). A plugin writes the question and sees the answer, so an
+    /// agent that can read a file would read it for the plugin: Codex read-only still reads any file (~/.ssh, the panel
+    /// tokens), and Grok's denial of every tool couldn't be checked. Not the sessions' own agent either: a plugin names
+    /// the sessions, so it would be choosing the agent too.
     /// </summary>
-    internal static IReadOnlyList<AgentProfile> Writers => HeadlessAgent.Writers;
+    internal static IReadOnlyList<AgentProfile> Writers { get; } = HeadlessAgent.Writers.Where(a => a.HeadlessHasNoTools).ToList();
 
-    /// <summary>The first of <see cref="Writers"/> that's installed, whichever agent the sessions run.</summary>
-    internal static AgentProfile WriterFor(Func<AgentProfile, bool> installed) =>
-        Writers.FirstOrDefault(installed) ?? throw new InvalidOperationException(
-            $"No agent that can answer was found on PATH ({string.Join(", ", Writers.Select(a => $"{a.Name}: {a.Programs[0]}"))}).");
+    /// <summary>
+    /// The first of <see cref="Writers"/> that's installed, whichever agent the sessions run. With none installed, another
+    /// installed agent (Codex, Grok, then those that keep their tools), but only once the person says yes to it, for that
+    /// question (security finding H1): a grant to ask Claude doesn't let a plugin have another agent read for it.
+    /// </summary>
+    internal static HeadlessAgent.Choice WriterFor(Func<AgentProfile, bool> installed) =>
+        HeadlessAgent.Choose(null, Writers, installed) ?? throw new InvalidOperationException(
+            $"No agent that can answer was found on PATH ({string.Join(", ", Agents.All.Where(a => a.HeadlessCommand != null).Select(a => $"{a.Name}: {a.Programs[0]}"))}).");
 
     /// <summary>The request for the agent: the rules, the sessions and their conversations, earlier questions, then the question.</summary>
     internal static string BuildPrompt(string question, IReadOnlyList<AssistantExchange> history, IReadOnlyList<SessionBrief> sessions, DateTime now)

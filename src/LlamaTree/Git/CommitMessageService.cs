@@ -9,11 +9,12 @@ namespace LlamaTree.Git;
 /// take: the staged changes, or everything when nothing is staged.
 /// <para>
 /// The diff and the new files' text are whatever is in the change (a pull request's file, a vendored README), so they
-/// can hold instructions meant for the agent. The writer is the session's own agent, as the person chose, or the first
-/// installed of <see cref="HeadlessAgent.Writers"/> (Claude with no tools first). What limits a run: an empty folder of
-/// the app's own (no repository settings or hooks), no "@" for Claude Code to read a file by, and a message kept to
-/// <see cref="MaxMessageChars"/>. opencode run keeps its tools (security finding N-M1), so in an OpenCode session text in
-/// a change could have it run commands: read a change you didn't write before suggesting a message for it there.
+/// can hold instructions meant for the agent. The writer is the session's own agent when it can change nothing (Claude,
+/// Codex, Grok: <see cref="HeadlessAgent.Writers"/>), else the first of those installed. Antigravity and OpenCode keep
+/// their tools, so text in a change could have them run commands (security finding N-M1): one writes only when none of
+/// the three is installed, and only once the person says yes, each time (<see cref="HeadlessAgent.Choose"/>). Every run
+/// is in an empty folder of the app's own (no repository settings or hooks), with no "@" for Claude Code to read a file
+/// by, and the message is kept to <see cref="MaxMessageChars"/>.
 /// </para>
 /// </summary>
 internal static partial class CommitMessageService
@@ -23,29 +24,36 @@ internal static partial class CommitMessageService
 
     /// <param name="detail">"short" (one line), "standard" (a line, and brief points only when needed) or "detailed".</param>
     /// <param name="agent">The session's agent, which writes it if it can (see <see cref="Writer"/>).</param>
-    public static async Task<string> SuggestAsync(string dir, string? detail = null, AgentProfile? agent = null, CancellationToken ct = default)
+    /// <param name="allowed">The agent the person said yes to, when one that keeps its tools would write: without it,
+    /// <see cref="HeadlessAgent.ConsentNeeded"/> is thrown before anything runs.</param>
+    public static async Task<string> SuggestAsync(string dir, string? detail = null, AgentProfile? agent = null, string? allowed = null,
+        CancellationToken ct = default)
     {
         detail = NormalizeDetail(detail);
-        var writer = Writer(agent, HeadlessAgent.IsInstalled);
+        var choice = Writer(agent, HeadlessAgent.IsInstalled);
+        var writer = HeadlessAgent.Allowed(choice, allowed);   // asked before the diff is even read
         var prompt = await BuildPromptAsync(dir, detail) ?? throw new InvalidOperationException("There are no changes to describe.");
         // Not run in the repository: the prompt has the diff, and there the writer would take the repository's own
         // agent settings (.claude/settings.json hooks, AGENTS.md) as the person's.
-        var message = Finish(await HeadlessAgent.RunAsync(writer, prompt, "suggest a message", ct), detail);
+        var message = Finish(await HeadlessAgent.RunAsync(choice, allowed, prompt, "suggest a message", ct), detail);
         return message.Length > 0 ? message : throw new InvalidOperationException($"{writer.Name} didn't suggest a message. Try again.");
     }
 
-    /// <summary>Who writes the message for a session: its agent when it can and is installed, else the first installed of <see cref="HeadlessAgent.Writers"/>.</summary>
+    /// <summary>
+    /// Who writes the message for a session: its agent when it's one of <see cref="HeadlessAgent.Writers"/> and installed,
+    /// else the first of them installed, else (asking first) one that keeps its tools.
+    /// </summary>
     /// <param name="installed">Whether an agent's headless command can be run here.</param>
-    internal static AgentProfile Writer(AgentProfile? agent, Func<AgentProfile, bool> installed) =>
-        HeadlessAgent.Writer(agent, installed) ?? throw new InvalidOperationException(
+    internal static HeadlessAgent.Choice Writer(AgentProfile? agent, Func<AgentProfile, bool> installed) =>
+        HeadlessAgent.Choose(agent, HeadlessAgent.Writers, installed) ?? throw new InvalidOperationException(
             $"Suggest needs one of {string.Join(", ", HeadlessAgent.Writers.Select(a => $"{a.Name} ({a.Programs[0]})"))}, and none was found on PATH.");
 
     internal static string NormalizeDetail(string? detail) => detail is "short" or "detailed" ? detail : "standard";
 
     /// <summary>
     /// The longest message Suggest puts in the commit box. A detailed message is a few hundred characters; far more
-    /// isn't one. An agent that keeps its tools (Codex read-only, and the others) can still read files, and text in a
-    /// diff can ask it to quote one in its answer: the person reading the message before committing is what stops that,
+    /// isn't one. Codex, read-only, can still read files (and an agent that keeps its tools, when the person lets one
+    /// write), and text in a diff can ask it to quote one in its answer: the person reading the message before committing is what stops that,
     /// and a short message is one they can read.
     /// </summary>
     internal const int MaxMessageChars = 2000;

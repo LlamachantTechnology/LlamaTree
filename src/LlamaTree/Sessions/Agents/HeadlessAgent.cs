@@ -9,34 +9,62 @@ namespace LlamaTree.Sessions;
 /// (<see cref="AgentProfile.HeadlessCommand"/>: claude -p with no tools, codex exec read-only, agy -p, grok -p or opencode run).
 /// It runs with the user's own sign-in, in the same clean environment sessions get, in a folder of the app's own
 /// (<see cref="ScratchFolder"/>). The commit message suggester and the plugins' ask request use it. What it's sent isn't
-/// the person's own words (a diff, sessions' conversations, a plugin's question), so the prompt reaches Claude Code with
-/// no "@" in it (<see cref="WithoutMentions"/>): it would read the file an @path names.
+/// the person's own words (a diff, sessions' conversations, a plugin's question), so an agent that keeps its tools is
+/// run only when the person says so, each time (<see cref="Choose"/>), and the prompt reaches Claude Code with no "@"
+/// in it (<see cref="WithoutMentions"/>): it would read the file an @path names.
 /// </summary>
 internal static class HeadlessAgent
 {
     public static readonly TimeSpan Timeout = TimeSpan.FromMinutes(2);
 
     /// <summary>
-    /// The agents that can answer, best first: those with no tools (<see cref="AgentProfile.HeadlessHasNoTools"/>: Claude),
-    /// then those that save no conversation (Codex, read-only), then the rest (Antigravity, Grok, OpenCode), each group in
-    /// <see cref="Agents.All"/> order. Used when the session's own agent can't answer: the person's choice is that their
-    /// session's agent writes, and else whatever is installed. opencode run keeps its tools (security finding N-M1), so
-    /// it comes last.
+    /// The agents that write a commit message without asking, best first: those that can change nothing
+    /// (<see cref="AgentProfile.HeadlessChangesNothing"/>) and keep nothing (Claude with no tools, Codex read-only), then
+    /// Grok, every tool denied, which keeps the run as a conversation. Antigravity and OpenCode keep their tools: text in
+    /// a diff could have them run commands (security finding N-M1), so they write only when the person says so, each
+    /// time (<see cref="Choose"/>).
     /// </summary>
-    internal static IReadOnlyList<AgentProfile> Writers { get; } = Agents.All.Where(a => a.HeadlessCommand != null)
-        .OrderByDescending(a => a.HeadlessHasNoTools).ThenBy(a => a.HeadlessSavesConversation).ToList();
+    internal static IReadOnlyList<AgentProfile> Writers { get; } = Agents.All.Where(a => a.HeadlessCommand != null && a.HeadlessChangesNothing)
+        .OrderBy(a => a.HeadlessSavesConversation).ThenByDescending(a => a.HeadlessHasNoTools).ToList();
+
+    /// <summary>Who answers, and whether the person is asked first.</summary>
+    /// <param name="AsksFirst">The agent isn't one of the safe ones: it runs only when the person says so, that time.</param>
+    internal sealed record Choice(AgentProfile Agent, bool AsksFirst);
 
     /// <summary>
-    /// The agent that answers for a session: its own when it can and is installed, else the first of <see cref="Writers"/>
-    /// that's installed; null when none is.
+    /// Who answers for <paramref name="agent"/>'s session (null: no session's): that agent when it's one of
+    /// <paramref name="safe"/> and installed, else the first of <paramref name="safe"/> installed. With none installed,
+    /// an installed agent that keeps its tools, <paramref name="agent"/> first, then those that change nothing, but only
+    /// once the person says so (<see cref="Choice.AsksFirst"/>). Null when no agent that can answer is installed.
     /// </summary>
     /// <param name="installed">Whether an agent's headless command can be run here.</param>
-    internal static AgentProfile? Writer(AgentProfile? agent, Func<AgentProfile, bool> installed) =>
-        agent?.HeadlessCommand != null && installed(agent) ? agent : Writers.FirstOrDefault(installed);
+    internal static Choice? Choose(AgentProfile? agent, IReadOnlyList<AgentProfile> safe, Func<AgentProfile, bool> installed)
+    {
+        if (agent != null && safe.Contains(agent) && installed(agent)) return new(agent, false);
+        if (safe.FirstOrDefault(installed) is { } first) return new(first, false);
+        var others = Agents.All.Where(a => a.HeadlessCommand != null && !safe.Contains(a))
+            .OrderByDescending(a => a == agent).ThenByDescending(a => a.HeadlessChangesNothing);
+        return others.FirstOrDefault(installed) is { } other ? new(other, true) : null;
+    }
 
-    /// <summary>Who writes for a session whose own agent can't: the first installed, checked once a run.</summary>
+    /// <summary>
+    /// The agent of <paramref name="choice"/>, when it may run: one that asks first, or that keeps its tools however it
+    /// was chosen, runs only when <paramref name="allowed"/> names it (the person said yes to that agent, this time).
+    /// Otherwise <see cref="ConsentNeeded"/> is thrown, which the page turns into the question.
+    /// </summary>
+    internal static AgentProfile Allowed(Choice choice, string? allowed) =>
+        !(choice.AsksFirst || !choice.Agent.HeadlessChangesNothing) || choice.Agent.Id == allowed ? choice.Agent : throw new ConsentNeeded(choice.Agent);
+
+    /// <summary>The agent that would answer keeps its tools: the person is asked before it runs.</summary>
+    internal sealed class ConsentNeeded(AgentProfile agent)
+        : InvalidOperationException($"{agent.Name} would answer with its tools, so it runs only when you say so.")
+    {
+        public AgentProfile Agent { get; } = agent;
+    }
+
+    /// <summary>Who writes for a session whose own agent isn't one of <see cref="Writers"/>: the first installed, checked once a run.</summary>
     public static string FallbackName => fallback.Value.Name;
-    private static readonly Lazy<AgentProfile> fallback = new(() => Writer(null, IsInstalled) ?? Writers[0]);
+    private static readonly Lazy<AgentProfile> fallback = new(() => Choose(null, Writers, IsInstalled)?.Agent ?? Writers[0]);
 
     /// <summary>
     /// The folder every <see cref="RunAsync"/> run is in: the app's own, empty. Never a session's folder or a repository:
@@ -72,11 +100,14 @@ internal static class HeadlessAgent
         catch (InvalidOperationException) { return true; }   // found, but can't be run safely: RunAsync says why
     }
 
-    /// <param name="agent">An agent with a <see cref="AgentProfile.HeadlessCommand"/>; any other is refused before anything is started.</param>
+    /// <param name="choice">Who answers, from <see cref="Choose"/>.</param>
+    /// <param name="allowed">The agent the person said yes to this time, if they were asked: one that asks first runs only
+    /// then (<see cref="Allowed"/>), and nothing is started otherwise.</param>
     /// <param name="task">What the agent was asked to do, for the error when it can't: "suggest a message", "answer".</param>
     /// <remarks>It runs in <see cref="ScratchFolder"/>, whatever the prompt is about: there is no folder to pass.</remarks>
-    public static async Task<string> RunAsync(AgentProfile agent, string prompt, string task, CancellationToken ct)
+    public static async Task<string> RunAsync(Choice choice, string? allowed, string prompt, string task, CancellationToken ct)
     {
+        var agent = Allowed(choice, allowed);
         var psi = WriterStartInfo(agent, task, SessionEnvironment.Build());
         var output = await RunAsync(agent, psi, agent.HeadlessInput(Input(agent, prompt)), task, ct);
         try { return Answer(agent, agent.HeadlessAnswer(output)); }

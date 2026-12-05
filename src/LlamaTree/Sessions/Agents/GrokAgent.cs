@@ -46,6 +46,7 @@ internal sealed class GrokAgent : AgentProfile
     /// </summary>
     public override string HeadlessCommand => "grok -p - --deny \"*\" --disable-web-search --no-subagents --max-turns 3";
     public override bool HeadlessSavesConversation => true;
+    public override bool HeadlessChangesNothing => true;
 
     /// <summary>The bridge in grok's settings; its tools allowed for this session with --allow (repeatable, so the command's own rules stay).</summary>
     public override PanelConnection Panels { get; } = new PanelConnection.Registered("grok mcp list --json",

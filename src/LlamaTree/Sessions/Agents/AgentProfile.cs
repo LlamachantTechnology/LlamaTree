@@ -123,6 +123,14 @@ internal abstract class AgentProfile
     public virtual bool HeadlessHasNoTools => false;
 
     /// <summary>
+    /// Whether <see cref="HeadlessCommand"/> can change nothing, whatever it is sent: no tools (claude -p --tools ""),
+    /// every tool denied (grok --deny "*") or a read-only sandbox (codex exec -s read-only, which can still read files).
+    /// Suggest runs one of these without asking; an agent that keeps its tools (agy, opencode run) runs only when the
+    /// person says so, each time (see <see cref="HeadlessAgent.Choose"/>).
+    /// </summary>
+    public virtual bool HeadlessChangesNothing => false;
+
+    /// <summary>
     /// Whether the agent's program itself puts a file's text into the prompt wherever the prompt says @path, tools or
     /// no tools (Claude Code does). <see cref="HeadlessAgent.RunAsync"/> then sends no "@" at all
     /// (<see cref="HeadlessAgent.WithoutMentions"/>).
@@ -205,7 +213,7 @@ internal abstract class AgentProfile
     {
         id = Id, name = Name, programs = Programs, color = Color, choosesId = ChoosesConversationId, follows = Follows,
         ownConversation = Command.OwnConversationPattern, @continue = Command.ContinuePattern, showsConversation = ShowsConversation, asks = Asks,
-        suggests = HeadlessCommand != null, compact = Conversations != null ? CompactCommand : null,
+        suggests = HeadlessChangesNothing, compact = Conversations != null ? CompactCommand : null,
         renames = NamesConversations,
     };
 

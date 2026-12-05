@@ -148,21 +148,48 @@ public sealed class CommitMessageServiceTests : IDisposable
     public void The_resolved_command_line_splits_into_program_and_arguments(string line, string program, string arguments) =>
         Assert.Equal((program, arguments), Sessions.HeadlessAgent.SplitProgram(line));
 
-    // The writer is the session's own agent, else whatever is installed, best first (Dave's call on security finding N-M1).
+    // Security finding N-M1, and Dave's call on it: the session's agent writes when it can change nothing (Claude, Codex,
+    // Grok), else the first of those installed. One that keeps its tools writes only once the person says yes, each time.
 
     [Theory]
-    [InlineData("opencode", "claude codex agy grok opencode", "opencode")]   // the session's own agent, when it can
+    [InlineData("codex", "claude codex grok", "codex")]                     // the session's own agent, when it changes nothing
     [InlineData("grok", "claude grok", "grok")]
-    [InlineData("codex", "claude codex", "codex")]
-    [InlineData("opencode", "claude codex", "claude")]                       // not installed: the first that is
-    [InlineData("opencode", "codex agy", "codex")]
-    [InlineData("opencode", "agy grok", "agy")]
-    [InlineData(null, "grok opencode", "grok")]                              // a session with no agent
-    public void The_sessions_agent_writes_the_message_or_else_the_first_installed(string? session, string installed, string writer)
+    [InlineData("claude", "claude codex", "claude")]
+    [InlineData("opencode", "claude codex agy grok opencode", "claude")]   // one that keeps its tools: the first safe one
+    [InlineData("agy", "grok agy", "grok")]
+    [InlineData("codex", "claude grok", "claude")]                          // not installed: the first that is
+    [InlineData("opencode", "grok opencode", "grok")]
+    [InlineData(null, "codex grok", "codex")]                               // a session with no agent
+    public void The_sessions_agent_writes_when_it_changes_nothing_else_the_first_such_installed(string? session, string installed, string writer)
     {
-        var here = installed.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
-        var agent = session == null ? null : Sessions.Agents.For(session);
-        Assert.Equal(writer, CommitMessageService.Writer(agent, a => here.Contains(a.Id)).Id);
+        var choice = Pick(session, installed);
+        Assert.Equal(writer, choice.Agent.Id);
+        Assert.False(choice.AsksFirst);
+        Assert.Same(choice.Agent, Sessions.HeadlessAgent.Allowed(choice, null));
+    }
+
+    [Theory]
+    [InlineData("opencode", "agy opencode", "opencode")]   // none of the three: the session's own, asked first
+    [InlineData("agy", "agy opencode", "agy")]
+    [InlineData("claude", "opencode", "opencode")]
+    [InlineData(null, "agy opencode", "agy")]
+    public void Without_Claude_Codex_or_Grok_an_agent_with_tools_writes_only_once_the_person_says_yes(string? session, string installed, string writer)
+    {
+        var choice = Pick(session, installed);
+        Assert.Equal(writer, choice.Agent.Id);
+        Assert.True(choice.AsksFirst);
+        Assert.Same(choice.Agent, Assert.Throws<Sessions.HeadlessAgent.ConsentNeeded>(() => Sessions.HeadlessAgent.Allowed(choice, null)).Agent);
+        Assert.Throws<Sessions.HeadlessAgent.ConsentNeeded>(() => Sessions.HeadlessAgent.Allowed(choice, "claude"));   // a yes to another isn't one to this
+        Assert.Same(choice.Agent, Sessions.HeadlessAgent.Allowed(choice, writer));
+    }
+
+    [Theory]
+    [InlineData("opencode")]
+    [InlineData("agy")]
+    public void An_agent_that_keeps_its_tools_needs_a_yes_however_it_was_chosen(string id)
+    {
+        var agent = Sessions.Agents.For(id)!;
+        Assert.Throws<Sessions.HeadlessAgent.ConsentNeeded>(() => Sessions.HeadlessAgent.Allowed(new(agent, AsksFirst: false), null));
     }
 
     [Fact]
@@ -170,18 +197,38 @@ public sealed class CommitMessageServiceTests : IDisposable
     {
         var error = Assert.Throws<InvalidOperationException>(() => CommitMessageService.Writer(Sessions.Agents.Claude, _ => false));
         Assert.Contains("Claude", error.Message);
-        Assert.Contains("OpenCode", error.Message);
+        Assert.Contains("Codex", error.Message);
+        Assert.Contains("Grok", error.Message);
     }
 
     [Fact]
-    public void Writers_are_best_first_no_tools_then_nothing_kept_then_the_rest()
+    public void Writers_are_the_three_that_change_nothing_and_none_that_keeps_its_tools()
     {
-        Assert.Equal([Sessions.Agents.Claude, Sessions.Agents.Codex], Sessions.HeadlessAgent.Writers.Take(2));
+        Assert.Equal([Sessions.Agents.Claude, Sessions.Agents.Codex, Sessions.Agents.Grok], Sessions.HeadlessAgent.Writers);
         Assert.True(Sessions.Agents.Claude.HeadlessHasNoTools);
+        Assert.Contains("--tools \"\"", Sessions.Agents.Claude.HeadlessCommand);
         Assert.Contains("-s read-only", Sessions.Agents.Codex.HeadlessCommand);
-        Assert.Equal(Sessions.Agents.OpenCode, Sessions.HeadlessAgent.Writers[^1]);   // opencode run keeps its tools: last
-        Assert.Contains(Sessions.Agents.Antigravity, Sessions.HeadlessAgent.Writers);
-        Assert.Contains(Sessions.Agents.Grok, Sessions.HeadlessAgent.Writers);
+        Assert.Contains("--deny \"*\"", Sessions.Agents.Grok.HeadlessCommand);
+        Assert.DoesNotContain(Sessions.Agents.OpenCode, Sessions.HeadlessAgent.Writers);   // opencode run keeps its tools
+        Assert.DoesNotContain(Sessions.Agents.Antigravity, Sessions.HeadlessAgent.Writers);
+        Assert.All(Sessions.Agents.All.Except(Sessions.HeadlessAgent.Writers), a => Assert.False(a.HeadlessChangesNothing));
+    }
+
+    [Theory]
+    [InlineData("opencode")]
+    [InlineData("agy")]
+    public async Task An_agent_that_keeps_its_tools_is_refused_before_anything_starts_unless_the_person_said_yes(string id)
+    {
+        var agent = Sessions.Agents.For(id)!;
+        var error = await Assert.ThrowsAsync<Sessions.HeadlessAgent.ConsentNeeded>(() =>
+            Sessions.HeadlessAgent.RunAsync(new(agent, AsksFirst: true), null, "Write a git commit message", "suggest a message", CancellationToken.None));
+        Assert.Same(agent, error.Agent);
+    }
+
+    private static Sessions.HeadlessAgent.Choice Pick(string? session, string installed)
+    {
+        var here = installed.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+        return CommitMessageService.Writer(session == null ? null : Sessions.Agents.For(session), a => here.Contains(a.Id));
     }
 
     // Review B2: claude -p asks no trust question, so in a repository it would run that repository's

@@ -46,6 +46,7 @@ internal sealed class ClaudeAgent(Func<string?, string?>? themeFile = null) : Ag
     public override string HeadlessCommand => "claude -p --model haiku --tools \"\" --strict-mcp-config --setting-sources user " +
         "--settings \"{\\\"disableAllHooks\\\":true}\" --no-session-persistence --output-format text";
     public override bool HeadlessHasNoTools => true;
+    public override bool HeadlessChangesNothing => true;
 
     /// <summary>
     /// Even with no tools, claude -p reads the file named by an @path in the prompt and sends its text along (checked
