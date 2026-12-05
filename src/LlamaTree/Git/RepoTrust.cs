@@ -374,6 +374,14 @@ internal static class RepoTrust
                     unread.Add(new RiskyKey("gitdir", real, where));
                     continue;
                 }
+                // Inside by its spelling only: a link among its folders (.git/linked/x, say) leads anywhere. Looked at
+                // before anything is read through it.
+                bool Linked(string gitDir) => IsBelowLink(gitDir, top) || IsBelowLink(gitDir, loc.CommonDir);
+                if (Linked(real))
+                {
+                    unread.Add(new RiskyKey("gitdir", "reached through a link", where));
+                    continue;
+                }
                 // A git dir that shares another's (a worktree of the submodule) keeps its config there. The file that says
                 // so is watched whether or not it's there yet: once it's written or changed, git reads another config.
                 var pointer = Path.Combine(real, "commondir");
@@ -385,6 +393,11 @@ internal static class RepoTrust
                     if (Resolve(shared, real) is not { } named || !Ours(named))
                     {
                         unread.Add(new RiskyKey("gitdir", Resolve(shared, real) ?? shared, where));
+                        continue;
+                    }
+                    if (Linked(named))
+                    {
+                        unread.Add(new RiskyKey("gitdir", "its common dir is reached through a link", where));
                         continue;
                     }
                     common = named;
