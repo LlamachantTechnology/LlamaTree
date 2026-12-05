@@ -62,9 +62,16 @@ internal sealed class OpenCodeAgent : AgentProfile
         return null;
     }
 
+    /// <summary>
+    /// The port, and --hostname 127.0.0.1 so the session's API is served to this computer only (review L-A1). OpenCode
+    /// 1.19.6 listens there already, and its config can't change that, but --mdns or a later default could: the flag pins
+    /// it. A command that names its own --hostname, or asks for --mdns, keeps its choice.
+    /// </summary>
     public override IEnumerable<string> ExtraArguments(Launch launch, ParsedCommand parsed)
     {
-        if (launch.Server is { } server && !parsed.Has("--port")) yield return "--port " + server.Port;
+        if (launch.Server is not { } server) yield break;
+        if (!parsed.Has("--port")) yield return "--port " + server.Port;
+        if (!parsed.Has("--hostname", "--mdns")) yield return "--hostname 127.0.0.1";
     }
 
     protected override void ExtraEnvironment(IDictionary<string, string> env, Launch launch)
