@@ -11,11 +11,13 @@ namespace LlamaTree.Git;
 /// <param name="Behind">Commits on the base the branch doesn't have.</param>
 /// <param name="Uncommitted">Files changed or new in its worktree, not committed yet (0 without a worktree).</param>
 /// <param name="Unpushed">Commits not on its upstream yet; 0 without one (see <paramref name="Upstream"/>).</param>
+/// <param name="PushTo">Where Push sends a local branch: its own name on a remote (origin/feature, say). It differs from
+/// <paramref name="Upstream"/> for a branch that tracks another name (one started from origin/main); null with no remote.</param>
 /// <param name="Files">Files its commits change since it left the base.</param>
 /// <param name="BaseConflicts">Files that would conflict merging it into the base: empty when it merges cleanly, null when not checked.</param>
 /// <param name="Remote">Only on a remote (origin/x, say), with no local branch of the same name: someone else's, often.</param>
 internal sealed record InFlightBranch(string Name, string? Worktree, int Ahead, int Behind, int Uncommitted, string? Upstream,
-    int Unpushed, string Subject, string Date, int Files, IReadOnlyList<string>? BaseConflicts, bool Remote = false);
+    int Unpushed, string Subject, string Date, int Files, IReadOnlyList<string>? BaseConflicts, bool Remote = false, string? PushTo = null);
 
 /// <summary>Two open branches changing the same files.</summary>
 /// <param name="Files">The files both change, committed or not (the first <see cref="InFlightService.MaxFilesListed"/>).</param>
@@ -147,8 +149,9 @@ internal static class InFlightService
         }
         var last = await GitService.RunAsync(repo, ["log", "-1", "--format=%s%x1f%aI", "--end-of-options", refName, "--"]);
         var f = last.Ok ? last.Text.TrimEnd('\n', '\r').Split('\x1f') : [];
+        var pushTo = b.Remote ? null : await GitService.PushTargetAsync(repo, b.Name) is { } target ? $"{target.Remote}/{b.Name}" : null;
         var info = new InFlightBranch(b.Name, worktree, ahead, behind, dirty.Count, b.Upstream, b.Upstream != null ? b.Ahead : 0,
-            f.Length > 0 ? f[0] : "", f.Length > 1 ? f[1] : "", committed.Count, null, b.Remote);
+            f.Length > 0 ? f[0] : "", f.Length > 1 ? f[1] : "", committed.Count, null, b.Remote, pushTo);
         return new Work(info, refName, committed, dirty);
     }
 
