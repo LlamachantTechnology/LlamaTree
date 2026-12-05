@@ -263,11 +263,12 @@ internal sealed class HostLink
                 case "remoteAccess.myKey.make" when Remote == null && OperatingSystem.IsWindows():
                     result = RemoteAccess.MakeMyKey();
                     break;
-                case "remoteAccess.enable" or "remoteAccess.disable" or "remoteAccess.addKey" or "remoteAccess.removeKey"
+                case "remoteAccess.enable" or "remoteAccess.disable" or "remoteAccess.passwordsOff" or "remoteAccess.addKey" or "remoteAccess.removeKey"
                     when Remote == null && OperatingSystem.IsWindows():
                 {
                     Task<object?> work = type switch
                     {
+                        "remoteAccess.passwordsOff" => RemoteAccess.DisablePasswordsAsync().ContinueWith(t => { t.GetAwaiter().GetResult(); return (object?)null; }),
                         "remoteAccess.enable" => RemoteAccess.EnableAsync(Bool(msg, "keysOnly"), Bool(msg, "publicNetworks")).ContinueWith(t => { t.GetAwaiter().GetResult(); return (object?)null; }),
                         "remoteAccess.disable" => RemoteAccess.DisableAsync().ContinueWith(t => { t.GetAwaiter().GetResult(); return (object?)null; }),
                         "remoteAccess.addKey" => RemoteAccess.AddKeyAsync(Str(msg, "key")).ContinueWith(t => (object?)t.GetAwaiter().GetResult()),
