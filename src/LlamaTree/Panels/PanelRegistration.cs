@@ -45,10 +45,10 @@ internal static partial class PanelRegistration
     {
         try
         {
-            var listed = await HeadlessAgent.RunCommandAsync(agent, registered.ListCommand, directory, "", "list its MCP servers", CancellationToken.None);
+            var listed = await HeadlessAgent.RunCommandAsync(agent, registered.ListCommand, directory, "list its MCP servers", CancellationToken.None);
             var state = Check(listed, program, File.Exists);
             if (state is not (BridgeRegistration.Missing or BridgeRegistration.Gone)) return;
-            await HeadlessAgent.RunCommandAsync(agent, registered.AddCommand(program), directory, "", "add LlamaTree's MCP server", CancellationToken.None);
+            await HeadlessAgent.RunCommandAsync(agent, registered.AddCommand(program), directory, "add LlamaTree's MCP server", CancellationToken.None);
             AppLog.Info($"panels: added LlamaTree's MCP server to {agent.Name} ({state}, {program})");
         }
         catch (Exception ex)

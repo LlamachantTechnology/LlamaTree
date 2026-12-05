@@ -14,7 +14,7 @@ LlamaTree runs on your machine and has no account. Your code, prompts and conver
 | Get plugins and Get themes, only while you have them open | GitHub releases of LlamaTree-Plugins and LlamaTree-Themes | Anonymous downloads of their catalogs, and of a plugin you install (checked against the catalog's SHA-256). Nothing is checked in the background. |
 | Pull request chip | GitHub or Azure DevOps, for a branch's own remote | The credential Git Credential Manager already holds for that remote, over HTTPS, to that service only. It never opens a sign-in window. Cached for 3 minutes. |
 
-Fetch, pull and push are ordinary Git commands you run. **Suggest** runs your own Claude Code, Codex or Grok with the diff (Antigravity or OpenCode only when none of those is installed, and only once you say yes), as described in [Git and diffs](git.md#suggest).
+Fetch, pull and push are ordinary Git commands you run. **Suggest** runs your own Claude Code, Codex or Grok with the diff (Antigravity or OpenCode only when none of those is installed, and only once you say yes). Grok, Antigravity and OpenCode keep each run, the diff included, in their own conversation history. See [Git and diffs](git.md#suggest).
 
 The update check can be turned off: click the version number at the top right and untick *Check for updates automatically*. *Show tips and offers*, in the same menu, turns tips and offers off; news still shows.
 

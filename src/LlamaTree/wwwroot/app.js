@@ -7029,16 +7029,17 @@ async function suggestCommitMessage(s) {
   s.suggesting = true;
   s.commitUi?.update();
   try {
-    let text = await request('git.suggestMessage', { id: s.id, detail: suggestLevel() });
+    const detail = suggestLevel();
+    let text = await request('git.suggestMessage', { id: s.id, detail });
     if (text?.consent) {
-      const { id, name } = text.consent;
-      const yes = await agentConsent(`Let ${name} write the commit message?`, [
+      const { token, name } = text.consent;
+      const yes = await agentConsent('suggest', `Let ${name} write the commit message?`, [
         h('p', {}, 'None of Claude Code, Codex or Grok is installed: they write it with no way to change anything.'),
         h('p', {}, `${name} would write it with its tools on. The changes are text from wherever they came from (a pull request, a vendored file), and text there could have ${name} read or change your files, or run commands.`),
         h('p', {}, 'You’re asked each time. Read changes you didn’t write before you say yes.'),
       ], `Use ${name}`);
       if (!yes) return;
-      text = await request('git.suggestMessage', { id: s.id, detail: suggestLevel(), allow: id });
+      text = await request('git.suggestMessage', { id: s.id, detail, allow: token });
       if (text?.consent) throw new Error('The agents installed changed meanwhile. Try again.');
     }
     const msg = s.commitUi?.msg;
@@ -7061,20 +7062,41 @@ async function suggestCommitMessage(s) {
   }
 }
 
+/** Who is asking agentConsent now or next ('suggest', or a plugin's id), and when each was last told no. */
+const consentAsking = new Set();
+const consentRefused = new Map();
+/** After a no, a plugin's further questions are refused without asking for this long, so it can't keep the dialog coming back. */
+const CONSENT_QUIET_MS = 60_000;
+/** The Yes button waits this long, so a click or Enter meant for something else doesn't answer it. */
+const CONSENT_ARM_MS = 1_000;
+
 /**
- * Asks whether an agent that keeps its tools may answer, this once: Suggest, or a plugin's question, when no agent that can change
- * nothing is installed. Resolves true only on the button: Cancel, Escape or another dialog is a no.
+ * Asks whether an agent may answer, this once: Suggest, or a plugin's question, when no agent that answers without asking is
+ * installed. Resolves true only on the Yes button: Cancel, Escape or another dialog is a no. It waits for a dialog that's open to
+ * close rather than replace it; one asker has one question at a time; and after a no, a plugin isn't asked again for a minute.
  */
-function agentConsent(title, body, okLabel) {
-  return new Promise((resolve) => {
-    let answered = false;
-    const answer = (yes) => { if (!answered) { answered = true; resolve(yes); } };
-    openModal(title, h('div', {}, body), [
-      h('button', { class: 'btn', 'data-autofocus': true, onclick: () => { answer(false); closeModal(); } }, 'Cancel'),
-      h('button', { class: 'btn primary', onclick: () => { answer(true); closeModal(); } }, okLabel),
-    ]);
-    onModalClose = () => answer(false);   // closed any other way
-  });
+async function agentConsent(who, title, body, okLabel) {
+  if (consentAsking.has(who)) return false;
+  if (who !== 'suggest' && Date.now() - (consentRefused.get(who) ?? 0) < CONSENT_QUIET_MS) return false;
+  consentAsking.add(who);
+  try {
+    while (!$('#modalHost').hidden) await new Promise((r) => setTimeout(r, 250));
+    const yes = await new Promise((resolve) => {
+      let answered = false;
+      const answer = (v) => { if (!answered) { answered = true; resolve(v); } };
+      const ok = h('button', { class: 'btn primary', disabled: true, onclick: () => { answer(true); closeModal(); } }, okLabel);
+      openModal(title, h('div', { class: 'consent-body' }, body), [
+        h('button', { class: 'btn', 'data-autofocus': true, onclick: () => { answer(false); closeModal(); } }, 'Cancel'),
+        ok,
+      ]);
+      onModalClose = () => answer(false);   // closed any other way
+      setTimeout(() => { ok.disabled = false; }, CONSENT_ARM_MS);
+    });
+    if (!yes) consentRefused.set(who, Date.now());
+    return yes;
+  } finally {
+    consentAsking.delete(who);
+  }
 }
 
 async function doCommit(s, all) {
@@ -14327,22 +14349,34 @@ async function pluginRequest(p, m) {
         .filter((x) => x && typeof x.question === 'string' && typeof x.answer === 'string')
         .map((x) => ({ question: x.question.slice(0, 4000), answer: x.answer.slice(0, 4000) }));
       const about = ids.map((id) => { const i = pluginSessionInfo(state.byId.get(id)); return { id, name: i.name, project: i.project, status: i.status }; });
-      const res = await request('plugins.ask', { question, history, sessions: about });
+      const res = await request('plugins.ask', { plugin: p.id, question, history, sessions: about });
       if (!res?.consent) return res;
-      // No Claude Code: another agent answers only if you say yes, this question. The plugin can't answer for you.
-      const { id, name } = res.consent;
-      const yes = await agentConsent(`Let ${name} answer ${p.title}?`, [
-        h('p', {}, `${p.title} asks about your sessions. Claude Code, which answers with no tools at all, isn’t installed.`),
-        h('p', {}, `${name} would answer instead, over the sessions’ conversations. It can read any file you can (your SSH keys, say), and the plugin sees what it answers.`),
-        h('p', {}, 'Its question:'), h('blockquote', { class: 'consent-question' }, question.length > 600 ? question.slice(0, 600) + '…' : question),
-        h('p', {}, 'You’re asked for each question.'),
-      ], `Let ${name} answer`);
+      // No Claude Code: another agent answers only if you say yes, to this question, which is shown whole. The plugin's
+      // history isn't sent to it (the host leaves it out), so what you see is all it's asked.
+      const { token, name, tools } = res.consent;
+      const yes = await agentConsent(p.id, `Let ${name} answer ${p.title}?`, consentQuestionBody(p, name, tools, question, about), `Let ${name} answer`);
       if (!yes) throw new Error(`You didn’t let ${name} answer.`);
-      const again = await request('plugins.ask', { question, history, sessions: about, allow: id });
+      const again = await request('plugins.ask', { plugin: p.id, question, history: [], sessions: about, allow: token });
       if (again?.consent) throw new Error('The agents installed changed meanwhile. Try again.');
       return again;
     }
   }
+}
+
+/**
+ * What the dialog asking whether `name` may answer a plugin's question says: what that agent can do, the whole question, and the
+ * sessions it's about. Nothing else goes to the agent: not the plugin's earlier questions and answers.
+ */
+function consentQuestionBody(p, name, tools, question, about) {
+  return [
+    h('p', {}, `${p.title} asks about your sessions. Claude Code, which answers with no tools at all, isn’t installed.`),
+    h('p', {}, tools
+      ? `${name} would answer instead, over the sessions’ conversations, with its tools on: it could read or change your files, or run commands, and the plugin sees what it answers.`
+      : `${name} would answer instead, over the sessions’ conversations. It can read any file you can (your SSH keys, say), and the plugin sees what it answers.`),
+    h('p', {}, `Its question, all of it, about ${about.map((x) => x.name).join(', ')}:`),
+    h('blockquote', { class: 'consent-question' }, question),
+    h('p', {}, 'Nothing else from the plugin goes with it: its earlier questions and answers are left out. You’re asked for each question.'),
+  ];
 }
 
 // What a plugin asks for its own tab, and its requests. Only its own frame is listened to, so it can't speak for

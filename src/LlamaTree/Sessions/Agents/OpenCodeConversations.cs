@@ -323,7 +323,7 @@ internal static class OpenCodeConversations
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             return HeadlessAgent.RunCommandAsync(Agents.OpenCode, "opencode " + arguments, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "", "read its conversations", timeout.Token).GetAwaiter().GetResult();
+                "read its conversations", timeout.Token).GetAwaiter().GetResult();
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or OperationCanceledException or System.ComponentModel.Win32Exception)
         {

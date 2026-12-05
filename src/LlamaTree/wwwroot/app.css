@@ -1175,7 +1175,7 @@ button.if-name { font: inherit; font-size: 12.5px; background: none; border: non
 .review-comment textarea { font: inherit; font-size: 13px; color: var(--text); background: var(--editor-bg); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; resize: none; outline: none; }
 .review-comment textarea:focus { border-color: var(--accent); }
 .review-comment-head { display: flex; gap: 8px; align-items: center; font-size: 12px; }
-.review-comment-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-comment-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
 .review-comment-actions { display: flex; gap: 6px; justify-content: flex-end; }
 .review-comment-actions:empty { display: none; }
 .review-comment-actions .btn { height: 24px; padding: 0 10px; font-size: 12px; }

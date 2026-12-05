@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using LlamaTree.Terminal;
 
@@ -54,6 +56,35 @@ internal static class HeadlessAgent
     /// </summary>
     internal static AgentProfile Allowed(Choice choice, string? allowed) =>
         !(choice.AsksFirst || !choice.Agent.HeadlessChangesNothing) || choice.Agent.Id == allowed ? choice.Agent : throw new ConsentNeeded(choice.Agent);
+
+    /// <summary>
+    /// The person's yes to an agent, for one request: the page is sent a token with the question (<see cref="Issue"/>), and
+    /// sends it back with the same request once the person says yes. A token is good once, for a few minutes, and only
+    /// for the request it was issued for (what's asked, by whom, about what), so a yes can't be replayed for another
+    /// question, plugin or agent.
+    /// </summary>
+    internal static class Consent
+    {
+        internal static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
+        private static readonly ConcurrentDictionary<string, (string Agent, string Request, DateTime Until)> issued = new();
+
+        /// <param name="request">What the yes is for: the operation and everything that makes it this request.</param>
+        public static string Issue(AgentProfile agent, string request)
+        {
+            foreach (var (old, t) in issued)
+                if (t.Until < DateTime.UtcNow) issued.TryRemove(old, out _);
+            var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+            issued[token] = (agent.Id, request, DateTime.UtcNow + Lifetime);
+            return token;
+        }
+
+        /// <summary>
+        /// The id of the agent <paramref name="token"/> says yes to, when it was issued for <paramref name="request"/> and is
+        /// still good; else null. It's used up either way.
+        /// </summary>
+        public static string? Redeem(string? token, string request) =>
+            token != null && issued.TryRemove(token, out var t) && t.Request == request && t.Until > DateTime.UtcNow ? t.Agent : null;
+    }
 
     /// <summary>The agent that would answer keeps its tools: the person is asked before it runs.</summary>
     internal sealed class ConsentNeeded(AgentProfile agent)
@@ -153,9 +184,13 @@ internal static class HeadlessAgent
 
     private static string Answer(AgentProfile agent, string answer) => agent.HeadlessReadsMentions ? WithMentions(answer) : answer;
 
-    /// <summary>Runs another of the agent's own commands (such as "agy mcp list") the same way, with <paramref name="input"/> on its standard input.</summary>
-    public static Task<string> RunCommandAsync(AgentProfile agent, string command, string dir, string input, string task, CancellationToken ct) =>
-        RunAsync(agent, StartInfo(agent, command, dir, task, SessionEnvironment.Build(), null), input, task, ct);
+    /// <summary>
+    /// Runs another of the agent's own commands (such as "agy mcp list", "opencode --help") the same way, with nothing on
+    /// its standard input: it's never sent a prompt, so it needs no yes (<see cref="Allowed"/>). A prompt goes only
+    /// through <see cref="RunAsync(Choice, string?, string, string, CancellationToken)"/>.
+    /// </summary>
+    public static Task<string> RunCommandAsync(AgentProfile agent, string command, string dir, string task, CancellationToken ct) =>
+        RunAsync(agent, StartInfo(agent, command, dir, task, SessionEnvironment.Build(), null), "", task, ct);
 
     /// <summary>How a command of the agent's is started: in <paramref name="dir"/>, with nothing but <paramref name="env"/> and <paramref name="environment"/> around it.</summary>
     /// <param name="environment">Variables set on top of <paramref name="env"/>.</param>
