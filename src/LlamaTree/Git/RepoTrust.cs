@@ -445,6 +445,8 @@ internal static class RepoTrust
         if (!File.Exists(index)) return [];
         var stamp = Probe([index]);
         if (Gitlinks.TryGetValue(index, out var hit) && hit.Stamp == stamp) return hit.Paths;
+        // Load-bearing: GitService.SafeConfig gives this call -c core.fsmonitor=false. Reading an index asks the file system
+        // monitor, so without it a core.fsmonitor in the repository's own config (untrusted here) would be run by this listing.
         var r = await GitService.RunUnguardedAsync(commonDir, ["--git-dir", commonDir, "--work-tree", commonDir, "ls-files", "--stage", "-z"], ct: ct,
             maxOutputBytes: MaxGitlinkBytes, environment: new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index }, timeout: GitlinkTimeout);
         if (!r.Ok || r.Truncated) return null;   // the caller reports it: a listing that failed, was cut short or ran out of time hides submodules
