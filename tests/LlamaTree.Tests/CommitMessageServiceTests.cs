@@ -168,8 +168,58 @@ public sealed class CommitMessageServiceTests : IDisposable
     {
         var agent = Sessions.Agents.For(command)!;
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            Sessions.HeadlessAgent.RunAsync(agent, repo.Root, "Write a git commit message", "suggest a message", CancellationToken.None));
+            Sessions.HeadlessAgent.RunAsync(agent, "Write a git commit message", "suggest a message", CancellationToken.None));
         Assert.Contains("keep its tools", error.Message);
+    }
+
+    // Review B2: claude -p asks no trust question, so in a repository it would run that repository's
+    // .claude/settings.json hooks. The writer is started in the app's own folder, with the person's settings only.
+
+    [Theory]
+    [InlineData("claude")]
+    [InlineData("codex")]
+    public void The_writer_is_started_in_the_apps_own_folder_never_the_repository(string id)
+    {
+        var agent = Sessions.Agents.For(id)!;
+        var bin = Directory.CreateTempSubdirectory("llamatree-bin-").FullName;
+        try
+        {
+            // A program of that name on PATH, so the command line can be worked out without the agent installed.
+            var program = Path.Combine(bin, OperatingSystem.IsWindows() ? id + ".exe" : id);
+            File.WriteAllText(program, "");
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(program, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            var env = new Dictionary<string, string> { ["PATH"] = bin, ["PATHEXT"] = ".EXE" };
+
+            var psi = Sessions.HeadlessAgent.WriterStartInfo(agent, "suggest a message", env);
+
+            var scratch = Sessions.HeadlessAgent.ScratchFolder();
+            Assert.Equal(scratch, psi.WorkingDirectory);
+            Assert.False(scratch.StartsWith(repo.Root, StringComparison.OrdinalIgnoreCase));
+            foreach (var theirs in new[] { ".claude", ".git", ".codex", "CLAUDE.md", "AGENTS.md", ".mcp.json" })
+                Assert.False(Path.Exists(Path.Combine(scratch, theirs)), $"{theirs} in the folder headless agents run in");
+            Assert.Equal(bin, psi.Environment["PATH"]);
+
+            var line = OperatingSystem.IsWindows() ? psi.Arguments : string.Join(" ", psi.ArgumentList);
+            if (agent != Sessions.Agents.Claude) return;
+            Assert.Contains(" --setting-sources user ", line);                        // no project or local settings: none of a folder's hooks
+            Assert.Contains(" --settings \"{\\\"disableAllHooks\\\":true}\" ", line);   // nor the person's own
+            Assert.Contains(" --tools \"\" ", line);
+            Assert.Equal("1", psi.Environment["CLAUDE_CODE_DISABLE_FILE_MENTIONS"]);
+        }
+        finally
+        {
+            Directory.Delete(bin, true);
+        }
+    }
+
+    [Fact]
+    public void Claudes_command_takes_only_the_persons_settings_and_runs_no_hooks()
+    {
+        var command = Sessions.Agents.Claude.HeadlessCommand;
+        Assert.Contains(" --setting-sources user ", command);
+        Assert.DoesNotContain("project", command);
+        Assert.DoesNotContain("local", command);
+        Assert.Contains("{\\\"disableAllHooks\\\":true}", command);
     }
 
     [Fact]

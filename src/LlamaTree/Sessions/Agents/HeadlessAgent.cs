@@ -35,8 +35,12 @@ internal static class HeadlessAgent
     private static readonly Lazy<AgentProfile> fallback = new(() => Writer(IsInstalled) ?? Writers[0]);
 
     /// <summary>
-    /// The folder runs that save a conversation went in, while Antigravity, Grok and OpenCode still wrote commit
-    /// messages: the app's own, empty. A conversation had there is no session's (see <see cref="OpenCodeConversations"/>).
+    /// The folder every <see cref="RunAsync"/> run is in: the app's own, empty. Never a session's folder or a repository:
+    /// the prompt carries all the agent needs (the diff, the conversations), and an agent run in a folder takes that
+    /// folder's own settings as the person's. claude -p shows no trust question, so a repository's
+    /// .claude/settings.json hooks would run there, and Codex would follow its AGENTS.md (review B2).
+    /// It's also where runs that save a conversation went while Antigravity, Grok and OpenCode still wrote commit
+    /// messages: a conversation had there is no session's (see <see cref="OpenCodeConversations"/>).
     /// </summary>
     internal static string ScratchFolder()
     {
@@ -65,15 +69,27 @@ internal static class HeadlessAgent
     }
 
     /// <param name="agent">One of <see cref="Writers"/>; any other is refused before anything is started.</param>
-    /// <param name="dir">The folder to run in: one the user already trusts, such as a session's.</param>
     /// <param name="task">What the agent was asked to do, for the error when it can't: "suggest a message", "answer".</param>
-    public static async Task<string> RunAsync(AgentProfile agent, string dir, string prompt, string task, CancellationToken ct)
+    /// <remarks>It runs in <see cref="ScratchFolder"/>, whatever the prompt is about: there is no folder to pass.</remarks>
+    public static async Task<string> RunAsync(AgentProfile agent, string prompt, string task, CancellationToken ct)
+    {
+        var psi = WriterStartInfo(agent, task, SessionEnvironment.Build());
+        var output = await RunAsync(agent, psi, agent.HeadlessInput(Input(agent, prompt)), task, ct);
+        try { return Answer(agent, agent.HeadlessAnswer(output)); }
+        catch (InvalidOperationException ex) { throw new InvalidOperationException($"{agent.Name} couldn't {task}: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// How <see cref="RunAsync"/> starts <paramref name="agent"/>: its <see cref="AgentProfile.HeadlessCommand"/>, in
+    /// <see cref="ScratchFolder"/>, with <see cref="AgentProfile.HeadlessEnvironment"/>. An agent that isn't one of
+    /// <see cref="Writers"/> is refused.
+    /// </summary>
+    /// <param name="env">The environment sessions get (<see cref="SessionEnvironment.Build"/>); its PATH finds the program.</param>
+    internal static ProcessStartInfo WriterStartInfo(AgentProfile agent, string task, IReadOnlyDictionary<string, string> env)
     {
         if (!Writers.Contains(agent))
             throw new InvalidOperationException($"{agent.Name} isn't used to {task}: run this way it would keep its tools.");
-        var output = await RunCommandAsync(agent, agent.HeadlessCommand!, dir, agent.HeadlessInput(Input(agent, prompt)), task, ct, agent.HeadlessEnvironment);
-        try { return Answer(agent, agent.HeadlessAnswer(output)); }
-        catch (InvalidOperationException ex) { throw new InvalidOperationException($"{agent.Name} couldn't {task}: {ex.Message}"); }
+        return StartInfo(agent, agent.HeadlessCommand!, ScratchFolder(), task, env, agent.HeadlessEnvironment);
     }
 
     /// <summary>The "@" the prompt is sent with, for an agent that reads @path: U+FF20, the full-width one.</summary>
@@ -104,11 +120,14 @@ internal static class HeadlessAgent
     private static string Answer(AgentProfile agent, string answer) => agent.HeadlessReadsMentions ? WithMentions(answer) : answer;
 
     /// <summary>Runs another of the agent's own commands (such as "agy mcp list") the same way, with <paramref name="input"/> on its standard input.</summary>
-    /// <param name="environment">Variables set on top of a session's environment.</param>
-    public static async Task<string> RunCommandAsync(AgentProfile agent, string command, string dir, string input, string task, CancellationToken ct,
-        IReadOnlyDictionary<string, string>? environment = null)
+    public static Task<string> RunCommandAsync(AgentProfile agent, string command, string dir, string input, string task, CancellationToken ct) =>
+        RunAsync(agent, StartInfo(agent, command, dir, task, SessionEnvironment.Build(), null), input, task, ct);
+
+    /// <summary>How a command of the agent's is started: in <paramref name="dir"/>, with nothing but <paramref name="env"/> and <paramref name="environment"/> around it.</summary>
+    /// <param name="environment">Variables set on top of <paramref name="env"/>.</param>
+    internal static ProcessStartInfo StartInfo(AgentProfile agent, string command, string dir, string task, IReadOnlyDictionary<string, string> env,
+        IReadOnlyDictionary<string, string>? environment)
     {
-        var env = SessionEnvironment.Build();
         var psi = new ProcessStartInfo
         {
             WorkingDirectory = Directory.Exists(dir) ? dir : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -141,7 +160,11 @@ internal static class HeadlessAgent
         foreach (var (name, value) in env) psi.Environment[name] = value;
         if (environment != null)
             foreach (var (name, value) in environment) psi.Environment[name] = value;
+        return psi;
+    }
 
+    private static async Task<string> RunAsync(AgentProfile agent, ProcessStartInfo psi, string input, string task, CancellationToken ct)
+    {
         using var timer = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timer.CancelAfter(Timeout);
         using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Could not start {agent.Name}.");

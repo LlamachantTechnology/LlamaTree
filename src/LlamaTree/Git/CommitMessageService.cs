@@ -25,7 +25,9 @@ internal static partial class CommitMessageService
         detail = NormalizeDetail(detail);
         var writer = Writer(HeadlessAgent.IsInstalled);
         var prompt = await BuildPromptAsync(dir, detail) ?? throw new InvalidOperationException("There are no changes to describe.");
-        var message = Finish(await HeadlessAgent.RunAsync(writer, dir, prompt, "suggest a message", ct), detail);
+        // Not run in the repository: the prompt has the diff, and there the writer would take the repository's own
+        // agent settings (.claude/settings.json hooks, AGENTS.md) as the person's.
+        var message = Finish(await HeadlessAgent.RunAsync(writer, prompt, "suggest a message", ct), detail);
         return message.Length > 0 ? message : throw new InvalidOperationException($"{writer.Name} didn't suggest a message. Try again.");
     }
 

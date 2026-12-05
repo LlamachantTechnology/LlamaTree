@@ -29,7 +29,7 @@ Drag a diff tab towards an edge of the terminal area to show it beside the termi
 - *Standard*: a line, plus a few brief points when a change covers several things;
 - *Detailed*: a line and a paragraph on what changed and why.
 
-It runs an agent headless with your own sign-in, sending it the diff, so it uses a little of that agent's plan. Whichever agent the session runs, the writer is Claude Code as `claude -p` (Haiku, no tools, not saved as a conversation), or, when Claude Code isn't installed, Codex as `codex exec` (read-only, low reasoning, not saved). The button's tooltip names who will write it.
+It runs an agent headless with your own sign-in, sending it the diff, so it uses a little of that agent's plan. Whichever agent the session runs, the writer is Claude Code as `claude -p` (Haiku, no tools, not saved as a conversation, with your own settings only and no hooks), or, when Claude Code isn't installed, Codex as `codex exec` (read-only, low reasoning, not saved). The button's tooltip names who will write it. Either runs in an empty folder of LlamaTree's own, not in your repository: the diff is all it needs, and run in the repository it would take the repository's own agent settings for yours (Claude Code runs the hooks in a folder's `.claude/settings.json` without asking when it's run this way).
 
 The diff is whatever is in the change, including files you didn't write (a pull request's file, a vendored README), and such text can hold instructions aimed at the agent. So the writer is never an agent that would run with its tools: Antigravity, Grok and OpenCode don't write commit messages, even in their own sessions. With neither Claude Code nor Codex installed, Suggest says so and writes nothing.
 

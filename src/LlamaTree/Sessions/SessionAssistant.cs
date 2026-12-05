@@ -34,8 +34,7 @@ internal static class SessionAssistant
         if (sessions.Count == 0) throw new InvalidOperationException("There are no sessions to ask about.");
         var writer = WriterFor(HeadlessAgent.IsInstalled);
         var prompt = BuildPrompt(question, history, sessions, now);
-        var dir = sessions.Select(s => s.Directory).FirstOrDefault(Directory.Exists) ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var answer = Clean(await HeadlessAgent.RunAsync(writer, dir, prompt, "answer", ct));
+        var answer = Clean(await HeadlessAgent.RunAsync(writer, prompt, "answer", ct));   // in the app's own folder, not a session's
         if (answer.Length == 0) throw new InvalidOperationException($"{writer.Name} didn't answer. Try again.");
         return new AssistantAnswer(answer, writer.Name, sessions.Select(s => s.Id).ToList());
     }

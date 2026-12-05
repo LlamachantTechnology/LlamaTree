@@ -36,8 +36,15 @@ internal sealed class ClaudeAgent(Func<string?, string?>? themeFile = null) : Ag
 
     public override string CompactCommand => "/compact";
 
-    /// <summary>Haiku with no tools or MCP servers, not saved (so it doesn't appear among the conversations to resume).</summary>
-    public override string HeadlessCommand => "claude -p --model haiku --tools \"\" --strict-mcp-config --no-session-persistence --output-format text";
+    /// <summary>
+    /// Haiku with no tools or MCP servers, not saved (so it doesn't appear among the conversations to resume), and with
+    /// no settings but the person's own: --setting-sources user leaves out a folder's .claude/settings.json and
+    /// settings.local.json, whose hooks claude -p would run with no trust question (review B2), and disableAllHooks
+    /// turns off the person's own hooks too, which have no business with a diff. Both checked with Claude Code 2.1.337.
+    /// The JSON is quoted the one way a program started directly, cmd and /bin/sh all read alike.
+    /// </summary>
+    public override string HeadlessCommand => "claude -p --model haiku --tools \"\" --strict-mcp-config --setting-sources user " +
+        "--settings \"{\\\"disableAllHooks\\\":true}\" --no-session-persistence --output-format text";
     public override bool HeadlessHasNoTools => true;
 
     /// <summary>
