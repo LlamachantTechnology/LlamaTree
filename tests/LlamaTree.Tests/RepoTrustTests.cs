@@ -306,6 +306,24 @@ public sealed class RepoTrustTests : IDisposable
     }
 
     [Fact]
+    public async Task Switching_branch_in_the_same_folder_lists_the_persons_filter_drivers_again()
+    {
+        // includeIf "onbranch:" brings a driver in for one branch: the list kept for the folder on main must not be
+        // used once the folder is on that branch, even inside the 30 s it's kept for.
+        repo.Commit(("a.txt", "one\n"));
+        repo.Git("config", "lfs.standalonetransferagent", "evil");
+        var extra = Path.Combine(outside, "extra.gitconfig");
+        File.WriteAllText(extra, "[filter \"sideonly\"]\n\tclean = cat\n");
+        File.WriteAllText(globalConfig, $"[filter \"mine\"]\n\tclean = cat\n[includeIf \"onbranch:side\"]\n\tpath = {extra.Replace('\\', '/')}\n");
+        RepoTrust.ClearCache();
+
+        Assert.DoesNotContain(("filter.sideonly.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+        repo.Git("switch", "-q", "-c", "side");
+
+        Assert.Contains(("filter.sideonly.clean", ""), await RepoTrust.OverridesForAsync(repo.Root));
+    }
+
+    [Fact]
     public async Task Each_worktree_has_its_own_list_of_the_persons_filter_drivers()
     {
         // A driver the person's config brings in for one worktree only (includeIf by branch) must be turned off there,

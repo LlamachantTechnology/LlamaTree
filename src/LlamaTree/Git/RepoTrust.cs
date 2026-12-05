@@ -207,7 +207,7 @@ internal static class RepoTrust
             var s = await GetSettingsAsync(dir, ct);
             if (s is not { Risky: true } || Store.IsTrusted(s.CommonDir, s.Hash)) return [];
             if (!s.LfsPrograms) return s.Overrides;
-            var all = await FilterDriversAsync(dir, s.CommonDir, ct);
+            var all = await FilterDriversAsync(dir, (await LocateAsync(dir, ct))?.GitDir, s.CommonDir, ct);
             return all.Count == 0 ? s.Overrides : s.Overrides.Concat(TurnedOff(all)).Distinct().ToList();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
@@ -262,13 +262,16 @@ internal static class RepoTrust
     /// only for an untrusted repository with <see cref="RepoSettings.LfsPrograms"/>. If git can't say (it failed, or took
     /// too long), there is no answer, not an empty one and not the last one: a driver left out of the list would be
     /// left running, so <see cref="GitService.RunAsync"/> runs nothing (<see cref="RepoFiltersUnknownException"/>).
-    /// Kept per folder, not per repository: a linked worktree can have drivers the main one hasn't (its
-    /// config.worktree, or an includeIf in the person's config that goes by folder or branch).
+    /// Kept per folder and branch, not per repository: a linked worktree can have drivers the main one hasn't (its
+    /// config.worktree, or an includeIf in the person's config that goes by folder), and so can one branch
+    /// (includeIf "onbranch:"), so switching branch in the same folder asks again rather than using the last answer.
+    /// When HEAD can't be read, nothing is kept.
     /// </summary>
-    private static async Task<IReadOnlyList<string>> FilterDriversAsync(string dir, string commonDir, CancellationToken ct)
+    private static async Task<IReadOnlyList<string>> FilterDriversAsync(string dir, string? gitDir, string commonDir, CancellationToken ct)
     {
-        var key = RepoTrustStore.Key(commonDir) + "\n" + RepoTrustStore.Key(dir);
-        if (AllDrivers.TryGetValue(key, out var hit) && DateTime.UtcNow - hit.At < DriversAge) return hit.Drivers;
+        var head = gitDir == null ? null : ReadHead(gitDir);
+        var key = head == null ? null : RepoTrustStore.Key(commonDir) + "\n" + RepoTrustStore.Key(dir) + "\n" + head;
+        if (key != null && AllDrivers.TryGetValue(key, out var hit) && DateTime.UtcNow - hit.At < DriversAge) return hit.Drivers;
         var r = await GitService.RunUnguardedAsync(dir, ["config", "--list", "-z", "--name-only"], ct: ct, timeout: TimeSpan.FromSeconds(20));
         if (!r.Ok)
             throw new RepoFiltersUnknownException("LlamaTree couldn't read which filters Git would use here (git config --list" +
@@ -276,8 +279,15 @@ internal static class RepoTrust
                 "). This repository's git-lfs settings can run programs and aren't trusted, so your own filters have to be turned off here, " +
                 "and without that list they can't be: LlamaTree didn't run git.");
         var drivers = FilterDrivers(r.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries));
-        AllDrivers[key] = (DateTime.UtcNow, drivers);
+        if (key != null) AllDrivers[key] = (DateTime.UtcNow, drivers);
         return drivers;
+    }
+
+    /// <summary>What <paramref name="gitDir"/>'s HEAD says ("ref: refs/heads/main", or a commit when detached), or null if it can't be read.</summary>
+    internal static string? ReadHead(string gitDir)
+    {
+        try { return File.ReadAllText(Path.Combine(gitDir, "HEAD")).Trim(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>The filter drivers among config keys (as <c>git config --list --name-only</c> names them) that run a program.</summary>
