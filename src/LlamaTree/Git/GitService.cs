@@ -1354,13 +1354,15 @@ internal static class GitService
         if (deleteRemote && shown != target)
             return new BranchDeleteResult(false, $"{branch}'s copy on the remote has changed since you looked. Nothing was deleted; try again.");
 
-        if (await DeleteLocalBranchAsync(dir, branch, info.Tip!) is { } failed) return new BranchDeleteResult(false, failed);
-        if (!deleteRemote || target == null) return new BranchDeleteResult(true, $"Deleted {branch}.", Deleted: true);
+        var (failed, settingsLeft) = await DeleteLocalBranchAsync(dir, branch, info.Tip!);
+        if (failed != null) return new BranchDeleteResult(false, failed);
+        var left = settingsLeft == null ? "" : $" Its settings (branch.{branch}.*) couldn't be removed from the repository's config: {settingsLeft}";
+        if (!deleteRemote || target == null) return new BranchDeleteResult(true, $"Deleted {branch}.{left}", Deleted: true);
 
         var remote = await DeleteOnRemoteAsync(dir, target.Remote, info.RemoteBranch!, target.Tip);
         return remote.Ok
-            ? new BranchDeleteResult(true, $"Deleted {branch} and {info.Remote}/{info.RemoteBranch}.", Deleted: true, RemoteDeleted: true)
-            : new BranchDeleteResult(true, $"Deleted {branch}, but {info.Remote}/{info.RemoteBranch} is still on the remote.", Deleted: true,
+            ? new BranchDeleteResult(true, $"Deleted {branch} and {info.Remote}/{info.RemoteBranch}.{left}", Deleted: true, RemoteDeleted: true)
+            : new BranchDeleteResult(true, $"Deleted {branch}, but {info.Remote}/{info.RemoteBranch} is still on the remote.{left}", Deleted: true,
                 RemoteError: remote.Error.Trim().Length > 0 ? remote.Error.Trim() : "The push failed.");
     }
 
@@ -1370,10 +1372,11 @@ internal static class GitService
     /// Deletes the local branch only if it still points at <paramref name="tip"/>: git compares and deletes under the
     /// ref's lock, so a commit that lands after the tip was checked is never deleted with it. With what "branch -D" does
     /// beyond the ref: the branch's reflog goes with the ref, and its settings (branch.&lt;name&gt;.*) are removed. Unlike
-    /// "branch -D", git doesn't refuse a branch in use by a worktree here: the caller has. The message to show when it
-    /// wasn't deleted; null when it was.
+    /// "branch -D", git doesn't refuse a branch in use by a worktree here: the caller has. Failed: the message to show when
+    /// it wasn't deleted; null when it was. SettingsLeft: why its settings are still there, when the branch went but they
+    /// couldn't be removed (a branch with no settings has nothing to remove, which isn't a failure).
     /// </summary>
-    internal static async Task<string?> DeleteLocalBranchAsync(string dir, string branch, string tip)
+    internal static async Task<(string? Failed, string? SettingsLeft)> DeleteLocalBranchAsync(string dir, string branch, string tip)
     {
         var full = "refs/heads/" + branch;
         // --no-deref: a branch that is a symbolic ref goes itself, as with "branch -D", not the branch it points at.
@@ -1381,11 +1384,15 @@ internal static class GitService
         if (!gone.Ok)
         {
             var now = await RunAsync(dir, ["rev-parse", "--verify", "--quiet", full]);
-            return now.Ok && now.Text.Trim() != tip ? BranchMoved(branch)
-                : gone.Error.Trim().Length > 0 ? gone.Error.Trim() : $"Couldn't delete {branch}.";
+            return (now.Ok && now.Text.Trim() != tip ? BranchMoved(branch)
+                : gone.Error.Trim().Length > 0 ? gone.Error.Trim() : $"Couldn't delete {branch}.", null);
         }
-        await RunAsync(dir, ["config", "--remove-section", "branch." + branch]);   // fails when it has no settings: nothing to remove
-        return null;
+        var section = "branch." + branch;
+        var removed = await RunAsync(dir, ["config", "--remove-section", section]);
+        if (removed.Ok) return (null, null);
+        // A branch with no settings fails too ("no such section"): only settings still there afterwards are reported.
+        var stillThere = await RunAsync(dir, ["config", "--get-regexp", "^" + System.Text.RegularExpressions.Regex.Escape(section) + "\\."]);
+        return (null, stillThere.Ok ? (removed.Error.Trim().Length > 0 ? removed.Error.Trim() : "git config failed.") : null);
     }
 
     /// <summary>

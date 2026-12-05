@@ -127,6 +127,33 @@ public sealed class BranchDeleteTests : IDisposable
     }
 
     [Fact]
+    public async Task A_branch_with_no_settings_is_deleted_without_a_complaint_about_them()
+    {
+        var result = await GitService.DeleteBranchAsync(repo.Root, "unmerged", deleteRemote: false);
+
+        Assert.True(result.Ok, result.Message);
+        Assert.Equal("Deleted unmerged.", result.Message);
+    }
+
+    [Fact]
+    public async Task Settings_that_could_not_be_removed_are_reported_with_the_delete()
+    {
+        repo.Git("config", "branch.unmerged.description", "kept");
+        var lockFile = Path.Combine(repo.Root, ".git", "config.lock");
+        File.WriteAllText(lockFile, "");   // another git holds the config: its settings can't be removed now
+        try
+        {
+            var result = await GitService.DeleteBranchAsync(repo.Root, "unmerged", deleteRemote: false);
+
+            Assert.True(result.Ok, result.Message);
+            Assert.False(HasRef("refs/heads/unmerged"));
+            Assert.Contains("branch.unmerged.*", result.Message);
+            Assert.Contains("lock", result.Message);
+        }
+        finally { File.Delete(lockFile); }
+    }
+
+    [Fact]
     public async Task Commits_already_on_the_remote_copy_are_not_counted_as_lost()
     {
         AddOrigin("unmerged");
@@ -166,7 +193,7 @@ public sealed class BranchDeleteTests : IDisposable
         repo.Git("checkout", "-q", "main");
         repo.Git("update-ref", "refs/heads/unmerged", moved, checkedTip);
 
-        var error = await GitService.DeleteLocalBranchAsync(repo.Root, "unmerged", checkedTip);
+        var (error, _) = await GitService.DeleteLocalBranchAsync(repo.Root, "unmerged", checkedTip);
 
         Assert.NotNull(error);
         Assert.Contains("has changed since you looked", error);
@@ -175,7 +202,7 @@ public sealed class BranchDeleteTests : IDisposable
         Assert.Contains("kept", Settings("unmerged"));
 
         // At the tip it has now, it goes.
-        Assert.Null(await GitService.DeleteLocalBranchAsync(repo.Root, "unmerged", moved));
+        Assert.Equal((null, null), await GitService.DeleteLocalBranchAsync(repo.Root, "unmerged", moved));
         Assert.False(HasRef("refs/heads/unmerged"));
     }
 
