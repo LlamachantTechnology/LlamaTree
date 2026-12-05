@@ -211,13 +211,14 @@ internal static class ReviewService
         }
 
         var inBranch = files.Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
-        var comments = await Task.WhenAll(st.Comments.Select(async c =>
+        // A few at a time, as In flight reads branches: each comment written at another tip runs a git diff, and there can be MaxComments.
+        var comments = await InFlightService.Throttled(st.Comments, async c =>
         {
             var gone = !inBranch.Contains(c.Path);
             if (c.AtTip == w.Tip) return new ReviewCommentView(c, c.Line, false, gone);
             var (line, changed) = await MapLineAsync(dir, c.AtTip, w.Tip, c.Path, c.Line);
             return new ReviewCommentView(c, line, changed, gone);
-        }));
+        });
         var (ahead, behind) = await aheadTask;
         return new(w.Repo, w.Branch, w.BaseName, w.Tip, w.From, ahead, behind, files, st.Viewed, since, [.. comments],
             st.ApprovedTip, st.ReviewedTip);
@@ -358,8 +359,8 @@ internal static class ReviewService
     {
         var w = await LocateAsync(dir, refName);
         var st = Store.Get(w.Repo, w.Branch);
-        var moved = await Task.WhenAll(st.Comments.Where(c => sent.Contains(c.Id) && c.AtTip != w.Tip).Select(async c =>
-            (c.Id, (await MapLineAsync(dir, c.AtTip, w.Tip, c.Path, c.Line)).Line)));
+        var moved = await InFlightService.Throttled(st.Comments.Where(c => sent.Contains(c.Id) && c.AtTip != w.Tip), async c =>
+            (c.Id, (await MapLineAsync(dir, c.AtTip, w.Tip, c.Path, c.Line)).Line));
         var lines = moved.ToDictionary(x => x.Id, x => x.Line);
         Store.Update(w.Repo, w.Branch, s =>
         {
