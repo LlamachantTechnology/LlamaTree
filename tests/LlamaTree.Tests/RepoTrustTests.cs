@@ -372,6 +372,33 @@ public sealed class RepoTrustTests : IDisposable
     }
 
     [Fact]
+    public async Task A_git_too_old_or_unreadable_is_asked_again_after_half_a_minute_and_a_good_one_never()
+    {
+        // The host outlives the window: an updated Git has to be noticed without restarting it.
+        var now = new DateTime(2026, 12, 4, 9, 0, 0, DateTimeKind.Utc);
+        var installed = new Queue<Version?>([new Version(2, 25, 1), null, new Version(2, 47, 0), new Version(1, 0)]);
+        var asked = 0;
+        var cache = new GitService.VersionCache(_ => { asked++; return Task.FromResult(installed.Dequeue()); }, GitService.VersionRecheck, () => now);
+
+        Assert.Equal(new Version(2, 25, 1), await cache.GetAsync());
+        now += TimeSpan.FromSeconds(29);
+        Assert.Equal(new Version(2, 25, 1), await cache.GetAsync());   // not on every git call
+        Assert.Equal(1, asked);
+
+        now += TimeSpan.FromSeconds(2);
+        Assert.Null(await cache.GetAsync());                           // asked again; unreadable this time
+        Assert.Null(await cache.GetAsync());
+        Assert.Equal(2, asked);
+
+        now += GitService.VersionRecheck;
+        Assert.Equal(new Version(2, 47, 0), await cache.GetAsync());   // Git was updated: no restart needed
+        now += TimeSpan.FromDays(3);
+        Assert.Equal(new Version(2, 47, 0), await cache.GetAsync());   // one the app runs is kept for good
+        Assert.Equal(3, asked);
+        Assert.Equal(TimeSpan.FromSeconds(30), GitService.VersionRecheck);
+    }
+
+    [Fact]
     public async Task The_git_here_is_new_enough()
     {
         Assert.NotNull(await GitService.VersionAsync());

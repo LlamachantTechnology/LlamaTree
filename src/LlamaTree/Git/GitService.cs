@@ -147,23 +147,42 @@ internal static class GitService
     /// <summary>For a test: the version to take git to be (null: unreadable), in the test's own async flow only.</summary>
     internal static readonly AsyncLocal<Func<Version?>?> VersionOverride = new();
 
-    private static Version? version;
-    private static bool versionKnown;
+    /// <summary>How long an answer the app can't work with (too old, unreadable) stands before git is asked again.</summary>
+    internal static readonly TimeSpan VersionRecheck = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// The version of the git on PATH, asked once (git --version reads no repository); null when its answer can't be
-    /// read. A git that didn't answer at all is asked again next time.
+    /// What git --version said, kept: for good once it's a version the app runs, otherwise for <paramref name="recheck"/>.
+    /// The app's host outlives its window, so "update Git, then restart" wouldn't be noticed by closing and opening the
+    /// window; asking again is. Not more often than that, because every git call asks first.
     /// </summary>
-    internal static async Task<Version?> VersionAsync(CancellationToken ct = default)
+    /// <param name="read">Asks git; null when its answer can't be read.</param>
+    internal sealed class VersionCache(Func<CancellationToken, Task<Version?>> read, TimeSpan recheck, Func<DateTime>? clock = null)
     {
-        if (VersionOverride.Value is { } fake) return fake();
-        if (versionKnown) return version;
-        var r = await RunUnguardedAsync(Path.GetTempPath(), ["--version"], ct: ct, timeout: TimeSpan.FromSeconds(20));
-        if (!r.Ok) return null;
-        version = ParseVersion(r.Text);
-        versionKnown = true;
-        return version;
+        private readonly Func<DateTime> clock = clock ?? (() => DateTime.UtcNow);
+        private sealed record Answer(Version? Version, DateTime At);
+        private volatile Answer? known;   // one reference, so git calls on other threads see a whole answer
+
+        public async Task<Version?> GetAsync(CancellationToken ct = default)
+        {
+            if (known is { } k && (k.Version >= MinimumVersion || clock() - k.At < recheck)) return k.Version;
+            var version = await read(ct);
+            known = new Answer(version, clock());
+            return version;
+        }
     }
+
+    private static readonly VersionCache InstalledVersion = new(async ct =>
+    {
+        var r = await RunUnguardedAsync(Path.GetTempPath(), ["--version"], ct: ct, timeout: TimeSpan.FromSeconds(20));
+        return r.Ok ? ParseVersion(r.Text) : null;
+    }, VersionRecheck);
+
+    /// <summary>
+    /// The version of the git on PATH (git --version reads no repository); null when its answer can't be read. Asked
+    /// once if it's one the app runs, and again every <see cref="VersionRecheck"/> while it isn't (see <see cref="VersionCache"/>).
+    /// </summary>
+    internal static Task<Version?> VersionAsync(CancellationToken ct = default) =>
+        VersionOverride.Value is { } fake ? Task.FromResult(fake()) : InstalledVersion.GetAsync(ct);
 
     /// <summary>"git version 2.51.1.windows.1", "git version 2.39.5 (Apple Git-154)": its first two or three numbers.</summary>
     internal static Version? ParseVersion(string text)
@@ -183,7 +202,7 @@ internal static class GitService
                    "so it doesn't run git in your repositories.";
         return version >= MinimumVersion ? null
             : $"Git {version} is too old: LlamaTree needs {need}. With Git {version} it can't check a repository's own settings, which can run programs, or turn them off, " +
-              "so it doesn't run git in your repositories. Update Git, then restart LlamaTree.";
+              "so it doesn't run git in your repositories. Update Git: LlamaTree looks again within half a minute, with no need to restart it.";
     }
 
     /// <summary>
