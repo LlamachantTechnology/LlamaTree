@@ -209,16 +209,27 @@ internal static class FolderMove
     /// </summary>
     internal static void RewriteCwd(string file, string from, string to)
     {
+        // Something still writing to it (an agent started meanwhile) makes it grow while it's copied: copied again, as
+        // swapping the copy in would lose those lines. After a few tries it's left as it was, with its old folder.
+        for (var attempt = 0; attempt < 3; attempt++)
+            if (TryRewriteCwd(file, from, to)) return;
+        AppLog.Warn($"Moving the conversation {file}: it kept changing, so it still names its old folder.");
+    }
+
+    /// <summary>One go at <see cref="RewriteCwd"/>: false when the file changed while it was copied, and nothing was swapped.</summary>
+    private static bool TryRewriteCwd(string file, string from, string to)
+    {
         var pattern = CwdPattern(from);
         var replacement = "$1" + JsonText(PathText.TrimEnd(Path.GetFullPath(to))).Replace("$", "$$");
-        var temp = file + ".llamatree-move";
+        var temp = file + ".llamatree-move-" + Guid.NewGuid().ToString("N")[..8];   // its own: never another rewrite's
         var changed = false;
         // The copy is made with the file's mode (a transcript kept to its owner is never open to others, even for a
-        // moment). A copy left by a move that was cut short goes first: an existing file would keep the mode it had.
-        var create = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+        // moment).
+        var create = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
         if (!OperatingSystem.IsWindows()) create.UnixCreateMode = File.GetUnixFileMode(file);
-        File.Delete(temp);
-        using (var input = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), Encoding.UTF8))
+        long read;
+        using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (var input = new StreamReader(stream, Encoding.UTF8))
         using (var output = new StreamWriter(temp, new UTF8Encoding(false), create))
         {
             // The umask may have taken bits off the mode it was made with: the file's own, before anything is written.
@@ -231,9 +242,20 @@ internal static class FolderMove
                 output.Write(updated);
                 output.Write('\n');
             }
+            read = stream.Position;   // all of it: ReadLine reads to the end
         }
-        if (changed) File.Move(temp, file, overwrite: true);
-        else File.Delete(temp);
+        if (!changed)
+        {
+            File.Delete(temp);
+            return true;
+        }
+        if (new FileInfo(file).Length != read)
+        {
+            File.Delete(temp);
+            return false;
+        }
+        File.Move(temp, file, overwrite: true);
+        return true;
     }
 
     /// <summary>"cwd":"&lt;from&gt;" with nothing or a separator after it, the folder as JSON writes it (backslashes doubled).</summary>

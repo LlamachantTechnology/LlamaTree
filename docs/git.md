@@ -10,6 +10,7 @@ The side panel shows the selected session's repository, laid out like Visual Stu
 - **Commit** what's staged, or everything when nothing is.
 - **Undo Changes**, as in Visual Studio (right-click a file or folder, or the ↶ on a section header): new files go to the Recycle Bin (the Trash on macOS and Linux). It refuses rather than guesses if the files changed after you confirmed, or if restoring would overwrite a file that now exists at a deleted or renamed file's old name.
 - Right-click a folder for **Open in File Explorer** (your file manager on macOS and Linux).
+- **A submodule** is listed when it's at a different commit from the one the repository records, so you can stage and commit that. Uncommitted files inside it aren't listed, here or in the change counts of the Project view and In flight: LlamaTree doesn't run git inside submodules by itself.
 
 ## Diffs
 
@@ -54,20 +55,22 @@ Click the branch name on the Git toolbar, or in Git Changes' status bar, for the
 Any local branch can be deleted, merged or not: from the bin on its row in the branch picker (or its right-click menu), a branch card's ⋯ menu in In flight, a branch badge's right-click menu in the graph, **Delete…** in an open branch's summary, or a merged branch's ⋯ menu under Reviews' *Done*.
 
 - **It says what goes with it first.** A merged branch loses nothing. For one that isn't merged, the dialog counts the commits that would be lost: those neither main nor the branch's copy on the remote has.
-- **Also delete its remote copy.** When the branch is on the remote (its upstream, or the same name on `origin`), a box offers to delete that too, and remembers your choice. If the remote can't be reached, the local branch is still deleted and the message says why the remote one wasn't.
-- **Not while it's checked out.** A branch checked out in a worktree can't be deleted; the dialog names the worktree, so you can switch it to another branch first.
+- **Also delete its remote copy.** When the remote has a branch of the same name (on the remote the branch tracks, else `origin`), a box offers to delete that too, and remembers your choice. For the base branch (`main`, or a branch whose remote copy is the base) the box always starts unticked, and what you choose there isn't remembered. A branch it tracks under another name, such as a `fix` that tracks `origin/develop`, is never offered or deleted. The remote branch is deleted only if it's still the one the dialog named, at the same commit: if it changed here while the dialog was open, nothing is deleted, and if someone pushed to it since your last fetch, the remote keeps it. If the remote can't be reached or keeps the branch, the local branch is still deleted and the message says why the remote one wasn't.
+- **Not while it's checked out.** A branch checked out in a worktree can't be deleted; the dialog names the worktree, so you can switch it to another branch first. The same goes for a branch in the middle of a rebase or a bisect in a worktree.
+- **Only the commits you saw.** If the branch gets another commit after the dialog counted, it isn't deleted, even one that lands at the very moment of the delete.
 - **main can go too**, after a stronger warning: In flight, Reviews and the graph compare every branch with it.
-- **A branch only on the remote** (In flight's *On the remote only*, or the picker's *Remotes* tab) can be deleted there, after a confirm. It goes for everyone who uses that remote.
+- **A branch only on the remote** (In flight's *On the remote only*, or the picker's *Remotes* tab) can be deleted there, after a confirm. It goes for everyone who uses that remote, unless someone has pushed to it since your last fetch: then the remote keeps it. It's deleted only if its name still means the remote and branch the dialog named.
 
 ## Repositories that can run programs
 
-A repository's own settings (its `.git/config`, a file that config includes, a submodule's config, its hooks) can tell git to run a program: a filter, an ssh command, a credential helper, a hook. LlamaTree runs git by itself, on start and every few seconds, so a folder you copied or unpacked could otherwise run something you never looked at. Your own global and system git settings always apply as usual.
+A repository's own settings (its `.git/config`, a file that config includes, the config of a submodule or of a repository checked out inside it, its hooks) can tell git to run a program: a filter, an ssh command, a credential helper, a hook. LlamaTree runs git by itself, on start and every few seconds, so a folder you copied or unpacked could otherwise run something you never looked at. Your own global and system git settings always apply as usual.
 
 When a repository has settings like these, Git Changes asks above the file list: *This repository's own settings can run programs: filter.lfs.clean, hook pre-commit. Trust it?* Hover over the question to see each setting and its value.
 
 - **Trust** lets them apply again, in every worktree of that repository. LlamaTree remembers it.
 - **Not now** keeps them off. LlamaTree turns off the repository's filters for its own git calls (Git LFS files may then show as changed), and won't fetch, pull, push, commit, stage, undo, switch branches or add a worktree there. If you ask for one of those, the question shows again.
-- If the settings change (one is added, or a value or hook changes), you're asked again.
+- If the settings change (one is added, a value or hook changes, or a submodule's git folder is somewhere else), you're asked again.
+- A submodule LlamaTree couldn't read counts too: one whose git folder is outside the repository or behind a link, or a repository whose submodules couldn't be listed. The question names it.
 - To take trust back, open the ⋯ menu on the Git toolbar › *Stop Trusting This Repository's Settings*.
 
 Repositories without such settings, such as a plain clone, never ask.
@@ -97,7 +100,7 @@ Each branch is a card: its sessions (click one to go to it), what it needs next 
 
 - **Needs attention**: a session waiting for your answer, or a branch that conflicts with main.
 - **In progress**: a session is working on it, or it has changes not committed yet.
-- **Not pushed**: commits only on this computer (**Push**).
+- **Not pushed**: commits only on this computer (**Push**). Push sends a branch to the remote under its own name and never forces; point at the button to see where. A branch started from `origin/main` tracks `origin/main`, and plain `git push` refuses to push it; Push publishes it as `origin/<branch>` and tracks that from then on, so it never goes into main.
 - **Ready for review**: pushed and up to date; **Review** opens its [review](#review), and once approved, its pull request.
 - **Stale**: no commits for three weeks, and no session on it.
 - **On the remote only**: a branch nobody has here.

@@ -163,6 +163,33 @@ public sealed class InFlightTests : IDisposable
     }
 
     [Fact]
+    public async Task Push_of_a_branch_started_from_origin_main_goes_to_its_own_name_not_into_main()
+    {
+        var bare = AddOrigin();
+        try
+        {
+            repo.Git("push", "-q", "origin", "main");
+            var main = Sha("main");
+            // What "git checkout -b feature origin/main" does: the new branch tracks origin/main.
+            repo.Git("checkout", "-q", "-b", "feature", "origin/main");
+            repo.Commit(("feature.txt", "feature\n"));
+            repo.Git("checkout", "-q", "main");
+            Assert.Equal("origin/main", repo.Git("rev-parse", "--abbrev-ref", "feature@{upstream}").Trim());
+            // In flight says where Push will send it before it does.
+            var card = (await InFlightService.GetAsync(repo.Root)).Branches.Single(b => b.Name == "feature");
+            Assert.Equal(("origin/main", "origin/feature"), (card.Upstream, card.PushTo));
+
+            var result = await GitService.PushBranchAsync(repo.Root, "feature");
+
+            Assert.True(result.Ok, result.Error);
+            Assert.Equal(main, repo.Git("--git-dir", bare, "rev-parse", "refs/heads/main").Trim());   // main is as it was
+            Assert.Equal(Sha("feature"), repo.Git("--git-dir", bare, "rev-parse", "refs/heads/feature").Trim());
+            Assert.Equal("origin/feature", repo.Git("rev-parse", "--abbrev-ref", "feature@{upstream}").Trim());   // and it tracks that now
+        }
+        finally { FileSystemFixtures.DeleteTree(bare); }
+    }
+
+    [Fact]
     public async Task Since_you_last_looked_is_kept_per_repository_the_same_from_every_worktree()
     {
         var fromWorktree = await InFlightService.GetAsync(worktree);

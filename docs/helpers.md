@@ -21,7 +21,7 @@ Through LlamaTree's built-in MCP server, the same one that shows [panels and mes
 | `answer_prompt` | Approves (this once) or declines a permission prompt the helper is waiting on. |
 | `interrupt_session` | Presses Esc in it. |
 | `stop_session` | Ends its agent, leaving the session for you to look at. |
-| `close_session` | Stops it and removes it from LlamaTree. Its conversation is kept to resume, and a worktree made for it stays. A borrowed session (below) is only stopped. |
+| `close_session` | Stops it and removes it from LlamaTree. Its conversation is kept to resume, and a worktree made for it stays. A borrowed session (below) is only stopped. A helper doesn't close by itself when its agent quits (say the driving agent sends it `/exit`): that closes only sessions you quit yourself, at the keyboard, so an agent that's done with a helper closes it with `close_session`. |
 
 Agents only ever drive sessions they started themselves, never yours; except one of yours an agent restarts to resume its conversation, which it borrows until it stops (below).
 

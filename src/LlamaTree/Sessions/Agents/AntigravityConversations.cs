@@ -205,7 +205,7 @@ internal static partial class AntigravityConversations
                 using var reader = new StreamReader(stream);
                 while (reader.ReadLine() is { } line)
                     if (TryParse(line, out var e) && Str(e, "display") is { } text && Str(e, "workspace") is { Length: > 0 } folder &&
-                        e.TryGetProperty("timestamp", out var ts) && ts.TryGetInt64(out var ms) && ms is > 0 and < 253402300799999)
+                        ConversationReader.Long(e, "timestamp") is { } ms && ms is > 0 and < 253402300799999)
                         prompts.Add(new Typed(text, DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime, folder));
                 history = (file.FullName, file.Length, file.LastWriteTimeUtc, prompts);
                 return prompts;

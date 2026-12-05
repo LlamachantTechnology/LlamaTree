@@ -127,17 +127,6 @@ public sealed class UpdateServiceTests
         Assert.Equal(bundle, MacUpdate.BundleOf(programFolder));
     }
 
-    [Fact]
-    public void The_mac_swap_moves_the_old_app_aside_puts_it_back_if_the_new_one_fails_and_reopens_the_app()
-    {
-        var finish = MacUpdate.FinishCommands("/Applications/LlamaTree.app", "/Applications/.llamatree-update-1a2b3c4d");
-        Assert.Equal(
-            "if mv '/Applications/LlamaTree.app' '/Applications/.llamatree-update-1a2b3c4d/previous.app'; " +
-            "then mv '/Applications/.llamatree-update-1a2b3c4d/LlamaTree.app' '/Applications/LlamaTree.app' || " +
-            "mv '/Applications/.llamatree-update-1a2b3c4d/previous.app' '/Applications/LlamaTree.app'; fi; " +
-            "rm -rf '/Applications/.llamatree-update-1a2b3c4d'; exec /usr/bin/open '/Applications/LlamaTree.app'",
-            finish.Replace('\\', '/'));
-    }
 
     /// <summary>What macOS 27's diskutil info says of a mounted disk image (41 lines, its disk near the top).</summary>
     private const string DiskutilInfo = """

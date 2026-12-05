@@ -90,10 +90,18 @@ internal sealed record BranchResult(bool Ok, string Message, string? Stash = nul
 /// <param name="Merged">Everything on it is on the base branch.</param>
 /// <param name="Lost">Commits that would go with it: on it, but not on the base nor on its remote copy.</param>
 /// <param name="Remote">The remote its copy is on (origin, say), or null when it has none.</param>
-/// <param name="RemoteBranch">Its copy's name on that remote.</param>
+/// <param name="RemoteBranch">Its copy's name on that remote: always the branch's own name.</param>
 /// <param name="Tip">The commit it points at, so the delete can check nothing came in since.</param>
+/// <param name="RemoteTip">The commit its remote copy points at, as far as git here knows: the same check, for the remote delete.</param>
+/// <param name="RemoteIsBase">Its remote copy is the base branch (origin/main, say), whatever the local branch is to the base.</param>
 internal sealed record BranchDeleteInfo(string Branch, bool Exists, string? Worktree, string? BaseBranch, bool IsBase, bool Merged, int Lost,
-    string? Remote, string? RemoteBranch, string? Tip);
+    string? Remote, string? RemoteBranch, string? Tip, string? RemoteTip = null, bool RemoteIsBase = false);
+
+/// <summary>
+/// The remote branch a delete dialog showed, which the delete is held to: the remote (origin), the branch's full name
+/// there (refs/heads/feature/x) and the commit it pointed at.
+/// </summary>
+internal sealed record RemoteBranchTarget(string Remote, string Ref, string Tip);
 
 /// <summary>What <see cref="GitService.DeleteBranchAsync"/> did. Ok with a <paramref name="RemoteError"/>: the local branch went, its remote copy didn't.</summary>
 internal sealed record BranchDeleteResult(bool Ok, string Message, bool Deleted = false, bool RemoteDeleted = false, string? RemoteError = null)
@@ -106,7 +114,8 @@ internal sealed record BranchDeleteResult(bool Ok, string Message, bool Deleted 
 /// <param name="Name">As In flight names it: origin/feature/x.</param>
 /// <param name="IsBase">It is the base branch (origin/main, say).</param>
 /// <param name="Lost">Its commits that neither the base nor any local branch has.</param>
-internal sealed record RemoteBranchDeleteInfo(string Name, bool Exists, string? Remote, string? Branch, bool IsBase, int Lost);
+/// <param name="Tip">The commit it points at, as far as git here knows, so the delete can check nothing came in since.</param>
+internal sealed record RemoteBranchDeleteInfo(string Name, bool Exists, string? Remote, string? Branch, bool IsBase, int Lost, string? Tip = null);
 
 internal sealed record DiffContent(string Original, string Modified, string OriginalLabel, string ModifiedLabel, string? Notice);
 
@@ -223,6 +232,22 @@ internal static class GitService
         "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "log.showSignature=false",
     ];
 
+    /// <summary>
+    /// Given to every status and working-tree diff the app runs. Without it git starts a second git inside each
+    /// checked-out submodule to see whether its files changed, and that one runs under the submodule's own config: its
+    /// clean filter on every file whose time changed. "dirty" leaves the submodule's files alone and still reports a
+    /// submodule that is at another commit than the one recorded (read from its HEAD, which runs nothing), so that can
+    /// be seen, staged and committed as before. A submodule whose only changes are uncommitted files inside it is no
+    /// longer listed.
+    /// </summary>
+    internal const string IgnoreSubmoduleFiles = "--ignore-submodules=dirty";
+
+    /// <summary>
+    /// Given to every diff the app reads as a patch. With diff.submodule = diff in the repository's config, git would
+    /// otherwise run a second git diff inside a submodule whose commit changed, without our --no-textconv.
+    /// </summary>
+    internal const string PlainSubmoduleDiff = "--submodule=short";
+
     /// <summary>How <see cref="RunAsync"/> starts git: in <paramref name="dir"/>, with <see cref="SafeConfig"/> before <paramref name="args"/>.</summary>
     /// <param name="environment">Set on top of this process's own variables; a null value removes that variable.</param>
     internal static ProcessStartInfo CreateStartInfo(string dir, IEnumerable<string> args, bool redirectStdin = false,
@@ -323,7 +348,7 @@ internal static class GitService
         if (!Directory.Exists(dir))
             return new GitStatus(false, "Folder does not exist", null, null, 0, 0, [], []);
 
-        var r = await RunAsync(dir, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
+        var r = await RunAsync(dir, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", IgnoreSubmoduleFiles]);
         if (!r.Ok)
         {
             var notRepo = r.Error.Contains("not a git repository", StringComparison.OrdinalIgnoreCase);
@@ -557,7 +582,7 @@ internal static class GitService
     /// <summary>How many files git status lists in the worktree (staged, unstaged and untracked), or -1 if it couldn't say.</summary>
     private static async Task<int> CountChangesAsync(string worktree)
     {
-        var r = await RunAsync(worktree, ["status", "--porcelain", "--untracked-files=normal"], maxOutputBytes: 1 << 20);
+        var r = await RunAsync(worktree, ["status", "--porcelain", "--untracked-files=normal", IgnoreSubmoduleFiles], maxOutputBytes: 1 << 20);
         return r.Ok && !r.Truncated ? r.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length : -1;
     }
 
@@ -573,7 +598,7 @@ internal static class GitService
     private static async Task<WorktreeContents?> ReadWorktreeContentsAsync(string worktree)
     {
         // "matching" lists an ignored folder once rather than every file in it (a node_modules stays one line).
-        var r = await RunAsync(worktree, ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=matching"], maxOutputBytes: 4 << 20);
+        var r = await RunAsync(worktree, ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=matching", IgnoreSubmoduleFiles], maxOutputBytes: 4 << 20);
         if (!r.Ok || r.Truncated) return null;
         var entries = r.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
         var changes = 0;
@@ -1238,23 +1263,31 @@ internal static class GitService
     }
 
     /// <summary>
-    /// Pushes a local branch that needn't be checked out here (In flight's Push, for another worktree's branch): to its
-    /// upstream when it has one, else to the default remote under its own name, which becomes its upstream. Never forced.
+    /// Pushes a local branch that needn't be checked out here (In flight's Push, for another worktree's branch), always
+    /// under its own name (see <see cref="PushTargetAsync"/>): a branch started from origin/main tracks origin/main, and
+    /// must not be pushed into it. A branch that didn't track its own name there does afterwards. Never forced.
     /// </summary>
     public static async Task<GitResult> PushBranchAsync(string dir, string branch)
     {
         if (await TrustGateAsync(dir, "push") is { } refused) return refused;
         if (branch.StartsWith('-') || !(await RunAsync(dir, ["rev-parse", "--verify", "--quiet", "refs/heads/" + branch])).Ok)
             return Failed($"There's no local branch named \"{branch}\".");
+        if (await PushTargetAsync(dir, branch) is not { } target) return Failed("This repository has no remote to push to.");
+        // A full refspec, so the branch name is never read as an option or a pattern.
+        return await RunRemoteAsync(dir, ["push", .. target.Tracked ? Array.Empty<string>() : ["--set-upstream"], "--end-of-options",
+            target.Remote, $"refs/heads/{branch}:refs/heads/{branch}"]);
+    }
+
+    /// <summary>
+    /// Where <see cref="PushBranchAsync"/> sends a local branch: its own name, on the remote it tracks a branch of, else on
+    /// the default remote. Tracked: that is its upstream already. Null when the repository has no remote. Read-only.
+    /// </summary>
+    public static async Task<(string Remote, bool Tracked)?> PushTargetAsync(string dir, string branch)
+    {
         var upstream = (await RunAsync(dir, ["config", "--get", $"branch.{branch}.remote"])).Text.Trim();
         var merge = (await RunAsync(dir, ["config", "--get", $"branch.{branch}.merge"])).Text.Trim();
-        // A full refspec, so the branch name is never read as an option or a pattern.
-        if (upstream.Length > 0 && upstream != "." && merge.StartsWith("refs/heads/"))
-            return await RunRemoteAsync(dir, ["push", "--end-of-options", upstream, $"refs/heads/{branch}:{merge}"]);
-        var remote = await DefaultRemoteAsync(dir);
-        return remote == null
-            ? Failed("This repository has no remote to push to.")
-            : await RunRemoteAsync(dir, ["push", "--set-upstream", "--end-of-options", remote, $"refs/heads/{branch}:refs/heads/{branch}"]);
+        if (upstream.Length > 0 && upstream != "." && merge.StartsWith("refs/heads/")) return (upstream, merge == "refs/heads/" + branch);
+        return await DefaultRemoteAsync(dir) is { } remote ? (remote, false) : null;
     }
 
     /// <summary>
@@ -1270,8 +1303,9 @@ internal static class GitService
         if (!tip.Ok) return none;
 
         var worktree = (await GetWorktreesAsync(dir)).FirstOrDefault(w => w.Branch == branch)?.Path;
-        var (remote, remoteBranch) = await RemoteCopyAsync(dir, branch);
-        var remoteRef = remote == null ? null : $"refs/remotes/{remote}/{remoteBranch}";
+        var (remote, remoteTip) = await RemoteCopyAsync(dir, branch);
+        var remoteBranch = remote == null ? null : branch;
+        var remoteRef = remote == null ? null : $"refs/remotes/{remote}/{branch}";
 
         // The base by its local name: origin/main is the base for the local main too.
         var baseBranch = await GetBaseBranchAsync(dir);
@@ -1289,53 +1323,139 @@ internal static class GitService
         var lost = await RunAsync(dir, count);
         var merged = !isBase && baseTip != null && (await RunAsync(dir, ["merge-base", "--is-ancestor", "refs/heads/" + branch, baseTip])).Ok;
         return new BranchDeleteInfo(branch, true, worktree, baseName, isBase, merged,
-            lost.Ok && int.TryParse(lost.Text.Trim(), out var n) ? n : 0, remote, remoteBranch, tip.Text.Trim());
+            lost.Ok && int.TryParse(lost.Text.Trim(), out var n) ? n : 0, remote, remoteBranch, tip.Text.Trim(), remoteTip,
+            RemoteIsBase: remote != null && baseBranch == $"{remote}/{branch}");
     }
 
     /// <summary>
-    /// The branch's copy on a remote: its upstream when that's a branch on a remote and git has a copy of it, else the
-    /// same name on the default remote ("origin") when git has that. (null, null) when there's none.
+    /// The branch's copy on a remote, which is only ever a branch of its own name: on the remote it tracks a branch of,
+    /// else on the default remote ("origin"), when git has a copy of it; with the commit that copy points at. A branch it
+    /// tracks under another name (a fix tracking origin/develop) is not its copy, and is never deleted with it.
+    /// (null, null) when there's none.
     /// </summary>
-    private static async Task<(string? Remote, string? Branch)> RemoteCopyAsync(string dir, string branch)
+    private static async Task<(string? Remote, string? Tip)> RemoteCopyAsync(string dir, string branch)
     {
         var upstream = (await RunAsync(dir, ["config", "--get", $"branch.{branch}.remote"])).Text.Trim();
-        var merge = (await RunAsync(dir, ["config", "--get", $"branch.{branch}.merge"])).Text.Trim();
-        if (upstream.Length > 0 && upstream != "." && merge.StartsWith("refs/heads/"))
-        {
-            var name = merge["refs/heads/".Length..];
-            return (await RunAsync(dir, ["rev-parse", "--verify", "--quiet", $"refs/remotes/{upstream}/{name}"])).Ok ? (upstream, name) : (null, null);
-        }
-        var remote = await DefaultRemoteAsync(dir);
-        return remote != null && (await RunAsync(dir, ["rev-parse", "--verify", "--quiet", $"refs/remotes/{remote}/{branch}"])).Ok
-            ? (remote, branch) : (null, null);
+        var remote = upstream.Length > 0 && upstream != "." ? upstream : await DefaultRemoteAsync(dir);
+        if (remote == null) return (null, null);
+        var tip = await RunAsync(dir, ["rev-parse", "--verify", "--quiet", $"refs/remotes/{remote}/{branch}"]);
+        return tip.Ok ? (remote, tip.Text.Trim()) : (null, null);
     }
 
     /// <summary>
     /// Deletes a local branch, merged or not, then its copy on the remote when <paramref name="deleteRemote"/> asks and it
-    /// has one. Refuses a branch checked out in a worktree (git would too, without saying which), and one whose tip isn't
+    /// has one. Refuses a branch checked out in a worktree, or being rebased or bisected in one, and one whose tip isn't
     /// <paramref name="expectedTip"/> when that's given: the commits the person agreed to lose are the ones it had then.
-    /// The local branch is deleted with -D, as the person has seen what goes with it. A remote that can't be reached
-    /// doesn't undo the local delete: the result says the remote copy is still there, and why.
+    /// The delete itself is held to the tip that was checked (see <see cref="DeleteLocalBranchAsync"/>).
+    /// The remote delete is held to <paramref name="shown"/>, the remote branch the dialog named: if that isn't exactly
+    /// what would be deleted now (another remote or branch, or other commits on it), nothing is deleted. The remote's own
+    /// branch must still be at that commit too (see <see cref="DeleteOnRemoteAsync"/>).
+    /// The local branch goes whether it's merged or not, as the person has seen what goes with it. A remote that can't be
+    /// reached, or whose branch has moved on, doesn't undo the local delete: the result says the remote copy is still
+    /// there, and why.
     /// </summary>
-    public static async Task<BranchDeleteResult> DeleteBranchAsync(string dir, string branch, bool deleteRemote, string? expectedTip = null)
+    public static async Task<BranchDeleteResult> DeleteBranchAsync(string dir, string branch, bool deleteRemote, string? expectedTip = null,
+        RemoteBranchTarget? shown = null)
     {
         if (await TrustGateAsync(dir, "delete a branch") is { } refused) return new BranchDeleteResult(false, refused.Error) { NeedsTrust = true };
         var info = await BranchDeleteInfoAsync(dir, branch);
         if (!info.Exists) return new BranchDeleteResult(false, $"There's no local branch named \"{branch}\".");
         if (info.Worktree != null)
             return new BranchDeleteResult(false, $"{branch} is checked out in the worktree {info.Worktree}. Switch that worktree to another branch first.");
-        if (expectedTip != null && expectedTip != info.Tip)
-            return new BranchDeleteResult(false, $"{branch} has changed since you looked: it has other commits now. Nothing was deleted; try again.");
+        if (await BusyWorktreeAsync(dir, branch) is { } busy)
+            return new BranchDeleteResult(false, $"{branch} is being rebased or bisected in the worktree {busy}. Finish or stop that first.");
+        if (expectedTip != null && expectedTip != info.Tip) return new BranchDeleteResult(false, BranchMoved(branch));
+        // Before anything is deleted: what was agreed to is the remote branch the dialog named, at the commit it had then.
+        var target = info.Remote == null ? null : new RemoteBranchTarget(info.Remote, "refs/heads/" + info.RemoteBranch, info.RemoteTip!);
+        if (deleteRemote && shown != target)
+            return new BranchDeleteResult(false, $"{branch}'s copy on the remote has changed since you looked. Nothing was deleted; try again.");
 
-        var local = await RunAsync(dir, ["branch", "-D", "--end-of-options", branch]);
-        if (!local.Ok) return new BranchDeleteResult(false, local.Error.Trim().Length > 0 ? local.Error.Trim() : $"Couldn't delete {branch}.");
-        if (!deleteRemote || info.Remote == null) return new BranchDeleteResult(true, $"Deleted {branch}.", Deleted: true);
+        var (failed, settingsLeft) = await DeleteLocalBranchAsync(dir, branch, info.Tip!);
+        if (failed != null) return new BranchDeleteResult(false, failed);
+        var left = settingsLeft == null ? "" : $" Its settings (branch.{branch}.*) couldn't be removed from the repository's config: {settingsLeft}";
+        if (!deleteRemote || target == null) return new BranchDeleteResult(true, $"Deleted {branch}.{left}", Deleted: true);
 
-        var remote = await DeleteOnRemoteAsync(dir, info.Remote, info.RemoteBranch!);
+        var remote = await DeleteOnRemoteAsync(dir, target.Remote, info.RemoteBranch!, target.Tip);
         return remote.Ok
-            ? new BranchDeleteResult(true, $"Deleted {branch} and {info.Remote}/{info.RemoteBranch}.", Deleted: true, RemoteDeleted: true)
-            : new BranchDeleteResult(true, $"Deleted {branch}, but {info.Remote}/{info.RemoteBranch} is still on the remote.", Deleted: true,
+            ? new BranchDeleteResult(true, $"Deleted {branch} and {info.Remote}/{info.RemoteBranch}.{left}", Deleted: true, RemoteDeleted: true)
+            : new BranchDeleteResult(true, $"Deleted {branch}, but {info.Remote}/{info.RemoteBranch} is still on the remote.{left}", Deleted: true,
                 RemoteError: remote.Error.Trim().Length > 0 ? remote.Error.Trim() : "The push failed.");
+    }
+
+    private static string BranchMoved(string branch) => $"{branch} has changed since you looked: it has other commits now. Nothing was deleted; try again.";
+
+    /// <summary>
+    /// Deletes the local branch only if it still points at <paramref name="tip"/>: git compares and deletes under the
+    /// ref's lock, so a commit that lands after the tip was checked is never deleted with it. With what "branch -D" does
+    /// beyond the ref: the branch's reflog goes with the ref, and its settings (branch.&lt;name&gt;.*) are removed. Unlike
+    /// "branch -D", git doesn't refuse a branch in use by a worktree here: the caller has. Failed: the message to show when
+    /// it wasn't deleted; null when it was. SettingsLeft: why its settings are still there, when the branch went but they
+    /// couldn't be removed (a branch with no settings has nothing to remove, which isn't a failure).
+    /// </summary>
+    internal static async Task<(string? Failed, string? SettingsLeft)> DeleteLocalBranchAsync(string dir, string branch, string tip)
+    {
+        var full = "refs/heads/" + branch;
+        // --no-deref: a branch that is a symbolic ref goes itself, as with "branch -D", not the branch it points at.
+        var gone = await RunAsync(dir, ["update-ref", "--no-deref", "-d", "--end-of-options", full, tip]);
+        if (!gone.Ok)
+        {
+            var now = await RunAsync(dir, ["rev-parse", "--verify", "--quiet", full]);
+            return (now.Ok && now.Text.Trim() != tip ? BranchMoved(branch)
+                : gone.Error.Trim().Length > 0 ? gone.Error.Trim() : $"Couldn't delete {branch}.", null);
+        }
+        var section = "branch." + branch;
+        var removed = await RunAsync(dir, ["config", "--remove-section", section]);
+        if (removed.Ok) return (null, null);
+        // A branch with no settings fails too ("no such section"): only settings still there afterwards, or that can't be
+        // looked for, are reported. --get-regexp exits 1 when nothing matches; anything else that isn't 0 is a failure.
+        var stillThere = await RunAsync(dir, ["config", "--get-regexp", "^" + PosixRegexEscape(section) + "\\."]);
+        if (stillThere.ExitCode == 1) return (null, null);
+        var why = removed.Error.Trim().Length > 0 ? removed.Error.Trim() : "git config failed.";
+        return (null, stillThere.Ok ? why : $"{why} (whether any are left couldn't be checked either)");
+    }
+
+    /// <summary>
+    /// <paramref name="text"/> as a POSIX extended regular expression (git config --get-regexp's) that matches only
+    /// itself: a backslash before each of ^.[$()|*+?{\, which POSIX takes as that character. Not .NET's Regex.Escape,
+    /// whose escapes (of a space or "#", say) POSIX leaves undefined.
+    /// </summary>
+    internal static string PosixRegexEscape(string text) =>
+        string.Concat(text.Select(c => "^.[$()|*+?{\\".Contains(c) ? "\\" + c : c.ToString()));
+
+    /// <summary>
+    /// The worktree where the branch is in the middle of a rebase or a bisect, or null. Its HEAD is detached meanwhile,
+    /// so <see cref="GetWorktreesAsync"/> doesn't name the branch, but the rebase writes the branch when it finishes and
+    /// the bisect goes back to it. "git branch -D" refuses these along with a checked-out branch.
+    /// </summary>
+    private static async Task<string?> BusyWorktreeAsync(string dir, string branch)
+    {
+        var common = await RunAsync(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        if (!common.Ok) return null;
+        var root = Path.GetFullPath(common.Text.Trim());
+        var full = "refs/heads/" + branch;
+        try
+        {
+            // Each worktree's own git folder: the repository's, and one under worktrees/ for each linked worktree.
+            var linked = Path.Combine(root, "worktrees");
+            foreach (var gitDir in Directory.Exists(linked) ? Directory.EnumerateDirectories(linked).Prepend(root) : [root])
+            {
+                string[] Lines(params string[] path)
+                {
+                    var file = Path.Combine([gitDir, .. path]);
+                    return File.Exists(file) ? File.ReadAllLines(file).Select(l => l.Trim()).ToArray() : [];
+                }
+                // update-refs: the other branches a rebase --update-refs will move.
+                if (!Lines("rebase-merge", "head-name").Contains(full) && !Lines("rebase-apply", "head-name").Contains(full)
+                    && !Lines("rebase-merge", "update-refs").Contains(full) && !Lines("BISECT_START").Contains(branch)) continue;
+                // A linked worktree's gitdir file names its .git file; the main worktree holds the repository's git folder.
+                var inside = gitDir == root ? root : Lines("gitdir").FirstOrDefault() ?? gitDir;
+                return Path.GetDirectoryName(Path.GetFullPath(inside)) ?? inside;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        return null;
     }
 
     /// <summary>
@@ -1365,27 +1485,43 @@ internal static class GitService
         if (await ParseRemoteBranchAsync(dir, name) is not { } found) return new RemoteBranchDeleteInfo(name, false, null, null, false, 0);
         var (remote, branch) = found;
         var full = $"refs/remotes/{remote}/{branch}";
+        var tip = await RunAsync(dir, ["rev-parse", "--verify", "--quiet", full]);
         var baseBranch = await GetBaseBranchAsync(dir);
         var baseTip = baseBranch == null ? null : (await RunAsync(dir, ["rev-parse", "--verify", "--quiet", baseBranch + "^{commit}"])) is { Ok: true } b ? b.Text.Trim() : null;
         var lost = await RunAsync(dir, ["rev-list", "--count", full, "--not", "--branches", .. baseTip == null ? Array.Empty<string>() : [baseTip]]);
         // origin/main is the base whether the base is known as origin/main or as the local main.
         var isBase = baseBranch != null && (baseBranch == name || baseBranch == branch);
         return new RemoteBranchDeleteInfo(name, true, remote, branch, isBase,
-            lost.Ok && int.TryParse(lost.Text.Trim(), out var n) ? n : 0);
+            lost.Ok && int.TryParse(lost.Text.Trim(), out var n) ? n : 0, tip.Ok ? tip.Text.Trim() : null);
     }
 
-    /// <summary>Deletes a branch on its remote, by the name In flight gives it ("origin/feature/x"); refuses one git has no copy of.</summary>
-    public static async Task<GitResult> DeleteRemoteBranchAsync(string dir, string name)
+    /// <summary>
+    /// Deletes a branch on its remote, by the name In flight gives it ("origin/feature/x"); refuses one git has no copy
+    /// of. The delete is held to <paramref name="shown"/> when that's given, the remote and branch the dialog named and
+    /// the commit it counted from: the name alone doesn't say which they are ("origin/team/feature" is team/feature on
+    /// origin, or feature on a remote named origin/team), so if it means another remote or branch now, or the branch has
+    /// other commits here, nothing is deleted. The remote's own branch must still be at that commit too (see
+    /// <see cref="DeleteOnRemoteAsync"/>).
+    /// </summary>
+    public static async Task<GitResult> DeleteRemoteBranchAsync(string dir, string name, RemoteBranchTarget? shown = null)
     {
         if (await TrustGateAsync(dir, "push") is { } refused) return refused;
-        return await ParseRemoteBranchAsync(dir, name) is { } found
-            ? await DeleteOnRemoteAsync(dir, found.Remote, found.Branch)
-            : Failed($"There's no remote branch named \"{name}\".");
+        var info = await RemoteBranchDeleteInfoAsync(dir, name);
+        if (!info.Exists || info.Tip == null) return Failed($"There's no remote branch named \"{name}\".");
+        var target = new RemoteBranchTarget(info.Remote!, "refs/heads/" + info.Branch, info.Tip);
+        if (shown != null && shown != target)
+            return Failed(shown.Remote == target.Remote && shown.Ref == target.Ref ? BranchMoved(name)
+                : $"{name} isn't the branch you were shown any more: it is now {info.Branch} on the remote {info.Remote}. Nothing was deleted; try again.");
+        return await DeleteOnRemoteAsync(dir, info.Remote!, info.Branch!, info.Tip);
     }
 
-    /// <summary>A push of nothing to the branch, by its full name, so the name is never read as an option or a pattern. Git drops its own copy too.</summary>
-    private static Task<GitResult> DeleteOnRemoteAsync(string dir, string remote, string branch) =>
-        RunRemoteAsync(dir, ["push", "--end-of-options", remote, ":refs/heads/" + branch]);
+    /// <summary>
+    /// A push of nothing to the branch, by its full name, so the name is never read as an option or a pattern. Git drops its
+    /// own copy too. With a lease on <paramref name="tip"/>: the remote refuses if its branch has moved on from the commit
+    /// the person was shown (someone pushed since the last fetch), rather than losing commits nobody here has seen.
+    /// </summary>
+    private static Task<GitResult> DeleteOnRemoteAsync(string dir, string remote, string branch, string tip) =>
+        RunRemoteAsync(dir, ["push", $"--force-with-lease=refs/heads/{branch}:{tip}", "--end-of-options", remote, ":refs/heads/" + branch]);
 
     /// <summary>"origin" if it exists, otherwise the first remote, or null when there are none.</summary>
     private static async Task<string?> DefaultRemoteAsync(string dir)

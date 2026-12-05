@@ -151,9 +151,6 @@ public sealed class FolderMoveTests : IDisposable
             var file = Path.Combine(top, $"t-{(int)mode}.jsonl");
             File.WriteAllText(file, Line(new { type = "user", cwd = from, sessionId = "c1" }));
             File.SetUnixFileMode(file, mode);
-            // A copy left by a move that was cut short, open to everyone: the new one doesn't take its mode.
-            File.WriteAllText(file + ".llamatree-move", "left");
-            File.SetUnixFileMode(file + ".llamatree-move", mode | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
 
             FolderMove.RewriteCwd(file, from, to);
 

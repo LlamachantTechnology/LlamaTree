@@ -72,13 +72,87 @@ internal static class HeadlessAgent
     public static async Task<string> RunAsync(AgentProfile agent, string dir, string prompt, string task, CancellationToken ct)
     {
         var where = agent.HeadlessSavesConversation ? ScratchFolder() : dir;
-        var output = await RunCommandAsync(agent, agent.HeadlessCommand!, where, agent.HeadlessInput(prompt), task, ct);
+        var output = await RunCommandAsync(agent, agent.HeadlessCommand!, where, agent.HeadlessInput(prompt), task, ct).ConfigureAwait(false);
         try { return agent.HeadlessAnswer(output); }
         catch (InvalidOperationException ex) { throw new InvalidOperationException($"{agent.Name} couldn't {task}: {ex.Message}"); }
     }
 
-    /// <summary>Runs another of the agent's own commands (such as "agy mcp list") the same way, with <paramref name="input"/> on its standard input.</summary>
+    /// <summary>
+    /// Runs another of the agent's own commands (such as "agy mcp list") the same way, with <paramref name="input"/> on its standard input.
+    /// Nothing in it comes back to the thread that asked, so it ends even while that thread is busy.
+    /// </summary>
     public static async Task<string> RunCommandAsync(AgentProfile agent, string command, string dir, string input, string task, CancellationToken ct)
+    {
+        var psi = StartInfo(agent, command, dir, task);
+        using var timer = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timer.CancelAfter(Timeout);
+        using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Could not start {agent.Name}.");
+        try
+        {
+            var stdout = process.StandardOutput.ReadToEndAsync(timer.Token);
+            var stderr = process.StandardError.ReadToEndAsync(timer.Token);
+            await process.StandardInput.WriteAsync(input.AsMemory(), timer.Token).ConfigureAwait(false);
+            process.StandardInput.Close();
+            var output = await stdout.ConfigureAwait(false);
+            var error = await stderr.ConfigureAwait(false);
+            await process.WaitForExitAsync(timer.Token).ConfigureAwait(false);
+            if (process.ExitCode != 0) throw Failed(agent, task, output, error);
+            return output;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new InvalidOperationException($"{agent.Name} didn't answer within {Timeout.TotalMinutes:0} minutes.");
+        }
+        finally
+        {
+            Kill(process);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="RunCommandAsync"/> for a caller that can't await, such as what a session's start asks on the app's
+    /// thread: the calling thread waits, at most <paramref name="timeout"/>, and nothing is awaited. (Waiting for
+    /// RunCommandAsync's task instead would hang a thread whose awaits come back to it, as the host's do.) The command
+    /// gets nothing on its standard input.
+    /// </summary>
+    public static string RunCommand(AgentProfile agent, string command, string dir, string task, TimeSpan timeout)
+    {
+        var psi = StartInfo(agent, command, dir, task);
+        using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Could not start {agent.Name}.");
+        try
+        {
+            process.StandardInput.Close();
+            // Read on threads of their own: the command can't fill one pipe while the other is read, and a pipe something
+            // it started keeps open can't hold this thread past the timeout.
+            string output = "", error = "";
+            Thread[] readers = [ReadAll(process.StandardOutput, text => output = text), ReadAll(process.StandardError, text => error = text)];
+            var watch = Stopwatch.StartNew();
+            TimeSpan Left() => timeout - watch.Elapsed is { Ticks: > 0 } left ? left : TimeSpan.Zero;
+            if (!process.WaitForExit(Left()) || !readers.All(r => r.Join(Left())))
+                throw new InvalidOperationException($"{agent.Name} didn't answer within {timeout.TotalSeconds:0} seconds.");
+            if (process.ExitCode != 0) throw Failed(agent, task, output, error);
+            return output;
+        }
+        finally
+        {
+            Kill(process);
+        }
+    }
+
+    /// <summary>Reads all of <paramref name="from"/> on a thread of its own, which ends once the pipe does.</summary>
+    private static Thread ReadAll(StreamReader from, Action<string> done)
+    {
+        var thread = new Thread(() =>
+        {
+            try { done(from.ReadToEnd()); }
+            catch (Exception) { }   // the pipe closed under it (the run timed out): nothing to say, and nothing to end the app for
+        }) { IsBackground = true, Name = "LlamaTree command output" };
+        thread.Start();
+        return thread;
+    }
+
+    /// <summary>How to start <paramref name="command"/>: its program found on the PATH sessions get, in their clean environment, with its pipes redirected.</summary>
+    private static ProcessStartInfo StartInfo(AgentProfile agent, string command, string dir, string task)
     {
         var env = SessionEnvironment.Build();
         var psi = new ProcessStartInfo
@@ -111,35 +185,21 @@ internal static class HeadlessAgent
         // The same clean environment sessions get, not this app's (which may have been started from a Claude session).
         psi.Environment.Clear();
         foreach (var (name, value) in env) psi.Environment[name] = value;
+        return psi;
+    }
 
-        using var timer = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timer.CancelAfter(Timeout);
-        using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Could not start {agent.Name}.");
-        try
-        {
-            var stdout = process.StandardOutput.ReadToEndAsync(timer.Token);
-            var stderr = process.StandardError.ReadToEndAsync(timer.Token);
-            await process.StandardInput.WriteAsync(input.AsMemory(), timer.Token);
-            process.StandardInput.Close();
-            var output = await stdout;
-            var error = await stderr;
-            await process.WaitForExitAsync(timer.Token);
-            if (process.ExitCode != 0)
-            {
-                var why = (error.Trim().Length > 0 ? error : output).Trim();
-                throw new InvalidOperationException($"{agent.Name} couldn't {task}: " + (why.Length > 400 ? why[..400] + "…" : why));
-            }
-            return output;
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new InvalidOperationException($"{agent.Name} didn't answer within {Timeout.TotalMinutes:0} minutes.");
-        }
-        finally
-        {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
-        }
+    /// <summary>The error for a command that ended with a failure: what it wrote, shortened.</summary>
+    private static InvalidOperationException Failed(AgentProfile agent, string task, string output, string error)
+    {
+        var why = (error.Trim().Length > 0 ? error : output).Trim();
+        return new InvalidOperationException($"{agent.Name} couldn't {task}: " + (why.Length > 400 ? why[..400] + "…" : why));
+    }
+
+    /// <summary>Ends the command, and anything it started, if it's still running.</summary>
+    private static void Kill(Process process)
+    {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
     }
 
     /// <summary>CommandLineResolver gives a whole command line; the program is its first (possibly quoted) token.</summary>

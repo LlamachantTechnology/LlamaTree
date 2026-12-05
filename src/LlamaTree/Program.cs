@@ -30,6 +30,10 @@ static class Program
             Hosting.HostLink.Remote = target;
         }
 
+        // A copy an update moved aside and never got back to: moved back, and opened from there.
+        if (OperatingSystem.IsMacOS() && Updates.MacUpdate.RecoverInterruptedSwap()) return 0;
+        if (OperatingSystem.IsLinux() && Updates.LinuxUpdate.RecoverInterruptedSwap()) return 0;
+
         // A second window would show the same sessions twice; bring the existing one forward instead.
         // A separate profile (LLAMATREE_DATA) has its own sessions, so it gets its own lock, as does each server.
         using var mutex = Hosting.InstanceLock.Take(MutexName + AppProfile.InstanceSuffix + RemoteSuffix(), out var isFirst);

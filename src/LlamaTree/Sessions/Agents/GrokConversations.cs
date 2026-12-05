@@ -57,7 +57,7 @@ internal static class GrokConversations
             using var doc = JsonDocument.Parse(File.ReadAllText(file));
             if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
             return doc.RootElement.EnumerateArray()
-                .Where(e => e.TryGetProperty("pid", out var pid) && pid.TryGetInt32(out var n) && pids.Contains(n))
+                .Where(e => ConversationReader.Long(e, "pid") is { } n && n is > 0 and <= int.MaxValue && pids.Contains((int)n))
                 .Select(e => (Id: Str(e, "session_id"), At: Str(e, "opened_at")))
                 .Where(e => TerminalSession.IsConversationId(e.Id))
                 .OrderByDescending(e => e.At, StringComparer.Ordinal)   // ISO 8601, UTC
@@ -114,7 +114,7 @@ internal static class GrokConversations
     private static void CompactionLine(JsonElement e, ContextTally t)
     {
         if (!ConversationReader.Obj(e, "params", out var p) || !ConversationReader.Obj(p, "update", out var u) || Str(u, "sessionUpdate") != "auto_compact_completed") return;
-        var at = e.TryGetProperty("timestamp", out var ts) && ts.TryGetInt64(out var seconds) && seconds is > 0 and < 253402300799
+        var at = ConversationReader.Long(e, "timestamp") is { } seconds && seconds is > 0 and < 253402300799
             ? DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime : (DateTime?)null;
         t.Compacted(at);
         t.Tokens = ContextTally.Int(u, "tokens_after");
@@ -199,7 +199,7 @@ internal static class GrokConversations
             var file = Path.Combine(folder, "prompt_context.json");
             if (!File.Exists(file)) return false;
             using var doc = JsonDocument.Parse(File.ReadAllText(file));
-            return doc.RootElement.TryGetProperty("is_non_interactive", out var v) && v.ValueKind == JsonValueKind.True;
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("is_non_interactive", out var v) && v.ValueKind == JsonValueKind.True;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -270,13 +270,13 @@ internal static class GrokTranscript
 
     /// <summary>The line's time: grok writes whole seconds since 1970.</summary>
     private static DateTime? Time(JsonElement e) =>
-        e.TryGetProperty("timestamp", out var t) && t.TryGetInt64(out var seconds) && seconds is > 0 and < 253402300799
+        ConversationReader.Long(e, "timestamp") is { } seconds && seconds is > 0 and < 253402300799
             ? DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime : null;
 
     /// <summary>The update itself: the line, or what it wraps.</summary>
     private static JsonElement Update(JsonElement e)
     {
-        if (e.TryGetProperty("sessionUpdate", out _)) return e;
+        if (e.ValueKind != JsonValueKind.Object || e.TryGetProperty("sessionUpdate", out _)) return e;
         if (ConversationReader.Obj(e, "update", out var u)) return u;
         if (ConversationReader.Obj(e, "params", out var p)) return ConversationReader.Obj(p, "update", out var pu) ? pu : p;
         return e;
