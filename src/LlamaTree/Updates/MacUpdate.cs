@@ -10,9 +10,9 @@ namespace LlamaTree.Updates;
 /// it, since nothing it downloads is: the image and the app in it must be signed by our Developer ID team and the app
 /// notarized by Apple (as tools/install/install.sh checks them). The new LlamaTree.app is copied beside the running one
 /// while the app is still open, so a failure can be shown, and the two are swapped once the app and its session host
-/// have closed; it then reopens. The copy that was there is only deleted once the new one is in its place (see
-/// <see cref="FinishCommands"/>), and one left aside by a swap that was cut short moves itself back when it's opened
-/// (see <see cref="RecoverInterruptedSwap"/>).
+/// have closed; it then reopens. The copy that was there is only deleted once the new one is in its place, and one left
+/// aside by a swap that was cut short moves itself back when it's opened (see <see cref="UpdateSwap"/>, which the
+/// Linux .tar.gz update shares).
 /// <para>
 /// Only a copy that can be replaced updates itself: an app bundle (not a copy run from source) whose folder this user
 /// can write to, which also rules out one run straight from its disk image or from App Translocation's read-only copy.
@@ -83,7 +83,7 @@ internal static class MacUpdate
         if (!await SignedByUsAsync(image, deep: false, ct))
             throw new InvalidOperationException($"The downloaded disk image isn't signed by {Publisher.Name}'s Developer ID ({Team}), so nothing was installed.");
 
-        var staging = Path.Combine(folder, StagingPrefix + Guid.NewGuid().ToString("N")[..8]);
+        var staging = Path.Combine(folder, UpdateSwap.StagingPrefix + Guid.NewGuid().ToString("N")[..8]);
         var mount = Path.Combine(Path.GetTempPath(), "llamatree-update-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(mount);
         var attached = false;
@@ -106,7 +106,7 @@ internal static class MacUpdate
             if (!copied) throw new InvalidOperationException($"The update couldn't be copied beside LlamaTree.\n{Tail(error)}");
             if (!await SignedByUsAsync(copy, deep: true, ct))
                 throw new InvalidOperationException("The copied update doesn't check out as the one that was downloaded, so it wasn't installed.");
-            var log = UpdateLog;
+            var log = UpdateSwap.Log;
             try { AppLog.CreateFolder(log.Folder); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             return FinishCommands(app, staging, log.FilePath, processes);
         }
@@ -122,68 +122,14 @@ internal static class MacUpdate
         }
     }
 
-    /// <summary>The start of the name of the folder, beside the app, an update is copied into.</summary>
-    internal const string StagingPrefix = ".llamatree-update-";
-
-    /// <summary>The folder in that one the app that was there is moved to, under its own name, while the new one takes its place.</summary>
-    internal const string Kept = "previous";
-
     /// <summary>
-    /// What the swap says of itself, beside the app's logs (llamatree-update.log), written as they are: it runs after
-    /// the app has closed, so there's no one to tell.
+    /// The swap (see <see cref="UpdateSwap.Commands"/>) of <paramref name="app"/> for the LlamaTree.app in
+    /// <paramref name="staging"/>, once <paramref name="processes"/> have exited; the app is then opened.
     /// </summary>
-    private static AppLog UpdateLog => new(AppLog.DefaultFolder, "update");
-
-    /// <summary>
-    /// The swap, in POSIX sh: waits for <paramref name="processes"/> to exit (at most <paramref name="tries"/> fifths of
-    /// a second: two minutes), moves <paramref name="app"/> aside into <paramref name="staging"/>, moves the copy there
-    /// into its place, and opens the app. What it never does is delete the only copy:
-    /// <list type="bullet">
-    /// <item>still running when the wait is up: nothing is swapped;</item>
-    /// <item>the new copy in place: the folder, with the old copy in it, is deleted, and only then;</item>
-    /// <item>the new copy can't go in: the old one is moved back, and only the unused new copy is deleted;</item>
-    /// <item>the old one can't be moved back either: it stays in the folder, <paramref name="log"/> says where, and it's
-    /// opened from there (see <see cref="RecoverInterruptedSwap"/>).</item>
-    /// </list>
-    /// A hang-up or a request to end is ignored during the swap, so only a kill or the power going can stop it between
-    /// the two moves; that leaves the old copy in the folder, as the last case does.
-    /// </summary>
-    internal static string FinishCommands(string app, string staging, string log, int[] processes, string open = "/usr/bin/open", int tries = 600)
-    {
-        var q = CommandLineResolver.ShellQuote;
-        var running = processes.Length == 0 ? "false" : string.Join(" || ", processes.Select(p => $"kill -0 {p} 2>/dev/null"));
-        return $$"""
-            app={{q(app)}}
-            staging={{q(staging)}}
-            log={{q(log)}}
-            new="$staging/LlamaTree.app"
-            kept="$staging/{{Kept}}"
-            old="$kept"/{{q(Path.GetFileName(app))}}
-            say() { { printf '%s update %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$log"; } 2>/dev/null; }
-            running() { {{running}}; }
-            unused() { rm -rf "$new"; rmdir "$kept" "$staging" 2>/dev/null; }
-            i=0
-            while running && [ $i -lt {{tries}} ]; do sleep 0.2; i=$((i+1)); done
-            trap '' HUP INT TERM
-            if running; then
-                say "WARN LlamaTree was still running, so the update wasn't installed."
-                unused
-            elif ! { mkdir -p "$kept" && mv "$app" "$old"; }; then
-                say "WARN $app couldn't be moved aside, so the update wasn't installed."
-                unused
-            elif mv "$new" "$app"; then
-                rm -rf "$staging"
-            elif mv "$old" "$app"; then
-                say "WARN The update couldn't be put in place, so the LlamaTree that was there was put back."
-                unused
-            else
-                say "ERROR The update couldn't be put in place, and the LlamaTree that was there couldn't be put back. It is kept at $old: move it back to $app, or open it where it is and it moves itself back."
-                app=$old
-            fi
-            trap - HUP INT TERM
-            exec {{q(open)}} "$app"
-            """.ReplaceLineEndings("\n");
-    }
+    internal static string FinishCommands(string app, string staging, string log, int[] processes, string open = "/usr/bin/open", int tries = 600) =>
+        UpdateSwap.Commands(app, staging, "LlamaTree.app", log,
+            processes.Length == 0 ? "false" : string.Join(" || ", processes.Select(p => $"kill -0 {p} 2>/dev/null")),
+            $"exec {CommandLineResolver.ShellQuote(open)} \"$app\"", tries);
 
     /// <summary>
     /// Runs <paramref name="finish"/> (see <see cref="FinishCommands"/>) in a session of its own, so nothing that ends
@@ -207,20 +153,6 @@ internal static class MacUpdate
         Process.Start(psi)?.Dispose();
     }
 
-    /// <summary>
-    /// Where an app kept aside by a swap belongs: for &lt;folder&gt;/.llamatree-update-…/previous/&lt;name&gt;.app,
-    /// &lt;folder&gt;/&lt;name&gt;.app. Null for an app anywhere else.
-    /// </summary>
-    internal static string? HomeOf(string bundle)
-    {
-        bundle = Path.TrimEndingDirectorySeparator(bundle);
-        var kept = Path.GetDirectoryName(bundle);
-        var staging = Path.GetDirectoryName(kept);
-        var folder = Path.GetDirectoryName(staging);
-        if (folder == null || Path.GetFileName(kept) != Kept || !Path.GetFileName(staging)!.StartsWith(StagingPrefix, StringComparison.Ordinal)) return null;
-        return Path.Combine(folder, Path.GetFileName(bundle));
-    }
-
     /// <summary>After <paramref name="process"/> has exited (at most 30 seconds on), opens <paramref name="app"/>.</summary>
     internal static string ReopenCommands(string app, int process, string open = "/usr/bin/open") =>
         $"i=0; while kill -0 {process} 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; " +
@@ -234,26 +166,7 @@ internal static class MacUpdate
     /// </summary>
     public static bool RecoverInterruptedSwap()
     {
-        if (Bundle is not { } bundle || HomeOf(bundle) is not { } home || Directory.Exists(home) || File.Exists(home)) return false;
-        var log = UpdateLog;
-        try { Directory.Move(bundle, home); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            log.Write("ERROR", $"An update was cut short, and LlamaTree couldn't be moved back from {bundle} to {home}: {AppLog.Describe(ex)}");
-            return false;
-        }
-        log.Write("WARN", $"An update was cut short: LlamaTree was moved back from {bundle} to {home}.");
-        // What's left of the update: the copy that never went in, and the folders, if empty.
-        var kept = Path.GetDirectoryName(bundle)!;
-        var staging = Path.GetDirectoryName(kept)!;
-        var unused = Path.Combine(staging, "LlamaTree.app");
-        try
-        {
-            if (Directory.Exists(unused)) Directory.Delete(unused, true);
-            Directory.Delete(kept);
-            Directory.Delete(staging);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        if (Bundle is not { } bundle || UpdateSwap.MoveBack(bundle, UpdateSwap.Log) is not { } home) return false;
         FinishAfterExit(ReopenCommands(home, Environment.ProcessId));
         return true;
     }
