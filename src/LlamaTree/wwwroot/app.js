@@ -7013,7 +7013,7 @@ function suggestLevelMenu(s, x, y) {
 
 /**
  * Who writes a session's suggested commit message: its agent when it can change nothing (Claude, Codex, Grok), else the first of those
- * installed (the host says which). With none installed, an agent that keeps its tools writes, once you say yes (see agentConsent).
+ * installed (the host says which). With none installed, an agent that keeps its tools writes, once you say yes (see withConsent).
  */
 function suggestedBy(s) {
   const agent = agentOf(s.command);
@@ -7030,18 +7030,16 @@ async function suggestCommitMessage(s) {
   s.commitUi?.update();
   try {
     const detail = suggestLevel();
-    let text = await request('git.suggestMessage', { id: s.id, detail });
-    if (text?.consent) {
-      const { token, name } = text.consent;
-      const yes = await agentConsent('suggest', `Let ${name} write the commit message?`, [
+    const text = await withConsent('suggest:' + s.id, (allow) => request('git.suggestMessage', { id: s.id, detail, allow }), ({ name }) => ({
+      title: `Let ${name} write the commit message?`,
+      body: [
         h('p', {}, 'None of Claude Code, Codex or Grok is installed: they write it with no way to change anything.'),
         h('p', {}, `${name} would write it with its tools on. The changes are text from wherever they came from (a pull request, a vendored file), and text there could have ${name} read or change your files, or run commands.`),
         h('p', {}, 'You’re asked each time. Read changes you didn’t write before you say yes.'),
-      ], `Use ${name}`);
-      if (!yes) return;
-      text = await request('git.suggestMessage', { id: s.id, detail, allow: token });
-      if (text?.consent) throw new Error('The agents installed changed meanwhile. Try again.');
-    }
+      ],
+      ok: `Use ${name}`,
+    }));
+    if (text === CONSENT_NO) return;
     const msg = s.commitUi?.msg;
     if (msg?.isConnected) {
       msg.focus();
@@ -7062,25 +7060,42 @@ async function suggestCommitMessage(s) {
   }
 }
 
-/** Who is asking agentConsent now or next ('suggest', or a plugin's id), and when each was last told no. */
+/** Who is asking for a yes now ('suggest:<session id>' or 'plugin:<plugin id>'), and when each plugin was last told no. */
 const consentAsking = new Set();
 const consentRefused = new Map();
 /** After a no, a plugin's further questions are refused without asking for this long, so it can't keep the dialog coming back. */
 const CONSENT_QUIET_MS = 60_000;
 /** The Yes button waits this long, so a click or Enter meant for something else doesn't answer it. */
 const CONSENT_ARM_MS = 1_000;
+/** What withConsent gives back when the person said no (or wasn't asked, a plugin being quiet after a no). */
+const CONSENT_NO = Symbol('no');
+
+/** Whether `who` may not ask for a yes now: it's asking already, or it's a plugin told no within the last minute. */
+const consentBlocked = (who) => consentAsking.has(who)
+  || (who.startsWith('plugin:') && Date.now() - (consentRefused.get(who) ?? 0) < CONSENT_QUIET_MS);
 
 /**
- * Asks whether an agent may answer, this once: Suggest, or a plugin's question, when no agent that answers without asking is
- * installed. Resolves true only on the Yes button: Cancel, Escape or another dialog is a no. It waits for a dialog that's open to
- * close rather than replace it; one asker has one question at a time; and after a no, a plugin isn't asked again for a minute.
+ * Sends a request that may need the person's yes: Suggest, or a plugin's question, when no agent that answers without asking is
+ * installed. send(allow) makes the request; when the host answers { consent }, the person is asked (dialog(consent) gives the
+ * title, body and Yes label) and, on yes, it's sent again with the one-use token. Gives back the host's answer, or CONSENT_NO.
+ * The dialog waits for an open dialog to close rather than replace it; when it had to wait, the host is asked again first, so
+ * the token (good for five minutes) is a fresh one. One asker has one question at a time; after a no, a plugin isn't asked again
+ * for a minute (and isn't sent to the host meanwhile either).
  */
-async function agentConsent(who, title, body, okLabel) {
-  if (consentAsking.has(who)) return false;
-  if (who !== 'suggest' && Date.now() - (consentRefused.get(who) ?? 0) < CONSENT_QUIET_MS) return false;
+async function withConsent(who, send, dialog) {
+  if (who.startsWith('plugin:') && consentBlocked(who)) return CONSENT_NO;
+  let res = await send(undefined);
+  if (!res?.consent) return res;
+  if (consentBlocked(who)) return CONSENT_NO;
   consentAsking.add(who);
   try {
-    while (!$('#modalHost').hidden) await new Promise((r) => setTimeout(r, 250));
+    if (!$('#modalHost').hidden) {
+      while (!$('#modalHost').hidden) await new Promise((r) => setTimeout(r, 250));
+      res = await send(undefined);
+      if (!res?.consent) return res;
+    }
+    const issued = Date.now();
+    const { title, body, ok: okLabel } = dialog(res.consent);
     const yes = await new Promise((resolve) => {
       let answered = false;
       const answer = (v) => { if (!answered) { answered = true; resolve(v); } };
@@ -7092,8 +7107,16 @@ async function agentConsent(who, title, body, okLabel) {
       onModalClose = () => answer(false);   // closed any other way
       setTimeout(() => { ok.disabled = false; }, CONSENT_ARM_MS);
     });
-    if (!yes) consentRefused.set(who, Date.now());
-    return yes;
+    if (!yes) {
+      consentRefused.set(who, Date.now());
+      return CONSENT_NO;
+    }
+    const again = await send(res.consent.token);
+    if (again?.consent) {
+      throw new Error(Date.now() - issued > 4.5 * 60_000 ? 'That yes came too late: it’s good for five minutes. Try again.'
+        : 'The agents installed changed meanwhile. Try again.');
+    }
+    return again;
   } finally {
     consentAsking.delete(who);
   }
@@ -14349,16 +14372,15 @@ async function pluginRequest(p, m) {
         .filter((x) => x && typeof x.question === 'string' && typeof x.answer === 'string')
         .map((x) => ({ question: x.question.slice(0, 4000), answer: x.answer.slice(0, 4000) }));
       const about = ids.map((id) => { const i = pluginSessionInfo(state.byId.get(id)); return { id, name: i.name, project: i.project, status: i.status }; });
-      const res = await request('plugins.ask', { plugin: p.id, question, history, sessions: about });
-      if (!res?.consent) return res;
-      // No Claude Code: another agent answers only if you say yes, to this question, which is shown whole. The plugin's
-      // history isn't sent to it (the host leaves it out), so what you see is all it's asked.
-      const { token, name, tools } = res.consent;
-      const yes = await agentConsent(p.id, `Let ${name} answer ${p.title}?`, consentQuestionBody(p, name, tools, question, about), `Let ${name} answer`);
-      if (!yes) throw new Error(`You didn’t let ${name} answer.`);
-      const again = await request('plugins.ask', { plugin: p.id, question, history: [], sessions: about, allow: token });
-      if (again?.consent) throw new Error('The agents installed changed meanwhile. Try again.');
-      return again;
+      // No Claude Code: another agent answers only if you say yes, to this question, shown as the host will send it (with
+      // characters that don't show written out). The plugin's history isn't sent to it, so what you see is all it's asked.
+      const res = await withConsent('plugin:' + p.id,
+        (allow) => request('plugins.ask', { plugin: p.id, question, history: allow ? [] : history, sessions: about, allow }),
+        ({ name, tools, question: shown }) => ({
+          title: `Let ${name} answer ${p.title}?`, body: consentQuestionBody(p, name, tools, shown, about), ok: `Let ${name} answer`,
+        }));
+      if (res === CONSENT_NO) throw new Error('You didn’t let an agent other than Claude answer.');
+      return res;
     }
   }
 }

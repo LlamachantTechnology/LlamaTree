@@ -66,15 +66,22 @@ internal static class HeadlessAgent
     internal static class Consent
     {
         internal static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
+
+        /// <summary>The most tokens kept: past it, the oldest goes (a plugin asking in a loop gets no further than that).</summary>
+        internal const int MaxIssued = 64;
+
         private static readonly ConcurrentDictionary<string, (string Agent, string Request, DateTime Until)> issued = new();
 
-        /// <param name="request">What the yes is for: the operation and everything that makes it this request.</param>
-        public static string Issue(AgentProfile agent, string request)
+        /// <param name="request">What the yes is for: the operation and everything that makes it this request, each part
+        /// whole (they're kept as a hash of their JSON array, so no two different lists of parts are the same request).</param>
+        public static string Issue(AgentProfile agent, IReadOnlyList<string> request)
         {
             foreach (var (old, t) in issued)
                 if (t.Until < DateTime.UtcNow) issued.TryRemove(old, out _);
+            foreach (var (old, _) in issued.OrderBy(x => x.Value.Until).Take(Math.Max(0, issued.Count - MaxIssued + 1)))
+                issued.TryRemove(old, out _);
             var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-            issued[token] = (agent.Id, request, DateTime.UtcNow + Lifetime);
+            issued[token] = (agent.Id, Key(request), DateTime.UtcNow + Lifetime);
             return token;
         }
 
@@ -82,8 +89,11 @@ internal static class HeadlessAgent
         /// The id of the agent <paramref name="token"/> says yes to, when it was issued for <paramref name="request"/> and is
         /// still good; else null. It's used up either way.
         /// </summary>
-        public static string? Redeem(string? token, string request) =>
-            token != null && issued.TryRemove(token, out var t) && t.Request == request && t.Until > DateTime.UtcNow ? t.Agent : null;
+        public static string? Redeem(string? token, IReadOnlyList<string> request) =>
+            token != null && issued.TryRemove(token, out var t) && t.Request == Key(request) && t.Until > DateTime.UtcNow ? t.Agent : null;
+
+        private static string Key(IReadOnlyList<string> request) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(request))));
     }
 
     /// <summary>The agent that would answer keeps its tools: the person is asked before it runs.</summary>

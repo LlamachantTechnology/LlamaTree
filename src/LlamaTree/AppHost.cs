@@ -1922,7 +1922,9 @@ internal sealed partial class AppHost
             {
                 // A question about sessions, answered by an agent run headless over their conversations (see SessionAssistant).
                 // The page names the sessions, with what their status dots show; a stopped session's saved conversation is read.
-                var question = Str(msg, "question");
+                // Characters that don't show (tag characters, zero-width ones, direction controls) are written out, here
+                // where it's sent and so in the dialog that asks the person too (SessionAssistant.Shown).
+                var question = SessionAssistant.Shown(Str(msg, "question"));
                 var history = msg.TryGetProperty("history", out var hist) && hist.ValueKind == JsonValueKind.Array
                     ? hist.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Object).Select(x => new AssistantExchange(Str(x, "question"), Str(x, "answer"))).ToList()
                     : [];
@@ -1933,7 +1935,7 @@ internal sealed partial class AppHost
                 // asks (the plugin can't: only the app's page sends this, naming the plugin whose frame asked) and sends
                 // back the one-use token it was given, good for this plugin, question and sessions only. That's checked
                 // before any conversation is read; and with such an agent no history goes (SessionAssistant.HistoryFor).
-                var request = string.Join("\n", ["plugins.ask", Str(msg, "plugin"), question, .. about.Select(x => Str(x, "id"))]);
+                string[] request = ["plugins.ask", Str(msg, "plugin"), question, .. about.Select(x => Str(x, "id"))];
                 var allowed = HeadlessAgent.Consent.Redeem(OptStr(msg, "allow"), request);
                 try
                 {
@@ -1942,7 +1944,7 @@ internal sealed partial class AppHost
                     var a = await SessionAssistant.AskAsync(question, history, briefs, DateTime.Now, allowed);
                     return new { answer = a.Answer, writer = a.Writer, sessions = a.Sessions };
                 }
-                catch (HeadlessAgent.ConsentNeeded c) { return ConsentQuestion(c.Agent, request); }
+                catch (HeadlessAgent.ConsentNeeded c) { return ConsentQuestion(c.Agent, request, question); }
             }
 
             // ---- themes
@@ -2275,7 +2277,7 @@ internal sealed partial class AppHost
                 // change nothing) describes what Commit would take. One that keeps its tools writes only once the person
                 // says yes: the page is answered with { consent } and asks, then sends back its one-use token as "allow".
             {
-                var request = string.Join("\n", ["git.suggestMessage", Str(msg, "id"), OptStr(msg, "detail") ?? ""]);
+                string[] request = ["git.suggestMessage", Str(msg, "id"), OptStr(msg, "detail") ?? ""];
                 try
                 {
                     return await CommitMessageService.SuggestAsync(GitDir(msg), OptStr(msg, "detail"), Get(msg).Agent,
@@ -2483,10 +2485,11 @@ internal sealed partial class AppHost
 
     /// <summary>
     /// The answer that has the page ask the person: who would answer, whether it keeps its tools (so it could change files
-    /// and run commands too), and the one-use token to send back as "allow" once they say yes (see HeadlessAgent.Consent).
+    /// and run commands too), the one-use token to send back as "allow" once they say yes (see HeadlessAgent.Consent), and
+    /// for a plugin's question, the question as it would be sent, for the dialog to show.
     /// </summary>
-    private static object ConsentQuestion(AgentProfile agent, string request) =>
-        new { consent = new { name = agent.Name, tools = !agent.HeadlessChangesNothing, token = HeadlessAgent.Consent.Issue(agent, request) } };
+    private static object ConsentQuestion(AgentProfile agent, IReadOnlyList<string> request, string? question = null) =>
+        new { consent = new { name = agent.Name, tools = !agent.HeadlessChangesNothing, token = HeadlessAgent.Consent.Issue(agent, request), question } };
 
     private static int Int(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : 0;

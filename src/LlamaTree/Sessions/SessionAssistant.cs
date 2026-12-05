@@ -17,7 +17,7 @@ internal sealed record AssistantAnswer(string Answer, string Writer, IReadOnlyLi
 /// run headless with your own sign-in (see <see cref="HeadlessAgent"/>): Claude with no tools, or, only once you say yes
 /// to it that time, another agent installed (<see cref="WriterFor"/>). Nothing here types into a session or changes a file.
 /// </summary>
-internal static class SessionAssistant
+internal static partial class SessionAssistant
 {
     /// <summary>Room for all the conversations together; each session gets an equal share, its newest turns first.</summary>
     internal const int MaxTranscriptChars = 60_000;
@@ -57,6 +57,41 @@ internal static class SessionAssistant
     internal static HeadlessAgent.Choice WriterFor(Func<AgentProfile, bool> installed) =>
         HeadlessAgent.Choose(null, Writers, installed) ?? throw new InvalidOperationException(
             $"No agent that can answer was found on PATH ({string.Join(", ", Agents.All.Where(a => a.HeadlessCommand != null).Select(a => $"{a.Name}: {a.Programs[0]}"))}).");
+
+    /// <summary>
+    /// A plugin's question as it's shown to the person and sent to the agent, the two being the same text: every character
+    /// that shows nothing written out as ⟨U+XXXX⟩, and a long run of blank lines as ⟨N blank lines⟩. Unicode tag characters
+    /// (U+E0000-E007F), zero-width and other invisible characters, and direction controls reach a model while showing
+    /// nothing, so a question shown whole could still carry instructions the person didn't see (review of #221, round 6).
+    /// Only these: other format characters stay. A variation selector stays only alone after another character, as in ❤️;
+    /// a run of them can spell out text.
+    /// </summary>
+    internal static string Shown(string question)
+    {
+        var text = question.Replace("\r\n", "\n").Replace('\r', '\n');
+        var b = new StringBuilder(text.Length);
+        var afterSelector = true;
+        foreach (var r in text.EnumerateRunes())
+        {
+            var v = r.Value;
+            var selector = v is >= 0xFE00 and <= 0xFE0F or >= 0xE0100 and <= 0xE01EF;
+            var hidden = v is >= 0xE0000 and <= 0xE007F                            // tag characters
+                or 0x00AD or 0x034F or 0x061C or 0x115F or 0x1160 or 0x17B4 or 0x17B5 or 0x180E or 0x3164 or 0xFFA0 or 0xFEFF
+                or >= 0x200B and <= 0x200F                                          // zero-width, LRM, RLM
+                or >= 0x2028 and <= 0x202E                                          // line/paragraph separators, embeddings
+                or >= 0x2060 and <= 0x206F                                          // word joiner, invisible operators, isolates
+                or >= 0xFFF9 and <= 0xFFFB                                          // interlinear annotation
+                || selector && (afterSelector || v > 0xFE0F || (v != 0xFE0E && v != 0xFE0F));
+            if (hidden) b.Append($"⟨U+{v:X4}⟩");
+            else b.Append(r.ToString());
+            afterSelector = selector || v == '\n';
+        }
+        return BlankRuns().Replace(b.ToString(), m => $"\n\n⟨{m.Value.Count(c => c == '\n') - 1} blank lines⟩\n\n");
+    }
+
+    /// <summary>Four or more line breaks with only spaces between: three or more blank lines.</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"\n(?:[ \t]*\n){3,}")]
+    private static partial System.Text.RegularExpressions.Regex BlankRuns();
 
     /// <summary>
     /// The earlier questions and answers sent along: none to an agent the person was asked about. The plugin writes the

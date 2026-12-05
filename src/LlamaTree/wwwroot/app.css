@@ -1175,7 +1175,7 @@ button.if-name { font: inherit; font-size: 12.5px; background: none; border: non
 .review-comment textarea { font: inherit; font-size: 13px; color: var(--text); background: var(--editor-bg); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; resize: none; outline: none; }
 .review-comment textarea:focus { border-color: var(--accent); }
 .review-comment-head { display: flex; gap: 8px; align-items: center; font-size: 12px; }
-.review-comment-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
+.review-comment-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .review-comment-actions { display: flex; gap: 6px; justify-content: flex-end; }
 .review-comment-actions:empty { display: none; }
 .review-comment-actions .btn { height: 24px; padding: 0 10px; font-size: 12px; }
@@ -1712,7 +1712,7 @@ body.tab-dragging, body.tab-dragging * { cursor: grabbing !important; user-selec
 .md pre.md-code code { font-family: "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", monospace; font-size: 12px; white-space: pre; }
 .md blockquote { padding-left: 10px; border-left: 3px solid var(--border); color: var(--text-dim); }
 /* A plugin's question, in the dialog asking whether an agent with tools may answer it. */
-.consent-question { margin: 0 0 8px; padding-left: 10px; border-left: 3px solid var(--border); color: var(--text-dim); white-space: pre-wrap; overflow-wrap: anywhere; }
+.consent-question { margin: 0 0 8px; padding-left: 10px; border-left: 3px solid var(--border); color: var(--text-dim); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
 .md table { border-collapse: collapse; display: block; overflow-x: auto; }
 .md th, .md td { border: 1px solid var(--border); padding: 3px 8px; text-align: left; vertical-align: top; }
 .md th { background: var(--table-head); }
