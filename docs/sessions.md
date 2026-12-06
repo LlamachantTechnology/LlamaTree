@@ -48,7 +48,7 @@ Every session's tab and tile carries a dot. Each state has its own colour, shape
 | **Working** (blue) | The agent is busy. Its name shimmers on the tab too. |
 | **Needs your answer** (pink) | The agent is asking for a permission, a question, a plan to approve or whether to trust the folder, and can't carry on until you answer. It goes back to normal once you have. |
 | **Waiting for you** (orange) | The session finished working while you weren't watching it (or rang the bell). |
-| **Idle** (green) | Done, and you've seen it. The dot stays still, and when a session finishes while you watch it, the dot pops in with one ring. |
+| **Idle** (green) | Done, and you've seen it. The dot has a slowly breathing glow, and when a session finishes while you watch it, the dot pops in with one ring. |
 | **Not running** (grey ring) | The process has stopped. The hollow ring stays still. |
 
 How working, waiting and asking move is up to you: the palette button › **Status dots** shows four styles side by side, each moving, and previews the one you click on the whole app.
@@ -62,7 +62,7 @@ How working, waiting and asking move is up to you: the palette button › **Stat
 
 A theme can come with status dots of its own (see [Themes and plugins](customize.md#status-dots-of-its-own)). While it's on, they're one more card, first in **Status dots**, and they're used until you pick another style. That choice holds for that theme only: your own style comes back with every other theme, and picking the theme's card again brings its dots back.
 
-Waiting for you and needs your answer move for a few beats, then rest in their colour and shape until the state changes. While you're using another window, a working session's dots and its shimmering name hold still, and carry on when you come back, so a LlamaTree window left open doesn't keep your graphics card busy. With your OS's animation effects turned off, the dots stay still, and in every style their shapes still tell the states apart.
+With your OS's animation effects turned off, the dots stay still, and in every style their shapes still tell the states apart.
 
 ## Each session has its own conversation
 

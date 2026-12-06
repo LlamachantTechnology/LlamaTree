@@ -1161,7 +1161,7 @@ function digitalRain(on) {
   rainSize();
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (still) { for (let i = 0; i < 60; i++) rainFrame(); return; }   // a settled picture, not a moving one
-  rain.timer = setInterval(() => { if (!document.hidden && !windowAway()) rainFrame(); }, RAIN_MS);
+  rain.timer = setInterval(() => { if (!document.hidden) rainFrame(); }, RAIN_MS);
 }
 
 /** The rain's colours, from the theme on screen: the accent for the glyphs, the chrome for the floor it washes to. */
@@ -1375,18 +1375,15 @@ function floorStop() {
   floor.sessions = '';
 }
 
-/** Every couple of seconds: paused while the window's hidden or away; new counts when they change; and still answering? */
+/** Every couple of seconds: paused while the window's hidden; new counts when they change; and still answering? */
 function floorCheck() {
   if (!floor.frame) return;
   if (Date.now() - floor.lastPong > FLOOR_DEAD_MS) { floorFailed('busy'); return; }
-  floorPause(floorHeld());
+  floorPause(document.hidden);
   floorSend({ type: 'ping' });
   const counts = JSON.stringify(floorSessions());
   if (counts !== floor.sessions) { floor.sessions = counts; floorSend({ type: 'info', info: floorInfo() }); }
 }
-
-/** The floor holds still while the window is hidden, or while another window is in use (windowAway). */
-const floorHeld = () => document.hidden || windowAway();
 
 function floorPause(hidden) {
   if (!floor.frame || hidden === floor.paused) return;
@@ -1410,28 +1407,12 @@ addEventListener('message', (e) => {
   if (!floor.frame || e.source !== floor.frame.contentWindow) return;
   const m = e.data;
   if (!m || typeof m !== 'object') return;
-  if (m.floor === 'ready') { floor.lastPong = Date.now(); floorSend({ type: 'start', info: floorInfo() }); floor.paused = false; floorPause(floorHeld()); }
+  if (m.floor === 'ready') { floor.lastPong = Date.now(); floorSend({ type: 'start', info: floorInfo() }); }
   else if (m.floor === 'pong') floor.lastPong = Date.now();
   else if (m.floor === 'stopped') floorFailed(String(m.why), typeof m.detail === 'string' ? m.detail : '');
 });
 addEventListener('resize', () => { if (floor.frame) floorSend({ type: 'info', info: floorInfo() }); });
-document.addEventListener('visibilitychange', () => floorPause(floorHeld()));
-
-/**
- * Whether another window is in use: this one is shown but not the one you're working in. What would keep moving while it
- * lasts (a theme's floor, the rain, and in app.css a working session's dots and shimmer, spinners, the light cycle) then
- * holds still, so a window left open on a fast screen doesn't keep the graphics card drawing it. Focus in a plugin's
- * frame is still this window's (hasFocus counts frames inside it).
- */
-const windowAway = () => !document.hasFocus();
-function syncWindowAway() {
-  document.documentElement.classList.toggle('window-away', windowAway());
-  floorPause(floorHeld());
-}
-// blur also fires as focus moves into a frame of the page's own, so look once it has landed.
-addEventListener('blur', () => setTimeout(syncWindowAway));
-addEventListener('focus', syncWindowAway);
-syncWindowAway();
+document.addEventListener('visibilitychange', () => floorPause(document.hidden));
 
 /**
  * Draws a terminal's text again from scratch. The WebGL renderer keeps an image of each character on the graphics card,
@@ -2610,6 +2591,27 @@ function syncStatus(root) {
     }
   }
 }
+
+/**
+ * Animations that never end (a status dot's motion, a working tab's shimmer, spinners, the light cycle) step ANIM_FPS
+ * times a second rather than at the screen's rate. While anything moves, WebView2 draws the window again on every frame
+ * the screen shows, so on a 240 Hz monitor one breathing dot kept the graphics card drawing 240 times a second. Each is
+ * held paused and moved on here, on the page clock it would have run on (so syncStatus's timing still holds): the same
+ * motion, drawn a fraction as often. One-offs (a settle, a fade) are short and left to run as they are.
+ */
+const ANIM_FPS = 30;
+const stepped = new WeakMap();   // animation → the start time it runs from
+setInterval(() => {
+  if (document.hidden) return;
+  const now = document.timeline.currentTime;
+  for (const a of document.getAnimations()) {
+    if (a.effect?.getTiming().iterations !== Infinity) continue;
+    // New, or started again (syncStatus sets a start time, which plays it): take it over from there.
+    if (a.playState === 'running') { stepped.set(a, a.startTime ?? now); a.pause(); }
+    const start = stepped.get(a);
+    if (start !== undefined) a.currentTime = now - start;
+  }
+}, 1000 / ANIM_FPS);
 
 function renderTileState(s) {
   s.tile.classList.toggle('attention', s.attention);
