@@ -330,12 +330,9 @@ svg.ic { width: 16px; height: 16px; flex: none; display: block; }
 .dot::before, .dot::after { position: absolute; border-radius: 50%; pointer-events: none; }
 .dot.exited { background: none; box-shadow: inset 0 0 0 1.5px var(--text-faint); }
 
-/* Idle: resting, like a sleeping laptop's light. */
+/* Idle: still. Nothing is happening, so nothing moves: any animation that never ends has the window drawn again at the
+   screen's full rate (240 times a second on a fast monitor), which keeps the graphics card busy while you're away. */
 .dot.running { background: var(--ok); }
-.dot.running::after {
-  content: ''; inset: -4px; background: radial-gradient(closest-side, var(--ok), transparent);
-  opacity: 0; animation: dot-rest 4s ease-in-out infinite;
-}
 
 /* Done working: the dot settles in with a little overshoot and sends out one ring. */
 .dot.running[data-from="working"] { animation: dot-settle .45s cubic-bezier(.3, 1.7, .5, 1); }
@@ -478,7 +475,23 @@ svg.ic { width: 16px; height: 16px; flex: none; display: block; }
   content: ''; inset: calc(50% - var(--dot-icon-size, 10px) / 2); border-radius: 0; box-shadow: none; opacity: 1;
   background: var(--icon) center / contain no-repeat; animation: var(--motion, none);
 }
-:root[data-dot-icons~="running"] [data-dots="theme"] .dot.running::after { content: none; }   /* idle's resting glow: the picture is idle's own */
+
+/* Calling you (waiting for you, needs your answer) and a theme's idle motion: a few beats, then the dot rests in its
+   colour and shape until the state changes again. Each beat redraws the window at the screen's full rate, so one that
+   never ended kept the graphics card busy for as long as a session waited. Status dots… keeps its cards moving. */
+:where(.dot.attention, .dot.asking, .tile.asking), :where(.dot.attention, .dot.asking, .session-tab.asking)::before,
+:where(.dot.attention, .dot.asking)::after, :where(:root[data-dot-icons~="running"] [data-dots="theme"] .dot.running)::before {
+  animation-iteration-count: 4 !important;
+}
+.dot-style .dot, .dot-style .dot::before, .dot-style .dot::after { animation-iteration-count: infinite !important; }
+
+/* While another window is in use (window-away, see syncWindowAway in app.js), what moves for as long as it lasts (a
+   working session's dots and shimmer, spinners, the light cycle) holds still, and goes on when you come back. Calling
+   you still has its few beats: that's when it's wanted. */
+:root.window-away *, :root.window-away *::before, :root.window-away *::after { animation-play-state: paused !important; }
+:root.window-away :is(.dot.attention, .dot.asking, .session-tab.asking, .tile.asking),
+:root.window-away :is(.dot.attention, .dot.asking, .session-tab.asking)::before,
+:root.window-away :is(.dot.attention, .dot.asking)::after { animation-play-state: running !important; }
 
 @keyframes dot-typing {
   0%, 48%, 100% { box-shadow: -4.5px 20px var(--working), 0 20px var(--working), 4.5px 20px var(--working); }
@@ -505,7 +518,6 @@ svg.ic { width: 16px; height: 16px; flex: none; display: block; }
   4% { transform: translateX(-2px); } 8% { transform: translateX(2px); } 12% { transform: translateX(-2px); }
   16% { transform: translateX(2px); } 20% { transform: translateX(-1px); } 24% { transform: translateX(1px); }
 }
-@keyframes dot-rest { 0%, 100% { transform: scale(.6); opacity: 0; } 50% { transform: scale(1); opacity: .55; } }
 @keyframes dot-settle { from { transform: scale(.4); } }
 /* Up fast and slowing, down slow and speeding up, like a bounce. */
 @keyframes dot-hop {

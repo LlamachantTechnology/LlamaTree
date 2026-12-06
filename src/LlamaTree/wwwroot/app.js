@@ -1161,7 +1161,7 @@ function digitalRain(on) {
   rainSize();
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (still) { for (let i = 0; i < 60; i++) rainFrame(); return; }   // a settled picture, not a moving one
-  rain.timer = setInterval(() => { if (!document.hidden) rainFrame(); }, RAIN_MS);
+  rain.timer = setInterval(() => { if (!document.hidden && !windowAway()) rainFrame(); }, RAIN_MS);
 }
 
 /** The rain's colours, from the theme on screen: the accent for the glyphs, the chrome for the floor it washes to. */
@@ -1375,15 +1375,18 @@ function floorStop() {
   floor.sessions = '';
 }
 
-/** Every couple of seconds: paused while the window's hidden; new counts when they change; and still answering? */
+/** Every couple of seconds: paused while the window's hidden or away; new counts when they change; and still answering? */
 function floorCheck() {
   if (!floor.frame) return;
   if (Date.now() - floor.lastPong > FLOOR_DEAD_MS) { floorFailed('busy'); return; }
-  floorPause(document.hidden);
+  floorPause(floorHeld());
   floorSend({ type: 'ping' });
   const counts = JSON.stringify(floorSessions());
   if (counts !== floor.sessions) { floor.sessions = counts; floorSend({ type: 'info', info: floorInfo() }); }
 }
+
+/** The floor holds still while the window is hidden, or while another window is in use (windowAway). */
+const floorHeld = () => document.hidden || windowAway();
 
 function floorPause(hidden) {
   if (!floor.frame || hidden === floor.paused) return;
@@ -1407,12 +1410,28 @@ addEventListener('message', (e) => {
   if (!floor.frame || e.source !== floor.frame.contentWindow) return;
   const m = e.data;
   if (!m || typeof m !== 'object') return;
-  if (m.floor === 'ready') { floor.lastPong = Date.now(); floorSend({ type: 'start', info: floorInfo() }); }
+  if (m.floor === 'ready') { floor.lastPong = Date.now(); floorSend({ type: 'start', info: floorInfo() }); floor.paused = false; floorPause(floorHeld()); }
   else if (m.floor === 'pong') floor.lastPong = Date.now();
   else if (m.floor === 'stopped') floorFailed(String(m.why), typeof m.detail === 'string' ? m.detail : '');
 });
 addEventListener('resize', () => { if (floor.frame) floorSend({ type: 'info', info: floorInfo() }); });
-document.addEventListener('visibilitychange', () => floorPause(document.hidden));
+document.addEventListener('visibilitychange', () => floorPause(floorHeld()));
+
+/**
+ * Whether another window is in use: this one is shown but not the one you're working in. What would keep moving while it
+ * lasts (a theme's floor, the rain, and in app.css a working session's dots and shimmer, spinners, the light cycle) then
+ * holds still, so a window left open on a fast screen doesn't keep the graphics card drawing it. Focus in a plugin's
+ * frame is still this window's (hasFocus counts frames inside it).
+ */
+const windowAway = () => !document.hasFocus();
+function syncWindowAway() {
+  document.documentElement.classList.toggle('window-away', windowAway());
+  floorPause(floorHeld());
+}
+// blur also fires as focus moves into a frame of the page's own, so look once it has landed.
+addEventListener('blur', () => setTimeout(syncWindowAway));
+addEventListener('focus', syncWindowAway);
+syncWindowAway();
 
 /**
  * Draws a terminal's text again from scratch. The WebGL renderer keeps an image of each character on the graphics card,
