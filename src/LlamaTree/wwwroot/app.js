@@ -2592,6 +2592,27 @@ function syncStatus(root) {
   }
 }
 
+/**
+ * Animations that never end (a status dot's motion, a working tab's shimmer, spinners, the light cycle) step ANIM_FPS
+ * times a second rather than at the screen's rate. While anything moves, WebView2 draws the window again on every frame
+ * the screen shows, so on a 240 Hz monitor one breathing dot kept the graphics card drawing 240 times a second. Each is
+ * held paused and moved on here, on the page clock it would have run on (so syncStatus's timing still holds): the same
+ * motion, drawn a fraction as often. One-offs (a settle, a fade) are short and left to run as they are.
+ */
+const ANIM_FPS = 30;
+const stepped = new WeakMap();   // animation → the start time it runs from
+setInterval(() => {
+  if (document.hidden) return;
+  const now = document.timeline.currentTime;
+  for (const a of document.getAnimations()) {
+    if (a.effect?.getTiming().iterations !== Infinity) continue;
+    // New, or started again (syncStatus sets a start time, which plays it): take it over from there.
+    if (a.playState === 'running') { stepped.set(a, a.startTime ?? now); a.pause(); }
+    const start = stepped.get(a);
+    if (start !== undefined) a.currentTime = now - start;
+  }
+}, 1000 / ANIM_FPS);
+
 function renderTileState(s) {
   s.tile.classList.toggle('attention', s.attention);
   const d = dotState(s);
