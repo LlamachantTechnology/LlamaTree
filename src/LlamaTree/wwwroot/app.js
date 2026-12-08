@@ -491,9 +491,22 @@ function applySessionColor(s) {
 }
 
 /** The strip under an open terminal: its colour, name, project and branch, and, side by side, which one you're typing in. */
+/**
+ * The + where you type, as a chat box has: images or files from anywhere on this computer, attached as dropped ones are
+ * (see attachFiles). It sits at the start of the name strip under the terminal, or in the header when the strip is off.
+ */
+function attachButton(s) {
+  return s.running && h('button', {
+    class: 'icon-btn small attach-btn', title: 'Attach images or files: pick them, and their paths are pasted where you type (Claude Code and Codex attach an image)',
+    onmousedown: (e) => e.preventDefault(),   // keep the keyboard in the terminal
+    onclick: () => attachFiles(s),
+  }, iconEl('plus'));
+}
+
 function renderStrip(s) {
   const p = projectOf(s), gs = gitSummary(s);
   fill(s.strip,
+    attachButton(s),
     h('span', { class: 'strip-dot' }),
     h('span', { class: 'strip-name' }, s.name),
     p && h('span', { class: 'strip-sub' }, p.name),
@@ -2672,6 +2685,7 @@ function renderTileHeader(s) {
   const gs = gitSummary(s);
   if (s.railCopy) s.railCopy.hidden = !readsReplies(s);   // its command may have changed, or the agents only just been told
   fill(s.header,
+    expanded && attachButton(s),   // only shown when the name strip, its usual place, is turned off
     h('span', { class: 'dot ' + statusClass(s), title: statusText(s) }),
     h('span', { class: 'tile-name', title: conversationLine(s) }, s.name),
     serverTag(s),
@@ -4056,6 +4070,16 @@ async function pasteClipboardFiles(s) {
   }
 }
 
+/** The + on a session: files picked in this computer's file dialog are pasted as their paths, as dropped ones are. */
+async function attachFiles(s) {
+  try {
+    await pastePaths(s, await request('pickFiles'));
+    if (isOpen(s)) s.term.focus();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
 /** Pastes the paths of files on this computer; a session on a server gets copies there, and their paths there are pasted. */
 async function pastePaths(s, paths) {
   if (paths?.length && s.server) paths = await request('files.upload', { id: s.id, paths });
@@ -4337,6 +4361,7 @@ function terminalMenuItems(s) {
     // Copy leaves out the input box's frame and joins its wrapped lines; this copies it as it shows.
     s.term.hasSelection() && selectionText(s) !== selectionText(s, true) && { label: 'Copy as shown', action: inTerminal(() => copySelection(s, true)) },
     { label: 'Paste', kbd: 'Ctrl+V', action: inTerminal(() => pasteClipboard(s)) },
+    s.running && { label: 'Attach images or files…', action: () => attachFiles(s) },
     { label: 'Select all', action: inTerminal(() => s.term.selectAll()) },
     { label: 'Select with the keyboard', kbd: IS_MAC ? '⌘⇧M' : 'Ctrl+Shift+M', action: () => { s.term.focus(); startMark(s); } },
     { label: 'Clear scrollback', action: inTerminal(() => s.term.clear()) },

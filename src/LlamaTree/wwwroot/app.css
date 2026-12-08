@@ -722,6 +722,11 @@ body.no-anim .tile, body.no-anim .surface { transition: none !important; }
   background: var(--panel); border-bottom: 1px solid var(--border-soft); cursor: pointer; min-width: 0;
 }
 .tile.expanded .tile-header { cursor: default; }
+/* The + that attaches images or files (attachButton in app.js): at the start of the name strip, under the terminal where
+   you type; in the header only when the strip is turned off. */
+.tile-header .attach-btn { margin: 0 -2px 0 -4px; }
+:root[data-name-strip] .tile-header .attach-btn { display: none; }
+.tile-strip .attach-btn { flex: none; margin: 0 -2px 0 -4px; color: var(--text-strong); }
 .tile-name { font-weight: 600; white-space: nowrap; }
 /* A session on a server: which one (see serverTag), and an edge along its tile's header so it stands out among the
    local ones. Red while its server can't be reached. */

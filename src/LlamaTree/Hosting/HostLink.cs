@@ -48,6 +48,9 @@ internal sealed class HostLink
 
         string? PickFolder(string title, string? initial);
 
+        /// <summary>The files the person picks in this computer's file dialog (pictures shown first, any file allowed); none when they cancel.</summary>
+        string[] PickFiles(string title);
+
         string[] ClipboardFiles();
 
         /// <summary>
@@ -221,6 +224,9 @@ internal sealed class HostLink
                     result = window.PickFolder("Choose the folder (worktree) for the session", Directory.Exists(initial) ? initial : null);
                     break;
                 }
+                case "pickFiles":
+                    // The + on a session: files picked here, pasted as their paths like dropped ones (copied up for a server's session).
+                    return ReplyWithFiles(reqId, window.PickFiles("Attach images or files"));
                 case "clipboard.files":
                     return ReplyWithFiles(reqId, window.ClipboardFiles());
                 case "window.front":
