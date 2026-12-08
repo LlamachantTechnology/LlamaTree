@@ -497,10 +497,10 @@ function applySessionColor(s) {
  */
 function attachButton(s) {
   return s.running && h('button', {
-    class: 'icon-btn small attach-btn', title: 'Attach images or files: pick them, and their paths are pasted where you type (Claude Code and Codex attach an image)',
+    class: 'attach-btn', title: 'Attach images or files: pick them, and their paths are pasted where you type (Claude Code and Codex attach an image)',
     onmousedown: (e) => e.preventDefault(),   // keep the keyboard in the terminal
     onclick: () => attachFiles(s),
-  }, iconEl('plus'));
+  }, iconEl('plus'), 'Attach');
 }
 
 function renderStrip(s) {
