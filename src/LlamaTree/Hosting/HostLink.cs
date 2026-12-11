@@ -62,6 +62,12 @@ internal sealed class HostLink
         string? ClipboardText();
 
         void ApplyTheme(bool light, string? background);
+
+        /// <summary>
+        /// Whether a session is asking you something: while it is and the window isn't the one you're in (the window
+        /// tells), its taskbar or Dock icon flashes pink and the system's own way. Off puts the usual icon back.
+        /// </summary>
+        void SetAsking(bool on);
     }
 
     /// <summary>The SSH target (user@server, or a Host from ~/.ssh/config) whose sessions this window shows, or null for this computer's.</summary>
@@ -146,6 +152,7 @@ internal sealed class HostLink
                 waiting.Clear();
                 pageUp = false;
                 announced = false;
+                window.SetAsking(false);   // the page loaded again says anew
                 window.ReloadPage();
                 return;
             }
@@ -225,6 +232,9 @@ internal sealed class HostLink
                     return ReplyWithFiles(reqId, window.ClipboardFiles());
                 case "window.front":
                     window.BringToFront();
+                    break;
+                case "window.asking":
+                    window.SetAsking(msg.TryGetProperty("on", out var on) && on.ValueKind == JsonValueKind.True);
                     break;
                 case "drop.files":
                     // Files dropped on a terminal, where the window can tell their paths (WebView2).

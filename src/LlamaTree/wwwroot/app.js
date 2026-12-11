@@ -14209,6 +14209,20 @@ setInterval(syncForeground, 1000);
 document.addEventListener('visibilitychange', syncForeground);
 
 /**
+ * Tells the window while a session is asking you something: when you're in another window, it flashes its taskbar
+ * button or Dock icon (pink, and the system's own way). The window knows whether it's the one you're in; the page's
+ * focus doesn't say (the window can be in front with nothing in the page focused).
+ */
+let toldAsking = false;
+function syncAskingIcon() {
+  const on = state.sessions.some((s) => statusClass(s) === 'asking');
+  if (on === toldAsking) return;
+  toldAsking = on;
+  post({ type: 'window.asking', on });
+}
+setInterval(syncAskingIcon, 1000);
+
+/**
  * Types a prompt a session sent this one (send_prompt) and sends it, as relayNotify does: not while you're typing in
  * it (it waits for a pause of a few seconds, for at most half a minute).
  */

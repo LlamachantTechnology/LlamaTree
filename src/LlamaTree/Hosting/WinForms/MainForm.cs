@@ -151,6 +151,58 @@ internal sealed class MainForm : Form, HostLink.IWindow
 
     private readonly Dictionary<string, string> servedPlugins = [];
 
+    private Icon? usualIcon, askingIcon;
+    private System.Windows.Forms.Timer? askingTimer;
+    private bool asking;
+
+    /// <summary>
+    /// While on and you're in another window: Windows flashes the taskbar button (FlashWindowEx, until you come back),
+    /// and its icon swaps between the usual one and the pink-framed one (app-asking.ico) every 700 ms. Coming back to
+    /// the window stops both; leaving it again with a session still asking starts them again.
+    /// </summary>
+    public void SetAsking(bool on)
+    {
+        asking = on;
+        if (on && ActiveForm != this) StartFlashing();
+        else StopFlashing();
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        StopFlashing();
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        if (asking) StartFlashing();
+    }
+
+    private void StartFlashing()
+    {
+        if (askingTimer is { Enabled: true }) return;
+        usualIcon ??= Icon;
+        var path = Path.Combine(AppContext.BaseDirectory, "app-asking.ico");
+        if (askingIcon == null && File.Exists(path)) askingIcon = new Icon(path);
+        if (askingTimer == null)
+        {
+            askingTimer = new System.Windows.Forms.Timer { Interval = 700 };
+            askingTimer.Tick += (_, _) => { if (askingIcon != null) Icon = Icon == askingIcon ? usualIcon : askingIcon; };
+        }
+        if (askingIcon != null) Icon = askingIcon;
+        askingTimer.Start();
+        Native.FlashWindow(Handle, Native.FLASHW_TRAY | Native.FLASHW_TIMERNOFG);
+    }
+
+    private void StopFlashing()
+    {
+        if (askingTimer is not { Enabled: true }) return;
+        askingTimer.Stop();
+        Icon = usualIcon;
+        Native.FlashWindow(Handle, Native.FLASHW_STOP);
+    }
+
     // ---------------------------------------------------------------- window
 
     /// <summary>True for the app page itself (ignoring any query or fragment); false for every other document, including others under app.local.</summary>

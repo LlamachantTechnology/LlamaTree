@@ -82,6 +82,8 @@ internal sealed class PhotinoHost : HostLink.IWindow
         });
         window.RegisterWebMessageReceivedHandler((_, message) => OnMessage(message));
         window.RegisterWindowClosingHandler((_, _) => OnClosing());
+        window.RegisterFocusInHandler((_, _) => OnFocus(true));   // see SetAsking
+        window.RegisterFocusOutHandler((_, _) => OnFocus(false));
         link = new HostLink(this);
 
         // Logging out, shutting down or a kill closes the window without asking; the sessions are the host's, which
@@ -135,6 +137,7 @@ internal sealed class PhotinoHost : HostLink.IWindow
         closed = true;
         link.Detach();
         foreach (var s in signals) s.Dispose();
+        askingTimer?.Dispose();
     }
 
     // ---------------------------------------------------------------- HostLink.IWindow
@@ -196,6 +199,141 @@ internal sealed class PhotinoHost : HostLink.IWindow
 
     /// <summary>The page paints the whole window, and Photino leaves the title bar to the system's light or dark.</summary>
     public void ApplyTheme(bool light, string? background) { }
+
+    private Timer? askingTimer;
+    private bool askingLit, asking, active = true;
+
+    /// <summary>
+    /// While on and you're in another window, asks for your attention the system's way (see <see cref="Attention"/>)
+    /// and swaps the icon every 700 ms: the Dock's on macOS (to app-asking-mac.png, drawn as the bundle's icon is, and
+    /// back to the bundle's), the window's elsewhere (app-asking.png and app.png), which the taskbar or dock shows where
+    /// the desktop uses the window's icon. Coming back to the window stops both; leaving it again with a session still
+    /// asking starts them again.
+    /// </summary>
+    public void SetAsking(bool on)
+    {
+        asking = on;
+        UpdateFlashing();
+    }
+
+    private void OnFocus(bool focused)
+    {
+        active = focused;
+        UpdateFlashing();
+    }
+
+    private void UpdateFlashing()
+    {
+        var flash = asking && !active && !closed;
+        if (flash == (askingTimer != null)) return;
+        askingTimer?.Dispose();
+        askingTimer = flash ? new Timer(_ => RunOnUi(() => { if (askingTimer != null) ShowAskingIcon(!askingLit); }), null, 0, 700) : null;
+        if (!flash) ShowAskingIcon(false);
+        try { Attention(flash); }
+        catch (Exception ex) { AppLog.Error("Couldn't ask for attention: " + AppLog.Describe(ex)); }
+    }
+
+    /// <summary>
+    /// The system's own call for attention: on macOS the Dock icon bounces (once: NSInformationalRequest); on Linux the
+    /// window is marked urgent, which taskbars show (highlighted, or flashing); on Windows the taskbar button flashes
+    /// until you come back.
+    /// </summary>
+    private void Attention(bool on)
+    {
+        if (OperatingSystem.IsMacOS()) MacDock.RequestAttention(on);
+        else if (OperatingSystem.IsLinux()) Gtk.SetUrgent(on);
+        else if (OperatingSystem.IsWindows())
+            Terminal.Native.FlashWindow(window.WindowHandle, on ? Terminal.Native.FLASHW_TRAY | Terminal.Native.FLASHW_TIMERNOFG : Terminal.Native.FLASHW_STOP);
+    }
+
+    /// <summary>GTK's urgency hint, on this process's windows (Photino's is the only one).</summary>
+    private static class Gtk
+    {
+        [DllImport("libgtk-3.so.0")] private static extern IntPtr gtk_window_list_toplevels();
+        [DllImport("libgtk-3.so.0")] private static extern void gtk_window_set_urgency_hint(IntPtr window, bool setting);
+        [DllImport("libglib-2.0.so.0")] private static extern void g_list_free(IntPtr list);
+
+        public static void SetUrgent(bool on)
+        {
+            var list = gtk_window_list_toplevels();
+            // A GList: data, then next.
+            for (var node = list; node != IntPtr.Zero; node = Marshal.ReadIntPtr(node, IntPtr.Size))
+                gtk_window_set_urgency_hint(Marshal.ReadIntPtr(node), on);
+            g_list_free(list);
+        }
+    }
+
+    private void ShowAskingIcon(bool lit)
+    {
+        if (lit == askingLit) return;
+        try
+        {
+            if (OperatingSystem.IsMacOS())
+            {
+                MacDock.SetIcon(lit ? Path.Combine(AppFiles.Folder, "app-asking-mac.png") : null);
+            }
+            else
+            {
+                var icon = Path.Combine(AppFiles.Folder, lit ? "app-asking.png" : "app.png");
+                if (File.Exists(icon)) window.IconFile = icon;
+            }
+            askingLit = lit;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Couldn't flash the icon: " + AppLog.Describe(ex));
+            askingTimer?.Dispose();
+            askingTimer = null;
+        }
+    }
+
+    /// <summary>The Dock's icon, through AppKit: NSApp.applicationIconImage.</summary>
+    private static class MacDock
+    {
+        private const string ObjC = "/usr/lib/libobjc.A.dylib";
+
+        [DllImport(ObjC)] private static extern IntPtr objc_getClass(string name);
+        [DllImport(ObjC)] private static extern IntPtr sel_registerName(string name);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector, IntPtr arg);
+
+        /// <summary>Loaded once, and kept (retained) for the run.</summary>
+        private static IntPtr image;
+
+        /// <summary>Shows the PNG at <paramref name="path"/> as the Dock's icon, or with null the app's own again. On the main thread.</summary>
+        public static void SetIcon(string? path)
+        {
+            if (path != null && image == IntPtr.Zero)
+            {
+                if (!File.Exists(path)) return;
+                var utf8 = Marshal.StringToCoTaskMemUTF8(path);
+                try
+                {
+                    var str = Send(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), utf8);
+                    image = Send(Send(objc_getClass("NSImage"), sel_registerName("alloc")), sel_registerName("initWithContentsOfFile:"), str);
+                }
+                finally { Marshal.FreeCoTaskMem(utf8); }
+                if (image == IntPtr.Zero) return;
+            }
+            Send(App, sel_registerName("setApplicationIconImage:"), path != null ? image : IntPtr.Zero);
+        }
+
+        private static IntPtr App => Send(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+
+        /// <summary>The bounce asked for, to cancel; 0 when none.</summary>
+        private static IntPtr request;
+
+        /// <summary>Bounces the Dock icon once (NSInformationalRequest), or cancels that. On the main thread.</summary>
+        public static void RequestAttention(bool on)
+        {
+            if (on) request = Send(App, sel_registerName("requestUserAttention:"), 10 /* NSInformationalRequest */);
+            else if (request != IntPtr.Zero)
+            {
+                Send(App, sel_registerName("cancelUserAttentionRequest:"), request);
+                request = IntPtr.Zero;
+            }
+        }
+    }
 
     public void CloseNow()
     {
