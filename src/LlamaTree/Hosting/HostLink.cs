@@ -225,7 +225,7 @@ internal sealed class HostLink
                     break;
                 }
                 case "pickFiles":
-                    // The + on a session: files picked here, pasted as their paths like dropped ones (copied up for a server's session).
+                    // The paperclip on a session: files picked here, pasted as their paths like dropped ones (copied up for a server's session).
                     return ReplyWithFiles(reqId, window.PickFiles("Attach images or files"));
                 case "clipboard.files":
                     return ReplyWithFiles(reqId, window.ClipboardFiles());
