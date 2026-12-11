@@ -43,6 +43,7 @@ const PATHS = {
   server: 'M2.5 2.5h11v4.5h-11zM2.5 9h11v4.5h-11zM5 4.75h.01M5 11.25h.01',   // a server: a session that runs on one
   mail: 'M2 4h12v8.5H2zM2 4.5l6 4.5 6-4.5',   // unread messages
   save: 'M2.5 2.5h9l2 2v9h-11zM5 2.5v3.5h5v-3.5M5 13.5v-4h6v4',   // Save as a new theme
+  paperclip: 'M14.3 7.4l-6.1 6.1a4 4 0 0 1-5.7-5.7l6.1-6.1a2.7 2.7 0 0 1 3.8 3.8l-6.1 6.1a1.3 1.3 0 0 1-1.9-1.9l5.7-5.7',   // attach images or files
   warn: 'M8 2l6.5 11.5h-13zM8 6.5v3.5M8 12h.01',   // something couldn't be loaded
   markAllow: 'M3.5 8.5l3 3 6-7',                                          // Permissions: allowed
   markAsk: 'M5.8 5.8a2.2 2.2 0 1 1 3.2 2c-.7.4-1 .9-1 1.6v.6M8 12.6h.01',  // Permissions: you're asked first
@@ -491,9 +492,24 @@ function applySessionColor(s) {
 }
 
 /** The strip under an open terminal: its colour, name, project and branch, and, side by side, which one you're typing in. */
+/**
+ * The paperclip where you type, as a chat box has: images or files from anywhere on this computer, attached as dropped ones are
+ * (see attachFiles). It sits on the line you type on, at its end (placeAttach). Where the terminal shows no input box
+ * (Codex, a shell, or scrolled away from it) it's at the start of the name strip under the terminal, or in the header
+ * when the strip is off.
+ */
+function attachButton(s) {
+  return s.running && h('button', {
+    class: 'attach-btn', title: 'Attach images or files: pick them, and their paths are pasted where you type (Claude Code and Codex attach an image)',
+    onmousedown: (e) => e.preventDefault(),   // keep the keyboard in the terminal
+    onclick: () => attachFiles(s),
+  }, iconEl('paperclip'), 'Attach');
+}
+
 function renderStrip(s) {
   const p = projectOf(s), gs = gitSummary(s);
   fill(s.strip,
+    attachButton(s),
     h('span', { class: 'strip-dot' }),
     h('span', { class: 'strip-name' }, s.name),
     p && h('span', { class: 'strip-sub' }, p.name),
@@ -2130,10 +2146,10 @@ function createSession(info) {
     noteTyped(s, data);
     post({ type: 'input', id: s.id, data });
   });
-  term.onResize(() => { syncPtySize(s); pinInput(s); });
+  term.onResize(() => { syncPtySize(s); pinInput(s); placeAttach(s); });
   // Scrolled up, the input box is shown at the bottom (pinInput), kept up to date as the agent writes.
-  term.onScroll(() => pinInput(s));
-  term.onWriteParsed(() => { if (s.pin || term.buffer.active.viewportY < term.buffer.active.baseY) pinInput(s, true); });
+  term.onScroll(() => { pinInput(s); placeAttach(s); });
+  term.onWriteParsed(() => { if (s.pin || term.buffer.active.viewportY < term.buffer.active.baseY) pinInput(s, true); placeAttach(s, true); });
   term.onTitleChange((t) => { s.title = t; renderTileHeader(s); });
   // Some agents (Codex) report what they're doing in an OSC 7501 sequence, "state=working:app=codex" (see reportState).
   term.parser.registerOscHandler(7501, (data) => {
@@ -2671,7 +2687,9 @@ function renderTileHeader(s) {
   const paired = expanded && sideBySide();
   const gs = gitSummary(s);
   if (s.railCopy) s.railCopy.hidden = !readsReplies(s);   // its command may have changed, or the agents only just been told
+  placeAttach(s);   // it started, stopped, opened or closed
   fill(s.header,
+    expanded && attachButton(s),   // only shown when it's neither on the line you type on nor in the name strip
     h('span', { class: 'dot ' + statusClass(s), title: statusText(s) }),
     h('span', { class: 'tile-name', title: conversationLine(s) }, s.name),
     serverTag(s),
@@ -4056,6 +4074,16 @@ async function pasteClipboardFiles(s) {
   }
 }
 
+/** The paperclip on a session: files picked in this computer's file dialog are pasted as their paths, as dropped ones are. */
+async function attachFiles(s) {
+  try {
+    await pastePaths(s, await request('pickFiles'));
+    if (isOpen(s)) s.term.focus();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
 /** Pastes the paths of files on this computer; a session on a server gets copies there, and their paths there are pasted. */
 async function pastePaths(s, paths) {
   if (paths?.length && s.server) paths = await request('files.upload', { id: s.id, paths });
@@ -4337,6 +4365,7 @@ function terminalMenuItems(s) {
     // Copy leaves out the input box's frame and joins its wrapped lines; this copies it as it shows.
     s.term.hasSelection() && selectionText(s) !== selectionText(s, true) && { label: 'Copy as shown', action: inTerminal(() => copySelection(s, true)) },
     { label: 'Paste', kbd: 'Ctrl+V', action: inTerminal(() => pasteClipboard(s)) },
+    s.running && { label: 'Attach images or files…', action: () => attachFiles(s) },
     { label: 'Select all', action: inTerminal(() => s.term.selectAll()) },
     { label: 'Select with the keyboard', kbd: IS_MAC ? '⌘⇧M' : 'Ctrl+Shift+M', action: () => { s.term.focus(); startMark(s); } },
     { label: 'Clear scrollback', action: inTerminal(() => s.term.clear()) },
@@ -4494,6 +4523,55 @@ function pinInput(s, written = false) {
     });
     const box = s.pin.lastChild;
     box.replaceChildren(...Array.from({ length: rows.last - rows.first + 1 }, (_, i) => renderRow(s, rows.first + i, cellW, theme)));
+  });
+}
+
+/**
+ * Puts the attach button on the line you type on: at the end of the input box's first row (the box's end, which may
+ * be short of the terminal's), or on the rule above it
+ * once your text reaches that far. Without a box in view the button in the name strip (or the header) shows instead
+ * (.tile.attach-inline hides those). At most once a frame, and after the agent's writing settles, as for pinInput:
+ * it clears and redraws its box for each key.
+ */
+function placeAttach(s, written = false) {
+  if (!s.term) return;
+  clearTimeout(s.attachSettle);
+  if (written) {
+    s.attachWritten ??= performance.now();
+    if (performance.now() - s.attachWritten < 200) { s.attachSettle = setTimeout(() => placeAttach(s), 40); return; }
+  }
+  s.attachWritten = null;
+  if (s.attachQueued) return;
+  s.attachQueued = true;
+  requestAnimationFrame(() => {
+    s.attachQueued = false;
+    const b = s.term.buffer.active;
+    const screen = s.surface.querySelector('.xterm-screen');
+    const box = s.running && isOpen(s) && screen ? inputBox(s) : null;
+    const shown = (y) => y >= b.viewportY && y < b.viewportY + s.term.rows;
+    if (!box || box.bottom < box.top || !shown(box.top)) {
+      s.attach?.remove(); s.attach = null;
+      s.tile.classList.remove('attach-inline');
+      return;
+    }
+    if (!s.attach) {
+      s.attach = attachButton(s);
+      s.attach.classList.add('attach-on-line');
+      s.attach.addEventListener('pointerdown', (e) => e.stopPropagation());   // not the start of a selection in the terminal
+      s.surface.append(s.attach);
+    }
+    s.tile.classList.add('attach-inline');
+    const cellW = screen.offsetWidth / s.term.cols, cellH = screen.offsetHeight / s.term.rows;
+    const height = Math.min(18, Math.floor(cellH));
+    s.attach.style.height = height + 'px';
+    const cells = Math.ceil(s.attach.offsetWidth / cellW) + 2;   // its width, a cell clear of the edge and one of your text
+    const end = Math.min(s.term.cols, rowText(s, box.ruleTop).length);   // where the box ends: an agent may draw it narrower than the terminal
+    const taken = rowText(s, box.top).length > end - cells;
+    const y = taken && shown(box.ruleTop) ? box.ruleTop : box.top;
+    Object.assign(s.attach.style, {
+      top: screen.offsetTop + (y - b.viewportY) * cellH + (cellH - height) / 2 + 'px',
+      left: screen.offsetLeft + (end - 1) * cellW - s.attach.offsetWidth + 'px',
+    });
   });
 }
 
