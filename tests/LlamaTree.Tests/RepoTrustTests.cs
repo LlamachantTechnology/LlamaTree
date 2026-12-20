@@ -877,7 +877,7 @@ public sealed class RepoTrustTests : IDisposable
         {
             if (how == "git fails") File.WriteAllText(Path.Combine(repo.Root, ".git", "index"), "not an index");
             if (how == "too long a listing") RepoTrust.MaxGitlinkBytes = 8;
-            // No time at all, not a millisecond: on a quick or busy machine git could finish before a 1 ms timer fired.
+            // No time at all, which is over before git starts: a 1 ms timer fired after git had finished, on a busy machine.
             if (how == "too slow") RepoTrust.GitlinkTimeout = TimeSpan.Zero;
 
             var s = await RepoTrust.DescribeAsync(repo.Root);

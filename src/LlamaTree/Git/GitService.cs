@@ -262,7 +262,9 @@ internal static class GitService
         if (timeout is { } limit)
         {
             using var timer = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timer.CancelAfter(limit);
+            // No time at all is over before git starts: said here, as a timer of zero would still have to fire first.
+            if (limit <= TimeSpan.Zero) timer.Cancel();
+            else timer.CancelAfter(limit);
             try
             {
                 return await RunUnguardedAsync(dir, args, stdin, timer.Token, maxOutputBytes, environment);
