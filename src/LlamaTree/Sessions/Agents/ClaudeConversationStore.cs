@@ -20,6 +20,9 @@ internal sealed class ClaudeConversationStore() : ConversationStore(new NamedByP
     protected override Conversation? Read(string id, string directory) =>
         ConversationReader.FindTranscript(id, directory) is { } path ? ConversationReader.Read(id, path) : null;
 
+    protected override TranscriptSource? Transcript(string id, string? directory) =>
+        ConversationReader.FindTranscript(id, directory) is { } path ? new TranscriptSource(path, ConversationReader.ClaudeLine) : null;
+
     /// <summary>The one Claude names for its process: it can be in another than the session's own until it has saved it.</summary>
     public override Conversation? ReadLive(TerminalSession session, int[] processIds) => ConversationReader.ForProcesses(processIds);
 

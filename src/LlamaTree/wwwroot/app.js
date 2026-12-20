@@ -3992,6 +3992,7 @@ function handleShortcut(e) {
   if (mod(e) && !e.shiftKey && !e.altKey && (k === 'w' || k === 'W') && docHasKeys()) { closeDoc(docs.active); return true; }
   if (e.ctrlKey && k === 'Tab') { cycle(e.shiftKey ? -1 : 1); return true; }
   if (mod(e) && e.shiftKey && (k === 'G' || k === 'g')) { toggleGit(); return true; }
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'F' || k === 'f')) { openFind(); return true; }
   if (mod(e) && e.shiftKey && (k === 'N' || k === 'n')) { showAddDialog(); return true; }
   // Ctrl+Shift+T: another session like the one you're on, at once. Ctrl+Shift+R: a new session resuming a conversation.
   if (mod(e) && e.shiftKey && !e.altKey && (k === 'T' || k === 't')) { if ($('#modalHost').hidden) newSessionLikeCurrent(); return true; }
@@ -5190,6 +5191,16 @@ function confirmMoveFolder(s, target) {
   ]);
 }
 
+/** The snippet as text and <mark>s, with each place it says q (lower case) marked. */
+function markedText(snippet, q) {
+  const parts = [];
+  const lower = snippet.toLowerCase();
+  let from = 0;
+  for (let at; q && (at = lower.indexOf(q, from)) >= 0; from = at + q.length)
+    parts.push(snippet.slice(from, at), h('mark', {}, snippet.slice(at, at + q.length)));
+  return [...parts, snippet.slice(from)];
+}
+
 /**
  * Searchable list of Claude Code's and Codex's saved conversations (optionally limited to one folder, or one agent's).
  * onPick(conv, confirm) fires on click; confirm is true for a double-click. Each conversation's agent is conv.agent.
@@ -5197,10 +5208,28 @@ function confirmMoveFolder(s, target) {
  * (onShowAll tells the caller, so a picker built again stays that way).
  */
 function conversationPicker({ directory = null, agent = null, server = null, within = null, onShowAll = () => {}, onPick }) {
-  const search = h('input', { placeholder: 'Search conversations by title, prompt or folder…', spellcheck: 'false' });
+  const search = h('input', { placeholder: 'Search conversations by title, folder or what was said…', spellcheck: 'false' });
   const list = h('div', { class: 'conv-list' }, h('div', { class: 'conv-empty' }, 'Loading conversations…'));
   let all = [];
   let selected = null;
+  // What was said in them is searched where they're kept, a moment after the typing stops: said holds, for the text
+  // it was asked for, where each conversation that says it does (by agent and id). Until it answers, and from a
+  // computer whose LlamaTree can't search, the list is narrowed by title, prompt and folder alone.
+  let said = { q: '', found: null };
+  let saidTimer = 0;
+  const keyOf = (c) => c.agent + ' ' + c.sessionId;
+  const searchSaid = () => {
+    clearTimeout(saidTimer);
+    const q = search.value.trim().toLowerCase();
+    if (q === said.q) return;
+    said = { q, found: null };
+    if (q.length < 2) return;
+    saidTimer = setTimeout(() => {
+      request('conversations.search', { text: q, directory, agent, ...onServer(server) })
+        .then((r) => { if (said.q === q) { said.found = new Map((r || []).map((m) => [keyOf(m), m])); render(); } })
+        .catch(() => { if (said.q === q) { said.found = new Map(); render(); } });
+    }, 250);
+  };
   const chip = within && h('button', {
     class: 'chip conv-within',
     title: `Only conversations in ${within}. Click to show all of them.`,
@@ -5211,15 +5240,19 @@ function conversationPicker({ directory = null, agent = null, server = null, wit
 
   const render = () => {
     const q = search.value.trim().toLowerCase();
+    const found = said.q === q ? said.found : null;
+    const searching = q.length >= 2 && !found;
     const items = all.filter((c) => (!within || normPath(c.cwd) === normPath(within))
-      && (!q || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q))));
+      && (!q || found?.has(keyOf(c)) || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q))));
+    const more = searching && h('div', { class: 'conv-empty conv-searching' }, 'Searching what was said…');
     if (!items.length) {
-      list.replaceChildren(h('div', { class: 'conv-empty' }, all.length ? (within && !q ? 'No saved conversations in this folder.' : 'No conversations match.') : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
+      list.replaceChildren(more || h('div', { class: 'conv-empty' }, all.length ? (within && !q ? 'No saved conversations in this folder.' : 'No conversations match.') : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
       return;
     }
     list.replaceChildren(...items.slice(0, 200).map((c) => {
       const open = openIn(c);
       const prompt = c.lastPrompt && c.lastPrompt !== c.firstPrompt ? c.lastPrompt : c.firstPrompt;
+      const match = found?.get(keyOf(c));
       return h('div', {
         class: 'conv-item' + (selected === c ? ' selected' : '') + (open ? ' open' : ''),
         title: `${c.title}\n${c.cwd ?? ''}\nSession ${c.sessionId}${open ? `\nAlready open in "${open.name}"` : ''}`,
@@ -5231,11 +5264,12 @@ function conversationPicker({ directory = null, agent = null, server = null, wit
         open ? h('span', { class: 'conv-open' }, 'open in ' + open.name)
           : Date.now() - new Date(c.modified) < 3 * 60000 && h('span', { class: 'conv-open', title: 'Updated in the last few minutes — it may still be running in another terminal' }, 'active now')),
       h('div', { class: 'conv-meta' }, [!directory && c.cwd, c.branch && 'on ' + c.branch, relTime(c.modified)].filter(Boolean).join('  ·  ')),
-      prompt && h('div', { class: 'conv-prompt' }, prompt));
-    }));
+      match ? h('div', { class: 'conv-prompt conv-said', title: match.prompt ? 'In a prompt you sent' : 'In an answer' }, h('span', { class: 'conv-who' }, match.prompt ? 'You: ' : 'Answer: '), ...markedText(match.snippet, q))
+        : prompt && h('div', { class: 'conv-prompt' }, prompt));
+    }), ...(more ? [more] : []));
   };
 
-  search.addEventListener('input', render);
+  search.addEventListener('input', () => { searchSaid(); render(); });
   request('conversations', { directory, agent, ...onServer(server) })
     .then((r) => { all = r || []; render(); })
     .catch((e) => list.replaceChildren(h('div', { class: 'conv-empty' }, e.message)));
@@ -6430,7 +6464,7 @@ function reopenItems() {
 }
 
 function resetDock() {
-  const tabs = ['changes', 'repo', 'reviews', ...dock.groups.flatMap((g) => g.tabs).filter((t) => isPanelTab(t) || isPluginDockTab(t))];
+  const tabs = [...Object.keys(GIT_TABS), ...dock.groups.flatMap((g) => g.tabs).filter((t) => isPanelTab(t) || isPluginDockTab(t))];
   for (const g of dock.groups) { g.el?.remove(); g.divider?.remove(); }
   dock.groups = [{ tabs, active: 'changes', bySession: {}, size: 1 }];
   saveDock();
@@ -10691,6 +10725,132 @@ setInterval(async () => {
   }
 }, CONV_POLL_MS);
 
+// ---- Find: what was said in the sessions' conversations
+// A box in the top bar that finds text in the conversation each session is in (its prompts and the agent's answers, as
+// the Conversation tab shows them). Nothing shows until something is typed: then the places found drop down under the
+// box, and picking one opens that session's Conversation tab there. Each session is asked on its own
+// (conversation.find), so one on a server is asked there, results come in as they're found, and a newer search just
+// stops listening to the old.
+
+const FIND_AT_ONCE = 3;
+const findView = { box: null, input: null, pop: null, status: null, out: null, q: '', run: 0, asked: 0, pending: 0, results: [], timer: 0 };
+
+function buildFind() {
+  const v = findView;
+  v.input = h('input', { type: 'search', placeholder: 'Find in conversations…', 'aria-label': 'Find in your sessions’ conversations', spellcheck: 'false' });
+  v.box = h('label', { id: 'findBox', class: 'find-box', title: 'Find what was said in your sessions’ conversations (Ctrl+Shift+F)' }, iconEl('search'), v.input);
+  v.status = h('div', { class: 'find-status' });
+  v.out = h('div', { class: 'find-results' });
+  v.pop = h('div', { class: 'find-pop', role: 'dialog', 'aria-label': 'Places found', hidden: true }, v.status, v.out);
+  document.body.append(v.pop);
+  v.input.addEventListener('input', () => { clearTimeout(v.timer); v.timer = setTimeout(runFind, 250); });
+  // What was found last comes back with the box, until something else is typed.
+  v.input.addEventListener('focus', showFindPop);
+  v.input.addEventListener('keydown', (e) => {
+    // Enter searches again now: the conversations have moved on since.
+    if (e.key === 'Enter') { clearTimeout(v.timer); runFind(); }
+    else if (e.key === 'Escape') { if (!v.pop.hidden) e.stopPropagation(); v.pop.hidden = true; }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); v.out.querySelector('.find-row')?.focus(); }
+  });
+  // Up and down through the places found, and back up into the box.
+  v.pop.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.stopPropagation(); v.input.focus(); v.pop.hidden = true; return; }   // focus first: the box shows the list as it's focused
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    const rows = [...v.out.querySelectorAll('.find-row')];
+    const at = rows.indexOf(document.activeElement) + (e.key === 'ArrowDown' ? 1 : -1);
+    if (at < 0) v.input.focus(); else rows[Math.min(at, rows.length - 1)]?.focus();
+  });
+  document.addEventListener('pointerdown', (e) => { if (!v.pop.hidden && !v.pop.contains(e.target) && !v.box.contains(e.target)) v.pop.hidden = true; }, true);
+  window.addEventListener('resize', placeFindPop);
+  placeFindBox();
+}
+
+/** The box sits before the version, in whichever bar the layout has that in (see applyNavLayout). */
+function placeFindBox() {
+  if (findView.box) ($('#remoteBadge') ?? $('#appVersion')).before(findView.box);
+}
+
+/** The places found drop down from the box, once there's something typed to find. */
+function showFindPop() {
+  const v = findView;
+  v.pop.hidden = v.q.length < 2;
+  placeFindPop();
+}
+
+function placeFindPop() {
+  const v = findView;
+  if (!v.pop || v.pop.hidden) return;
+  const r = v.box.getBoundingClientRect();
+  const width = Math.min(560, window.innerWidth - 16);
+  v.pop.style.width = width + 'px';
+  v.pop.style.top = r.bottom + 4 + 'px';
+  v.pop.style.left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8)) + 'px';
+  v.pop.style.maxHeight = Math.max(160, window.innerHeight - r.bottom - 24) + 'px';
+}
+
+/** Ctrl+Shift+F: the box, ready to type in. */
+function openFind() {
+  findView.input.focus();
+  findView.input.select();
+}
+
+/** The sessions whose conversations are read, the one you're on first; not those of hidden projects. */
+const findSessions = () => state.sessions.filter((s) => readsReplies(s) && isVisible(s))
+  .sort((a, b) => (b.id === state.currentId) - (a.id === state.currentId));
+
+function runFind() {
+  const v = findView;
+  const q = v.input.value.trim();
+  const run = ++v.run;
+  const sessions = q.length >= 2 ? findSessions() : [];
+  Object.assign(v, { q, asked: sessions.length, pending: sessions.length, results: [] });
+  drawFind();
+  showFindPop();
+  let next = 0;
+  const worker = async () => {
+    while (next < sessions.length && run === v.run) {
+      const order = next++;
+      const s = sessions[order];
+      let r = null;
+      try { r = await request('conversation.find', { id: s.id, text: q }); } catch { /* it went away, or its server's LlamaTree can't search yet */ }
+      if (run !== v.run) return;
+      if (r?.found && r.matches.length) v.results.push({ id: s.id, order, title: r.title, matches: r.matches, total: r.total });
+      v.pending--;
+      drawFind();
+    }
+  };
+  for (let i = 0; i < FIND_AT_ONCE; i++) worker();
+}
+
+function drawFind() {
+  const v = findView;
+  const groups = v.results.filter((r) => state.byId.has(r.id)).sort((a, b) => a.order - b.order);
+  const places = groups.reduce((n, r) => n + r.total, 0);
+  v.status.textContent = !v.asked ? 'No session here has a conversation LlamaTree reads.'
+    : v.pending ? `Searching… ${v.asked - v.pending} of ${plural(v.asked, 'session')}${places ? `, ${plural(places, 'place')} so far` : ''}`
+    : places ? `${plural(places, 'place')} in ${plural(groups.length, 'session')}`
+    : `Nothing found in ${plural(v.asked, 'session')}.`;
+  const q = v.q.toLowerCase();
+  // Under the session's name, where it is: its project and the conversation it's in (Project / Conversation title).
+  const tagOf = (r) => [projectOf(state.byId.get(r.id))?.name, r.title].filter(Boolean).join(' / ');
+  v.out.replaceChildren(...groups.map((r) => h('section', { class: 'find-group' },
+    h('div', { class: 'find-session' }, h('span', { class: 'find-name' }, state.byId.get(r.id).name),
+      h('span', { class: 'find-count' }, r.total > r.matches.length ? `the first ${r.matches.length} of ${r.total}` : String(r.total))),
+    tagOf(r) && h('div', { class: 'find-tag', title: tagOf(r) }, tagOf(r)),
+    r.matches.map((m) => h('button', { class: 'find-row', title: 'Open the conversation here', onclick: () => openFound(r.id, m.index) },
+      h('span', { class: 'conv-who' }, `${m.prompt ? 'You' : 'Answer'}${m.time ? ' · ' + relTime(m.time) : ''}: `), ...markedText(m.snippet, q))))));
+}
+
+/** Opens the session's Conversation tab at the turn found: a stopped session's too, read as it was saved. */
+async function openFound(id, index) {
+  const s = state.byId.get(id);
+  findView.pop.hidden = true;
+  if (!s) return;
+  if (!s.convFull) await loadConversation(s, true);
+  openConversation(s, index);
+}
+
 // ---- copying a reply
 
 /** Whether the session runs an agent whose conversation the app reads, so its replies can be copied. */
@@ -12613,6 +12773,7 @@ function showAccentDialog() {
 
 $('#btnUpdate').addEventListener('click', showUpdateDialog);
 $('#btnTheme').innerHTML = icon('theme');
+buildFind();
 // The plugins folder is read again each time, so a plugin added since is on the menu.
 $('#btnTheme').addEventListener('click', async (e) => { const r = e.currentTarget.getBoundingClientRect(); await Promise.all([loadPlugins(), loadThemes()]); themeMenu(r.right - 260, r.bottom + 2); });
 request('app.version').then((v) => {
@@ -14814,6 +14975,7 @@ function applyNavLayout(render = true) {
     row.prepend($('#btnGrid'));
     row.append($('#appVersion'), $('#btnTheme'));
   }
+  placeFindBox();
   $('#navBar').style.width = state.navWidth + 'px';
   if (render) applyProjectFilter();   // redraws both bars, and the empty grid's hint says where the projects are
 }

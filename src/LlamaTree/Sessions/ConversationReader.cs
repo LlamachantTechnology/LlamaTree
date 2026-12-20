@@ -288,7 +288,7 @@ internal static partial class ConversationReader
     }
 
     /// <summary>A line of Claude Code's transcript.</summary>
-    private static void ClaudeLine(JsonElement e, List<ConversationTurn> turns)
+    internal static void ClaudeLine(JsonElement e, List<ConversationTurn> turns)
     {
         if (Bool(e, "isSidechain")) return;
         switch (Str(e, "type"))

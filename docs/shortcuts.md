@@ -47,6 +47,7 @@ The keys and clicks that get you around LlamaTree. On macOS, <kbd>⌘</kbd> does
 
 | Action | Shortcut |
 |---|---|
+| Find in your sessions' conversations | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> |
 | Toggle the side panel | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> (with nothing in it, opens its options) |
 | Preview a file's diff | Click it (italic tab, reused); double-click to keep it open |
 | Terminal ↔ diff tabs | <kbd>Ctrl</kbd>+<kbd>PgUp</kbd> / <kbd>Ctrl</kbd>+<kbd>PgDn</kbd>, click the Terminal tab, or <kbd>Shift</kbd>+<kbd>Esc</kbd> from a diff |

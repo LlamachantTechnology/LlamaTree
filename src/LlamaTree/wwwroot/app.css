@@ -1331,6 +1331,37 @@ img.plugin-ic { width: 16px; height: 16px; flex: none; object-fit: contain; }
 :root[data-theme="light"] .conv-agent.colored { --agent: var(--agent-light); }
 .conv-meta { color: var(--text-dim); font-size: 11px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conv-prompt { color: var(--text-faint); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-said { color: var(--text-dim); }
+.conv-said .conv-who { color: var(--text-faint); }
+.conv-said mark, .find-row mark { background: color-mix(in srgb, var(--attention) 30%, transparent); color: var(--text); border-radius: 2px; }
+/* Find: a box in the top bar, before the version, and the places found dropping down from it. */
+.find-box {
+  margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 5px; width: 230px; height: 22px; padding: 0 8px; box-sizing: border-box;
+  border: 1px solid var(--border); border-radius: 11px; background: var(--chrome-2); color: var(--text-faint); cursor: text;
+}
+.find-box:focus-within { border-color: var(--focus); color: var(--text-dim); }
+.find-box svg.ic { width: 12px; height: 12px; flex: none; }
+.find-box input { flex: 1; min-width: 0; padding: 0; border: 0; outline: none; background: none; color: var(--text); font: inherit; font-size: 12px; }
+.find-box + .app-version, .find-box + .remote-badge { margin-left: 8px; }
+#docTools .find-box { margin: 0 6px; }
+.find-pop {
+  position: fixed; z-index: 200; display: flex; flex-direction: column; box-sizing: border-box;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+}
+.find-pop[hidden] { display: none; }
+.find-status { padding: 6px 10px; color: var(--text-dim); font-size: 11px; }
+.find-results { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 8px; }
+.find-session { display: flex; gap: 8px; align-items: baseline; padding: 8px 10px 2px; font-weight: 600; }
+.find-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.find-count { font-weight: 400; font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+.find-tag { padding: 0 10px 3px; font-size: 11px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.find-row {
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; width: 100%; text-align: left;
+  background: none; border: 0; border-left: 2px solid transparent; color: var(--text-dim); font: inherit; padding: 4px 10px 4px 16px; cursor: pointer;
+}
+.find-row:hover, .find-row:focus-visible { background: var(--hover); border-left-color: var(--focus); outline: none; }
+.find-row .conv-who { color: var(--text-faint); }
+.conv-empty.conv-searching { padding: 8px 10px; text-align: left; font-size: 11px; }
 .conv-empty { padding: 16px; color: var(--text-dim); }
 
 /* ---------------------------------------------------------------- undo changes */

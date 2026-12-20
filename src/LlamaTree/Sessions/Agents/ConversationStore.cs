@@ -58,6 +58,12 @@ internal interface IConversationStore
     /// nothing has been said in it yet.
     /// </summary>
     ContextUsage? Context(TerminalSession session) => null;
+
+    /// <summary>
+    /// Where <paramref name="text"/> is first said in the saved <paramref name="conversation"/> (in a prompt or an
+    /// answer), or null when it isn't said, or the agent's conversations can't be searched.
+    /// </summary>
+    ContentMatch? Search(ConversationInfo conversation, string text, CancellationToken stop) => null;
 }
 
 /// <summary>How a running session's conversation is found: the part that differs between agents that otherwise store alike.</summary>
@@ -123,6 +129,12 @@ internal abstract class ConversationStore(ILiveConversation live) : IConversatio
 
     /// <summary>Reads the conversation <paramref name="id"/>, or null while the agent hasn't written it.</summary>
     protected abstract Conversation? Read(string id, string directory);
+
+    /// <summary>The file the conversation <paramref name="id"/> is kept in, to search; null when it has none.</summary>
+    protected abstract TranscriptSource? Transcript(string id, string? directory);
+
+    public ContentMatch? Search(ConversationInfo conversation, string text, CancellationToken stop) =>
+        Transcript(conversation.SessionId, conversation.Cwd) is { } source ? ConversationSearch.InFile(conversation, source, text, stop) : null;
 
     public virtual string? ResumeTarget(string id) => id;
     public virtual bool FolderHasConversation(string directory) => true;
