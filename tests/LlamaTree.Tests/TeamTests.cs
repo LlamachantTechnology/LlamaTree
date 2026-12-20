@@ -267,6 +267,30 @@ public class TeamTests
     }
 
     [Fact]
+    public void What_the_designer_sends_is_tidied_its_ids_renumbered_and_its_parts_and_repeats_kept_in_step()
+    {
+        // As the page's designer sends a new workflow: no id, a participant and a step added (ids of its own making),
+        // a part in a worktree, and a repeat over the last two steps.
+        var w = Workflow.Read(Json("""
+            {"id":"","name":" Docs pass ","about":"","roles":[{"id":"lead","title":"Lead developer","does":"leads the work","lead":true},{"id":"r1","title":"Code reviewer","does":"reviews the changes","agent":"other"},{"id":"r4","title":"Editor","does":"","agent":"other"}],
+             "steps":[{"id":"s1","name":"Write","kind":"work","parts":[{"role":"lead","access":"write","changes":true,"do":"Make the change."}]},
+                      {"id":"s2","name":"Review","kind":"work","parts":[{"role":"r1","access":"read","changes":true,"verdict":true,"do":"Review it."}]},
+                      {"id":"s9","name":"Step 3","kind":"work","parts":[{"role":"r4","access":"apart","changes":true,"do":"Tidy the docs.","verdict":true}]}],
+             "loops":[{"from":"s9","to":"s2","max":99}],"minutes":45,"builtIn":true}
+            """));
+
+        Assert.Equal(("Docs pass", null, false), (w.Name, w.About, w.BuiltIn));   // never one of LlamaTree's own
+        Assert.Equal(["lead", "r1", "r2"], w.Roles.Select(r => r.Id));
+        Assert.Null(w.Roles[2].Does);
+        Assert.Equal(["s1", "s2", "s3"], w.Steps.Select(s => s.Id));
+        Assert.Equal("r2", w.Steps[2].Parts.Single().Role);
+        Assert.False(w.Steps[2].Parts.Single().Verdict);   // only a part that reads gives a verdict
+        Assert.Equal(("s2", "s3", Workflow.MaxPasses), (w.Loops.Single().From, w.Loops.Single().To, w.Loops.Single().Max));   // the right way round, within the limit
+        Assert.Contains("2. Review: Code reviewer", w.Outline(r => r.Title));
+        Assert.Contains("Steps 2 to 3 repeat", w.Outline(r => r.Title));
+    }
+
+    [Fact]
     public void A_team_takes_the_ais_its_workflow_names_and_another_installed_one_where_it_leaves_that_open()
     {
         // "Another AI" is one that's installed, isn't the lead's, and isn't taken yet; two of one are numbered.

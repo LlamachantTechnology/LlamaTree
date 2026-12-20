@@ -2,7 +2,7 @@
 
 An agent can start sessions of its own: another agent like itself, working in parallel on a separate piece of the job. It hands over the task, waits for the result, and closes the helper when it's done, while you watch every helper in its own tile.
 
-To pick the AIs yourself, each with a role (one writes, another reviews), open the session with [collaborators](teams.md) instead.
+To have other AIs take set roles (one writes, another reviews), give the session a [workflow](teams.md) instead.
 
 ## What it looks like
 
