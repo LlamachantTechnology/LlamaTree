@@ -525,10 +525,53 @@ internal sealed class TeamRunner
         while (true)
         {
             var next = store.Update(lead, t => t.Question?.State == TeamStep.Running ? Legs : Advance(t));
-            if (next != Look) return next == Legs;
+            if (next != Look)
+            {
+                if (next == Rest) CloseWhenDone(lead);
+                return next == Legs;
+            }
             var now = await changes.SnapshotAsync(folder);
             store.Update(lead, t => (t.Looked, t.LookedAt) = (now, t.At));
         }
+    }
+
+    /// <summary>
+    /// Closes the collaborators' sessions of a workflow that is complete and asks for that. Their answers are already
+    /// the team's, their conversations are kept, and a worktree one worked in stays; a new task starts them afresh.
+    /// </summary>
+    private void CloseWhenDone(string lead)
+    {
+        var open = store.Read(lead, t => t.Phase == Team.Finished && t.Workflow.CloseWhenDone
+            ? t.Collaborators.Where(m => m.Session != null).Select(m => (m.Id, m.Name, Session: m.Session!)).ToList()
+            : null);
+        if (open is not { Count: > 0 }) return;
+        var closed = new List<string>();
+        var kept = new List<string>();
+        string? why = null;
+        foreach (var m in open)
+        {
+            if (control.Children(lead).All(c => c.Session.Id != m.Session)) { closed.Add(m.Id); continue; }   // gone already
+            try
+            {
+                // A borrowed session isn't removed: it's stopped and given back, and is no longer the team's either way.
+                control.Close(lead, m.Session);
+                closed.Add(m.Id);
+            }
+            catch (ControlException ex)
+            {
+                kept.Add(m.Name);
+                why ??= ex.Message;
+            }
+        }
+        store.Update(lead, t =>
+        {
+            foreach (var id in closed)
+                if (t.Member(id) is { } m) m.Session = null;
+            var note = kept.Count == 0
+                ? "The collaborators' sessions were closed, as this workflow says. Their conversations are kept, and so is any worktree one worked in."
+                : $"This workflow closes its collaborators' sessions when it's done, but {string.Join(" and ", kept)} couldn't be closed: {why}";
+            if (!t.Notes.Contains(note)) t.Notes.Add(note);
+        });
     }
 
     /// <summary>Tells a lead that wasn't waiting that its collaborators have stopped, unless it reads the results by itself first.</summary>

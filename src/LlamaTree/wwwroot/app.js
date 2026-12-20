@@ -5766,6 +5766,9 @@ function openWorkflowDesigner(from, opts = {}) {
   minutes.addEventListener('input', () => { w.minutes = Math.max(1, Math.min(limits.minutes, Number(minutes.value) || 45)); });
   name.addEventListener('input', () => { w.name = name.value; });
   about.addEventListener('input', () => { w.about = about.value; });
+  const closeWhenDone = h('input', { type: 'checkbox' });
+  closeWhenDone.checked = !!w.closeWhenDone;
+  closeWhenDone.addEventListener('change', () => { w.closeWhenDone = closeWhenDone.checked; });
   const stage = h('div', { class: 'wf-stage' });
   const side = h('div', { class: 'wf-side' });
   const error = h('div', { class: 'form-error', hidden: true });
@@ -5968,7 +5971,8 @@ function openWorkflowDesigner(from, opts = {}) {
       h('div', { class: 'modal-title' }, from && !copyOf && !opts.draft ? 'Change the workflow' : 'Design a workflow'),
       opts.draft && h('div', { class: 'help' }, `Drafted by “${opts.session?.name ?? 'a session'}”. Look it over, change what you like, and save it to add it to the list.`),
       copyOf && h('div', { class: 'help' }, `“${from.name}” comes with LlamaTree and stays as it is: what you save here is a copy of your own.`),
-      h('div', { class: 'wf-head-fields' }, name, about, h('label', { class: 'wf-minutes' }, 'Minutes a step', minutes))),
+      h('div', { class: 'wf-head-fields' }, name, about, h('label', { class: 'wf-minutes' }, 'Minutes a step', minutes)),
+      h('label', { class: 'wf-close', title: 'Their answers are already with the lead, their conversations are kept, and a worktree one worked in stays. Left off, the sessions stay open for the next task.' }, closeWhenDone, 'Close the collaborators’ sessions when the workflow finishes')),
     h('div', { class: 'wf-body' }, stage, side),
     h('div', { class: 'wf-foot' },
       error,

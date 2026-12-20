@@ -712,7 +712,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                         "required": ["from", "to", "max"]
                       }
                     },
-                    "minutes": { "type": "integer", "description": "How long one participant may take over one step. Default 45." }
+                    "minutes": { "type": "integer", "description": "How long one participant may take over one step. Default 45." },
+                    "closeWhenDone": { "type": "boolean", "description": "True to close the collaborators' sessions once the last step is done. Default false: they stay open." }
                   },
                   "required": ["name", "roles", "steps"]
                 }

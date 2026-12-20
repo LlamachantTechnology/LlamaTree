@@ -93,6 +93,8 @@ internal sealed class Workflow
     public List<WorkflowLoop> Loops { get; set; } = [];
     /// <summary>How long one participant may take over one step, in minutes.</summary>
     public int Minutes { get; set; } = 45;
+    /// <summary>The collaborators' sessions are closed once the last step is done (their conversations and worktrees are kept).</summary>
+    public bool CloseWhenDone { get; set; }
     /// <summary>One that comes with LlamaTree: it can be copied, not changed.</summary>
     public bool BuiltIn { get; set; }
 

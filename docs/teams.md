@@ -89,6 +89,7 @@ Collaborators are sessions started by the lead, so Permissions › **Agents** ap
 - A workflow's participants are set when it starts. To change who takes part, change the workflow (or a copy) and start it again.
 - One step runs at a time for a team; things happen at the same time within a step.
 - A step can't be skipped by which files changed (only by whether any did), and repeats can't be nested.
+- The collaborators' sessions stay open when a workflow finishes, ready for the next task. To have them closed instead, tick *Close the collaborators' sessions when the workflow finishes* in the designer: their conversations are kept, a worktree one worked in stays, and a new task starts them afresh. A session that isn't allowed to close the sessions it started (see Permissions) leaves them open and says so.
 - A participant may take up to 45 minutes over one step before it counts as failed, or the time the workflow sets (*Minutes a step*, at the top of the designer).
 - The lead's AI gives the task and hands in its parts by calling LlamaTree's tools (`team_run`, `team_wait`, `team_ask`, `team_retry`, `team_status`), which every agent session gets from LlamaTree's built-in server. If it ignores its team, remind it: "hand this to the team".
 - A session started before LlamaTree was updated to a version with workflows doesn't have those tools until it's restarted.

@@ -2043,6 +2043,7 @@ svg.sparkline circle { fill: var(--accent); }
 .wf-head-fields { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 2.2fr) max-content; gap: 8px; }
 .wf-minutes { display: flex; align-items: center; gap: 6px; color: var(--text-dim); font-size: 12px; white-space: nowrap; }
 .wf-minutes input { width: 64px; }
+.wf-close { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--text-dim); font-size: 12px; }
 .wf-head-fields input, .wf-side input:not([type=checkbox]), .wf-side select { height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel-2); color: var(--text); font: inherit; outline: none; min-width: 0; }
 .wf-head-fields input:focus, .wf-side input:focus { border-color: var(--focus); }
 .wf-name { font-weight: 600; }

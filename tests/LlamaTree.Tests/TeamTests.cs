@@ -417,6 +417,38 @@ public class TeamTests
     }
 
     [Fact]
+    public async Task A_workflow_that_says_so_closes_its_collaborators_when_it_finishes_and_starts_them_afresh_for_the_next_task()
+    {
+        var flow = Flow(Step("Review", Part("a"), Part("b")), Step("Report", Part("lead")));
+        flow.CloseWhenDone = true;
+        await Make(flow);
+
+        await runner.RunAsync("lead", "Add a retry", null);
+        Assert.Contains("Your own part now", await Finish());
+        Assert.Equal(3, host.Sessions().Count);   // still there while a step is to come
+
+        var text = await runner.RunAsync("lead", null, "All reported.");
+        Assert.Contains("The workflow is complete", text);
+        Assert.Contains("sessions were closed", text);
+        Assert.Equal("lead", Assert.Single(host.Sessions()).Id);
+        Assert.All(runner.Store.All().Single().Collaborators, m => Assert.Null(m.Session));
+
+        await runner.RunAsync("lead", "Another task", null);
+        await Finish();
+        Assert.Equal(4, host.Started.Count);
+    }
+
+    [Fact]
+    public async Task Collaborators_stay_open_when_the_workflow_finishes_unless_it_says_otherwise()
+    {
+        await Make(Flow(Step("Review", Part("a")), Step("Report", Part("lead"))));
+        await runner.RunAsync("lead", "Add a retry", null);
+        await Finish();
+        Assert.Contains("The workflow is complete", await runner.RunAsync("lead", null, "All reported."));
+        Assert.Equal(2, host.Sessions().Count);
+    }
+
+    [Fact]
     public async Task A_repeat_goes_round_while_findings_remain_and_no_more_often_than_it_allows()
     {
         var flow = Flow(
