@@ -74,13 +74,20 @@ internal sealed partial class TerminalSession : IDisposable
 
     /// <summary>
     /// A prompt to send once, after the conversation the session reopens: set when another session's agent resumed a
-    /// conversation in a new session (start_session with a conversation). Unlike <see cref="FirstPromptOnce"/> it
+    /// conversation in a new session (start_session with a conversation), or a team handed a stopped collaborator its
+    /// next step, or briefed a lead in a conversation picked to carry on. Unlike <see cref="FirstPromptOnce"/> it
     /// doesn't start a new conversation; it's typed like <see cref="PromptToType"/>.
     /// </summary>
     public string? ResumePrompt { get; set; }
 
     /// <summary>A first prompt that couldn't go on the command line: typed into the terminal once Claude has connected to the app.</summary>
     public string? PromptToType { get; set; }
+
+    /// <summary>
+    /// Whether <see cref="PromptToType"/> is sent as well as typed: a team's hand-offs are (nobody is there to press
+    /// Enter in a collaborator's session), while a panel's prompt waits for the person. Cleared once it's typed.
+    /// </summary>
+    public bool SendPromptOnce { get; set; }
 
     /// <summary>When the current process started (UTC): a Codex conversation started after it is this session's (see <see cref="CodexConversations.Live"/>).</summary>
     public DateTime StartedUtc { get; private set; }
@@ -131,6 +138,7 @@ internal sealed partial class TerminalSession : IDisposable
             FirstPromptOnce = null;
             PromptToType = onCommandLine ? null : firstPrompt ?? ResumePrompt;
             ResumePrompt = null;
+            if (PromptToType == null) SendPromptOnce = false;   // on the command line: sent as it starts
             StartedUtc = DateTime.UtcNow;
             p.Start(command, Info.Directory, env, cols, rows, Info.Within);
         }

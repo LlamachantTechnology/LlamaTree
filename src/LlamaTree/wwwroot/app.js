@@ -284,6 +284,9 @@ host.addEventListener('message', (e) => {
       p.reject(Object.assign(new Error(m.error), { code: m.code }));
       break;
     }
+    case 'teams': onTeams(m.teams || []); break;
+    case 'workflows': onWorkflows(m); break;
+    case 'workflow.draft': openWorkflowDesigner(m.workflow, { draft: true, session: state.byId.get(m.session) }); break;   // an agent's workflow_design
     case 'sessions': state.agents = m.agents || state.agents; state.suggestFallback = m.suggestFallback || state.suggestFallback; setServers(m.servers); syncSessions(m.sessions, m.projects || []); break;
     case 'servers': setServers(m.servers); break;
     case 'output': onOutput(m.id, m.data); break;
@@ -301,7 +304,7 @@ host.addEventListener('message', (e) => {
     case 'exited': onExited(m.id, m.code, m.lent); break;
     case 'git.status': onGitStatus(m); break;
     case 'panels': onPanels(m); break;
-    case 'typePrompt': typePrompt(m.id, m.text); break;
+    case 'typePrompt': if (m.send) controlPrompt(m.id, m.text); else typePrompt(m.id, m.text); break;   // send: a team's hand-off or briefing
     case 'newConversations': showNewConversations(m.ids); break;
     case 'relay': relayChanged(m.state); break;
     case 'relay.ask': askRelay(m.from, m.to); break;
@@ -312,7 +315,8 @@ host.addEventListener('message', (e) => {
     case 'agent.ready': { const s = state.byId.get(m.id); if (s) s.readyAt = performance.now(); break; }
     // What an agent that serves its own API (OpenCode) is doing, read from it by the host: as if it had said so in OSC 7501.
     case 'agent.state': { const s = state.byId.get(m.id); if (s?.running) reportState(s, m.state); break; }
-    // restart: a stopped session an agent starts again (start_session with the conversation it holds), as Enter in it would.
+    // restart: a stopped session an agent starts again (start_session with the conversation it holds), as Enter in it
+    // would; or a team's collaborator given its next step after it had stopped.
     // Not while a start of it is still on its way: the host's restart would stop the process that one started.
     case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); else if (s && m.restart && !s.running && !s.startPending) restartSession(s); break; }
     case 'control.prompt': controlPrompt(m.id, m.text); break;
@@ -348,6 +352,9 @@ function newViewId() { return 'v' + Date.now().toString(36) + Math.random().toSt
 
 const state = {
   sessions: [],              // ordered session objects
+  workflows: [],             // the workflows a session can run: LlamaTree's own (builtIn), then those designed here
+  workflowLimits: null,      // how long a workflow's names and texts may be, and how many steps and participants (the host's Workflow)
+  teams: new Map(),          // lead session id -> its team (its workflow, the place it has reached, its members), as the host tells it
   agents: [],                // the coding agents the host knows (AgentProfile.Describe): id, name, programs, choosesId, follows, …
   byId: new Map(),
   expandedId: null,          // the open session with the keyboard: one of paneIds, or null on the tiles
@@ -2699,6 +2706,7 @@ function renderTileHeader(s) {
     projectTag(s),
     relayTileMark(s),
     startedByMark(s),
+    teamMark(s),
     h('span', { class: 'tile-title', title: s.title }, s.title),
     contextChip(s),
     gs && h(gitTabOn('changes') ? 'button' : 'span', {
@@ -4304,6 +4312,7 @@ function sessionMenu(s, x, y, from = 'session') {
     gitTabOn('changes') && { label: 'Show Git changes', action: () => showGit(s.id) },
     { label: 'Show conversation', action: () => openConversation(s) },
     readsReplies(s) && { label: 'Copy last reply', action: () => copyLastReply(s) },
+    workflowItem(s),
     { label: 'Permissions…', action: () => openPermissions('session', s.id) },
     { label: `Project view: ${projectName(groupOf(s))}${projectName(groupOf(s)).endsWith('s') ? '’' : '’s'} worktrees side by side`, action: () => openProjectView(groupOf(s)) },
     '-',
@@ -5563,6 +5572,569 @@ function commandSuggestions(command, onPick = () => {}, remote = () => !!machine
   return h('button', { class: 'combo-btn', title: 'Suggested commands (Alt+Down)', tabindex: '-1', onclick: show }, iconEl('chevD'));
 }
 
+// ------------------------------------------------------------------ workflows and teams
+// A session can run a workflow with collaborators: picked in New Session, or started for a session that's already
+// there (its menu's Workflow). Workflows are LlamaTree's own and those designed here (the designer below); the host
+// keeps them (Teams/Workflow.cs) and keeps the place of each one that runs (Teams/TeamRunner.cs).
+
+/** The teams changed (one was made, a collaborator started or answered, a step ended): the tiles' marks follow. */
+function onTeams(teams) {
+  state.teams = new Map(teams.map((t) => [t.lead, t]));
+  for (const s of state.sessions) renderTileHeader(s);
+  document.dispatchEvent(new CustomEvent('teams'));
+}
+
+/** The workflows changed (one was saved or deleted): open pickers follow. */
+function onWorkflows(m) {
+  state.workflows = m.workflows || [];
+  state.workflowLimits = m.limits || state.workflowLimits;
+  document.dispatchEvent(new CustomEvent('workflows'));
+}
+
+/** The team a session belongs to: { team, member } for its lead or one of its collaborators, else null. */
+function teamOf(s) {
+  const led = state.teams.get(s.id);
+  if (led) return { team: led, member: led.members.find((m) => m.lead) };
+  const team = s.startedBy && state.teams.get(s.startedBy);
+  const member = team?.members.find((m) => m.session === s.id);
+  return member ? { team, member } : null;
+}
+
+/** Where a team's workflow stands, in a few words: "step 2 of 5: Review". */
+function teamPlace(team) {
+  const steps = team.workflow.steps;
+  const at = steps[team.at];
+  switch (team.phase) {
+    case 'idle': return 'waiting for a task';
+    case 'done': return 'all steps done';
+    case 'pause': return `step ${team.at + 1} of ${steps.length}: waiting for you to decide`;
+    case 'failed': return `step ${team.at + 1} of ${steps.length}: stopped, someone didn’t finish`;
+    default: return `step ${Math.min(team.at + 1, steps.length)} of ${steps.length}${at ? `: ${at.name}` : ''}`;
+  }
+}
+
+/** The tile's mark for a team: on the lead, the workflow and how many take part; on a collaborator, its role. */
+function teamMark(s) {
+  const t = teamOf(s);
+  if (!t) return null;
+  const others = t.team.members.filter((m) => !m.lead).map((m) => `${m.name} (${m.role})`).join(', ');
+  return t.member.lead
+    ? h('span', {
+      class: 'chip team-mark' + (t.team.phase === 'pause' ? ' asking' : ''),
+      title: `Runs the workflow “${t.team.workflow.name}”: ${teamPlace(t.team)}.\nCollaborators: ${others}.\nThe Team panel beside the terminal shows each one’s state and answer.`,
+    }, iconEl('agent'), `Team of ${t.team.members.length}`)
+    : h('span', { class: 'chip team-mark', title: `${t.member.name} is the ${t.member.role.toLowerCase()} in a team (workflow “${t.team.workflow.name}”). LlamaTree hands it its steps and takes its answers back to the lead.` }, t.member.role);
+}
+
+const WF_ACCESS = {
+  read: { label: 'Reads', help: 'Reads only: changes no files' },
+  write: { label: 'Writes', help: 'Changes files in the folder the team shares' },
+  apart: { label: 'Own worktree', help: 'Changes files in a Git worktree of its own, on a branch of its own' },
+};
+
+/**
+ * Which AI takes each role of a workflow led by leadCommand, as the host decides it when the workflow starts
+ * (Team.Build): a role left to "another AI" takes one that's installed, isn't the lead's and isn't taken yet.
+ * Returns Map role id -> { name, missing } (missing: the AI the workflow names isn't installed here).
+ */
+function workflowCast(w, leadCommand, installed) {
+  const lead = agentOf(leadCommand);
+  const available = state.agents.filter((a) => !installed || installed.includes(a.id));
+  const taken = new Set([lead?.id]);
+  for (const r of w.roles) if (!r.lead && r.agent && r.agent !== 'other' && agentOf(r.agent)) taken.add(agentOf(r.agent).id);
+  const picks = new Map();
+  for (const r of w.roles) {
+    let agent = lead;
+    let missing = false;
+    if (!r.lead && r.agent === 'other') {
+      const pick = available.find((a) => !taken.has(a.id)) ?? available.find((a) => a.id !== lead?.id);
+      if (pick) { agent = pick; taken.add(pick.id); }
+    } else if (!r.lead && r.agent) {
+      agent = agentOf(r.agent);
+      missing = !!agent && !!installed && !installed.includes(agent.id);
+    }
+    picks.set(r.id, { base: agent?.name ?? (r.lead ? (leadCommand || 'AI').split(' ')[0] : r.agent), missing, lead: !!r.lead });
+  }
+  // Named after their agents, numbered when there are two of one, the lead first.
+  const seen = new Map();
+  for (const r of [...w.roles].sort((a, b) => (b.lead ? 1 : 0) - (a.lead ? 1 : 0))) {
+    const p = picks.get(r.id);
+    const n = (seen.get(p.base) ?? 0) + 1;
+    seen.set(p.base, n);
+    p.name = n === 1 ? p.base : `${p.base} ${n}`;
+  }
+  return picks;
+}
+
+/**
+ * A workflow as a timeline: a lane for each participant, time running left to right, a column for each step. Blocks in
+ * one column happen at the same time; a column waits for the one before it. A filled block changes files, an outlined
+ * one only reads, a hatched one works in a worktree of its own; a band across the lanes is a pause for the person;
+ * a bracket under the columns is a repeat.
+ * opts: cast (Map from workflowCast, for the AIs' names), at + phase (a running team's place), and for the designer
+ * select { kind, id, role } with onSelect(sel), and onAddStep / onAddRole.
+ */
+function workflowTimeline(w, opts = {}) {
+  const steps = w.steps || [];
+  const roles = w.roles || [];
+  const sel = opts.select;
+  const pick = (s) => (opts.onSelect ? () => opts.onSelect(s) : undefined);
+  const is = (kind, id, role) => !!sel && sel.kind === kind && sel.id === id && (kind !== 'part' || sel.role === role);
+  const grid = h('div', {
+    class: 'wf-grid' + (opts.onSelect ? ' editable' : ''),
+    style: `grid-template-columns: minmax(96px, max-content) repeat(${steps.length}, minmax(${opts.onSelect ? 92 : 64}px, 1fr))${opts.onAddStep ? ' max-content' : ''};`,
+  });
+  const loopOf = (i) => (w.loops || []).find((l) => steps.findIndex((s) => s.id === l.from) <= i && i <= steps.findIndex((s) => s.id === l.to));
+  const stateOf = (i) => (opts.at === undefined || opts.phase === 'idle' ? '' : opts.phase === 'done' || i < opts.at ? ' past' : i === opts.at ? ' now' : '');
+
+  // The header: time's arrow, then each step's name.
+  grid.append(h('div', { class: 'wf-corner' }, 'time', h('span', { class: 'wf-arrow' }, '→')));
+  steps.forEach((s, i) => grid.append(h('button', {
+    class: 'wf-step' + (is('step', s.id) ? ' selected' : '') + stateOf(i), type: 'button', disabled: !opts.onSelect, onclick: pick({ kind: 'step', id: s.id }),
+    title: [`Step ${i + 1}: ${s.name}`, s.skipIf === 'clean' ? 'Skipped when the last review found nothing' : s.skipIf === 'unchanged' ? 'Skipped when no file has changed' : null,
+      s.kind !== 'pause' && (s.parts || []).length > 1 ? 'Its parts happen at the same time' : null].filter(Boolean).join('\n'),
+  }, h('span', { class: 'wf-step-n' }, String(i + 1)), h('span', { class: 'wf-step-name' }, s.name), s.skipIf && h('span', { class: 'wf-skip', title: 'May be skipped' }, 'if needed'))));
+  if (opts.onAddStep) grid.append(h('button', { class: 'wf-add', type: 'button', title: 'Add a step after the last', onclick: opts.onAddStep, style: `grid-row: 1 / span ${roles.length + 1};` }, iconEl('plus'), 'Step'));
+
+  // A lane for each participant.
+  roles.forEach((r, row) => {
+    const cast = opts.cast?.get(r.id);
+    grid.append(h('button', {
+      class: 'wf-lane' + (is('role', r.id) ? ' selected' : '') + (cast?.missing ? ' missing' : ''), type: 'button', disabled: !opts.onSelect, onclick: pick({ kind: 'role', id: r.id }),
+      title: [r.title, r.does, cast?.missing ? `${cast.base} isn’t installed on this computer` : null].filter(Boolean).join('\n'),
+    }, h('span', { class: 'wf-who' }, cast?.name ?? (r.lead ? 'This session' : r.agent === 'other' ? 'Another AI' : r.agent ? (agentOf(r.agent)?.name ?? r.agent) : 'Same AI'), r.lead && h('span', { class: 'team-tag' }, 'Lead')),
+      h('span', { class: 'wf-role' }, r.title)));
+    steps.forEach((s, i) => {
+      if (s.kind === 'pause') {
+        // One band across every lane: nothing moves until the person has decided.
+        if (row === 0) grid.append(h('button', {
+          class: 'wf-pause' + (is('step', s.id) ? ' selected' : '') + stateOf(i), type: 'button', disabled: !opts.onSelect, onclick: pick({ kind: 'step', id: s.id }),
+          style: `grid-row: 2 / span ${roles.length}; grid-column: ${i + 2};`, title: `A pause: the workflow waits for you.\n${s.ask || ''}`,
+        }, h('span', {}, 'You decide')));
+        return;
+      }
+      const part = (s.parts || []).find((p) => p.role === r.id);
+      const access = WF_ACCESS[part?.access] ?? WF_ACCESS.read;
+      grid.append(h('button', {
+        class: 'wf-cell' + (part ? ` on ${part.access}` : '') + (is('part', s.id, r.id) ? ' selected' : '') + stateOf(i), type: 'button', disabled: !opts.onSelect,
+        onclick: pick({ kind: 'part', id: s.id, role: r.id }),
+        style: `grid-row: ${row + 2}; grid-column: ${i + 2};`,
+        title: part ? `${s.name}: ${access.help}${part.verdict ? ', and ends with a verdict (clean, or findings)' : ''}.\n\n${part.do}` : opts.onSelect ? `Give ${r.title} a part in “${s.name}”` : null,
+      }, part && h('span', { class: 'wf-block' }, part.verdict ? 'Reviews' : access.label)));
+    });
+  });
+
+  // Repeats, as brackets under the columns they cover.
+  const loops = (w.loops || []).map((l) => ({ l, from: steps.findIndex((s) => s.id === l.from), to: steps.findIndex((s) => s.id === l.to) })).filter((x) => x.from >= 0 && x.to >= x.from);
+  if (loops.length || opts.onSelect) grid.append(h('div', { class: 'wf-corner wf-loop-label' }, loops.length ? 'repeats' : ''));
+  for (const { l, from, to } of loops) grid.append(h('button', {
+    class: 'wf-loop' + (is('loop', l.from) ? ' selected' : ''), type: 'button', disabled: !opts.onSelect, onclick: pick({ kind: 'loop', id: l.from }),
+    style: `grid-column: ${from + 2} / ${to + 3}; grid-row: ${roles.length + 2};`,
+    title: `Steps ${from + 1} to ${to + 1} repeat until the reviewers find nothing more, at most ${l.max === 1 ? 'once' : `${l.max} times`}. If the review before them was already clean, they’re skipped.`,
+  }, `↺ until clean · at most ${l.max}×`));
+
+  const legend = h('div', { class: 'wf-legend' },
+    h('span', {}, h('i', { class: 'wf-key write' }), 'changes files'),
+    h('span', {}, h('i', { class: 'wf-key read' }), 'reads only (a review ends in a verdict)'),
+    h('span', {}, h('i', { class: 'wf-key apart' }), 'own worktree'),
+    steps.some((s) => s.kind === 'pause') && h('span', {}, h('i', { class: 'wf-key pause' }), 'waits for you'),
+    h('span', { class: 'wf-legend-note' }, 'Blocks in one column happen at the same time.'));
+  const add = opts.onAddRole && h('button', { class: 'btn wf-add-role', type: 'button', onclick: opts.onAddRole }, iconEl('plus'), 'Add collaborator');
+  return h('div', { class: 'wf-timeline' }, h('div', { class: 'wf-scroll' }, grid), add, legend);
+}
+
+/**
+ * The Workflow choice in New Session and Start workflow: a drop-down of the workflows (None first, where allowed),
+ * the picked one as a timeline with the AIs it would run for this lead, and the way into the designer.
+ * leadCommand(): the session's command, whose AI leads; blocked(): why this session can't run a workflow, or null.
+ */
+function workflowPicker(leadCommand, blocked, { none = true, value = '' } = {}) {
+  const NEW = '\u0000new';
+  let installed = null;   // agent ids found on this computer, once the host has looked
+  let chosen = value;
+  const select = h('select', {});
+  const why = h('div', { class: 'help' });
+  const view = h('div', { class: 'wf-preview' });
+  const edit = h('button', { class: 'btn', type: 'button' }, 'Edit…');
+  const tools = h('div', { class: 'inline wf-tools' }, edit);
+  const current = () => state.workflows.find((w) => w.id === chosen) ?? null;
+
+  const options = () => {
+    const own = state.workflows.filter((w) => !w.builtIn);
+    select.replaceChildren(...[
+      none && h('option', { value: '' }, 'None: one AI'),
+      h('optgroup', { label: 'With LlamaTree' }, state.workflows.filter((w) => w.builtIn).map((w) => h('option', { value: w.id }, w.name))),
+      own.length && h('optgroup', { label: 'Yours' }, own.map((w) => h('option', { value: w.id }, w.name))),
+      h('option', { value: NEW }, 'Design a new workflow…'),
+    ].filter(Boolean));
+    if (chosen && !current()) chosen = none ? '' : state.workflows[0]?.id ?? '';
+    select.value = chosen;
+  };
+
+  const refresh = () => {
+    const stop = blocked();
+    const w = current();
+    select.disabled = !!stop && !w;
+    why.classList.toggle('form-error', !!stop && !!w);
+    edit.hidden = !w;
+    edit.textContent = w?.builtIn ? 'Change a copy…' : 'Edit…';
+    if (!w) {
+      why.textContent = stop ?? 'A workflow adds collaborators: other AIs that review, test or work alongside this one, step by step. LlamaTree starts them, hands the work between them, and brings the results back to this session.';
+      view.replaceChildren();
+      return;
+    }
+    const cast = workflowCast(w, leadCommand(), installed);
+    const gone = [...new Set([...cast.values()].filter((c) => c.missing).map((c) => c.base))];
+    why.textContent = stop ?? ([w.about, gone.length ? `${gone.join(' and ')} ${gone.length === 1 ? 'isn’t' : 'aren’t'} installed on this computer, so this workflow can’t start here as it is.` : null,
+      relay.paused ? 'Agents are paused in Permissions: collaborators won’t start until you resume them.' : null].filter(Boolean).join(' '));
+    why.classList.toggle('form-error', !!stop || gone.length > 0);
+    view.replaceChildren(workflowTimeline(w, { cast }));
+  };
+
+  const design = (from) => openWorkflowDesigner(from, { onSaved: (id) => { chosen = id; options(); refresh(); } });
+  select.addEventListener('change', () => {
+    if (select.value === NEW) { select.value = chosen; design(null); return; }
+    chosen = select.value;
+    refresh();
+  });
+  edit.addEventListener('click', () => design(current()));
+  const follow = () => { if (!select.isConnected) { document.removeEventListener('workflows', follow); return; } options(); refresh(); };
+  document.addEventListener('workflows', follow);
+  request('agents.installed', {}).then((ids) => { installed = ids || []; refresh(); }).catch(() => {});
+  options();
+  refresh();
+
+  return {
+    el: h('div', { class: 'field wf-field' }, h('label', {}, 'Workflow'), h('div', { class: 'inline' }, comboSelect(select), tools), why, view),
+    refresh,
+    /** The workflow's id to start with, or null for one AI. Throws, in words for the form, when it can't start as it is. */
+    value() {
+      const w = current();
+      if (!w) return null;
+      const stop = blocked();
+      if (stop) throw new Error(stop);
+      const gone = [...workflowCast(w, leadCommand(), installed).values()].find((c) => c.missing);
+      if (gone) throw new Error(`${gone.base} isn’t installed on this computer, so “${w.name}” can’t start here: pick another workflow, or change it.`);
+      return w.id;
+    },
+  };
+}
+
+/** Workflow ▸ in a session's menu: start one for it, end the one it runs, or design one. */
+function workflowItem(s) {
+  if (s.server || machine || !agentOf(s.command)) return null;
+  const led = state.teams.get(s.id);
+  return {
+    label: 'Workflow', kbd: led ? led.workflow.name : '',
+    submenu: [
+      led && { header: `${led.workflow.name}: ${teamPlace(led)}` },
+      { label: led ? 'Start another workflow…' : 'Start a workflow…', action: () => showStartWorkflowDialog(s) },
+      led && { label: 'End this workflow', action: () => confirmEndWorkflow(s, led) },
+      '-',
+      { label: 'Design a new workflow…', action: () => openWorkflowDesigner(null, { session: s }) },
+    ].filter(Boolean),
+  };
+}
+
+function confirmEndWorkflow(s, led) {
+  openModal('End this workflow?', [
+    h('div', {}, `“${s.name}” stops running “${led.workflow.name}”. Whatever its collaborators are doing is abandoned; their sessions stay, as ordinary sessions you can close.`),
+  ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'),
+    h('button', { class: 'btn primary', onclick: () => { closeModal(); request('team.stop', { id: s.id }).catch((e) => toast(e.message, true)); } }, 'End workflow')]);
+}
+
+/** Start a workflow for a session that's already there: which one, and optionally the task. */
+function showStartWorkflowDialog(s) {
+  const led = state.teams.get(s.id);
+  const picker = workflowPicker(() => s.command, () => null, { none: false, value: led?.workflow.id && state.workflows.some((w) => w.id === led.workflow.id) ? led.workflow.id : state.workflows[0]?.id ?? '' });
+  const task = h('textarea', { class: 'first-prompt', spellcheck: 'false', maxlength: '6000', placeholder: 'For example: review the importer rewrite I’ve just finished here. Leave it empty to give the task in the session.' });
+  const error = h('div', { class: 'form-error', hidden: true });
+  const start = async () => {
+    error.hidden = true;
+    try {
+      const workflow = picker.value();
+      await request('team.start', { id: s.id, workflow, task: task.value.trim() || undefined });
+      closeModal();
+      expand(s.id);
+    } catch (e) { error.hidden = false; error.textContent = e.message; }
+  };
+  openModal(`Start a workflow in “${s.name}”`, [
+    led && h('div', { class: 'wf-running' },
+      h('div', { class: 'help' }, `Running now: “${led.workflow.name}”, ${teamPlace(led)}. Starting another ends it.`),
+      workflowTimeline(led.workflow, { cast: new Map(led.members.map((m) => [m.id, { name: m.name }])), at: led.at, phase: led.phase })),
+    picker.el,
+    field('Task (optional)', task, 'The session’s AI leads: it’s told about its team now, in the conversation it’s in, and reports back there. What it has changed and not committed counts as the work so far.'),
+    error,
+  ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), h('button', { class: 'btn primary', onclick: start }, 'Start workflow')]);
+  $('#modalHost .modal').classList.add('wide');
+}
+
+// ---- the designer
+
+const WF_NEW = () => ({
+  id: '', name: '', about: '',
+  roles: [
+    { id: 'lead', title: 'Lead developer', does: 'leads the work: makes the main changes, and reports back to the person', lead: true },
+    { id: 'r1', title: 'Code reviewer', does: 'reviews the changes for bugs, risks and missed requirements, and changes no files', agent: 'other' },
+  ],
+  steps: [
+    { id: 's1', name: 'Write', kind: 'work', parts: [{ role: 'lead', access: 'write', changes: true, do: 'Make the change the task asks for. Hand in what you changed (the files), and which checks you ran.' }] },
+    { id: 's2', name: 'Review', kind: 'work', parts: [{ role: 'r1', access: 'read', changes: true, verdict: true, do: WF_DO.read }] },
+  ],
+  loops: [], minutes: 45,
+});
+
+const WF_DO = {
+  read: 'Review the changes made for this task, in your role. Reply with your findings, most serious first: for each, the file and line, what is wrong and why it matters. Say plainly if you found nothing wrong.',
+  write: 'Do your part of this task. Reply with what you changed (the files), which checks you ran and how they went, and anything left open.',
+  lead: 'Do your part of this task, then hand in what you did.',
+};
+
+/**
+ * The workflow designer, over whatever is open (a dialog underneath stays as it is): the timeline, in which a click
+ * picks a participant, a step, a part or a repeat, and beside it what's picked, to change. Saving a workflow of
+ * LlamaTree's own keeps a copy. from: the workflow to change, or null for a new one. opts: onSaved(id), session (the
+ * session the designer was opened from, whose AI can draft one from a description), draft (an AI's draft: say so).
+ */
+function openWorkflowDesigner(from, opts = {}) {
+  document.querySelector('#workflowDesigner')?.remove();
+  const limits = state.workflowLimits ?? { roles: 9, steps: 30, name: 60, about: 300, does: 400, do: 1500, passes: 10, minutes: 240 };
+  const w = JSON.parse(JSON.stringify(from ?? WF_NEW()));
+  w.roles ??= []; w.steps ??= []; w.loops ??= [];
+  for (const s of w.steps) { s.kind ??= 'work'; s.parts ??= []; for (const p of s.parts) { p.access ??= 'read'; p.changes ??= true; } }
+  const copyOf = !!from?.builtIn && !opts.draft;
+  if (copyOf || opts.draft) w.id = '';
+  let sel = { kind: 'step', id: w.steps[0]?.id };
+  let n = 0;
+  const fresh = (prefix, list) => { let id; do id = `${prefix}${++n}`; while (list.some((x) => x.id === id)); return id; };
+
+  const name = h('input', { class: 'wf-name', value: w.name, maxlength: String(limits.name), placeholder: 'Name, as it shows in the list', spellcheck: 'false' });
+  const about = h('input', { value: w.about ?? '', maxlength: String(limits.about), placeholder: 'What happens, in a sentence (shown under the list)', spellcheck: 'false' });
+  const minutes = h('input', { type: 'number', min: '1', max: String(limits.minutes), value: String(w.minutes || 45), title: 'How long one participant may take over one step before it counts as failed (it can be retried)' });
+  minutes.addEventListener('input', () => { w.minutes = Math.max(1, Math.min(limits.minutes, Number(minutes.value) || 45)); });
+  name.addEventListener('input', () => { w.name = name.value; });
+  about.addEventListener('input', () => { w.about = about.value; });
+  const closeWhenDone = h('input', { type: 'checkbox' });
+  closeWhenDone.checked = !!w.closeWhenDone;
+  closeWhenDone.addEventListener('change', () => { w.closeWhenDone = closeWhenDone.checked; });
+  const stage = h('div', { class: 'wf-stage' });
+  const side = h('div', { class: 'wf-side' });
+  const error = h('div', { class: 'form-error', hidden: true });
+  const stepAt = (id) => w.steps.findIndex((s) => s.id === id);
+  const loopAt = (i) => w.loops.find((l) => stepAt(l.from) <= i && i <= stepAt(l.to));
+
+  const text = (value, max, oninput, placeholder, rows) => {
+    const el = rows ? h('textarea', { class: 'first-prompt', spellcheck: 'false', maxlength: String(max), placeholder, rows: String(rows) }) : h('input', { maxlength: String(max), placeholder, spellcheck: 'false' });
+    el.value = value ?? '';
+    el.addEventListener('input', () => { oninput(el.value); drawStage(); });
+    return el;
+  };
+  const choice = (value, pairs, onchange) => {
+    const el = h('select', {}, pairs.map(([v, label, disabled]) => h('option', { value: v, selected: v === value, disabled: !!disabled }, label)));
+    el.addEventListener('change', () => { onchange(el.value); draw(); });
+    return comboSelect(el);
+  };
+  const tick = (label, on, onchange, help) => {
+    const box = h('input', { type: 'checkbox' });
+    box.checked = !!on;
+    box.addEventListener('change', () => { onchange(box.checked); draw(); });
+    return h('label', { class: 'check-field', title: help }, box, label);
+  };
+  const button = (label, action, o = {}) => h('button', { class: 'btn' + (o.danger ? ' danger' : ''), type: 'button', disabled: !!o.disabled, title: o.title, onclick: () => { action(); draw(); } }, o.icon && iconEl(o.icon), label);
+
+  function sideRole(r) {
+    const used = w.steps.some((s) => s.parts.some((p) => p.role === r.id));
+    return [
+      h('div', { class: 'wf-side-title' }, r.lead ? 'The lead' : 'A collaborator'),
+      r.lead && h('div', { class: 'help' }, 'The session you give the task to. It runs the AI in its Command box, and reports back to you.'),
+      field('Role', text(r.title, limits.name, (v) => { r.title = v; }, 'Code reviewer')),
+      !r.lead && field('AI', choice(r.agent || '', [
+        ['other', 'Another AI (one that’s installed, not the lead’s)'],
+        ['', 'The same AI as the lead'],
+        ...state.agents.map((a) => [a.programs[0], a.name]),
+        ...(r.agent && r.agent !== 'other' && !state.agents.some((a) => a.programs[0] === r.agent) ? [[r.agent, r.agent]] : []),
+      ], (v) => { r.agent = v || undefined; }), 'Left to “another AI”, the workflow works whichever AI leads.'),
+      !r.lead && r.agent && r.agent !== 'other' && field('Command', text(r.agent, 200, (v) => { r.agent = v.trim() || undefined; }, 'codex --model …'), 'The AI’s command, with any options of your own (a model, say).'),
+      field('What it does', text(r.does, limits.does, (v) => { r.does = v; }, 'reviews the changes for bugs, and changes no files', 2), 'It’s told this with every step.'),
+      !r.lead && h('div', { class: 'inline' }, button('Remove', () => {
+        w.roles = w.roles.filter((x) => x !== r);
+        for (const s of w.steps) s.parts = s.parts.filter((p) => p.role !== r.id);
+        sel = { kind: 'role', id: w.roles[0].id };
+      }, { danger: true, title: used ? 'Its parts go with it' : null })),
+    ];
+  }
+
+  function sideStep(s) {
+    const i = stepAt(s.id);
+    const loop = loopAt(i);
+    const move = (by) => { w.steps.splice(i + by, 0, w.steps.splice(i, 1)[0]); };
+    return [
+      h('div', { class: 'wf-side-title' }, `Step ${i + 1} of ${w.steps.length}`),
+      field('Name', text(s.name, limits.name, (v) => { s.name = v; }, 'Review')),
+      field('Kind', choice(s.kind, [['work', 'Work: participants act, at the same time'], ['pause', 'Pause: the workflow waits for you to decide', !!loop]], (v) => {
+        s.kind = v;
+        if (v === 'pause') { s.parts = []; s.skipIf = undefined; s.ask ||= 'Decide how to carry on.'; }
+      })),
+      s.kind === 'pause'
+        ? field('What you decide', text(s.ask, limits.do, (v) => { s.ask = v; }, 'Set out the options and say which you’d pick.', 3), 'The lead puts this to you and waits. It carries on once you’ve answered.')
+        : h('div', { class: 'help' }, s.parts.length ? 'Click a block in this column to change what that participant does, or an empty space to give someone a part.' : 'Nobody acts in this step yet: click a space in its column to give someone a part.'),
+      s.kind !== 'pause' && field('Skip it', choice(s.skipIf || '', [['', 'Never: it always runs'], ['clean', 'When the last review found nothing'], ['unchanged', 'When no file has changed since the task began']], (v) => { s.skipIf = v || undefined; })),
+      h('div', { class: 'wf-side-title sub' }, 'Repeat'),
+      loop
+        ? h('div', { class: 'help' }, `In a repeat: steps ${stepAt(loop.from) + 1} to ${stepAt(loop.to) + 1}. `, h('button', { class: 'link-btn', type: 'button', onclick: () => { sel = { kind: 'loop', id: loop.from }; draw(); } }, 'Change it'))
+        : s.kind === 'pause' ? h('div', { class: 'help' }, 'A pause can’t be inside a repeat.')
+          : h('div', { class: 'inline' }, button('Repeat from this step…', () => { w.loops.push({ from: s.id, to: s.id, max: 2 }); sel = { kind: 'loop', id: s.id }; }, { title: 'For fix-and-recheck rounds: these steps run again until the reviewers find nothing more' })),
+      h('div', { class: 'inline wf-step-tools' },
+        button('Earlier', () => move(-1), { disabled: i === 0, icon: 'chevU' }),
+        button('Later', () => move(1), { disabled: i === w.steps.length - 1, icon: 'chevD' }),
+        button('Remove', () => {
+          w.loops = w.loops.filter((l) => l.from !== s.id && l.to !== s.id);
+          w.steps.splice(i, 1);
+          sel = { kind: 'step', id: w.steps[Math.min(i, w.steps.length - 1)]?.id };
+        }, { danger: true, disabled: w.steps.length === 1 })),
+    ];
+  }
+
+  function sidePart(s, r) {
+    const part = s.parts.find((p) => p.role === r.id);
+    const who = r.lead ? 'the lead' : r.title;
+    if (s.kind === 'pause') return sideStep(s);
+    if (!part) {
+      return [
+        h('div', { class: 'wf-side-title' }, `${r.title} in “${s.name}”`),
+        h('div', { class: 'help' }, `${r.lead ? 'The lead' : r.title} does nothing in this step.`),
+        h('div', { class: 'inline' }, button(`Give ${who} a part here`, () => {
+          const writes = s.parts.some((p) => p.access === 'write');
+          s.parts.push({ role: r.id, access: r.lead && !writes ? 'write' : 'read', changes: true, do: r.lead ? WF_DO.lead : WF_DO.read, verdict: false });
+        }, { icon: 'plus' })),
+      ];
+    }
+    const otherWrites = s.parts.some((p) => p !== part && p.access === 'write');
+    return [
+      h('div', { class: 'wf-side-title' }, `${r.title} in “${s.name}”`),
+      field('What it’s asked to do', text(part.do, limits.do, (v) => { part.do = v; }, 'What to do, and what to reply with', 6), r.lead ? 'The lead is told this when the step comes, and hands in notes when it’s done.' : 'It’s also given the task, what came before, and how to hand in its answer.'),
+      field('Files', choice(part.access, [
+        ['read', 'Reads only: changes no files'],
+        ['write', 'Changes files, in the folder the team shares', otherWrites],
+        ['apart', 'Changes files, in a worktree of its own', !!r.lead],
+      ], (v) => {
+        // The words suggested for a part follow what it may do, until they're changed.
+        if ([WF_DO.read, WF_DO.write].includes(part.do) && !r.lead) part.do = v === 'read' ? WF_DO.read : WF_DO.write;
+        part.access = v;
+        if (v !== 'read') part.verdict = false;
+      }), otherWrites && part.access !== 'write' ? 'Someone else changes files in the shared folder in this step, and two at once would collide.' : null),
+      !r.lead && tick('Give it the changes so far, as a snapshot', part.changes !== false, (v) => { part.changes = v; }, 'A snapshot of the lead’s folder exactly as it is, uncommitted edits and new files included'),
+      part.access === 'read' && tick('Its answer ends in a verdict: clean, or findings', part.verdict, (v) => { part.verdict = v; }, 'Repeats and skipped steps go by the verdicts: a repeat ends as soon as they’re all clean'),
+      h('div', { class: 'inline' }, button('Take out of this step', () => { s.parts = s.parts.filter((p) => p !== part); }, { danger: true })),
+    ];
+  }
+
+  function sideLoop(l) {
+    const from = stepAt(l.from);
+    const to = stepAt(l.to);
+    const free = (i) => w.steps[i].kind !== 'pause' && (!loopAt(i) || loopAt(i) === l);
+    // The repeat may grow over steps beside it that are free, as far as the next pause or repeat.
+    const reach = (start, by) => { const out = []; for (let i = start; i >= 0 && i < w.steps.length && free(i); i += by) out.push(i); return out; };
+    const judged = w.steps.slice(0, to + 1).some((s) => s.parts.some((p) => p.verdict));
+    return [
+      h('div', { class: 'wf-side-title' }, 'A repeat'),
+      h('div', { class: 'help' }, 'These steps run again and again until the reviewers find nothing more: for rounds of fixing and rechecking. It ends as soon as the latest verdicts are all clean, and is skipped altogether if they already were.'),
+      field('From', choice(l.from, reach(to, -1).reverse().map((i) => [w.steps[i].id, `${i + 1}. ${w.steps[i].name}`]), (v) => { l.from = v; sel = { kind: 'loop', id: v }; })),
+      field('Through', choice(l.to, reach(from, 1).map((i) => [w.steps[i].id, `${i + 1}. ${w.steps[i].name}`]), (v) => { l.to = v; })),
+      field('At most', choice(String(l.max), Array.from({ length: limits.passes }, (_, i) => [String(i + 1), i === 0 ? 'once' : `${i + 1} times`]), (v) => { l.max = Number(v); }), 'What’s still disputed after that goes to you rather than round again.'),
+      !judged && h('div', { class: 'form-error' }, 'Nobody gives a verdict in or before these steps, so the repeat always runs its full count. Tick “Its answer ends in a verdict” on a reviewing part.'),
+      h('div', { class: 'inline' }, button('Remove the repeat', () => { w.loops = w.loops.filter((x) => x !== l); sel = { kind: 'step', id: l.from }; }, { danger: true })),
+    ];
+  }
+
+  function drawStage() {
+    stage.replaceChildren(workflowTimeline(w, {
+      select: sel,
+      onSelect: (s) => { sel = s; draw(); },
+      onAddStep: w.steps.length < limits.steps ? () => {
+        const id = fresh('s', w.steps);
+        w.steps.push({ id, name: `Step ${w.steps.length + 1}`, kind: 'work', parts: [] });
+        sel = { kind: 'step', id };
+        draw();
+      } : null,
+      onAddRole: w.roles.length < limits.roles ? () => {
+        const id = fresh('r', w.roles);
+        w.roles.push({ id, title: 'Reviewer', does: '', agent: 'other' });
+        sel = { kind: 'role', id };
+        draw();
+      } : null,
+    }));
+  }
+
+  function draw() {
+    error.hidden = true;
+    const scroll = stage.querySelector('.wf-scroll')?.scrollLeft ?? 0;
+    drawStage();
+    const kept = stage.querySelector('.wf-scroll');
+    if (kept) kept.scrollLeft = scroll;
+    const step = w.steps.find((s) => s.id === sel?.id);
+    const role = w.roles.find((r) => r.id === (sel?.kind === 'role' ? sel.id : sel?.role));
+    const loop = sel?.kind === 'loop' ? w.loops.find((l) => l.from === sel.id) : null;
+    const body = loop ? sideLoop(loop)
+      : sel?.kind === 'role' && role ? sideRole(role)
+        : sel?.kind === 'part' && step && role ? sidePart(step, role)
+          : step ? sideStep(step)
+            : [h('div', { class: 'help' }, 'Click a participant, a step or a block in the timeline to change it.')];
+    side.replaceChildren(...body.flat().filter(Boolean));
+  }
+
+  const close = () => { host.remove(); document.removeEventListener('keydown', onKey, true); };
+  const onKey = (e) => { if (e.key === 'Escape' && !e.defaultPrevented) { e.stopPropagation(); e.preventDefault(); close(); } };
+  const save = async () => {
+    error.hidden = true;
+    try {
+      const id = await request('workflows.save', { workflow: { ...w, name: name.value.trim(), about: about.value.trim() } });
+      close();
+      toast(`Saved “${name.value.trim()}”: it’s in the list of workflows a session can start.`);
+      opts.onSaved?.(id);
+    } catch (e) { error.hidden = false; error.textContent = e.message; }
+  };
+  const remove = async () => {
+    try { await request('workflows.delete', { id: w.id }); close(); } catch (e) { error.hidden = false; error.textContent = e.message; }
+  };
+  const describe = () => {
+    const box = h('textarea', { class: 'first-prompt', spellcheck: 'false', rows: '4', placeholder: 'For example: Codex writes, Claude and Grok review at the same time, repeat until clean, then Codex writes the tests.' });
+    const go = () => {
+      const said = box.value.trim();
+      if (!said) return;
+      controlPrompt(opts.session.id, `Design a LlamaTree workflow for me and show it with the workflow_design tool (it opens in LlamaTree's workflow designer for me to look over; don't start anything). What I want: ${said}`);
+      close();
+      toast(`Asked “${opts.session.name}” to draft it: the designer opens with its draft when it’s ready.`);
+    };
+    side.replaceChildren(
+      h('div', { class: 'wf-side-title' }, 'Describe it'),
+      h('div', { class: 'help' }, `Say who does what, and in which order. “${opts.session.name}” drafts the workflow, and it opens here as a timeline for you to change and save.`),
+      box,
+      h('div', { class: 'inline' }, h('button', { class: 'btn primary', type: 'button', onclick: go }, 'Ask it to draft this'), h('button', { class: 'btn', type: 'button', onclick: draw }, 'Back')));
+    box.focus();
+  };
+
+  const host = h('div', { id: 'workflowDesigner' }, h('div', { class: 'wf-designer' },
+    h('div', { class: 'wf-head' },
+      h('div', { class: 'modal-title' }, from && !copyOf && !opts.draft ? 'Change the workflow' : 'Design a workflow'),
+      opts.draft && h('div', { class: 'help' }, `Drafted by “${opts.session?.name ?? 'a session'}”. Look it over, change what you like, and save it to add it to the list.`),
+      copyOf && h('div', { class: 'help' }, `“${from.name}” comes with LlamaTree and stays as it is: what you save here is a copy of your own.`),
+      h('div', { class: 'wf-head-fields' }, name, about, h('label', { class: 'wf-minutes' }, 'Minutes a step', minutes)),
+      h('label', { class: 'wf-close', title: 'Their answers are already with the lead, their conversations are kept, and a worktree one worked in stays. Left off, the sessions stay open for the next task.' }, closeWhenDone, 'Close the collaborators’ sessions when the workflow finishes')),
+    h('div', { class: 'wf-body' }, stage, side),
+    h('div', { class: 'wf-foot' },
+      error,
+      opts.session?.running && !opts.draft && agentOf(opts.session.command) && h('button', { class: 'btn', type: 'button', onclick: describe, title: 'Have this session’s AI draft the workflow from a description' }, 'Describe it instead…'),
+      w.id && !from?.builtIn && h('button', { class: 'btn danger', type: 'button', onclick: remove, title: 'Sessions already running it keep theirs' }, 'Delete'),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn', type: 'button', onclick: close }, 'Cancel'),
+      h('button', { class: 'btn primary', type: 'button', onclick: save }, copyOf ? 'Save as a copy' : 'Save'))));
+  document.body.append(host);
+  document.addEventListener('keydown', onKey, true);
+  draw();
+  setTimeout(() => name.focus(), 20);
+}
+
 /**
  * from: a panel's button { directory, name, project, prompt }: the dialog opens filled in, and the session's first start
  * is a new conversation beginning with the (editable) prompt. from.within (with from.server, the computer it's on):
@@ -5595,6 +6167,7 @@ function showAddDialog(mode = 'new', from = null) {
     wtHost.hidden = true;
     setPlaceholder();
     showStarts();
+    team.refresh();
     if (mode === 'resume') setMode('resume');   // that computer's conversations
     else { fillFolder(); loadWorktrees(); }
   };
@@ -5612,6 +6185,11 @@ function showAddDialog(mode = 'new', from = null) {
   const starts = startsField(null, from ? from.project : defaultProjectId());   // its project's, unless you pick
   startsFollowProject(starts, project);
   const showStarts = () => { starts.el.hidden = !agentOf(command.value.trim() || DEFAULT_COMMAND) || !!serverValue(); };
+  // The workflow, if any: picked just under the Command box, whose AI leads its team (see workflowPicker).
+  const team = workflowPicker(() => command.value.trim() || DEFAULT_COMMAND, () => (
+    machine || serverValue() ? 'Workflows aren’t available yet for a session on a server: they need a lead on this computer.'
+      : !agentOf(command.value.trim() || DEFAULT_COMMAND) ? 'A workflow needs an AI agent as the command (the lead), such as claude or codex.'
+      : null));
   let picked = null;   // the saved conversation chosen in "Resume existing conversation"
   let within = from?.within ?? null;   // the folder its list starts narrowed to, until you show them all
   // A new conversation's folder starts as the project's last one (projectFolder), and follows the project and computer
@@ -5674,9 +6252,11 @@ function showAddDialog(mode = 'new', from = null) {
     if (mode === 'resume' ? !picked : !d) { error.hidden = false; error.textContent = mode === 'resume' ? 'Choose a conversation.' : 'Choose a folder.'; return; }
     const cmd = command.value.trim() || DEFAULT_COMMAND;
     const startWithApp = starts.el.hidden ? undefined : starts.select.value;
+    let workflow;
+    try { workflow = team.value() ?? undefined; } catch (e) { error.hidden = false; error.textContent = e.message; return; }
     const list = [{
       directory: d, name: name.value.trim(), command: cmd, prompt: firstPrompt ? firstPrompt.value.trim() : undefined,
-      conversation: mode === 'resume' ? picked?.sessionId : undefined, startWithApp,
+      conversation: mode === 'resume' ? picked?.sessionId : undefined, startWithApp, workflow,
     }];
     if (mode === 'new' && !wtHost.hidden && wtHost.dataset.for === d) {   // only ticks made for this folder
       for (const cb of wtHost.querySelectorAll('input[type=checkbox]:checked')) {
@@ -5761,6 +6341,7 @@ function showAddDialog(mode = 'new', from = null) {
     else text = `${agent.choosesId ? 'Gets a conversation of its own' : 'Starts a new conversation'} and reopens it each time the session or the app restarts, following it ${agent.follows}.`;
     commandNote.textContent = text;
     showStarts();
+    team.refresh();   // the lead is the Command box's AI
   }
   command.addEventListener('input', updateNote);
   const suggest = commandSuggestions(command, updateNote, () => !!(machine || serverValue()));   // the box's drop-down arrow
@@ -5776,11 +6357,12 @@ function showAddDialog(mode = 'new', from = null) {
     field('Name', name, 'Leave it empty to use the folder\'s name.'),
     firstPrompt && field('First prompt', firstPrompt, 'From the panel. Starts a new conversation in this session; edit it first if you like.'),
     field('Command', h('div', { class: 'combo' }, command, suggest), commandNote),
+    team.el,
     project.el,
     starts.el,
     wtHost,
     error,
-  ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), h('button', { class: 'btn primary', onclick: add }, firstPrompt ? 'Start session' : 'Add')]);
+  ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), h('button', { class: 'btn primary', onclick: add }, 'Start session')]);
   $('#modalHost .modal').classList.add('wide');
   setMode(mode);
 }

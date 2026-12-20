@@ -9,7 +9,13 @@ namespace LlamaTree.Panels;
 /// </summary>
 /// <param name="relay">Messages between sessions (list_sessions, send_message, read_messages), or null for none.</param>
 /// <param name="control">Starting and driving other sessions (start_session and the rest), or null for none; needs <paramref name="relay"/>.</param>
-internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, Relay.SessionControl? control = null)
+/// <param name="teams">
+/// Teams and their workflows (team_run and the rest); needs <paramref name="control"/>. Every session that may start
+/// sessions is offered the team tools, since an agent is given its tools once, as it starts, and the person can start a
+/// workflow for a session at any time after that.
+/// </param>
+/// <param name="design">Shows a workflow an agent drafted (workflow_design) to the person, who saves it; throws <see cref="ArgumentException"/> in words when it can't be one.</param>
+internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, Relay.SessionControl? control = null, Teams.TeamRunner? teams = null, Action<string, JsonElement>? design = null)
 {
     public const string ServerName = "llamatree";
 
@@ -46,6 +52,9 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
 
     private bool HasControl => relay != null && control != null;
 
+    /// <summary>Whether <paramref name="session"/> leads a team now, so is told so as it connects.</summary>
+    private bool LeadsTeam(string session) => HasControl && teams?.IsLead(session) == true;
+
     /// <summary>The reply to <paramref name="message"/>, or null for a notification (which gets none).</summary>
     public JsonObject? Handle(string session, JsonElement message) => HandleAsync(session, message).GetAwaiter().GetResult();
 
@@ -71,13 +80,14 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                     ["protocolVersion"] = ProtocolVersions.Contains(asked) ? asked : ProtocolVersions[1],
                     ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = false } },
                     ["serverInfo"] = new JsonObject { ["name"] = ServerName, ["version"] = Updates.UpdateService.CurrentVersion.ToString() },
-                    ["instructions"] = relay == null ? Instructions : Instructions + RelayInstructions + (HasControl ? ControlInstructions : ""),
+                    ["instructions"] = relay == null ? Instructions : Instructions + RelayInstructions + (HasControl ? ControlInstructions : "") +
+                        (LeadsTeam(session) ? teams!.Store.Read(session, Teams.TeamPrompts.Note) : ""),
                 });
             }
             case "ping":
                 return Result(id, new JsonObject());
             case "tools/list":
-                return Result(id, new JsonObject { ["tools"] = JsonNode.Parse(relay == null ? ToolsJson : HasControl ? ToolsWithControlJson : ToolsWithRelayJson) });
+                return Result(id, new JsonObject { ["tools"] = JsonNode.Parse(relay == null ? ToolsJson : HasControl && teams != null ? ToolsWithTeamJson : HasControl ? ToolsWithControlJson : ToolsWithRelayJson) });
             case "tools/call":
             {
                 if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
@@ -89,6 +99,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                         ? await WaitForReplyAsync(relay, session, args, cancel)
                         : HasControl && args.ValueKind == JsonValueKind.Object && await ControlAsync(session, name.GetString()!, args, cancel) is { } done
                         ? done
+                        : HasControl && teams != null && args.ValueKind == JsonValueKind.Object && await TeamAsync(session, name.GetString()!, args, cancel) is { } handed
+                        ? handed
                         : Call(session, name.GetString()!, args);
                     return Result(id, ToolResult(text, isError: false));
                 }
@@ -218,6 +230,57 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                 return c.Close(session, Target())
                     ? "Closed: the session is stopped and gone from LlamaTree. Its conversation is kept, and a worktree made for it is left for the person."
                     : "Stopped and given back, not removed: it was borrowed (not a session this one started), so it stays in LlamaTree as it was before, and is no longer this session's to drive.";
+            default:
+                return null;
+        }
+    }
+
+    // ---- a team's hand-offs (see Teams.TeamRunner)
+
+    /// <summary>A team tool's answer, or null when <paramref name="tool"/> isn't one.</summary>
+    private async Task<string?> TeamAsync(string session, string tool, JsonElement args, CancellationToken cancel)
+    {
+        var t = teams!;
+        string? Arg(string name) => args.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        bool Flag(string name, bool fallback) => args.TryGetProperty(name, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : fallback;
+        switch (tool)
+        {
+            case "team_status":
+                return t.Status(session);
+            case "team_run":
+            {
+                List<(string, string)>? assignments = null;
+                if (args.TryGetProperty("assignments", out var list) && list.ValueKind == JsonValueKind.Array)
+                    assignments = list.EnumerateArray().Where(a => a.ValueKind == JsonValueKind.Object).Select(a => (
+                        a.TryGetProperty("to", out var to) && to.ValueKind == JsonValueKind.String ? to.GetString()! : "",
+                        a.TryGetProperty("work", out var work) && work.ValueKind == JsonValueKind.String ? work.GetString()! : "")).ToList();
+                return await t.RunAsync(session, Arg("task"), Arg("notes"), assignments, Arg("verdict"));
+            }
+            case "team_ask":
+            {
+                var to = args.TryGetProperty("to", out var who)
+                    ? who.ValueKind == JsonValueKind.Array ? who.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
+                    : who.ValueKind == JsonValueKind.String ? [who.GetString()!] : []
+                    : new List<string>();
+                return t.Ask(session, to, Arg("prompt"), Flag("include_changes", true));
+            }
+            case "team_wait":
+            {
+                var seconds = args.TryGetProperty("timeout_seconds", out var s) && s.ValueKind == JsonValueKind.Number ? s.GetDouble() : DefaultWaitSeconds;
+                return await t.WaitAsync(session, TimeSpan.FromSeconds(Math.Clamp(seconds, 0, Relay.SessionControl.MaxWait.TotalSeconds)), cancel);
+            }
+            case "team_retry":
+                return t.Retry(session, Arg("member"));
+            case "team_answer":
+                return t.Answer(session, Arg("handoff"), Arg("answer"), Arg("verdict"));
+            case "workflow_design":
+            {
+                if (design == null) throw new Relay.ControlException("Workflows can't be designed here.");
+                if (!args.TryGetProperty("workflow", out var w)) throw new Relay.ControlException("Give the workflow (workflow).");
+                try { design(session, w); }
+                catch (ArgumentException ex) { throw new Relay.ControlException(ex.Message); }
+                return "Shown to the person in LlamaTree's workflow designer, as a timeline they can change. It isn't saved until they save it there; once saved, it's in the list of workflows a session can start. Tell them it's there to look over.";
+            }
             default:
                 return null;
         }
@@ -502,6 +565,163 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
     private static readonly string ToolsWithRelayJson = ToolsJson[..ToolsJson.LastIndexOf(']')] + "," + RelayToolsJson + "]";
 
     private static readonly string ToolsWithControlJson = ToolsJson[..ToolsJson.LastIndexOf(']')] + "," + RelayToolsJson + "," + ControlToolsJson + "]";
+
+    private static readonly string ToolsWithTeamJson = ToolsWithControlJson[..ToolsWithControlJson.LastIndexOf(']')] + "," + TeamToolsJson + "]";
+
+    /// <summary>
+    /// A team's tools: the lead's (team_run and the rest, which say so when the session isn't running a workflow), a
+    /// collaborator's (team_answer), and workflow_design. Kept short: every agent session carries them.
+    /// </summary>
+    private const string TeamToolsJson = """
+          {
+            "name": "team_status",
+            "description": "For a session the person started a LlamaTree workflow for (it's told so by a [LlamaTree team] message): shows the team, the workflow's steps, where it stands, what has been handed in, and what you do next. Call it when unsure, or after this conversation was resumed.",
+            "inputSchema": { "type": "object", "properties": {} }
+          },
+          {
+            "name": "team_run",
+            "description": "For the lead of a LlamaTree workflow. With task: gives the team its task and starts the workflow. With notes: hands in your own part of the step the workflow is at (or the person's decision at a pause), and the workflow carries on. LlamaTree keeps the place, starts each collaborator in a session of its own with its own AI, gives them the task, what came before and a snapshot of the current changes, and collects their answers. The result says where the workflow stands and what you do next.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "task": { "type": "string", "description": "The person's task, in full, written to make sense on its own to an agent that hasn't seen this conversation. Give it when a task starts; leave it out to carry on with the same one." },
+                "notes": { "type": "string", "description": "What you hand in for your own part: what you changed, fixed or found, and what you disagree with and why; written for whoever acts next. At a pause: what the person decided." },
+                "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "Only when your part asks for a verdict: clean when nothing needs fixing." },
+                "assignments": {
+                  "type": "array",
+                  "description": "A piece of its own for collaborators of the step to come, when the workflow has you split the work.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "to": { "type": "string", "description": "The collaborator's name." },
+                      "work": { "type": "string", "description": "Its piece of the task, written to make sense on its own." }
+                    },
+                    "required": ["to", "work"]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "name": "team_wait",
+            "description": "For the lead of a LlamaTree workflow: waits while collaborators work, then returns what they handed in (attributed) and what you do next; or says who is still working when the time is up (then call it again). A collaborator that failed is named with its unfinished step and the reason.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "timeout_seconds": { "type": "number", "description": "How long to wait, up to 110 seconds. Default 50, which suits agents whose tool calls are cut off at 60 seconds." }
+              }
+            }
+          },
+          {
+            "name": "team_ask",
+            "description": "For the lead of a LlamaTree workflow: asks one or more collaborators something outside the workflow's own steps (a disputed finding to look into, a follow-up question). They're asked at the same time, each in its own session; call team_wait for the answers.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "to": { "type": "array", "items": { "type": "string" }, "description": "Collaborators' names (team_status lists them), or [\"all\"]." },
+                "prompt": { "type": "string", "description": "What to do or answer, written to make sense on its own." },
+                "include_changes": { "type": "boolean", "default": true, "description": "Give them a snapshot of the current changes to read." }
+              },
+              "required": ["to", "prompt"]
+            }
+          },
+          {
+            "name": "team_retry",
+            "description": "For the lead of a LlamaTree workflow: runs the collaborators that failed in the last step again (or only the one named), keeping the answers the others gave, then carries on. Then call team_wait.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "member": { "type": "string", "description": "The collaborator to retry; leave it out for everyone who failed." }
+              }
+            }
+          },
+          {
+            "name": "team_answer",
+            "description": "Hands in your answer to a LlamaTree team hand-off (a prompt that starts [LlamaTree team hand-off <id>]): LlamaTree gives it to the team's lead. Call it once, when you've finished, as the last thing you do, with your reply in full.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "handoff": { "type": "string", "description": "The hand-off's id, from its first line." },
+                "answer": { "type": "string", "description": "Your reply in full, as the hand-off asked for it, written to stand on its own." },
+                "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "Only when the hand-off asks for a verdict: clean when nothing needs fixing." }
+              },
+              "required": ["handoff", "answer"]
+            }
+          },
+          {
+            "name": "workflow_design",
+            "description": "Drafts a LlamaTree workflow (a reusable way for a team of AI agents to work on a task) when the person asks you to design one, and shows it to them in the workflow designer to change and save. It starts nothing. Steps run in order; the parts of one step run at the same time.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "workflow": {
+                  "type": "object",
+                  "properties": {
+                    "name": { "type": "string" },
+                    "about": { "type": "string", "description": "What happens, in a sentence or two." },
+                    "roles": {
+                      "type": "array",
+                      "description": "Who takes part: exactly one with lead true (the session the person talks to), and one to eight collaborators.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": { "type": "string", "description": "A short id that parts refer to." },
+                          "title": { "type": "string", "description": "The role's name, such as Code reviewer." },
+                          "does": { "type": "string", "description": "What it does, as a phrase: reviews the changes for bugs, and changes no files." },
+                          "agent": { "type": "string", "description": "Its AI: other (another installed AI than the lead's, the usual choice), or a command such as claude, codex, agy, grok or opencode, with any options. Leave out for the same AI as the lead's." },
+                          "lead": { "type": "boolean" }
+                        },
+                        "required": ["id", "title"]
+                      }
+                    },
+                    "steps": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": { "type": "string" },
+                          "name": { "type": "string", "description": "One or two words: Review." },
+                          "kind": { "type": "string", "enum": ["work", "pause"], "description": "pause: the workflow stops for the person to decide (ask says what)." },
+                          "ask": { "type": "string" },
+                          "skipIf": { "type": "string", "enum": ["clean", "unchanged"], "description": "Skip the step when the last verdicts were all clean, or when no file has changed since the task began." },
+                          "parts": {
+                            "type": "array",
+                            "description": "Who acts in this step, all at the same time. At most one part with access write.",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "role": { "type": "string", "description": "A role's id." },
+                                "do": { "type": "string", "description": "What it's asked to do and to reply with, in full sentences." },
+                                "access": { "type": "string", "enum": ["read", "write", "apart"], "description": "read: changes no files. write: changes files in the folder the team shares. apart: changes files in a Git worktree of its own." },
+                                "changes": { "type": "boolean", "description": "Whether it's given a snapshot of the changes so far. Default true." },
+                                "verdict": { "type": "boolean", "description": "For a reviewing part: its answer ends in a verdict, clean or findings, which repeats and skipIf go by." }
+                              },
+                              "required": ["role", "do", "access"]
+                            }
+                          }
+                        },
+                        "required": ["id", "name"]
+                      }
+                    },
+                    "loops": {
+                      "type": "array",
+                      "description": "Steps repeated until the latest verdicts are all clean, at most max times: for fix-and-recheck rounds.",
+                      "items": {
+                        "type": "object",
+                        "properties": { "from": { "type": "string", "description": "The first step's id." }, "to": { "type": "string", "description": "The last step's id." }, "max": { "type": "integer" } },
+                        "required": ["from", "to", "max"]
+                      }
+                    },
+                    "minutes": { "type": "integer", "description": "How long one participant may take over one step. Default 45." },
+                    "closeWhenDone": { "type": "boolean", "description": "True to close the collaborators' sessions once the last step is done. Default false: they stay open." }
+                  },
+                  "required": ["name", "roles", "steps"]
+                }
+              },
+              "required": ["workflow"]
+            }
+          }
+        """;
 
     private const string ControlToolsJson = """
           {

@@ -31,7 +31,7 @@ public class SessionControlTests
         /// <summary>A session started again isn't running yet when that returns (the page starts it), as in the app.</summary>
         public bool StartsLater;
 
-        public async Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null)
+        public async Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null, string? command = null)
         {
             if (Hold != null) await Hold;
             Within.Add(within);

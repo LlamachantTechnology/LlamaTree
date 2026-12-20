@@ -6,6 +6,7 @@ using LlamaTree.Gallery;
 using LlamaTree.Plugins;
 using LlamaTree.Relay;
 using LlamaTree.Sessions;
+using LlamaTree.Teams;
 using LlamaTree.Terminal;
 using LlamaTree.Updates;
 using LlamaTree.Hosting;
@@ -433,10 +434,11 @@ internal sealed partial class AppHost
         /// <summary>The starter's own agent and options, never a command of the agent's choosing, in a conversation of its own.</summary>
         private static string CommandLike(string command) => TerminalSession.StripContinue(TerminalSession.TakeConversation(command).Command);
 
-        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null) => OnUiAsync(async () =>
+        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null, string? command = null) => OnUiAsync(async () =>
         {
             if (app.serverSessions.TryGetValue(parent, out var sp))
             {
+                if (command != null) throw new ControlException("Collaborators aren't available yet for a session on a server: open the lead on this computer.");
                 // A session on a server starts one on the same server: its folders are there.
                 // The server checks the folder is really inside the allowed one (within), links resolved there; one too old
                 // to check isn't asked to start it there at all.
@@ -477,9 +479,11 @@ internal sealed partial class AppHost
                 ?? throw new ControlException($"{directory} isn't inside {within} (a folder on the way leads elsewhere, or isn't there), so a session can't be started there.");
             var info = new SessionInfo
             {
-                Name = name, Directory = confined.Folder, Command = CommandLike(p.Info.Command), Project = p.Info.Project, StartedBy = parent,
+                Name = name, Directory = confined.Folder, Command = CommandLike(command ?? p.Info.Command), Project = p.Info.Project, StartedBy = parent,
                 Within = confined.Root, AgentName = "",   // a new conversation: a name given in it later is taken
             };
+            // A collaborator's agent is the person's choice (New Session), checked to be an agent when the team was made.
+            if (command != null && Agents.For(info.Command) == null) throw new ControlException($"\"{command}\" isn't an AI agent LlamaTree can start.");
             if (conversation != null)
             {
                 // Reopens the conversation (as one picked in the resume picker); a prompt is typed once its agent is up.
@@ -490,6 +494,7 @@ internal sealed partial class AppHost
             var session = app.AddSessionRuntime(info);
             if (conversation == null) session.FirstPromptOnce = prompt;
             else if (prompt.Length > 0) session.ResumePrompt = prompt;
+            session.SendPromptOnce = command != null;   // a hand-off is sent, not left for someone to press Enter on
             app.SaveSessions();
             app.Post(app.SessionList());
             app.Post(new { type = "control.start", id = info.Id });   // the page starts it, at its tile's size
@@ -592,8 +597,18 @@ internal sealed partial class AppHost
             catch (InvalidOperationException ex) { throw new ControlException(ex.Message); }
         }
 
-        // Typed by the page, as you would: a session on a server gets it there.
-        public void TypePrompt(string id, string text) => app.RunOnUi(() => app.Post(new { type = "control.prompt", id, text }));
+        // Typed by the page, as you would: a session on a server gets it there. A session here that isn't running (a
+        // team's collaborator, stopped since its last step) is started first, and gets the prompt once its agent is up.
+        public void TypePrompt(string id, string text) => app.RunOnUi(() =>
+        {
+            if (app.sessions.GetValueOrDefault(id) is { IsRunning: false } stopped)
+            {
+                (stopped.ResumePrompt, stopped.SendPromptOnce) = (text, true);
+                app.Post(new { type = "control.start", id, restart = true });
+                return;
+            }
+            app.Post(new { type = "control.prompt", id, text });
+        });
 
         public void SendKeys(string id, string keys) => app.RunOnUi(() =>
         {
@@ -768,15 +783,18 @@ internal sealed partial class AppHost
         Driving.Settled += id => RunOnUi(() => Post(new { type = "control.settled", id }));
         Driving.Changed += () => RunOnUi(() => Post(new { type = "control", state = ControlState() }));
         Driving.Policy.Changed += () => RunOnUi(() => Post(new { type = "control", state = ControlState() }));
-        mcp = new PanelMcp(panelStore, relay, Driving);
+        teams = StartTeams();
+        mcp = new PanelMcp(panelStore, relay, Driving, teams, ShowWorkflowDraft);
         // A first prompt that couldn't go on the command line is typed once Claude is up (it connects as it starts).
         mcp.Initialized += id => RunOnUi(async () =>
         {
             Post(new { type = "agent.ready", id });   // the page tells a session it woke of its messages once it's up
             if (!sessions.TryGetValue(id, out var s) || s.PromptToType is not { } prompt) return;
             s.PromptToType = null;
+            var send = s.SendPromptOnce;   // a team's hand-off or briefing: sent too
+            s.SendPromptOnce = false;
             await Task.Delay(1500);
-            Post(new { type = "typePrompt", id, text = prompt });
+            Post(new { type = "typePrompt", id, text = prompt, send });
         });
         // A session's token is in its --mcp-config file: only this user may read it (folders from before were 0755).
         PrivateFiles.Tighten(SessionStore.AppDataFolder);
@@ -784,8 +802,13 @@ internal sealed partial class AppHost
         try { panelServer = PanelServer.TryStart(mcp); }
         catch (Exception ex) { AppLog.Error("Panels couldn't start (sessions start without them): " + AppLog.Describe(ex)); }
         // Shown among another computer's sessions: its window answers the sessions' tool calls while it's attached.
-        if (panelServer != null) panelServer.ForwardToolCall = (session, m) => Remote != null ? window.ForwardToolCall(session, m) : null;
+        if (panelServer != null) panelServer.ForwardToolCall = (session, m) => Remote != null && !IsTeamToolCall(m) ? window.ForwardToolCall(session, m) : null;
     }
+
+    /// <summary>Whether a tools/call is for a team tool: those are answered here, where the team and its sessions are.</summary>
+    private static bool IsTeamToolCall(JsonElement message) =>
+        message.TryGetProperty("params", out var p) && p.ValueKind == JsonValueKind.Object && p.TryGetProperty("name", out var n) &&
+        n.ValueKind == JsonValueKind.String && n.GetString()!.StartsWith("team_", StringComparison.Ordinal);
 
     private object PanelsMessage(PanelChange? change = null) => new
     {
@@ -867,6 +890,7 @@ internal sealed partial class AppHost
         relay.Policy.KeepSessions(kept);
         Driving.Policy.Keep(kept, projects.Select(p => p.Id));
         Driving.Forget(sessionId);
+        teams?.Keep(kept);   // a lead takes its team with it; a collaborator is started afresh when next asked
         try { File.Delete(Path.Combine(PanelConfigFolder, $"mcp-{sessionId}.json")); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
@@ -1304,6 +1328,8 @@ internal sealed partial class AppHost
                 webReady = true;   // after the replay, so live output follows it
                 ServersPageReady();
                 Post(PanelsMessage());
+                Post(TeamsMessage());
+                Post(WorkflowsMessage());
                 if (newConversations.Count > 0)
                 {
                     Post(new { type = "newConversations", ids = newConversations });
@@ -1412,8 +1438,19 @@ internal sealed partial class AppHost
                         Prompt: OptStr(item, "prompt")?.Trim() is { Length: > 0 and <= PanelSpec.MaxPrompt } p ? p : null,
                         Conversation: OptStr(item, "conversation") is { } conv && TerminalSession.IsConversationId(conv) ? conv : null,
                         ResumePrompt: OptStr(item, "resumePrompt")?.Trim() is { Length: > 0 and <= PanelSpec.MaxPrompt } rp ? rp : null,
-                        Within: OptStr(item, "within"), StartWithApp: SessionInfo.StartWithAppValue(OptStr(item, "startWithApp"))))
+                        Within: OptStr(item, "within"), StartWithApp: SessionInfo.StartWithAppValue(OptStr(item, "startWithApp")),
+                        // A workflow picked in New Session: looked up here, before anything is added.
+                        Workflow: OptStr(item, "workflow") is { Length: > 0 } wf ? WorkflowNamed(wf) : null))
                     .ToList();
+                IReadOnlyCollection<string> installed = [];
+                if (items.Any(i => i.Workflow != null))
+                {
+                    if (teams == null) throw new ArgumentException("Workflows need LlamaTree's panels, which couldn't start.");
+                    installed = await InstalledAgentsAsync();
+                    // Whether each can start as it is (its lead is an agent, the AIs it names are installed), in words when not.
+                    foreach (var i in items.Where(i => i.Workflow != null))
+                        Team.Build(i.Workflow!, "new", string.IsNullOrWhiteSpace(i.Command) ? "claude" : i.Command.Trim(), installed);
+                }
                 // All or nothing: check every folder before adding any. Adding as we went left the earlier sessions
                 // added but unsaved and unshown after a failure, and a retry then added them a second time.
                 for (var i = 0; i < items.Count; i++)
@@ -1459,6 +1496,7 @@ internal sealed partial class AppHost
                     if (AgentName(added) is { } name) info.NoteAgentName(name);
                     added.FirstPromptOnce = item.Prompt;   // from a panel's button: its first start is a new conversation with this prompt
                     if (resumes) added.ResumePrompt = item.ResumePrompt;   // typed once the conversation has reopened
+                    if (item.Workflow != null) AddTeam(added, item.Workflow, installed, resumes: item.Conversation != null && info.Conversation == item.Conversation);
                     made.Add(info.Id);
                 }
                 SaveSessions();
@@ -1864,6 +1902,18 @@ internal sealed partial class AppHost
                 var reply = (await ShownConversationAsync(Get(msg)))?.LastReply();
                 return reply == null ? new { found = false } : new { found = true, text = reply.Text, earlier = reply.Earlier };
             }
+            // ---- workflows and teams (see AppHost.Teams)
+            case "workflows.save":
+                // From the designer: checked here, in words for the form when it can't run.
+                return workflows.Save(Workflow.Read(msg.GetProperty("workflow"))).Id;
+            case "workflows.delete":
+                return workflows.Delete(Str(msg, "id"));
+            case "team.start":
+                await StartWorkflowAsync(Str(msg, "id"), Str(msg, "workflow"), OptStr(msg, "task"));
+                return null;
+            case "team.stop":
+                StopWorkflow(Str(msg, "id"));
+                return null;
             case "agents.installed":
                 // The agents a session here could start (their program is on the sessions' PATH), for the welcome screen.
                 return await Task.Run(() => Agents.All.Where(HeadlessAgent.CanStart).Select(a => a.Id).ToList());
