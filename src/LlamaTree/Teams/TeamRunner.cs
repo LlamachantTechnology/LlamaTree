@@ -174,6 +174,13 @@ internal sealed class TeamRunner
         // A long task is kept whole in a file, since a hand-off carries only so much of it.
         var taskFile = task is { Length: > TeamPrompts.MaxTask } ? Keep(lead, "000-task", task) : null;
 
+        // A run that has brought the workflow to a pause, its end or a failure is only ending: the lead, told so, may
+        // act before it has quite gone, and isn't to be told that collaborators are still at work.
+        Task? ending;
+        lock (gate) ending = running.TryGetValue(lead, out var r) ? r.Item1 : null;
+        if (ending != null && store.Read(lead, t => t.Phase is Team.Paused or Team.Finished or Team.Failed && t.Question?.State != TeamStep.Running))
+            try { await ending.WaitAsync(TimeSpan.FromSeconds(5)); } catch (TimeoutException) { }
+
         store.Update(lead, t =>
         {
             var begins = task != null && (t.Phase is Team.Idle or Team.Finished || t.Task == null || !Same(task, t.Task));
