@@ -316,6 +316,10 @@ internal sealed class TeamRunner
             }
         }
         cancel.ThrowIfCancellationRequested();
+        // Told of a workflow that has come to rest (its turn, a pause, the end, a failure), the lead has the results, even
+        // if the run that brought it there hasn't quite gone: it isn't then told a second time that they're waiting.
+        if (store.Read(lead, t => t.Phase != Team.Running && t.Question?.State != TeamStep.Running))
+            lock (gate) collected.Add(lead);
         return Told(lead);
     }
 
