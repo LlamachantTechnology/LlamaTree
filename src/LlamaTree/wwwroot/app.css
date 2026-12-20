@@ -722,6 +722,20 @@ body.no-anim .tile, body.no-anim .surface { transition: none !important; }
   background: var(--panel); border-bottom: 1px solid var(--border-soft); cursor: pointer; min-width: 0;
 }
 .tile.expanded .tile-header { cursor: default; }
+/* The button that attaches images or files (attachButton in app.js): on the line you type on, at its end (placeAttach).
+   Without an input box in view it's at the start of the name strip, or in the header when the strip is turned off.
+   Filled in, with its word, so it's found without looking for it. */
+.attach-btn {
+  display: inline-flex; align-items: center; gap: 3px; flex: none; height: 18px; padding: 0 8px 0 5px;
+  border: 0; border-radius: 9px; font: inherit; font-size: 11px; font-weight: 600; line-height: 1; cursor: pointer;
+  background: var(--accent-strong); color: #fff;
+}
+.attach-btn:hover { background: var(--accent); }
+.attach-btn svg.ic { width: 12px; height: 12px; flex: none; }
+:root[data-name-strip] .tile-header .attach-btn { display: none; }
+.tile-strip .attach-btn { margin-left: -4px; }
+.attach-btn.attach-on-line { position: absolute; z-index: 3; }   /* under the copy of the input box (.input-pin) */
+.tile.attach-inline :is(.tile-header, .tile-strip) .attach-btn { display: none; }
 .tile-name { font-weight: 600; white-space: nowrap; }
 /* A session on a server: which one (see serverTag), and an edge along its tile's header so it stands out among the
    local ones. Red while its server can't be reached. */

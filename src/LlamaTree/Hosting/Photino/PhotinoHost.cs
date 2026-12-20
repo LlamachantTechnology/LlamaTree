@@ -184,6 +184,9 @@ internal sealed class PhotinoHost : HostLink.IWindow
         return picked is { Length: > 0 } ? picked[0] : null;
     }
 
+    public string[] PickFiles(string title) =>
+        window.ShowOpenFile(title, null, true, [("Images", ["png", "jpg", "jpeg", "gif", "webp", "bmp"]), ("All files", ["*"])]) ?? [];
+
     public string[] ClipboardFiles() => OperatingSystem.IsWindows() ? [] : Desktop.UnixClipboardFiles();
 
     /// <summary>WKWebView and WebKitGTK give the page a dropped file's contents but never its path: the page sends those.</summary>

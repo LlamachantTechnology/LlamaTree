@@ -63,6 +63,16 @@ internal sealed class MainForm : Form, HostLink.IWindow
         return dlg.ShowDialog(this) == DialogResult.OK ? dlg.SelectedPath : null;
     }
 
+    public string[] PickFiles(string title)
+    {
+        using var dlg = new OpenFileDialog
+        {
+            Title = title, Multiselect = true, CheckFileExists = true,
+            Filter = "Images|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp|All files|*.*",
+        };
+        return dlg.ShowDialog(this) == DialogResult.OK ? dlg.FileNames : [];
+    }
+
     /// <summary>
     /// The files copied in Explorer, or the image on the clipboard (a screenshot, a copied picture) saved as a PNG in the
     /// app's own folder (see <see cref="Desktop.NewPastedImagePath()"/>).
