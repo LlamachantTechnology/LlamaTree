@@ -25,6 +25,9 @@ public class TeamTests
         public readonly ConcurrentQueue<string> Worktrees = new();
         private readonly ConcurrentDictionary<string, (string Prompt, string? Reply)> conversations = new();
 
+        /// <summary>The sessions idle on their <see cref="Interim"/> words, each until LlamaTree has read them twice, and how often it has.</summary>
+        private readonly ConcurrentDictionary<string, (TaskCompletionSource Read, int Times)> interimRead = new();
+
         /// <summary>What a session answers to a prompt (by its name); null stops its agent instead.</summary>
         public Func<string, string, Task<string?>> Answer = (name, _) => Task.FromResult<string?>($"{name} says: done");
 
@@ -89,10 +92,14 @@ public class TeamTests
             Control.SetStatus(id, SessionControl.Working);
             if (Interim is { } interim)
             {
+                // Between two steps of its work: idle until LlamaTree has read what it said twice (once more than it
+                // takes to settle on a reply), then on again at once, rather than after a fixed pause a busy machine
+                // can stretch past the settling time.
+                var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                interimRead[id] = (read, 0);
                 conversations[id] = (prompt, interim);
-                Control.SetStatus(id, SessionControl.Done);   // between two steps of its work
-                await Task.Delay(60);
-                Control.SetStatus(id, SessionControl.Working);
+                Control.SetStatus(id, SessionControl.Done);
+                await read.Task.WaitAsync(TimeSpan.FromSeconds(10));
                 await Task.Delay(250);
             }
             var reply = await Answer(name, prompt);
@@ -120,7 +127,20 @@ public class TeamTests
         /// <summary>Set, no conversation can be read (an agent that changed how it saves them, as agy 1.5.25 did).</summary>
         public bool Unreadable;
 
-        public SessionReport? Report(string id) => !Unreadable && conversations.TryGetValue(id, out var c) ? new SessionReport(c.Prompt, c.Reply, null) : null;
+        public SessionReport? Report(string id)
+        {
+            if (Unreadable || !conversations.TryGetValue(id, out var c)) return null;
+            if (c.Reply == Interim && interimRead.TryGetValue(id, out var read))
+            {
+                if (read.Times == 0) interimRead[id] = (read.Read, 1);
+                else if (interimRead.TryRemove(id, out _))
+                {
+                    Control.SetStatus(id, SessionControl.Working);   // it carries on as soon as it's been read twice
+                    read.Read.TrySetResult();
+                }
+            }
+            return new SessionReport(c.Prompt, c.Reply, null);
+        }
     }
 
     /// <summary>The lead's folder as a counter: each change to it makes the next snapshot a new one.</summary>
@@ -503,6 +523,7 @@ public class TeamTests
     {
         await Make(Spec(TeamWorkflows.Review, TeamRoles.Lead, 0, ("codex", TeamRoles.TestWriter), ("grok", TeamRoles.Reviewer)));
         host.Interim = "I'll add the tests, then run them.";
+        runner.Settle = TimeSpan.FromSeconds(1);   // far longer than between two reads of what it says on the way
         host.Answer = (name, _) =>
         {
             if (name.Contains("Codex")) changes.Version = 5;   // the tests are written only now
