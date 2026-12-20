@@ -79,7 +79,17 @@ Codex, Antigravity, Grok and OpenCode sessions work the same way, with a few dif
 
 In **New session**, or a session's ⋯ menu › *Resume a different conversation…*, pick any saved conversation from the list. That makes it the session's conversation; *New conversation* gives the session a fresh one instead. The list reads Claude Code's saved conversations from `~/.claude/projects`, and Codex conversations, tagged *Codex*. Conversations used in the last few minutes are tagged *active now*: close them in any other terminal first.
 
+Type in the box above the list to narrow it: by title, folder, branch, or what was said. From two characters on, the conversations themselves are searched too, for a prompt you sent or an answer the agent gave that has the text as you typed it (in any case); what a tool read or printed isn't searched. A conversation found that way shows the words around the first place it's said, in place of its prompt. The search reads the agents' own files each time (nothing is indexed or kept), so over a few gigabytes of conversations it can take some seconds the first time. It covers the conversations in the list (the 300 latest, or a folder's 100 latest) of Claude, Codex, Antigravity and Grok; OpenCode's are found by title only.
+
 ![Resuming a saved Claude Code conversation](images/resume.png)
+
+### Finding what was said
+
+The **Find in conversations** box, in the top bar beside the version (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>), searches the conversations your sessions are in. Nothing shows until you type: from two characters on, the places found drop down under the box, session by session: each prompt you sent and each answer the agent gave that has the text (in any case), with the words around it. Under each session's name is its project and the title of the conversation it's in (*Project / Conversation title*). The session you're on comes first, and results come in as each session is searched.
+
+Click a place (or go down to it with <kbd>↓</kbd> and press <kbd>Enter</kbd>) to open that session's Conversation tab there; a stopped session's conversation is searched and opened too. <kbd>Esc</kbd> or a click elsewhere closes the list, and clicking back in the box brings it back. Press <kbd>Enter</kbd> in the box to search again once the conversations have moved on.
+
+It searches what was said, not what a tool read or printed, in the sessions of the projects you have shown, for the agents whose conversations LlamaTree reads (Claude, Codex, Antigravity, Grok and OpenCode). Up to 50 places are listed for a session.
 
 ### Moving a session's folder
 

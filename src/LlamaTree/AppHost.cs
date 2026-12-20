@@ -36,6 +36,7 @@ internal sealed partial class AppHost
     private int flushQueued;
     private volatile bool webReady;   // read by sessions' output threads too
     private bool shutDown;
+    private CancellationTokenSource? contentSearch;   // the search of conversations' content under way, ended by the next
     private UpdateInfo? update;
     /// <summary>
     /// The count of users (see <see cref="TelemetryService"/>): one request an hour, if you've said yes. Started when the
@@ -1843,6 +1844,19 @@ internal sealed partial class AppHost
                         }),
                 };
             }
+            case "conversation.find":
+            {
+                // Where the session's own conversation says the text, for the Find tab, which asks each session in
+                // turn: its prompts and answers as the rail and the Conversation tab have them, a stopped session's too.
+                var text = Str(msg, "text");
+                var s = Get(msg);
+                var conv = await ShownConversationAsync(s);
+                if (conv == null) return new { found = false };
+                var (matches, total) = await Task.Run(() => ConversationSearch.InConversation(conv, text, 50));
+                // The conversation's own title, to tell it by: a session keeps its name through /clear and resuming another.
+                var title = total == 0 ? null : await Task.Run(() => s.Agent?.FindConversation(conv.SessionId, s.Info.Directory)?.Title);
+                return new { found = true, sessionId = conv.SessionId, title, matches, total };
+            }
             case "lastReply":
             {
                 // The agent's latest reply as it wrote it (Markdown), to copy. Read from the agent's files now rather
@@ -1862,6 +1876,18 @@ internal sealed partial class AppHost
                 return await Task.Run(() => Agents.All.Where(a => agent == null || a.Id == agent)
                     .SelectMany(a => a.ListConversations(dir, max))
                     .OrderByDescending(c => c.Modified).Take(max).ToList());
+            }
+            case "conversations.search":
+            {
+                // Which of the conversations that list holds say the text, in a prompt or an answer. It's asked as the
+                // person types, so a newer search ends the one before it.
+                var text = Str(msg, "text");
+                var dir = OptStr(msg, "directory");
+                var agent = OptStr(msg, "agent");
+                var max = string.IsNullOrWhiteSpace(dir) ? 300 : 100;
+                contentSearch?.Cancel();
+                var stop = (contentSearch = new CancellationTokenSource()).Token;
+                return await Task.Run(() => ConversationSearch.Find(Agents.All.Where(a => agent == null || a.Id == agent), dir, max, text, stop));
             }
             case "findConversation":
             {

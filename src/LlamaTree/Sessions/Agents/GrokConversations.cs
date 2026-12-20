@@ -78,6 +78,10 @@ internal static class GrokConversations
     public static Conversation? Read(string id) =>
         FindSummary(id) is { } s && Updates(s.Folder) is { Length: > 0 } file ? ConversationReader.Read(id, file.FullName, GrokTranscript.Line) : null;
 
+    /// <summary>The updates <see cref="Read(string)"/> reads, to search: Grok writes a prompt or an answer a piece at a time, over many lines.</summary>
+    internal static TranscriptSource? Transcript(string id) =>
+        FindSummary(id) is { } s && Updates(s.Folder) is { Length: > 0 } file ? new TranscriptSource(file.FullName, GrokTranscript.Line, WholeMessages: false) : null;
+
     /// <summary>
     /// How full the conversation is, from the session's signals.json (contextTokensUsed of contextWindowTokens, and
     /// compactionCount), measured against where Grok compacts on its own: auto_compact_threshold_percent of the window
@@ -223,6 +227,7 @@ internal sealed class GrokConversationStore() : ConversationStore(new FirstOf(
     public override ConversationInfo? Find(string id, string directory) => GrokConversations.Find(id);
     public override bool IsSaved(string id, string directory) => GrokConversations.IsSaved(id);
     protected override Conversation? Read(string id, string directory) => GrokConversations.Read(id);
+    protected override TranscriptSource? Transcript(string id, string? directory) => GrokConversations.Transcript(id);
 
     public override ContextUsage? Context(TerminalSession session) =>
         session.Info.Conversation is { } id ? GrokConversations.Context(id) : null;

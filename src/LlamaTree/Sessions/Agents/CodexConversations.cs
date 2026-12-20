@@ -161,6 +161,10 @@ internal static class CodexConversations
     public static Conversation? Read(string id) =>
         Resumable(id) is { } open && FindRollout(open) is { } file ? ConversationReader.Read(open, file.FullName, CodexTranscript.Line) : null;
 
+    /// <summary>The rollout <see cref="Read(string)"/> reads, to search.</summary>
+    internal static TranscriptSource? Transcript(string id) =>
+        Resumable(id) is { } open && FindRollout(open) is { } file ? new TranscriptSource(file.FullName, CodexTranscript.Line) : null;
+
     /// <summary>
     /// How full the conversation <paramref name="id"/> is, from its rollout: each reply's token_count gives what it was
     /// sent and wrote (last_token_usage) and the model's window (model_context_window); a compacted line marks a
@@ -330,6 +334,7 @@ internal sealed class CodexConversationStore() : ConversationStore(new LatestInF
     public override string? ResumeTarget(string id) => CodexConversations.Resumable(id);
 
     protected override Conversation? Read(string id, string directory) => CodexConversations.Read(id);
+    protected override TranscriptSource? Transcript(string id, string? directory) => CodexConversations.Transcript(id);
 
     public override bool MovesWithFolder => true;
     public override void MoveFolder(string from, string to) => FolderMove.MoveCodexConversations(from, to);
