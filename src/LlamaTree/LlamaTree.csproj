@@ -49,6 +49,8 @@
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4258.31" />
     <Compile Remove="Hosting\Photino\**" />
+    <!-- The icon the taskbar button flashes to while a session asks you something (see MainForm.SetAsking). -->
+    <Content Include="app-asking.ico" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0' or '$(TargetFramework)' == 'net11.0'">
@@ -57,6 +59,8 @@
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
     <Compile Remove="Hosting\WinForms\**" />
     <Content Include="app.png" CopyToOutputDirectory="PreserveNewest" />
+    <!-- What the window's icon (Linux) or the Dock's (macOS) flashes to while a session asks you something (see PhotinoHost.SetAsking). -->
+    <Content Include="app-asking.png;app-asking-mac.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

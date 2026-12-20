@@ -530,7 +530,7 @@ internal static partial class Desktop
     // ---------------------------------------------------------------- running helper programs
 
     /// <summary>Starts a program and returns at once; false if it couldn't be started.</summary>
-    private static bool Run(string program, params string[] args)
+    internal static bool Run(string program, params string[] args)
     {
         try
         {

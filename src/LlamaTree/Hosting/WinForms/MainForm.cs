@@ -161,6 +161,95 @@ internal sealed class MainForm : Form, HostLink.IWindow
 
     private readonly Dictionary<string, string> servedPlugins = [];
 
+    private Icon? usualIcon, askingIcon;
+    private System.Windows.Forms.Timer? askingTimer;
+    private bool asking;
+
+    /// <summary>
+    /// While on and you're in another window: Windows flashes the taskbar button (FlashWindowEx, until you come back),
+    /// and its icon swaps between the usual one and the pink-framed one (app-asking.ico) every 700 ms. Coming back to
+    /// the window stops both; leaving it again with a session still asking starts them again.
+    /// </summary>
+    public void SetAsking(bool on)
+    {
+        asking = on;
+        if (on && ActiveForm != this) StartFlashing();
+        else StopFlashing();
+    }
+
+    public bool IsActive => ActiveForm == this;
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        StopFlashing();
+        if (tray != null) tray.Visible = false;   // its notification is done with
+        link.ActiveChanged(true);
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        if (asking) StartFlashing();
+        link.ActiveChanged(false);
+    }
+
+    private NotifyIcon? tray;
+    private string? notifiedSession;
+
+    /// <summary>
+    /// A balloon from an icon in the notification area, which Windows 10 and 11 show as a notification (and keep in
+    /// the notification centre till you come back). The icon shows only while there's one.
+    /// </summary>
+    public void Notify(string title, string body, string? session)
+    {
+        if (tray == null)
+        {
+            tray = new NotifyIcon { Icon = usualIcon ?? Icon, Text = HostLink.WindowTitle.Length < 64 ? HostLink.WindowTitle : AppHost.Title };
+            tray.BalloonTipClicked += (_, _) => FromNotification();
+            tray.MouseClick += (_, _) => FromNotification();
+        }
+        notifiedSession = session;
+        tray.Visible = true;
+        tray.ShowBalloonTip(10_000, title, body.Length > 0 ? body : " ", ToolTipIcon.None);
+    }
+
+    private void FromNotification()
+    {
+        if (WindowState == FormWindowState.Minimized) Native.ShowWindow(Handle, 9 /* SW_RESTORE: as it was before */);
+        link.NotificationClicked(notifiedSession);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) tray?.Dispose();   // or its icon lingers in the notification area
+        base.Dispose(disposing);
+    }
+
+    private void StartFlashing()
+    {
+        if (askingTimer is { Enabled: true }) return;
+        usualIcon ??= Icon;
+        var path = Path.Combine(AppContext.BaseDirectory, "app-asking.ico");
+        if (askingIcon == null && File.Exists(path)) askingIcon = new Icon(path);
+        if (askingTimer == null)
+        {
+            askingTimer = new System.Windows.Forms.Timer { Interval = 700 };
+            askingTimer.Tick += (_, _) => { if (askingIcon != null) Icon = Icon == askingIcon ? usualIcon : askingIcon; };
+        }
+        if (askingIcon != null) Icon = askingIcon;
+        askingTimer.Start();
+        Native.FlashWindow(Handle, Native.FLASHW_TRAY | Native.FLASHW_TIMERNOFG);
+    }
+
+    private void StopFlashing()
+    {
+        if (askingTimer is not { Enabled: true }) return;
+        askingTimer.Stop();
+        Icon = usualIcon;
+        Native.FlashWindow(Handle, Native.FLASHW_STOP);
+    }
+
     // ---------------------------------------------------------------- window
 
     /// <summary>True for the app page itself (ignoring any query or fragment); false for every other document, including others under app.local.</summary>

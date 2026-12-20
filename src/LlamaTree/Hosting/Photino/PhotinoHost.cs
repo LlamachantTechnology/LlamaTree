@@ -82,6 +82,8 @@ internal sealed class PhotinoHost : HostLink.IWindow
         });
         window.RegisterWebMessageReceivedHandler((_, message) => OnMessage(message));
         window.RegisterWindowClosingHandler((_, _) => OnClosing());
+        window.RegisterFocusInHandler((_, _) => OnFocus(true));   // see SetAsking
+        window.RegisterFocusOutHandler((_, _) => OnFocus(false));
         link = new HostLink(this);
 
         // Logging out, shutting down or a kill closes the window without asking; the sessions are the host's, which
@@ -135,6 +137,7 @@ internal sealed class PhotinoHost : HostLink.IWindow
         closed = true;
         link.Detach();
         foreach (var s in signals) s.Dispose();
+        askingTimer?.Dispose();
     }
 
     // ---------------------------------------------------------------- HostLink.IWindow
@@ -199,6 +202,253 @@ internal sealed class PhotinoHost : HostLink.IWindow
 
     /// <summary>The page paints the whole window, and Photino leaves the title bar to the system's light or dark.</summary>
     public void ApplyTheme(bool light, string? background) { }
+
+    private Timer? askingTimer;
+    private bool askingLit, asking, active = true;
+
+    /// <summary>
+    /// While on and you're in another window, asks for your attention the system's way (see <see cref="Attention"/>)
+    /// and swaps the icon every 700 ms: the Dock's on macOS (to app-asking-mac.png, drawn as the bundle's icon is, and
+    /// back to the bundle's), the window's elsewhere (app-asking.png and app.png), which the taskbar or dock shows where
+    /// the desktop uses the window's icon. Coming back to the window stops both; leaving it again with a session still
+    /// asking starts them again.
+    /// </summary>
+    public void SetAsking(bool on)
+    {
+        asking = on;
+        UpdateFlashing();
+    }
+
+    private void OnFocus(bool focused)
+    {
+        if (active == focused) return;
+        active = focused;
+        UpdateFlashing();
+        link.ActiveChanged(focused);
+    }
+
+    public bool IsActive => active;
+
+    /// <summary>
+    /// macOS: the Notification Center, from the app bundle (it asks you the first time whether LlamaTree may); run
+    /// outside a bundle, through AppleScript. Linux: notify-send, or the desktop's notification service over D-Bus where
+    /// that isn't installed. Clicking one brings you to the app, though not (as on Windows) to the session.
+    /// </summary>
+    public void Notify(string title, string body, string? session)
+    {
+        try
+        {
+            if (OperatingSystem.IsMacOS())
+            {
+                if (!MacNotifications.Show(title, body))
+                    Desktop.Run("/usr/bin/osascript", "-e", $"display notification {AppleScript(body)} with title {AppleScript(title)}");
+            }
+            else if (OperatingSystem.IsLinux())
+            {
+                var icon = Path.Combine(AppFiles.Folder, "app.png");
+                if (!Desktop.Run("notify-send", "--app-name=LlamaTree", "--icon=" + icon, title, body))
+                    Desktop.Run("gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications",
+                        "--method", "org.freedesktop.Notifications.Notify", GVariant("LlamaTree"), "0", GVariant(icon), GVariant(title), GVariant(body), "[]", "{}", "-1");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Couldn't show a notification: " + AppLog.Describe(ex));
+        }
+    }
+
+    /// <summary>An AppleScript string literal.</summary>
+    private static string AppleScript(string text) => "\"" + text.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+
+    /// <summary>A GVariant string literal, as gdbus reads its arguments.</summary>
+    private static string GVariant(string text) => "'" + text.Replace("\\", "\\\\").Replace("'", "\\'") + "'";
+
+    private void UpdateFlashing()
+    {
+        var flash = asking && !active && !closed;
+        if (flash == (askingTimer != null)) return;
+        askingTimer?.Dispose();
+        askingTimer = flash ? new Timer(_ => RunOnUi(() => { if (askingTimer != null) ShowAskingIcon(!askingLit); }), null, 0, 700) : null;
+        if (!flash) ShowAskingIcon(false);
+        try { Attention(flash); }
+        catch (Exception ex) { AppLog.Error("Couldn't ask for attention: " + AppLog.Describe(ex)); }
+    }
+
+    /// <summary>
+    /// The system's own call for attention: on macOS the Dock icon bounces (once: NSInformationalRequest); on Linux the
+    /// window is marked urgent, which taskbars show (highlighted, or flashing); on Windows the taskbar button flashes
+    /// until you come back.
+    /// </summary>
+    private void Attention(bool on)
+    {
+        if (OperatingSystem.IsMacOS()) MacDock.RequestAttention(on);
+        else if (OperatingSystem.IsLinux()) Gtk.SetUrgent(on);
+        else if (OperatingSystem.IsWindows())
+            Terminal.Native.FlashWindow(window.WindowHandle, on ? Terminal.Native.FLASHW_TRAY | Terminal.Native.FLASHW_TIMERNOFG : Terminal.Native.FLASHW_STOP);
+    }
+
+    /// <summary>
+    /// The macOS Notification Center (UNUserNotificationCenter), through the Objective-C runtime. Only from an app
+    /// bundle: a program run outside one has no bundle identifier, and the center throws (and so crashes) for it.
+    /// </summary>
+    private static unsafe class MacNotifications
+    {
+        private const string ObjC = "/usr/lib/libobjc.A.dylib";
+
+        [DllImport(ObjC)] private static extern IntPtr objc_getClass(string name);
+        [DllImport(ObjC)] private static extern IntPtr sel_registerName(string name);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector, IntPtr a);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector, IntPtr a, IntPtr b);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector, IntPtr a, IntPtr b, IntPtr c);
+
+        private static IntPtr center;
+        private static bool tried;
+
+        /// <summary>Shows it; false when the center can't be used here (no bundle), so it's shown another way.</summary>
+        public static bool Show(string title, string body)
+        {
+            if (!tried)
+            {
+                tried = true;
+                var bundle = Send(objc_getClass("NSBundle"), sel_registerName("mainBundle"));
+                if (Send(bundle, sel_registerName("bundleIdentifier")) == IntPtr.Zero) return false;
+                NativeLibrary.Load("/System/Library/Frameworks/UserNotifications.framework/UserNotifications");
+                center = Send(objc_getClass("UNUserNotificationCenter"), sel_registerName("currentNotificationCenter"));
+                if (center == IntPtr.Zero) return false;
+                // Asked once; macOS asks you the first time only. Alert and sound.
+                Send(center, sel_registerName("requestAuthorizationWithOptions:completionHandler:"), (IntPtr)(4 | 2), Block());
+            }
+            if (center == IntPtr.Zero) return false;
+            var content = Send(Send(objc_getClass("UNMutableNotificationContent"), sel_registerName("alloc")), sel_registerName("init"));
+            Send(content, sel_registerName("setTitle:"), NSString(title));
+            Send(content, sel_registerName("setBody:"), NSString(body));
+            var request = Send(objc_getClass("UNNotificationRequest"), sel_registerName("requestWithIdentifier:content:trigger:"),
+                NSString(Guid.NewGuid().ToString()), content, IntPtr.Zero);
+            Send(center, sel_registerName("addNotificationRequest:withCompletionHandler:"), request, IntPtr.Zero);
+            Send(content, sel_registerName("release"));
+            return true;
+        }
+
+        /// <summary>An autoreleased NSString (on the main thread, whose run loop drains it).</summary>
+        private static IntPtr NSString(string text)
+        {
+            var utf8 = Marshal.StringToCoTaskMemUTF8(text);
+            try { return Send(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), utf8); }
+            finally { Marshal.FreeCoTaskMem(utf8); }
+        }
+
+        /// <summary>A global block that does nothing: the completion handler requestAuthorization needs. Made once, kept.</summary>
+        private static IntPtr block;
+
+        private static IntPtr Block()
+        {
+            if (block != IntPtr.Zero) return block;
+            var isa = NativeLibrary.GetExport(NativeLibrary.Load("/usr/lib/libSystem.B.dylib"), "_NSConcreteGlobalBlock");
+            var descriptor = Marshal.AllocHGlobal(2 * IntPtr.Size);
+            Marshal.WriteIntPtr(descriptor, 0, IntPtr.Zero);                     // reserved
+            Marshal.WriteIntPtr(descriptor, IntPtr.Size, 4 * IntPtr.Size);       // the block's size (isa, flags+reserved, invoke, descriptor)
+            block = Marshal.AllocHGlobal(4 * IntPtr.Size);
+            Marshal.WriteIntPtr(block, 0, isa);
+            Marshal.WriteInt32(block, IntPtr.Size, 1 << 28);                     // BLOCK_IS_GLOBAL
+            Marshal.WriteInt32(block, IntPtr.Size + 4, 0);
+            Marshal.WriteIntPtr(block, 2 * IntPtr.Size, (IntPtr)(delegate* unmanaged<IntPtr, byte, IntPtr, void>)&Done);
+            Marshal.WriteIntPtr(block, 3 * IntPtr.Size, descriptor);
+            return block;
+        }
+
+        [UnmanagedCallersOnly]
+        private static void Done(IntPtr self, byte granted, IntPtr error) { }
+    }
+
+    /// <summary>GTK's urgency hint, on this process's windows (Photino's is the only one).</summary>
+    private static class Gtk
+    {
+        [DllImport("libgtk-3.so.0")] private static extern IntPtr gtk_window_list_toplevels();
+        [DllImport("libgtk-3.so.0")] private static extern void gtk_window_set_urgency_hint(IntPtr window, bool setting);
+        [DllImport("libglib-2.0.so.0")] private static extern void g_list_free(IntPtr list);
+
+        public static void SetUrgent(bool on)
+        {
+            var list = gtk_window_list_toplevels();
+            // A GList: data, then next.
+            for (var node = list; node != IntPtr.Zero; node = Marshal.ReadIntPtr(node, IntPtr.Size))
+                gtk_window_set_urgency_hint(Marshal.ReadIntPtr(node), on);
+            g_list_free(list);
+        }
+    }
+
+    private void ShowAskingIcon(bool lit)
+    {
+        if (lit == askingLit) return;
+        try
+        {
+            if (OperatingSystem.IsMacOS())
+            {
+                MacDock.SetIcon(lit ? Path.Combine(AppFiles.Folder, "app-asking-mac.png") : null);
+            }
+            else
+            {
+                var icon = Path.Combine(AppFiles.Folder, lit ? "app-asking.png" : "app.png");
+                if (File.Exists(icon)) window.IconFile = icon;
+            }
+            askingLit = lit;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Couldn't flash the icon: " + AppLog.Describe(ex));
+            askingTimer?.Dispose();
+            askingTimer = null;
+        }
+    }
+
+    /// <summary>The Dock's icon, through AppKit: NSApp.applicationIconImage.</summary>
+    private static class MacDock
+    {
+        private const string ObjC = "/usr/lib/libobjc.A.dylib";
+
+        [DllImport(ObjC)] private static extern IntPtr objc_getClass(string name);
+        [DllImport(ObjC)] private static extern IntPtr sel_registerName(string name);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector, IntPtr arg);
+
+        /// <summary>Loaded once, and kept (retained) for the run.</summary>
+        private static IntPtr image;
+
+        /// <summary>Shows the PNG at <paramref name="path"/> as the Dock's icon, or with null the app's own again. On the main thread.</summary>
+        public static void SetIcon(string? path)
+        {
+            if (path != null && image == IntPtr.Zero)
+            {
+                if (!File.Exists(path)) return;
+                var utf8 = Marshal.StringToCoTaskMemUTF8(path);
+                try
+                {
+                    var str = Send(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), utf8);
+                    image = Send(Send(objc_getClass("NSImage"), sel_registerName("alloc")), sel_registerName("initWithContentsOfFile:"), str);
+                }
+                finally { Marshal.FreeCoTaskMem(utf8); }
+                if (image == IntPtr.Zero) return;
+            }
+            Send(App, sel_registerName("setApplicationIconImage:"), path != null ? image : IntPtr.Zero);
+        }
+
+        private static IntPtr App => Send(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+
+        /// <summary>The bounce asked for, to cancel; 0 when none.</summary>
+        private static IntPtr request;
+
+        /// <summary>Bounces the Dock icon once (NSInformationalRequest), or cancels that. On the main thread.</summary>
+        public static void RequestAttention(bool on)
+        {
+            if (on) request = Send(App, sel_registerName("requestUserAttention:"), 10 /* NSInformationalRequest */);
+            else if (request != IntPtr.Zero)
+            {
+                Send(App, sel_registerName("cancelUserAttentionRequest:"), request);
+                request = IntPtr.Zero;
+            }
+        }
+    }
 
     public void CloseNow()
     {

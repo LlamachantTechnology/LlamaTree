@@ -292,6 +292,8 @@ host.addEventListener('message', (e) => {
     case 'host.failed': onHostFailed(m); break;
     case 'host.reconnecting': onReconnecting(m); break;
     case 'machine': onMachine(m); break;
+    case 'window.active': windowActive = !!m.active; break;
+    case 'notification.clicked': onNotificationClicked(m.id); break;
     case 'servers.tooMany': toast(`${m.server} has more than ${m.shown} sessions (${m.listed}). Only ${m.shown} of them are shown here.`, true); break;
     case 'files.opened': toast(`Opened a read-only copy of ${m.name} from ${m.server}. Changes to it aren’t saved on the server: edit the file there, through the session.`); break;
     case 'files.browse': browseServerFolder(m.path, m.select, m.server); break;
@@ -2533,6 +2535,7 @@ function setAsking(s, on) {
   renderTileState(s);
   syncControlStatus(s);
   renderDocTabs();
+  if (on && s.running) askingAlert(s);
 }
 
 /** How a command's agent shows on screen that it's asking (its profile's asks, as regexes), or null. */
@@ -12419,6 +12422,11 @@ function themeMenu(x, y) {
     { label: 'Dim the others side by side', checked: cues.dim, action: () => setCue('dim', !cues.dim) },
     { label: 'Show the name when you switch', checked: cues.flash, action: () => setCue('flash', !cues.flash) },
     '-',
+    { header: 'When a session needs your answer (and you’re elsewhere)' },
+    { label: IS_MAC ? 'Flash the Dock icon' : 'Flash the taskbar icon', checked: askCues.flash, action: () => setAskCue('flash', !askCues.flash) },
+    { label: 'Play a sound', checked: askCues.sound, action: () => setAskCue('sound', !askCues.sound) },
+    { label: 'Show a notification', checked: askCues.notify, action: () => setAskCue('notify', !askCues.notify) },
+    '-',
     ...navLayoutItems(),
     '-',
     { header: 'Plugins' },
@@ -14285,6 +14293,79 @@ function syncForeground() {
 }
 setInterval(syncForeground, 1000);
 document.addEventListener('visibilitychange', syncForeground);
+
+// ---- when a session needs your answer and you're in another window
+//
+// Each can be turned off or on (Theme menu): the taskbar or Dock icon flashes (on unless turned off), a chime plays, and
+// the system shows a notification, which brings you to the session. The window says whether it's the one you're in
+// (window.active): the page's focus doesn't (the window can be in front with nothing in the page focused).
+
+const askCues = {
+  flash: store.get('askFlash', true),
+  sound: store.get('askSound', false),
+  notify: store.get('askNotify', false),
+};
+/** Whether the window is the one you're in, as it last said; until it says, it is (it opens in front). */
+let windowActive = true;
+
+function setAskCue(name, on) {
+  askCues[name] = on;
+  store.set('ask' + name[0].toUpperCase() + name.slice(1), on);
+  syncAskingIcon();
+  // Turned on, it's shown once, so you know what to expect.
+  if (on && name === 'sound') playAskSound();
+  if (on && name === 'notify') post({ type: 'window.notify', title: 'LlamaTree', body: 'Like this: when a session needs your answer and you’re in another window.' });
+}
+
+/** Tells the window while a session is asking you something (and the flash is on): it flashes while you're elsewhere. */
+let toldAsking = false;
+function syncAskingIcon() {
+  const on = askCues.flash && state.sessions.some((s) => statusClass(s) === 'asking');
+  if (on === toldAsking) return;
+  toldAsking = on;
+  post({ type: 'window.asking', on });
+}
+setInterval(syncAskingIcon, 1000);
+
+/** A session has just started asking you something (see setAsking): the chime and the notification, if you're elsewhere. */
+function askingAlert(s) {
+  syncAskingIcon();
+  if (windowActive) return;
+  if (askCues.sound) playAskSound();
+  if (askCues.notify) {
+    const p = projectOf(s);
+    post({ type: 'window.notify', id: s.id, title: `${s.name} needs your answer`, body: p ? `In ${p.name}` : 'A session is asking you something.' });
+  }
+}
+
+/** The chime: two soft notes, rising. Made here, so it's the same on every system. */
+let askAudio = null;
+function playAskSound() {
+  try {
+    askAudio ??= new AudioContext();
+    if (askAudio.state === 'suspended') askAudio.resume();
+    const t = askAudio.currentTime + 0.02;
+    for (const [freq, at] of [[784, 0], [1175, 0.14]]) {   // G5, then D6
+      const osc = askAudio.createOscillator(), gain = askAudio.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0, t + at);
+      gain.gain.linearRampToValueAtTime(0.25, t + at + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + at + 0.6);
+      osc.connect(gain).connect(askAudio.destination);
+      osc.start(t + at);
+      osc.stop(t + at + 0.65);
+    }
+  } catch { /* no audio here */ }
+}
+
+/** A notification was clicked: to the session it was about. */
+function onNotificationClicked(id) {
+  const s = state.byId.get(id);
+  if (!s) return;
+  revealSession(s);
+  expand(s.id);
+}
 
 /**
  * Types a prompt a session sent this one (send_prompt) and sends it, as relayNotify does: not while you're typing in
