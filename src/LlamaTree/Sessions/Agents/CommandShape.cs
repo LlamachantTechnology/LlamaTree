@@ -196,8 +196,11 @@ internal static class CommandBuilder
         bool nameable = false, named = false;
         if (!parsed.PicksOwnConversation)
         {
+            // What the agent's files name as the conversation to reopen goes on the command line: only a conversation id does
+            // (a leading "-" would be read as an option).
+            string? Target(string id) => facts.ResumeTarget(id) is { } target && TerminalSession.IsConversationId(target) ? target : null;
             var own = TerminalSession.IsConversationId(launch.Conversation) ? launch.Conversation : null;
-            var reopen = own != null && (shape.NewConversationWithId != null || !launch.NewConversation) ? facts.ResumeTarget(own) : null;
+            var reopen = own != null && (shape.NewConversationWithId != null || !launch.NewConversation) ? Target(own) : null;
             if (reopen != null && facts.IsSaved(reopen))
                 (result, reopened) = (Resume(shape, result, reopen), true);
             else if (own != null && shape.NewConversationWithId != null)
@@ -212,7 +215,7 @@ internal static class CommandBuilder
             }
             else if (launch.NewConversation)
                 result = ParsedCommand.StripContinue(shape, result);
-            else if (launch.ResumeOnce is { } once && TerminalSession.IsPlainId(once) && facts.ResumeTarget(once) is { } then && facts.IsSaved(then))
+            else if (launch.ResumeOnce is { } once && TerminalSession.IsConversationId(once) && Target(once) is { } then && facts.IsSaved(then))
                 (result, reopened) = (Resume(shape, result, then), true);
             else if (shape.ContinueNeedsAConversation && parsed.Has(shape.ContinueOptions) && !facts.FolderHasConversation())
                 result = ParsedCommand.StripContinue(shape, result);

@@ -24,6 +24,9 @@ internal static class OpenCodeConversations
 
     private static string? home;
 
+    /// <summary>The program its commands are run with. Tests point it elsewhere.</summary>
+    internal static string Program { get; set; } = "opencode";
+
     /// <summary>Its database: OPENCODE_DB (in the data folder when it's relative), or opencode.db there.</summary>
     internal static string Database =>
         Environment.GetEnvironmentVariable("OPENCODE_DB") is { Length: > 0 } set ? Path.Combine(Home, set) : Path.Combine(Home, "opencode.db");
@@ -321,11 +324,11 @@ internal static class OpenCodeConversations
     {
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            return HeadlessAgent.RunCommandAsync(Agents.OpenCode, "opencode " + arguments, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "", "read its conversations", timeout.Token).GetAwaiter().GetResult();
+            // Not RunCommandAsync, waited for: a session's start asks on the app's thread, which its awaits come back to.
+            return HeadlessAgent.RunCommand(Agents.OpenCode, Program + " " + arguments, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "read its conversations", TimeSpan.FromSeconds(20));
         }
-        catch (Exception ex) when (ex is InvalidOperationException or IOException or OperationCanceledException or System.ComponentModel.Win32Exception)
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
         {
             return null;
         }

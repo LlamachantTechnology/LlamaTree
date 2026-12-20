@@ -85,6 +85,12 @@ internal sealed class SessionInfo
         if (Borrowed == null && (to == null || StartedBy != to)) Borrowed = new SessionLoan(StartedBy, Within, keepFolder ? Directory : null);
     }
 
+    /// <summary>
+    /// Lent to a session other than <paramref name="to"/>, which holds it until it stops: not <paramref name="to"/>'s to
+    /// take as well (whose it goes back to would be lost, and two would drive it).
+    /// </summary>
+    public bool LentToAnother(string to) => Borrowed != null && StartedBy != to;
+
     /// <summary>Ends a loan (see <see cref="Borrowed"/>): the session is as it was before it. False when it wasn't borrowed.</summary>
     public bool GiveBack()
     {
@@ -128,10 +134,12 @@ internal sealed class SessionInfo
     /// gives the session the name it was given here, not the one still saved there.
     /// </para>
     /// </summary>
+    /// <remarks>The name is the agent's, so it's kept as <see cref="SafeName.Clean"/> leaves it: no control characters, and short.</remarks>
     /// <returns>Whether anything changed (to be saved).</returns>
     public bool TakeAgentName(string? name)
     {
         if (name == null) return false;
+        name = SafeName.Clean(name);
         // Renamed before its conversation was known (claude --continue): the name now seen there is one it already had.
         var learned = RenamedTo != null && RenamedConversation == null && Conversation != null;
         if (learned) RenamedConversation = Conversation;
@@ -181,7 +189,7 @@ internal sealed class SessionInfo
     /// Notes <paramref name="name"/> as the agent's name for the conversation the session is in now, without taking it:
     /// for a session made on a conversation that has one, so the first name a later /rename gives it is taken.
     /// </summary>
-    public void NoteAgentName(string name) => (AgentName, AgentNameOf) = (name, Conversation);
+    public void NoteAgentName(string name) => (AgentName, AgentNameOf) = (SafeName.Clean(name), Conversation);
 
     /// <summary>
     /// Follows a start of a new conversation the app could name on the command line (<see cref="BuiltCommand.Nameable"/>).

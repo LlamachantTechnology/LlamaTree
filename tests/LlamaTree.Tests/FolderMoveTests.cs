@@ -139,6 +139,26 @@ public sealed class FolderMoveTests : IDisposable
         Assert.Contains(ConversationIndex.List(to, 10), c => c.SessionId == "c1");
     }
 
+    /// <summary>L-A4: the rewritten copy that replaces a transcript keeps its mode (0600 mustn't become the default 0644).</summary>
+    [UnixFact]
+    public void A_rewritten_transcript_keeps_its_file_mode()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var from = Folder("work");
+        var to = Path.Combine(top, "moved");
+        foreach (var mode in new[] { UnixFileMode.UserRead | UnixFileMode.UserWrite, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead })
+        {
+            var file = Path.Combine(top, $"t-{(int)mode}.jsonl");
+            File.WriteAllText(file, Line(new { type = "user", cwd = from, sessionId = "c1" }));
+            File.SetUnixFileMode(file, mode);
+
+            FolderMove.RewriteCwd(file, from, to);
+
+            Assert.Equal(to, JsonDocument.Parse(File.ReadAllText(file)).RootElement.GetProperty("cwd").GetString());   // it was rewritten
+            Assert.Equal(mode, File.GetUnixFileMode(file));
+        }
+    }
+
     [Fact]
     public void Codex_conversations_of_the_folder_are_listed_for_the_new_one()
     {

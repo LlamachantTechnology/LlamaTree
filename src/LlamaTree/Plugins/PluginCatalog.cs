@@ -99,7 +99,8 @@ internal static partial class PluginCatalog
                 var bom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
                 using var doc = JsonDocument.Parse(bytes.AsMemory(bom));
                 var root = doc.RootElement;
-                var title = Str(root, "title") is { Length: > 0 } t ? t.Trim() : name;
+                // Shown, and typed into a session's terminal when the plugin messages it: no control characters, and short.
+                var title = Sessions.SafeName.Clean(Str(root, "title")) is { Length: > 0 } t ? t : name;
                 var entry = (Str(root, "entry") is { Length: > 0 } en ? en : "index.html").Replace('\\', '/').TrimStart('/');
                 if (!InFolder(dir, entry))
                 {

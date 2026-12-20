@@ -43,6 +43,7 @@ const PATHS = {
   server: 'M2.5 2.5h11v4.5h-11zM2.5 9h11v4.5h-11zM5 4.75h.01M5 11.25h.01',   // a server: a session that runs on one
   mail: 'M2 4h12v8.5H2zM2 4.5l6 4.5 6-4.5',   // unread messages
   save: 'M2.5 2.5h9l2 2v9h-11zM5 2.5v3.5h5v-3.5M5 13.5v-4h6v4',   // Save as a new theme
+  paperclip: 'M14.3 7.4l-6.1 6.1a4 4 0 0 1-5.7-5.7l6.1-6.1a2.7 2.7 0 0 1 3.8 3.8l-6.1 6.1a1.3 1.3 0 0 1-1.9-1.9l5.7-5.7',   // attach images or files
   warn: 'M8 2l6.5 11.5h-13zM8 6.5v3.5M8 12h.01',   // something couldn't be loaded
   markAllow: 'M3.5 8.5l3 3 6-7',                                          // Permissions: allowed
   markAsk: 'M5.8 5.8a2.2 2.2 0 1 1 3.2 2c-.7.4-1 .9-1 1.6v.6M8 12.6h.01',  // Permissions: you're asked first
@@ -294,11 +295,13 @@ host.addEventListener('message', (e) => {
     case 'host.failed': onHostFailed(m); break;
     case 'host.reconnecting': onReconnecting(m); break;
     case 'machine': onMachine(m); break;
+    case 'window.active': windowActive = !!m.active; break;
+    case 'notification.clicked': onNotificationClicked(m.id); break;
     case 'servers.tooMany': toast(`${m.server} has more than ${m.shown} sessions (${m.listed}). Only ${m.shown} of them are shown here.`, true); break;
     case 'files.opened': toast(`Opened a read-only copy of ${m.name} from ${m.server}. Changes to it aren’t saved on the server: edit the file there, through the session.`); break;
     case 'files.browse': browseServerFolder(m.path, m.select, m.server); break;
     case 'fileProblem': toast(m.text, true, 20000); break;   // a damaged file of the app's, set aside (JsonFile)
-    case 'exited': onExited(m.id, m.code); break;
+    case 'exited': onExited(m.id, m.code, m.lent); break;
     case 'git.status': onGitStatus(m); break;
     case 'panels': onPanels(m); break;
     case 'typePrompt': if (m.send) controlPrompt(m.id, m.text); else typePrompt(m.id, m.text); break;   // send: a team's hand-off or briefing
@@ -314,7 +317,8 @@ host.addEventListener('message', (e) => {
     case 'agent.state': { const s = state.byId.get(m.id); if (s?.running) reportState(s, m.state); break; }
     // restart: a stopped session an agent starts again (start_session with the conversation it holds), as Enter in it
     // would; or a team's collaborator given its next step after it had stopped.
-    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); else if (s && m.restart && !s.running) restartSession(s); break; }
+    // Not while a start of it is still on its way: the host's restart would stop the process that one started.
+    case 'control.start': { const s = state.byId.get(m.id); if (s && !s.started) startSession(s); else if (s && m.restart && !s.running && !s.startPending) restartSession(s); break; }
     case 'control.prompt': controlPrompt(m.id, m.text); break;
     case 'plugins.grants': applyGrants(m.grants); break;
     case 'plugins.changed': loadPlugins().then(() => renderGit()); break;   // a server's plugins arrived or changed
@@ -497,9 +501,24 @@ function applySessionColor(s) {
 }
 
 /** The strip under an open terminal: its colour, name, project and branch, and, side by side, which one you're typing in. */
+/**
+ * The paperclip where you type, as a chat box has: images or files from anywhere on this computer, attached as dropped ones are
+ * (see attachFiles). It sits on the line you type on, at its end (placeAttach). Where the terminal shows no input box
+ * (Codex, a shell, or scrolled away from it) it's at the start of the name strip under the terminal, or in the header
+ * when the strip is off.
+ */
+function attachButton(s) {
+  return s.running && h('button', {
+    class: 'attach-btn', title: 'Attach images or files: pick them, and their paths are pasted where you type (Claude Code and Codex attach an image)',
+    onmousedown: (e) => e.preventDefault(),   // keep the keyboard in the terminal
+    onclick: () => attachFiles(s),
+  }, iconEl('paperclip'), 'Attach');
+}
+
 function renderStrip(s) {
   const p = projectOf(s), gs = gitSummary(s);
   fill(s.strip,
+    attachButton(s),
     h('span', { class: 'strip-dot' }),
     h('span', { class: 'strip-name' }, s.name),
     p && h('span', { class: 'strip-sub' }, p.name),
@@ -2136,10 +2155,10 @@ function createSession(info) {
     noteTyped(s, data);
     post({ type: 'input', id: s.id, data });
   });
-  term.onResize(() => { syncPtySize(s); pinInput(s); });
+  term.onResize(() => { syncPtySize(s); pinInput(s); placeAttach(s); });
   // Scrolled up, the input box is shown at the bottom (pinInput), kept up to date as the agent writes.
-  term.onScroll(() => pinInput(s));
-  term.onWriteParsed(() => { if (s.pin || term.buffer.active.viewportY < term.buffer.active.baseY) pinInput(s, true); });
+  term.onScroll(() => { pinInput(s); placeAttach(s); });
+  term.onWriteParsed(() => { if (s.pin || term.buffer.active.viewportY < term.buffer.active.baseY) pinInput(s, true); placeAttach(s, true); });
   term.onTitleChange((t) => { s.title = t; renderTileHeader(s); });
   // Some agents (Codex) report what they're doing in an OSC 7501 sequence, "state=working:app=codex" (see reportState).
   term.parser.registerOscHandler(7501, (data) => {
@@ -2246,8 +2265,10 @@ function syncPtySize(s) {
 function requestStart(s, type, extra) {
   const { cols, rows } = s.term;
   s.ptySize = { cols, rows };
+  s.startPending = true;   // until the host answers (see control.start)
   return request(type, { id: s.id, cols, rows, theme: s.startedTheme, ...extra })
-    .then((r) => { if (r?.prompted) s.act.starting = false; s.running = true; s.exitCode = null; syncPtySize(s); renderTileHeader(s); renderSessionTabs(); });
+    .then((r) => { if (r?.prompted) s.act.starting = false; s.running = true; s.exitCode = null; syncPtySize(s); renderTileHeader(s); renderSessionTabs(); })
+    .finally(() => { s.startPending = false; });
 }
 
 /** The coding agent a command runs (one of state.agents, as the host's Agents.For), or null for any other command. */
@@ -2310,7 +2331,7 @@ function onReplay(id, data) {
   s.term.write(data, () => { s.act.drawnAt = performance.now(); s.replaying = false; });
 }
 
-function onExited(id, code) {
+function onExited(id, code, lent) {
   const s = state.byId.get(id);
   if (!s) return;
   s.running = false;
@@ -2324,10 +2345,17 @@ function onExited(id, code) {
   renderSessionTabs();
   // Quit on its own (/exit, or exit in a shell): code 0, where LlamaTree stopping it says null and a crash another code.
   // Not ended with Ctrl+C or Ctrl+D just now: that leaves it at the prompt to start again (with Enter).
-  const interrupted = s.interruptedAt != null && performance.now() - s.interruptedAt < INTERRUPT_KEEPS_MS;
+  const now = performance.now();
+  const interrupted = s.interruptedAt != null && now - s.interruptedAt < INTERRUPT_KEEPS_MS;
   s.interruptedAt = null;
-  if (code === 0 && !interrupted && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
+  // Only a quit you made: Enter at the keyboard just before (/exit, exit), not one another session's agent caused by
+  // sending it a prompt. Never one lent to another session (lent): close_session promises that tab is never removed.
+  const yours = s.enterKeyAt != null && now - s.enterKeyAt < QUIT_BY_YOU_MS;
+  if (code === 0 && yours && !lent && !interrupted && closeOnQuit() && closesWhenItQuits(s)) closeQuitSession(s);
 }
+
+/** How soon after your Enter a quit counts as yours (see onExited): /exit or exit ends it within a second or two. */
+const QUIT_BY_YOU_MS = 30000;
 
 /** How long after Ctrl+C or Ctrl+D a session that ends stays open: Claude quits on the second within a few seconds. */
 const INTERRUPT_KEEPS_MS = 5000;
@@ -2514,6 +2542,7 @@ function setAsking(s, on) {
   renderTileState(s);
   syncControlStatus(s);
   renderDocTabs();
+  if (on && s.running) askingAlert(s);
 }
 
 /** How a command's agent shows on screen that it's asking (its profile's asks, as regexes), or null. */
@@ -2589,6 +2618,27 @@ function syncStatus(root) {
   }
 }
 
+/**
+ * Animations that never end (a status dot's motion, a working tab's shimmer, spinners, the light cycle) step ANIM_FPS
+ * times a second rather than at the screen's rate. While anything moves, WebView2 draws the window again on every frame
+ * the screen shows, so on a 240 Hz monitor one breathing dot kept the graphics card drawing 240 times a second. Each is
+ * held paused and moved on here, on the page clock it would have run on (so syncStatus's timing still holds): the same
+ * motion, drawn a fraction as often. One-offs (a settle, a fade) are short and left to run as they are.
+ */
+const ANIM_FPS = 30;
+const stepped = new WeakMap();   // animation → the start time it runs from
+setInterval(() => {
+  if (document.hidden) return;
+  const now = document.timeline.currentTime;
+  for (const a of document.getAnimations()) {
+    if (a.effect?.getTiming().iterations !== Infinity) continue;
+    // New, or started again (syncStatus sets a start time, which plays it): take it over from there.
+    if (a.playState === 'running') { stepped.set(a, a.startTime ?? now); a.pause(); }
+    const start = stepped.get(a);
+    if (start !== undefined) a.currentTime = now - start;
+  }
+}, 1000 / ANIM_FPS);
+
 function renderTileState(s) {
   s.tile.classList.toggle('attention', s.attention);
   const d = dotState(s);
@@ -2647,7 +2697,9 @@ function renderTileHeader(s) {
   const paired = expanded && sideBySide();
   const gs = gitSummary(s);
   if (s.railCopy) s.railCopy.hidden = !readsReplies(s);   // its command may have changed, or the agents only just been told
+  placeAttach(s);   // it started, stopped, opened or closed
   fill(s.header,
+    expanded && attachButton(s),   // only shown when it's neither on the line you type on nor in the name strip
     h('span', { class: 'dot ' + statusClass(s), title: statusText(s) }),
     h('span', { class: 'tile-name', title: conversationLine(s) }, s.name),
     serverTag(s),
@@ -3948,6 +4000,7 @@ function handleShortcut(e) {
   if (mod(e) && !e.shiftKey && !e.altKey && (k === 'w' || k === 'W') && docHasKeys()) { closeDoc(docs.active); return true; }
   if (e.ctrlKey && k === 'Tab') { cycle(e.shiftKey ? -1 : 1); return true; }
   if (mod(e) && e.shiftKey && (k === 'G' || k === 'g')) { toggleGit(); return true; }
+  if (mod(e) && e.shiftKey && !e.altKey && (k === 'F' || k === 'f')) { openFind(); return true; }
   if (mod(e) && e.shiftKey && (k === 'N' || k === 'n')) { showAddDialog(); return true; }
   // Ctrl+Shift+T: another session like the one you're on, at once. Ctrl+Shift+R: a new session resuming a conversation.
   if (mod(e) && e.shiftKey && !e.altKey && (k === 'T' || k === 't')) { if ($('#modalHost').hidden) newSessionLikeCurrent(); return true; }
@@ -3971,6 +4024,8 @@ function terminalKey(s, e) {
   }
   // Sending a prompt from further up goes back down to see the answer (typing there doesn't: see pinInput).
   if (e.type === 'keydown' && e.key === 'Enter' && !e.shiftKey && s.pin) s.term.scrollToBottom();
+  // Your own Enter, at the keyboard (a paste, or a notice LlamaTree types, isn't): see onExited.
+  if (e.type === 'keydown' && e.key === 'Enter' && !e.shiftKey) s.enterKeyAt = performance.now();
   if (handleShortcut(e)) { e.preventDefault(); e.stopPropagation(); return false; }
   // Shift+Enter inserts a newline in Claude Code's prompt (same as Alt+Enter). Cancel the keydown and swallow the
   // keypress as well: xterm turns an uncancelled Enter keypress into a second CR, which submits the prompt.
@@ -4026,6 +4081,16 @@ async function pasteClipboard(s) {
 async function pasteClipboardFiles(s) {
   try {
     await pastePaths(s, await request('clipboard.files'));
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+/** The paperclip on a session: files picked in this computer's file dialog are pasted as their paths, as dropped ones are. */
+async function attachFiles(s) {
+  try {
+    await pastePaths(s, await request('pickFiles'));
+    if (isOpen(s)) s.term.focus();
   } catch (err) {
     toast(err.message, true);
   }
@@ -4313,6 +4378,7 @@ function terminalMenuItems(s) {
     // Copy leaves out the input box's frame and joins its wrapped lines; this copies it as it shows.
     s.term.hasSelection() && selectionText(s) !== selectionText(s, true) && { label: 'Copy as shown', action: inTerminal(() => copySelection(s, true)) },
     { label: 'Paste', kbd: 'Ctrl+V', action: inTerminal(() => pasteClipboard(s)) },
+    s.running && { label: 'Attach images or files…', action: () => attachFiles(s) },
     { label: 'Select all', action: inTerminal(() => s.term.selectAll()) },
     { label: 'Select with the keyboard', kbd: IS_MAC ? '⌘⇧M' : 'Ctrl+Shift+M', action: () => { s.term.focus(); startMark(s); } },
     { label: 'Clear scrollback', action: inTerminal(() => s.term.clear()) },
@@ -4470,6 +4536,55 @@ function pinInput(s, written = false) {
     });
     const box = s.pin.lastChild;
     box.replaceChildren(...Array.from({ length: rows.last - rows.first + 1 }, (_, i) => renderRow(s, rows.first + i, cellW, theme)));
+  });
+}
+
+/**
+ * Puts the attach button on the line you type on: at the end of the input box's first row (the box's end, which may
+ * be short of the terminal's), or on the rule above it
+ * once your text reaches that far. Without a box in view the button in the name strip (or the header) shows instead
+ * (.tile.attach-inline hides those). At most once a frame, and after the agent's writing settles, as for pinInput:
+ * it clears and redraws its box for each key.
+ */
+function placeAttach(s, written = false) {
+  if (!s.term) return;
+  clearTimeout(s.attachSettle);
+  if (written) {
+    s.attachWritten ??= performance.now();
+    if (performance.now() - s.attachWritten < 200) { s.attachSettle = setTimeout(() => placeAttach(s), 40); return; }
+  }
+  s.attachWritten = null;
+  if (s.attachQueued) return;
+  s.attachQueued = true;
+  requestAnimationFrame(() => {
+    s.attachQueued = false;
+    const b = s.term.buffer.active;
+    const screen = s.surface.querySelector('.xterm-screen');
+    const box = s.running && isOpen(s) && screen ? inputBox(s) : null;
+    const shown = (y) => y >= b.viewportY && y < b.viewportY + s.term.rows;
+    if (!box || box.bottom < box.top || !shown(box.top)) {
+      s.attach?.remove(); s.attach = null;
+      s.tile.classList.remove('attach-inline');
+      return;
+    }
+    if (!s.attach) {
+      s.attach = attachButton(s);
+      s.attach.classList.add('attach-on-line');
+      s.attach.addEventListener('pointerdown', (e) => e.stopPropagation());   // not the start of a selection in the terminal
+      s.surface.append(s.attach);
+    }
+    s.tile.classList.add('attach-inline');
+    const cellW = screen.offsetWidth / s.term.cols, cellH = screen.offsetHeight / s.term.rows;
+    const height = Math.min(18, Math.floor(cellH));
+    s.attach.style.height = height + 'px';
+    const cells = Math.ceil(s.attach.offsetWidth / cellW) + 2;   // its width, a cell clear of the edge and one of your text
+    const end = Math.min(s.term.cols, rowText(s, box.ruleTop).length);   // where the box ends: an agent may draw it narrower than the terminal
+    const taken = rowText(s, box.top).length > end - cells;
+    const y = taken && shown(box.ruleTop) ? box.ruleTop : box.top;
+    Object.assign(s.attach.style, {
+      top: screen.offsetTop + (y - b.viewportY) * cellH + (cellH - height) / 2 + 'px',
+      left: screen.offsetLeft + (end - 1) * cellW - s.attach.offsetWidth + 'px',
+    });
   });
 }
 
@@ -5085,6 +5200,16 @@ function confirmMoveFolder(s, target) {
   ]);
 }
 
+/** The snippet as text and <mark>s, with each place it says q (lower case) marked. */
+function markedText(snippet, q) {
+  const parts = [];
+  const lower = snippet.toLowerCase();
+  let from = 0;
+  for (let at; q && (at = lower.indexOf(q, from)) >= 0; from = at + q.length)
+    parts.push(snippet.slice(from, at), h('mark', {}, snippet.slice(at, at + q.length)));
+  return [...parts, snippet.slice(from)];
+}
+
 /**
  * Searchable list of Claude Code's and Codex's saved conversations (optionally limited to one folder, or one agent's).
  * onPick(conv, confirm) fires on click; confirm is true for a double-click. Each conversation's agent is conv.agent.
@@ -5092,10 +5217,28 @@ function confirmMoveFolder(s, target) {
  * (onShowAll tells the caller, so a picker built again stays that way).
  */
 function conversationPicker({ directory = null, agent = null, server = null, within = null, onShowAll = () => {}, onPick }) {
-  const search = h('input', { placeholder: 'Search conversations by title, prompt or folder…', spellcheck: 'false' });
+  const search = h('input', { placeholder: 'Search conversations by title, folder or what was said…', spellcheck: 'false' });
   const list = h('div', { class: 'conv-list' }, h('div', { class: 'conv-empty' }, 'Loading conversations…'));
   let all = [];
   let selected = null;
+  // What was said in them is searched where they're kept, a moment after the typing stops: said holds, for the text
+  // it was asked for, where each conversation that says it does (by agent and id). Until it answers, and from a
+  // computer whose LlamaTree can't search, the list is narrowed by title, prompt and folder alone.
+  let said = { q: '', found: null };
+  let saidTimer = 0;
+  const keyOf = (c) => c.agent + ' ' + c.sessionId;
+  const searchSaid = () => {
+    clearTimeout(saidTimer);
+    const q = search.value.trim().toLowerCase();
+    if (q === said.q) return;
+    said = { q, found: null };
+    if (q.length < 2) return;
+    saidTimer = setTimeout(() => {
+      request('conversations.search', { text: q, directory, agent, ...onServer(server) })
+        .then((r) => { if (said.q === q) { said.found = new Map((r || []).map((m) => [keyOf(m), m])); render(); } })
+        .catch(() => { if (said.q === q) { said.found = new Map(); render(); } });
+    }, 250);
+  };
   const chip = within && h('button', {
     class: 'chip conv-within',
     title: `Only conversations in ${within}. Click to show all of them.`,
@@ -5106,15 +5249,19 @@ function conversationPicker({ directory = null, agent = null, server = null, wit
 
   const render = () => {
     const q = search.value.trim().toLowerCase();
+    const found = said.q === q ? said.found : null;
+    const searching = q.length >= 2 && !found;
     const items = all.filter((c) => (!within || normPath(c.cwd) === normPath(within))
-      && (!q || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q))));
+      && (!q || found?.has(keyOf(c)) || [c.title, c.firstPrompt, c.lastPrompt, c.cwd, c.branch].some((v) => v && v.toLowerCase().includes(q))));
+    const more = searching && h('div', { class: 'conv-empty conv-searching' }, 'Searching what was said…');
     if (!items.length) {
-      list.replaceChildren(h('div', { class: 'conv-empty' }, all.length ? (within && !q ? 'No saved conversations in this folder.' : 'No conversations match.') : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
+      list.replaceChildren(more || h('div', { class: 'conv-empty' }, all.length ? (within && !q ? 'No saved conversations in this folder.' : 'No conversations match.') : directory ? 'No saved conversations for this folder.' : 'No saved conversations found.'));
       return;
     }
     list.replaceChildren(...items.slice(0, 200).map((c) => {
       const open = openIn(c);
       const prompt = c.lastPrompt && c.lastPrompt !== c.firstPrompt ? c.lastPrompt : c.firstPrompt;
+      const match = found?.get(keyOf(c));
       return h('div', {
         class: 'conv-item' + (selected === c ? ' selected' : '') + (open ? ' open' : ''),
         title: `${c.title}\n${c.cwd ?? ''}\nSession ${c.sessionId}${open ? `\nAlready open in "${open.name}"` : ''}`,
@@ -5126,11 +5273,12 @@ function conversationPicker({ directory = null, agent = null, server = null, wit
         open ? h('span', { class: 'conv-open' }, 'open in ' + open.name)
           : Date.now() - new Date(c.modified) < 3 * 60000 && h('span', { class: 'conv-open', title: 'Updated in the last few minutes — it may still be running in another terminal' }, 'active now')),
       h('div', { class: 'conv-meta' }, [!directory && c.cwd, c.branch && 'on ' + c.branch, relTime(c.modified)].filter(Boolean).join('  ·  ')),
-      prompt && h('div', { class: 'conv-prompt' }, prompt));
-    }));
+      match ? h('div', { class: 'conv-prompt conv-said', title: match.prompt ? 'In a prompt you sent' : 'In an answer' }, h('span', { class: 'conv-who' }, match.prompt ? 'You: ' : 'Answer: '), ...markedText(match.snippet, q))
+        : prompt && h('div', { class: 'conv-prompt' }, prompt));
+    }), ...(more ? [more] : []));
   };
 
-  search.addEventListener('input', render);
+  search.addEventListener('input', () => { searchSaid(); render(); });
   request('conversations', { directory, agent, ...onServer(server) })
     .then((r) => { all = r || []; render(); })
     .catch((e) => list.replaceChildren(h('div', { class: 'conv-empty' }, e.message)));
@@ -6898,7 +7046,7 @@ function reopenItems() {
 }
 
 function resetDock() {
-  const tabs = ['changes', 'repo', 'reviews', ...dock.groups.flatMap((g) => g.tabs).filter((t) => isPanelTab(t) || isPluginDockTab(t))];
+  const tabs = [...Object.keys(GIT_TABS), ...dock.groups.flatMap((g) => g.tabs).filter((t) => isPanelTab(t) || isPluginDockTab(t))];
   for (const g of dock.groups) { g.el?.remove(); g.divider?.remove(); }
   dock.groups = [{ tabs, active: 'changes', bySession: {}, size: 1 }];
   saveDock();
@@ -7239,7 +7387,7 @@ function trustBanner(s) {
   const detail = t.keys.map((k) => (k.where === 'hook' ? `hook ${k.key}` : `${k.key} = ${k.value ?? ''}`) + `  (${k.where})`).join('\n');
   return h('div', { class: 'infobar trust-bar', title: `${detail}\n\nUntil you trust it, LlamaTree turns its filters off and won't run commands that would use the rest.` },
     h('span', { class: 'msg' }, `This repository's own settings can run programs: ${short}. Trust it?`),
-    h('button', { class: 'btn primary', onclick: () => setRepoTrust(s, true) }, 'Trust'),
+    h('button', { class: 'btn primary', onclick: () => setRepoTrust(s, true, t.hash) }, 'Trust'),
     h('button', { class: 'btn', onclick: () => { trustPutOff.add(`${t.repo}|${t.hash}`); s.trustAsked = false; renderGit(); } }, 'Not now'));
 }
 
@@ -7250,9 +7398,13 @@ function askRepoTrust(s) {
   if (currentSession() === s) renderGit();
 }
 
-async function setRepoTrust(s, trusted) {
+/**
+ * Trusts the repository's settings, or stops trusting them. Trusting sends the hash of the settings the banner showed
+ * (`hash`), not the latest status's: if they changed after it was drawn, the app refuses and the new ones are shown.
+ */
+async function setRepoTrust(s, trusted, hash = s.git?.trust?.hash) {
   try {
-    await request('git.trust', { id: s.id, trusted, hash: s.git?.trust?.hash });
+    await request('git.trust', { id: s.id, trusted, hash });
     s.trustAsked = false;
     s.info = { text: trusted ? 'Trusted. This repository’s own settings apply again; try the command again if one was refused.'
       : 'No longer trusted. This repository’s filters are off again, and commands that would use its other settings ask first.' };
@@ -7594,14 +7746,17 @@ function suggestLevelMenu(s, x, y) {
   ]);
 }
 
-/** Who writes a session's suggested commit message: its agent, or the first installed one that can (the host says which) for a session whose agent can't. */
+/**
+ * Who writes a session's suggested commit message: its agent when it can change nothing (Claude, Codex, Grok), else the first of those
+ * installed (the host says which). With none installed, an agent that keeps its tools writes, once you say yes (see withConsent).
+ */
 function suggestedBy(s) {
   const agent = agentOf(s.command);
   return agent?.suggests ? agent.name : state.suggestFallback ?? 'Claude';
 }
 
 /**
- * Visual Studio's "Generate commit message": the session's agent writes one for what Commit would take. It replaces the box's text
+ * Visual Studio's "Generate commit message": the session's agent (see suggestedBy) writes one for what Commit would take. It replaces the box's text
  * as an edit, so Ctrl+Z brings back what was there.
  */
 async function suggestCommitMessage(s) {
@@ -7609,7 +7764,17 @@ async function suggestCommitMessage(s) {
   s.suggesting = true;
   s.commitUi?.update();
   try {
-    const text = await request('git.suggestMessage', { id: s.id, detail: suggestLevel() });
+    const detail = suggestLevel();
+    const text = await withConsent('suggest:' + s.id, (allow) => request('git.suggestMessage', { id: s.id, detail, allow }), ({ name }) => ({
+      title: `Let ${name} write the commit message?`,
+      body: [
+        h('p', {}, 'None of Claude Code, Codex or Grok is installed: they write it with no way to change anything.'),
+        h('p', {}, `${name} would write it with its tools on. The changes are text from wherever they came from (a pull request, a vendored file), and text there could have ${name} read or change your files, or run commands.`),
+        h('p', {}, 'You’re asked each time. Read changes you didn’t write before you say yes.'),
+      ],
+      ok: `Use ${name}`,
+    }));
+    if (typeof text === 'symbol') return;   // said no (or asked already, which the busy button doesn't let happen)
     const msg = s.commitUi?.msg;
     if (msg?.isConnected) {
       msg.focus();
@@ -7627,6 +7792,75 @@ async function suggestCommitMessage(s) {
   } finally {
     s.suggesting = false;
     s.commitUi?.update();
+  }
+}
+
+/** Who is asking for a yes now ('suggest:<session id>' or 'plugin:<plugin id>'), and when each plugin was last told no. */
+const consentAsking = new Set();
+const consentRefused = new Map();
+/** After a no, a plugin's further questions are refused without asking for this long, so it can't keep the dialog coming back. */
+const CONSENT_QUIET_MS = 60_000;
+/** The Yes button waits this long, so a click or Enter meant for something else doesn't answer it. */
+const CONSENT_ARM_MS = 1_000;
+/** What withConsent gives back when the person said no. */
+const CONSENT_NO = Symbol('no');
+/** What it gives back when the person wasn't asked: the same asker's question is waiting for their answer already. */
+const CONSENT_BUSY = Symbol('busy');
+/** What it gives back when a plugin was told no within the last minute: not asked again, and not sent to the host. */
+const CONSENT_QUIET = Symbol('quiet');
+
+const consentQuiet = (who) => who.startsWith('plugin:') && Date.now() - (consentRefused.get(who) ?? 0) < CONSENT_QUIET_MS;
+
+/**
+ * Sends a request that may need the person's yes: Suggest, or a plugin's question, when no agent that answers without asking is
+ * installed. send(allow) makes the request; when the host answers { consent }, the person is asked (dialog(consent) gives the
+ * title, body and Yes label) and, on yes, it's sent again with the one-use token. Gives back the host's answer, or CONSENT_NO,
+ * CONSENT_BUSY or CONSENT_QUIET. A request that needs no yes always just runs. The dialog waits for an open dialog to close rather
+ * than replace it; when it had to wait, the host is asked again first, so the token (good for five minutes) is a fresh one. One
+ * asker has one question waiting at a time (the host keeps a few tokens per asker, never pushing out another's); after a no, a
+ * plugin isn't asked again for a minute, nor sent to the host meanwhile.
+ */
+async function withConsent(who, send, dialog) {
+  if (consentQuiet(who)) return CONSENT_QUIET;
+  let res = await send(undefined);
+  if (!res?.consent) return res;
+  // Taken only now, with a question for the person: with Claude installed, a plugin's questions all just run (round 8).
+  if (consentAsking.has(who)) return CONSENT_BUSY;
+  if (consentQuiet(who)) return CONSENT_QUIET;
+  consentAsking.add(who);
+  try {
+    // Wait for any open dialog to close, asking the host again after a wait (for a fresh token), and again until no dialog
+    // opened meanwhile: the person's own dialog is never replaced by this one.
+    while (!$('#modalHost').hidden) {
+      while (!$('#modalHost').hidden) await new Promise((r) => setTimeout(r, 250));
+      res = await send(undefined);
+      if (!res?.consent) return res;
+    }
+    const issued = Date.now();
+    const { title, body, ok: okLabel } = dialog(res.consent);
+    const yes = await new Promise((resolve) => {
+      let answered = false;
+      const answer = (v) => { if (!answered) { answered = true; resolve(v); } };
+      const ok = h('button', { class: 'btn primary', disabled: true, onclick: () => { answer(true); closeModal(); } }, okLabel);
+      openModal(title, h('div', { class: 'consent-body' }, body), [
+        h('button', { class: 'btn', 'data-autofocus': true, onclick: () => { answer(false); closeModal(); } }, 'Cancel'),
+        ok,
+      ]);
+      onModalClose = () => answer(false);   // closed any other way
+      setTimeout(() => { ok.disabled = false; }, CONSENT_ARM_MS);
+    });
+    if (!yes) {
+      consentRefused.set(who, Date.now());
+      return CONSENT_NO;
+    }
+    const again = await send(res.consent.token);
+    if (again?.consent) {
+      throw new Error(Date.now() - issued > 4.5 * 60_000 ? 'That yes came too late: it’s good for five minutes. Try again.'
+        : 'That yes couldn’t be used: the agents installed changed, or it was replaced by a newer question. Try again.');
+    }
+    return again;
+  } finally {
+    consentAsking.delete(who);
   }
 }
 
@@ -7844,7 +8078,8 @@ async function gitOp(s, type, paths) {
 
 async function renderRepo(s, body) {
   if (!s.git?.isRepo) {
-    body.replaceChildren(h('div', { class: 'git-message' }, s.git ? `${s.directory} is not inside a Git repository.` : 'Loading…'));
+    // A git error (a Git too old to run here, say) is said as it is in Git Changes, not passed off as "no repository".
+    body.replaceChildren(h('div', { class: 'git-message' }, !s.git ? 'Loading…' : s.git.error ? `Git error: ${s.git.error}` : `${s.directory} is not inside a Git repository.`));
     return;
   }
   // An unborn branch has no history to load, and git log would only fail.
@@ -8118,14 +8353,16 @@ function branchPr(s, name) {
   return entry.data;
 }
 
-async function pushBranch(s, name) {
+/** In flight's Push: the branch goes to the remote under its own name (`to`: origin/feature, say), never into the branch it was started from. */
+async function pushBranch(s, name, to) {
   s.pushing ??= new Set();
   if (s.pushing.has(name)) return;
   s.pushing.add(name);
   renderGit();
   try {
     const out = (await request('git.pushBranch', { id: s.id, branch: name }))?.trim();
-    toast(out ? `Pushed ${name}.\n${out}` : `Pushed ${name}.`);
+    const done = to ? `Pushed ${name} to ${to}.` : `Pushed ${name}.`;
+    toast(out ? `${done}\n${out}` : done);
     s.branchPrs?.delete(name);   // a first push makes "Create pull request" the next step
   } catch (e) {
     toast(e.message, true);
@@ -8139,6 +8376,12 @@ async function pushBranch(s, name) {
 // ---- Delete branch
 // Any local branch can go, merged or not: the dialog says first what would be lost with it, and offers to delete its copy
 // on the remote too (the last choice is remembered). A branch that's only on the remote can be deleted there.
+
+/**
+ * Whether "Also delete origin/<branch>" starts ticked: the choice remembered from the last delete, but never for the base
+ * branch, nor when the remote copy is the base. Deleting origin/main takes it from everyone, so that is ticked by hand.
+ */
+const preTickRemoteDelete = (info, remembered) => !!remembered && !info.isBase && !info.remoteIsBase;
 
 /**
  * Asks, then deletes a branch: a local one by its name, or with remote set, a remote one by In flight's name for it
@@ -8161,6 +8404,8 @@ async function deleteBranch(s, name, remote = false) {
   const error = h('div', { class: 'form-error', hidden: true });
   const ok = h('button', { class: 'btn danger primary' }, remote ? 'Delete on remote' : 'Delete branch');
   let alsoRemote = null;
+  // The base branch's box is never ticked for you, and ticking it there isn't remembered for other branches either.
+  const remembers = !info.isBase && !info.remoteIsBase;
   const body = [];
   if (remote) {
     body.push(h('div', {}, `Delete ${info.branch} on ${info.remote}? It goes for everyone who uses ${info.remote}.`));
@@ -8170,7 +8415,8 @@ async function deleteBranch(s, name, remote = false) {
       : 'Every commit on it is on a branch you have here.'));
   } else {
     const base = info.baseBranch;
-    const copy = info.remote ? `${info.remote}/${info.remoteBranch}` : null;
+    // Its copy on the remote is a branch of its own name, never one it tracks under another (a fix tracking origin/develop).
+    const copy = info.remote && info.remoteBranch === name && info.remoteTip ? `${info.remote}/${info.remoteBranch}` : null;
     body.push(h('div', {}, `Delete the branch ${name}?`));
     if (info.isBase) {
       body.push(h('div', { class: 'form-error' }, `${name} is the base branch: In flight, Reviews and the graph compare every branch with it. Delete it only if you mean to stop using it.`));
@@ -8188,7 +8434,7 @@ async function deleteBranch(s, name, remote = false) {
       body.push(h('div', { class: 'dim' }, base && copy ? `It isn't merged into ${base}, but ${copy} has all its commits.` : 'Every commit on it is on another branch too.'));
     }
     if (copy) {
-      alsoRemote = h('input', { type: 'checkbox', checked: !!store.get('deleteRemoteBranch', false) });
+      alsoRemote = h('input', { type: 'checkbox', checked: preTickRemoteDelete(info, store.get('deleteRemoteBranch', false)) });
       // Deleting the copy that keeps the commits loses them after all.
       const keeps = !info.isBase && !info.merged && !info.lost;
       const note = h('div', { class: 'form-error', hidden: true }, `Then nothing keeps its commits that ${base} doesn't have.`);
@@ -8200,12 +8446,16 @@ async function deleteBranch(s, name, remote = false) {
   }
   body.push(error);
   ok.onclick = async () => {
-    if (alsoRemote) store.set('deleteRemoteBranch', alsoRemote.checked);
+    if (alsoRemote && remembers) store.set('deleteRemoteBranch', alsoRemote.checked);
     ok.disabled = true;
     ok.textContent = 'Deleting…';
     try {
-      const r = await request('git.deleteBranch', remote ? { id: s.id, branch: name, remote: true }
-        : { id: s.id, branch: name, deleteRemote: !!alsoRemote?.checked, tip: info.tip });
+      // With what the dialog showed: the host deletes on the remote only if that is still exactly what it would delete.
+      const r = await request('git.deleteBranch', remote ? { id: s.id, branch: name, remote: true,
+          remoteName: info.remote, remoteRef: 'refs/heads/' + info.branch, remoteTip: info.tip }
+        : alsoRemote?.checked ? { id: s.id, branch: name, deleteRemote: true, tip: info.tip,
+          remoteName: info.remote, remoteRef: 'refs/heads/' + info.remoteBranch, remoteTip: info.remoteTip }
+        : { id: s.id, branch: name, deleteRemote: false, tip: info.tip });
       closeModal();
       if (r.remoteError) toast(`${r.message}\n${r.remoteError}`, true);
       else toast(r.message);
@@ -8254,6 +8504,9 @@ function branchDeleted(s, localName, refs) {
   renderGit();
 }
 
+/** A local branch whose upstream has another name than its own: Push publishes it under its own name, and tracks that. */
+const tracksAnother = (b) => !b.remote && !!b.upstream && !!b.pushTo && b.upstream !== b.pushTo;
+
 /**
  * What a branch needs next: its group (attention, progress, stale, push, review, remote), what to say, and the one
  * action that moves it on.
@@ -8265,7 +8518,8 @@ function branchNext(s, r, b, base) {
   const days = b.date ? (Date.now() - Date.parse(b.date)) / 86_400_000 : 0;
   const goTo = (x) => ({ label: `Go to ${x.name}`, run: () => expand(x.id) });
   const show = { label: 'Show in graph', run: () => expandBranch(s, { ref: (b.remote ? 'refs/remotes/' : 'refs/heads/') + b.name, name: b.name }) };
-  const pushIt = { label: s.pushing?.has(b.name) ? 'Pushing…' : 'Push', run: () => pushBranch(s, b.name), busy: s.pushing?.has(b.name) };
+  const pushIt = { label: s.pushing?.has(b.name) ? 'Pushing…' : 'Push', run: () => pushBranch(s, b.name, b.pushTo), busy: s.pushing?.has(b.name),
+    title: b.pushTo ? `Push to ${b.pushTo}. Never forced` : 'Push. Never forced' };
 
   if (b.remote) return { group: 'remote', text: `Only on ${b.name.split('/')[0]}: nobody has it here`, action: show };
   if (asking) return { group: 'attention', tone: 'bad', text: `${asking.name} needs your answer`, action: goTo(asking) };
@@ -8279,6 +8533,8 @@ function branchNext(s, r, b, base) {
   }
   if (days > STALE_DAYS && !sessions.length) return { group: 'stale', text: `No commits for ${Math.floor(days)} days`, action: show };
   if (!b.upstream) return { group: 'push', text: `Not pushed: only on this computer`, action: pushIt };
+  // It tracks a branch of another name (started from origin/main, say): Push doesn't send it there.
+  if (tracksAnother(b)) return { group: 'push', text: `Not pushed: it tracks ${b.upstream}, and Push sends it to ${b.pushTo} instead`, action: pushIt };
   if (b.unpushed > 0) return { group: 'push', text: `${plural(b.unpushed, 'commit')} not pushed yet`, action: pushIt };
 
   // Ready for review: reviewing it here comes first, then its pull request once you've approved it.
@@ -8409,7 +8665,7 @@ function inFlightCard(s, r, b, base, next) {
   const clashes = r.overlaps.filter((o) => (o.a === b.name || o.b === b.name) && o.conflicts?.length).map((o) => (o.a === b.name ? o.b : o.a));
   const pr = !b.remote && b.upstream ? s.branchPrs?.get(b.name)?.data : null;
   const rv = reviewStatus(s, b);
-  const push = b.remote ? null : b.upstream ? (b.unpushed ? `${b.unpushed} to push` : 'pushed') : (b.ahead ? 'not pushed' : null);
+  const push = b.remote ? null : b.upstream && !tracksAnother(b) ? (b.unpushed ? `${b.unpushed} to push` : 'pushed') : (b.ahead ? 'not pushed' : null);
   const more = (e) => {
     e.stopPropagation();
     const rect = e.currentTarget.getBoundingClientRect();
@@ -8417,7 +8673,7 @@ function inFlightCard(s, r, b, base, next) {
       { label: 'Review', action: () => openReview(s, ref, b.name) },
       { label: 'Show in graph', action: () => expandBranch(s, { ref, name: b.name }) },
       ...sessions.map((x) => ({ label: `Go to ${x.name}`, action: () => expand(x.id) })),
-      !b.remote && (b.ahead > 0 || b.unpushed > 0) && { label: 'Push', action: () => pushBranch(s, b.name) },
+      !b.remote && (b.ahead > 0 || b.unpushed > 0) && { label: b.pushTo ? `Push to ${b.pushTo}` : 'Push', action: () => pushBranch(s, b.name, b.pushTo) },
       pr?.pr && { label: `Open pull request #${pr.pr.number}`, action: () => request('openUrl', { uri: pr.pr.url }) },
       pr && !pr.pr && { label: 'Create pull request', action: () => request('openUrl', { uri: pr.newUrl }) },
       '-',
@@ -8437,7 +8693,7 @@ function inFlightCard(s, r, b, base, next) {
     h('div', { class: 'if-line if-next' },
       h('span', { class: 'if-status' + (next.tone ? ' ' + next.tone : '') }, next.text),
       next.action && h('button', { class: 'btn if-action' + (next.group === 'push' || next.group === 'review' ? ' primary' : ''), disabled: !!next.action.busy,
-        onclick: next.action.run }, next.action.label),
+        title: next.action.title, onclick: next.action.run }, next.action.label),
       // Any branch with work of its own can be reviewed, whatever it needs next.
       b.ahead > 0 && !/^Review/.test(next.action?.label || '') && h('button', {
         class: 'btn if-action', title: 'Its changes file by file: tick them off, and comment for the agent working on it',
@@ -11051,6 +11307,132 @@ setInterval(async () => {
   }
 }, CONV_POLL_MS);
 
+// ---- Find: what was said in the sessions' conversations
+// A box in the top bar that finds text in the conversation each session is in (its prompts and the agent's answers, as
+// the Conversation tab shows them). Nothing shows until something is typed: then the places found drop down under the
+// box, and picking one opens that session's Conversation tab there. Each session is asked on its own
+// (conversation.find), so one on a server is asked there, results come in as they're found, and a newer search just
+// stops listening to the old.
+
+const FIND_AT_ONCE = 3;
+const findView = { box: null, input: null, pop: null, status: null, out: null, q: '', run: 0, asked: 0, pending: 0, results: [], timer: 0 };
+
+function buildFind() {
+  const v = findView;
+  v.input = h('input', { type: 'search', placeholder: 'Find in conversations…', 'aria-label': 'Find in your sessions’ conversations', spellcheck: 'false' });
+  v.box = h('label', { id: 'findBox', class: 'find-box', title: 'Find what was said in your sessions’ conversations (Ctrl+Shift+F)' }, iconEl('search'), v.input);
+  v.status = h('div', { class: 'find-status' });
+  v.out = h('div', { class: 'find-results' });
+  v.pop = h('div', { class: 'find-pop', role: 'dialog', 'aria-label': 'Places found', hidden: true }, v.status, v.out);
+  document.body.append(v.pop);
+  v.input.addEventListener('input', () => { clearTimeout(v.timer); v.timer = setTimeout(runFind, 250); });
+  // What was found last comes back with the box, until something else is typed.
+  v.input.addEventListener('focus', showFindPop);
+  v.input.addEventListener('keydown', (e) => {
+    // Enter searches again now: the conversations have moved on since.
+    if (e.key === 'Enter') { clearTimeout(v.timer); runFind(); }
+    else if (e.key === 'Escape') { if (!v.pop.hidden) e.stopPropagation(); v.pop.hidden = true; }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); v.out.querySelector('.find-row')?.focus(); }
+  });
+  // Up and down through the places found, and back up into the box.
+  v.pop.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.stopPropagation(); v.input.focus(); v.pop.hidden = true; return; }   // focus first: the box shows the list as it's focused
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    const rows = [...v.out.querySelectorAll('.find-row')];
+    const at = rows.indexOf(document.activeElement) + (e.key === 'ArrowDown' ? 1 : -1);
+    if (at < 0) v.input.focus(); else rows[Math.min(at, rows.length - 1)]?.focus();
+  });
+  document.addEventListener('pointerdown', (e) => { if (!v.pop.hidden && !v.pop.contains(e.target) && !v.box.contains(e.target)) v.pop.hidden = true; }, true);
+  window.addEventListener('resize', placeFindPop);
+  placeFindBox();
+}
+
+/** The box sits before the version, in whichever bar the layout has that in (see applyNavLayout). */
+function placeFindBox() {
+  if (findView.box) ($('#remoteBadge') ?? $('#appVersion')).before(findView.box);
+}
+
+/** The places found drop down from the box, once there's something typed to find. */
+function showFindPop() {
+  const v = findView;
+  v.pop.hidden = v.q.length < 2;
+  placeFindPop();
+}
+
+function placeFindPop() {
+  const v = findView;
+  if (!v.pop || v.pop.hidden) return;
+  const r = v.box.getBoundingClientRect();
+  const width = Math.min(560, window.innerWidth - 16);
+  v.pop.style.width = width + 'px';
+  v.pop.style.top = r.bottom + 4 + 'px';
+  v.pop.style.left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8)) + 'px';
+  v.pop.style.maxHeight = Math.max(160, window.innerHeight - r.bottom - 24) + 'px';
+}
+
+/** Ctrl+Shift+F: the box, ready to type in. */
+function openFind() {
+  findView.input.focus();
+  findView.input.select();
+}
+
+/** The sessions whose conversations are read, the one you're on first; not those of hidden projects. */
+const findSessions = () => state.sessions.filter((s) => readsReplies(s) && isVisible(s))
+  .sort((a, b) => (b.id === state.currentId) - (a.id === state.currentId));
+
+function runFind() {
+  const v = findView;
+  const q = v.input.value.trim();
+  const run = ++v.run;
+  const sessions = q.length >= 2 ? findSessions() : [];
+  Object.assign(v, { q, asked: sessions.length, pending: sessions.length, results: [] });
+  drawFind();
+  showFindPop();
+  let next = 0;
+  const worker = async () => {
+    while (next < sessions.length && run === v.run) {
+      const order = next++;
+      const s = sessions[order];
+      let r = null;
+      try { r = await request('conversation.find', { id: s.id, text: q }); } catch { /* it went away, or its server's LlamaTree can't search yet */ }
+      if (run !== v.run) return;
+      if (r?.found && r.matches.length) v.results.push({ id: s.id, order, title: r.title, matches: r.matches, total: r.total });
+      v.pending--;
+      drawFind();
+    }
+  };
+  for (let i = 0; i < FIND_AT_ONCE; i++) worker();
+}
+
+function drawFind() {
+  const v = findView;
+  const groups = v.results.filter((r) => state.byId.has(r.id)).sort((a, b) => a.order - b.order);
+  const places = groups.reduce((n, r) => n + r.total, 0);
+  v.status.textContent = !v.asked ? 'No session here has a conversation LlamaTree reads.'
+    : v.pending ? `Searching… ${v.asked - v.pending} of ${plural(v.asked, 'session')}${places ? `, ${plural(places, 'place')} so far` : ''}`
+    : places ? `${plural(places, 'place')} in ${plural(groups.length, 'session')}`
+    : `Nothing found in ${plural(v.asked, 'session')}.`;
+  const q = v.q.toLowerCase();
+  // Under the session's name, where it is: its project and the conversation it's in (Project / Conversation title).
+  const tagOf = (r) => [projectOf(state.byId.get(r.id))?.name, r.title].filter(Boolean).join(' / ');
+  v.out.replaceChildren(...groups.map((r) => h('section', { class: 'find-group' },
+    h('div', { class: 'find-session' }, h('span', { class: 'find-name' }, state.byId.get(r.id).name),
+      h('span', { class: 'find-count' }, r.total > r.matches.length ? `the first ${r.matches.length} of ${r.total}` : String(r.total))),
+    tagOf(r) && h('div', { class: 'find-tag', title: tagOf(r) }, tagOf(r)),
+    r.matches.map((m) => h('button', { class: 'find-row', title: 'Open the conversation here', onclick: () => openFound(r.id, m.index) },
+      h('span', { class: 'conv-who' }, `${m.prompt ? 'You' : 'Answer'}${m.time ? ' · ' + relTime(m.time) : ''}: `), ...markedText(m.snippet, q))))));
+}
+
+/** Opens the session's Conversation tab at the turn found: a stopped session's too, read as it was saved. */
+async function openFound(id, index) {
+  const s = state.byId.get(id);
+  findView.pop.hidden = true;
+  if (!s) return;
+  if (!s.convFull) await loadConversation(s, true);
+  openConversation(s, index);
+}
+
 // ---- copying a reply
 
 /** Whether the session runs an agent whose conversation the app reads, so its replies can be copied. */
@@ -11540,7 +11922,7 @@ function projectRows(projectId) {
     const o = s.git?.root && projectView.repos.get(s.git.root.toLowerCase());
     rows.push({
       path: s.directory, branch: s.git?.branch ?? null, main: false, missing: false, ahead: 0, behind: 0, changes: 0, merged: false,
-      repo: null, sessions: [s], noRepo: s.git ? !s.git.isRepo : false, pending: !s.git || (s.git.isRepo && !o), error: o?.error ?? null,
+      repo: null, sessions: [s], noRepo: s.git ? !s.git.isRepo : false, gitError: s.git?.isRepo ? null : s.git?.error ?? null, pending: !s.git || (s.git.isRepo && !o), error: o?.error ?? null,
     });
   }
   return rows;
@@ -11621,7 +12003,7 @@ function renderProjectView() {
     },
     h('span', { class: 'dot ' + (lead ? statusClass(lead) : 'exited'), title: lead ? statusText(lead) : 'No session in this worktree' }),
     h('div', { class: 'pv-branch' },
-      h('b', { title: row.branch ?? '' }, row.branch ?? (row.noRepo ? 'not a Git repository' : row.pending ? '…' : '(detached)')),
+      h('b', { title: row.branch ?? row.gitError ?? '' }, row.branch ?? (row.gitError ? 'Git can’t be used here' : row.noRepo ? 'not a Git repository' : row.pending ? '…' : '(detached)')),
       h('span', { title: row.path }, row.path, row.main ? ' · main worktree' : '', row.missing ? ' · folder missing' : '')),
     h('div', { class: 'pv-session' }, row.sessions.length
       ? row.sessions.map((s, i) => [i > 0 && ', ', h('span', { class: 'pv-name', title: s.name }, s.name)])
@@ -11705,7 +12087,7 @@ function projectRowDetail(row, files, overlapOf, pr) {
 
   // Worth knowing
   const hints = [];
-  if (row.noRepo) hints.push({ text: 'This folder isn\'t in a Git repository, so there\'s nothing to compare.' });
+  if (row.noRepo) hints.push({ text: row.gitError ?? 'This folder isn\'t in a Git repository, so there\'s nothing to compare.' });
   if (row.pending) hints.push({ text: 'Reading the repository…' });
   if (row.error) hints.push({ text: row.error, warn: true });
   if (row.behind && base) hints.push({ text: `${row.behind} commit${row.behind === 1 ? '' : 's'} behind ${base}: bring ${base} in before opening or updating a pull request.` });
@@ -12192,7 +12574,7 @@ async function showRemoteAccessDialog() {
       if (st.addresses.length) parts.push(h('ul', { class: 'remote-access-list' }, st.addresses.map((a) =>
         h('li', {}, code(a.address), ` on ${a.network}`, a.tailscale ? ' (Tailscale: reachable from your other networks too)' : ''))));
       if (st.passwordSignIn) parts.push(h('p', { class: 'remote-access-warn' }, 'Password sign-in is on, so anyone who can reach this PC can try passwords. LlamaTree only needs keys. ',
-        h('button', { class: 'btn', disabled: !!busy, onclick: () => run('Turning off password sign-in…', 'remoteAccess.enable', { keysOnly: true, publicNetworks: false }) }, 'Turn off password sign-in')));
+        h('button', { class: 'btn', disabled: !!busy, onclick: () => run('Turning off password sign-in…', 'remoteAccess.passwordsOff', {}) }, 'Turn off password sign-in')));   // only that: the firewall rule stays on the networks it's on
       if (st.defaultShell) parts.push(h('p', { class: 'remote-access-warn' }, `OpenSSH Server runs commands in ${st.defaultShell} (its DefaultShell setting). LlamaTree needs cmd, its default: remove that setting for LlamaTree to connect.`));
     } else {
       parts.push(h('p', {}, 'Turning it on installs Windows’ own OpenSSH Server (from Windows Update; it can take a few minutes), starts it now and with Windows, and opens it in the firewall. Windows may ask for your permission once. Your sessions here keep running in your desktop session, and your other computers show them beside their own.'));
@@ -12782,6 +13164,11 @@ function themeMenu(x, y) {
     { label: 'Dim the others side by side', checked: cues.dim, action: () => setCue('dim', !cues.dim) },
     { label: 'Show the name when you switch', checked: cues.flash, action: () => setCue('flash', !cues.flash) },
     '-',
+    { header: 'When a session needs your answer (and you’re elsewhere)' },
+    { label: IS_MAC ? 'Flash the Dock icon' : 'Flash the taskbar icon', checked: askCues.flash, action: () => setAskCue('flash', !askCues.flash) },
+    { label: 'Play a sound', checked: askCues.sound, action: () => setAskCue('sound', !askCues.sound) },
+    { label: 'Show a notification', checked: askCues.notify, action: () => setAskCue('notify', !askCues.notify) },
+    '-',
     ...navLayoutItems(),
     '-',
     { header: 'Plugins' },
@@ -12968,6 +13355,7 @@ function showAccentDialog() {
 
 $('#btnUpdate').addEventListener('click', showUpdateDialog);
 $('#btnTheme').innerHTML = icon('theme');
+buildFind();
 // The plugins folder is read again each time, so a plugin added since is on the menu.
 $('#btnTheme').addEventListener('click', async (e) => { const r = e.currentTarget.getBoundingClientRect(); await Promise.all([loadPlugins(), loadThemes()]); themeMenu(r.right - 260, r.bottom + 2); });
 request('app.version').then((v) => {
@@ -13544,15 +13932,16 @@ const PLUGIN_ACCESS = {
   },
   ask: {
     verb: 'ask Claude about your sessions', title: 'Ask Claude about your sessions',
-    about: 'Put questions about the sessions it sees to Claude, run once each time with your own sign-in, over their conversations. Claude runs with no tools, so it can’t read files, run commands or change anything. Without Claude Code installed, Codex answers instead, and Codex can read your files. The plugin sees the answers. Needs “See your sessions” too.',
+    about: 'Put questions about the sessions it sees to Claude, run once each time with your own sign-in, over their conversations. Claude runs with no tools to read files, run commands or change anything with, and a file named in a question as @path isn’t read either. Without Claude Code installed, you’re asked each time before another agent answers. The plugin sees the answers. Needs “See your sessions” too.',
     dialog: (p) => [
       h('p', {}, `${p.title} is a plugin, from ${plugins.folder}\\${p.id}. It asks to put questions about your sessions to Claude:`),
       h('ul', {},
         h('li', {}, 'each question runs Claude Code once (Codex sessions too), headless, with your own sign-in, the way Suggest a commit message does, and counts against your usage;'),
         h('li', {}, 'the question goes with the sessions’ conversations: your prompts, what the agent answered and the tools it used;'),
-        h('li', {}, 'Claude runs with no tools or MCP servers and saves no conversation: it sees only what is sent to it, and can’t read a file, run a command or change anything;'),
-        h('li', {}, h('strong', {}, 'without Claude Code installed, Codex answers instead. '),
-          'It runs read-only, so it can’t change anything, but it can read any file you can (your SSH keys, say), and a plugin could ask it to and see what it read.')),
+        h('li', {}, 'Claude runs with no tools or MCP servers and saves no conversation, so it has nothing to read a file, run a command or change anything with;'),
+        h('li', {}, 'Claude Code itself reads a file named as @path in what it’s asked, even with no tools. So LlamaTree sends every @ as ＠, which Claude Code doesn’t read, and the plugin can’t have a file read that way;'),
+        h('li', {}, h('strong', {}, 'without Claude Code installed, you’re asked each time before another agent answers. '),
+          'Codex can read any file you can (your SSH keys, say) even when run read-only, and the others may keep their tools, so a plugin could have it read a file and see what it read. Allowing this doesn’t let one answer without asking.')),
       h('p', {}, 'The plugin sees the answers. Allow only a plugin you trust. You can change your answer any time in Permissions, on the palette menu.'),
     ],
   },
@@ -14492,9 +14881,11 @@ function relayNotify(s) {
     s.wokenAt = null;
   }
   relay.told[s.id] = n;
-  const names = [...(relay.from[s.id] ?? [])].map((id) => `"${relayName(id)}"`);
+  // A name is someone else's text (a plugin's title, a name another agent gave its conversation): typed with no keys of
+  // its own, so it can't end the paste and have the rest typed as keys, and no longer than a name needs to be.
+  const names = [...(relay.from[s.id] ?? [])].map((id) => `"${typeable(relayName(id)).slice(0, 100)}"`);
   const text = `[LlamaTree] ${n === 1 ? 'A message has' : `${n} messages have`} come from ${names.length ? names.join(' and ') : 'another session'}. Read ${n === 1 ? 'it' : 'them'} with the read_messages tool, and answer with send_message: the sender doesn't see what you write here.`;
-  s.term.paste(text);
+  s.term.paste(typeable(text));
   // The turn this starts answers the other session, so its end doesn't flag this one (see turnEnded).
   s.act.forMessages = true;
   s.act.waitingBefore = s.attention;
@@ -14645,6 +15036,79 @@ function syncForeground() {
 }
 setInterval(syncForeground, 1000);
 document.addEventListener('visibilitychange', syncForeground);
+
+// ---- when a session needs your answer and you're in another window
+//
+// Each can be turned off or on (Theme menu): the taskbar or Dock icon flashes (on unless turned off), a chime plays, and
+// the system shows a notification, which brings you to the session. The window says whether it's the one you're in
+// (window.active): the page's focus doesn't (the window can be in front with nothing in the page focused).
+
+const askCues = {
+  flash: store.get('askFlash', true),
+  sound: store.get('askSound', false),
+  notify: store.get('askNotify', false),
+};
+/** Whether the window is the one you're in, as it last said; until it says, it is (it opens in front). */
+let windowActive = true;
+
+function setAskCue(name, on) {
+  askCues[name] = on;
+  store.set('ask' + name[0].toUpperCase() + name.slice(1), on);
+  syncAskingIcon();
+  // Turned on, it's shown once, so you know what to expect.
+  if (on && name === 'sound') playAskSound();
+  if (on && name === 'notify') post({ type: 'window.notify', title: 'LlamaTree', body: 'Like this: when a session needs your answer and you’re in another window.' });
+}
+
+/** Tells the window while a session is asking you something (and the flash is on): it flashes while you're elsewhere. */
+let toldAsking = false;
+function syncAskingIcon() {
+  const on = askCues.flash && state.sessions.some((s) => statusClass(s) === 'asking');
+  if (on === toldAsking) return;
+  toldAsking = on;
+  post({ type: 'window.asking', on });
+}
+setInterval(syncAskingIcon, 1000);
+
+/** A session has just started asking you something (see setAsking): the chime and the notification, if you're elsewhere. */
+function askingAlert(s) {
+  syncAskingIcon();
+  if (windowActive) return;
+  if (askCues.sound) playAskSound();
+  if (askCues.notify) {
+    const p = projectOf(s);
+    post({ type: 'window.notify', id: s.id, title: `${s.name} needs your answer`, body: p ? `In ${p.name}` : 'A session is asking you something.' });
+  }
+}
+
+/** The chime: two soft notes, rising. Made here, so it's the same on every system. */
+let askAudio = null;
+function playAskSound() {
+  try {
+    askAudio ??= new AudioContext();
+    if (askAudio.state === 'suspended') askAudio.resume();
+    const t = askAudio.currentTime + 0.02;
+    for (const [freq, at] of [[784, 0], [1175, 0.14]]) {   // G5, then D6
+      const osc = askAudio.createOscillator(), gain = askAudio.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0, t + at);
+      gain.gain.linearRampToValueAtTime(0.25, t + at + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + at + 0.6);
+      osc.connect(gain).connect(askAudio.destination);
+      osc.start(t + at);
+      osc.stop(t + at + 0.65);
+    }
+  } catch { /* no audio here */ }
+}
+
+/** A notification was clicked: to the session it was about. */
+function onNotificationClicked(id) {
+  const s = state.byId.get(id);
+  if (!s) return;
+  revealSession(s);
+  expand(s.id);
+}
 
 /**
  * Types a prompt a session sent this one (send_prompt) and sends it, as relayNotify does: not while you're typing in
@@ -14819,8 +15283,8 @@ const pluginSessionInfo = (s) => ({
  *                          `index`, its number among the prompts, is the fallback): Claude's full-screen mode keeps no
  *                          terminal scrollback, so the conversation is where a prompt can be jumped to. { index }
  * With "ask" access (and "sessions"):
- *   ask { question, ids, history } → { answer, writer, sessions }: Claude run headless with no tools (or Codex read-only
- *                          when Claude isn't installed; writer names it) answers the question from the conversations of the sessions named; history is earlier
+ *   ask { question, ids, history } → { answer, writer, sessions }: Claude run headless with no tools (or, when Claude
+ *                          isn't installed, another agent installed, once the person says yes to it; writer names it) answers the question from the conversations of the sessions named; history is earlier
  *                          [{ question, answer }] of the same chat, so a follow-up makes sense
  * Any plugin, with no access asked for:
  *   getData → what it last saved with setData, or null
@@ -14892,9 +15356,35 @@ async function pluginRequest(p, m) {
         .filter((x) => x && typeof x.question === 'string' && typeof x.answer === 'string')
         .map((x) => ({ question: x.question.slice(0, 4000), answer: x.answer.slice(0, 4000) }));
       const about = ids.map((id) => { const i = pluginSessionInfo(state.byId.get(id)); return { id, name: i.name, project: i.project, status: i.status }; });
-      return request('plugins.ask', { question, history, sessions: about });
+      // No Claude Code: another agent answers only if you say yes, to this question, shown as the host will send it (with
+      // characters that don't show written out). The plugin's history isn't sent to it, so what you see is all it's asked.
+      const res = await withConsent('plugin:' + p.id,
+        (allow) => request('plugins.ask', { plugin: p.id, question, history: allow ? [] : history, sessions: about, allow }),
+        ({ name, tools, question: shown }) => ({
+          title: `Let ${name} answer ${p.title}?`, body: consentQuestionBody(p, name, tools, shown, about), ok: `Let ${name} answer`,
+        }));
+      if (res === CONSENT_NO) throw new Error('You didn’t let an agent other than Claude answer.');
+      if (res === CONSENT_BUSY) throw new Error('Another of its questions is waiting for your answer: ask again after that.');
+      if (res === CONSENT_QUIET) throw new Error('You said no to its last question in the past minute, so you weren’t asked again.');
+      return res;
     }
   }
+}
+
+/**
+ * What the dialog asking whether `name` may answer a plugin's question says: what that agent can do, the whole question, and the
+ * sessions it's about. Nothing else goes to the agent: not the plugin's earlier questions and answers.
+ */
+function consentQuestionBody(p, name, tools, question, about) {
+  return [
+    h('p', {}, `${p.title} asks about your sessions. Claude Code, which answers with no tools at all, isn’t installed.`),
+    h('p', {}, tools
+      ? `${name} would answer instead, over the sessions’ conversations, with its tools on: it could read or change your files, or run commands, and the plugin sees what it answers.`
+      : `${name} would answer instead, over the sessions’ conversations. It can read any file you can (your SSH keys, say), and the plugin sees what it answers.`),
+    h('p', {}, `Its question, all of it, about ${about.map((x) => x.name).join(', ')}:`),
+    h('blockquote', { class: 'consent-question' }, question),
+    h('p', {}, 'Nothing else from the plugin goes with it: its earlier questions and answers are left out. You’re asked for each question.'),
+  ];
 }
 
 // What a plugin asks for its own tab, and its requests. Only its own frame is listened to, so it can't speak for
@@ -15067,6 +15557,7 @@ function applyNavLayout(render = true) {
     row.prepend($('#btnGrid'));
     row.append($('#appVersion'), $('#btnTheme'));
   }
+  placeFindBox();
   $('#navBar').style.width = state.navWidth + 'px';
   if (render) applyProjectFilter();   // redraws both bars, and the empty grid's hint says where the projects are
 }

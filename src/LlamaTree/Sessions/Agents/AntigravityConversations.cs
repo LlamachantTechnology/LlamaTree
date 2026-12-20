@@ -79,6 +79,10 @@ internal static partial class AntigravityConversations
     public static Conversation? Read(string id) =>
         TranscriptFile(id) is { } file ? ConversationReader.Read(id, file.FullName, AntigravityTranscript.Line) : null;
 
+    /// <summary>The transcript <see cref="Read(string)"/> reads, to search.</summary>
+    internal static TranscriptSource? Transcript(string id) =>
+        TranscriptFile(id) is { } file ? new TranscriptSource(file.FullName, AntigravityTranscript.Line) : null;
+
     private static ConversationInfo ToInfo(string id, FileInfo file, Prompts prompts, string? cwd) =>
         new(id, cwd, null, Title(id) ?? Truncate(prompts.First, 120) ?? "(untitled)", Truncate(prompts.First, 300), null,
             file.LastWriteTime, file.Length, prompts.Started?.ToLocalTime(), Agents.Antigravity.Id);
@@ -251,7 +255,7 @@ internal static partial class AntigravityConversations
                 using var reader = new StreamReader(stream);
                 while (reader.ReadLine() is { } line)
                     if (TryParse(line, out var e) && Str(e, "display") is { } text && Str(e, "workspace") is { Length: > 0 } folder &&
-                        e.TryGetProperty("timestamp", out var ts) && ts.TryGetInt64(out var ms) && ms is > 0 and < 253402300799999)
+                        ConversationReader.Long(e, "timestamp") is { } ms && ms is > 0 and < 253402300799999)
                         prompts.Add(new Typed(text, DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime, folder));
                 history = (file.FullName, file.Length, file.LastWriteTimeUtc, prompts);
                 return prompts;
@@ -326,6 +330,7 @@ internal sealed class AntigravityConversationStore() : ConversationStore(new Lat
     public override ConversationInfo? Find(string id, string directory) => AntigravityConversations.Find(id);
     public override bool IsSaved(string id, string directory) => AntigravityConversations.IsSaved(id);
     protected override Conversation? Read(string id, string directory) => AntigravityConversations.Read(id);
+    protected override TranscriptSource? Transcript(string id, string? directory) => AntigravityConversations.Transcript(id);
 
     public override ContextUsage? Context(TerminalSession session) =>
         session.Info.Conversation is { } id ? AntigravityConversations.Context(id) : null;

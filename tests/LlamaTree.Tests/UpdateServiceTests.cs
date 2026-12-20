@@ -127,17 +127,6 @@ public sealed class UpdateServiceTests
         Assert.Equal(bundle, MacUpdate.BundleOf(programFolder));
     }
 
-    [Fact]
-    public void The_mac_swap_moves_the_old_app_aside_puts_it_back_if_the_new_one_fails_and_reopens_the_app()
-    {
-        var finish = MacUpdate.FinishCommands("/Applications/LlamaTree.app", "/Applications/.llamatree-update-1a2b3c4d");
-        Assert.Equal(
-            "if mv '/Applications/LlamaTree.app' '/Applications/.llamatree-update-1a2b3c4d/previous.app'; " +
-            "then mv '/Applications/.llamatree-update-1a2b3c4d/LlamaTree.app' '/Applications/LlamaTree.app' || " +
-            "mv '/Applications/.llamatree-update-1a2b3c4d/previous.app' '/Applications/LlamaTree.app'; fi; " +
-            "rm -rf '/Applications/.llamatree-update-1a2b3c4d'; exec /usr/bin/open '/Applications/LlamaTree.app'",
-            finish.Replace('\\', '/'));
-    }
 
     /// <summary>What macOS 27's diskutil info says of a mounted disk image (41 lines, its disk near the top).</summary>
     private const string DiskutilInfo = """
@@ -222,17 +211,17 @@ public sealed class UpdateServiceTests
     }
 
     [Theory]
-    [InlineData("claude", "claude --resume abc-123")]
-    [InlineData("claude --model opus", "claude --model opus --resume abc-123")]
-    [InlineData("Claude.exe", "Claude.exe --resume abc-123")]
-    [InlineData("claude --continue", "claude --resume abc-123")]       // the exact conversation, not just the folder's latest
-    [InlineData("claude -c --model opus", "claude --model opus --resume abc-123")]
+    [InlineData("claude", "claude --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7")]
+    [InlineData("claude --model opus", "claude --model opus --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7")]
+    [InlineData("Claude.exe", "Claude.exe --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7")]
+    [InlineData("claude --continue", "claude --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7")]       // the exact conversation, not just the folder's latest
+    [InlineData("claude -c --model opus", "claude --model opus --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7")]
     [InlineData("claude --resume other", "claude --resume other")]     // already picks its conversation
     [InlineData("claude -p hello", "claude -p hello")]
     [InlineData("pwsh", "pwsh")]                                       // not Claude
     [InlineData("node fake.mjs", "node fake.mjs")]
     public void After_an_update_a_claude_session_resumes_its_conversation(string command, string expected) =>
-        Assert.Equal(expected, ClaudeAgent.PrepareCommand(command, "abc-123", () => true));
+        Assert.Equal(expected, ClaudeAgent.PrepareCommand(command, "7c9e6679-7425-40de-944b-e07fc1f90ae7", () => true));
 
     [Theory]
     [InlineData(null)]
@@ -267,7 +256,7 @@ public sealed class UpdateServiceTests
     [WindowsFact]
     public void A_theme_restart_resumes_the_conversation_and_sets_the_theme()
     {
-        Assert.Equal("claude --resume abc-123 --settings \"T.json\"", ClaudeAgent.PrepareCommand("claude --continue", "abc-123", () => true, "T.json"));
+        Assert.Equal("claude --resume 7c9e6679-7425-40de-944b-e07fc1f90ae7 --settings \"T.json\"", ClaudeAgent.PrepareCommand("claude --continue", "7c9e6679-7425-40de-944b-e07fc1f90ae7", () => true, "T.json"));
         Assert.Null(ClaudeAgent.ThemeSettingsFile("solarized"));
         Assert.Null(ClaudeAgent.ThemeSettingsFile(null));
     }

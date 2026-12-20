@@ -6,8 +6,8 @@
 #            every file (the Mac disk images too), and creates a draft GitHub release with them attached. Publishing the
 #            draft (after checking its notes) is what makes the in-app updater offer it.
 #
-# Run by hand (Run pipeline) on main or on a version tag. On a tag, the tag must be v<Version> from
-# LlamaTree.csproj; the release is created for v<Version> either way. Untick "Create the GitHub release" for a
+# Run by hand (Run pipeline) on main or on a version tag; the Guard job stops a run on anything else. On a tag,
+# the tag must be v<Version> from LlamaTree.csproj; the release is created for v<Version> either way. Untick "Create the GitHub release" for a
 # trial run that only builds and signs, keeping the files on the run (Artifacts).
 #
 # Platforms: Windows, Linux and macOS are each a tickbox. A new release has all three: the one-line installs, and
@@ -65,9 +65,46 @@ variables:
   appleNotaryIssuer: '4718c1df-d56b-4160-92d4-2fc3dd984485'
 
 jobs:
+  # Before anything signs: only main or a version tag (v1.2.3) is released. A guard in this file is one a branch can
+  # take out of its own copy, so it stops a run on the wrong branch by mistake; what stops one on purpose is Azure
+  # DevOps: branch control (refs/heads/main, refs/tags/v*) and an approval on the signing pool, the GitHub service
+  # connection and the Apple secure files.
+  - job: Guard
+    displayName: 'Only main or a version tag'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+      - checkout: self
+        fetchDepth: 0
+        fetchTags: false
+      # main itself, or the tag v<Version> exactly (v1.4.4: the project's version), on a commit main has: a tag can be put
+      # on any commit, so the commit is checked, not only the tag's name. Values come in through the environment, never
+      # pasted into the script, so a ref's name can't become code.
+      - script: |
+          set -eu
+          fail() { echo "##vso[task.logissue type=error]$1"; exit 1; }
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/LlamaTree/LlamaTree.csproj | head -n 1)
+          printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "LlamaTree.csproj's <Version> isn't a version (1.2.3): '$version'."
+          git fetch --no-tags --quiet origin +refs/heads/main:refs/remotes/origin/main
+          case "$SOURCE_BRANCH" in
+            refs/heads/main) ;;
+            refs/tags/*)
+              tag=${SOURCE_BRANCH#refs/tags/}
+              [ "$tag" = "v$version" ] || fail "The tag $tag isn't v$version, the version in LlamaTree.csproj."
+              ;;
+            *) fail "Releases are made from main or a version tag (v$version), not $SOURCE_BRANCH." ;;
+          esac
+          git merge-base --is-ancestor "$SOURCE_VERSION" refs/remotes/origin/main || fail "Commit $SOURCE_VERSION isn't on main."
+          echo "Releasing LlamaTree $version from $SOURCE_BRANCH ($SOURCE_VERSION)"
+        displayName: 'Check the branch, tag and version'
+        env:
+          SOURCE_BRANCH: $(Build.SourceBranch)
+          SOURCE_VERSION: $(Build.SourceVersion)
+
   - ${{ if parameters.macOS }}:
     - job: macOS
       displayName: 'macOS: build, sign and notarize'
+      dependsOn: Guard
       timeoutInMinutes: 120   # notarizing is usually minutes, but Apple's queue can be slow
       pool:
         vmImage: 'macOS-15'
@@ -130,7 +167,9 @@ jobs:
   - job: Release
     displayName: 'Sign and release'   # Windows and Linux too, when ticked
     ${{ if parameters.macOS }}:
-      dependsOn: macOS
+      dependsOn: [Guard, macOS]
+    ${{ else }}:
+      dependsOn: Guard
     pool:
       name: 'SelfHostedPool'                     # the pool with the code signing agent (SafeNet token)
     steps:
@@ -144,14 +183,16 @@ jobs:
           targetType: inline
           script: |
             $version = ([xml](Get-Content src/LlamaTree/LlamaTree.csproj)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
-            $tag = '$(Build.SourceBranchName)'
-            if ('$(Build.SourceBranch)' -like 'refs/tags/*' -and $tag -ne "v$version") {
+            $tag = $env:SOURCE_BRANCH_NAME
+            if ($env:SOURCE_BRANCH -like 'refs/tags/*' -and $tag -ne "v$version") {
               throw "Tag $tag doesn't match the project version $version."
             }
             if ($env:WINDOWS -ne 'True' -and $env:LINUX -ne 'True' -and $env:MACOS -ne 'True') { throw 'Tick at least one platform.' }
             Write-Host "##vso[task.setvariable variable=AppVersion]$version"
             Write-Host "Building LlamaTree $version"
         env:
+          SOURCE_BRANCH: $(Build.SourceBranch)             # through the environment: a ref's name is never pasted into the script
+          SOURCE_BRANCH_NAME: $(Build.SourceBranchName)
           WINDOWS: ${{ parameters.windows }}
           LINUX: ${{ parameters.linux }}
           MACOS: ${{ parameters.macOS }}

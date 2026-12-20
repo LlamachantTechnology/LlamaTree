@@ -40,6 +40,7 @@ internal sealed class SessionHost : IHostWindow
     private bool quitting;
     private bool everAttached;
     private int idleCheck;
+    private string? listenProblem;
 
     private SessionHost() => context = new Context(this);
 
@@ -121,6 +122,10 @@ internal sealed class SessionHost : IHostWindow
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
             {
+                // Said once per reason: while it lasts no window finds this host (another account holding the pipe's
+                // name on Windows, say).
+                if (!quitting && ex is not ObjectDisposedException && AppLog.Describe(ex) is var why && why != listenProblem)
+                    AppLog.Warn("The session host can't listen for a window: " + (listenProblem = why));
                 await Task.Delay(500);   // e.g. the socket's folder went away for a moment
                 continue;
             }

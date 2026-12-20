@@ -26,6 +26,7 @@ internal sealed class CodexAgent : AgentProfile
     /// prompt carries the diff, so it has no need of them.
     /// </summary>
     public override string HeadlessCommand => "codex exec --ephemeral -s read-only --skip-git-repo-check --color never -c model_reasoning_effort=low -";
+    public override bool HeadlessChangesNothing => true;
 
     /// <summary>The environment variable Codex reads its panel token from (so it isn't on the command line).</summary>
     internal const string PanelTokenVariable = PanelConnection.TokenVariable;

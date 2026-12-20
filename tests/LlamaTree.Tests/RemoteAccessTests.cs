@@ -105,4 +105,79 @@ public sealed class RemoteAccessTests
     [Fact]
     public void Turn_on_makes_the_firewall_rule_by_the_name_the_other_rules_are_told_from() =>
         Assert.Contains("-DisplayName " + RemoteAccess.Quote(RemoteAccess.OwnRule), RemoteAccess.EnableScript(keysOnly: true, publicNetworks: false));
+
+    [WindowsFact]
+    public void Turning_off_password_sign_in_leaves_the_firewall_alone()
+    {
+        // It used to run Turn on's script with public networks left out, which closed SSH on a PC that's only on one.
+        var script = RemoteAccess.PasswordsOffScript;
+        Assert.Contains("PasswordAuthentication no", script);
+        Assert.Contains("Restart-Service sshd", script);
+        Assert.DoesNotContain("Firewall", script, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("-Profile", script, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Set-Service", script, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [WindowsFact]
+    public void Turn_on_sets_the_networks_you_chose_and_checks_before_leaving_public_ones_out()
+    {
+        var all = RemoteAccess.EnableScript(keysOnly: false, publicNetworks: true);
+        Assert.Contains("-Enabled True -Profile Domain,Private,Public", all);
+        Assert.DoesNotContain("Get-NetConnectionProfile", all);   // nothing is narrowed, so nothing to check
+        Assert.DoesNotContain("PasswordAuthentication", all);
+
+        var privateOnly = RemoteAccess.EnableScript(keysOnly: true, publicNetworks: false);
+        Assert.Contains("-Enabled True -Profile Domain,Private\n", privateOnly.ReplaceLineEndings("\n"));
+        Assert.Contains(RemoteAccess.PasswordsOffScript, privateOnly);
+        // The check comes first: it stops the script before anything is installed, started or changed.
+        var check = privateOnly.IndexOf(RemoteAccess.NarrowingGuard, StringComparison.Ordinal);
+        Assert.True(check >= 0);
+        foreach (var change in new[] { "Add-WindowsCapability", "Set-Service", "Start-Service", "New-NetFirewallRule", "Set-NetFirewallRule", "Set-Content", "Restart-Service" })
+            Assert.True(check < privateOnly.IndexOf(change, StringComparison.Ordinal), change);
+    }
+
+    /// <summary>
+    /// The check itself, run in Windows PowerShell as it is when elevated, with the firewall rule, the service and this
+    /// PC's networks stood in for (reading the real ones would test this PC, and change nothing either way).
+    /// </summary>
+    [WindowsTheory]
+    [InlineData("Running", "True", "Any", "Public", true)]                      // a cloud VM, SSH working: it would be cut off
+    [InlineData("Running", "True", "Domain, Private, Public", "Public,Public", true)]
+    [InlineData("Running", "True", "Public", "Public", true)]
+    [InlineData("Running", "True", "Any", "Public,Private", false)]             // a private network too: still reachable there
+    [InlineData("Running", "True", "Any", "DomainAuthenticated", false)]
+    [InlineData("Running", "True", "Domain, Private", "Public", false)]         // not open on public networks now: nothing to lose
+    [InlineData("Running", "False", "Any", "Public", false)]                    // the rule is off
+    [InlineData("Stopped", "True", "Any", "Public", false)]                     // nothing answering
+    [InlineData("Running", "True", "Any", "", false)]                           // no network at all
+    [InlineData("", "", "", "Public", false)]                                   // OpenSSH Server not installed yet
+    public void Leaving_public_networks_out_is_refused_only_when_it_would_cut_ssh_off(string sshd, string enabled, string profile, string networks, bool refused)
+    {
+        var stubs = $$"""
+            function Get-NetFirewallRule { {{(profile.Length > 0 ? $"[pscustomobject]@{{ Enabled = '{enabled}'; Profile = '{profile}' }}" : "")}} }
+            function Get-Service { {{(sshd.Length > 0 ? $"[pscustomobject]@{{ Status = '{sshd}' }}" : "")}} }
+            function Get-NetConnectionProfile { {{string.Join("; ", networks.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(n => $"[pscustomobject]@{{ NetworkCategory = '{n}' }}"))}} }
+            $ErrorActionPreference = 'Stop'
+            try {
+            {{RemoteAccess.NarrowingGuard}}
+                'ALLOWED'
+            } catch { 'REFUSED: ' + $_.Exception.Message }
+            """;
+        var psi = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(stubs)),
+        };
+        using var p = System.Diagnostics.Process.Start(psi)!;
+        var errors = p.StandardError.ReadToEndAsync();
+        var said = p.StandardOutput.ReadToEnd().Trim();
+        p.WaitForExit();
+
+        if (refused)
+        {
+            Assert.StartsWith("REFUSED: This PC is only on a network Windows calls public", said);
+            Assert.Contains("nothing was changed", said);
+        }
+        else Assert.True(said == "ALLOWED", said + errors.Result);
+    }
 }

@@ -163,6 +163,33 @@ public sealed class InFlightTests : IDisposable
     }
 
     [Fact]
+    public async Task Push_of_a_branch_started_from_origin_main_goes_to_its_own_name_not_into_main()
+    {
+        var bare = AddOrigin();
+        try
+        {
+            repo.Git("push", "-q", "origin", "main");
+            var main = Sha("main");
+            // What "git checkout -b feature origin/main" does: the new branch tracks origin/main.
+            repo.Git("checkout", "-q", "-b", "feature", "origin/main");
+            repo.Commit(("feature.txt", "feature\n"));
+            repo.Git("checkout", "-q", "main");
+            Assert.Equal("origin/main", repo.Git("rev-parse", "--abbrev-ref", "feature@{upstream}").Trim());
+            // In flight says where Push will send it before it does.
+            var card = (await InFlightService.GetAsync(repo.Root)).Branches.Single(b => b.Name == "feature");
+            Assert.Equal(("origin/main", "origin/feature"), (card.Upstream, card.PushTo));
+
+            var result = await GitService.PushBranchAsync(repo.Root, "feature");
+
+            Assert.True(result.Ok, result.Error);
+            Assert.Equal(main, repo.Git("--git-dir", bare, "rev-parse", "refs/heads/main").Trim());   // main is as it was
+            Assert.Equal(Sha("feature"), repo.Git("--git-dir", bare, "rev-parse", "refs/heads/feature").Trim());
+            Assert.Equal("origin/feature", repo.Git("rev-parse", "--abbrev-ref", "feature@{upstream}").Trim());   // and it tracks that now
+        }
+        finally { FileSystemFixtures.DeleteTree(bare); }
+    }
+
+    [Fact]
     public async Task Since_you_last_looked_is_kept_per_repository_the_same_from_every_worktree()
     {
         var fromWorktree = await InFlightService.GetAsync(worktree);
@@ -184,5 +211,24 @@ public sealed class InFlightTests : IDisposable
         Assert.All(report.Branches, b => Assert.Null(b.BaseConflicts));
         Assert.All(report.Overlaps, o => Assert.Null(o.Conflicts));
         Assert.NotEmpty(report.Overlaps);   // the overlaps themselves still show
+    }
+
+    /// <summary>L-G3: a review's comments are placed with this too (up to 200 of them, a git diff each), not all at once.</summary>
+    [Fact]
+    public async Task Throttled_work_runs_a_few_at_a_time_and_keeps_its_order()
+    {
+        int running = 0, most = 0;
+        var gate = new Lock();
+
+        var results = await InFlightService.Throttled(Enumerable.Range(0, 200), async i =>
+        {
+            lock (gate) most = Math.Max(most, ++running);
+            await Task.Delay(i % 7 == 0 ? 3 : 1);
+            lock (gate) running--;
+            return i * 2;
+        });
+
+        Assert.Equal(Enumerable.Range(0, 200).Select(i => i * 2), results);
+        Assert.InRange(most, 1, InFlightService.Parallel);
     }
 }

@@ -288,7 +288,7 @@ internal static partial class ConversationReader
     }
 
     /// <summary>A line of Claude Code's transcript.</summary>
-    private static void ClaudeLine(JsonElement e, List<ConversationTurn> turns)
+    internal static void ClaudeLine(JsonElement e, List<ConversationTurn> turns)
     {
         if (Bool(e, "isSidechain")) return;
         switch (Str(e, "type"))
@@ -392,6 +392,10 @@ internal static partial class ConversationReader
         value = default;
         return false;
     }
+
+    /// <summary>The whole number in the field <paramref name="name"/> of <paramref name="e"/>; null when either isn't what's expected.</summary>
+    internal static long? Long(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : null;
 
     /// <summary>The date written as a string in the field <paramref name="name"/>; null when it's missing, of another type or not a date.</summary>
     internal static DateTime? Time(JsonElement e, string name) =>

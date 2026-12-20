@@ -54,6 +54,12 @@ internal sealed partial class TerminalSession : IDisposable
     /// <summary>Counts processes started; <see cref="Exited"/> carries the number of the one that exited.</summary>
     public int Generation { get; private set; }
 
+    /// <summary>
+    /// Whether it was lent to another session's agent (<see cref="SessionInfo.Borrowed"/>) when its program last ended,
+    /// so it isn't closed for quitting. Set as it ends, before the loan is given back.
+    /// </summary>
+    public bool ExitedLent { get; set; }
+
     /// <summary>Raised on a background thread.</summary>
     public event Action<TerminalSession, string>? Output;
     /// <summary>(session, exit code, generation of the process that exited). Raised on a background thread.</summary>

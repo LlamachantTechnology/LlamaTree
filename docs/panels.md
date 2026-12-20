@@ -76,7 +76,7 @@ The first time a session messages one it has no rule for, LlamaTree asks you. Yo
 
 - **The sender is the session that called the tool**, known from its own token, never a name it claims.
 - A message reaches the other agent through `read_messages` or `wait_for_reply`, marked as from another agent rather than from you, so it's weighed as a colleague's request, not your prompt.
-- **Telling a session it has messages:** once it's idle (not working or asking you something) and you haven't typed into it for a few seconds, LlamaTree types and sends one line saying who it has messages from and to read them with `read_messages`. If that line stays unsent in Claude's prompt (Claude was redrawing, or still starting), LlamaTree presses Enter again, a few times at most, and never once you've typed into that session.
+- **Telling a session it has messages:** once it's idle (not working or asking you something) and you haven't typed into it for a few seconds, LlamaTree types and sends one line saying who it has messages from and to read them with `read_messages`. The names in that line (a session's, a plugin's title) are typed without control characters, so a name can't press keys in the session. If that line stays unsent in Claude's prompt (Claude was redrawing, or still starting), LlamaTree presses Enter again, a few times at most, and never once you've typed into that session.
 - **A session waiting to be opened is started by its message**, so the sender isn't left waiting until you open it. It's told about the message once its agent is up. A stopped session is told when it next runs.
 
 ### Exchanges end

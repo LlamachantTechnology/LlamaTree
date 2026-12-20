@@ -53,7 +53,7 @@ dmg="$output/LlamaTree-$version-macos-$arch.dmg"
 echo "Making LlamaTree.app ($version, $arch)"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 ditto "$publish" "$app/Contents/MacOS"
-for item in wwwroot app.png; do
+for item in wwwroot app.png app-asking.png app-asking-mac.png; do
     mv "$app/Contents/MacOS/$item" "$app/Contents/Resources/$item"
 done
 cp "$macos/LlamaTree.icns" "$app/Contents/Resources/LlamaTree.icns"

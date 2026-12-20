@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "LlamaTree (own data folder)": {
+      "commandName": "Project",
+      "environmentVariables": {
+        "LLAMATREE_DATA": "%LOCALAPPDATA%\\LlamaTree-Dev"
+      }
+    }
+  }
+}

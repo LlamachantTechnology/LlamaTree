@@ -1,13 +1,24 @@
 using System.IO.Pipes;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using LlamaTree.Terminal;
 
 namespace LlamaTree.Hosting.Link;
 
 /// <summary>
-/// Where the window finds the session host: a named pipe on Windows, a Unix socket on macOS and Linux, one per profile.
-/// Both are opened with <see cref="PipeOptions.CurrentUserOnly"/>: only a process of this user can connect, and the
-/// window only talks to a host run by this user.
+/// Where the window finds the session host: a named pipe on Windows, a Unix socket on macOS and Linux, one per profile
+/// and per user. Only a process of this user can connect, and the window only talks to a host run by this user:
+/// <list type="bullet">
+/// <item>macOS and Linux: the socket is in a folder only this user can use (see <see cref="SocketPath"/>), opened with
+/// <see cref="PipeOptions.CurrentUserOnly"/>.</item>
+/// <item>Windows: the pipe's name ends with the user's SID, it's made with an access list of its own (this user, full
+/// control, and no one else; this user its owner: see <see cref="OnlyFor"/>), and whoever connects checks that owner
+/// before using it (see <see cref="OwnedBy"/>). <see cref="PipeOptions.CurrentUserOnly"/> isn't used there: it goes by
+/// the token's default owner, which for an elevated administrator (an SSH sign-in's, say) is the Administrators
+/// group, so a host started elevated would let every elevated administrator in.</item>
+/// </list>
 /// </summary>
 internal static class HostEndpoint
 {
@@ -33,10 +44,47 @@ internal static class HostEndpoint
     private static string MakeName()
     {
         var name = "LlamaTree.Host" + AppProfile.InstanceSuffix;
-        if (OperatingSystem.IsWindows()) return name;
+        if (OperatingSystem.IsWindows()) return PipeName(name, CurrentUser().Value);
         return SocketPath(name.ToLowerInvariant() + ".sock",
             [Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR"), Environment.GetEnvironmentVariable("TMPDIR")],
             () => Path.Combine(AppProfile.LocalFolder, "run"), "/tmp", Libc.Instance.EffectiveUserId(), OperatingSystem.IsMacOS() ? 103 : 107);
+    }
+
+    /// <summary>
+    /// The pipe's name on Windows: the profile's (<paramref name="name"/>), then the user's SID. Pipe names are shared by
+    /// every account on the computer, so each user's host has a name of its own. The session host (listening) and the
+    /// window or a server's bridge (connecting) all come here, so they agree on it.
+    /// </summary>
+    internal static string PipeName(string name, string sid) => name + "." + sid;
+
+    /// <summary>This process's user (not its token's default owner, which elevated is the Administrators group).</summary>
+    [SupportedOSPlatform("windows")]
+    internal static SecurityIdentifier CurrentUser()
+    {
+        using var me = WindowsIdentity.GetCurrent();
+        return me.User ?? throw new IOException("LlamaTree can't tell which Windows account it runs as, so its session host has no pipe.");
+    }
+
+    /// <summary>
+    /// A pipe's security on Windows: <paramref name="user"/> may do everything and is its owner, and no one else may do
+    /// anything (nothing is inherited, and there's no rule for administrators, SYSTEM or the network).
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    internal static PipeSecurity OnlyFor(SecurityIdentifier user)
+    {
+        var security = new PipeSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
+        security.SetOwner(user);
+        return security;
+    }
+
+    /// <summary>Whether <paramref name="pipe"/> (either end) is owned by <paramref name="user"/>; false when that can't be read.</summary>
+    [SupportedOSPlatform("windows")]
+    internal static bool OwnedBy(PipeStream pipe, SecurityIdentifier user)
+    {
+        try { return pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier owner && owner.Equals(user); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
     }
 
     private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
@@ -154,8 +202,26 @@ internal static class HostEndpoint
         {
             try { File.Delete(name); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
+        if (OperatingSystem.IsWindows()) return ListenAsUser(name);
         return new NamedPipeServerStream(name, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+    }
+
+    /// <summary>
+    /// A server end on Windows, for this user only (see <see cref="OnlyFor"/>). Windows takes a pipe's security from its
+    /// first instance: had another account made a pipe of this name first, and let this one add to it, this end would
+    /// be under their rules. So the owner is checked here too, and such a pipe refused with <see cref="IOException"/>.
+    /// (One that doesn't let this account add to it throws <see cref="UnauthorizedAccessException"/>.)
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private static NamedPipeServerStream ListenAsUser(string name)
+    {
+        var user = CurrentUser();
+        var server = NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, OnlyFor(user));
+        if (OwnedBy(server, user)) return server;
+        server.Dispose();
+        throw new IOException($"Another account already has a pipe named {name}, so LlamaTree's session host can't listen on it.");
     }
 
     /// <summary>
@@ -199,18 +265,17 @@ internal static class HostEndpoint
         return libc.CanLStat && libc.LStat(path, out var owner, out var mode) && (mode & 0xF000) == 0xC000 && owner == uid ? path : null;
     }
 
-    private static async Task<Stream?> ConnectAsync(string name, TimeSpan timeout)
+    private static Task<Stream?> ConnectAsync(string name, TimeSpan timeout) =>
+        OperatingSystem.IsWindows() ? ConnectAsync(name, timeout, CurrentUser()) : ConnectUnixAsync(name, timeout);
+
+    [UnsupportedOSPlatform("windows")]
+    private static async Task<Stream?> ConnectUnixAsync(string name, TimeSpan timeout)
     {
         var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         try
         {
             await client.ConnectAsync((int)timeout.TotalMilliseconds);
             return client;
-        }
-        catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows())
-        {
-            await client.DisposeAsync();
-            return await ConnectAsUserAsync(timeout);
         }
         catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
         {
@@ -220,23 +285,22 @@ internal static class HostEndpoint
     }
 
     /// <summary>
-    /// On Windows, CurrentUserOnly checks that the pipe's owner is this process's token's default owner, which in an
-    /// administrator's elevated token (an SSH sign-in's, say) is the Administrators group rather than the user, while
-    /// the host on the desktop made its pipe as the user. This checks the pipe's owner is this user instead: connected
-    /// to without the option (only this user may: the host's pipe lets no one else in), then refused unless it is.
+    /// On Windows: connects to the pipe <paramref name="name"/>, and uses it only if its owner is <paramref name="user"/>
+    /// (this user), whether this process is elevated or the host is. Anyone can make a pipe of any name, so the name
+    /// alone proves nothing: one that's another account's is dropped before anything is sent, and noted in the log.
+    /// The server can't act as this user meanwhile (the client lets it identify no one, the default).
     /// </summary>
-    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static async Task<Stream?> ConnectAsUserAsync(TimeSpan timeout)
+    [SupportedOSPlatform("windows")]
+    internal static async Task<Stream?> ConnectAsync(string name, TimeSpan timeout, SecurityIdentifier user)
     {
-        var client = new NamedPipeClientStream(".", Name, PipeDirection.InOut, PipeOptions.Asynchronous);
+        var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
         try
         {
             await client.ConnectAsync((int)timeout.TotalMilliseconds);
-            var owner = client.GetAccessControl().GetOwner(typeof(System.Security.Principal.SecurityIdentifier));
-            using var me = System.Security.Principal.WindowsIdentity.GetCurrent();
-            if (owner != null && owner.Equals(me.User)) return client;
+            if (OwnedBy(client, user)) return client;
+            AppLog.Warn($"The pipe {name} isn't this account's, so it wasn't used as LlamaTree's session host.");
         }
-        catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException or InvalidOperationException) { }
+        catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException) { }
         await client.DisposeAsync();
         return null;
     }

@@ -12,10 +12,10 @@ public class AgentCommandTests
     private const string Other = "0b0e8c52-5e8e-4a59-9a3c-7d1c3e0f6a11";
 
     /// <summary>Saved conversations as a test says.</summary>
-    private sealed class Facts(Func<string, bool>? saved = null, bool folderHasOne = true) : IConversationFacts
+    private sealed class Facts(Func<string, bool>? saved = null, bool folderHasOne = true, Func<string, string?>? target = null) : IConversationFacts
     {
         public bool IsSaved(string id) => saved?.Invoke(id) ?? false;
-        public string? ResumeTarget(string id) => id;
+        public string? ResumeTarget(string id) => target == null ? id : target(id);
         public bool FolderHasConversation() => folderHasOne;
     }
 
@@ -43,6 +43,27 @@ public class AgentCommandTests
             Assert.False(agent.CanTrackConversation(command), command);
             Assert.Equal(command, Build(agent, command, Plain with { Conversation = Id }, _ => true));
         }
+    }
+
+    /// <summary>L-A2: an id read from the agent's files (a leading "-" would be an option) never reaches the command line.</summary>
+    [Theory]
+    [MemberData(nameof(AgentIds))]
+    public void Only_a_conversation_id_from_the_agents_files_is_reopened(string id)
+    {
+        var agent = Agent(id);
+        var program = agent.Programs[0];
+        foreach (var bad in new[] { "--dangerously-skip-permissions", "-c", "not-an-id", "x; rm" })
+        {
+            // The agent's files name another conversation to reopen in place of the session's own.
+            var redirected = CommandBuilder.Build(agent, program, Plain with { Conversation = Id }, new Facts(_ => true, target: _ => bad));
+            Assert.DoesNotContain(bad, redirected);
+            // The conversation noted before an update.
+            var noted = CommandBuilder.Build(agent, program, Plain with { ResumeOnce = bad }, new Facts(_ => true));
+            Assert.DoesNotContain(bad, noted);
+        }
+        // A real id is still followed, wherever it leads.
+        Assert.Contains(Other, CommandBuilder.Build(agent, program, Plain with { Conversation = Id }, new Facts(_ => true, target: _ => Other)));
+        Assert.Contains(Id, CommandBuilder.Build(agent, program, Plain with { ResumeOnce = Id }, new Facts(_ => true)));
     }
 
     [Theory]

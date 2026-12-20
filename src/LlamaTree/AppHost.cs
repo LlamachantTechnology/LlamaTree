@@ -37,6 +37,7 @@ internal sealed partial class AppHost
     private int flushQueued;
     private volatile bool webReady;   // read by sessions' output threads too
     private bool shutDown;
+    private CancellationTokenSource? contentSearch;   // the search of conversations' content under way, ended by the next
     private UpdateInfo? update;
     /// <summary>
     /// The count of users (see <see cref="TelemetryService"/>): one request an hour, if you've said yes. Started when the
@@ -217,7 +218,8 @@ internal sealed partial class AppHost
         try
         {
             // Off the window's thread: finding each session's processes reads the process table (on macOS, runs ps).
-            var live = await Task.Run(() => running.Select(r => (r.Session, Id: r.Session.Agent?.LiveConversation(r.Session, r.Session.ProcessIds(), r.Others))).ToList());
+            // Each session on its own: one agent's files it can't make sense of mustn't stop the others being followed.
+            var live = await Task.Run(() => running.Select(r => (r.Session, Id: Safely(() => r.Session.Agent?.LiveConversation(r.Session, r.Session.ProcessIds(), r.Others)))).ToList());
             var changed = false;
             // Two sessions started together in one folder could both see the same new conversation (Codex's are told
             // apart only by folder and time): the first takes it.
@@ -226,7 +228,7 @@ internal sealed partial class AppHost
                 if (id != null && seen.Add(id)) changed |= AdoptConversation(s, id);
             // A name given in the agent (Claude's /rename) becomes the session's. Read after the conversations are
             // caught up, so a session moved to another (/resume) takes that one's name.
-            var named = await Task.Run(() => running.Select(r => (r.Session, Name: AgentName(r.Session))).ToList());
+            var named = await Task.Run(() => running.Select(r => (r.Session, Name: Safely(() => AgentName(r.Session)))).ToList());
             foreach (var (s, name) in named) changed |= TakeAgentName(s, name);
             if (changed) { SaveSessions(); Post(SessionList()); }
         }
@@ -236,10 +238,28 @@ internal sealed partial class AppHost
         }
     }
 
+    /// <summary>
+    /// What reading one session's agent files gave, or null when that failed: a file it can't make sense of is logged
+    /// and that session is skipped this round, instead of ending the round for every session.
+    /// </summary>
+    private static string? Safely(Func<string?> read)
+    {
+        try { return read(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Once for each failure, not every round while the file stays as it is.
+            var what = "Following a session's conversation failed: " + AppLog.Describe(ex);
+            if (Interlocked.Exchange(ref lastFollowError, what) != what) AppLog.Error(what);
+            return null;
+        }
+    }
+
+    private static string? lastFollowError;
+
     /// <summary>Makes <paramref name="live"/> the session's conversation (dropping --continue, which it no longer needs).</summary>
     private bool AdoptConversation(TerminalSession s, string? live)
     {
-        if (!sessions.ContainsKey(s.Id) || live == null || live == s.Info.Conversation || !TerminalSession.CanTrackConversation(s.Info.Command)) return false;
+        if (!sessions.ContainsKey(s.Id) || live == null || live == s.Info.Conversation || !TerminalSession.IsConversationId(live) || !TerminalSession.CanTrackConversation(s.Info.Command)) return false;
         s.Info.Conversation = live;
         s.Info.Command = TerminalSession.StripContinue(s.Info.Command);
         return true;
@@ -337,6 +357,7 @@ internal sealed partial class AppHost
     private static void HoldToRestart(TerminalSession s, string within, string? prompt, string? by, bool borrowed)
     {
         if (s.IsRunning) throw new InvalidOperationException($"\"{s.Info.Name}\" is running, so it isn't started again.");
+        if (by != null && s.Info.LentToAnother(by)) throw new InvalidOperationException($"\"{s.Info.Name}\" is borrowed by another session already, so it isn't started again for this one.");
         if (s.Info.Conversation == null || !TerminalSession.CanTrackConversation(s.Info.Command))
             throw new InvalidOperationException($"\"{s.Info.Name}\" has no conversation of its own to reopen.");
         var confined = PathText.Confine(s.Info.Directory, within)
@@ -490,6 +511,7 @@ internal sealed partial class AppHost
                 await c.WhenSettledAsync(TimeSpan.FromSeconds(30));
                 if (c.IsOnline && !c.Supports(RestartHeld))
                     throw new ControlException($"LlamaTree on {c.Target} is too old to have a session's agent start a stopped session again. Update it first (the server's badge or its sessions' menu).");
+                if (x.Info.LentToAnother(parent)) throw new ControlException($"\"{x.Info.Name}\" is borrowed by another session already, so it isn't started again for this one.");
                 var borrowed = x.Info.Borrowed != null || x.Info.StartedBy != parent;
                 JsonElement held;
                 try { held = await c.RequestAsync(new { type = "adoptSession", id = x.Info.RemoteId, within, resumePrompt = prompt, borrowed }); }
@@ -819,6 +841,9 @@ internal sealed partial class AppHost
     /// </summary>
     private void StartProcess(TerminalSession s, JsonElement msg)
     {
+        // Its conversation is being rewritten for the new folder: what it wrote meanwhile would be lost in the swap.
+        if (movingSessions.Contains(s.Id))
+            throw new InvalidOperationException($"“{s.Info.Name}” is moving to another folder. Start it again once the move has finished.");
         var i = s.Info;
         var before = (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation);
         try { s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)); }
@@ -977,7 +1002,9 @@ internal sealed partial class AppHost
             // check and restart run on the UI thread, so the comparison can't race a Start.
             if (generation != session.Generation) return;
             FlushOutput();
-            Post(new { type = "exited", id = session.Id, code });
+            // Lent to another session's agent when it ended: never closed for quitting (see RemoveSession).
+            session.ExitedLent = session.Info.Borrowed != null;
+            Post(new { type = "exited", id = session.Id, code, lent = session.ExitedLent });
             GiveBack(session.Info);   // borrowed by another session's agent until it stopped
             RunningChanged?.Invoke();
             // Quit on its own (/exit): no longer in use. Not straight away: signing out ends the sessions' programs
@@ -1015,6 +1042,17 @@ internal sealed partial class AppHost
     /// </summary>
     private async Task MoveSessionFolderAsync(TerminalSession s, string to, bool stop)
     {
+        // One move at a time: a second one, of the folder the first has just put in place, could take the same
+        // sessions, and the first's end would let them start while the second still rewrites their conversations.
+        // Checked and taken on the app's thread before anything is awaited, so two can't both get past it.
+        await folderMoves.RunAsync(() => MoveOneSessionFolderAsync(s, to, stop));
+    }
+
+    /// <summary>The folder move under way (<see cref="MoveSessionFolderAsync"/>), conversations included: one at a time.</summary>
+    private readonly OneAtATime folderMoves = new("Another folder is still moving. Try again once it has finished.");
+
+    private async Task MoveOneSessionFolderAsync(TerminalSession s, string to, bool stop)
+    {
         var from = PathText.TrimEnd(Path.GetFullPath(s.Info.Directory));
         if (FolderMove.Problem(from, to) is { } problem) throw new InvalidOperationException(problem);
         to = PathText.TrimEnd(Path.GetFullPath(to));
@@ -1040,6 +1078,8 @@ internal sealed partial class AppHost
         }
         // Every session's Git watch lets go: one in another worktree of a repository being moved watches inside it too.
         foreach (var x in sessions.Values) x.StopGitWatch();
+        // None of them starts until the move, conversations included, has finished (see StartProcess).
+        foreach (var x in moving) movingSessions.Add(x.Id);
         try
         {
             await FolderMove.MoveAsync(from, to);
@@ -1063,9 +1103,13 @@ internal sealed partial class AppHost
         }
         finally
         {
+            foreach (var x in moving) movingSessions.Remove(x.Id);
             foreach (var x in sessions.Values.ToList()) _ = x.InitGitAsync();
         }
     }
+
+    /// <summary>The sessions whose folder is moving, which can't start until it has (see MoveFolder).</summary>
+    private readonly HashSet<string> movingSessions = [];
 
     /// <summary>
     /// Removes a session here: its process ends, its panels go with it (its conversation stays, to resume).
@@ -1077,6 +1121,8 @@ internal sealed partial class AppHost
     private bool RemoveSession(TerminalSession s, bool quit = false)
     {
         if (quit && s.IsRunning) return false;   // started again meanwhile
+        // Lent when it quit: close_session promises a borrowed tab is never removed, and quitting must not do it either.
+        if (quit && s.ExitedLent) return false;
         CatchUpConversation(s);
         var at = order.IndexOf(s.Id);
         s.Dispose();
@@ -1836,6 +1882,19 @@ internal sealed partial class AppHost
                         }),
                 };
             }
+            case "conversation.find":
+            {
+                // Where the session's own conversation says the text, for the Find tab, which asks each session in
+                // turn: its prompts and answers as the rail and the Conversation tab have them, a stopped session's too.
+                var text = Str(msg, "text");
+                var s = Get(msg);
+                var conv = await ShownConversationAsync(s);
+                if (conv == null) return new { found = false };
+                var (matches, total) = await Task.Run(() => ConversationSearch.InConversation(conv, text, 50));
+                // The conversation's own title, to tell it by: a session keeps its name through /clear and resuming another.
+                var title = total == 0 ? null : await Task.Run(() => s.Agent?.FindConversation(conv.SessionId, s.Info.Directory)?.Title);
+                return new { found = true, sessionId = conv.SessionId, title, matches, total };
+            }
             case "lastReply":
             {
                 // The agent's latest reply as it wrote it (Markdown), to copy. Read from the agent's files now rather
@@ -1867,6 +1926,18 @@ internal sealed partial class AppHost
                 return await Task.Run(() => Agents.All.Where(a => agent == null || a.Id == agent)
                     .SelectMany(a => a.ListConversations(dir, max))
                     .OrderByDescending(c => c.Modified).Take(max).ToList());
+            }
+            case "conversations.search":
+            {
+                // Which of the conversations that list holds say the text, in a prompt or an answer. It's asked as the
+                // person types, so a newer search ends the one before it.
+                var text = Str(msg, "text");
+                var dir = OptStr(msg, "directory");
+                var agent = OptStr(msg, "agent");
+                var max = string.IsNullOrWhiteSpace(dir) ? 300 : 100;
+                contentSearch?.Cancel();
+                var stop = (contentSearch = new CancellationTokenSource()).Token;
+                return await Task.Run(() => ConversationSearch.Find(Agents.All.Where(a => agent == null || a.Id == agent), dir, max, text, stop));
             }
             case "findConversation":
             {
@@ -1972,16 +2043,29 @@ internal sealed partial class AppHost
             {
                 // A question about sessions, answered by an agent run headless over their conversations (see SessionAssistant).
                 // The page names the sessions, with what their status dots show; a stopped session's saved conversation is read.
-                var question = Str(msg, "question");
+                // Characters that don't show (tag characters, zero-width ones, direction controls) are written out, here
+                // where it's sent and so in the dialog that asks the person too (SessionAssistant.Shown).
+                var question = SessionAssistant.Shown(Str(msg, "question"));
                 var history = msg.TryGetProperty("history", out var hist) && hist.ValueKind == JsonValueKind.Array
                     ? hist.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Object).Select(x => new AssistantExchange(Str(x, "question"), Str(x, "answer"))).ToList()
                     : [];
                 var about = msg.TryGetProperty("sessions", out var list) && list.ValueKind == JsonValueKind.Array
                     ? list.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Object && sessions.ContainsKey(Str(x, "id"))).Select(x => x.Clone()).ToList()
                     : [];
-                var briefs = await Task.Run(() => about.Select(x => BriefOf(sessions[Str(x, "id")], Str(x, "name"), OptStr(x, "project"), Str(x, "status"))).ToList());
-                var a = await SessionAssistant.AskAsync(question, history, briefs, DateTime.Now);
-                return new { answer = a.Answer, writer = a.Writer, sessions = a.Sessions };
+                // Without Claude Code, another agent answers only once the person says yes, to this question: the page
+                // asks (the plugin can't: only the app's page sends this, naming the plugin whose frame asked) and sends
+                // back the one-use token it was given, good for this plugin, question and sessions only. That's checked
+                // before any conversation is read; and with such an agent no history goes (SessionAssistant.HistoryFor).
+                string[] request = ["plugins.ask", Str(msg, "plugin"), question, .. about.Select(x => Str(x, "id"))];
+                var allowed = HeadlessAgent.Consent.Redeem(OptStr(msg, "allow"), request);
+                try
+                {
+                    HeadlessAgent.Allowed(SessionAssistant.WriterFor(HeadlessAgent.IsInstalled), allowed);
+                    var briefs = await Task.Run(() => about.Select(x => BriefOf(sessions[Str(x, "id")], Str(x, "name"), OptStr(x, "project"), Str(x, "status"))).ToList());
+                    var a = await SessionAssistant.AskAsync(question, history, briefs, DateTime.Now, allowed);
+                    return new { answer = a.Answer, writer = a.Writer, sessions = a.Sessions };
+                }
+                catch (HeadlessAgent.ConsentNeeded c) { return ConsentQuestion(c.Agent, request, question); }
             }
 
             // ---- themes
@@ -2299,19 +2383,29 @@ internal sealed partial class AppHost
                     // the app reopens once it has closed.
                     var mac = UpdateService.Install == InstallKind.Mac;
                     string finish;
-                    try { finish = mac ? await MacUpdate.PrepareAsync(installer) : await LinuxUpdate.PrepareAsync(UpdateService.Install, installer); }
+                    try { finish = mac ? await MacUpdate.PrepareAsync(installer, processes) : await LinuxUpdate.PrepareAsync(UpdateService.Install, installer, processes); }
                     finally { try { Directory.Delete(Path.GetDirectoryName(installer)!, true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
                     NoteConversationsForResume();
-                    if (mac) MacUpdate.FinishAfterExit(finish, processes);
-                    else LinuxUpdate.FinishAfterExit(finish, processes);
+                    if (mac) MacUpdate.FinishAfterExit(finish);
+                    else LinuxUpdate.FinishAfterExit(finish);
                 }
                 // Close once this reply is on its way, and end the host: setup waits for both.
                 RunOnUi(() => { window.Close(); QuitRequested?.Invoke(); });
                 return null;
             }
             case "git.suggestMessage":
-                // Visual Studio-style "Generate commit message": the session's agent describes what Commit would take.
-                return await CommitMessageService.SuggestAsync(GitDir(msg), OptStr(msg, "detail"), Get(msg).Agent);
+                // Visual Studio-style "Generate commit message": the session's agent (or the first installed that can
+                // change nothing) describes what Commit would take. One that keeps its tools writes only once the person
+                // says yes: the page is answered with { consent } and asks, then sends back its one-use token as "allow".
+            {
+                string[] request = ["git.suggestMessage", Str(msg, "id"), OptStr(msg, "detail") ?? ""];
+                try
+                {
+                    return await CommitMessageService.SuggestAsync(GitDir(msg), OptStr(msg, "detail"), Get(msg).Agent,
+                        HeadlessAgent.Consent.Redeem(OptStr(msg, "allow"), request));
+                }
+                catch (HeadlessAgent.ConsentNeeded c) { return ConsentQuestion(c.Agent, request); }
+            }
             case "git.pr":
             {
                 // The open pull request for the session's branch (GitHub or Azure DevOps), plus links for its menu.
@@ -2371,14 +2465,19 @@ internal sealed partial class AppHost
             {
                 var dir = GitDir(msg);
                 var branch = Str(msg, "branch");
+                // The remote branch the dialog named, when it showed one: the delete is held to exactly that.
+                var shown = OptStr(msg, "remoteName") is { } remoteName && OptStr(msg, "remoteRef") is { } remoteRef && OptStr(msg, "remoteTip") is { } remoteTip
+                    ? new RemoteBranchTarget(remoteName, remoteRef, remoteTip) : null;
                 if (Bool(msg, "remote"))
                 {
-                    var pushed = NeedsTrust(await GitService.DeleteRemoteBranchAsync(dir, branch));
+                    // The name alone can mean another remote and branch by now, so nothing is deleted on its word.
+                    if (shown == null) throw new InvalidOperationException($"The page didn't say which remote branch it showed for {branch}. Nothing was deleted; try again.");
+                    var pushed = NeedsTrust(await GitService.DeleteRemoteBranchAsync(dir, branch, shown));
                     foreach (var x in sessions.Values) _ = x.RefreshStatusAsync();
                     if (!pushed.Ok) throw new InvalidOperationException(pushed.Error.Trim().Length > 0 ? pushed.Error.Trim() : "The push failed.");
                     return new { ok = true, message = $"Deleted {branch} on the remote.", deleted = false, remoteDeleted = true, remoteError = (string?)null };
                 }
-                var result = await GitService.DeleteBranchAsync(dir, branch, Bool(msg, "deleteRemote"), OptStr(msg, "tip"));
+                var result = await GitService.DeleteBranchAsync(dir, branch, Bool(msg, "deleteRemote"), OptStr(msg, "tip"), shown);
                 if (result.NeedsTrust) throw new RepoTrustRequiredException(result.Message);
                 // Whichever worktree tracked it, and every history that showed it, follow.
                 foreach (var x in sessions.Values) _ = x.RefreshStatusAsync();
@@ -2509,6 +2608,14 @@ internal sealed partial class AppHost
 
     private static string? OptStr(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    /// <summary>
+    /// The answer that has the page ask the person: who would answer, whether it keeps its tools (so it could change files
+    /// and run commands too), the one-use token to send back as "allow" once they say yes (see HeadlessAgent.Consent), and
+    /// for a plugin's question, the question as it would be sent, for the dialog to show.
+    /// </summary>
+    private static object ConsentQuestion(AgentProfile agent, IReadOnlyList<string> request, string? question = null) =>
+        new { consent = new { name = agent.Name, tools = !agent.HeadlessChangesNothing, token = HeadlessAgent.Consent.Issue(agent, request), question } };
 
     private static int Int(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : 0;
