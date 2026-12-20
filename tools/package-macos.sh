@@ -73,6 +73,10 @@ if [ -n "$identity" ]; then
 else
     echo "Signing ad hoc (no MACOS_SIGN_IDENTITY): for this Mac only"
     set -- --force --timestamp=none --options runtime --sign -
+    # The runtime's libraries come signed and timestamped by Microsoft. Replacing such a signature ad hoc makes codesign
+    # compare that timestamp with this Mac's clock, and a build machine whose clock is off fails ("timestamps differ by
+    # 182 seconds"). So the old signatures go first; one that has none says so, which is fine.
+    find "$app/Contents/MacOS" -type f -print0 | xargs -0 -n 20 codesign --remove-signature 2>/dev/null || true
 fi
 # Inside out: every file in Contents/MacOS but the program, then the program with its entitlements, then the bundle,
 # which seals Contents/Resources and the rest. A file that isn't code is signed too (its signature is kept in extended

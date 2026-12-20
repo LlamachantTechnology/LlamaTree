@@ -736,6 +736,8 @@ public class TeamTests
     [Fact]
     public async Task What_a_collaborator_says_on_the_way_isnt_its_answer_the_next_waits_for_it_to_finish()
     {
+        // The agent looks idle for 60 ms on its way: well under how long it must stay idle to count as done, however slow the machine.
+        runner.Settle = TimeSpan.FromSeconds(1.5);
         await Make("tested");
         host.Interim = "I'll add the tests, then run them.";
         host.Answer = (name, _) =>
