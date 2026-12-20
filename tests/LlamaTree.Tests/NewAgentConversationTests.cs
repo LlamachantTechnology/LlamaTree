@@ -76,6 +76,29 @@ public sealed class AntigravityConversationTests : IDisposable
     }
 
     [Fact]
+    public void From_agy_1_5_25_a_conversations_folder_is_in_its_metadata_as_history_jsonl_is_no_longer_written()
+    {
+        var start = DateTime.Parse("2026-12-05T21:58:00Z").ToUniversalTime();
+        Transcript(A, Prompt("[LlamaTree team hand-off a25a8a8e] You are Antigravity…", "2026-12-05T21:58:45Z"));
+        Transcript(B, Prompt("elsewhere", "2026-12-05T21:59:00Z"));
+        History(("an old prompt", Ms("2026-12-04T23:05:00Z"), work));   // left from before the update, and no help
+        Directory.CreateDirectory(Path.Combine(home.Path, "cache"));
+        File.WriteAllText(Path.Combine(home.Path, "cache", "conversation_metadata.json"), JsonSerializer.Serialize(new
+        {
+            conversations = new Dictionary<string, object>
+            {
+                [A] = new { summary = new { ID = A, WorkspaceURIs = new[] { new Uri(work).AbsoluteUri } } },
+                [B] = new { summary = new { ID = B, WorkspaceURIs = new[] { "file:///D:/other%20folder" } } },
+            },
+        }));
+
+        Assert.Equal(A, LatestInFolder.Pick(AntigravityConversations.RecentActivity, work, start, new HashSet<string>()));
+        Assert.Equal(A, Assert.Single(AntigravityConversations.List(work, 10)).SessionId);
+        if (OperatingSystem.IsWindows()) Assert.Equal(@"D:\other folder", AntigravityConversations.FolderOfUri("file:///D:/other%20folder"));
+        Assert.Null(AntigravityConversations.FolderOfUri("https://example.com/x"));
+    }
+
+    [Fact]
     public void The_rail_shows_prompts_answers_and_tools()
     {
         Transcript(A, Prompt("install it", "2026-11-14T20:17:19Z"), Answer(null, "run_command", "irm x | iex", "2026-11-14T20:17:20Z"),

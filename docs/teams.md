@@ -42,7 +42,7 @@ The lead has a role too. Make it *Code reviewer*, say, with an *Implementer* as 
 
 The lead's tile says **Team of 3** (or however many), and a **Team** panel beside its terminal lists everyone: name, role, state, and the answer each gave, which opens under its row. The lead starts by telling you the team is ready. Type the task there, once.
 
-Each collaborator is started when its turn comes, as a session of its own in the same project, running the AI you chose for it. You can open it and watch. LlamaTree makes the hand-offs: it gives the collaborator the task, its role, and what it needs from the others, waits for it, and brings its answer back to the lead.
+Each collaborator is started when its turn comes, as a session of its own in the same project, running the AI you chose for it. You can open it and watch. LlamaTree makes the hand-offs: it gives the collaborator the task, its role, and what it needs from the others, waits for it, and brings its answer back to the lead. A collaborator hands its answer in with a `team_answer` tool when it's done; one whose AI doesn't call it is answered from what it last said in its own session, once it has gone quiet.
 
 **What a reviewer is given.** The task, and a snapshot of the lead's folder exactly as it is: uncommitted edits and new files included. LlamaTree records it as a Git commit that no branch points to, without touching your branch, your staged changes or your files, and tells the reviewer the two commit ids to compare (`git diff <before> <snapshot>`) along with the list of files that differ. Every reviewer of a round gets the same snapshot, and each answer is labelled with the snapshot it covers. In a folder outside Git there's no snapshot: reviewers are told to read the files as they are.
 
@@ -50,7 +50,7 @@ Each collaborator is started when its turn comes, as a session of its own in the
 
 **The report.** The lead ends with one report: what changed, what each reviewer found (and who), what was fixed, which checks ran, and what's unresolved.
 
-**A collaborator that needs you.** Its row says *Needs your answer* when its session is waiting at a permission prompt, or at a question its AI asks as it starts: whether to trust the folder, an update, signing in. Answer it in that collaborator's session and the work carries on. If the lead had already stopped to tell you about it, LlamaTree tells the lead when the step ends, so it picks the results up without being asked.
+**A collaborator that needs you.** Its row says *Needs your answer* when its session is waiting at a permission prompt, or at a question its AI asks as it starts: whether to trust the folder, an update, signing in. Answer it in that collaborator's session and the work carries on. A lead that isn't waiting for the step is told which collaborator needs you, so it can say so. If the lead had already stopped to tell you about it, LlamaTree tells the lead when the step ends, so it picks the results up without being asked.
 
 **When one fails.** The row says *Failed*, with the step it didn't finish and why (its AI stopped, it never took the hand-off, it ran out of time). The others' answers are kept. **Retry** on its row asks the lead to run only that collaborator again, on the same snapshot the others had.
 

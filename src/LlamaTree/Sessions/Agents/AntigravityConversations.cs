@@ -12,8 +12,10 @@ namespace LlamaTree.Sessions;
 /// Reads Google Antigravity CLI's (agy's) saved conversations, in ~/.gemini/antigravity-cli:
 /// - brain/&lt;id&gt;/.system_generated/logs/transcript_full.jsonl: one line per step (see <see cref="AntigravityTranscript"/>);
 /// - annotations/&lt;id&gt;.pbtxt: the title agy gave it (title:"…", protobuf text);
-/// - history.jsonl: every prompt typed, with its time and folder ("workspace") but not its conversation. A conversation's
-///   folder is that of the prompt in history it started with: the same text, sent within a few seconds.
+/// - cache/conversation_metadata.json: each conversation's folder (WorkspaceURIs), from agy 1.5.25 on;
+/// - history.jsonl: every prompt typed, with its time and folder ("workspace") but not its conversation, which agy
+///   stopped writing in 1.5.25. Without the metadata, a conversation's folder is that of the prompt in history it
+///   started with: the same text, sent within a few seconds.
 /// agy also keeps conversations in databases of its own, which aren't read.
 /// </summary>
 internal static partial class AntigravityConversations
@@ -46,7 +48,7 @@ internal static partial class AntigravityConversations
         {
             var prompts = Read(file);
             if (prompts.First == null) continue;
-            var cwd = FolderOf(prompts, history ?? History());
+            var cwd = FolderOf(id, prompts, history ?? History());
             if (folder != null && !PathText.SameFolder(cwd, folder)) continue;
             result.Add(ToInfo(id, file, prompts, cwd));
             if (result.Count >= max) break;
@@ -56,7 +58,7 @@ internal static partial class AntigravityConversations
 
     /// <summary>The saved conversation <paramref name="id"/>, or null while agy hasn't written it.</summary>
     public static ConversationInfo? Find(string id) =>
-        TranscriptFile(id) is { } file && Read(file) is { First: not null } prompts ? ToInfo(id, file, prompts, FolderOf(prompts, History())) : null;
+        TranscriptFile(id) is { } file && Read(file) is { First: not null } prompts ? ToInfo(id, file, prompts, FolderOf(id, prompts, History())) : null;
 
     /// <summary>Whether agy has saved <paramref name="id"/>, so agy --conversation can open it.</summary>
     public static bool IsSaved(string id) => TranscriptFile(id) is { } file && Read(file).First != null;
@@ -69,7 +71,7 @@ internal static partial class AntigravityConversations
         {
             if (file.LastWriteTimeUtc < since) continue;
             var prompts = Read(file);
-            if (prompts.Latest is { } at && at >= since) yield return new ConversationActivity(id, FolderOf(prompts, history), at);
+            if (prompts.Latest is { } at && at >= since) yield return new ConversationActivity(id, FolderOf(id, prompts, history), at);
         }
     }
 
@@ -170,7 +172,47 @@ internal static partial class AntigravityConversations
         }
     }
 
-    // ---------------------------------------------------------------- folders, from the prompt history
+    // ---------------------------------------------------------------- folders, from agy's metadata or the prompt history
+
+    private static (string Path, long Length, DateTime Stamp, Dictionary<string, string> Folders) metadata = ("", -1, default, []);
+    private static readonly object MetadataGate = new();
+
+    /// <summary>
+    /// Each conversation's folder, from cache/conversation_metadata.json ({"conversations": {id: {"summary":
+    /// {"WorkspaceURIs": ["file:///…"]}}}}), read again once it changes. agy rewrites it as conversations change, so a
+    /// half-written file keeps what was read before.
+    /// </summary>
+    private static Dictionary<string, string> Workspaces()
+    {
+        var file = new FileInfo(Path.Combine(Home, "cache", "conversation_metadata.json"));
+        lock (MetadataGate)
+        {
+            try
+            {
+                if (!file.Exists) return [];
+                if (metadata.Path == file.FullName && metadata.Length == file.Length && metadata.Stamp == file.LastWriteTimeUtc) return metadata.Folders;
+                using var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var doc = JsonDocument.Parse(stream);
+                var folders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("conversations", out var all) && all.ValueKind == JsonValueKind.Object)
+                    foreach (var c in all.EnumerateObject())
+                        if (c.Value.ValueKind == JsonValueKind.Object && c.Value.TryGetProperty("summary", out var summary) && summary.ValueKind == JsonValueKind.Object &&
+                            summary.TryGetProperty("WorkspaceURIs", out var uris) && uris.ValueKind == JsonValueKind.Array &&
+                            uris.EnumerateArray().Select(u => u.ValueKind == JsonValueKind.String ? FolderOfUri(u.GetString()) : null).FirstOrDefault(f => f != null) is { } folder)
+                            folders[c.Name] = folder;
+                metadata = (file.FullName, file.Length, file.LastWriteTimeUtc, folders);
+                return folders;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                return metadata.Folders;
+            }
+        }
+    }
+
+    /// <summary>A file:/// URI's local folder (file:///D:/Local%20AI is D:Local AI), or null for anything else.</summary>
+    internal static string? FolderOfUri(string? uri) =>
+        Uri.TryCreate(uri, UriKind.Absolute, out var u) && u.IsFile && u.LocalPath is { Length: > 0 } path ? path : null;
 
     /// <summary>A prompt typed into agy: its text, when, and in which folder.</summary>
     private sealed record Typed(string Text, DateTime At, string Folder);
@@ -178,9 +220,13 @@ internal static partial class AntigravityConversations
     private static (string Path, long Length, DateTime Stamp, List<Typed> Prompts) history = ("", -1, default, []);
     private static readonly object HistoryGate = new();
 
-    /// <summary>The folder the conversation was had in: that of its first prompt in the history, matched by text and time.</summary>
-    private static string? FolderOf(Prompts prompts, List<Typed> typed)
+    /// <summary>
+    /// The folder the conversation was had in: as agy's metadata has it, else that of its first prompt in the history,
+    /// matched by text and time.
+    /// </summary>
+    private static string? FolderOf(string id, Prompts prompts, List<Typed> typed)
     {
+        if (Workspaces().GetValueOrDefault(id) is { } folder) return folder;
         if (prompts.First is not { } first || prompts.Started is not { } started) return null;
         var near = typed.Where(t => (t.At - started).Duration() <= PromptSlack).ToList();
         var match = near.Where(t => SameText(t.Text, first)).MinBy(t => (t.At - started).Duration())

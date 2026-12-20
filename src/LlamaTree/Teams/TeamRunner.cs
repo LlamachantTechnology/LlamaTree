@@ -18,6 +18,9 @@ internal sealed class TeamRunner
     private readonly Lock gate = new();
     private readonly Dictionary<string, (Task Task, CancellationTokenSource Cancel)> running = [];
 
+    /// <summary>The collaborators asked now, by hand-off: each gets its answer when it hands one in with team_answer.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<string>> handedIn = new();
+
     /// <summary>The leads waiting in team_wait now, and those that have read their last step's results.</summary>
     private readonly Dictionary<string, int> waiting = [];
     private readonly HashSet<string> collected = [];
@@ -257,6 +260,37 @@ internal sealed class TeamRunner
         return store.Read(lead, t => t.Step is { } s ? TeamPrompts.Results(t, s) : "Nothing has been handed to the collaborators yet: start with team_run (or team_ask).") ?? throw NoTeam();
     }
 
+    // ---------------------------------------------------------------- a collaborator's tool
+
+    /// <summary>
+    /// Whether <paramref name="session"/> gets team_answer: a team's collaborator, or a session a lead started (a new
+    /// collaborator's agent asks for its tools as it starts, before its session is noted as the member's).
+    /// </summary>
+    public bool MayAnswer(string session) =>
+        store.OfCollaborator(session) != null || (control.Find(session)?.StartedBy is { } by && store.IsLead(by));
+
+    /// <summary>
+    /// team_answer: a collaborator hands in its answer to hand-off <paramref name="handoff"/>, which is then its result,
+    /// whether or not its conversation can be read (each agent saves it its own way, and some change how).
+    /// </summary>
+    public string Answer(string session, string? handoff, string? answer)
+    {
+        var text = Text(answer) ?? throw new ControlException("Give your answer in full (answer).");
+        var marker = System.Text.RegularExpressions.Regex.Match(handoff ?? "", "[0-9a-f]{8}").Value;
+        if (marker.Length == 0) throw new ControlException("Say which hand-off you're answering (handoff: the id in its first line, [LlamaTree team hand-off <id>]).");
+        foreach (var lead in store.All().Select(t => t.Lead))
+        {
+            var found = store.Read(lead, t => t.Collaborators.FirstOrDefault(m => m.Handoff == marker) is { } m ? new { m.Session, m.State } : null);
+            if (found == null) continue;
+            if (found.Session != null && found.Session != session) throw new ControlException($"Hand-off {marker} was given to another session.");
+            if (found.State is TeamMember.Done or TeamMember.Failed || !handedIn.TryGetValue(marker, out var waiting))
+                throw new ControlException($"Hand-off {marker} isn't waiting for an answer any more{(found.State == TeamMember.Done ? ": its answer is already in" : "")}.");
+            waiting.TrySetResult(text);
+            return "Handed in: LlamaTree gives your answer to the lead. You're done with this hand-off; stop here and wait.";
+        }
+        throw new ControlException($"There's no team hand-off {marker}.");
+    }
+
     // ---------------------------------------------------------------- running a step
 
     private static ControlException NoTeam() => new("This session doesn't lead a team. A team is chosen in New Session, with \"Yes, add collaborators\".");
@@ -316,6 +350,34 @@ internal sealed class TeamRunner
             }
             if (!store.IsLead(lead)) return;
             control.Tell(lead, "[LlamaTree] Your team's step has ended while you weren't waiting for it. Call team_wait for the results, then carry on from where the workflow is.");
+        }
+        catch (Exception ex) when (ex is ControlException or InvalidOperationException) { }
+    }
+
+    /// <summary>The hand-offs whose lead has been told that their collaborator needs the person (once each).</summary>
+    private readonly HashSet<string> askingTold = [];
+
+    /// <summary>
+    /// Tells a lead that isn't waiting that a collaborator needs the person, once per hand-off. The step can't end until
+    /// that's answered, so a lead that had ended its turn would otherwise hear nothing at all.
+    /// </summary>
+    private async Task TellAskingAsync(string lead, string memberId, string marker)
+    {
+        if (TellLeadAfter <= TimeSpan.Zero) return;
+        lock (gate) if (!askingTold.Add(marker)) return;
+        try
+        {
+            // Not if it answers meanwhile, or the lead is waiting (team_wait says so) or no longer has the step.
+            for (var look = 0; look < 6; look++)
+            {
+                await Task.Delay(TellLeadAfter);
+                if (!store.Read(lead, t => t.Member(memberId) is { } m && m.Handoff == marker && m.State == TeamMember.Asking)) return;
+                lock (gate) if (waiting.ContainsKey(lead) || !running.ContainsKey(lead)) return;
+                if (control.StatusOf(lead) != SessionControl.Working) break;
+            }
+            var name = store.Read(lead, t => t.Member(memberId)?.Name) ?? "A collaborator";
+            control.Tell(lead, $"[LlamaTree] {name}, in your team, is waiting for the person at a question in its own session, so the team's step can't finish until it's answered. " +
+                               $"Call team_wait to see the answers already in, and tell the person what {name} needs.");
         }
         catch (Exception ex) when (ex is ControlException or InvalidOperationException) { }
     }
@@ -435,6 +497,8 @@ internal sealed class TeamRunner
     private async Task<bool> LegAsync(string lead, string memberId, string folder, string summary, bool inRepository, CancellationToken cancel)
     {
         var marker = NewId();
+        var answered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        handedIn[marker] = answered;
         try
         {
             var leadName = control.Find(lead)?.Name ?? "Lead";
@@ -497,22 +561,48 @@ internal sealed class TeamRunner
             DateTime? idleSince = null;
             string? heard = null;
             var heardAt = DateTime.MinValue;
+            // Waits at most `time`, or until the collaborator hands in its answer (team_answer): whichever comes first.
+            async Task Pause(TimeSpan time)
+            {
+                if (!answered.Task.IsCompleted) await Task.WhenAny(Task.Delay(time, cancel), answered.Task);
+                cancel.ThrowIfCancellationRequested();
+            }
             while (true)
             {
+                // Handed in with team_answer: that's its answer, however its conversation is saved.
+                if (answered.Task.IsCompleted)
+                {
+                    reply = answered.Task.Result;
+                    break;
+                }
                 var left = until - DateTime.UtcNow;
                 if (left <= TimeSpan.Zero) throw new ControlException($"it didn't finish within {MemberTimeout.TotalMinutes:0} minutes{(seen == SessionControl.Asking ? " (it was waiting for an answer to a permission prompt)" : "")}. Its session is still there to look at.");
-                var (state, done) = await control.WaitStateAsync(lead, id, seen, left < TimeSpan.FromMinutes(1) ? left : TimeSpan.FromMinutes(1), cancel);
+                (string State, bool Done) waited;
+                using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+                {
+                    var wait = control.WaitStateAsync(lead, id, seen, left < TimeSpan.FromMinutes(1) ? left : TimeSpan.FromMinutes(1), stop.Token);
+                    if (await Task.WhenAny(wait, answered.Task) != wait)
+                    {
+                        stop.Cancel();
+                        try { await wait; } catch (OperationCanceledException) { }
+                        continue;
+                    }
+                    waited = await wait;
+                }
+                var (state, done) = waited;
                 if (state != seen)
                 {
                     seen = state;
                     var shown = state == SessionControl.Asking ? TeamMember.Asking : TeamMember.Working;
-                    store.Update(lead, t => { if (t.Member(memberId) is { } m && m.Handoff == marker && m.State != shown) m.State = shown; });
+                    if (store.Update(lead, t => t.Member(memberId) is { } m && m.Handoff == marker && m.State != shown && (m.State = shown) == TeamMember.Asking))
+                        _ = TellAskingAsync(lead, memberId, marker);
                 }
                 if (!done)
                 {
                     (idleSince, heard) = (null, null);
                     continue;
                 }
+                if (answered.Task.IsCompleted) continue;
                 if (state == SessionControl.Exited) throw new ControlException("its agent stopped before it answered (it may not be installed or signed in: its session shows what happened).");
 
                 // Idle. Its answer is the reply to this very hand-off in its conversation. An agent that's idle without
@@ -532,14 +622,15 @@ internal sealed class TeamRunner
                         break;
                     }
                     if (report.LastReply != heard) (heard, heardAt) = (report.LastReply, DateTime.UtcNow);
-                    await Task.Delay(ReplyPoll, cancel);
+                    await Pause(ReplyPoll);
                     continue;
                 }
                 if (took && idle >= ReplyWait) throw new ControlException("it took the hand-off and stopped without an answer (it may have been interrupted). Its session shows what it did.");
                 if (!took && idle >= StartWait) throw new ControlException($"it hasn't taken the hand-off: its session has been waiting at a question of its own for {StartWait.TotalMinutes:0} minutes (trusting the folder, signing in or the like). Answer it in its session, then retry.");
                 if (!took && idle >= ReplyWait)
-                    store.Update(lead, t => { if (t.Member(memberId) is { } m && m.Handoff == marker && m.State != TeamMember.Asking) m.State = TeamMember.Asking; });
-                await Task.Delay(ReplyPoll, cancel);
+                    if (store.Update(lead, t => t.Member(memberId) is { } m && m.Handoff == marker && m.State != TeamMember.Asking && (m.State = TeamMember.Asking) == TeamMember.Asking))
+                        _ = TellAskingAsync(lead, memberId, marker);
+                await Pause(ReplyPoll);
             }
 
             // Work in a worktree of its own: a snapshot of it, so its changes are identified whether or not it committed them.
@@ -560,6 +651,10 @@ internal sealed class TeamRunner
                 if (t.Member(memberId) is { } m && m.Handoff == marker) (m.State, m.Error, m.At) = (TeamMember.Failed, char.ToUpperInvariant(ex.Message[0]) + ex.Message[1..], DateTime.UtcNow);
             });
             return false;
+        }
+        finally
+        {
+            handedIn.TryRemove(marker, out _);
         }
     }
 
