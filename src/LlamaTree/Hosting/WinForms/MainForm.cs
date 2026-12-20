@@ -167,16 +167,53 @@ internal sealed class MainForm : Form, HostLink.IWindow
         else StopFlashing();
     }
 
+    public bool IsActive => ActiveForm == this;
+
     protected override void OnActivated(EventArgs e)
     {
         base.OnActivated(e);
         StopFlashing();
+        if (tray != null) tray.Visible = false;   // its notification is done with
+        link.ActiveChanged(true);
     }
 
     protected override void OnDeactivate(EventArgs e)
     {
         base.OnDeactivate(e);
         if (asking) StartFlashing();
+        link.ActiveChanged(false);
+    }
+
+    private NotifyIcon? tray;
+    private string? notifiedSession;
+
+    /// <summary>
+    /// A balloon from an icon in the notification area, which Windows 10 and 11 show as a notification (and keep in
+    /// the notification centre till you come back). The icon shows only while there's one.
+    /// </summary>
+    public void Notify(string title, string body, string? session)
+    {
+        if (tray == null)
+        {
+            tray = new NotifyIcon { Icon = usualIcon ?? Icon, Text = HostLink.WindowTitle.Length < 64 ? HostLink.WindowTitle : AppHost.Title };
+            tray.BalloonTipClicked += (_, _) => FromNotification();
+            tray.MouseClick += (_, _) => FromNotification();
+        }
+        notifiedSession = session;
+        tray.Visible = true;
+        tray.ShowBalloonTip(10_000, title, body.Length > 0 ? body : " ", ToolTipIcon.None);
+    }
+
+    private void FromNotification()
+    {
+        if (WindowState == FormWindowState.Minimized) Native.ShowWindow(Handle, 9 /* SW_RESTORE: as it was before */);
+        link.NotificationClicked(notifiedSession);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) tray?.Dispose();   // or its icon lingers in the notification area
+        base.Dispose(disposing);
     }
 
     private void StartFlashing()

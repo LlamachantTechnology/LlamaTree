@@ -68,6 +68,15 @@ internal sealed class HostLink
         /// tells), its taskbar or Dock icon flashes pink and the system's own way. Off puts the usual icon back.
         /// </summary>
         void SetAsking(bool on);
+
+        /// <summary>Whether the window is the one you're in. It tells <see cref="ActiveChanged"/> when that changes.</summary>
+        bool IsActive { get; }
+
+        /// <summary>
+        /// Shows a notification the system's way (the page asks only while you're in another window). Clicking it, where
+        /// the system tells, calls <see cref="NotificationClicked"/> with <paramref name="session"/>.
+        /// </summary>
+        void Notify(string title, string body, string? session);
     }
 
     /// <summary>The SSH target (user@server, or a Host from ~/.ssh/config) whose sessions this window shows, or null for this computer's.</summary>
@@ -178,12 +187,28 @@ internal sealed class HostLink
     /// <summary>A message from the app page (the window has made sure it came from the page).</summary>
     public void Receive(string json)
     {
+        if (!pageUp) window.PostJson(ActiveMessage(window.IsActive));   // the page, (re)loaded, takes it as the one you're in till told
         pageUp = true;
         TellFailure();
         Announce();
         if (TryHandleHere(json)) return;
         if (channel is { IsOpen: true } c) c.Send(LinkKind.Page, json);
         else waiting.Add(json);
+    }
+
+    /// <summary>The window has become the one you're in, or stopped being it: the page plays its alerts only while it isn't.</summary>
+    public void ActiveChanged(bool active)
+    {
+        if (pageUp) window.PostJson(ActiveMessage(active));
+    }
+
+    private static string ActiveMessage(bool active) => JsonSerializer.Serialize(new { type = "window.active", active }, JsonOptions);
+
+    /// <summary>A notification about a session (see <see cref="IWindow.Notify"/>) was clicked: the window comes to the front, and the page goes to it.</summary>
+    public void NotificationClicked(string? session)
+    {
+        window.BringToFront();
+        if (pageUp && session != null) window.PostJson(JsonSerializer.Serialize(new { type = "notification.clicked", id = session }, JsonOptions));
     }
 
     /// <summary>Tells the page whose sessions it shows, once the host has said and the page is there to hear it.</summary>
@@ -235,6 +260,9 @@ internal sealed class HostLink
                     break;
                 case "window.asking":
                     window.SetAsking(msg.TryGetProperty("on", out var on) && on.ValueKind == JsonValueKind.True);
+                    break;
+                case "window.notify":
+                    window.Notify(Clip(Str(msg, "title"), 120), Clip(Str(msg, "body"), 300), Str(msg, "id") is { Length: > 0 } sid ? sid : null);
                     break;
                 case "drop.files":
                     // Files dropped on a terminal, where the window can tell their paths (WebView2).
@@ -535,6 +563,13 @@ internal sealed class HostLink
 
     private static string Str(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+
+    /// <summary>A notification's text: one line (control characters as spaces), at most <paramref name="max"/> characters.</summary>
+    private static string Clip(string text, int max)
+    {
+        var line = new string(text.Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
+        return line.Length <= max ? line : line[..(max - 1)] + "…";
+    }
 
     private static int Int(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : -1;

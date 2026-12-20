@@ -218,9 +218,47 @@ internal sealed class PhotinoHost : HostLink.IWindow
 
     private void OnFocus(bool focused)
     {
+        if (active == focused) return;
         active = focused;
         UpdateFlashing();
+        link.ActiveChanged(focused);
     }
+
+    public bool IsActive => active;
+
+    /// <summary>
+    /// macOS: the Notification Center, from the app bundle (it asks you the first time whether LlamaTree may); run
+    /// outside a bundle, through AppleScript. Linux: notify-send, or the desktop's notification service over D-Bus where
+    /// that isn't installed. Clicking one brings you to the app, though not (as on Windows) to the session.
+    /// </summary>
+    public void Notify(string title, string body, string? session)
+    {
+        try
+        {
+            if (OperatingSystem.IsMacOS())
+            {
+                if (!MacNotifications.Show(title, body))
+                    Desktop.Run("/usr/bin/osascript", "-e", $"display notification {AppleScript(body)} with title {AppleScript(title)}");
+            }
+            else if (OperatingSystem.IsLinux())
+            {
+                var icon = Path.Combine(AppFiles.Folder, "app.png");
+                if (!Desktop.Run("notify-send", "--app-name=LlamaTree", "--icon=" + icon, title, body))
+                    Desktop.Run("gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications",
+                        "--method", "org.freedesktop.Notifications.Notify", GVariant("LlamaTree"), "0", GVariant(icon), GVariant(title), GVariant(body), "[]", "{}", "-1");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Couldn't show a notification: " + AppLog.Describe(ex));
+        }
+    }
+
+    /// <summary>An AppleScript string literal.</summary>
+    private static string AppleScript(string text) => "\"" + text.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+
+    /// <summary>A GVariant string literal, as gdbus reads its arguments.</summary>
+    private static string GVariant(string text) => "'" + text.Replace("\\", "\\\\").Replace("'", "\\'") + "'";
 
     private void UpdateFlashing()
     {
@@ -244,6 +282,80 @@ internal sealed class PhotinoHost : HostLink.IWindow
         else if (OperatingSystem.IsLinux()) Gtk.SetUrgent(on);
         else if (OperatingSystem.IsWindows())
             Terminal.Native.FlashWindow(window.WindowHandle, on ? Terminal.Native.FLASHW_TRAY | Terminal.Native.FLASHW_TIMERNOFG : Terminal.Native.FLASHW_STOP);
+    }
+
+    /// <summary>
+    /// The macOS Notification Center (UNUserNotificationCenter), through the Objective-C runtime. Only from an app
+    /// bundle: a program run outside one has no bundle identifier, and the center throws (and so crashes) for it.
+    /// </summary>
+    private static unsafe class MacNotifications
+    {
+        private const string ObjC = "/usr/lib/libobjc.A.dylib";
+
+        [DllImport(ObjC)] private static extern IntPtr objc_getClass(string name);
+        [DllImport(ObjC)] private static extern IntPtr sel_registerName(string name);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector, IntPtr a);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector, IntPtr a, IntPtr b);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")] private static extern IntPtr Send(IntPtr receiver, IntPtr selector, IntPtr a, IntPtr b, IntPtr c);
+
+        private static IntPtr center;
+        private static bool tried;
+
+        /// <summary>Shows it; false when the center can't be used here (no bundle), so it's shown another way.</summary>
+        public static bool Show(string title, string body)
+        {
+            if (!tried)
+            {
+                tried = true;
+                var bundle = Send(objc_getClass("NSBundle"), sel_registerName("mainBundle"));
+                if (Send(bundle, sel_registerName("bundleIdentifier")) == IntPtr.Zero) return false;
+                NativeLibrary.Load("/System/Library/Frameworks/UserNotifications.framework/UserNotifications");
+                center = Send(objc_getClass("UNUserNotificationCenter"), sel_registerName("currentNotificationCenter"));
+                if (center == IntPtr.Zero) return false;
+                // Asked once; macOS asks you the first time only. Alert and sound.
+                Send(center, sel_registerName("requestAuthorizationWithOptions:completionHandler:"), (IntPtr)(4 | 2), Block());
+            }
+            if (center == IntPtr.Zero) return false;
+            var content = Send(Send(objc_getClass("UNMutableNotificationContent"), sel_registerName("alloc")), sel_registerName("init"));
+            Send(content, sel_registerName("setTitle:"), NSString(title));
+            Send(content, sel_registerName("setBody:"), NSString(body));
+            var request = Send(objc_getClass("UNNotificationRequest"), sel_registerName("requestWithIdentifier:content:trigger:"),
+                NSString(Guid.NewGuid().ToString()), content, IntPtr.Zero);
+            Send(center, sel_registerName("addNotificationRequest:withCompletionHandler:"), request, IntPtr.Zero);
+            Send(content, sel_registerName("release"));
+            return true;
+        }
+
+        /// <summary>An autoreleased NSString (on the main thread, whose run loop drains it).</summary>
+        private static IntPtr NSString(string text)
+        {
+            var utf8 = Marshal.StringToCoTaskMemUTF8(text);
+            try { return Send(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), utf8); }
+            finally { Marshal.FreeCoTaskMem(utf8); }
+        }
+
+        /// <summary>A global block that does nothing: the completion handler requestAuthorization needs. Made once, kept.</summary>
+        private static IntPtr block;
+
+        private static IntPtr Block()
+        {
+            if (block != IntPtr.Zero) return block;
+            var isa = NativeLibrary.GetExport(NativeLibrary.Load("/usr/lib/libSystem.B.dylib"), "_NSConcreteGlobalBlock");
+            var descriptor = Marshal.AllocHGlobal(2 * IntPtr.Size);
+            Marshal.WriteIntPtr(descriptor, 0, IntPtr.Zero);                     // reserved
+            Marshal.WriteIntPtr(descriptor, IntPtr.Size, 4 * IntPtr.Size);       // the block's size (isa, flags+reserved, invoke, descriptor)
+            block = Marshal.AllocHGlobal(4 * IntPtr.Size);
+            Marshal.WriteIntPtr(block, 0, isa);
+            Marshal.WriteInt32(block, IntPtr.Size, 1 << 28);                     // BLOCK_IS_GLOBAL
+            Marshal.WriteInt32(block, IntPtr.Size + 4, 0);
+            Marshal.WriteIntPtr(block, 2 * IntPtr.Size, (IntPtr)(delegate* unmanaged<IntPtr, byte, IntPtr, void>)&Done);
+            Marshal.WriteIntPtr(block, 3 * IntPtr.Size, descriptor);
+            return block;
+        }
+
+        [UnmanagedCallersOnly]
+        private static void Done(IntPtr self, byte granted, IntPtr error) { }
     }
 
     /// <summary>GTK's urgency hint, on this process's windows (Photino's is the only one).</summary>
