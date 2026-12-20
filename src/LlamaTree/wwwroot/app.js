@@ -6506,14 +6506,14 @@ function quickSession(s) {
 /**
  * A new worktree of the session's repository on a new branch and, unless unticked, a session in it (same project and
  * options). From the Project view the branch starts from the repository's base branch (startFrom); from the + menu,
- * from the session's own branch.
+ * from the session's own branch. Either is only where the Based on list starts: it offers every branch.
  */
 function showWorktreeDialog(s, { startFrom = null } = {}) {
   const root = (s.git?.root || s.directory).replace(/[\\/]+$/, '');
-  const parent = root.replace(/[\\/][^\\/]*$/, '');
+  let parent = root.replace(/[\\/][^\\/]*$/, '');   // where the worktree's folder goes: next to the repository, until another is picked
   const slug = (b) => b.trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '');
   const branch = h('input', { placeholder: 'feature/my-change', spellcheck: 'false' });
-  const base = h('input', { value: startFrom ?? (s.git?.branch && !s.git.branch.startsWith('(') ? s.git.branch : 'HEAD'), spellcheck: 'false' });
+  const base = baseSelect(s, startFrom ?? currentBranch(s) ?? 'HEAD');
   const folder = h('input', { spellcheck: 'false' });
   const name = h('input', { placeholder: '(the branch name)', spellcheck: 'false' });
   const withSession = h('input', { type: 'checkbox', checked: true });
@@ -6521,9 +6521,34 @@ function showWorktreeDialog(s, { startFrom = null } = {}) {
   const error = h('div', { class: 'form-error', hidden: true });
   let folderEdited = false;
   // The folder follows the branch (next to the repository) until you change it yourself.
-  const suggest = () => { if (!folderEdited) folder.value = slug(branch.value) ? `${parent}\\${leafName(root)}-${slug(branch.value)}` : ''; };
+  const inParent = (leaf) => parent.replace(/[\\/]+$/, '') + pathSep(root) + leaf;
+  const suggest = () => { if (!folderEdited) folder.value = slug(branch.value) ? inParent(`${leafName(root)}-${slug(branch.value)}`) : ''; };
   branch.addEventListener('input', suggest);
   folder.addEventListener('input', () => { folderEdited = true; });
+  // Browse… picks the folder the worktree's own goes into (git creates that one): it keeps its name there. A server's
+  // folders are browsed in the page, below the folder box, as this computer's folder picker can't reach them.
+  const moveInto = (picked) => {
+    parent = picked;
+    if (folderEdited && folder.value.trim()) folder.value = inParent(leafName(folder.value.trim().replace(/[\\/]+$/, '')));
+    else suggest();
+  };
+  const browserHost = h('div', { class: 'field', hidden: true });
+  const browse = h('button', {
+    class: 'btn', title: 'Pick the folder to create it in; it keeps its name there',
+    onclick: async () => {
+      const from = parentFolder(folder.value.trim()) || parent;
+      if (machine || s.server) {
+        browserHost.hidden = !browserHost.hidden;
+        if (!browserHost.hidden) browserHost.replaceChildren(serverBrowser({
+          server: s.server ?? null, path: from,
+          onPick: (picked) => { moveInto(picked); browserHost.hidden = true; folder.focus(); },
+        }));
+        return;
+      }
+      const picked = await request('pickFolder', { initial: from });
+      if (picked) moveInto(picked);
+    },
+  }, 'Browse…');
   const create = h('button', { class: 'btn primary' });
   const createLabel = () => (withSession.checked ? 'Create worktree and session' : 'Create worktree');
   const syncSession = () => { create.textContent = createLabel(); nameField.hidden = !withSession.checked; };
@@ -6539,7 +6564,7 @@ function showWorktreeDialog(s, { startFrom = null } = {}) {
     error.hidden = true;
     let path;
     try {
-      path = await request('worktree.add', { id: s.id, branch: b, path: folder.value.trim(), base: base.value.trim() || null });
+      path = await request('worktree.add', { id: s.id, branch: b, path: folder.value.trim(), base: base.value });
     } catch (e) {
       error.hidden = false;
       error.textContent = e.message;
@@ -6561,12 +6586,13 @@ function showWorktreeDialog(s, { startFrom = null } = {}) {
     }
   };
   create.addEventListener('click', go);
-  for (const i of [branch, base, folder, name]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  for (const i of [branch, folder, name]) i.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   openModal('New worktree', [
     h('div', { class: 'dim' }, `A new worktree of ${root}, on a new branch.`),
     field('New branch', branch),
-    field('Based on', base, 'A branch or commit; the new branch starts here.'),
-    field('Folder', folder, 'Created for the worktree, next to the repository unless you change it.'),
+    field('Based on', comboList(base), 'The new branch starts here.'),
+    field('Folder', h('div', { class: 'inline' }, folder, browse), 'Created for the worktree, next to the repository unless you change it.'),
+    browserHost,
     h('label', { class: 'check-field' }, withSession, `Start a session in it${projectOf(s) ? `, in ${projectOf(s).name}` : ''}`),
     nameField,
     error,
@@ -7434,6 +7460,35 @@ async function remoteOp(s, op) {
   renderGit();
 }
 
+/** The branch the session's folder is on, or null when it's on none (a detached HEAD, say). */
+const currentBranch = (s) => (s.git?.branch && !s.git.branch.startsWith('(') ? s.git.branch : null);
+
+/** A list with the combo's arrow in place of its own. */
+const comboList = (select) => h('div', { class: 'combo' }, select, h('span', { class: 'combo-btn' }, iconEl('chevD')));
+
+/**
+ * The Based on list of a new branch: the repository's local and remote branches, HEAD when the folder is on no branch,
+ * and the commit the dialog was opened from, if any. It starts on `start` and fills in once the branches arrive.
+ */
+function baseSelect(s, start, commit = null) {
+  const commitLabel = commit && `Commit ${commit.sha.slice(0, 7)}: ${commit.subject}`;
+  const startLabel = start === commit?.sha ? commitLabel : start === 'HEAD' ? 'HEAD (the current commit)' : start;
+  const select = h('select', {}, h('option', { value: start }, startLabel));
+  request('git.branches', { id: s.id }).then((all) => {
+    const local = all.filter((b) => !b.remote).map((b) => b.name), remote = all.filter((b) => b.remote).map((b) => b.name);
+    const chosen = select.value;
+    const opt = (v, label = v) => h('option', { value: v, selected: v === chosen }, label);
+    select.replaceChildren(...[
+      commit && opt(commit.sha, commitLabel),
+      !currentBranch(s) && opt('HEAD', 'HEAD (the current commit)'),
+      local.length > 0 && h('optgroup', { label: 'Local' }, local.map((b) => opt(b))),
+      remote.length > 0 && h('optgroup', { label: 'Remote' }, remote.map((b) => opt(b))),
+    ].filter(Boolean));
+    if (select.value !== chosen) select.prepend(opt(chosen, startLabel));   // e.g. a branch deleted meanwhile: keep it, git says if it's gone
+  }).catch(() => { /* keep the one option; creating still works */ });
+  return select;
+}
+
 /**
  * New Branch, after Visual Studio's: a name, what it's based on (a local or remote branch, or the commit it was opened
  * from in Git Repository) and whether to switch to it. Switching with uncommitted changes asks first whether to bring
@@ -7442,25 +7497,8 @@ async function remoteOp(s, op) {
 function showNewBranchDialog(s, { base = null, commit = null, name = '', checkout = true, error = null } = {}) {
   const g = s.git;
   if (!g?.isRepo) return;
-  const current = g.branch && !g.branch.startsWith('(') ? g.branch : null;
   const branch = h('input', { value: name, placeholder: 'feature/my-change', spellcheck: 'false' });
-  const shortSha = (sha) => sha.slice(0, 7);
-  // The list fills in once the branches arrive; until then it holds just what it starts on.
-  const start = base ?? commit?.sha ?? current ?? 'HEAD';
-  const startLabel = commit && start === commit.sha ? `Commit ${shortSha(commit.sha)}: ${commit.subject}` : start === 'HEAD' ? 'HEAD (the current commit)' : start;
-  const select = h('select', {}, h('option', { value: start }, startLabel));
-  request('git.branches', { id: s.id }).then((all) => {
-    const local = all.filter((b) => !b.remote).map((b) => b.name), remote = all.filter((b) => b.remote).map((b) => b.name);
-    const chosen = select.value;
-    const opt = (v, label = v) => h('option', { value: v, selected: v === chosen }, label);
-    select.replaceChildren(...[
-      commit && opt(commit.sha, `Commit ${shortSha(commit.sha)}: ${commit.subject}`),
-      !current && opt('HEAD', 'HEAD (the current commit)'),
-      local.length > 0 && h('optgroup', { label: 'Local' }, local.map((b) => opt(b))),
-      remote.length > 0 && h('optgroup', { label: 'Remote' }, remote.map((b) => opt(b))),
-    ].filter(Boolean));
-    if (select.value !== chosen) select.prepend(opt(chosen, startLabel));   // e.g. a branch deleted meanwhile: keep it, git says if it's gone
-  }).catch(() => { /* keep the one option; creating still works */ });
+  const select = baseSelect(s, base ?? commit?.sha ?? currentBranch(s) ?? 'HEAD', commit);
   const switchTo = h('input', { type: 'checkbox', checked: checkout });
   const err = h('div', { class: 'form-error', hidden: !error }, error ?? '');
   const create = h('button', { class: 'btn primary' }, 'Create');
@@ -7475,7 +7513,7 @@ function showNewBranchDialog(s, { base = null, commit = null, name = '', checkou
   branch.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   openModal('Create a new branch', [
     field('Branch name', branch),
-    field('Based on', h('div', { class: 'combo' }, select, h('span', { class: 'combo-btn' }, iconEl('chevD')))),
+    field('Based on', comboList(select)),
     h('label', { class: 'check-field' }, switchTo, 'Checkout branch'),
     err,
   ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), create]);
