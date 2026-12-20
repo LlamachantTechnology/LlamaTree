@@ -1,75 +1,24 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using LlamaTree.Platform;
 using LlamaTree.Sessions;
 
 namespace LlamaTree.Teams;
 
-/// <summary>What a participant does in a team. Roles say what each AI does; the workflow says when (see <see cref="TeamWorkflows"/>).</summary>
-internal static class TeamRoles
-{
-    public const string Lead = "lead", Implementer = "implementer", Reviewer = "reviewer", TestWriter = "test-writer", TestReviewer = "test-reviewer", Custom = "custom";
-
-    public const int MaxNote = 400;
-
-    /// <summary>Each role: its id, the name shown for it, and what it does, as a participant is told.</summary>
-    public static readonly IReadOnlyList<(string Id, string Name, string Does)> All =
-    [
-        (Lead, "Lead developer", "leads the work: plans it, makes the main changes, and reports back to the person"),
-        (Implementer, "Implementer", "writes the change"),
-        (Reviewer, "Code reviewer", "reviews the changes for bugs, risks and missed requirements, and changes no files"),
-        (TestWriter, "Test writer", "writes or updates the tests for the change, and runs them"),
-        (TestReviewer, "Test reviewer", "reviews the tests (what they cover, what they miss, whether they would catch a regression), and changes no files"),
-        (Custom, "Custom", "follows the instruction the person gave for it"),
-    ];
-
-    public static bool Known(string? role) => All.Any(r => r.Id == role);
-
-    public static string Name(string role) => All.FirstOrDefault(r => r.Id == role).Name ?? role;
-
-    /// <summary>What the member does, in words: its role's, or its own instruction for a custom role.</summary>
-    public static string Does(TeamMember m) => m.Role == Custom && !string.IsNullOrWhiteSpace(m.RoleNote)
-        ? m.RoleNote!.Trim().TrimEnd('.')
-        : All.FirstOrDefault(r => r.Id == m.Role).Does ?? "helps with the task";
-
-    /// <summary>Whether the role changes files (so it acts before reviewers, and gets a worktree of its own when working in parallel).</summary>
-    public static bool Writes(string role) => role is Lead or Implementer or TestWriter;
-}
-
-/// <summary>How a team collaborates: when each AI acts, what it receives, and where its result goes.</summary>
-internal static class TeamWorkflows
-{
-    public const string Review = "review", Compare = "compare", Parallel = "parallel", Sequence = "sequence", Custom = "custom";
-
-    public const int MaxInstructions = 2000;
-
-    public static readonly IReadOnlyList<(string Id, string Name)> All =
-    [
-        (Review, "Review each other's changes"),
-        (Compare, "Compare approaches"),
-        (Parallel, "Work in parallel"),
-        (Sequence, "Work in sequence"),
-        (Custom, "Custom instructions"),
-    ];
-
-    public static bool Known(string? workflow) => All.Any(w => w.Id == workflow);
-
-    public static string Name(string workflow) => All.FirstOrDefault(w => w.Id == workflow).Name ?? workflow;
-}
-
-/// <summary>One participant of a team: the lead (the session the person talks to) or a collaborator LlamaTree starts for it.</summary>
+/// <summary>One participant of a running team: the lead (the session the person talks to) or a collaborator LlamaTree starts for it.</summary>
 internal sealed class TeamMember
 {
     public const string Ready = "ready", Working = "working", Asking = "asking", Done = "done", Failed = "failed";
 
-    /// <summary>Its id in the team: "lead", or "m1", "m2"…</summary>
+    /// <summary>Its id in the team, which is its role's in the workflow: "lead", or "r1", "r2"…</summary>
     public string Id { get; set; } = "";
     /// <summary>The name shown for it: its agent's ("Codex"), numbered when the team has two of one.</summary>
     public string Name { get; set; } = "";
     /// <summary>The command it runs, an agent's with any options ("codex", "claude --model opus").</summary>
     public string Command { get; set; } = "";
-    public string Role { get; set; } = TeamRoles.Reviewer;
-    /// <summary>For a custom role: the person's short instruction.</summary>
-    public string? RoleNote { get; set; }
+    /// <summary>Its role's name ("Code reviewer") and what it does, from the workflow.</summary>
+    public string Role { get; set; } = "";
+    public string? Does { get; set; }
     public bool Lead { get; set; }
     /// <summary>Its session: the lead's own, or the one LlamaTree started for a collaborator (null until its first step).</summary>
     public string? Session { get; set; }
@@ -82,6 +31,10 @@ internal sealed class TeamMember
     public string? Doing { get; set; }
     /// <summary>What it answered: its findings, proposal or report.</summary>
     public string? Result { get; set; }
+    /// <summary>Its answer in full, in a file, when it's longer than a hand-off can carry.</summary>
+    public string? ResultFile { get; set; }
+    /// <summary>The verdict its answer ended in, when its part asks for one: "clean" or "findings".</summary>
+    public string? Verdict { get; set; }
     /// <summary>Why its step failed.</summary>
     public string? Error { get; set; }
     /// <summary>The marker of the hand-off it was last sent, which its answer is matched to.</summary>
@@ -89,28 +42,39 @@ internal sealed class TeamMember
     /// <summary>The step (<see cref="TeamStep.Id"/>) its state and result belong to.</summary>
     public string? Step { get; set; }
     public DateTime? At { get; set; }
+
+    [JsonIgnore] public string RoleLower => Role.Length > 0 ? char.ToLowerInvariant(Role[0]) + Role[1..] : "participant";
+    /// <summary>What it does, in words, without a full stop.</summary>
+    [JsonIgnore] public string DoesWords => string.IsNullOrWhiteSpace(Does) ? "helps with the task" : Does.Trim().TrimEnd('.');
 }
 
-/// <summary>One hand-off round: who was asked what, in which order, about which snapshot of the changes.</summary>
+/// <summary>A step of the workflow as it runs (or ran): who was asked, about which snapshot of the changes.</summary>
 internal sealed class TeamStep
 {
     public const string Running = "running", Finished = "done", Failed = "failed";
-    public const string Review = "review", Recheck = "recheck", Propose = "propose", Work = "work", Sequence = "sequence", Ask = "ask";
+    public const string Clean = "clean", Findings = "findings";
 
     public string Id { get; set; } = "";
-    public string Kind { get; set; } = Ask;
+    /// <summary>The workflow's step (<see cref="WorkflowStep.Id"/>) this runs; null for a question outside the workflow (team_ask).</summary>
+    public string? Def { get; set; }
+    public string Name { get; set; } = "";
+    /// <summary>Which time round, for a step in a repeat: 1, 2…</summary>
+    public int Pass { get; set; } = 1;
     public string State { get; set; } = Running;
-    /// <summary>The lead's notes for this step: what it changed, fixed or disagrees with, or its own step's output.</summary>
-    public string? Notes { get; set; }
-    /// <summary>Member ids, a stage at a time: a stage's members run together, and each stage waits for the one before.</summary>
-    public List<List<string>> Stages { get; set; } = [];
-    /// <summary>What each member was asked, when that's its own (an assignment, or a question from the lead).</summary>
+    /// <summary>The collaborators asked (member ids), all at the same time.</summary>
+    public List<string> Parts { get; set; } = [];
+    /// <summary>What each member was asked, when that's its own: a piece the lead gave it, or a question from the lead.</summary>
     public Dictionary<string, string> Pieces { get; set; } = [];
+    /// <summary>Whether the lead has a part of its own in this step, whether it has handed it in, and with what.</summary>
+    public bool LeadPart { get; set; }
+    public bool LeadDone { get; set; }
+    public string? LeadNotes { get; set; }
+    public string? LeadVerdict { get; set; }
+    /// <summary>Whether every collaborator of the step has answered.</summary>
+    public bool Answered { get; set; }
     /// <summary>The snapshot the changes are measured from, and the one this step covers (commits; null outside a repository).</summary>
     public string? Base { get; set; }
     public string? Snapshot { get; set; }
-    /// <summary>The snapshot the step before covered, for a recheck: what changed since is the fixes.</summary>
-    public string? Previous { get; set; }
     /// <summary>A member's own snapshot, for one working in a worktree of its own.</summary>
     public Dictionary<string, string> Snapshots { get; set; } = [];
     /// <summary>Anything the person should know about the step ("files changed while approaches were compared").</summary>
@@ -120,89 +84,114 @@ internal sealed class TeamStep
     public DateTime Started { get; set; }
 }
 
-/// <summary>A session's team: its participants and roles, how they collaborate, and what each has done so far.</summary>
+/// <summary>What one participant handed in at a step that's over: kept so later steps (and the person) can read it.</summary>
+internal sealed class TeamOutput
+{
+    /// <summary>Its place among everything handed in for the team, counted from 1.</summary>
+    public int N { get; set; }
+    public string Step { get; set; } = "";
+    public string? Def { get; set; }
+    /// <summary>An answer to a question of the lead's, outside the workflow's steps.</summary>
+    public bool Aside { get; set; }
+    public string StepName { get; set; } = "";
+    public int Pass { get; set; } = 1;
+    public string Member { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Role { get; set; } = "";
+    public string Text { get; set; } = "";
+    public string? File { get; set; }
+    public string? Verdict { get; set; }
+    public string? Snapshot { get; set; }
+}
+
+/// <summary>A session's team: the workflow it runs, its participants, the place it has reached, and what each has done so far.</summary>
 internal sealed class Team
 {
-    /// <summary>The lead's session id: the session the person opened and talks to.</summary>
+    /// <summary>No task yet; collaborators at work; the lead's own part awaited; a pause for the person; a step that failed; all steps done.</summary>
+    public const string Idle = "idle", Running = "running", LeadTurn = "lead", Paused = "pause", Failed = "failed", Finished = "done";
+
+    public const int MaxLog = 60;
+
+    /// <summary>The lead's session id: the session the person talks to.</summary>
     public string Lead { get; set; } = "";
-    public string Workflow { get; set; } = TeamWorkflows.Review;
-    /// <summary>For custom instructions: the hand-offs in the person's words.</summary>
-    public string? Instructions { get; set; }
-    /// <summary>Everyone, the lead included, in the person's order (which a sequence follows).</summary>
+    /// <summary>The workflow it runs, as it was when it started (a saved workflow changed since doesn't change a team at work).</summary>
+    public Workflow Workflow { get; set; } = new();
+    /// <summary>Everyone, the lead included, in the workflow's order.</summary>
     public List<TeamMember> Members { get; set; } = [];
-    /// <summary>The task the team is on, as the lead gave it.</summary>
+    /// <summary>The task the team is on, as the lead gave it; in full in <see cref="TaskFile"/> when it's long.</summary>
     public string? Task { get; set; }
+    public string? TaskFile { get; set; }
     /// <summary>The snapshot the current task's changes are measured from: the folder as it was when the task began.</summary>
     public string? Baseline { get; set; }
     /// <summary>The latest snapshot a step covered.</summary>
     public string? LastSnapshot { get; set; }
-    /// <summary>Review rounds run for the current task: one review and one recheck by default.</summary>
-    public int Rounds { get; set; }
-    /// <summary>In a sequence: the place in <see cref="Members"/> of whoever acts next.</summary>
-    public int Position { get; set; }
+    /// <summary>The place: the workflow's step under way, or next (its count once all are done).</summary>
+    public int At { get; set; }
+    public string Phase { get; set; } = Idle;
+    /// <summary>How many times each repeat has been gone round for this task, by its first step's id.</summary>
+    public Dictionary<string, int> Passes { get; set; } = [];
+    /// <summary>The latest verdicts taken together: clean, findings, or null when nobody has given one yet.</summary>
+    public string? Verdict { get; set; }
     /// <summary>The step under way, or the last one.</summary>
     public TeamStep? Step { get; set; }
+    /// <summary>A question the lead put to collaborators outside the steps (team_ask): under way, or the last one.</summary>
+    public TeamStep? Question { get; set; }
+    /// <summary>How many things have been handed in for the team, and how many of them the lead has been shown.</summary>
+    public int Count { get; set; }
+    public int Shown { get; set; }
+    /// <summary>The folder as it was last looked at for a step that's skipped when nothing has changed, and the step it was looked at for.</summary>
+    public string? Looked { get; set; }
+    public int LookedAt { get; set; } = -1;
+    /// <summary>What was handed in for the task so far, oldest first.</summary>
+    public List<TeamOutput> Log { get; set; } = [];
+    /// <summary>What the lead gave each collaborator to do in the step to come (member id to its piece).</summary>
+    public Dictionary<string, string> Pieces { get; set; } = [];
+    /// <summary>The steps skipped or cut short on the way, in words, for the report.</summary>
+    public List<string> Notes { get; set; } = [];
 
-    [System.Text.Json.Serialization.JsonIgnore] public TeamMember LeadMember => Members.First(m => m.Lead);
-    [System.Text.Json.Serialization.JsonIgnore] public IEnumerable<TeamMember> Collaborators => Members.Where(m => !m.Lead);
+    [JsonIgnore] public TeamMember LeadMember => Members.First(m => m.Lead);
+    [JsonIgnore] public IEnumerable<TeamMember> Collaborators => Members.Where(m => !m.Lead);
     public TeamMember? Member(string id) => Members.FirstOrDefault(m => m.Id == id);
-}
-
-/// <summary>A team as the New Session dialog describes it; <see cref="Read"/> checks it.</summary>
-internal sealed record TeamSpec(string Workflow, string? Instructions, string LeadRole, string? LeadNote, IReadOnlyList<(string Command, string Role, string? Note)> Collaborators, int LeadPlace)
-{
-    /// <summary>The most collaborators beside the lead (a session may start twenty sessions; a team stays readable well short of that).</summary>
-    public const int MaxCollaborators = 8;
+    /// <summary>The workflow's step the team is at, or null once all are done.</summary>
+    [JsonIgnore] public WorkflowStep? Current => At >= 0 && At < Workflow.Steps.Count ? Workflow.Steps[At] : null;
 
     /// <summary>
-    /// The team in an added session's "team" object: { workflow, instructions, leadRole, leadNote, leadPlace, collaborators:
-    /// [{ command, role, note }] }. Throws <see cref="ArgumentException"/>, in words for the person, when it can't be one.
+    /// The team that runs <paramref name="workflow"/> for the session <paramref name="lead"/>, whose command is
+    /// <paramref name="leadCommand"/>. A role left to "another AI" takes one of <paramref name="installed"/> (agent ids,
+    /// or null when nobody has looked) that isn't the lead's and isn't taken yet, as far as there are any. Throws
+    /// <see cref="ArgumentException"/> in words for the person.
     /// </summary>
-    public static TeamSpec Read(JsonElement e)
+    public static Team Build(Workflow workflow, string lead, string leadCommand, IReadOnlyCollection<string>? installed = null)
     {
-        static string? Text(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()!.Trim() : null;
-        if (e.ValueKind != JsonValueKind.Object) throw new ArgumentException("The team isn't described.");
-        var workflow = Text(e, "workflow") ?? TeamWorkflows.Review;
-        if (!TeamWorkflows.Known(workflow)) throw new ArgumentException($"There's no way of collaborating called \"{workflow}\".");
-        var instructions = Text(e, "instructions") is { Length: > 0 } text ? text : null;
-        if (workflow == TeamWorkflows.Custom && instructions == null) throw new ArgumentException("Describe how the collaborators should work together.");
-        if (instructions?.Length > TeamWorkflows.MaxInstructions) throw new ArgumentException($"The instructions can be up to {TeamWorkflows.MaxInstructions} characters.");
-        if (workflow != TeamWorkflows.Custom) instructions = null;
-        var list = new List<(string, string, string?)>();
-        if (e.TryGetProperty("collaborators", out var cs) && cs.ValueKind == JsonValueKind.Array)
-            foreach (var c in cs.EnumerateArray().Where(c => c.ValueKind == JsonValueKind.Object))
+        var leadAgent = Agents.For(leadCommand) ?? throw new ArgumentException("A workflow needs an AI agent as the lead: choose one as the command, such as claude or codex.");
+        var team = new Team { Lead = lead, Workflow = workflow.Copy() };
+        var own = Clean(leadCommand);
+        var available = Agents.All.Where(a => installed == null || installed.Contains(a.Id)).ToList();
+        var taken = new HashSet<string> { leadAgent.Id };
+        // Those the workflow names are theirs first, so "another AI" doesn't take one of them.
+        foreach (var r in team.Workflow.Roles.Where(r => !r.Lead && r.Agent is not (null or WorkflowRole.Other)))
+            if (Agents.For(r.Agent) is { } named) taken.Add(named.Id);
+        foreach (var r in team.Workflow.Roles)
+        {
+            string command;
+            if (r.Lead || r.Agent == null) command = own;
+            else if (r.Agent == WorkflowRole.Other)
             {
-                var command = Text(c, "command") ?? "";
-                if (Agents.For(command) == null) throw new ArgumentException(command.Length == 0 ? "Choose an AI for each collaborator." : $"\"{command}\" isn't an AI agent LlamaTree can start as a collaborator.");
-                var (role, note) = Role(Text(c, "role"), Text(c, "note"));
-                list.Add((command, role, note));
+                // Another AI than those already in the team where one is installed; else any but the lead's; else the lead's own.
+                var pick = available.FirstOrDefault(a => !taken.Contains(a.Id)) ?? available.FirstOrDefault(a => a.Id != leadAgent.Id);
+                command = pick?.Programs[0] ?? own;
+                if (pick != null) taken.Add(pick.Id);
             }
-        if (list.Count == 0) throw new ArgumentException("Add at least one collaborator, or choose \"No, use one AI\".");
-        if (list.Count > MaxCollaborators) throw new ArgumentException($"A team can have up to {MaxCollaborators} collaborators beside the lead.");
-        var (leadRole, leadNote) = Role(Text(e, "leadRole") ?? TeamRoles.Lead, Text(e, "leadNote"));
-        var place = e.TryGetProperty("leadPlace", out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out var n) ? Math.Clamp(n, 0, list.Count) : 0;
-        return new TeamSpec(workflow, instructions, leadRole, leadNote, list, place);
-    }
-
-    private static (string Role, string? Note) Role(string? role, string? note)
-    {
-        if (!TeamRoles.Known(role)) throw new ArgumentException(string.IsNullOrEmpty(role) ? "Choose a role for each participant." : $"There's no role \"{role}\".");
-        if (role != TeamRoles.Custom) return (role!, null);
-        if (string.IsNullOrWhiteSpace(note)) throw new ArgumentException("Give a custom role a short instruction.");
-        if (note.Length > TeamRoles.MaxNote) throw new ArgumentException($"A custom role's instruction can be up to {TeamRoles.MaxNote} characters.");
-        if (note.Any(char.IsControl)) throw new ArgumentException("A custom role's instruction is one line of plain text.");
-        return (role!, note);
-    }
-
-    /// <summary>The team for the session <paramref name="lead"/> running <paramref name="leadCommand"/>.</summary>
-    public Team Build(string lead, string leadCommand)
-    {
-        var team = new Team { Lead = lead, Workflow = Workflow, Instructions = Instructions };
-        var n = 0;
-        foreach (var (command, role, note) in Collaborators)
-            team.Members.Add(new TeamMember { Id = "m" + ++n, Command = Clean(command), Role = role, RoleNote = note });
-        team.Members.Insert(LeadPlace, new TeamMember { Id = "lead", Command = leadCommand, Role = LeadRole, RoleNote = LeadNote, Lead = true, Session = lead });
-        // Named after their agents, numbered when there are two of one ("Claude", "Claude 2").
+            else
+            {
+                var agent = Agents.For(r.Agent) ?? throw new ArgumentException($"\"{r.Agent}\" isn't an AI agent LlamaTree can start as a collaborator.");
+                if (installed != null && !installed.Contains(agent.Id))
+                    throw new ArgumentException($"This workflow gives the role {r.Title} to {agent.Name}, which isn't installed on this computer (its command wasn't found). Install it, or change the workflow.");
+                command = Clean(r.Agent);
+            }
+            team.Members.Add(new TeamMember { Id = r.Id, Command = command, Role = r.Title, Does = r.Does, Lead = r.Lead, Session = r.Lead ? lead : null });
+        }
+        // Named after their agents, numbered when there are two of one ("Claude", "Claude 2"), the lead first.
         foreach (var group in team.Members.GroupBy(m => Agents.For(m.Command)?.Name ?? m.Command))
         {
             var i = 0;
@@ -216,16 +205,12 @@ internal sealed record TeamSpec(string Workflow, string? Instructions, string Le
 }
 
 /// <summary>
-/// Every team, kept in teams.json beside sessions.json, so a reopened session has its participants, roles, workflow and
+/// Every team, kept in teams.json beside sessions.json, so a reopened session has its workflow, participants, place and
 /// results as they were. Thread safe; <see cref="Changed"/> is raised after the lock is released, with the lead's id.
 /// </summary>
 internal sealed class TeamStore
 {
-    private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
-    {
-        WriteIndented = true,
-        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
-    };
+    private static readonly JsonSerializerOptions Options = Workflow.Json;
 
     private readonly Lock gate = new();
     private readonly Dictionary<string, Team> teams = [];
@@ -238,11 +223,14 @@ internal sealed class TeamStore
         if (path == null) return;
         foreach (var t in (JsonFile.Read<List<Team?>>(path, Options) ?? []).OfType<Team>())
         {
-            if (string.IsNullOrEmpty(t.Lead) || t.Members.Count(m => m.Lead) != 1 || !TeamWorkflows.Known(t.Workflow)) continue;
-            // Whatever was under way when LlamaTree closed didn't finish: it shows as failed, to be retried.
+            if (string.IsNullOrEmpty(t.Lead) || t.Members.Count(m => m.Lead) != 1 || t.Workflow?.Steps is not { Count: > 0 }) continue;
+            // Whatever was under way when LlamaTree closed didn't finish: it shows as failed, to be retried. A step
+            // that was waiting only for the lead's own part still is.
+            var cut = false;
             foreach (var m in t.Members.Where(m => m.State is TeamMember.Working or TeamMember.Asking))
-                (m.State, m.Error) = (TeamMember.Failed, "LlamaTree closed before it finished.");
-            if (t.Step?.State == TeamStep.Running) t.Step.State = TeamStep.Failed;
+                (m.State, m.Error, cut) = (TeamMember.Failed, "LlamaTree closed before it finished.", true);
+            if (t.Step is { State: TeamStep.Running } s && (cut || t.Phase == Team.Running))
+                (s.State, t.Phase) = (TeamStep.Failed, Team.Failed);
             teams[t.Lead] = t;
         }
     }
@@ -280,6 +268,17 @@ internal sealed class TeamStore
         Changed?.Invoke(team.Lead);
     }
 
+    public bool Remove(string lead)
+    {
+        lock (gate)
+        {
+            if (!teams.Remove(lead)) return false;
+            Save();
+        }
+        Changed?.Invoke(lead);
+        return true;
+    }
+
     /// <summary>Changes a team under the lock, saves it, and tells <see cref="Changed"/>. Nothing happens for a team that's gone.</summary>
     public T? Update<T>(string lead, Func<Team, T> change)
     {
@@ -287,8 +286,8 @@ internal sealed class TeamStore
         lock (gate)
         {
             if (!teams.TryGetValue(lead, out var team)) return default;
-            result = change(team);
-            Save();
+            try { result = change(team); }
+            finally { Save(); }
         }
         Changed?.Invoke(lead);
         return result;

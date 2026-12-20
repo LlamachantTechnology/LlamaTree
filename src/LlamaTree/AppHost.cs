@@ -762,7 +762,7 @@ internal sealed partial class AppHost
         Driving.Changed += () => RunOnUi(() => Post(new { type = "control", state = ControlState() }));
         Driving.Policy.Changed += () => RunOnUi(() => Post(new { type = "control", state = ControlState() }));
         teams = StartTeams();
-        mcp = new PanelMcp(panelStore, relay, Driving, teams);
+        mcp = new PanelMcp(panelStore, relay, Driving, teams, ShowWorkflowDraft);
         // A first prompt that couldn't go on the command line is typed once Claude is up (it connects as it starts).
         mcp.Initialized += id => RunOnUi(async () =>
         {
@@ -1164,13 +1164,6 @@ internal sealed partial class AppHost
         type = "sessions",
         agents = Agents.All.Select(a => a.Describe()),
         suggestFallback = HeadlessAgent.FallbackName,
-        // What New Session offers for collaborators (see AppHost.Teams).
-        teamOptions = new
-        {
-            roles = TeamRoles.All.Select(r => new { id = r.Id, name = r.Name, does = r.Does, writes = TeamRoles.Writes(r.Id) }),
-            workflows = TeamWorkflows.All.Select(w => new { id = w.Id, name = w.Name }),
-            maxCollaborators = TeamSpec.MaxCollaborators, maxNote = TeamRoles.MaxNote, maxInstructions = TeamWorkflows.MaxInstructions,
-        },
         projects = projects.Select(p => new { id = p.Id, name = p.Name, color = p.Color, startWithApp = p.StartWithApp }),
         sessions = order.Select(id => sessions.TryGetValue(id, out var s) ? (s.Info, s.IsRunning) : (serverSessions[id].Info, serverSessions[id].Running)).Select(x => new
         {
@@ -1290,6 +1283,7 @@ internal sealed partial class AppHost
                 ServersPageReady();
                 Post(PanelsMessage());
                 Post(TeamsMessage());
+                Post(WorkflowsMessage());
                 if (newConversations.Count > 0)
                 {
                     Post(new { type = "newConversations", ids = newConversations });
@@ -1399,12 +1393,18 @@ internal sealed partial class AppHost
                         Conversation: OptStr(item, "conversation") is { } conv && TerminalSession.IsConversationId(conv) ? conv : null,
                         ResumePrompt: OptStr(item, "resumePrompt")?.Trim() is { Length: > 0 and <= PanelSpec.MaxPrompt } rp ? rp : null,
                         Within: OptStr(item, "within"), StartWithApp: SessionInfo.StartWithAppValue(OptStr(item, "startWithApp")),
-                        // Collaborators chosen in New Session: checked here, before anything is added.
-                        Team: item.TryGetProperty("team", out var team) && team.ValueKind == JsonValueKind.Object ? TeamSpec.Read(team) : null))
+                        // A workflow picked in New Session: looked up here, before anything is added.
+                        Workflow: OptStr(item, "workflow") is { Length: > 0 } wf ? WorkflowNamed(wf) : null))
                     .ToList();
-                if (items.Any(i => i.Team != null && Agents.For(string.IsNullOrWhiteSpace(i.Command) ? "claude" : i.Command.Trim()) == null))
-                    throw new ArgumentException("Collaborators need an AI agent as the lead: choose one as the command.");
-                if (teams == null && items.Any(i => i.Team != null)) throw new ArgumentException("Collaborators need LlamaTree's panels, which couldn't start.");
+                IReadOnlyCollection<string> installed = [];
+                if (items.Any(i => i.Workflow != null))
+                {
+                    if (teams == null) throw new ArgumentException("Workflows need LlamaTree's panels, which couldn't start.");
+                    installed = await InstalledAgentsAsync();
+                    // Whether each can start as it is (its lead is an agent, the AIs it names are installed), in words when not.
+                    foreach (var i in items.Where(i => i.Workflow != null))
+                        Team.Build(i.Workflow!, "new", string.IsNullOrWhiteSpace(i.Command) ? "claude" : i.Command.Trim(), installed);
+                }
                 // All or nothing: check every folder before adding any. Adding as we went left the earlier sessions
                 // added but unsaved and unshown after a failure, and a retry then added them a second time.
                 for (var i = 0; i < items.Count; i++)
@@ -1450,7 +1450,7 @@ internal sealed partial class AppHost
                     if (AgentName(added) is { } name) info.NoteAgentName(name);
                     added.FirstPromptOnce = item.Prompt;   // from a panel's button: its first start is a new conversation with this prompt
                     if (resumes) added.ResumePrompt = item.ResumePrompt;   // typed once the conversation has reopened
-                    if (item.Team != null) AddTeam(added, item.Team, resumes: item.Conversation != null && info.Conversation == item.Conversation);
+                    if (item.Workflow != null) AddTeam(added, item.Workflow, installed, resumes: item.Conversation != null && info.Conversation == item.Conversation);
                     made.Add(info.Id);
                 }
                 SaveSessions();
@@ -1843,6 +1843,18 @@ internal sealed partial class AppHost
                 var reply = (await ShownConversationAsync(Get(msg)))?.LastReply();
                 return reply == null ? new { found = false } : new { found = true, text = reply.Text, earlier = reply.Earlier };
             }
+            // ---- workflows and teams (see AppHost.Teams)
+            case "workflows.save":
+                // From the designer: checked here, in words for the form when it can't run.
+                return workflows.Save(Workflow.Read(msg.GetProperty("workflow"))).Id;
+            case "workflows.delete":
+                return workflows.Delete(Str(msg, "id"));
+            case "team.start":
+                await StartWorkflowAsync(Str(msg, "id"), Str(msg, "workflow"), OptStr(msg, "task"));
+                return null;
+            case "team.stop":
+                StopWorkflow(Str(msg, "id"));
+                return null;
             case "agents.installed":
                 // The agents a session here could start (their program is on the sessions' PATH), for the welcome screen.
                 return await Task.Run(() => Agents.All.Where(HeadlessAgent.CanStart).Select(a => a.Id).ToList());

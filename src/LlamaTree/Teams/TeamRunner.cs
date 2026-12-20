@@ -3,46 +3,52 @@ using LlamaTree.Relay;
 namespace LlamaTree.Teams;
 
 /// <summary>
-/// Makes a team's hand-offs: the lead's agent says what step comes next (team_run, team_ask), and this decides who is
-/// asked what and in which order by the team's workflow, starts each collaborator with its own agent when its turn
-/// comes, gives reviewers a snapshot of the changes, waits for the answers and keeps them (see <see cref="TeamStore"/>).
-/// Collaborators are sessions the lead started, through <see cref="SessionControl"/>, so the same limits, permissions,
-/// pause and log apply, and the lead can look at or stop them like any helper. One step runs at a time for a team.
-/// A failed participant stops its step where it is; retrying runs only what hasn't finished. Thread safe.
+/// Runs a team's workflow and keeps its place. The lead's agent gives the task (team_run) and hands in its own parts;
+/// this decides which step comes next (repeats, skipped steps and pauses included), starts each collaborator with its
+/// own agent when its turn comes, gives it the changes as a snapshot and what came before, waits for the answers and
+/// keeps them (see <see cref="TeamStore"/>). Collaborators are sessions the lead started, through
+/// <see cref="SessionControl"/>, so the same limits, permissions, pause and log apply, and the lead can look at or stop
+/// them like any helper. One step runs at a time for a team. A failed participant stops its step where it is; retrying
+/// runs only what hasn't finished. Thread safe.
 /// </summary>
 internal sealed class TeamRunner
 {
     private readonly TeamStore store;
     private readonly SessionControl control;
     private readonly ITeamChanges changes;
+    private readonly string? notes;
     private readonly Lock gate = new();
     private readonly Dictionary<string, (Task Task, CancellationTokenSource Cancel)> running = [];
+    /// <summary>The leads whose work is to be looked at again as soon as the run under way ends.</summary>
+    private readonly HashSet<string> again = [];
 
     /// <summary>The collaborators asked now, by hand-off: each gets its answer when it hands one in with team_answer.</summary>
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<string>> handedIn = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<(string Answer, string? Verdict)>> handedIn = new();
 
-    /// <summary>The leads waiting in team_wait now, and those that have read their last step's results.</summary>
+    /// <summary>The leads waiting in team_wait now, and those that have read where their workflow stands since it last stopped.</summary>
     private readonly Dictionary<string, int> waiting = [];
     private readonly HashSet<string> collected = [];
 
     /// <summary>
-    /// How long after a step ends its lead is told so, when it wasn't waiting for it and hasn't asked since: a lead that
-    /// ended its turn (to tell the person a collaborator needs an answer, say) would otherwise never learn the results
-    /// came in. Zero: never.
+    /// How long after the collaborators stop their lead is told so, when it wasn't waiting and hasn't asked since: a lead
+    /// that ended its turn (to tell the person a collaborator needs an answer, say) would otherwise never learn the
+    /// results came in. Zero: never.
     /// </summary>
     public TimeSpan TellLeadAfter { get; set; } = TimeSpan.FromSeconds(30);
 
-    public TeamRunner(TeamStore store, SessionControl control, ITeamChanges changes)
+    /// <param name="notes">The folder what's handed in is kept under, in full, a folder for each lead; null to keep no files (tests).</param>
+    public TeamRunner(TeamStore store, SessionControl control, ITeamChanges changes, string? notes = null)
     {
         this.store = store;
         this.control = control;
         this.changes = changes;
+        this.notes = notes;
     }
 
     public TeamStore Store => store;
 
-    /// <summary>How long a collaborator may take over one step before it counts as failed (it can be retried).</summary>
-    public TimeSpan MemberTimeout { get; set; } = TimeSpan.FromMinutes(45);
+    /// <summary>How long a collaborator may take over one step before it counts as failed (it can be retried); null: as its workflow says.</summary>
+    public TimeSpan? MemberTimeout { get; set; }
 
     /// <summary>How long to keep looking for a finished collaborator's answer in its conversation, which is saved a moment after it stops.</summary>
     public TimeSpan ReplyWait { get; set; } = TimeSpan.FromSeconds(40);
@@ -57,20 +63,43 @@ internal sealed class TeamRunner
 
     // ---------------------------------------------------------------- making and removing teams
 
-    /// <summary>Keeps a new team, and notes its folder as it is now: what its first task's changes are measured from.</summary>
-    public async Task CreateAsync(Team team, string directory)
+    /// <summary>
+    /// Keeps a new team (in place of any its session had), and notes where its first task's changes are measured from:
+    /// <paramref name="fromLastCommit"/> for a workflow started on a session already at work, so what it has done and not
+    /// committed counts; else the folder as it is now.
+    /// </summary>
+    public async Task CreateAsync(Team team, string directory, bool fromLastCommit = false)
     {
+        Stop(team.Lead);
         store.Add(team);
-        var baseline = await changes.SnapshotAsync(directory);
+        var baseline = (fromLastCommit ? await changes.HeadAsync(directory) : null) ?? await changes.SnapshotAsync(directory);
         if (baseline != null) store.Update(team.Lead, t => { t.Baseline ??= baseline; });
+    }
+
+    /// <summary>Ends a session's workflow: what's under way is abandoned, and its collaborators' sessions stay as ordinary ones.</summary>
+    public bool Remove(string lead)
+    {
+        Stop(lead);
+        var removed = store.Remove(lead);
+        if (removed) ClearNotes(lead);
+        return removed;
+    }
+
+    private void Stop(string lead)
+    {
+        CancellationTokenSource? cancel;
+        lock (gate) cancel = running.TryGetValue(lead, out var r) ? r.Cancel : null;
+        try { cancel?.Cancel(); } catch (ObjectDisposedException) { }
     }
 
     /// <summary>The sessions that still exist: a removed lead's team goes (its step is abandoned), a removed collaborator is started afresh when next asked.</summary>
     public void Keep(IReadOnlyCollection<string> sessions)
     {
-        List<CancellationTokenSource> gone;
-        lock (gate) gone = running.Where(r => !sessions.Contains(r.Key)).Select(r => r.Value.Cancel).ToList();
-        foreach (var c in gone) c.Cancel();
+        List<(string Lead, CancellationTokenSource Cancel)> gone;
+        lock (gate) gone = running.Where(r => !sessions.Contains(r.Key)).Select(r => (r.Key, r.Value.Cancel)).ToList();
+        foreach (var (_, c) in gone)
+            try { c.Cancel(); } catch (ObjectDisposedException) { }
+        foreach (var lead in store.All().Select(t => t.Lead).Where(l => !sessions.Contains(l))) ClearNotes(lead);
         store.Keep(sessions);
     }
 
@@ -81,108 +110,139 @@ internal sealed class TeamRunner
         lock (gate) return running.ContainsKey(lead);
     }
 
+    // ---------------------------------------------------------------- what's handed in, kept in files
+
+    private string? NotesFolder(string lead) => notes == null ? null : Path.Combine(notes, lead);
+
+    /// <summary>Keeps <paramref name="text"/> in full for the team to read; the file, or null when nothing is kept.</summary>
+    private string? Keep(string lead, string name, string text)
+    {
+        if (NotesFolder(lead) is not { } folder) return null;
+        try
+        {
+            Platform.PrivateFiles.CreateDirectory(folder);
+            var file = Path.Combine(folder, name + ".md");
+            File.WriteAllText(file, text);
+            return file;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private void ClearNotes(string lead)
+    {
+        if (NotesFolder(lead) is not { } folder) return;
+        try { if (Directory.Exists(folder)) Directory.Delete(folder, true); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    private static string FileName(Team t, TeamStep s, TeamMember m) =>
+        $"{t.Count + 1:000}-{Slug(s.Name)}{(s.Pass > 1 ? "-" + s.Pass : "")}-{Slug(m.Name)}";
+
     // ---------------------------------------------------------------- the lead's tools
 
-    /// <summary>team_status: the team, how it collaborates, and what each has done so far.</summary>
+    /// <summary>What the lead reads: where the workflow stands, with what has come in since it last looked.</summary>
+    private string Told(string lead, bool everything = false) => store.Update(lead, t =>
+    {
+        var text = everything ? TeamPrompts.Status(t) : TeamPrompts.Where(t);
+        t.Shown = t.Count;
+        return text;
+    }) ?? throw NoTeam();
+
+    /// <summary>team_status: the team, its steps, the place it has reached and what each has done.</summary>
     public string Status(string lead)
     {
-        var text = store.Read(lead, t => TeamPrompts.Status(t, withGuide: true)) ?? throw NoTeam();
+        var text = Told(lead, everything: true);
         lock (gate) if (!running.ContainsKey(lead)) collected.Add(lead);
         return text;
     }
 
     /// <summary>
-    /// team_run: the next step of the team's workflow. <paramref name="task"/> starts a task (left out, the step carries
-    /// on with the one the team is on: the recheck, or the rest of a sequence); <paramref name="notes"/> are the lead's
-    /// own (what it changed or fixed, or its step's output); <paramref name="assignments"/> are the pieces of parallel
-    /// work; <paramref name="again"/> allows a review round past the one review and one recheck. Starts the step and
-    /// returns at once; team_wait waits for it.
+    /// team_run: gives the workflow its task (<paramref name="task"/>), or hands in the lead's own part of the step it
+    /// is at (<paramref name="notes"/>: what it did or found; <paramref name="verdict"/> when its part gives one;
+    /// <paramref name="assignments"/>: a piece of their own for collaborators of the step to come), or the person's
+    /// decision at a pause. The workflow then carries on by itself as far as it can. Returns where it stands.
     /// </summary>
-    public async Task<string> RunAsync(string lead, string? task, string? notes, IReadOnlyList<(string To, string Work)>? assignments = null, bool again = false)
+    public async Task<string> RunAsync(string lead, string? task, string? notes, IReadOnlyList<(string To, string Work)>? assignments = null, string? verdict = null)
     {
         var folder = Folder(lead);
-        if (store.Read(lead, t => t.Workflow) is not { } workflow) throw NoTeam();
-        if (Busy(lead)) throw new ControlException("A step is still under way: call team_wait for its results before starting the next.");
+        if (!store.IsLead(lead)) throw NoTeam();
         task = Text(task);
         notes = Text(notes);
-        if (workflow == TeamWorkflows.Custom)
-            throw new ControlException("This team follows the person's own instructions rather than a fixed workflow: hand work over with team_ask (team_status shows the instructions).");
+        // A long task is kept whole in a file, since a hand-off carries only so much of it.
+        var taskFile = task is { Length: > TeamPrompts.MaxTask } ? Keep(lead, "000-task", task) : null;
 
-        string? done = null;
-        var step = store.Update(lead, t =>
+        // A run that has brought the workflow to a pause, its end or a failure is only ending: the lead, told so, may
+        // act before it has quite gone, and isn't to be told that collaborators are still at work.
+        Task? ending;
+        lock (gate) ending = running.TryGetValue(lead, out var r) ? r.Item1 : null;
+        if (ending != null && store.Read(lead, t => t.Phase is Team.Paused or Team.Finished or Team.Failed && t.Question?.State != TeamStep.Running))
+            try { await ending.WaitAsync(TimeSpan.FromSeconds(5)); } catch (TimeoutException) { }
+
+        store.Update(lead, t =>
         {
-            // The same task again is the task carried on, where the workflow has more of it to come.
-            var carriesOn = task == null || (t.Task != null && Same(task, t.Task) && workflow switch
-            {
-                TeamWorkflows.Review => t.Rounds > 0,
-                TeamWorkflows.Sequence => t.Position > 0 && t.Position < t.Members.Count,
-                _ => false,
-            });
-            if (carriesOn && t.Task == null) throw new ControlException("Give the task (task): the team hasn't been given one yet.");
-            if (!carriesOn)
+            var begins = task != null && (t.Phase is Team.Idle or Team.Finished || t.Task == null || !Same(task, t.Task));
+            if (Busy(lead) && (begins || t.Question?.State == TeamStep.Running || t.Step is not { LeadPart: true, LeadDone: false }))
+                throw new ControlException("Collaborators are still at work: call team_wait for their results first.");
+            if (begins)
             {
                 // A new task's changes are measured from where the last one's hand-offs left the folder.
-                (t.Task, t.Rounds, t.Position) = (task, 0, 0);
+                (t.Task, t.TaskFile, t.At, t.Phase, t.Verdict, t.Step) = (task, taskFile, 0, Team.Running, null, null);
                 t.Baseline = t.LastSnapshot ?? t.Baseline;
+                t.Passes.Clear();
+                t.Log.Clear();
+                t.Notes.Clear();
+                t.Pieces.Clear();
+                t.Shown = t.Count;
+                Advance(t);   // to the first step: the notes given with the task are the lead's part of it, when it has one
+                if (notes == null) return 0;
             }
-            var s = new TeamStep { Id = NewId(), Notes = notes, Started = DateTime.UtcNow };
-            var collaborators = t.Collaborators.ToList();
-            switch (workflow)
+            switch (t.Phase)
             {
-                case TeamWorkflows.Review:
+                case Team.Idle or Team.Finished:
+                    throw new ControlException("Give the task (task): the team isn't on one.");
+                case Team.Failed:
+                    throw new ControlException("The last step stopped because someone failed: retry with team_retry, or give a new task.");
+                case Team.Paused:
                 {
-                    if (t.Rounds >= 2 && !again)
-                        throw new ControlException("This task has had its review and its recheck. Report to the person now, with any disagreements that remain; another round needs them to ask for it (then call team_run with again: true).");
-                    s.Kind = t.Rounds == 0 ? TeamStep.Review : TeamStep.Recheck;
-                    if (s.Kind == TeamStep.Recheck) s.Previous = t.LastSnapshot;
-                    // Whoever changes files acts first, one at a time (they share the folder); the reviewers then all read the same snapshot.
-                    foreach (var w in collaborators.Where(m => TeamRoles.Writes(m.Role))) s.Stages.Add([w.Id]);
-                    if (collaborators.Where(m => !TeamRoles.Writes(m.Role)).Select(m => m.Id).ToList() is { Count: > 0 } reviewers) s.Stages.Add(reviewers);
+                    if (notes == null) throw new ControlException("This is a pause for the person: once they've decided, call team_run with notes (what they decided).");
+                    var s = t.Step!;
+                    s.State = TeamStep.Finished;
+                    Log(t, s, t.LeadMember, "The person's decision: " + notes, null, null);
+                    (t.At, t.Phase) = (t.At + 1, Team.Running);
                     break;
                 }
-                case TeamWorkflows.Compare:
-                    s.Kind = TeamStep.Propose;
-                    s.Stages.Add(collaborators.Select(m => m.Id).ToList());
-                    break;
-                case TeamWorkflows.Parallel:
+                default:
                 {
-                    s.Kind = TeamStep.Work;
-                    if (assignments is not { Count: > 0 })
-                        throw new ControlException($"Say who does what (assignments: for each, to and work). The collaborators: {string.Join(", ", collaborators.Select(m => m.Name))}.");
-                    foreach (var (to, work) in assignments)
+                    if (t.Step is not { LeadPart: true, LeadDone: false, State: TeamStep.Running } s)
                     {
-                        var m = Named(t, to);
-                        if (Text(work) is not { } piece) throw new ControlException($"{m.Name} needs its piece of the work (work).");
-                        if (!s.Pieces.TryAdd(m.Id, piece)) throw new ControlException($"{m.Name} is given two pieces: put them in one.");
+                        if (begins)
+                        {
+                            // The task's first step is the collaborators': the notes go to them, as what came before.
+                            Log(t, new TeamStep { Id = "notes", Name = "The lead's notes" }, t.LeadMember, notes, null, null);
+                            return 0;
+                        }
+                        throw new ControlException("It isn't your turn: collaborators are at work. Call team_wait for their results.");
                     }
-                    s.Stages.Add(s.Pieces.Keys.ToList());
-                    break;
-                }
-                default:   // a sequence: from whoever is next up to the lead's own turn, or the end
-                {
-                    s.Kind = TeamStep.Sequence;
-                    if (t.Position < t.Members.Count && t.Members[t.Position].Lead)
-                    {
-                        if (notes == null)
-                            throw new ControlException($"It's your own turn (number {t.Position + 1} of {t.Members.Count}): do your step, then call team_run with notes (your step's output) to carry on.");
-                        t.Position++;
-                    }
-                    foreach (var m in t.Members.Skip(t.Position).TakeWhile(m => !m.Lead)) s.Stages.Add([m.Id]);
-                    if (s.Stages.Count == 0)
-                    {
-                        done = "The sequence is complete: you were the last to act. Report to the person: what was done at each step, which checks ran, and what remains unresolved.";
-                        return null;
-                    }
+                    if (notes == null) throw new ControlException("Hand in your part with notes (what you did or found).");
+                    (s.LeadDone, s.LeadNotes, s.LeadVerdict) = (true, notes, TeamPrompts.Verdict(verdict));
+                    Log(t, s, t.LeadMember, notes, s.LeadVerdict, Keep(lead, FileName(t, s, t.LeadMember), notes));
                     break;
                 }
             }
-            if (s.Stages.Count == 0) throw new ControlException("There's nobody to hand this step to.");
-            return Begin(t, s);
+            if (assignments is { Count: > 0 })
+                foreach (var (to, work) in assignments)
+                {
+                    var m = Named(t, to);
+                    if (Text(work) is not { } piece) throw new ControlException($"{m.Name} needs its piece of the work (work).");
+                    if (!t.Pieces.TryAdd(m.Id, piece)) throw new ControlException($"{m.Name} is given two pieces: put them in one.");
+                }
+            return 0;
         });
-        if (done != null) return done;
-        if (step == null) throw NoTeam();
-        Execute(lead, folder);
-        return Started(lead, step);
+        if (await AdvanceAsync(lead, folder)) Execute(lead, folder);
+        return Told(lead);
     }
 
     /// <summary>team_ask: a question or piece of work for some collaborators at once, outside the workflow's own steps.</summary>
@@ -190,31 +250,33 @@ internal sealed class TeamRunner
     {
         var folder = Folder(lead);
         if (!store.IsLead(lead)) throw NoTeam();
-        if (Busy(lead)) throw new ControlException("A step is still under way: call team_wait for its results before asking something else.");
+        if (Busy(lead)) throw new ControlException("Collaborators are still at work: call team_wait for their results before asking something else.");
         var text = Text(prompt) ?? throw new ControlException("Say what to ask (prompt).");
-        var step = store.Update(lead, t =>
+        store.Update(lead, t =>
         {
             var members = to.Count == 0 || to.Any(x => string.Equals(x.Trim(), "all", StringComparison.OrdinalIgnoreCase))
                 ? t.Collaborators.ToList()
                 : to.Select(x => Named(t, x)).Distinct().ToList();
-            var s = new TeamStep { Id = NewId(), Kind = TeamStep.Ask, Changes = includeChanges, Started = DateTime.UtcNow };
+            var s = new TeamStep { Id = NewId(), Name = "A question from the lead", Changes = includeChanges, Started = DateTime.UtcNow, Parts = members.Select(m => m.Id).ToList() };
             foreach (var m in members) s.Pieces[m.Id] = text;
-            s.Stages.Add(members.Select(m => m.Id).ToList());
-            return Begin(t, s);
-        }) ?? throw NoTeam();
+            t.Question = s;
+            Reset(t, s);
+            return 0;
+        });
         Execute(lead, folder);
-        return Started(lead, step);
+        return Told(lead);
     }
 
-    /// <summary>team_retry: runs the failed participants of the last step again (or the one named), then the rest of the step.</summary>
+    /// <summary>team_retry: runs the failed participants of the last step again (or the one named), then the rest of the workflow.</summary>
     public string Retry(string lead, string? member)
     {
         var folder = Folder(lead);
         if (!store.IsLead(lead)) throw NoTeam();
-        if (Busy(lead)) throw new ControlException("A step is still under way: call team_wait first.");
-        var step = store.Update(lead, t =>
+        if (Busy(lead)) throw new ControlException("Collaborators are still at work: call team_wait first.");
+        store.Update(lead, t =>
         {
-            var s = t.Step ?? throw new ControlException("Nothing has been handed to the collaborators yet, so there's nothing to retry.");
+            var s = t.Question is { State: TeamStep.Failed } q ? q : t.Step is { State: TeamStep.Failed } w ? w
+                : throw new ControlException("Nobody failed in the last step, so there's nothing to retry.");
             var failed = t.Members.Where(m => m.Step == s.Id && m.State == TeamMember.Failed).ToList();
             if (Text(member) is { } name)
             {
@@ -222,19 +284,16 @@ internal sealed class TeamRunner
                 if (!failed.Contains(one)) throw new ControlException($"{one.Name} didn't fail in the last step, so there's nothing of its to retry.");
                 failed = [one];
             }
-            // A step also stops short when LlamaTree closed in the middle of it: whoever hadn't been asked yet is still to come.
-            var pending = s.Stages.SelectMany(x => x).Select(t.Member).OfType<TeamMember>().Any(m => m.State != TeamMember.Done);
-            if (failed.Count == 0 && !(s.State == TeamStep.Failed && pending))
-                throw new ControlException("Nobody failed in the last step, so there's nothing to retry.");
-            foreach (var m in failed) (m.State, m.Error, m.Result) = (TeamMember.Ready, null, null);
+            foreach (var m in failed) (m.State, m.Error, m.Result, m.Verdict) = (TeamMember.Ready, null, null, null);
             s.State = TeamStep.Running;
-            return s;
-        }) ?? throw NoTeam();
+            if (s == t.Step) t.Phase = Team.Running;
+            return 0;
+        });
         Execute(lead, folder);
-        return Started(lead, step);
+        return Told(lead);
     }
 
-    /// <summary>team_wait: waits for the step under way, at most <paramref name="timeout"/>, then says where it stands.</summary>
+    /// <summary>team_wait: waits for the collaborators at work, at most <paramref name="timeout"/>, then says where the workflow stands.</summary>
     public async Task<string> WaitAsync(string lead, TimeSpan timeout, CancellationToken cancel = default)
     {
         if (!store.IsLead(lead)) throw NoTeam();
@@ -257,23 +316,16 @@ internal sealed class TeamRunner
             }
         }
         cancel.ThrowIfCancellationRequested();
-        return store.Read(lead, t => t.Step is { } s ? TeamPrompts.Results(t, s) : "Nothing has been handed to the collaborators yet: start with team_run (or team_ask).") ?? throw NoTeam();
+        return Told(lead);
     }
 
     // ---------------------------------------------------------------- a collaborator's tool
 
     /// <summary>
-    /// Whether <paramref name="session"/> gets team_answer: a team's collaborator, or a session a lead started (a new
-    /// collaborator's agent asks for its tools as it starts, before its session is noted as the member's).
-    /// </summary>
-    public bool MayAnswer(string session) =>
-        store.OfCollaborator(session) != null || (control.Find(session)?.StartedBy is { } by && store.IsLead(by));
-
-    /// <summary>
     /// team_answer: a collaborator hands in its answer to hand-off <paramref name="handoff"/>, which is then its result,
     /// whether or not its conversation can be read (each agent saves it its own way, and some change how).
     /// </summary>
-    public string Answer(string session, string? handoff, string? answer)
+    public string Answer(string session, string? handoff, string? answer, string? verdict = null)
     {
         var text = Text(answer) ?? throw new ControlException("Give your answer in full (answer).");
         var marker = System.Text.RegularExpressions.Regex.Match(handoff ?? "", "[0-9a-f]{8}").Value;
@@ -285,15 +337,15 @@ internal sealed class TeamRunner
             if (found.Session != null && found.Session != session) throw new ControlException($"Hand-off {marker} was given to another session.");
             if (found.State is TeamMember.Done or TeamMember.Failed || !handedIn.TryGetValue(marker, out var waiting))
                 throw new ControlException($"Hand-off {marker} isn't waiting for an answer any more{(found.State == TeamMember.Done ? ": its answer is already in" : "")}.");
-            waiting.TrySetResult(text);
+            waiting.TrySetResult((text, TeamPrompts.Verdict(verdict)));
             return "Handed in: LlamaTree gives your answer to the lead. You're done with this hand-off; stop here and wait.";
         }
         throw new ControlException($"There's no team hand-off {marker}.");
     }
 
-    // ---------------------------------------------------------------- running a step
+    // ---------------------------------------------------------------- keeping the place
 
-    private static ControlException NoTeam() => new("This session doesn't lead a team. A team is chosen in New Session, with \"Yes, add collaborators\".");
+    private static ControlException NoTeam() => new("This session isn't running a workflow. The person starts one for it: in New session, or with Start workflow in the session's menu.");
 
     private static string NewId() => Guid.NewGuid().ToString("N")[..8];
 
@@ -302,7 +354,7 @@ internal sealed class TeamRunner
     private static bool Same(string a, string b) => string.Equals(string.Join(' ', a.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)),
         string.Join(' ', b.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>The lead's folder, which also checks the lead is still there and agents aren't paused.</summary>
+    /// <summary>The lead's folder, which also checks the lead is still there.</summary>
     private string Folder(string lead) =>
         (control.Find(lead) ?? throw new ControlException("That session isn't in LlamaTree any more.")).Directory;
 
@@ -312,30 +364,224 @@ internal sealed class TeamRunner
         key = (key ?? "").Trim();
         var all = t.Collaborators.ToList();
         var found = all.Where(m => string.Equals(m.Name, key, StringComparison.OrdinalIgnoreCase) || m.Id == key).ToList();
-        if (found.Count == 0) found = all.Where(m => string.Equals(TeamRoles.Name(m.Role), key, StringComparison.OrdinalIgnoreCase) || m.Role == key).ToList();
+        if (found.Count == 0) found = all.Where(m => string.Equals(m.Role, key, StringComparison.OrdinalIgnoreCase)).ToList();
         if (found.Count == 1) return found[0];
         if (t.LeadMember is { } l && (string.Equals(l.Name, key, StringComparison.OrdinalIgnoreCase) || key is "lead" or "you" or "me"))
             throw new ControlException("That's this session, the lead: do your own part yourself, and hand over only the collaborators' parts.");
-        throw new ControlException($"There's no{(found.Count > 1 ? " single" : "")} collaborator \"{key}\". The collaborators: {string.Join(", ", all.Select(m => $"{m.Name} ({TeamRoles.Name(m.Role)})"))}.");
+        throw new ControlException($"There's no{(found.Count > 1 ? " single" : "")} collaborator \"{key}\". The collaborators: {string.Join(", ", all.Select(m => $"{m.Name} ({m.Role})"))}.");
     }
 
-    /// <summary>Makes <paramref name="s"/> the team's step, its participants waiting their turn. Inside <see cref="TeamStore.Update"/>.</summary>
-    private static TeamStep Begin(Team t, TeamStep s)
+    /// <summary>The step's collaborators wait their turn, with nothing left of the step before. Inside <see cref="TeamStore.Update"/>.</summary>
+    private static void Reset(Team t, TeamStep s)
     {
-        t.Step = s;
-        foreach (var m in s.Stages.SelectMany(x => x).Select(t.Member).OfType<TeamMember>())
-            (m.Step, m.State, m.Result, m.Error, m.Doing, m.At) = (s.Id, TeamMember.Ready, null, null, TeamPrompts.Label(s, m, null), null);
-        return s;
+        foreach (var m in s.Parts.Select(t.Member).OfType<TeamMember>())
+            (m.Step, m.State, m.Result, m.ResultFile, m.Verdict, m.Error, m.Doing, m.At) = (s.Id, TeamMember.Ready, null, null, null, null, TeamPrompts.Label(s, null), null);
     }
 
-    private string Started(string lead, TeamStep step) => store.Read(lead, t =>
-    {
-        var names = step.Stages.Select(stage => string.Join(" and ", stage.Select(id => t.Member(id)?.Name)));
-        return $"Started: {string.Join(", then ", names)}. Each is asked by LlamaTree in its own session, with its own AI. " +
-               "Call team_wait for the results (again if it says they're still working); carry on with your own work meanwhile if you have any.";
-    }) ?? throw NoTeam();
+    private static List<string> NotDone(Team t, TeamStep s) => s.Answered ? [] :
+        s.Parts.Select(t.Member).OfType<TeamMember>().Where(m => !(m.Step == s.Id && m.State == TeamMember.Done)).Select(m => m.Id).ToList();
 
-    /// <summary>Tells a lead that wasn't waiting that its step has ended, unless it reads the results by itself first.</summary>
+    /// <summary>Keeps what <paramref name="m"/> handed in at <paramref name="s"/>, for the steps to come and the lead.</summary>
+    private static void Log(Team t, TeamStep s, TeamMember m, string? text, string? verdict, string? file)
+    {
+        t.Log.Add(new TeamOutput
+        {
+            N = ++t.Count, Step = s.Id, Def = s.Def, Aside = s == t.Question, StepName = s.Name, Pass = s.Pass, Member = m.Id, Name = m.Name, Role = m.Role,
+            Text = TeamPrompts.Plain(text, 8000, file), File = file, Verdict = verdict, Snapshot = s.Changes && !m.Lead ? s.Snapshot : null,
+        });
+        if (t.Log.Count > Team.MaxLog) t.Log.RemoveRange(0, t.Log.Count - Team.MaxLog);
+    }
+
+    private const int Rest = 0, Legs = 1, Look = 2;
+
+    /// <summary>
+    /// Moves the workflow on as far as it goes without anyone acting: past finished steps, round repeats, over skipped
+    /// steps, up to a step someone has to act in. Says whether collaborators are now to be asked (<see cref="Legs"/>), the
+    /// folder is to be looked at first (<see cref="Look"/>: a step is skipped when nothing has changed), or nothing more
+    /// happens until the lead or the person acts. Inside <see cref="TeamStore.Update"/>.
+    /// </summary>
+    private static int Advance(Team t)
+    {
+        while (true)
+        {
+            if (t.Phase is Team.Idle or Team.Paused or Team.Finished) return Rest;
+            var s = t.Step;
+            if (s == null || s.State == TeamStep.Finished)
+            {
+                var begun = Begin(t);
+                if (begun != Legs) return begun;
+                continue;
+            }
+            if (s.State == TeamStep.Failed)
+            {
+                t.Phase = Team.Failed;
+                return Rest;
+            }
+            if (NotDone(t, s).Count > 0)
+            {
+                t.Phase = Team.Running;
+                return Legs;
+            }
+            if (!s.Answered)
+            {
+                s.Answered = true;
+                foreach (var m in s.Parts.Select(t.Member).OfType<TeamMember>()) Log(t, s, m, m.Result, m.Verdict, m.ResultFile);
+            }
+            if (s.LeadPart && !s.LeadDone)
+            {
+                t.Phase = Team.LeadTurn;
+                return Rest;
+            }
+            Complete(t, s);
+        }
+    }
+
+    /// <summary>The step is over: its verdicts are taken together, and the place moves on (out of a repeat that's clean, or back to its start).</summary>
+    private static void Complete(Team t, TeamStep s)
+    {
+        s.State = TeamStep.Finished;
+        t.Phase = Team.Running;
+        var w = t.Workflow;
+        var def = t.Current;
+        var judged = def?.Parts.Where(p => p.Verdict).ToList() ?? [];
+        if (judged.Count > 0)
+            // One that didn't say counts as findings: better one look too many than a fix nobody checked.
+            t.Verdict = judged.All(p => (p.Role == "lead" ? s.LeadVerdict : t.Member(p.Role)?.Verdict) == TeamStep.Clean) ? TeamStep.Clean : TeamStep.Findings;
+        var loop = w.LoopOf(t.At);
+        if (loop != null && judged.Count > 0 && t.Verdict == TeamStep.Clean) t.At = w.IndexOf(loop.To) + 1;
+        else if (loop != null && t.At == w.IndexOf(loop.To)) t.At = w.IndexOf(loop.From);
+        else t.At++;
+    }
+
+    /// <summary>Makes the workflow's next step the team's, going round or leaving repeats and over skipped steps on the way.</summary>
+    private static int Begin(Team t)
+    {
+        var w = t.Workflow;
+        while (true)
+        {
+            if (t.At >= w.Steps.Count)
+            {
+                t.Phase = Team.Finished;
+                return Rest;
+            }
+            var def = w.Steps[t.At];
+            var loop = w.LoopOf(t.At);
+            if (loop != null && t.At == w.IndexOf(loop.From))
+            {
+                // Round again only while there's something to fix, and not more often than the workflow allows.
+                var passes = t.Passes.GetValueOrDefault(loop.From);
+                if (t.Verdict == TeamStep.Clean || passes >= loop.Max)
+                {
+                    if (passes >= loop.Max && t.Verdict == TeamStep.Findings)
+                        t.Notes.Add($"The steps \"{def.Name}\" to \"{w.Steps[w.IndexOf(loop.To)].Name}\" ran {(loop.Max == 1 ? "once" : loop.Max + " times")}, as often as the workflow allows, and findings remain: what's still disputed goes to the person.");
+                    else if (passes == 0)
+                        t.Notes.Add($"The steps \"{def.Name}\" to \"{w.Steps[w.IndexOf(loop.To)].Name}\" weren't needed: the review found nothing to fix.");
+                    t.At = w.IndexOf(loop.To) + 1;
+                    continue;
+                }
+                t.Passes[loop.From] = passes + 1;
+            }
+            if (def.SkipIf == WorkflowStep.IfClean && t.Verdict == TeamStep.Clean)
+            {
+                t.Notes.Add($"The step \"{def.Name}\" was skipped: the last review found nothing.");
+                Skip(t, loop);
+                continue;
+            }
+            if (def.SkipIf == WorkflowStep.IfUnchanged)
+            {
+                if (t.LookedAt != t.At) return Look;
+                t.LookedAt = -1;
+                if (t.Looked != null && t.Looked == t.Baseline)
+                {
+                    t.Notes.Add($"The step \"{def.Name}\" was skipped: no file has changed since the task began.");
+                    Skip(t, loop);
+                    continue;
+                }
+            }
+            var s = new TeamStep
+            {
+                Id = NewId(), Def = def.Id, Name = def.Name, Started = DateTime.UtcNow,
+                Pass = loop != null ? Math.Max(1, t.Passes.GetValueOrDefault(loop.From)) : 1,
+            };
+            t.Step = s;
+            if (def.Kind == WorkflowStep.Pause)
+            {
+                t.Phase = Team.Paused;
+                return Rest;
+            }
+            s.Parts = def.Parts.Where(p => p.Role != "lead" && t.Member(p.Role) != null).Select(p => p.Role).ToList();
+            s.LeadPart = def.Parts.Any(p => p.Role == "lead");
+            s.Changes = def.Parts.Any(p => p.Role != "lead" && p.Changes);
+            foreach (var (id, piece) in t.Pieces.Where(p => s.Parts.Contains(p.Key))) s.Pieces[id] = piece;
+            t.Pieces.Clear();
+            Reset(t, s);
+            t.Phase = Team.Running;
+            return Legs;
+        }
+
+        static void Skip(Team t, WorkflowLoop? loop)
+        {
+            if (loop != null && t.At == t.Workflow.IndexOf(loop.To)) t.At = t.Workflow.IndexOf(loop.From);
+            else t.At++;
+        }
+    }
+
+    /// <summary>Moves the workflow on (see <see cref="Advance"/>), looking at the folder when a step depends on it. True when collaborators are to be asked.</summary>
+    private async Task<bool> AdvanceAsync(string lead, string folder)
+    {
+        while (true)
+        {
+            var next = store.Update(lead, t => t.Question?.State == TeamStep.Running ? Legs : Advance(t));
+            if (next != Look)
+            {
+                if (next == Rest) CloseWhenDone(lead);
+                return next == Legs;
+            }
+            var now = await changes.SnapshotAsync(folder);
+            store.Update(lead, t => (t.Looked, t.LookedAt) = (now, t.At));
+        }
+    }
+
+    /// <summary>
+    /// Closes the collaborators' sessions of a workflow that is complete and asks for that. Their answers are already
+    /// the team's, their conversations are kept, and a worktree one worked in stays; a new task starts them afresh.
+    /// </summary>
+    private void CloseWhenDone(string lead)
+    {
+        var open = store.Read(lead, t => t.Phase == Team.Finished && t.Workflow.CloseWhenDone
+            ? t.Collaborators.Where(m => m.Session != null).Select(m => (m.Id, m.Name, Session: m.Session!)).ToList()
+            : null);
+        if (open is not { Count: > 0 }) return;
+        var closed = new List<string>();
+        var kept = new List<string>();
+        string? why = null;
+        foreach (var m in open)
+        {
+            if (control.Children(lead).All(c => c.Session.Id != m.Session)) { closed.Add(m.Id); continue; }   // gone already
+            try
+            {
+                // A borrowed session isn't removed: it's stopped and given back, and is no longer the team's either way.
+                control.Close(lead, m.Session);
+                closed.Add(m.Id);
+            }
+            catch (ControlException ex)
+            {
+                kept.Add(m.Name);
+                why ??= ex.Message;
+            }
+        }
+        store.Update(lead, t =>
+        {
+            foreach (var id in closed)
+                if (t.Member(id) is { } m) m.Session = null;
+            var note = kept.Count == 0
+                ? "The collaborators' sessions were closed, as this workflow says. Their conversations are kept, and so is any worktree one worked in."
+                : $"This workflow closes its collaborators' sessions when it's done, but {string.Join(" and ", kept)} couldn't be closed: {why}";
+            if (!t.Notes.Contains(note)) t.Notes.Add(note);
+        });
+    }
+
+    /// <summary>Tells a lead that wasn't waiting that its collaborators have stopped, unless it reads the results by itself first.</summary>
     private async Task TellLeadAsync(string lead)
     {
         if (TellLeadAfter <= TimeSpan.Zero) return;
@@ -349,7 +595,7 @@ internal sealed class TeamRunner
                 if (control.StatusOf(lead) != SessionControl.Working) break;
             }
             if (!store.IsLead(lead)) return;
-            control.Tell(lead, "[LlamaTree] Your team's step has ended while you weren't waiting for it. Call team_wait for the results, then carry on from where the workflow is.");
+            control.Tell(lead, "[LlamaTree] Your team has come to a point that needs you, while you weren't waiting for it. Call team_wait for the results and what to do next.");
         }
         catch (Exception ex) when (ex is ControlException or InvalidOperationException) { }
     }
@@ -382,14 +628,20 @@ internal sealed class TeamRunner
         catch (Exception ex) when (ex is ControlException or InvalidOperationException) { }
     }
 
+    // ---------------------------------------------------------------- asking the collaborators
+
     private void Execute(string lead, string folder)
     {
-        var cancel = new CancellationTokenSource();
         lock (gate)
         {
-            // Never two at once for a team: the tools check first, and this holds when two calls race.
-            if (running.ContainsKey(lead)) return;
+            // Never two at once for a team: one asked for while another is ending is run when that has ended.
+            if (running.ContainsKey(lead))
+            {
+                again.Add(lead);
+                return;
+            }
             collected.Remove(lead);
+            var cancel = new CancellationTokenSource();
             var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             running[lead] = (done.Task, cancel);
             _ = Task.Run(async () =>
@@ -398,131 +650,138 @@ internal sealed class TeamRunner
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
-                    store.Update(lead, t => { if (t.Step is { } s) (s.State, s.Warning) = (TeamStep.Failed, "The step stopped: " + ex.Message); });
+                    store.Update(lead, t =>
+                    {
+                        var s = t.Question is { State: TeamStep.Running } q ? q : t.Step;
+                        if (s == null) return;
+                        (s.State, s.Warning) = (TeamStep.Failed, "The step stopped: " + ex.Message);
+                        if (s == t.Step) t.Phase = Team.Failed;
+                    });
                 }
                 finally
                 {
-                    bool watched;
+                    bool watched, more;
                     lock (gate)
                     {
                         running.Remove(lead);
                         watched = waiting.ContainsKey(lead);
+                        more = again.Remove(lead) && !cancel.IsCancellationRequested;
                     }
                     cancel.Dispose();
+                    if (more) Execute(lead, folder);
                     done.TrySetResult();
-                    if (!watched) _ = TellLeadAsync(lead);
+                    if (!watched && !more) _ = TellLeadAsync(lead);
                 }
             });
         }
     }
 
+    /// <summary>Asks the collaborators of each step in turn, until the workflow needs the lead or the person, ends, or someone fails.</summary>
     private async Task ExecuteAsync(string lead, string folder, CancellationToken cancel)
     {
-        var taken = -1;   // the stage the snapshot was taken for
-        string? before = null;
         var head = await changes.HeadAsync(folder);   // a repository with a commit: worktrees can be made of it
         while (true)
         {
             cancel.ThrowIfCancellationRequested();
-            // The first stage with someone still to finish: a retry carries on from there.
+            if (!await AdvanceAsync(lead, folder)) return;
             var next = store.Read(lead, t =>
             {
-                if (t.Step is not { } s) return null;
-                for (var i = 0; i < s.Stages.Count; i++)
-                    if (s.Stages[i].Select(t.Member).OfType<TeamMember>().Where(m => m.State != TeamMember.Done).Select(m => m.Id).ToList() is { Count: > 0 } todo)
-                        return new { Stage = i, Todo = todo, s.Changes, HasSnapshot = s.Snapshot != null, All = todo.Count == s.Stages[i].Count };
-                return new { Stage = -1, Todo = new List<string>(), s.Changes, HasSnapshot = true, All = true };
-            });
-            if (next == null) return;
-            if (next.Stage < 0) break;
-
-            // Each stage reads the folder as it is when its turn comes (after whoever changed files before it). Someone
-            // retried on their own is given the snapshot the others of their stage had.
-            if (next.Changes && taken != next.Stage && (next.All || !next.HasSnapshot))
-            {
-                var snapshot = await changes.SnapshotAsync(folder);
-                before ??= snapshot;
-                store.Update(lead, t =>
+                var s = t.Question is { State: TeamStep.Running } q ? q : t.Step;
+                if (s == null) return null;
+                var def = s.Def == null ? null : t.Workflow.Steps.FirstOrDefault(x => x.Id == s.Def);
+                return new
                 {
-                    if (t.Step is not { } s) return;
-                    s.Snapshot = snapshot;
-                    if (snapshot == null) return;
-                    // No note of where the task began (the folder wasn't a repository then): the last commit stands in,
-                    // so the changes are the uncommitted ones.
-                    t.Baseline ??= head ?? TeamSnapshots.EmptyTree;
-                    s.Base = t.Baseline;
-                    t.LastSnapshot = snapshot;
-                });
+                    s.Id, Todo = NotDone(t, s), s.Changes, HasSnapshot = s.Snapshot != null,
+                    // A step in which nobody is to change a file: said so afterwards if one changed all the same.
+                    Still = def != null && def.Parts.All(p => p.Access == WorkflowPart.Read),
+                    Minutes = t.Workflow.Minutes,
+                };
+            });
+            if (next == null || next.Todo.Count == 0) return;
+
+            // The step reads the folder as it is when its turn comes (after whoever changed files before it). Someone
+            // retried on their own is given the snapshot the others of the step had.
+            string? before = null;
+            if ((next.Changes && !next.HasSnapshot) || next.Still)
+            {
+                before = await changes.SnapshotAsync(folder);
+                if (next.Changes && !next.HasSnapshot)
+                    store.Update(lead, t =>
+                    {
+                        if ((t.Question?.Id == next.Id ? t.Question : t.Step) is not { } s || s.Id != next.Id) return;
+                        s.Snapshot = before;
+                        if (before == null) return;
+                        // No note of where the task began (the folder wasn't a repository then): the last commit stands in,
+                        // so the changes are the uncommitted ones.
+                        t.Baseline ??= head ?? TeamSnapshots.EmptyTree;
+                        s.Base = t.Baseline;
+                        t.LastSnapshot = before;
+                    });
             }
-            taken = next.Stage;
-            var summary = store.Read(lead, t => t.Step is { Snapshot: { } to } s && (s.Base ?? TeamSnapshots.EmptyTree) is var from && from != to ? (from, to) : ((string, string)?)null) is { } range
+            var summary = store.Read(lead, t => (t.Question?.Id == next.Id ? t.Question : t.Step) is { Snapshot: { } to } s && (s.Base ?? TeamSnapshots.EmptyTree) is var from && from != to ? (from, to) : ((string, string)?)null) is { } range
                 ? await changes.SummaryAsync(folder, range.Item1, range.Item2) : "";
 
-            var results = await Task.WhenAll(next.Todo.Select(id => LegAsync(lead, id, folder, summary, head != null, cancel)));
-            if (results.Any(ok => !ok))
-            {
-                store.Update(lead, t => { if (t.Step is { } s) s.State = TeamStep.Failed; });
-                return;
-            }
-        }
+            var timeout = MemberTimeout ?? TimeSpan.FromMinutes(next.Minutes);
+            var results = await Task.WhenAll(next.Todo.Select(id => LegAsync(lead, next.Id, id, folder, summary, head != null, timeout, cancel)));
 
-        // Everyone has answered.
-        string? after = null;
-        if (store.Read(lead, t => t.Step?.Kind) == TeamStep.Propose) after = await changes.SnapshotAsync(folder);
-        var changed = before != null && after != null && before != after ? await changes.SummaryAsync(folder, before, after) : "";
-        store.Update(lead, t =>
-        {
-            if (t.Step is not { } s) return;
-            s.State = TeamStep.Finished;
-            switch (s.Kind)
+            var after = next.Still && before != null ? await changes.SnapshotAsync(folder) : null;
+            var changed = after != null && after != before ? await changes.SummaryAsync(folder, before!, after) : "";
+            var failed = results.Any(ok => !ok);
+            store.Update(lead, t =>
             {
-                case TeamStep.Review or TeamStep.Recheck:
-                    t.Rounds++;
-                    break;
-                case TeamStep.Sequence:
-                    t.Position += s.Stages.Count;
-                    break;
-                case TeamStep.Propose when changed.Length > 0:
-                    s.Warning = "files changed in the lead's folder while the approaches were being compared, before the person chose one:\n" + changed;
-                    break;
-                case TeamStep.Propose when before != null:
-                    s.Warning = "no file changed in the lead's folder while the approaches were compared.";
-                    break;
-            }
-        });
+                if ((t.Question?.Id == next.Id ? t.Question : t.Step) is not { } s || s.Id != next.Id) return;
+                if (changed.Length > 0)
+                {
+                    s.Warning = "files changed in the lead's folder during this step, in which nobody was to change any:\n" + changed;
+                    t.Notes.Add($"During the step \"{s.Name}\", in which nobody was to change any file, these changed in the lead's folder:\n{changed}");
+                }
+                if (failed)
+                {
+                    s.State = TeamStep.Failed;
+                    if (s == t.Step) t.Phase = Team.Failed;
+                }
+                else if (s == t.Question)
+                {
+                    (s.State, s.Answered) = (TeamStep.Finished, true);
+                    foreach (var m in s.Parts.Select(t.Member).OfType<TeamMember>()) Log(t, s, m, m.Result, m.Verdict, m.ResultFile);
+                }
+            });
+            if (failed) return;
+        }
     }
 
     /// <summary>One participant's part of the step: asked, waited for, and its answer kept. False if it failed (its state says why).</summary>
     /// <param name="inRepository">The lead's folder is in a repository with a commit, so a worktree can be made for this participant.</param>
-    private async Task<bool> LegAsync(string lead, string memberId, string folder, string summary, bool inRepository, CancellationToken cancel)
+    private async Task<bool> LegAsync(string lead, string stepId, string memberId, string folder, string summary, bool inRepository, TimeSpan timeout, CancellationToken cancel)
     {
         var marker = NewId();
-        var answered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answered = new TaskCompletionSource<(string Answer, string? Verdict)>(TaskCreationOptions.RunContinuationsAsynchronously);
         handedIn[marker] = answered;
         try
         {
             var leadName = control.Find(lead)?.Name ?? "Lead";
             var ask = store.Update(lead, t =>
             {
-                if (t.Step is not { } s || t.Member(memberId) is not { } m) return null;
-                // What reviewers found before, for whoever fixes it: the answers of those that don't change files.
-                var findings = s.Kind == TeamStep.Recheck && TeamRoles.Writes(m.Role)
-                    ? string.Join("\n\n", t.Collaborators.Where(x => !TeamRoles.Writes(x.Role) && x.Result != null).Select(x => $"{x.Name} ({TeamRoles.Name(x.Role)}):\n{x.Result}"))
-                    : null;
-                (m.State, m.Handoff, m.Error, m.Result, m.At) = (TeamMember.Working, marker, null, null, DateTime.UtcNow);
-                m.Doing = TeamPrompts.Label(s, m, s.Changes ? s.Snapshot : null);
-                // In parallel work, whoever changes files gets a worktree of its own (in a repository), so writers don't collide.
-                var apart = t.Workflow == TeamWorkflows.Parallel && (TeamRoles.Writes(m.Role) || m.Role == TeamRoles.Custom) && inRepository;
-                var name = $"{(leadName.Length > 24 ? leadName[..24] : leadName)} · {m.Name} ({TeamRoles.Name(m.Role)})";
+                if ((t.Question?.Id == stepId ? t.Question : t.Step) is not { } s || s.Id != stepId || t.Member(memberId) is not { } m) return null;
+                var part = s.Def == null ? null : t.Workflow.Steps.FirstOrDefault(x => x.Id == s.Def)?.Parts.FirstOrDefault(p => p.Role == m.Id);
+                (m.State, m.Handoff, m.Error, m.Result, m.ResultFile, m.Verdict, m.At) = (TeamMember.Working, marker, null, null, null, null, DateTime.UtcNow);
+                m.Doing = TeamPrompts.Label(s, (part?.Changes ?? s.Changes) ? s.Snapshot : null);
+                // Whoever changes files apart from the others gets a worktree of its own (in a repository), so writers don't collide.
+                var apart = part?.Access == WorkflowPart.Apart && inRepository;
+                var name = $"{(leadName.Length > 24 ? leadName[..24] : leadName)} · {m.Name} ({m.Role})";
+                if (name.Length > SessionControl.MaxName) name = name[..SessionControl.MaxName];
                 return new
                 {
                     m.Session, m.Command, m.Directory, m.Branch, Name = name, Apart = apart, Slug = Slug(leadName) + "-" + Slug(m.Name),
+                    // Its session is where its part needs it: its own worktree for work apart, the lead's folder to change files there.
+                    Fits = part == null || part.Access == WorkflowPart.Read || apart == (m.Branch != null),
+                    Verdict = part?.Verdict == true, File = FileName(t, s, m),
                     Prompt = (Func<string?, string?, string>)((dir, branch) =>
                     {
                         // The hand-off names its own worktree, which is only known once it's made.
-                        var view = new TeamMember { Id = m.Id, Name = m.Name, Role = m.Role, RoleNote = m.RoleNote, Directory = dir, Branch = branch, Result = m.Result };
-                        var team = new Team { Lead = t.Lead, Workflow = t.Workflow, Instructions = t.Instructions, Task = t.Task, Position = t.Position, Members = t.Members.Select(x => x.Id == m.Id ? view : x).ToList() };
-                        return TeamPrompts.Handoff(team, s, view, marker, folder, summary, findings);
+                        var view = new TeamMember { Id = m.Id, Name = m.Name, Role = m.Role, Does = m.Does, Directory = dir, Branch = branch };
+                        var team = new Team { Lead = t.Lead, Workflow = t.Workflow, Task = t.Task, TaskFile = t.TaskFile, At = t.At, Log = t.Log, Members = t.Members.Select(x => x.Id == m.Id ? view : x).ToList() };
+                        return TeamPrompts.Handoff(team, s, view, marker, folder, summary, NotesFolder(lead));
                     }),
                 };
             });
@@ -531,7 +790,7 @@ internal sealed class TeamRunner
             string Prompt(string? dir, string? branch) => store.Read(lead, _ => ask.Prompt(dir, branch)) ?? throw NoTeam();
 
             // Its session: the one it has, or a new one running its own agent, in the lead's folder or a worktree of its own.
-            var id = ask.Session != null && control.Children(lead).Any(c => c.Session.Id == ask.Session) ? ask.Session : null;
+            var id = ask.Fits && ask.Session != null && control.Children(lead).Any(c => c.Session.Id == ask.Session) ? ask.Session : null;
             if (id != null) control.Prompt(lead, id, Prompt(ask.Directory, ask.Branch), handoff: true);
             else
             {
@@ -539,11 +798,8 @@ internal sealed class TeamRunner
                 var branch = ask.Apart && !reuse ? $"team/{ask.Slug}-{NewId()[..4]}" : null;
                 (string Id, string Directory) started;
                 if (branch != null)
-                {
-                    // The worktree first, so the hand-off can say where it is.
                     // Its worktree is made as it starts, so the hand-off names the branch, and the folder as the one it's in.
                     started = await control.StartMemberAsync(lead, ask.Name, ask.Command, Prompt("", branch), branch);
-                }
                 else started = await control.StartMemberAsync(lead, ask.Name, ask.Command, Prompt(reuse ? ask.Directory : null, reuse ? ask.Branch : null), null, reuse ? ask.Directory : null);
                 id = started.Id;
                 store.Update(lead, t =>
@@ -556,8 +812,9 @@ internal sealed class TeamRunner
             }
 
             // Until it's done with the prompt; a permission prompt on the way shows, and the wait goes on.
-            var until = DateTime.UtcNow + MemberTimeout;
+            var until = DateTime.UtcNow + timeout;
             string? seen = null, reply;
+            string? verdict = null;
             DateTime? idleSince = null;
             string? heard = null;
             var heardAt = DateTime.MinValue;
@@ -572,11 +829,11 @@ internal sealed class TeamRunner
                 // Handed in with team_answer: that's its answer, however its conversation is saved.
                 if (answered.Task.IsCompleted)
                 {
-                    reply = answered.Task.Result;
+                    (reply, verdict) = answered.Task.Result;
                     break;
                 }
                 var left = until - DateTime.UtcNow;
-                if (left <= TimeSpan.Zero) throw new ControlException($"it didn't finish within {MemberTimeout.TotalMinutes:0} minutes{(seen == SessionControl.Asking ? " (it was waiting for an answer to a permission prompt)" : "")}. Its session is still there to look at.");
+                if (left <= TimeSpan.Zero) throw new ControlException($"it didn't finish within {timeout.TotalMinutes:0.#} minutes{(seen == SessionControl.Asking ? " (it was waiting for an answer to a permission prompt)" : "")}. Its session is still there to look at.");
                 (string State, bool Done) waited;
                 using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel))
                 {
@@ -626,21 +883,24 @@ internal sealed class TeamRunner
                     continue;
                 }
                 if (took && idle >= ReplyWait) throw new ControlException("it took the hand-off and stopped without an answer (it may have been interrupted). Its session shows what it did.");
-                if (!took && idle >= StartWait) throw new ControlException($"it hasn't taken the hand-off: its session has been waiting at a question of its own for {StartWait.TotalMinutes:0} minutes (trusting the folder, signing in or the like). Answer it in its session, then retry.");
+                if (!took && idle >= StartWait) throw new ControlException($"it hasn't taken the hand-off: its session has been waiting at a question of its own for {StartWait.TotalMinutes:0.#} minutes (trusting the folder, signing in or the like). Answer it in its session, then retry.");
                 if (!took && idle >= ReplyWait)
                     if (store.Update(lead, t => t.Member(memberId) is { } m && m.Handoff == marker && m.State != TeamMember.Asking && (m.State = TeamMember.Asking) == TeamMember.Asking))
                         _ = TellAskingAsync(lead, memberId, marker);
                 await Pause(ReplyPoll);
             }
 
-            // Work in a worktree of its own: a snapshot of it, so its changes are identified whether or not it committed them.
+            // Its answer in full, for whoever reads it next; and, for work in a worktree of its own, a snapshot of it, so
+            // its changes are identified whether or not it committed them.
+            var file = Keep(lead, ask.File, reply!);
             var own = store.Read(lead, t => t.Member(memberId) is { Branch: not null, Directory: { } d } ? d : null);
             var mine = own != null ? await changes.SnapshotAsync(own) : null;
+            if (ask.Verdict) verdict ??= TeamPrompts.VerdictIn(reply);
             store.Update(lead, t =>
             {
                 if (t.Member(memberId) is not { } m || m.Handoff != marker) return;
-                (m.State, m.Result, m.At) = (TeamMember.Done, TeamPrompts.Plain(reply, 20_000), DateTime.UtcNow);
-                if (mine != null && t.Step is { } s) s.Snapshots[m.Id] = mine;
+                (m.State, m.Result, m.ResultFile, m.Verdict, m.At) = (TeamMember.Done, TeamPrompts.Plain(reply, 20_000, file), file, ask.Verdict ? verdict : null, DateTime.UtcNow);
+                if (mine != null && (t.Question?.Id == stepId ? t.Question : t.Step) is { } s) s.Snapshots[m.Id] = mine;
             });
             return true;
         }
