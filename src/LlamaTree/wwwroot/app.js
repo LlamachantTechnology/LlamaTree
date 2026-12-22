@@ -4402,7 +4402,18 @@ const PIN_MAX_ROWS = 12;
 const pinOn = () => store.get('pinInput', true);
 // A rule across the terminal (Claude draws one above and one below its prompt) or a box's top or bottom edge.
 const RULE = /^\s*[╭┌╰└]?[─━═╌╍┄┅┈┉]{12,}[╮┐╯┘]?\s*$/;
+// The rule above Claude's prompt can carry a label near its end (the session's name): ────── name ─
+const RULE_LABELLED = /^\s*[╭┌]?[─━═╌╍┄┅┈┉]{12,} \S.*? [─━═╌╍┄┅┈┉]+[╮┐]?\s*$/;
 const rowText = (s, y) => s.term.buffer.active.getLine(y)?.translateToString(true) ?? '';
+/** The column a row's text ends at, in cells: a wide character (Japanese, an emoji) is one in rowText but takes two. */
+function rowEnd(s, y) {
+  const line = s.term.buffer.active.getLine(y);
+  for (let x = line ? s.term.cols - 1 : -1; x >= 0; x--) {
+    const cell = line.getCell(x);
+    if (cell?.getChars().trim()) return x + cell.getWidth();
+  }
+  return 0;
+}
 
 /** The last row with anything on it. */
 function lastTextRow(s) {
@@ -4421,9 +4432,17 @@ function inputBox(s) {
   const last = lastTextRow(s);
   let ruleBottom = -1;
   for (let y = last; y >= Math.max(0, last - 150); y--) {   // a long prompt makes a tall box
-    if (!RULE.test(rowText(s, y))) continue;
+    const text = rowText(s, y);
+    if (!RULE.test(text)) {
+      // A labelled rule is only ever the box's top; one of another width is something the agent wrote (see below).
+      if (ruleBottom < 0 || ruleBottom - y < 2 || !RULE_LABELLED.test(text) || Math.abs(rowEnd(s, y) - rowEnd(s, ruleBottom)) > 2) continue;
+      return { ruleTop: y, top: y + 1, bottom: ruleBottom - 1, ruleBottom, last };
+    }
     if (ruleBottom < 0) { ruleBottom = y; continue; }
     if (ruleBottom - y < 2) { ruleBottom = y; continue; }   // two rules in a row: the lower one is decoration
+    // The box's two rules are as wide as each other. A shorter one further up is in the agent's answer (the rule
+    // closing an "Insight"), met because the box's own top wasn't recognised: no box, sooner than one drawn up there.
+    if (Math.abs(rowEnd(s, y) - rowEnd(s, ruleBottom)) > 2) return null;
     return { ruleTop: y, top: y + 1, bottom: ruleBottom - 1, ruleBottom, last };
   }
   return null;
@@ -4578,8 +4597,8 @@ function placeAttach(s, written = false) {
     const height = Math.min(18, Math.floor(cellH));
     s.attach.style.height = height + 'px';
     const cells = Math.ceil(s.attach.offsetWidth / cellW) + 2;   // its width, a cell clear of the edge and one of your text
-    const end = Math.min(s.term.cols, rowText(s, box.ruleTop).length);   // where the box ends: an agent may draw it narrower than the terminal
-    const taken = rowText(s, box.top).length > end - cells;
+    const end = Math.min(s.term.cols, rowEnd(s, box.ruleBottom));   // where the box ends: an agent may draw it narrower than the terminal
+    const taken = rowEnd(s, box.top) > end - cells;
     const y = taken && shown(box.ruleTop) ? box.ruleTop : box.top;
     Object.assign(s.attach.style, {
       top: screen.offsetTop + (y - b.viewportY) * cellH + (cellH - height) / 2 + 'px',
