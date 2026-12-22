@@ -46,9 +46,20 @@ internal sealed class CodexAgent : AgentProfile
         OwnConversationPattern = @"\s+(?:resume|fork)(?:\s+--last|\s+[^-\s]\S*)?(?=\s|$)",
     };
 
-    /// <summary>The panel server as an MCP server on the command line. Neither value is valid TOML, so Codex takes each as the literal text.</summary>
+    /// <summary>
+    /// The panel server as an MCP server on the command line. A value that isn't valid TOML (the address, a word) is
+    /// taken by Codex as the literal text. Its tools are allowed without asking, as for the other agents: what a session
+    /// may do with them is decided by LlamaTree's own Permissions.
+    /// </summary>
     public override PanelConnection Panels { get; } = new PanelConnection.CommandLine(Server,
-        url => $"-c {Server}.url={url} -c {Server}.bearer_token_env_var={PanelTokenVariable}");
+        url => $"-c {Server}.url={url} -c {Server}.bearer_token_env_var={PanelTokenVariable} " +
+               $"-c {Server}.startup_timeout_sec={StartupTimeoutSeconds} -c {Server}.default_tools_approval_mode=approve");
+
+    /// <summary>
+    /// How long Codex waits for the panel server as it starts. It doesn't try again after that, and its own default is
+    /// too short when many sessions start at once.
+    /// </summary>
+    internal const int StartupTimeoutSeconds = 120;
 
     private const string Server = "mcp_servers." + LlamaTree.Panels.PanelMcp.ServerName;
 
