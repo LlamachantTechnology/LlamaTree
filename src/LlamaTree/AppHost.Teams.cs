@@ -198,10 +198,20 @@ internal sealed partial class AppHost
                 ["details"] = Clip(details, PanelSpec.MaxDetails),
             },
         };
-        if (t.Phase == Team.Paused) items[0]!["badges"] = new JsonArray(new JsonObject { ["text"] = "Your decision", ["tone"] = "warning" });
+        // Always said: everyone can be idle between two steps too, so their own states don't tell whether it's over.
+        var state = t.Phase switch
+        {
+            Team.Idle => ("Waiting for a task", "neutral"),
+            Team.Finished => ("Finished", "success"),
+            Team.Paused => ("Your decision", "warning"),
+            Team.Failed => ("Stopped", "danger"),
+            _ => ("Under way", "info"),
+        };
+        var badges = new JsonArray(new JsonObject { ["text"] = state.Item1, ["tone"] = state.Item2 });
         // It was to close them, and couldn't: the note in the details says why.
-        else if (t.Phase == Team.Finished && w.CloseWhenDone && t.Collaborators.Any(m => m.Session != null))
-            items[0]!["badges"] = new JsonArray(new JsonObject { ["text"] = "Sessions still open", ["tone"] = "warning" });
+        if (t.Phase == Team.Finished && w.CloseWhenDone && t.Collaborators.Any(m => m.Session != null))
+            badges.Add(new JsonObject { ["text"] = "Sessions still open", ["tone"] = "warning" });
+        items[0]!["badges"] = badges;
         foreach (var m in t.Members)
         {
             var asked = question != null && question.Parts.Contains(m.Id) ? question : step;
@@ -252,7 +262,9 @@ internal sealed partial class AppHost
             ["subtitle"] = Clip($"{t.Members.Count} participants · {place}", 120),
             ["badge"] = failed > 0 ? new JsonObject { ["text"] = $"{failed} failed", ["tone"] = "danger" }
                 : t.Phase == Team.Paused ? new JsonObject { ["text"] = "Your decision", ["tone"] = "warning" }
-                : busy > 0 ? new JsonObject { ["text"] = $"{busy} working", ["tone"] = "info" } : null,
+                : busy > 0 ? new JsonObject { ["text"] = $"{busy} working", ["tone"] = "info" }
+                : t.Phase == Team.Finished ? new JsonObject { ["text"] = "Finished", ["tone"] = "success" }
+                : t.Phase is Team.Running or Team.LeadTurn ? new JsonObject { ["text"] = $"Step {Math.Min(t.At + 1, total)} of {total}", ["tone"] = "info" } : null,
             ["items"] = items,
         };
     }

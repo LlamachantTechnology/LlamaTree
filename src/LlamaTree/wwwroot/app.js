@@ -5579,9 +5579,20 @@ function commandSuggestions(command, onPick = () => {}, remote = () => !!machine
 
 /** The teams changed (one was made, a collaborator started or answered, a step ended): the tiles' marks follow. */
 function onTeams(teams) {
+  const before = state.teams;
   state.teams = new Map(teams.map((t) => [t.lead, t]));
   for (const s of state.sessions) renderTileHeader(s);
+  // Only one seen under way: those that had finished when the app opened aren't news.
+  for (const t of teams) if (t.phase === 'done' && before.has(t.lead) && before.get(t.lead).phase !== 'done') workflowFinished(t);
   document.dispatchEvent(new CustomEvent('teams'));
+}
+
+/** A workflow has finished: said by the system's notification in another window (when those are on), or here unless its lead is in view. */
+function workflowFinished(team) {
+  const s = state.byId.get(team.lead);
+  if (!s) return;
+  if (windowActive) { if (!isOpen(s)) toast(`“${s.name}” finished its workflow “${team.workflow.name}”`); }
+  else if (askCues.notify) post({ type: 'window.notify', id: s.id, title: `${s.name}: workflow finished`, body: `All the steps of “${team.workflow.name}” are done.` });
 }
 
 /** The workflows changed (one was saved or deleted): open pickers follow. */
@@ -5613,16 +5624,28 @@ function teamPlace(team) {
   }
 }
 
-/** The tile's mark for a team: on the lead, the workflow and how many take part; on a collaborator, its role. */
+/** A lead's mark, by how its workflow stands: between two steps everyone can be idle, as when it's finished, so it says which. */
+function teamStand(team) {
+  switch (team.phase) {
+    case 'idle': return { text: `Team of ${team.members.length}` };
+    case 'done': return { text: 'Workflow finished', icon: 'check', tone: 'done' };
+    case 'pause': return { text: 'Your decision', tone: 'asking' };
+    case 'failed': return { text: 'Workflow stopped', tone: 'failed' };
+    default: return { text: `Step ${Math.min(team.at + 1, team.workflow.steps.length)} of ${team.workflow.steps.length}` };
+  }
+}
+
+/** The tile's mark for a team: on the lead, how its workflow stands; on a collaborator, its role. */
 function teamMark(s) {
   const t = teamOf(s);
   if (!t) return null;
   const others = t.team.members.filter((m) => !m.lead).map((m) => `${m.name} (${m.role})`).join(', ');
+  const stand = teamStand(t.team);
   return t.member.lead
     ? h('span', {
-      class: 'chip team-mark' + (t.team.phase === 'pause' ? ' asking' : ''),
+      class: 'chip team-mark' + (stand.tone ? ' ' + stand.tone : ''),
       title: `Runs the workflow “${t.team.workflow.name}”: ${teamPlace(t.team)}.\nCollaborators: ${others}.\nThe Team panel beside the terminal shows each one’s state and answer.`,
-    }, iconEl('agent'), `Team of ${t.team.members.length}`)
+    }, iconEl(stand.icon ?? 'agent'), stand.text)
     : h('span', { class: 'chip team-mark', title: `${t.member.name} is the ${t.member.role.toLowerCase()} in a team (workflow “${t.team.workflow.name}”). LlamaTree hands it its steps and takes its answers back to the lead.` }, t.member.role);
 }
 
@@ -13205,7 +13228,7 @@ function themeMenu(x, y) {
     { header: 'When a session needs your answer (and you’re elsewhere)' },
     { label: IS_MAC ? 'Flash the Dock icon' : 'Flash the taskbar icon', checked: askCues.flash, action: () => setAskCue('flash', !askCues.flash) },
     { label: 'Play a sound', checked: askCues.sound, action: () => setAskCue('sound', !askCues.sound) },
-    { label: 'Show a notification', checked: askCues.notify, action: () => setAskCue('notify', !askCues.notify) },
+    { label: 'Show a notification (and when a workflow finishes)', checked: askCues.notify, action: () => setAskCue('notify', !askCues.notify) },
     '-',
     ...navLayoutItems(),
     '-',

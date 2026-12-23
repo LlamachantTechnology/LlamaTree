@@ -55,11 +55,13 @@ A reviewer that gives no verdict counts as having findings.
 
 ## Working with a team
 
-The lead's tile says **Team of 3** (or however many), and a **Team** panel beside its terminal shows the workflow's steps with the place it has reached, then everyone: name, role, state, and the answer each gave, which opens under its row. The lead starts by telling you the team is ready. Type the task there, once.
+The lead's tile says **Team of 3** (or however many) until there's a task, and a **Team** panel beside its terminal shows the workflow's steps with the place it has reached, then everyone: name, role, state, and the answer each gave, which opens under its row. The lead starts by telling you the team is ready. Type the task there, once.
 
 Each collaborator is started when its turn comes, as a session of its own in the same project, running the AI the workflow gives it. You can open it and watch. LlamaTree makes the hand-offs: it gives the collaborator the task, its part of the step, what the step before produced, and the changes; waits for it; and brings its answer back to the lead. A collaborator hands its answer in with a `team_answer` tool when it's done; one whose AI doesn't call it is answered from what it last said in its own session, once it has gone quiet.
 
 **The lead's own parts.** When a step has a part for the lead, LlamaTree tells it so, and the lead hands in what it did before the workflow moves on. The workflow finishes when the lead has handed in its last part; a lead that stops for a minute without handing one in is reminded, once for each step. Between those, the workflow carries on by itself from one collaborators' step to the next.
+
+**Is it finished, or between steps?** Sessions can all be idle in between, so the lead's tile says which: **Step 2 of 5** while the workflow is under way, **Your decision** at a pause, **Workflow stopped** when someone didn't finish, and **Workflow finished**, in green, once every step is done. The Team panel and its tab say the same. When a workflow finishes and you're in another session, a message says so for a moment; in another window, a notification does, if you've turned on *Show a notification* in the Theme menu. The lead may still be writing its report to you then.
 
 **What a reviewer is given.** The task, and a snapshot of the lead's folder exactly as it is: uncommitted edits and new files included. LlamaTree records it as a Git commit that no branch points to, without touching your branch, your staged changes or your files, and tells the reviewer the two commit ids to compare (`git diff <before> <snapshot>`) along with the list of files that differ. Everyone in a step gets the same snapshot, and each answer is labelled with the snapshot it covers. On a recheck, the reviewer is also told how to see only what changed since the snapshot it read before. In a folder outside Git there's no snapshot: reviewers are told to read the files as they are.
 
