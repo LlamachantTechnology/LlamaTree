@@ -945,6 +945,7 @@ public class TeamTests
     /// <summary>A collaborator that works, sits at a permission prompt for <paramref name="prompt"/>, then works on to its answer.</summary>
     private void AnswersAfterAPrompt(TimeSpan prompt) => host.Answer = async (name, _) =>
     {
+        if (!name.Contains("Codex")) return "noted";   // the lead, told something
         var id = host.Started.Single().Id;
         await Task.Delay(150);
         control.SetStatus(id, SessionControl.Asking);
@@ -978,6 +979,48 @@ public class TeamTests
 
         Assert.Contains("=== Codex (Code reviewer): FAILED", failed);
         Assert.Contains("permission prompt wasn't answered", failed);
+    }
+
+    [Fact]
+    public async Task A_lead_that_isnt_waiting_is_told_of_each_permission_prompt_of_one_hand_off()
+    {
+        await Make("review");
+        host.Answer = async (name, _) =>
+        {
+            if (!name.Contains("Codex")) return "noted";   // the lead, told of a prompt
+            var id = host.Started.Single().Id;
+            for (var prompt = 0; prompt < 2; prompt++)
+            {
+                await Task.Delay(150);
+                control.SetStatus(id, SessionControl.Asking);
+                // Answered once the lead has been told of this one.
+                for (var i = 0; i < 400 && host.Typed.Count(t => t.Id == "lead" && t.Text.Contains("waiting for the person")) <= prompt; i++) await Task.Delay(25);
+                control.SetStatus(id, SessionControl.Working);
+            }
+            await Task.Delay(100);
+            return $"{name}: fine";
+        };
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");   // and the lead ended its turn
+        for (var i = 0; i < 600 && control.StatusOf(host.Started.FirstOrDefault().Id ?? "") != SessionControl.Done; i++) await Task.Delay(25);
+
+        Assert.Equal(2, host.Typed.Count(t => t.Id == "lead" && t.Text.Contains("waiting for the person")));
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_lead_waiting_in_team_wait_hears_of_a_permission_prompt_at_once()
+    {
+        await Make("review");
+        AnswersAfterAPrompt(TimeSpan.FromSeconds(4));
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var told = await runner.WaitAsync("lead", TimeSpan.FromSeconds(30));
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(3), $"team_wait returned after {watch.Elapsed.TotalSeconds:0.0} s");
+        Assert.Contains("waiting for the person", told);
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
     }
 
     [Fact]

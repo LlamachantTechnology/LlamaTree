@@ -316,14 +316,17 @@ internal sealed class TeamRunner
     {
         if (!store.IsLead(lead)) throw NoTeam();
         Task? task;
+        Task question;
         lock (gate)
         {
             task = running.TryGetValue(lead, out var r) ? r.Task : null;
             waiting[lead] = waiting.GetValueOrDefault(lead) + 1;
+            question = (asked.TryGetValue(lead, out var a) ? a : asked[lead] = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
         }
         try
         {
-            if (task != null && timeout > TimeSpan.Zero) await Task.WhenAny(task, Task.Delay(timeout, cancel));
+            // Until they're done, the time is up, or one of them comes to a question the person must answer.
+            if (task != null && timeout > TimeSpan.Zero) await Task.WhenAny(task, question, Task.Delay(timeout, cancel));
         }
         finally
         {
@@ -622,17 +625,30 @@ internal sealed class TeamRunner
         catch (Exception ex) when (ex is ControlException or InvalidOperationException) { }
     }
 
-    /// <summary>The hand-offs whose lead has been told that their collaborator needs the person (once each).</summary>
+    /// <summary>The questions whose lead has been told that their collaborator needs the person (once each): a hand-off and which of its questions.</summary>
     private readonly HashSet<string> askingTold = [];
 
-    /// <summary>
-    /// Tells a lead that isn't waiting that a collaborator needs the person, once per hand-off. The step can't end until
-    /// that's answered, so a lead that had ended its turn would otherwise hear nothing at all.
-    /// </summary>
-    private async Task TellAskingAsync(string lead, string memberId, string marker)
+    /// <summary>What a lead waiting in team_wait is woken by when one of its collaborators comes to a question.</summary>
+    private readonly Dictionary<string, TaskCompletionSource> asked = [];
+
+    /// <summary>A collaborator of <paramref name="lead"/> has come to a question: a lead waiting in team_wait hears of it now, not when its wait is up.</summary>
+    private void WakeLead(string lead)
     {
+        TaskCompletionSource? signal;
+        lock (gate) asked.Remove(lead, out signal);
+        signal?.TrySetResult();
+    }
+
+    /// <summary>
+    /// Tells a lead that isn't waiting that a collaborator needs the person, once for each question of a hand-off
+    /// (<paramref name="question"/>: which one). The step can't end until that's answered, so a lead that had ended
+    /// its turn would otherwise hear nothing at all, and one told of the first question nothing of the next.
+    /// </summary>
+    private async Task TellAskingAsync(string lead, string memberId, string marker, string question)
+    {
+        WakeLead(lead);
         if (TellLeadAfter <= TimeSpan.Zero) return;
-        lock (gate) if (!askingTold.Add(marker)) return;
+        lock (gate) if (!askingTold.Add(marker + "#" + question)) return;
         try
         {
             // Not if it answers meanwhile, or the lead is waiting (team_wait says so) or no longer has the step.
@@ -838,6 +854,7 @@ internal sealed class TeamRunner
             string? seen = null, reply;
             string? verdict = null;
             DateTime? idleSince = null, askingSince = null;
+            var prompts = 0;   // the permission prompts it has come to in this hand-off
             string? heard = null;
             var heardAt = DateTime.MinValue;
             // Waits at most `time`, or until the collaborator hands in its answer (team_answer): whichever comes first.
@@ -885,7 +902,7 @@ internal sealed class TeamRunner
                     }
                     var shown = state == SessionControl.Asking ? TeamMember.Asking : TeamMember.Working;
                     if (store.Update(lead, t => t.Member(memberId) is { } m && m.Handoff == marker && m.State != shown && (m.State = shown) == TeamMember.Asking))
-                        _ = TellAskingAsync(lead, memberId, marker);
+                        _ = TellAskingAsync(lead, memberId, marker, (prompts += 1).ToString());
                 }
                 if (!done)
                 {
@@ -919,7 +936,7 @@ internal sealed class TeamRunner
                 if (!took && idle >= StartWait) throw new ControlException($"it hasn't taken the hand-off: its session has been waiting at a question of its own for {StartWait.TotalMinutes:0.#} minutes (trusting the folder, signing in or the like). Answer it in its session, then retry.");
                 if (!took && idle >= ReplyWait)
                     if (store.Update(lead, t => t.Member(memberId) is { } m && m.Handoff == marker && m.State != TeamMember.Asking && (m.State = TeamMember.Asking) == TeamMember.Asking))
-                        _ = TellAskingAsync(lead, memberId, marker);
+                        _ = TellAskingAsync(lead, memberId, marker, "start");
                 await Pause(ReplyPoll);
             }
 
