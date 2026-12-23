@@ -909,6 +909,40 @@ public class TeamTests
     }
 
     [Fact]
+    public async Task A_retry_of_a_collaborator_still_at_work_or_at_a_prompt_changes_nothing_until_its_session_is_idle()
+    {
+        await Make("review");
+        var late = new TaskCompletionSource<string?>();
+        host.Answer = (_, _) => late.Task;
+        runner.MemberTimeout = TimeSpan.FromMilliseconds(400);
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        Assert.Contains("=== Codex (Code reviewer): FAILED", await Finish());   // out of time, its session still working
+        var codex = host.Started.Single().Id;
+
+        var working = Assert.Throws<ControlException>(() => runner.Retry("lead", null));
+        Assert.Contains("still working", working.Message);
+        Assert.Contains("Nothing was changed", working.Message);
+        Assert.Contains("=== Codex (Code reviewer): FAILED", runner.Status("lead"));   // the failure is as it was
+        Assert.DoesNotContain(host.Typed, t => t.Id == codex);
+
+        control.SetStatus(codex, SessionControl.Asking);
+        var asking = Assert.Throws<ControlException>(() => runner.Retry("lead", "Codex"));
+        Assert.Contains("answer_prompt", asking.Message);
+        Assert.Contains("=== Codex (Code reviewer): FAILED", runner.Status("lead"));
+        Assert.DoesNotContain(host.Typed, t => t.Id == codex);
+
+        // Its prompt answered, it finishes what it was at and is idle: the retry is sent, once.
+        control.SetStatus(codex, SessionControl.Working);
+        late.SetResult("Codex: late");
+        for (var i = 0; i < 200 && control.StatusOf(codex) != SessionControl.Done; i++) await Task.Delay(20);
+        host.Answer = (name, _) => Task.FromResult<string?>($"{name}: fine");
+        runner.MemberTimeout = TimeSpan.FromSeconds(20);
+        runner.Retry("lead", null);
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+        Assert.Single(host.Typed, t => t.Id == codex);
+    }
+
+    [Fact]
     public async Task Removing_the_lead_removes_its_team_a_removed_collaborator_is_started_afresh_and_a_workflow_can_be_ended()
     {
         await Make("review");

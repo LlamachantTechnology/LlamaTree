@@ -654,6 +654,28 @@ internal sealed class SessionControl
         AddLog(from, child.Id, "prompt", Clip(text, 200), true);
     }
 
+    /// <summary>
+    /// Why a session <paramref name="from"/> started can't take a hand-off now (it's working, at a prompt, or hasn't
+    /// started on its last one), or null when it can: asked before a retry changes anything, so one that can't be
+    /// sent isn't spent.
+    /// </summary>
+    public string? Unready(string from, string target)
+    {
+        var child = Child(from, target);
+        if (!child.Running) return null;   // a hand-off starts it again
+        switch (StatusOf(child.Id))
+        {
+            case Working: return $"\"{child.Name}\" is still working. Wait for it (wait_for_session), then retry.";
+            case Asking: return $"\"{child.Name}\" is waiting for an answer to a prompt. See what it asks (get_session) and have it answered (answer_prompt), then retry.";
+        }
+        lock (gate)
+        {
+            if (prompted.TryGetValue(child.Id, out var p) && !p.SawWorking && now() - p.At < p.Grace)
+                return $"\"{child.Name}\" hasn't started on its last prompt yet. Wait for it (wait_for_session), then retry.";
+        }
+        return null;
+    }
+
     /// <summary>How a session <paramref name="from"/> started is doing, and what it last answered.</summary>
     public string Describe(string from, string target)
     {

@@ -273,17 +273,29 @@ internal sealed class TeamRunner
         var folder = Folder(lead);
         if (!store.IsLead(lead)) throw NoTeam();
         if (Busy(lead)) throw new ControlException("Collaborators are still at work: call team_wait first.");
+        List<TeamMember> Failed(Team t, TeamStep s)
+        {
+            var failed = t.Members.Where(m => m.Step == s.Id && m.State == TeamMember.Failed).ToList();
+            if (Text(member) is not { } name) return failed;
+            var one = Named(t, name);
+            if (!failed.Contains(one)) throw new ControlException($"{one.Name} didn't fail in the last step, so there's nothing of its to retry.");
+            return [one];
+        }
+        static TeamStep FailedStep(Team t) => t.Question is { State: TeamStep.Failed } q ? q : t.Step is { State: TeamStep.Failed } w ? w
+            : throw new ControlException("Nobody failed in the last step, so there's nothing to retry.");
+
+        // A session that timed out may still be at work, or at a prompt: its hand-off couldn't be typed, and the retry
+        // would be spent (the step failed again at once). Looked at before anything changes, so the failure stays as it is.
+        var sessions = store.Read(lead, t => Failed(t, FailedStep(t)).Where(m => m.Session != null).Select(m => m.Session!).ToList()) ?? throw NoTeam();
+        var mine = control.Children(lead).Select(c => c.Session.Id).ToHashSet();
+        foreach (var id in sessions.Where(mine.Contains))
+            if (control.Unready(lead, id) is { } why)
+                throw new ControlException(why + " Nothing was changed: what failed, and the others' results, are as they were.");
+
         store.Update(lead, t =>
         {
-            var s = t.Question is { State: TeamStep.Failed } q ? q : t.Step is { State: TeamStep.Failed } w ? w
-                : throw new ControlException("Nobody failed in the last step, so there's nothing to retry.");
-            var failed = t.Members.Where(m => m.Step == s.Id && m.State == TeamMember.Failed).ToList();
-            if (Text(member) is { } name)
-            {
-                var one = Named(t, name);
-                if (!failed.Contains(one)) throw new ControlException($"{one.Name} didn't fail in the last step, so there's nothing of its to retry.");
-                failed = [one];
-            }
+            var s = FailedStep(t);
+            var failed = Failed(t, s);
             foreach (var m in failed) (m.State, m.Error, m.Result, m.Verdict) = (TeamMember.Ready, null, null, null);
             s.State = TeamStep.Running;
             if (s == t.Step) t.Phase = Team.Running;
