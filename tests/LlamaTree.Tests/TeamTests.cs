@@ -896,7 +896,8 @@ public class TeamTests
         var never = new TaskCompletionSource<string?>();
         host.Answer = (_, _) => never.Task;
         await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
-        await Task.Delay(300);   // Codex is working
+        // Codex is working: however slow the machine, its session has been seen at work before LlamaTree closes.
+        for (var i = 0; i < 400 && (host.Started.IsEmpty || control.StatusOf(host.Started.Single().Id) != SessionControl.Working); i++) await Task.Delay(25);
 
         var reopened = NewRunner(new TeamStore(temp.File("teams.json")));
         Assert.Contains("LlamaTree closed before it finished", reopened.Status("lead"));
