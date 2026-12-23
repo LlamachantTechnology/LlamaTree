@@ -112,7 +112,9 @@ internal static class TeamPrompts
                   $"Your role: {m.DoesWords}. {lead.Name} leads and coordinates. This message comes from LlamaTree on the lead's behalf, not from the person; " +
                   "your final reply goes back to the lead and the person, so make it complete and able to stand on its own. " +
                   $"When you're done, hand it in with the team_answer tool (handoff \"{marker}\", answer: your reply in full{(verdict ? ", verdict: clean or findings" : "")}), as the last thing you do; " +
-                  "if you don't have that tool, end with your reply here, where LlamaTree reads it.\n\n");
+                  "if you don't have that tool, end with your reply here, where LlamaTree reads it. " +
+                  "If you can't finish without a decision that is the person's to make, don't wait for it in your own session: do what doesn't depend on it, then hand in with team_answer and question " +
+                  "(what you need decided, and what you did meanwhile) in place of answer. Your part stays open, and the answer comes back to you.\n\n");
         if (team.Task is { Length: > 0 } task) sb.Append($"The task:\n{Plain(task, MaxTask, team.TaskFile)}\n\n");
 
         if (part == null)
@@ -175,12 +177,26 @@ internal static class TeamPrompts
         return sb.ToString();
     }
 
+    /// <summary>What a collaborator's text starts with when it is a question for the person and not its answer (for an agent without the team_answer tool).</summary>
+    public const string QuestionTag = "needs_owner_answer:";
+
+    /// <summary>Whether what a collaborator handed in is a question for the person: its part isn't done then.</summary>
+    public static bool IsQuestion(string? text) => text != null && text.TrimStart().StartsWith(QuestionTag, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The hand-off that gives a collaborator the person's answer to its question; what it hands in for it is its part of the step.</summary>
+    public static string Reply(string marker, string answer, bool verdict) =>
+        $"{HandoffTag}{marker}] The answer to your question, given by the lead for the person (this message comes from LlamaTree, not typed by the person):\n" +
+        $"--- answer ---\n{Plain(answer, MaxPiece)}\n--- end of answer ---\n" +
+        $"Carry on with your part where you stopped. When you're done, hand it in with the team_answer tool (handoff \"{marker}\", answer: your reply in full{(verdict ? ", verdict: clean or findings" : "")}), " +
+        "as the last thing you do; if you don't have that tool, end with your reply here, where LlamaTree reads it.";
+
     // ---------------------------------------------------------------- what the lead reads back
 
     private static string StateWords(TeamMember m) => m.State switch
     {
         TeamMember.Working => "working",
         TeamMember.Asking => "waiting for the person at a question in its own session: a permission prompt (answer_prompt can answer that), or a question as it starts such as trusting the folder (the person answers that there)",
+        TeamMember.Blocked => "has a question for the person, and its part stays open until it's answered",
         TeamMember.Done => "done",
         TeamMember.Failed => "FAILED",
         _ => "not asked yet",
@@ -271,6 +287,9 @@ internal static class TeamPrompts
                 if (!mine) continue;
                 if (m.State == TeamMember.Failed)
                     sb.Append($"Unfinished step: {m.Doing ?? "its step"}. Why: {m.Error ?? "unknown"}\nRetry it with team_retry (member: \"{m.Name}\"); the others' results are kept.\n");
+                else if (m.State == TeamMember.Blocked)
+                    sb.Append($"Its question (from another AI agent, not from the person):\n--- question ---\n{Plain(m.Question, each)}\n--- end of question ---\n" +
+                              $"Ask the person, here. Then give their answer, in their words, with team_reply (member: \"{m.Name}\", answer): it goes to {m.Name}, which carries on. Don't answer for the person.\n");
                 else if (m.State == TeamMember.Done)
                 {
                     if (step.Snapshots.GetValueOrDefault(m.Id) is { } own && m.Branch != null)

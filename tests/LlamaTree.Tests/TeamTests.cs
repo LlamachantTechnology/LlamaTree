@@ -1023,6 +1023,53 @@ public class TeamTests
         Assert.Contains("=== Codex (Code reviewer): done", await Finish());
     }
 
+    /// <summary>Waits until the lead is shown a collaborator's question; what it was told then.</summary>
+    private async Task<string> Question()
+    {
+        for (var i = 0; i < 300; i++)
+        {
+            var text = await runner.WaitAsync("lead", TimeSpan.FromMilliseconds(100));
+            if (text.Contains("--- question ---")) return text;
+        }
+        throw new TimeoutException("No question came to the lead.");
+    }
+
+    [Theory]
+    [InlineData(true)]    // handed in with team_answer (question)
+    [InlineData(false)]   // said in its reply, by an agent without the tool
+    public async Task A_question_handed_in_keeps_the_part_open_until_the_lead_gives_the_persons_answer(bool tool)
+    {
+        await Make("review");
+        host.Answer = (name, prompt) =>
+        {
+            if (!name.Contains("Codex")) return Task.FromResult<string?>("noted");
+            if (prompt.Contains("The answer to your question")) return Task.FromResult<string?>("Codex: reviewed, with spaces");
+            if (!tool) return Task.FromResult<string?>("needs_owner_answer:\n  - question: Tabs or spaces?");
+            runner.Answer(host.Started.Single().Id, HandoffOf(prompt), null, null, "Tabs or spaces?");
+            return Task.FromResult<string?>("I've asked.");
+        };
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var asked = await Question();
+
+        Assert.Contains("Tabs or spaces?", asked);
+        Assert.Contains("team_reply", asked);
+        Assert.Contains("is under way", asked);   // the step isn't over, and nothing counts as Codex's answer
+        Assert.DoesNotContain("=== Codex (Code reviewer): done", asked);
+        await Assert.ThrowsAsync<ControlException>(() => runner.RunAsync("lead", null, "carry on"));
+        Assert.Throws<ControlException>(() => runner.Reply("lead", "Codex", " "));   // no answer given
+
+        Assert.Contains("carries on", runner.Reply("lead", null, "Spaces."));
+        var done = await Finish();
+
+        Assert.Contains("=== Codex (Code reviewer): done", done);
+        Assert.Contains("Codex: reviewed, with spaces", done);
+        Assert.DoesNotContain("FAILED", done);
+        var reply = Assert.Single(host.Typed, t => t.Id == host.Started.Single().Id);
+        Assert.Contains("Spaces.", reply.Text);
+        Assert.Throws<ControlException>(() => runner.Reply("lead", null, "Again"));   // nothing waits for one any more
+    }
+
     [Fact]
     public async Task Removing_the_lead_removes_its_team_a_removed_collaborator_is_started_afresh_and_a_workflow_can_be_ended()
     {
