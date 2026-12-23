@@ -439,6 +439,67 @@ public class TeamTests
     }
 
     [Fact]
+    public async Task A_lead_that_reports_and_stops_without_handing_in_is_reminded_once_so_the_workflow_can_finish()
+    {
+        var flow = Flow(Step("Review", Part("a")), Step("Report", Part("lead")));
+        flow.CloseWhenDone = true;
+        await Make(flow);
+        runner.RemindLeadAfter = TimeSpan.FromMilliseconds(200);
+        control.SetStatus("lead", SessionControl.Working);
+        await runner.RunAsync("lead", "Add a retry", null);
+        var part = await Finish();
+        Assert.Contains("the workflow's last step", part);   // told to hand in first, and report after that
+
+        // Still at work on its report, however long that takes: left alone.
+        await Task.Delay(700);
+        Assert.DoesNotContain(host.Typed, t => t.Id == "lead");
+
+        // It gives its report to the person and stops: the workflow is still at its last step, its sessions open.
+        control.SetStatus("lead", SessionControl.Done);
+        for (var i = 0; i < 200 && !host.Typed.Any(t => t.Id == "lead"); i++) await Task.Delay(50);
+        Assert.Contains("team_run", Assert.Single(host.Typed, t => t.Id == "lead").Text);
+        Assert.Equal(2, host.Sessions().Count);
+        for (var i = 0; i < 100 && control.StatusOf("lead") != SessionControl.Done; i++) await Task.Delay(20);
+
+        // Once for a step, even if it's asked where things stand and stays idle.
+        runner.Status("lead");
+        await Task.Delay(700);
+        Assert.Single(host.Typed, t => t.Id == "lead");
+
+        Assert.Contains("The workflow is complete", await runner.RunAsync("lead", null, "Reported."));
+        Assert.Equal("lead", Assert.Single(host.Sessions()).Id);
+    }
+
+    [Fact]
+    public async Task A_lead_that_hands_in_its_part_isnt_reminded()
+    {
+        await Make(Flow(Step("Review", Part("a")), Step("Report", Part("lead"))));
+        runner.RemindLeadAfter = TimeSpan.FromMilliseconds(300);
+        control.SetStatus("lead", SessionControl.Working);
+        await runner.RunAsync("lead", "Add a retry", null);
+        await Finish();
+        await runner.RunAsync("lead", null, "Reported.");
+        control.SetStatus("lead", SessionControl.Done);
+        await Task.Delay(900);
+        Assert.DoesNotContain(host.Typed, t => t.Id == "lead");
+    }
+
+    [Fact]
+    public async Task Sessions_a_finished_workflow_couldnt_close_show_in_the_team_panel_with_the_reason()
+    {
+        var flow = Flow(Step("Review", Part("a")), Step("Report", Part("lead")));
+        flow.CloseWhenDone = true;
+        await Make(flow);
+        await runner.RunAsync("lead", "Add a retry", null);
+        await Finish();
+        paused = true;
+        await runner.RunAsync("lead", null, "Reported.");
+        var workflow = runner.Store.Read("lead", AppHost.TeamPanel)!["items"]![0]!;
+        Assert.Equal("Sessions still open", (string?)workflow["badges"]?[0]?["text"]);
+        Assert.Contains("couldn't be closed", (string?)workflow["details"]);
+    }
+
+    [Fact]
     public async Task Collaborators_stay_open_when_the_workflow_finishes_unless_it_says_otherwise()
     {
         await Make(Flow(Step("Review", Part("a")), Step("Report", Part("lead"))));
