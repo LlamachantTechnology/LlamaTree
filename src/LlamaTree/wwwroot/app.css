@@ -2105,6 +2105,8 @@ svg.sparkline circle { fill: var(--accent); }
 .wf-foot { padding: 12px 18px 16px; display: flex; align-items: center; gap: 8px; }
 .wf-foot .form-error { flex: 1 1 100%; max-width: 60%; }
 .chip.team-mark.asking { border-color: var(--asking); }
+.chip.team-mark.done { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 55%, transparent); }
+.chip.team-mark.failed { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 55%, transparent); }
 .chip.team-mark { white-space: nowrap; }
 
 /* ---------------------------------------------------------------- notices */

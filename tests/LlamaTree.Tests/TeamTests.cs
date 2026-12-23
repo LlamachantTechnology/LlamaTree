@@ -495,7 +495,7 @@ public class TeamTests
         paused = true;
         await runner.RunAsync("lead", null, "Reported.");
         var workflow = runner.Store.Read("lead", AppHost.TeamPanel)!["items"]![0]!;
-        Assert.Equal("Sessions still open", (string?)workflow["badges"]?[0]?["text"]);
+        Assert.Equal(["Finished", "Sessions still open"], workflow["badges"]!.AsArray().Select(b => (string?)b!["text"]));
         Assert.Contains("couldn't be closed", (string?)workflow["details"]);
     }
 
@@ -1037,6 +1037,30 @@ public class TeamTests
         Assert.Contains("Unfinished: Review, snapshot", grok.Subtitle);
         Assert.Contains("team_retry", grok.Buttons!.Single().Prompt);
         Assert.Equal("Lead", panel.Items!.Single(i => i.Key == "Claude").Badges!.Single().Text);
+    }
+
+    [Fact]
+    public async Task The_team_panel_tells_a_finished_workflow_from_one_between_steps()
+    {
+        (string? Tab, string? Row) Says()
+        {
+            var json = runner.Store.Read("lead", AppHost.TeamPanel)!;
+            return ((string?)json["badge"]?["text"], (string?)json["items"]![0]!["badges"]![0]!["text"]);
+        }
+        await Make(Flow(Step("Review", Part("a")), Step("Report", Part("lead"))));
+        Assert.Equal((null, "Waiting for a task"), Says());
+
+        await runner.RunAsync("lead", "Add a retry", null);
+        await Finish();
+        Assert.Equal(("Step 2 of 2", "Under way"), Says());   // nobody is at work, and it isn't over
+
+        await runner.RunAsync("lead", null, "Reported.");
+        Assert.Equal(("Finished", "Finished"), Says());
+
+        host.Answer = (_, _) => Task.FromResult<string?>(null);
+        await runner.RunAsync("lead", "Another task", null);
+        await Finish();
+        Assert.Equal(("1 failed", "Stopped"), Says());
     }
 
     // ---------------------------------------------------------------- snapshots, with real Git
