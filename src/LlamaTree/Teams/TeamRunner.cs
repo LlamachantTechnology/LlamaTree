@@ -374,6 +374,12 @@ internal sealed class TeamRunner
         }) ?? throw NoTeam();
         if (!replies.TryGetValue(lead + "/" + id, out var said) || !said.TrySetResult(text))
             throw new ControlException("That question isn't waiting for an answer any more.");
+        // Answered, it's at work again from this moment: a team_wait that follows waits for it, and doesn't come
+        // straight back as it does for a question still to be read.
+        store.Update(lead, t =>
+        {
+            if (t.Member(id) is { State: TeamMember.Blocked } m) (m.State, m.Question) = (TeamMember.Working, null);
+        });
         return "Given to it: it carries on with its part. Call team_wait for the rest.";
     }
 
