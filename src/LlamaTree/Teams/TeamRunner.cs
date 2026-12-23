@@ -50,6 +50,12 @@ internal sealed class TeamRunner
     /// <summary>How long a collaborator may take over one step before it counts as failed (it can be retried); null: as its workflow says.</summary>
     public TimeSpan? MemberTimeout { get; set; }
 
+    /// <summary>
+    /// How long one permission prompt of a collaborator may go unanswered before its step counts as failed. The time
+    /// at a prompt isn't counted against <see cref="MemberTimeout"/>: the collaborator isn't working then.
+    /// </summary>
+    public TimeSpan PromptWait { get; set; } = TimeSpan.FromHours(4);
+
     /// <summary>How long to keep looking for a finished collaborator's answer in its conversation, which is saved a moment after it stops.</summary>
     public TimeSpan ReplyWait { get; set; } = TimeSpan.FromSeconds(40);
 
@@ -831,7 +837,7 @@ internal sealed class TeamRunner
             var until = DateTime.UtcNow + timeout;
             string? seen = null, reply;
             string? verdict = null;
-            DateTime? idleSince = null;
+            DateTime? idleSince = null, askingSince = null;
             string? heard = null;
             var heardAt = DateTime.MinValue;
             // Waits at most `time`, or until the collaborator hands in its answer (team_answer): whichever comes first.
@@ -848,8 +854,13 @@ internal sealed class TeamRunner
                     (reply, verdict) = answered.Task.Result;
                     break;
                 }
-                var left = until - DateTime.UtcNow;
-                if (left <= TimeSpan.Zero) throw new ControlException($"it didn't finish within {timeout.TotalMinutes:0.#} minutes{(seen == SessionControl.Asking ? " (it was waiting for an answer to a permission prompt)" : "")}. Its session is still there to look at.");
+                // The time it sits at a permission prompt isn't its own: its limit stands still from when the prompt shows
+                // until it's answered, and the prompt has a limit of its own.
+                var left = until - (askingSince ?? DateTime.UtcNow);
+                var asked = askingSince is { } since ? DateTime.UtcNow - since : TimeSpan.Zero;
+                if (asked >= PromptWait) throw new ControlException($"its permission prompt wasn't answered within {PromptWait.TotalMinutes:0.#} minutes. Its session is still there to look at.");
+                if (left <= TimeSpan.Zero) throw new ControlException($"it didn't finish within {timeout.TotalMinutes:0.#} minutes of work. Its session is still there to look at.");
+                if (askingSince != null) left = PromptWait - asked;
                 (string State, bool Done) waited;
                 using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel))
                 {
@@ -866,6 +877,12 @@ internal sealed class TeamRunner
                 if (state != seen)
                 {
                     seen = state;
+                    if (state == SessionControl.Asking) askingSince ??= DateTime.UtcNow;
+                    else if (askingSince is { } from)
+                    {
+                        until += DateTime.UtcNow - from;
+                        askingSince = null;
+                    }
                     var shown = state == SessionControl.Asking ? TeamMember.Asking : TeamMember.Working;
                     if (store.Update(lead, t => t.Member(memberId) is { } m && m.Handoff == marker && m.State != shown && (m.State = shown) == TeamMember.Asking))
                         _ = TellAskingAsync(lead, memberId, marker);

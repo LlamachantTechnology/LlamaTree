@@ -942,6 +942,44 @@ public class TeamTests
         Assert.Single(host.Typed, t => t.Id == codex);
     }
 
+    /// <summary>A collaborator that works, sits at a permission prompt for <paramref name="prompt"/>, then works on to its answer.</summary>
+    private void AnswersAfterAPrompt(TimeSpan prompt) => host.Answer = async (name, _) =>
+    {
+        var id = host.Started.Single().Id;
+        await Task.Delay(150);
+        control.SetStatus(id, SessionControl.Asking);
+        await Task.Delay(prompt);
+        control.SetStatus(id, SessionControl.Working);
+        await Task.Delay(150);
+        return $"{name}: fine";
+    };
+
+    [Fact]
+    public async Task The_time_a_collaborator_sits_at_a_permission_prompt_isnt_counted_against_its_limit()
+    {
+        await Make("review");
+        runner.MemberTimeout = TimeSpan.FromMilliseconds(900);
+        AnswersAfterAPrompt(TimeSpan.FromMilliseconds(2000));   // longer at the prompt than its whole limit
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_permission_prompt_nobody_answers_has_a_limit_of_its_own()
+    {
+        await Make("review");
+        runner.PromptWait = TimeSpan.FromMilliseconds(400);
+        AnswersAfterAPrompt(TimeSpan.FromMilliseconds(5000));
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var failed = await Finish();
+
+        Assert.Contains("=== Codex (Code reviewer): FAILED", failed);
+        Assert.Contains("permission prompt wasn't answered", failed);
+    }
+
     [Fact]
     public async Task Removing_the_lead_removes_its_team_a_removed_collaborator_is_started_afresh_and_a_workflow_can_be_ended()
     {
