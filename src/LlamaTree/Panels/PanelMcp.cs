@@ -216,7 +216,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             {
                 var approve = args.TryGetProperty("approve", out var a) && a.ValueKind is JsonValueKind.True or JsonValueKind.False
                     ? a.GetBoolean() : throw new Relay.ControlException("Say whether to approve (approve: true or false).");
-                c.Answer(session, Target(), approve);
+                c.Answer(session, Target(), approve, Arg("prompt"));
                 return (approve ? "Approved" : "Declined") + ". Call wait_for_session to wait for it to carry on.";
             }
             case "interrupt_session":
@@ -789,7 +789,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
               "type": "object",
               "properties": {
                 "session": { "type": "string", "description": "Its name or id." },
-                "approve": { "type": "boolean", "description": "true to approve, false to decline." }
+                "approve": { "type": "boolean", "description": "true to approve, false to decline." },
+                "prompt": { "type": "string", "description": "The id get_session gave for the prompt this answers. Needed whenever get_session gives one: if the session has come to another prompt since, nothing is answered." }
               },
               "required": ["session", "approve"]
             }
