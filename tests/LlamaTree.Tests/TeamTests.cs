@@ -316,6 +316,7 @@ public class TeamTests
 
         var briefing = TeamPrompts.Briefing(team);
         Assert.Contains("Codex: Code reviewer", briefing);
+        Assert.Contains(TeamPrompts.KeepWaiting, briefing);   // told once at the start, and again each time a wait is up
         Assert.Contains("2. Review: Codex (Code reviewer)", briefing);
         Assert.Contains("Steps 3 to 4 repeat", briefing);
         Assert.Contains("team_run", briefing);
@@ -580,7 +581,9 @@ public class TeamTests
         var grok = await Asked("grok");
         Assert.Contains("What came before (step \"Build\")", grok.Prompt);
         Assert.Contains("IMPLEMENTED: retry loop", grok.Prompt);   // the lead's output, as the one before it
-        Assert.Contains("is under way", await runner.WaitAsync("lead", TimeSpan.FromMilliseconds(50)));
+        var waiting = await runner.WaitAsync("lead", TimeSpan.FromMilliseconds(50));
+        Assert.Contains("is under way", waiting);
+        Assert.Contains("when team_wait says one is still working, call it again", waiting);   // a wait that's up isn't the end of the step
         grokMayAnswer.SetResult();
 
         var end = await Finish();
