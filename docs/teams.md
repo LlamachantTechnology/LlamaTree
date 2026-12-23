@@ -63,7 +63,7 @@ Each collaborator is started when its turn comes, as a session of its own in the
 
 **What a reviewer is given.** The task, and a snapshot of the lead's folder exactly as it is: uncommitted edits and new files included. LlamaTree records it as a Git commit that no branch points to, without touching your branch, your staged changes or your files, and tells the reviewer the two commit ids to compare (`git diff <before> <snapshot>`) along with the list of files that differ. Everyone in a step gets the same snapshot, and each answer is labelled with the snapshot it covers. On a recheck, the reviewer is also told how to see only what changed since the snapshot it read before. In a folder outside Git there's no snapshot: reviewers are told to read the files as they are.
 
-**Long answers.** A hand-off is typed into a terminal, so it carries only so much. Everything handed in, and a long task, is also kept whole in a file; a hand-off that cuts something short names the file that has the rest.
+**Long answers.** A hand-off is typed into a terminal, so it carries only so much. Everything handed in, and a long task, is also kept whole; a hand-off that cuts something short says so, and the AI reads the rest with LlamaTree's `team_read` tool, which gives a team only its own. The files themselves are in LlamaTree's data folder, outside your project, where some AIs would ask you before opening them.
 
 **The report.** The workflows that come with LlamaTree end with the lead's report: what changed, what each reviewer found (and who), what was fixed, which checks ran, and what's unresolved. What's still disputed when a repeat has run as often as it may comes to you rather than going round again.
 
@@ -91,7 +91,7 @@ Collaborators are sessions started by the lead, so Permissions › **Agents** ap
 - A step can't be skipped by which files changed (only by whether any did), and repeats can't be nested.
 - The collaborators' sessions stay open when a workflow finishes, ready for the next task. To have them closed instead, tick *Close the collaborators' sessions when the workflow finishes* in the designer: their conversations are kept, a worktree one worked in stays, and a new task starts them afresh. A session that isn't allowed to close the sessions it started (see Permissions) leaves them open and says so.
 - A participant may take up to 45 minutes over one step before it counts as failed, or the time the workflow sets (*Minutes a step*, at the top of the designer).
-- The lead's AI gives the task and hands in its parts by calling LlamaTree's tools (`team_run`, `team_wait`, `team_ask`, `team_retry`, `team_status`), which every agent session gets from LlamaTree's built-in server. If it ignores its team, remind it: "hand this to the team".
+- The lead's AI gives the task and hands in its parts by calling LlamaTree's tools (`team_run`, `team_wait`, `team_ask`, `team_retry`, `team_status`, `team_read`), which every agent session gets from LlamaTree's built-in server. If it ignores its team, remind it: "hand this to the team".
 - A session started before LlamaTree was updated to a version with workflows doesn't have those tools until it's restarted.
 - Snapshots are commits nothing refers to. Git clears them out by itself in time (about two weeks, by default).
 - Collaborators' states come from their terminals, so they follow while a LlamaTree window is open.

@@ -330,7 +330,7 @@ public class TeamTests
         foreach (var session in new[] { "lead", "solo" })
         {
             var tools = (await mcp.HandleAsync(session, Json("""{ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }""")))!.ToJsonString();
-            foreach (var tool in new[] { "team_status", "team_run", "team_ask", "team_wait", "team_retry", "team_answer", "workflow_design", "start_session" })
+            foreach (var tool in new[] { "team_status", "team_run", "team_ask", "team_wait", "team_retry", "team_read", "team_answer", "workflow_design", "start_session" })
                 Assert.Contains($"\"{tool}\"", tools);
         }
 
@@ -661,9 +661,42 @@ public class TeamTests
         Assert.Contains(kept, turn);   // the lead is told where the rest of the plan is
 
         await runner.RunAsync("lead", null, "Built it");
-        Assert.Contains("Everything handed in so far is in " + folder, (await Asked("grok")).Prompt);
+        Assert.Contains("it's in " + folder, (await Asked("grok")).Prompt);
         runner.Remove("lead");
         Assert.False(Directory.Exists(folder));
+    }
+
+    [Fact]
+    public async Task A_team_reads_what_was_cut_short_through_a_tool_and_only_its_own()
+    {
+        using var temp = new TempFolder();
+        runner = NewRunner(new TeamStore(null), temp.File("team-notes"));
+        await Make("sequence");
+        var plan = "PLAN " + new string('x', TeamRunner.MaxRead) + " END-OF-PLAN";
+        host.Answer = (name, _) => Task.FromResult<string?>(name.Contains("Codex") ? plan : "fine\nVerdict: clean");
+        var task = "Add a retry " + new string('y', 3000) + " END-OF-TASK";
+        await runner.RunAsync("lead", task, null);
+        var turn = await Finish();
+        var codex = StartedAs("codex");
+        File.WriteAllText(temp.File("team-notes/other.md"), "another team's");
+
+        // The hand-off sends it to the tool by name, before the file, which some agents ask the person to open.
+        Assert.Contains("call the team_read tool with file \"000-task\"", codex.Prompt);
+        Assert.Equal(task, runner.Read(codex.Id, "000-task"));
+        Assert.Equal(task, runner.Read("lead", "000-task.md"));
+
+        // A long one comes in parts, which make up the whole.
+        var name = System.Text.RegularExpressions.Regex.Match(turn, "team_read tool with file \"(\\S*plan-codex)\"").Groups[1].Value;
+        var first = runner.Read("lead", name);
+        Assert.Contains($"with from {TeamRunner.MaxRead}", first);
+        Assert.Equal(plan, first[..TeamRunner.MaxRead] + runner.Read("lead", name, TeamRunner.MaxRead));
+
+        var list = runner.Read(codex.Id, null);
+        Assert.Contains("- 000-task", list);
+        Assert.Contains("- " + name, list);
+        foreach (var outside in new[] { "../other", "..\\other", temp.File("team-notes/other.md"), "other" })
+            Assert.Throws<ControlException>(() => runner.Read(codex.Id, outside));
+        Assert.Throws<ControlException>(() => runner.Read("stranger", "000-task"));   // not in the team
     }
 
     // ---------------------------------------------------------------- failures, retries and reopening

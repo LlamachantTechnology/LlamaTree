@@ -17,11 +17,11 @@ internal static class TeamPrompts
     public static string Short(string? commit) => commit is { Length: > 9 } ? commit[..9] : commit ?? "";
 
     /// <summary>Plain text for a terminal: no control characters but new lines, and not past <paramref name="max"/>.</summary>
-    /// <param name="file">Where the whole of it is, when it's cut.</param>
+    /// <param name="file">Where the whole of it is, when it's cut. It's outside the agents' folders, where some ask the person before they read, so they're sent to team_read first.</param>
     public static string Plain(string? text, int max, string? file = null)
     {
         var s = new string((text ?? "").ReplaceLineEndings("\n").Where(c => c == '\n' || !char.IsControl(c)).ToArray()).Trim();
-        return s.Length <= max ? s : s[..max].TrimEnd() + (file != null ? $"\n… (cut short: the whole of it is in the file {file})" : "\n… (cut short: ask the lead for the rest)");
+        return s.Length <= max ? s : s[..max].TrimEnd() + (file != null ? $"\n… (cut short: for the whole of it, call the team_read tool with file \"{Path.GetFileNameWithoutExtension(file)}\"; only if you don't have that tool, read {file})" : "\n… (cut short: ask the lead for the rest)");
     }
 
     /// <summary>The verdict an answer ends in ("Verdict: clean"), or null when it doesn't say.</summary>
@@ -144,7 +144,7 @@ internal static class TeamPrompts
             foreach (var o in before) sb.Append($"--- {o.Name} ({o.Role}) ---\n{Plain(o.Text, each, o.File)}\n");
             sb.Append("--- end ---\n\n");
         }
-        if (folder != null && team.Log.Count > before.Count) sb.Append($"Everything handed in so far is in {folder}, a file for each.\n\n");
+        if (folder != null && team.Log.Count > before.Count) sb.Append($"Everything handed in so far is kept whole: the team_read tool lists it, and reads it with file. Only if you don't have that tool, it's in {folder}, a file for each.\n\n");
 
         if (part?.Changes ?? step.Changes)
         {
