@@ -1697,7 +1697,7 @@ internal sealed partial class AppHost
             case "control.state":
                 return ControlState();
             case "control.status":
-                Driving.SetStatus(Str(msg, "id"), Str(msg, "status"));
+                Driving.SetStatus(Str(msg, "id"), Str(msg, "status"), OptStr(msg, "screen"));
                 return null;
             case "git.foreground":
             {

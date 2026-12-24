@@ -196,7 +196,8 @@ internal static class TeamPrompts
     private static string StateWords(TeamMember m) => m.State switch
     {
         TeamMember.Working => "working",
-        TeamMember.Asking => "waiting for the person at a question in its own session: a permission prompt (answer_prompt can answer that), or a question as it starts such as trusting the folder (the person answers that there)",
+        TeamMember.Asking => "waiting for the person at a question in its own session: a permission prompt, or a question as it starts such as trusting the folder. " +
+                             "Read what it asks (get_session), put it to the person here, and answer as they say (answer_prompt), so they needn't open that session",
         TeamMember.Blocked => "has a question for the person, and its part stays open until it's answered",
         TeamMember.Done => "done",
         TeamMember.Failed => "FAILED",

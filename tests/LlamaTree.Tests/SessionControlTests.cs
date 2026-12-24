@@ -321,6 +321,53 @@ public class SessionControlTests
     }
 
     [Fact]
+    public async Task A_question_asked_as_a_session_starts_is_shown_by_its_screen_and_answered_with_keys_for_that_screen()
+    {
+        var id = await StartAllowed();
+        // Enter here would be "No, exit": the keys are named, not taken to be "yes".
+        var trust = " Trust this folder?\n\n C:\\work\\api\n\n > No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel";
+        control.SetStatus(id, SessionControl.Asking, trust);   // no conversation yet: nothing is pending in it
+
+        var shown = control.Describe("a", id);
+        var screen = SessionControl.ScreenId(trust);
+        Assert.Contains("Yes, I trust this folder", shown);   // what is asked, with its choices
+        Assert.Contains(screen, shown);
+        Assert.Contains("The answer is the person's", shown);
+
+        Assert.Contains("give the keys", Assert.Throws<ControlException>(() => control.Answer("a", id, approve: true)).Message);
+        Assert.Contains("Say which screen", Assert.Throws<ControlException>(() => control.Answer("a", id, true, null, "down enter")).Message);
+        Assert.Contains("isn't a key", Assert.Throws<ControlException>(() => control.Answer("a", id, true, screen, "rm -rf")).Message);
+        control.SetStatus(id, SessionControl.Asking, trust.Replace("Trust this folder?", "Sign in?"));   // another question meanwhile
+        Assert.Contains("shows something else now", Assert.Throws<ControlException>(() => control.Answer("a", id, true, screen, "down enter")).Message);
+        Assert.Empty(host.Keys);   // nothing was pressed in its terminal
+
+        control.SetStatus(id, SessionControl.Asking, trust);
+        control.Answer("a", id, true, screen, "down enter");
+        Assert.Equal((id, "\x1b[B\r"), host.Keys.Single());
+
+        control.SetStatus(id, SessionControl.Working);   // what it showed is forgotten once it no longer asks
+        control.SetStatus(id, SessionControl.Asking);
+        Assert.Contains("isn't known here", Assert.Throws<ControlException>(() => control.Answer("a", id, true, screen, "enter")).Message);
+    }
+
+    [Fact]
+    public async Task A_permission_prompt_is_the_persons_to_decide_and_isnt_answered_with_keys()
+    {
+        var id = await StartAllowed();
+        var prompt = SessionControl.PromptId(0, 1, "exec", "git status");
+        (host.Pending, host.PendingFull, host.PendingId) = ("exec: git status", "git status", prompt);
+        control.SetStatus(id, SessionControl.Asking, " Allow git status?\n > Yes\n   No");
+
+        var shown = control.Describe("a", id);
+        Assert.Contains("The decision is the person's", shown);
+        Assert.Contains("git status", shown);
+        Assert.DoesNotContain("--- screen ---", shown);   // the request itself is known: that's what is shown
+
+        Assert.Contains("not with keys", Assert.Throws<ControlException>(() => control.Answer("a", id, true, prompt, "enter")).Message);
+        Assert.Empty(host.Keys);
+    }
+
+    [Fact]
     public async Task Answering_needs_a_prompt_to_answer()
     {
         var id = await StartAllowed();

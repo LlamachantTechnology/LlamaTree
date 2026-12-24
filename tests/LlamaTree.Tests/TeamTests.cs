@@ -1015,6 +1015,65 @@ public class TeamTests
     }
 
     [Fact]
+    public async Task A_lead_that_has_read_of_a_question_isnt_told_of_it_again()
+    {
+        await Make("review");
+        runner.TellLeadAfter = TimeSpan.FromMilliseconds(1500);   // long enough to read of it first, however slow the computer
+        var answer = new TaskCompletionSource();
+        host.Answer = async (name, _) =>
+        {
+            if (!name.Contains("Codex")) return "noted";
+            await Task.Delay(150);
+            control.SetStatus(host.Started.Single().Id, SessionControl.Asking);
+            await answer.Task;
+            control.SetStatus(host.Started.Single().Id, SessionControl.Working);
+            await Task.Delay(100);
+            return $"{name}: fine";
+        };
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var read = "";
+        for (var i = 0; i < 400 && !read.Contains("waiting for the person"); i++) { await Task.Delay(25); read = runner.Status("lead"); }
+        Assert.Contains("waiting for the person", read);
+        runner.Status("lead");   // and once more, the question surely being known by now
+        // The lead has it, and is putting it to the person: a notice typed into its session now would land in that.
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain(host.Typed, t => t.Id == "lead" && t.Text.Contains("waiting for the person"));
+
+        answer.SetResult();
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_lead_asking_the_person_something_gets_no_notice_typed_into_that()
+    {
+        await Make("review");
+        var answer = new TaskCompletionSource();
+        host.Answer = async (name, _) =>
+        {
+            if (!name.Contains("Codex")) return "noted";
+            await Task.Delay(150);
+            control.SetStatus(host.Started.Single().Id, SessionControl.Asking);
+            await answer.Task;
+            control.SetStatus(host.Started.Single().Id, SessionControl.Working);
+            await Task.Delay(100);
+            return $"{name}: fine";
+        };
+
+        control.SetStatus("lead", SessionControl.Asking);   // a question of its own is open, with choices
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        await Task.Delay(TimeSpan.FromSeconds(2));   // many times the wait before a notice
+        Assert.DoesNotContain(host.Typed, t => t.Id == "lead" && t.Text.Contains("waiting for the person"));
+
+        control.SetStatus("lead", SessionControl.Done);   // answered: now it's told
+        for (var i = 0; i < 400 && !host.Typed.Any(t => t.Id == "lead" && t.Text.Contains("waiting for the person")); i++) await Task.Delay(25);
+        Assert.Contains(host.Typed, t => t.Id == "lead" && t.Text.Contains("waiting for the person"));
+
+        answer.SetResult();
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
     public async Task A_lead_waiting_in_team_wait_hears_of_a_permission_prompt_at_once()
     {
         await Make("review");

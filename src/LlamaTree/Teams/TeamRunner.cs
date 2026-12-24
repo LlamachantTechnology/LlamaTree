@@ -153,12 +153,22 @@ internal sealed class TeamRunner
     // ---------------------------------------------------------------- the lead's tools
 
     /// <summary>What the lead reads: where the workflow stands, with what has come in since it last looked.</summary>
-    private string Told(string lead, bool everything = false) => store.Update(lead, t =>
+    private string Told(string lead, bool everything = false)
     {
-        var text = everything ? TeamPrompts.Status(t) : TeamPrompts.Where(t);
-        t.Shown = t.Count;
-        return text;
-    }) ?? throw NoTeam();
+        List<string> atQuestion = [];
+        var told = store.Update(lead, t =>
+        {
+            var text = everything ? TeamPrompts.Status(t) : TeamPrompts.Where(t);
+            t.Shown = t.Count;
+            atQuestion = t.Collaborators.Where(m => m.State is TeamMember.Asking or TeamMember.Blocked).Select(m => m.Id).ToList();
+            return text;
+        }) ?? throw NoTeam();
+        // What it reads here says which collaborators are at a question: it has then been told of those.
+        lock (gate)
+            foreach (var id in atQuestion)
+                if (askingNow.TryGetValue(lead + "/" + id, out var at)) askingRead.Add(at);
+        return told;
+    }
 
     /// <summary>team_status: the team, its steps, the place it has reached and what each has done.</summary>
     public string Status(string lead)
@@ -673,6 +683,10 @@ internal sealed class TeamRunner
     /// <summary>The questions whose lead has been told that their collaborator needs the person (once each): a hand-off and which of its questions.</summary>
     private readonly HashSet<string> askingTold = [];
 
+    /// <summary>The question each collaborator is at now, by lead and member, and those its lead has read of (team_wait, team_status).</summary>
+    private readonly Dictionary<string, string> askingNow = [];
+    private readonly HashSet<string> askingRead = [];
+
     /// <summary>What a lead waiting in team_wait is woken by when one of its collaborators comes to a question.</summary>
     private readonly Dictionary<string, TaskCompletionSource> asked = [];
 
@@ -691,25 +705,33 @@ internal sealed class TeamRunner
     /// </summary>
     private async Task TellAskingAsync(string lead, string memberId, string marker, string question)
     {
+        var key = marker + "#" + question;
+        lock (gate) askingNow[lead + "/" + memberId] = key;
         WakeLead(lead);
         if (TellLeadAfter <= TimeSpan.Zero) return;
-        lock (gate) if (!askingTold.Add(marker + "#" + question)) return;
+        lock (gate) if (!askingTold.Add(key)) return;
         try
         {
-            // Not if it answers meanwhile, or the lead is waiting (team_wait says so) or no longer has the step.
+            // Not if it answers meanwhile, or the lead is waiting (team_wait says so) or no longer has the step. Nor once
+            // the lead has read of this question: it's then putting it to the person, and a notice typed into its
+            // session would land in whatever it has open for their answer.
             for (var look = 0; look < 6; look++)
             {
                 await Task.Delay(TellLeadAfter);
                 if (!store.Read(lead, t => t.Member(memberId) is { } m && m.Handoff == marker && m.State is TeamMember.Asking or TeamMember.Blocked)) return;
-                lock (gate) if (waiting.ContainsKey(lead) || !running.ContainsKey(lead)) return;
-                if (control.StatusOf(lead) != SessionControl.Working) break;
+                lock (gate) if (waiting.ContainsKey(lead) || !running.ContainsKey(lead) || askingRead.Contains(key)) return;
+                var state = control.StatusOf(lead);
+                // Asking the person something itself: nothing is typed into that. Looked at again, however long it takes.
+                if (state == SessionControl.Asking) { look--; continue; }
+                if (state != SessionControl.Working) break;
             }
+            lock (gate) if (askingRead.Contains(key)) return;
             var name = store.Read(lead, t => t.Member(memberId)?.Name) ?? "A collaborator";
             if (store.Read(lead, t => t.Member(memberId)?.State == TeamMember.Blocked))
                 control.Tell(lead, $"[LlamaTree] {name}, in your team, has handed in a question for the person, and its part stays open until it's answered. " +
                                    "Call team_wait to read it, ask the person, then give their answer with team_reply.");
             else control.Tell(lead, $"[LlamaTree] {name}, in your team, is waiting for the person at a question in its own session, so the team's step can't finish until it's answered. " +
-                               $"Call team_wait to see the answers already in, and tell the person what {name} needs.");
+                               $"Read what it asks (get_session), put it to the person here, and answer as they say (answer_prompt). team_wait shows the answers already in.");
         }
         catch (Exception ex) when (ex is ControlException or InvalidOperationException) { }
     }

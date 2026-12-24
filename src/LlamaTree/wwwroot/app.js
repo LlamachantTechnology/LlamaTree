@@ -339,7 +339,7 @@ const relay = { paused: false, rules: [], waiting: [], unread: {}, logVersion: 0
  * a session id, 'project:<id>' or '*', decision }), the requests to start a session waiting for your answer, and the
  * state of each session last told to the host.
  */
-const control = { rules: [], pending: [], logVersion: 0, asking: null, told: {} };
+const control = { rules: [], pending: [], logVersion: 0, asking: null, told: {}, screens: {} };
 
 /** The saved views; a single view kept before there could be several becomes the first. */
 function loadViews() {
@@ -15057,9 +15057,24 @@ function setControlRule(ability, scope, decision) {
 /** Tells the host each session's state when it changes, for wait_for_session and the rest. */
 function syncControlStatus(s) {
   const st = statusClass(s);
-  if (control.told[s.id] === st) return;
+  // While it asks, what its screen shows goes too: the session that started it can then say what is asked, and answer
+  // for the person, without them opening this one. Sent again when the screen changes (a choice moved, another question).
+  const screen = st === 'asking' ? screenText(s) : '';
+  if (control.told[s.id] === st && (control.screens[s.id] ?? '') === screen) return;
   control.told[s.id] = st;
-  post({ type: 'control.status', id: s.id, status: st });
+  control.screens[s.id] = screen;
+  post({ type: 'control.status', id: s.id, status: st, ...(screen && { screen }) });
+}
+
+/** What a session's screen shows now, as plain text: the lines with something on them, at most the last 4,000 characters. */
+function screenText(s) {
+  const b = s.term?.buffer?.active;
+  if (!b) return '';
+  const lines = [];
+  for (let y = b.baseY; y < b.baseY + s.term.rows; y++) lines.push((b.getLine(y)?.translateToString(true) ?? '').replace(/\s+$/, ''));
+  while (lines.length && !lines[lines.length - 1]) lines.pop();
+  while (lines.length && !lines[0]) lines.shift();
+  return lines.join('\n').slice(-4000);
 }
 setInterval(() => { for (const s of state.sessions) syncControlStatus(s); }, 1000);
 
