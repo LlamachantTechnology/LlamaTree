@@ -674,9 +674,10 @@ internal sealed partial class AppHost
             var conv = (running && pids != null ? agent.ReadConversation(s, pids) : null) ?? agent.ReadSavedConversation(s);
             if (conv?.Turns.LastOrDefault() is not { } turn) return null;
             var said = turn.Items.Where(i => i.Kind == "text").Select(i => i.Text).ToList();
-            var last = turn.Items.LastOrDefault();
+            var last = turn.Items.LastOrDefault() is { Kind: "tool" } tool ? tool : null;
             return new SessionReport(turn.Prompt, said.Count > 0 ? string.Join("\n\n", said) : null,
-                last?.Kind == "tool" ? $"{last.Tool}: {last.Text}" : null);
+                last != null ? $"{last.Tool}: {last.Text}" : null, last?.Full,
+                last != null ? SessionControl.PromptId(turn.Index, turn.Items.Count - 1, last.Tool, last.Full ?? last.Text) : null);
         }
     }
 
@@ -1696,7 +1697,7 @@ internal sealed partial class AppHost
             case "control.state":
                 return ControlState();
             case "control.status":
-                Driving.SetStatus(Str(msg, "id"), Str(msg, "status"));
+                Driving.SetStatus(Str(msg, "id"), Str(msg, "status"), OptStr(msg, "screen"));
                 return null;
             case "git.foreground":
             {

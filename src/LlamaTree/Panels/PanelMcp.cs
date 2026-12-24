@@ -216,8 +216,9 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             {
                 var approve = args.TryGetProperty("approve", out var a) && a.ValueKind is JsonValueKind.True or JsonValueKind.False
                     ? a.GetBoolean() : throw new Relay.ControlException("Say whether to approve (approve: true or false).");
-                c.Answer(session, Target(), approve);
-                return (approve ? "Approved" : "Declined") + ". Call wait_for_session to wait for it to carry on.";
+                var keys = Arg("keys");
+                c.Answer(session, Target(), approve, Arg("prompt"), keys);
+                return (keys != null ? "Pressed" : approve ? "Approved" : "Declined") + ". Call wait_for_session to wait for it to carry on.";
             }
             case "interrupt_session":
                 c.Interrupt(session, Target());
@@ -274,7 +275,9 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             case "team_read":
                 return t.Read(session, Arg("file"), args.TryGetProperty("from", out var start) && start.ValueKind == JsonValueKind.Number ? (int)Math.Clamp(start.GetDouble(), 0, int.MaxValue) : 0);
             case "team_answer":
-                return t.Answer(session, Arg("handoff"), Arg("answer"), Arg("verdict"));
+                return t.Answer(session, Arg("handoff"), Arg("answer"), Arg("verdict"), Arg("question"));
+            case "team_reply":
+                return t.Reply(session, Arg("member"), Arg("answer"));
             case "workflow_design":
             {
                 if (design == null) throw new Relay.ControlException("Workflows can't be designed here.");
@@ -656,9 +659,22 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
               "properties": {
                 "handoff": { "type": "string", "description": "The hand-off's id, from its first line." },
                 "answer": { "type": "string", "description": "Your reply in full, as the hand-off asked for it, written to stand on its own." },
-                "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "Only when the hand-off asks for a verdict: clean when nothing needs fixing." }
+                "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "Only when the hand-off asks for a verdict: clean when nothing needs fixing." },
+                "question": { "type": "string", "description": "In place of answer, when you can't finish without a decision that is the person's: what you need decided, and what you did meanwhile. Your part stays open and the answer comes back to you as a new hand-off." }
               },
-              "required": ["handoff", "answer"]
+              "required": ["handoff"]
+            }
+          },
+          {
+            "name": "team_reply",
+            "description": "For the lead of a LlamaTree workflow: gives a collaborator the person's answer to the question it handed in (team_wait and team_status show it). Ask the person first; don't answer for them. The collaborator then carries on with its part. Then call team_wait.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "member": { "type": "string", "description": "The collaborator whose question this answers; leave it out when only one has asked." },
+                "answer": { "type": "string", "description": "The person's answer, in their words." }
+              },
+              "required": ["answer"]
             }
           },
           {
@@ -782,12 +798,14 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
           },
           {
             "name": "answer_prompt",
-            "description": "Answers the permission prompt a session this session started is waiting on (get_session says what it's about): approve picks its first choice (yes, this once), decline presses Esc. Approve only what you'd do yourself; when unsure, leave it for the person and tell them. The person may not allow this session to answer.",
+            "description": "Answers the permission prompt a session this session started is waiting on (get_session says what it's about): approve picks its first choice (yes, this once), decline presses Esc. The decision is the person's: ask them first, here, unless they've told you which requests you may answer yourself. For a question that isn't a tool's permission prompt (one a session asks as it starts, such as trusting the folder, or one with choices), get_session shows its screen: ask the person, then give keys. The person may not allow this session to answer.",
             "inputSchema": {
               "type": "object",
               "properties": {
                 "session": { "type": "string", "description": "Its name or id." },
-                "approve": { "type": "boolean", "description": "true to approve, false to decline." }
+                "approve": { "type": "boolean", "description": "true to approve, false to decline." },
+                "prompt": { "type": "string", "description": "The id get_session gave for the prompt this answers. Needed whenever get_session gives one: if the session has come to another prompt since, nothing is answered." },
+                "keys": { "type": "string", "description": "Only for a question that isn't a tool's permission prompt: the keys that pick the person's answer on the screen get_session showed, in order, separated by spaces (enter, esc, up, down, left, right, tab, space, or one digit or letter; at most 6), with that screen's id as prompt." }
               },
               "required": ["session", "approve"]
             }

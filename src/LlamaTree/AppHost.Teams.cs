@@ -222,6 +222,7 @@ internal sealed partial class AppHost
                 {
                     TeamMember.Working => ("Working", "info"),
                     TeamMember.Asking => ("Needs your answer", "warning"),
+                    TeamMember.Blocked => ("Has a question", "warning"),
                     TeamMember.Done => ("Done", "success"),
                     TeamMember.Failed => ("Failed", "danger"),
                     _ => (m.Session == null ? "Not started" : "Ready", "neutral"),
@@ -230,6 +231,7 @@ internal sealed partial class AppHost
                 : m.State switch
                 {
                     TeamMember.Failed => $"Unfinished: {m.Doing ?? "its step"}. {m.Error}",
+                    TeamMember.Blocked => $"{m.Doing}: it has a question for you, which its lead asks you in the lead's session.",
                     TeamMember.Asking => $"{m.Doing}: it's waiting for your answer in its own session (a permission prompt, or a question as it starts, such as trusting the folder).",
                     TeamMember.Ready when m.Doing == null || !mine => "Starts when its turn comes, in a session of its own.",
                     TeamMember.Ready => $"{m.Doing}: waiting its turn.",
@@ -254,7 +256,7 @@ internal sealed partial class AppHost
             items.Add(item);
         }
         var failed = t.Members.Count(m => m.State == TeamMember.Failed);
-        var busy = t.Members.Count(m => m.State is TeamMember.Working or TeamMember.Asking);
+        var busy = t.Members.Count(m => m.State is TeamMember.Working or TeamMember.Asking or TeamMember.Blocked);
         return new JsonObject
         {
             ["id"] = TeamPanelId,

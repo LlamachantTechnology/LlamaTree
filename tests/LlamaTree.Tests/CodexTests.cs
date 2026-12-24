@@ -290,6 +290,10 @@ public sealed class CodexConversationTests : IDisposable
             [("text", "I'll look at the login code first.", (string?)null), ("tool", "git status --short", "exec"),
              ("tool", "src/Login.cs", "apply_patch"), ("tool", @"C:\src\Auth.cs", "exec"), ("tool", "dotnet test", "shell"), ("text", "Fixed: the token was never refreshed.", null)],
             c.Turns[0].Items.Select(i => (i.Kind, i.Text, i.Tool)));
+        // A tool call's input is kept whole beside its telling part, for whoever answers its permission prompt.
+        Assert.Equal("text(await tools.exec_command({cmd:\"git status --short\",\"max_output_tokens\":2000}))", c.Turns[0].Items[1].Full);
+        Assert.Equal("{\"command\":[\"dotnet\",\"test\"]}", c.Turns[0].Items[4].Full);
+        Assert.Null(c.Turns[0].Items[0].Full);
         Assert.Equal(new DateTime(2026, 10, 29, 19, 30, 0, DateTimeKind.Utc), c.Turns[1].Time?.ToUniversalTime());
 
         // Only what Codex adds since is read next time, and the version tells the page something changed.
