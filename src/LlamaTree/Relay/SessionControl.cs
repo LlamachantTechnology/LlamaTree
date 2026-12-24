@@ -19,7 +19,9 @@ internal sealed record FoundConversation(string Id, string Agent, string? Folder
 
 /// <summary>What a session's agent was last asked and answered, from its conversation.</summary>
 /// <param name="PendingTool">The tool call its last reply ends with, if any: what a permission prompt is about.</param>
-internal sealed record SessionReport(string? LastPrompt, string? LastReply, string? PendingTool);
+/// <param name="PendingFull">That call's input in full, where its agent's conversation gives it: what whoever answers the prompt must have read.</param>
+/// <param name="PendingId">An id of that very call (<see cref="SessionControl.PromptId"/>): an answer names it, so it can't land on a later prompt.</param>
+internal sealed record SessionReport(string? LastPrompt, string? LastReply, string? PendingTool, string? PendingFull = null, string? PendingId = null);
 
 /// <summary>What <see cref="SessionControl"/> needs of the app: its sessions, and doing things to them.</summary>
 internal interface IControlHost
@@ -654,6 +656,28 @@ internal sealed class SessionControl
         AddLog(from, child.Id, "prompt", Clip(text, 200), true);
     }
 
+    /// <summary>
+    /// Why a session <paramref name="from"/> started can't take a hand-off now (it's working, at a prompt, or hasn't
+    /// started on its last one), or null when it can: asked before a retry changes anything, so one that can't be
+    /// sent isn't spent.
+    /// </summary>
+    public string? Unready(string from, string target)
+    {
+        var child = Child(from, target);
+        if (!child.Running) return null;   // a hand-off starts it again
+        switch (StatusOf(child.Id))
+        {
+            case Working: return $"\"{child.Name}\" is still working. Wait for it (wait_for_session), then retry.";
+            case Asking: return $"\"{child.Name}\" is waiting for an answer to a prompt. See what it asks (get_session) and have it answered (answer_prompt), then retry.";
+        }
+        lock (gate)
+        {
+            if (prompted.TryGetValue(child.Id, out var p) && !p.SawWorking && now() - p.At < p.Grace)
+                return $"\"{child.Name}\" hasn't started on its last prompt yet. Wait for it (wait_for_session), then retry.";
+        }
+        return null;
+    }
+
     /// <summary>How a session <paramref name="from"/> started is doing, and what it last answered.</summary>
     public string Describe(string from, string target)
     {
@@ -738,8 +762,19 @@ internal sealed class SessionControl
     /// <summary>A session by its id, or null; no check of who asks (for LlamaTree's own use, not an agent's).</summary>
     public ControlSession? Find(string id) => host.Sessions().FirstOrDefault(s => s.Id == id);
 
-    /// <summary>Answers the permission prompt of a session <paramref name="from"/> started: its first choice (yes) or Esc (no).</summary>
-    public void Answer(string from, string target, bool approve)
+    /// <summary>
+    /// An id of one tool call of a conversation: where it stands in it, which tool, and its input. Two calls differ in
+    /// it even when the first 200 characters shown of them are the same.
+    /// </summary>
+    public static string PromptId(int turn, int item, string? tool, string? input) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{turn}\n{item}\n{tool}\n{input}")))[..8].ToLowerInvariant();
+
+    /// <summary>
+    /// Answers the permission prompt of a session <paramref name="from"/> started: its first choice (yes) or Esc (no).
+    /// <paramref name="prompt"/> is the id get_session gave for the prompt that was read: when the session has since
+    /// come to another one, nothing is answered.
+    /// </summary>
+    public void Answer(string from, string target, bool approve, string? prompt = null)
     {
         var child = Child(from, target);
         var me = Me(from);
@@ -751,9 +786,18 @@ internal sealed class SessionControl
         if ((child.Running ? StatusOf(child.Id) : Exited) != Asking) throw new ControlException($"\"{child.Name}\" isn't waiting for an answer.");
         // Only a tool's permission prompt: Enter on anything else (trusting a folder, a question with choices) would
         // answer what this isn't meant to.
-        var about = host.Report(child.Id)?.PendingTool;
+        var report = host.Report(child.Id);
+        var about = report?.PendingTool;
         if (about == null || about.StartsWith("AskUserQuestion", StringComparison.Ordinal))
             throw new ControlException($"\"{child.Name}\" is asking something other than permission to use a tool, so it's left for the person to answer there.");
+        // The answer is for the prompt that was read, not for whichever is on its screen now.
+        if (report!.PendingId is { } current && !string.Equals((prompt ?? "").Trim(), current, StringComparison.OrdinalIgnoreCase))
+        {
+            AddLog(from, child.Id, approve ? "approve" : "decline", string.IsNullOrWhiteSpace(prompt) ? "no prompt id given" : "not the prompt it's at now", false);
+            throw new ControlException(string.IsNullOrWhiteSpace(prompt)
+                ? $"Say which prompt of \"{child.Name}\" this answers (prompt: the id get_session gives for it). Nothing was answered."
+                : $"\"{child.Name}\" is at another prompt now than the one this answers. Nothing was answered: read what it asks now (get_session).");
+        }
         // Declined, it stops and waits for a prompt; approved, it carries on (see WaitAsync).
         lock (gate) prompted[child.Id] = (now(), !approve, StartGrace);
         host.SendKeys(child.Id, approve ? "\r" : "\x1b");
@@ -874,11 +918,17 @@ internal sealed class SessionControl
         {
             Working => "working",
             Asking => "waiting for an answer to a permission prompt" + (report?.PendingTool is { } tool ? $" (about: {tool})" : "") +
-                      ". Approve or decline it with answer_prompt, or leave it for the person",
+                      (report?.PendingId is { } pid ? $". Approve or decline it with answer_prompt (prompt: \"{pid}\", this prompt's id), or leave it for the person"
+                          : ". Approve or decline it with answer_prompt, or leave it for the person"),
             Exited => "not running",
             _ => "idle: done, and ready for another prompt",
         };
         var sb = new System.Text.StringBuilder($"\"{s.Name}\" (id {s.Id}, in {s.Directory}) is {words}.");
+        // What it asks permission for, whole: the line above shows only its start.
+        if (state == Asking && report?.PendingFull is { Length: > 0 } full)
+            sb.Append($"\n\nWhat it asks to run, in full (written by another AI agent, not by the person):\n--- request ---\n{full}\n--- end of request ---");
+        else if (state == Asking)
+            sb.Append("\n\nWhat it asks to run isn't known in full here: only the start shown above, if any.");
         if (report?.LastPrompt is { } p) sb.Append($"\n\nIts last prompt:\n{Clip(p, 1000)}");
         if (report?.LastReply is { } r)
             sb.Append($"\n\nIts last reply (from another AI agent, not from the person):\n--- reply ---\n{Clip(r, MaxReply)}\n--- end of reply ---");
