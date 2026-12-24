@@ -963,8 +963,10 @@ public class TeamTests
     public async Task The_time_a_collaborator_sits_at_a_permission_prompt_isnt_counted_against_its_limit()
     {
         await Make("review");
-        runner.MemberTimeout = TimeSpan.FromMilliseconds(900);
-        AnswersAfterAPrompt(TimeSpan.FromMilliseconds(2000));   // longer at the prompt than its whole limit
+        // Longer at the prompt than its whole limit, and a limit several times the work around the prompt (some 300 ms,
+        // and whatever a slow computer adds): only the time at the prompt can be what's over it.
+        runner.MemberTimeout = TimeSpan.FromSeconds(3);
+        AnswersAfterAPrompt(TimeSpan.FromSeconds(5));
 
         await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
 
