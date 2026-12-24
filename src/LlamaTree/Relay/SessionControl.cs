@@ -125,6 +125,15 @@ internal sealed class SessionControl
     private readonly Func<DateTime> now;
     private readonly Lock gate = new();
     private readonly Dictionary<string, string> status = [];
+
+    /// <summary>What the screen of each session that is asking shows, as the page read it (plain text).</summary>
+    private readonly Dictionary<string, string> screens = [];
+
+    /// <summary>The most of a screen that is kept and shown, in characters: its end, where a question is.</summary>
+    public const int MaxScreen = 4000;
+
+    /// <summary>The most keys one answer presses on a question's screen.</summary>
+    public const int MaxKeys = 6;
     /// <summary>A session's last prompt (or start): when, whether it has been seen working since, and how long it may take to.</summary>
     private readonly Dictionary<string, (DateTime At, bool SawWorking, TimeSpan Grace)> prompted = [];
 
@@ -167,11 +176,14 @@ internal sealed class SessionControl
     // ---------------------------------------------------------------- state from the page
 
     /// <summary>The session's state as the page shows it (working, asking, running, attention, exited).</summary>
-    public void SetStatus(string id, string state)
+    public void SetStatus(string id, string state, string? screen = null)
     {
         TaskCompletionSource? tcs;
         lock (gate)
         {
+            // What it shows while it asks, for the session that started it to read (see Summary): kept only as long as it asks.
+            if (state == Asking && !string.IsNullOrWhiteSpace(screen)) screens[id] = screen.Length <= MaxScreen ? screen : screen[^MaxScreen..];
+            else if (state != Asking) screens.Remove(id);
             if (state != Exited) restarting.Remove(id);   // the page says so only once its process is running
             if (status.TryGetValue(id, out var was) && was == state) return;
             status[id] = state;
@@ -774,7 +786,38 @@ internal sealed class SessionControl
     /// <paramref name="prompt"/> is the id get_session gave for the prompt that was read: when the session has since
     /// come to another one, nothing is answered.
     /// </summary>
-    public void Answer(string from, string target, bool approve, string? prompt = null)
+    public void Answer(string from, string target, bool approve, string? prompt = null) => Answer(from, target, approve, prompt, null);
+
+    /// <summary>An id of what a screen shows: an answer chosen for one screen isn't pressed on another.</summary>
+    public static string ScreenId(string screen) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+            string.Join('\n', screen.Split('\n').Select(l => l.TrimEnd()))))).Substring(0, 8).ToLowerInvariant();
+
+    /// <summary>The keys an answer may press on a question's screen, by the names a caller gives them.</summary>
+    private static readonly Dictionary<string, string> KeyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["enter"] = "\r", ["esc"] = "\x1b", ["up"] = "\x1b[A", ["down"] = "\x1b[B", ["right"] = "\x1b[C", ["left"] = "\x1b[D", ["tab"] = "\t", ["space"] = " ",
+    };
+
+    /// <summary>
+    /// The keys named in <paramref name="keys"/> ("down enter", "2", "y"), as what is typed: a few named keys, digits
+    /// and letters, nothing else, so an answer can pick a choice but can't type a command.
+    /// </summary>
+    internal static string KeysOf(string keys)
+    {
+        var names = keys.Split([' ', ',', '+'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (names.Length is 0 or > MaxKeys) throw new ControlException($"Give one to {MaxKeys} keys (keys: for example \"enter\", or \"down enter\").");
+        return string.Concat(names.Select(n => KeyNames.TryGetValue(n, out var k) ? k
+            : n.Length == 1 && char.IsAsciiLetterOrDigit(n[0]) ? n
+            : throw new ControlException($"\"{n}\" isn't a key this can press: enter, esc, up, down, left, right, tab, space, or one digit or letter.")));
+    }
+
+    /// <summary>
+    /// As <see cref="Answer(string, string, bool, string?)"/>; with <paramref name="keys"/>, it answers a question that
+    /// isn't a tool's permission prompt (one the agent asks as it starts, such as trusting the folder, or one with
+    /// choices) by pressing those keys, and only on the screen <paramref name="prompt"/> names.
+    /// </summary>
+    public void Answer(string from, string target, bool approve, string? prompt, string? keys)
     {
         var child = Child(from, target);
         var me = Me(from);
@@ -789,7 +832,30 @@ internal sealed class SessionControl
         var report = host.Report(child.Id);
         var about = report?.PendingTool;
         if (about == null || about.StartsWith("AskUserQuestion", StringComparison.Ordinal))
-            throw new ControlException($"\"{child.Name}\" is asking something other than permission to use a tool, so it's left for the person to answer there.");
+        {
+            // Not a tool's prompt: Enter may be the wrong key (it can mean "no, exit"), so the keys are named, for the
+            // screen that was read.
+            string? shown;
+            lock (gate) shown = screens.GetValueOrDefault(child.Id);
+            if (shown == null)
+                throw new ControlException($"\"{child.Name}\" is asking something other than permission to use a tool, and what its screen shows isn't known here, so it's left for the person to answer there.");
+            if (string.IsNullOrWhiteSpace(keys))
+                throw new ControlException($"\"{child.Name}\" is asking something other than permission to use a tool. Read its screen (get_session), ask the person, then give the keys that pick their answer (keys) with the screen's id (prompt). Nothing was answered.");
+            var typed = KeysOf(keys);
+            if (!string.Equals((prompt ?? "").Trim(), ScreenId(shown), StringComparison.OrdinalIgnoreCase))
+            {
+                AddLog(from, child.Id, "keys", string.IsNullOrWhiteSpace(prompt) ? "no screen id given" : "not the screen it shows now", false);
+                throw new ControlException(string.IsNullOrWhiteSpace(prompt)
+                    ? $"Say which screen of \"{child.Name}\" this answers (prompt: the id get_session gives for it). Nothing was answered."
+                    : $"\"{child.Name}\" shows something else now than what this answers. Nothing was answered: read it again (get_session).");
+            }
+            lock (gate) prompted[child.Id] = (now(), false, StartGrace);
+            host.SendKeys(child.Id, typed);
+            AddLog(from, child.Id, "keys", $"{keys.Trim()} on: {Clip(shown.Split('\n').FirstOrDefault(l => l.Trim().Length > 0)?.Trim() ?? "", 120)}", true);
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(keys))
+            throw new ControlException($"\"{child.Name}\" is at a tool's permission prompt: answer it with approve (true or false), not with keys. Nothing was answered.");
         // The answer is for the prompt that was read, not for whichever is on its screen now.
         if (report!.PendingId is { } current && !string.Equals((prompt ?? "").Trim(), current, StringComparison.OrdinalIgnoreCase))
         {
@@ -810,6 +876,7 @@ internal sealed class SessionControl
         lock (gate)
         {
             status.Remove(id);
+            screens.Remove(id);
             prompted.Remove(id);
             restarting.Remove(id);
             statusChanged.Remove(id, out var tcs);
@@ -911,21 +978,37 @@ internal sealed class SessionControl
         }
     }
 
+    /// <summary>
+    /// Whose decision a permission prompt is: the person's, asked where they are, unless they've said what may be
+    /// answered without asking. A session that approves by itself leaves them finding out afterwards.
+    /// </summary>
+    internal const string WhoseAnswer =
+        "The decision is the person's: tell them, here, what it asks to do and why, and answer as they say. Answer it yourself only where they've told you which requests you may";
+
     private string Summary(ControlSession s, string state)
     {
         var report = host.Report(s.Id);
+        // A question that isn't a tool's permission prompt (asked as it starts, or one with choices): its screen says what.
+        string? shown = null;
+        if (state == Asking && (report?.PendingTool == null || report.PendingTool.StartsWith("AskUserQuestion", StringComparison.Ordinal)))
+            lock (gate) shown = screens.GetValueOrDefault(s.Id);
         var words = state switch
         {
             Working => "working",
+            Asking when shown != null => "waiting for an answer to a question on its screen, which isn't a tool's permission prompt (one it asks as it starts, such as whether to trust the folder, or one with choices). " +
+                      "The answer is the person's: show them what is asked and its choices, here, and ask which they want. " +
+                      $"Then press the keys that pick it with answer_prompt (prompt: \"{ScreenId(shown)}\", this screen's id; keys: for example \"enter\", \"down enter\" or \"2\"; approve: true)",
             Asking => "waiting for an answer to a permission prompt" + (report?.PendingTool is { } tool ? $" (about: {tool})" : "") +
-                      (report?.PendingId is { } pid ? $". Approve or decline it with answer_prompt (prompt: \"{pid}\", this prompt's id), or leave it for the person"
-                          : ". Approve or decline it with answer_prompt, or leave it for the person"),
+                      (report?.PendingId is { } pid ? $". Approve or decline it with answer_prompt (prompt: \"{pid}\", this prompt's id)"
+                          : ". Approve or decline it with answer_prompt") + ". " + WhoseAnswer,
             Exited => "not running",
             _ => "idle: done, and ready for another prompt",
         };
         var sb = new System.Text.StringBuilder($"\"{s.Name}\" (id {s.Id}, in {s.Directory}) is {words}.");
         // What it asks permission for, whole: the line above shows only its start.
-        if (state == Asking && report?.PendingFull is { Length: > 0 } full)
+        if (shown != null)
+            sb.Append($"\n\nWhat its screen shows (drawn by another AI agent's program, not written by the person):\n--- screen ---\n{shown}\n--- end of screen ---");
+        else if (state == Asking && report?.PendingFull is { Length: > 0 } full)
             sb.Append($"\n\nWhat it asks to run, in full (written by another AI agent, not by the person):\n--- request ---\n{full}\n--- end of request ---");
         else if (state == Asking)
             sb.Append("\n\nWhat it asks to run isn't known in full here: only the start shown above, if any.");

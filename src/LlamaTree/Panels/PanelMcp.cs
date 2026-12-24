@@ -216,8 +216,9 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             {
                 var approve = args.TryGetProperty("approve", out var a) && a.ValueKind is JsonValueKind.True or JsonValueKind.False
                     ? a.GetBoolean() : throw new Relay.ControlException("Say whether to approve (approve: true or false).");
-                c.Answer(session, Target(), approve, Arg("prompt"));
-                return (approve ? "Approved" : "Declined") + ". Call wait_for_session to wait for it to carry on.";
+                var keys = Arg("keys");
+                c.Answer(session, Target(), approve, Arg("prompt"), keys);
+                return (keys != null ? "Pressed" : approve ? "Approved" : "Declined") + ". Call wait_for_session to wait for it to carry on.";
             }
             case "interrupt_session":
                 c.Interrupt(session, Target());
@@ -784,13 +785,14 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
           },
           {
             "name": "answer_prompt",
-            "description": "Answers the permission prompt a session this session started is waiting on (get_session says what it's about): approve picks its first choice (yes, this once), decline presses Esc. Approve only what you'd do yourself; when unsure, leave it for the person and tell them. The person may not allow this session to answer.",
+            "description": "Answers the permission prompt a session this session started is waiting on (get_session says what it's about): approve picks its first choice (yes, this once), decline presses Esc. The decision is the person's: ask them first, here, unless they've told you which requests you may answer yourself. For a question that isn't a tool's permission prompt (one a session asks as it starts, such as trusting the folder, or one with choices), get_session shows its screen: ask the person, then give keys. The person may not allow this session to answer.",
             "inputSchema": {
               "type": "object",
               "properties": {
                 "session": { "type": "string", "description": "Its name or id." },
                 "approve": { "type": "boolean", "description": "true to approve, false to decline." },
-                "prompt": { "type": "string", "description": "The id get_session gave for the prompt this answers. Needed whenever get_session gives one: if the session has come to another prompt since, nothing is answered." }
+                "prompt": { "type": "string", "description": "The id get_session gave for the prompt this answers. Needed whenever get_session gives one: if the session has come to another prompt since, nothing is answered." },
+                "keys": { "type": "string", "description": "Only for a question that isn't a tool's permission prompt: the keys that pick the person's answer on the screen get_session showed, in order, separated by spaces (enter, esc, up, down, left, right, tab, space, or one digit or letter; at most 6), with that screen's id as prompt." }
               },
               "required": ["session", "approve"]
             }
