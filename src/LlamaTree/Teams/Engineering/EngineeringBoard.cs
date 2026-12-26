@@ -55,7 +55,7 @@ internal static class EngineeringBoard
     private static string Worker(EngineeringRun run, EngineeringTask t) =>
         run.Attempt(t.CurrentAttemptId) is not { } a ? ""
         : a.WorkerId == EngineeringScheduler.Host ? "LlamaTree"
-        : run.Role(a.RoleId)?.Title ?? a.RoleId;
+        : run.Role(a.RoleId ?? "")?.Title ?? a.RoleId ?? "";
 
     /// <summary>The run for the window: all of it, with what the person can do about each task.</summary>
     public static JsonObject Page(EngineeringRun run)
@@ -87,7 +87,9 @@ internal static class EngineeringBoard
                 ["checks"] = run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, ["outcome"] = e.Outcome, ["note"] = e.Note, ["tests"] = e.Tests,
                 ["candidate"] = e.CandidateCommit, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"),
             })]),
-            ["candidate"] = run.Tasks.FirstOrDefault(t => t.Kind == TaskKind.Integration)?.OutputCommit,
+            ["candidate"] = run.CandidateTask()?.OutputCommit,
+            ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
+            ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds,
         };
     }
 
@@ -102,7 +104,7 @@ internal static class EngineeringBoard
         details.Append("\n\n**The checks LlamaTree runs**\n\n" + (run.Checks.Sum(c => c.Steps.Count) == 0 ? "None." : string.Join("\n", run.Checks.SelectMany(c => c.Steps).Select(s => $"- `{Line(s)}`"))));
         foreach (var q in run.Questions.Where(q => q.Status == EngineeringQuestion.Open))
             details.Append($"\n\n**Asked of you** ({run.TaskOf(run.Attempt(q.AttemptId)?.TaskId)?.Title})\n\n{Clip(q.Text, 2000)}");
-        if (status == RunStatus.Verified && run.Tasks.FirstOrDefault(t => t.Kind == TaskKind.Integration)?.OutputCommit is { } commit)
+        if (status == RunStatus.Verified && run.CandidateTask()?.OutputCommit is { } commit)
             details.Append($"\n\n**The result**\n\nCommit `{commit}`, kept in this repository and on no branch of yours. To take it: `git merge {commit[..Math.Min(12, commit.Length)]}`.");
 
         var first = new JsonObject
@@ -130,7 +132,7 @@ internal static class EngineeringBoard
                 WorkStatus.Cancelled => ("Stopped", "neutral"),
                 _ => ("Waiting", "neutral"),
             };
-            var kind = t.Kind switch { TaskKind.Integration => "Combine", TaskKind.Verification => "Checks", TaskKind.Review => "Review", _ => "Task" };
+            var kind = t.Kind switch { TaskKind.Integration => "Combine", TaskKind.Verification => "Checks", TaskKind.Review => "Review", TaskKind.Fix => "Mend", _ => "Task" };
             var item = new JsonObject
             {
                 ["key"] = kind,

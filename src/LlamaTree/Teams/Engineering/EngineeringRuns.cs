@@ -50,6 +50,32 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         return problems;
     }
 
+    // ---------------------------------------------------------------- time
+
+    /// <summary>How often the runs' clocks are looked at.</summary>
+    public static readonly TimeSpan TickEvery = TimeSpan.FromSeconds(30);
+
+    private System.Threading.Timer? clock;
+
+    /// <summary>Starts looking at the runs' clocks, so a worker past its time is stopped and its task held for the person. Call once.</summary>
+    public void KeepTime() => clock ??= new System.Threading.Timer(_ => _ = TickAsync(), null, TickEvery, TickEvery);
+
+    /// <summary>
+    /// Tells each run under way whose worker is past its time that it is (see <see cref="Tick"/>). A run with nobody past
+    /// their time is left alone: nothing is saved for it.
+    /// </summary>
+    public async Task TickAsync(DateTime? now = null)
+    {
+        var at = now ?? DateTime.UtcNow;
+        foreach (var c in runs.Values.ToList())
+        {
+            var run = c.Run;
+            if (run.Phase == RunPhase.Cancelled || !run.Attempts.Any(a => AttemptStatus.Active(a.Status) && !a.Overdue && a.Deadline is { } due && due <= at)) continue;
+            try { await c.SendAsync(new Tick()); }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { /* the app is closing */ }
+        }
+    }
+
     private EngineeringCoordinator Add(EngineeringRun run)
     {
         var coordinator = new EngineeringCoordinator(run, new EngineeringScheduler(), save: Store.SaveAsync);

@@ -49,6 +49,7 @@ internal sealed partial class AppHost
             Post(EngineeringMessage(runs));
         });
         foreach (var lead in runs.All.Select(r => r.LeadSessionId).Distinct().ToList()) ShowRunPanel(runs, lead);
+        runs.KeepTime();
         return runs;
     }
 
@@ -126,6 +127,8 @@ internal sealed partial class AppHost
             "accept" => words.Length is > 0 and <= EngineeringBoard.MaxReason ? new AcceptException(Str(msg, "task"), words)
                 : throw new ArgumentException($"Say why it's accepted as it is (up to {EngineeringBoard.MaxReason} characters): the reason is kept with the run."),
             "retry" => new Retry(Str(msg, "task")),
+            "fix" => words.Length <= EngineeringBoard.MaxReason ? new RequestFix(words.Length > 0 ? words : null)
+                : throw new ArgumentException($"What you add for whoever mends it can be up to {EngineeringBoard.MaxReason} characters."),
             "release" => new Release(Str(msg, "task")),
             "pause" => new Pause(),
             "resume" => new Resume(),

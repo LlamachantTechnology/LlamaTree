@@ -41,6 +41,11 @@ internal static class TaskKind
     public const string Review = "review";
     /// <summary>The app combines the pieces into one candidate; the app runs the approved checks on it. No agent does these.</summary>
     public const string Integration = "integration", Verification = "verification";
+    /// <summary>
+    /// An agent mends the candidate after its checks failed or a reviewer found something: in a worktree of its own, from
+    /// the candidate exactly. What it hands in is the next candidate, checked and reviewed afresh. Added by the app, never by a plan.
+    /// </summary>
+    public const string Fix = "fix";
 
     public static bool ByHost(string kind) => kind is Integration or Verification;
 }
@@ -75,6 +80,8 @@ internal sealed class EngineeringLimits
     public int LaunchMinutes { get; set; } = 10;
     /// <summary>Times a task that failed for a passing reason is given out again by itself.</summary>
     public int Retries { get; set; } = 1;
+    /// <summary>Times the app has the candidate mended by itself after failed checks or a reviewer's findings, before it's left to the person.</summary>
+    public int FixRounds { get; set; } = 2;
 }
 
 /// <summary>A part someone can take in the run, which the person chose: who writes, who reviews.</summary>
@@ -305,6 +312,8 @@ internal sealed class EngineeringRun
     public int PlanRevision { get; set; }
     /// <summary>Goes up with every change, so whoever watches can tell what it has seen.</summary>
     public int Version { get; set; }
+    /// <summary>How many times the candidate has been sent back to be mended.</summary>
+    public int FixRound { get; set; }
     public string Phase { get; set; } = RunPhase.Planning;
     /// <summary>Whether ready tasks are handed out by themselves; otherwise workers claim them.</summary>
     public bool AutoAssign { get; set; } = true;
@@ -327,6 +336,9 @@ internal sealed class EngineeringRun
     public EngineeringWorker? Worker(string? id) => Workers.FirstOrDefault(w => w.Id == id);
 
     /// <summary>The attempt a worker has under way, if any: it has at most one.</summary>
+    /// <summary>The task whose result is the candidate: what the checks are run on (the combined pieces, or the latest mending of them). Null before there's a plan.</summary>
+    public EngineeringTask? CandidateTask() => Tasks.FirstOrDefault(t => t.Kind == TaskKind.Verification) is { DependsOn.Count: 1 } checks ? TaskOf(checks.DependsOn[0]) : null;
+
     public EngineeringAttempt? ActiveOf(string workerId) => Attempts.FirstOrDefault(a => a.WorkerId == workerId && AttemptStatus.Active(a.Status));
 
     /// <summary>A copy to try a change on: the run itself is only replaced once the change is whole.</summary>

@@ -44,7 +44,7 @@ public class EngineeringDispatchTests
         public readonly EngineeringDispatch Dispatch;
         public readonly string Base;
 
-        public Fixture(IWorkspaces? workspaces = null)
+        public Fixture(IWorkspaces? workspaces = null, EngineeringLimits? limits = null)
         {
             Repo.Commit(("a.txt", "4\n"), ("b.txt", "4\n"),
                 ("rule.cmd", "@echo off\r\nset /p A=<a.txt\r\nset /p B=<b.txt\r\nset /a S=A+B\r\necho sum %S%\r\nif %S% GTR 10 exit /b 1\r\n"),
@@ -54,6 +54,7 @@ public class EngineeringDispatchTests
             var run = new EngineeringRun
             {
                 RunId = "run1", LeadSessionId = "lead", RepoIdentity = Repo.Root, BaseCommit = Base, Goal = "Raise a and b, keeping a + b at 10 or less.",
+                Limits = limits ?? new EngineeringLimits { FixRounds = 0 },   // nothing is sent back to be mended unless a test is about that
                 Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 2 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
                 Checks = [new CheckProfile
                 {
@@ -69,7 +70,7 @@ public class EngineeringDispatchTests
 
         public EngineeringRun Run => Coordinator.Run;
         public EngineeringTask Task(string key) => Run.Tasks.Single(t => t.Key == key);
-        public EngineeringTask Kind(string kind) => Run.Tasks.Single(t => t.Kind == kind);
+        public EngineeringTask Kind(string kind) => Run.Tasks.Last(t => t.Kind == kind);
         public EngineeringAttempt Attempt(EngineeringTask t) => Run.Attempt(Run.TaskOf(t.Id)!.CurrentAttemptId)!;
 
         public Task<EngineeringResult> PlanAsync(params (string Key, string Scope)[] tasks) => Coordinator.SendAsync(new SubmitPlan("p1", 0, new PlanProposal
@@ -194,6 +195,72 @@ public class EngineeringDispatchTests
         await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
         await f.UntilAsync(() => f.Kind(TaskKind.Review).Status == WorkStatus.Accepted, "the review to be recorded");
         Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(f.Run));   // a clean review doesn't outvote it
+    }
+
+    [Fact]
+    public async Task A_failed_check_is_mended_from_the_candidate_and_what_is_verified_is_the_mended_one()
+    {
+        await using var f = new Fixture(limits: new EngineeringLimits { FixRounds = 1 });
+        Assert.True((await f.PlanAsync(("a", "a.txt"), ("b", "b.txt"))).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 2, "both writers' sessions");
+        File.WriteAllText(Path.Combine(f.Attempt(f.Task("a")).Worktree!, "a.txt"), "6\n");
+        File.WriteAllText(Path.Combine(f.Attempt(f.Task("b")).Worktree!, "b.txt"), "6\n");
+        await f.HandInAsync(f.Task("a"));
+        await f.HandInAsync(f.Task("b"));
+        await f.UntilAsync(() => f.Sessions.Started.Count == 3 && f.Kind(TaskKind.Verification).Status == WorkStatus.Failed, "the checks to fail and the reviewer to start");
+        var first = f.Kind(TaskKind.Integration).OutputCommit!;
+        await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
+
+        // Someone who writes is started in a worktree holding the candidate exactly, and told what failed and what the checks are.
+        await f.UntilAsync(() => f.Sessions.Started.Count == 4, "a session to mend it");
+        var fix = f.Kind(TaskKind.Fix);
+        var mending = f.Attempt(fix);
+        Assert.Equal((first, "6", "6"), (mending.StartCommit, File.ReadAllText(Path.Combine(mending.Worktree!, "a.txt")).Trim(), File.ReadAllText(Path.Combine(mending.Worktree!, "b.txt")).Trim()));
+        var brief = f.Sessions.Started.Last().Brief;
+        Assert.Contains("mend the run's combined result", brief);
+        Assert.Contains("failed (exit code 1)", brief);
+        Assert.Contains("rule", brief);
+        Assert.Contains("You may change files anywhere in the repository.", brief);
+
+        File.WriteAllText(Path.Combine(mending.Worktree!, "a.txt"), "4\n");
+        await f.HandInAsync(fix);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 5 && f.Kind(TaskKind.Verification).Status == WorkStatus.Accepted, "the checks to pass on the mended candidate and its review to start");
+        await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
+        await f.UntilAsync(() => EngineeringScheduler.Status(f.Run) == RunStatus.Verified, "the run to be verified");
+
+        // What is verified is the mended candidate: built on the first, kept in the repository, and what the passing checks ran on.
+        var candidate = f.Run.CandidateTask()!.OutputCommit!;
+        Assert.NotEqual(first, candidate);
+        Assert.Equal(first, f.Repo.Git("rev-parse", candidate + "^").Trim());
+        Assert.Equal(("4", "6"), (f.Repo.Git("show", candidate + ":a.txt").Trim(), f.Repo.Git("show", candidate + ":b.txt").Trim()));
+        Assert.Equal([(first, CheckOutcome.Failed), (candidate, CheckOutcome.Passed)], f.Run.Evidence.Select(e => (e.CandidateCommit, e.Outcome)));
+        Assert.Equal("4", File.ReadAllText(Path.Combine(f.Repo.Root, "a.txt")).Trim());   // the person's own folder is as it was
+    }
+
+    [Fact]
+    public async Task A_worker_past_its_time_is_stopped_and_its_task_held_for_the_person()
+    {
+        await using var f = new Fixture(limits: new EngineeringLimits { TaskMinutes = 0, FixRounds = 0 });
+        Assert.True((await f.PlanAsync(("a", "a.txt"))).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 1, "the writer's session");
+        var late = f.Attempt(f.Task("a"));
+        File.WriteAllText(Path.Combine(late.Worktree!, "a.txt"), "5\n");
+
+        // The clock is looked at: it's past its time.
+        Assert.True((await f.Coordinator.SendAsync(new Tick())).Ok);
+        await f.UntilAsync(() => f.Task("a").Status == WorkStatus.Interrupted, "the task to be held");
+        Assert.Contains("s1", f.Sessions.Stopped);
+        Assert.Contains("wasn't handed in within 0 minutes", f.Task("a").Note);
+        Assert.Contains(late.Worktree!, f.Task("a").Note);
+        Assert.Equal("5", File.ReadAllText(Path.Combine(late.Worktree!, "a.txt")).Trim());   // what it did is still there
+        await f.UntilAsync(() => f.Dispatch.Idle, "the run to come to rest");
+        Assert.Single(f.Sessions.Started);   // nobody else is given it by itself
+
+        // It can hand nothing in any more; the person gives the task out again, and someone starts afresh.
+        Assert.Equal("superseded", (await f.Coordinator.SendAsync(new SubmitResult("late", late.WorkerId, late.TaskId, late.AttemptId, late.HandoffId, "Done."))).Code);
+        Assert.True((await f.Coordinator.SendAsync(new Release(f.Task("a").Id))).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 2, "a new session for it");
+        Assert.NotEqual(late.AttemptId, f.Attempt(f.Task("a")).AttemptId);
     }
 
     [Fact]

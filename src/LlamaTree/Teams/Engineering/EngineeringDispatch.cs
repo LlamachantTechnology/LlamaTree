@@ -51,12 +51,16 @@ internal static class EngineeringPrompts
         b.Append($"[LlamaTree engineering run {run.RunId}] You've been given one task of a run that several AI agents are working on. LlamaTree hands out the tasks and checks the result itself. ");
         b.Append(task.Kind == TaskKind.Review
             ? "Your task is a review: read the candidate in this folder, change no files, and give a verdict.\n\n"
+            : task.Kind == TaskKind.Fix
+            ? "Your task is to mend the run's combined result: this folder is a worktree of your own holding it exactly, and nobody else writes here. Change only what the mending needs.\n\n"
             : "This folder is a worktree of your own, at the exact commit the task starts from. Nobody else writes here.\n\n");
         b.Append($"Goal of the run: {Limit(run.Goal, 1200)}\n");
         foreach (var c in run.Constraints.Take(10)) b.Append($"Constraint: {Limit(c, 300)}\n");
         b.Append($"\nTask: {task.Title}\n");
         if (task.Acceptance.Count > 0) b.Append("Accepted when:\n" + string.Concat(task.Acceptance.Select(a => $"- {a}\n")));
-        if (task.Kind == TaskKind.Implementation)
+        if (task.Kind == TaskKind.Fix && run.Checks.Sum(c => c.Steps.Count) > 0)
+            b.Append("The checks LlamaTree runs on what you hand in, which you can run here yourself: " + string.Join("; ", run.Checks.SelectMany(c => c.Steps).Select(EngineeringBoard.Line)) + "\n");
+        if (task.Kind is TaskKind.Implementation or TaskKind.Fix)
             b.Append(task.WriteScopes.Count > 0 ? $"You may change files only under: {string.Join(", ", task.WriteScopes)}. A change outside is refused.\n" : "You may change files anywhere in the repository.\n");
         b.Append($"\ntaskId {task.Id} · attemptId {attempt.AttemptId} · handoffId {attempt.HandoffId}\n");
         b.Append("When you're done, hand in with engineering_submit (taskId, attemptId, handoffId, a summary");
@@ -137,7 +141,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     {
         get
         {
-            lock (gate) return running == 0 && coordinator.Run.Operations.All(o => o.State != EngineeringOperation.PendingState || o.Kind == EngineeringOperation.Reconcile);
+            lock (gate) return running == 0 && coordinator.Run.Operations.All(o => o.State != EngineeringOperation.PendingState);
         }
     }
 
@@ -171,7 +175,16 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 if (run.Worker(attempt.WorkerId)?.SessionId is { } session) sessions.Stop(run.LeadSessionId, session);
                 break;
             case EngineeringOperation.Reconcile:
-                return;   // overdue: the person's to look into, on the board; it stays noted
+                // Past its time. Its session is stopped, so its folder stops changing, and its task is held for the person:
+                // what it did is still there to look at, and nobody else is given the task until they say.
+                if (attempt is { Overdue: true } && AttemptStatus.Active(attempt.Status) && attempt.WorkerId != EngineeringScheduler.Host && task.CurrentAttemptId == attempt.AttemptId)
+                {
+                    if (run.Worker(attempt.WorkerId)?.SessionId is { } late) sessions.Stop(run.LeadSessionId, late);
+                    await Send(new Interrupt(attempt.AttemptId, attempt.StartedAt == null
+                        ? $"It didn't start within {run.Limits.LaunchMinutes} minutes."
+                        : $"It wasn't handed in within {run.Limits.TaskMinutes} minutes, so its session was stopped. What it did is in {attempt.Worktree}."));
+                }
+                break;
         }
         await Send(new OperationDone(op.OperationId));
     }

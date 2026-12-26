@@ -21,10 +21,11 @@ public class EngineeringSchedulerTests
     }
 
     /// <summary>A run with a writer role (up to two sessions) and one reviewer, two sessions at once, starting from the commit "base".</summary>
-    private static EngineeringRun NewRun(int active = 2, bool auto = true) => new()
+    /// <param name="fixes">How many times the candidate is sent back to be mended by itself. None unless a test is about that.</param>
+    private static EngineeringRun NewRun(int active = 2, bool auto = true, int fixes = 0) => new()
     {
         RunId = "run", LeadSessionId = "lead", BaseCommit = "base", AutoAssign = auto,
-        Limits = new EngineeringLimits { MaxActive = active },
+        Limits = new EngineeringLimits { MaxActive = active, FixRounds = fixes },
         Checks = [new CheckProfile { Id = "tests", Name = "Tests", Version = 2 }],
         Roles =
         [
@@ -481,9 +482,9 @@ public class EngineeringSchedulerTests
     }
 
     /// <summary>A run of one piece, taken as far as its candidate: the checks and the review are under way.</summary>
-    private static (EngineeringScheduler, EngineeringRun, EngineeringTask Checks, EngineeringTask Review) AtCandidate()
+    private static (EngineeringScheduler, EngineeringRun, EngineeringTask Checks, EngineeringTask Review) AtCandidate(int fixes = 0)
     {
-        var (s, run) = (Scheduler(), NewRun());
+        var (s, run) = (Scheduler(), NewRun(fixes: fixes));
         Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
         Finish(s, run, "a", "commit-a");
         Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, "commit-a"), T0));
@@ -656,5 +657,142 @@ public class EngineeringSchedulerTests
         Ok(s.Apply(run, new Cancel(), T0));
         Assert.Null(EngineeringFeature.WhyNotLead("lead", teams, runs));
         Assert.Null(EngineeringFeature.WhyNotWorkflow("run-worker", runs));
+    }
+
+    // ---------------------------------------------------------------- time, and mending the candidate
+
+    [Fact]
+    public void A_workers_time_runs_from_when_its_session_has_its_brief_whether_or_not_it_reads_its_status()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        var a = Now(run, Of(run, "a"));
+        // Until its session exists it has only so long to start.
+        Assert.Equal((AttemptStatus.Reserved, T0.AddMinutes(run.Limits.LaunchMinutes)), (a.Status, a.Deadline));
+
+        Ok(s.Apply(run, new OperationDone(run.Operations.Single(o => o.Kind == EngineeringOperation.Launch).OperationId, "session-1"), T0.AddMinutes(1)));
+        Assert.Equal((AttemptStatus.Running, T0.AddMinutes(1 + run.Limits.TaskMinutes), WorkStatus.Running), (a.Status, a.Deadline, Of(run, "a").Status));
+        // Reading its status afterwards changes nothing about that.
+        Ok(s.Apply(run, new Acknowledge(a.AttemptId), T0.AddMinutes(20)));
+        Assert.Equal(T0.AddMinutes(1 + run.Limits.TaskMinutes), a.Deadline);
+
+        // Never handed in: past its time it's to be looked into, once.
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(30)));
+        Assert.DoesNotContain(run.Operations, o => o.Kind == EngineeringOperation.Reconcile);
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(47)));
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(48)));
+        Assert.Equal(a.AttemptId, Assert.Single(run.Operations, o => o.Kind == EngineeringOperation.Reconcile).AttemptId);
+        Assert.True(a.Overdue);
+    }
+
+    private static void Checks(EngineeringScheduler s, EngineeringRun run, string outcome, string? note = null) =>
+        Ok(s.Apply(run, new RecordChecks(Now(run, Kind(run, TaskKind.Verification)).AttemptId, [Evidence(run, Now(run, Kind(run, TaskKind.Verification)), outcome, note)]), T0));
+
+    [Fact]
+    public void Failed_checks_send_the_candidate_back_to_be_mended_and_the_result_is_checked_and_reviewed_afresh()
+    {
+        var (s, run, checks, review) = AtCandidate(fixes: 1);
+        Checks(s, run, CheckOutcome.Failed, "2 of 40 tests failed.");
+        // The review of that candidate is still under way: nothing is sent back until it's in, so whoever mends it gets everything at once.
+        Assert.DoesNotContain(run.Tasks, t => t.Kind == TaskKind.Fix);
+        Assert.Equal("nothing_to_fix", s.Apply(run, new RequestFix(), T0).Code);
+        Review(s, run, "findings");
+
+        var fix = Kind(run, TaskKind.Fix);
+        Assert.Equal((1, WorkStatus.Reserved, "writer"), (run.FixRound, fix.Status, Now(run, fix).RoleId));
+        Assert.Equal(["commit-a"], Now(run, fix).InputCommits);   // it starts from the candidate exactly
+        Assert.Equal(["writer"], fix.AllowedRoleIds);
+        Assert.Contains("2 of 40 tests failed.", fix.Acceptance[0]);
+        Assert.Contains("Read it all.", fix.Acceptance[1]);
+        // The checks and the review wait for it, and nothing said about the old candidate stands.
+        Assert.Equal((WorkStatus.Pending, WorkStatus.Pending), (checks.Status, review.Status));
+        Assert.Equal([fix.Id], checks.DependsOn);
+        Assert.Equal([fix.Id], review.DependsOn);
+        Assert.Equal(RunStatus.Verifying, EngineeringScheduler.Status(run));
+        Assert.Same(fix, run.CandidateTask());
+
+        var a = Now(run, fix);
+        Assert.Equal("no_output", Fresh(s, run, a, fix, null).Code);
+        Ok(s.Apply(run, new Capture(a.AttemptId, "commit-fix"), T0));
+        Assert.Equal(["commit-fix"], Now(run, checks).InputCommits);
+        Assert.Equal(["commit-fix"], Now(run, review).InputCommits);
+        // A result for the old candidate says nothing about the new one.
+        var old = Evidence(run, Now(run, checks));
+        old.CandidateCommit = "commit-a";
+        Assert.Equal("stale_evidence", s.Apply(run, new RecordChecks(Now(run, checks).AttemptId, [old]), T0).Code);
+
+        Checks(s, run, CheckOutcome.Passed);
+        Review(s, run, "clean");
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(run));
+        Assert.Equal("commit-fix", run.CandidateTask()!.OutputCommit);
+        Assert.Single(run.Tasks, t => t.Kind == TaskKind.Fix);
+
+        static EngineeringResult Fresh(EngineeringScheduler s, EngineeringRun run, EngineeringAttempt a, EngineeringTask fix, string? commit)
+        {
+            Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, fix.Id, a.AttemptId, a.HandoffId, "Mended."), T0));
+            return s.Apply(run, new Capture(a.AttemptId, commit), T0);
+        }
+    }
+
+    [Fact]
+    public void The_candidate_is_sent_back_by_itself_only_so_often_and_never_for_what_failed_before_the_run_began()
+    {
+        void Mended(EngineeringScheduler s, EngineeringRun run, string commit)
+        {
+            var fix = run.Tasks.Last(t => t.Kind == TaskKind.Fix);
+            var a = Now(run, fix);
+            Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, fix.Id, a.AttemptId, a.HandoffId, "Mended."), T0));
+            Ok(s.Apply(run, new Capture(a.AttemptId, commit), T0));
+        }
+
+        // A reviewer's finding alone is sent back too. One round allowed: the second time it's the person's.
+        var (s, run, _, review) = AtCandidate(fixes: 1);
+        Checks(s, run, CheckOutcome.Passed);
+        Review(s, run, "findings");
+        Mended(s, run, "fix-1");
+        Checks(s, run, CheckOutcome.Passed);
+        Review(s, run, "findings");
+        Assert.Equal((1, 1, RunStatus.NeedsDecision), (run.FixRound, run.Tasks.Count(t => t.Kind == TaskKind.Fix), EngineeringScheduler.Status(run)));
+        // They can have it mended once more, with a word of their own, or accept it; an agent has no such command.
+        Assert.Equal(TaskKind.Fix, run.TaskOf(Ok(s.Apply(run, new RequestFix("Keep the public names."), T0)).TaskId)!.Kind);
+        Assert.Equal(2, run.FixRound);
+        Assert.Contains("The person says: Keep the public names.", run.Tasks.Last().Acceptance);
+        Assert.Equal(["fix-1"], Now(run, run.Tasks.Last()).InputCommits);   // from the latest candidate, not the first
+        Mended(s, run, "fix-2");
+        Checks(s, run, CheckOutcome.Passed);
+        Review(s, run, "clean");
+        Assert.Equal((RunStatus.Verified, "fix-2"), (EngineeringScheduler.Status(run), run.CandidateTask()!.OutputCommit));
+        Assert.Equal("nothing_to_fix", s.Apply(run, new RequestFix(), T0).Code);
+
+        // What failed the same way before the run began isn't taken up unasked, with rounds to spare; the person can ask.
+        foreach (var outcome in new[] { CheckOutcome.ExistingFailure })
+        {
+            var (s2, before, _, _) = AtCandidate(fixes: 2);
+            Review(s2, before, "clean");
+            Checks(s2, before, outcome, "It failed before too.");
+            Assert.Equal((0, RunStatus.NeedsDecision), (before.FixRound, EngineeringScheduler.Status(before)));
+            Assert.True(EngineeringScheduler.Unsettled(before) is { Auto: false });
+            Ok(s2.Apply(before, new RequestFix(), T0));
+            Assert.Equal(1, before.FixRound);
+        }
+
+        // Accepted as it is by the person: that's settled, and nothing is sent back for it. A stopped or paused run sends nothing back either.
+        var (s3, accepted, checks3, _) = AtCandidate(fixes: 0);
+        Review(s3, accepted, "clean");
+        Checks(s3, accepted, CheckOutcome.Failed);
+        accepted.Limits.FixRounds = 2;
+        Ok(s3.Apply(accepted, new Pause(), T0));
+        Assert.Equal(0, accepted.FixRound);
+        Ok(s3.Apply(accepted, new Resume(), T0));
+        Assert.Equal(1, accepted.FixRound);   // carried on: taken up now
+
+        var (s4, settled, checks4, _) = AtCandidate(fixes: 0);
+        Review(s4, settled, "clean");
+        Checks(s4, settled, CheckOutcome.Failed);
+        Ok(s4.Apply(settled, new AcceptException(checks4.Id, "Known."), T0));
+        settled.Limits.FixRounds = 2;
+        Ok(s4.Apply(settled, new Tick(), T0));
+        Assert.Equal((0, RunStatus.AcceptedWithException), (settled.FixRound, EngineeringScheduler.Status(settled)));
+        _ = (review, checks3);
     }
 }

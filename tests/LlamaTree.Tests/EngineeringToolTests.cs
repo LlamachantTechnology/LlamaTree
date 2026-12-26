@@ -142,10 +142,9 @@ public class EngineeringToolTests : IAsyncLifetime
         await PlanAsync("a", "b");
         var (mine, other) = (AttemptOf("a"), AttemptOf("b"));
 
-        // Reading its task is taking it: its time starts. It sees that task and nobody else's.
+        // Its time started when its session was given its brief. It sees its own task and nobody else's.
         var status = await OkAsync("session-a", "engineering_status");
-        Assert.Equal(AttemptStatus.Running, AttemptOf("a").Status);
-        Assert.Equal(AttemptStatus.Reserved, AttemptOf("b").Status);
+        Assert.Equal((AttemptStatus.Running, AttemptStatus.Running), (AttemptOf("a").Status, AttemptOf("b").Status));
         Assert.Equal(("worker", mine.AttemptId, mine.HandoffId, "a.txt"),
             (status["you"]!.GetValue<string>(), status["task"]!["attemptId"]!.GetValue<string>(), status["task"]!["handoffId"]!.GetValue<string>(), status["task"]!["mayChange"]!.GetValue<string>()));
         Assert.DoesNotContain("Change b", status.ToJsonString());
@@ -165,7 +164,7 @@ public class EngineeringToolTests : IAsyncLifetime
         Assert.StartsWith("not_owner:", (await CallAsync("session-a", "engineering_submit", Submit(other, other.HandoffId, "steal"))).Text);
         Assert.StartsWith("wrong_handoff:", (await CallAsync("session-a", "engineering_submit", Submit(mine, other.HandoffId, "guess"))).Text);
         Assert.StartsWith("missing:", (await CallAsync("session-a", "engineering_submit", new { requestId = "empty", taskId = mine.TaskId, attemptId = mine.AttemptId, handoffId = mine.HandoffId, summary = " " })).Text);
-        Assert.Equal(AttemptStatus.Reserved, AttemptOf("b").Status);
+        Assert.Equal(AttemptStatus.Running, AttemptOf("b").Status);   // untouched by any of that
 
         var handed = await OkAsync("session-a", "engineering_submit", Submit(mine, mine.HandoffId));
         Assert.Equal((AttemptStatus.Submitted, "Raised it to 5."), (AttemptOf("a").Status, AttemptOf("a").Summary));

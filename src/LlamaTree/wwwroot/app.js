@@ -5975,7 +5975,7 @@ const RUN_TASK = {
   pending: ['Waiting', 'neutral'], ready: ['Waiting', 'neutral'], reserved: ['Starting', 'info'], running: ['Working', 'info'], submitted: ['Handed in', 'info'],
   blocked: ['Needs your answer', 'warning'], accepted: ['Done', 'success'], failed: ['Failed', 'danger'], interrupted: ['Interrupted', 'danger'], cancelled: ['Stopped', 'neutral'],
 };
-const RUN_KIND = { implementation: 'Task', integration: 'Combine', verification: 'Checks', review: 'Review' };
+const RUN_KIND = { implementation: 'Task', integration: 'Combine', verification: 'Checks', review: 'Review', fix: 'Mend' };
 
 /** A run's dialog: what's waiting for the person (questions, failures, findings), each task, what the checks came to, and pausing or stopping it. */
 function showRunDialog(s) {
@@ -6024,6 +6024,7 @@ function showRunDialog(s) {
         (t.again || t.canAccept || owner) && h('div', { class: 'inline run-actions' },
           owner && h('button', { class: 'btn', title: `Open ${owner.name}`, onclick: () => { closeModal(); expand(owner.id); } }, 'Open its session'),
           t.again && h('button', { class: 'btn', onclick: () => decide({ action: t.again, task: t.id }) }, t.kind === 'verification' ? 'Run the checks again' : t.kind === 'integration' ? 'Combine again' : 'Give it out again'),
+          t.canAccept && run.canFix && h('button', { class: 'btn', title: 'Someone who writes is given what failed or was found, starting from the result as it is; the checks and the reviews are then done again', onclick: () => decide({ action: 'fix' }) }, 'Have it mended'),
           t.canAccept && accepting !== t.id && h('button', { class: 'btn', onclick: () => { accepting = t.id; render(); } }, 'Accept as it is…')),
         t.canAccept && accepting === t.id && h('div', { class: 'run-accept' },
           box('accept:' + t.id, 'Why it’s accepted with this not passing. The reason is kept with the run.', state.runLimits?.reason ?? 2000),

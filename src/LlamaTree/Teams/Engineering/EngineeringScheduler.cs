@@ -34,6 +34,8 @@ internal sealed record Interrupt(string AttemptId, string Reason) : EngineeringC
 internal sealed record Release(string TaskId) : EngineeringCommand;
 /// <summary>The person lets a failed task be tried again.</summary>
 internal sealed record Retry(string TaskId) : EngineeringCommand;
+/// <summary>The person has the candidate mended: what failed or was found goes to someone who writes, and the result is checked and reviewed again.</summary>
+internal sealed record RequestFix(string? Note = null) : EngineeringCommand;
 /// <summary>The app has made the folder an attempt works in, checked out at exactly <paramref name="StartCommit"/>.</summary>
 internal sealed record Provisioned(string AttemptId, string Worktree, string StartCommit) : EngineeringCommand;
 /// <summary>Something the app was to do is done; for a start, with the session it made.</summary>
@@ -93,7 +95,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Interrupt c => Interrupted(run, c),
             Release c => Again(run, c.TaskId, WorkStatus.Interrupted, now),
             Retry c => Again(run, c.TaskId, WorkStatus.Failed, now),
-            OperationDone c => Done(run, c),
+            RequestFix c => Mend(run, c.Note),
+            OperationDone c => Done(run, c, now),
             Provisioned c => Placed(run, c),
             Pause => Phase(run, RunPhase.Active, RunPhase.Paused),
             Resume => Phase(run, RunPhase.Paused, RunPhase.Active),
@@ -104,6 +107,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         };
         if (!result.Ok) return result;
 
+        // The checks and the reviews have all come to something, and it isn't clean: mended by itself while rounds are left.
+        if (command is not (RequestFix or Pause or Cancel) && run.Phase == RunPhase.Active && run.FixRound < run.Limits.FixRounds && Unsettled(run) is { Auto: true })
+            Mend(run, null);
         Ready(run, now);
         Dispatch(run, now);
         result.Version = ++run.Version;
@@ -348,7 +354,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // A worker's result is recorded once it has handed it in; the app's own work, while it's under way.
         if (!(a.Status == AttemptStatus.Submitted || (a.Status == AttemptStatus.Running && a.WorkerId == Host))) return No("not_submitted", "That attempt has handed nothing in to record.");
         var commit = string.IsNullOrWhiteSpace(c.OutputCommit) ? null : c.OutputCommit.Trim();
-        if (commit == null && t.Kind is TaskKind.Implementation or TaskKind.Integration) return No("no_output", "There's no commit holding its result, so nothing could start from it.");
+        if (commit == null && t.Kind is TaskKind.Implementation or TaskKind.Integration or TaskKind.Fix) return No("no_output", "There's no commit holding its result, so nothing could start from it.");
         (a.Status, a.OutputCommit) = (AttemptStatus.Accepted, commit);
         t.OutputCommit = commit;
         Set(t, WorkStatus.Accepted);
@@ -401,6 +407,65 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         return new EngineeringResult { TaskId = t.Id };
     }
 
+    // ---------------------------------------------------------------- mending the candidate
+
+    /// <summary>
+    /// What is wrong with the candidate once its checks and every review of it have come to something: the checks' task
+    /// when they didn't pass, the reviews that found something, and whether that's for the app to have mended by itself.
+    /// Checks that fail just as they did before the run began aren't: whether they're the run's to mend is the person's
+    /// to say. Null while anything is still under way, when nothing is wrong, or when the person accepted it as it is.
+    /// </summary>
+    internal static (EngineeringTask? Checks, List<EngineeringTask> Findings, bool Auto)? Unsettled(EngineeringRun run)
+    {
+        if (run.Tasks.FirstOrDefault(t => t.Kind == TaskKind.Verification) is not { } checks || run.CandidateTask() is not { Status: WorkStatus.Accepted, OutputCommit: { } candidate }) return null;
+        var reviews = run.Tasks.Where(t => t.Kind == TaskKind.Review).ToList();
+        if (checks.Status is not (WorkStatus.Accepted or WorkStatus.Failed) || reviews.Any(r => r.Status != WorkStatus.Accepted)) return null;
+        var failed = checks.Status == WorkStatus.Failed ? checks : null;
+        var findings = reviews.Where(r => r.Exception == null && run.Attempt(r.CurrentAttemptId)?.Verdict == Findings).ToList();
+        if (failed == null && findings.Count == 0) return null;
+        // Only what ran and newly failed is taken up unasked: nothing agreed, nothing run, or failing as before, isn't.
+        var results = run.Checks.Select(p => run.Evidence.LastOrDefault(e => e.ProfileId == p.Id && e.CandidateCommit == candidate)).ToList();
+        var newlyFailed = failed != null && results.Count > 0 && results.All(e => e != null) && results.Any(e => e!.Outcome is CheckOutcome.Failed or CheckOutcome.Incomplete);
+        return (failed, findings, newlyFailed || findings.Count > 0);
+    }
+
+    /// <summary>
+    /// Sends the candidate back: a task for someone who writes, starting from the candidate exactly, accepted when what
+    /// failed passes and what was found is dealt with. The checks and every review then wait for its result, and are
+    /// done afresh on it: nothing said about the old candidate counts for the new one.
+    /// </summary>
+    private EngineeringResult Mend(EngineeringRun run, string? note)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (Unsettled(run) is not { } wrong || run.CandidateTask() is not { } basis || run.Tasks.First(t => t.Kind == TaskKind.Verification) is not { } checks)
+            return No("nothing_to_fix", "There's nothing to mend now: the checks and the reviews are still under way, or nothing failed and nothing was found.");
+        var writers = run.Roles.Where(r => r.Writes).Select(r => r.Id).ToList();
+        if (writers.Count == 0) return No("nobody_writes", "Nobody in this run writes, so there's nobody to mend it.");
+
+        var accepted = new List<string>();
+        if (wrong.Checks != null) accepted.Add(Clip("The checks LlamaTree runs pass. Now: " + wrong.Checks.Note, 1500));
+        foreach (var review in wrong.Findings)
+            accepted.Add(Clip($"What {run.Role(run.Attempt(review.CurrentAttemptId)?.RoleId ?? "")?.Title ?? "the reviewer"} found is dealt with: {run.Attempt(review.CurrentAttemptId)?.Summary}", 2500));
+        if (!string.IsNullOrWhiteSpace(note)) accepted.Add(Clip("The person says: " + note.Trim(), 1500));
+        run.FixRound++;
+        var fix = new EngineeringTask
+        {
+            Id = newId(), Kind = TaskKind.Fix, Title = $"Mend the candidate ({(wrong.Checks != null ? "the checks failed" : "a reviewer found something")}), time {run.FixRound}",
+            DependsOn = [basis.Id], AllowedRoleIds = writers, Acceptance = accepted, Priority = int.MaxValue, Order = run.Tasks.Count,
+        };
+        run.Tasks.Add(fix);
+        // What its result is checked and reviewed as: the new candidate, from nothing.
+        foreach (var t in run.Tasks.Where(t => t.Kind is TaskKind.Verification or TaskKind.Review))
+        {
+            t.DependsOn = [.. t.DependsOn.Select(d => d == basis.Id ? fix.Id : d)];
+            (t.Exception, t.Note) = (null, null);
+            Set(t, WorkStatus.Pending);
+        }
+        return new EngineeringResult { TaskId = fix.Id };
+    }
+
+    private static string Clip(string? s, int max) => s == null ? "" : s.Length <= max ? s : s[..(max - 1)] + "…";
+
     private static EngineeringResult Failed(EngineeringRun run, Fail c, DateTime now)
     {
         if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
@@ -450,7 +515,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 
-    private static EngineeringResult Done(EngineeringRun run, OperationDone c)
+    private static EngineeringResult Done(EngineeringRun run, OperationDone c, DateTime now)
     {
         if (run.Operations.FirstOrDefault(o => o.OperationId == c.OperationId) is not { } op) return No("unknown_operation", "There's no such operation in this run.");
         if (op.Kind == EngineeringOperation.Launch && c.SessionId is { Length: > 0 } session)
@@ -459,6 +524,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             if (run.Phase == RunPhase.Cancelled || run.Attempt(op.AttemptId) is not { Status: AttemptStatus.Reserved } a || run.TaskOf(a.TaskId)?.CurrentAttemptId != a.AttemptId || run.Worker(a.WorkerId) is not { } w)
                 return No("superseded", "That attempt is over, so no session is started for it.");
             w.SessionId = session;
+            // Its session exists and has its brief: its time for the task runs from here, whether or not it reads its status.
+            if (run.TaskOf(a.TaskId) is { } begun) Start(run, a, begun, now);
         }
         op.State = EngineeringOperation.Done;
         return new EngineeringResult { AttemptId = op.AttemptId };
