@@ -29,6 +29,8 @@ internal sealed record Release(string TaskId) : EngineeringCommand;
 internal sealed record Retry(string TaskId) : EngineeringCommand;
 /// <summary>Something the app was to do is done; for a start, with the session it made.</summary>
 internal sealed record OperationDone(string OperationId, string? SessionId = null) : EngineeringCommand;
+/// <summary>LlamaTree has started again: what was under way when it closed is held until someone has looked.</summary>
+internal sealed record Restarted : EngineeringCommand;
 internal sealed record Pause : EngineeringCommand;
 internal sealed record Resume : EngineeringCommand;
 internal sealed record Cancel : EngineeringCommand;
@@ -84,6 +86,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Pause => Phase(run, RunPhase.Active, RunPhase.Paused),
             Resume => Phase(run, RunPhase.Paused, RunPhase.Active),
             Cancel => Cancelled(run),
+            Restarted => Reopened(run),
             Tick => Overdue(run, now),
             _ => No("unknown_command", "LlamaTree doesn't know that command."),
         };
@@ -404,6 +407,28 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             if (a.WorkerId != Host) run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Stop, AttemptId = a.AttemptId });
         }
         foreach (var t in run.Tasks.Where(t => t.Status != WorkStatus.Accepted)) Set(t, WorkStatus.Cancelled);
+        return new EngineeringResult();
+    }
+
+    /// <summary>
+    /// After a restart nobody knows what became of the sessions at work: each worker's attempt is held (its task and its
+    /// files stay its own, and nothing is given out again by itself) until it has been looked into and released. A start
+    /// that was noted but may or may not have happened is not made again. What was already handed in stays handed in,
+    /// and the app's own work, which can be done twice without harm, is simply to be done.
+    /// </summary>
+    private static EngineeringResult Reopened(EngineeringRun run)
+    {
+        if (run.Phase == RunPhase.Cancelled) return new EngineeringResult();
+        foreach (var a in run.Attempts.Where(a => a.WorkerId != Host && a.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked))
+        {
+            if (run.TaskOf(a.TaskId) is not { } t || t.CurrentAttemptId != a.AttemptId) continue;
+            Withdraw(run, a.AttemptId);
+            (a.Status, a.Error, a.Deadline) = (AttemptStatus.Interrupted, "LlamaTree closed while it was under way.", null);
+            Set(t, WorkStatus.Interrupted);
+            t.Note = a.Error;
+            foreach (var op in run.Operations.Where(o => o.AttemptId == a.AttemptId && o.Kind == EngineeringOperation.Launch && o.State == EngineeringOperation.PendingState))
+                op.State = EngineeringOperation.Done;
+        }
         return new EngineeringResult();
     }
 

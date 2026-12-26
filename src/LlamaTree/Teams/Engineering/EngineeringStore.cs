@@ -1,0 +1,150 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using LlamaTree.Platform;
+
+namespace LlamaTree.Teams.Engineering;
+
+/// <summary>
+/// Engineering runs on disk: one folder for each under the profile's data folder (engineering/&lt;run&gt;/), holding the
+/// run whole (run.json: its tasks, attempts, what's still to be done and the answers already given) and what's too long
+/// to keep in it (artifacts/). Nothing of the fixed workflows is kept here, and teams.json is never touched.
+/// </summary>
+/// <remarks>
+/// Stricter than the app's other stores, which carry on when a file can't be written: here a save that fails is an
+/// error, since a run acts on what it has saved (a session is started only once the intent to start it is on disk).
+/// The file is replaced in one step and the one before it kept beside it (run.json.bak). A run saved by a newer
+/// LlamaTree is left exactly as it is: not opened, and not saved over.
+/// </remarks>
+internal sealed partial class EngineeringStore(string dataFolder)
+{
+    public const string FolderName = "engineering", RunFile = "run.json", ArtifactFolder = "artifacts";
+
+    /// <summary>The most one artifact holds; more is cut, and says so.</summary>
+    public const int MaxArtifact = 1 << 20;
+
+    private readonly string root = Path.Combine(dataFolder, FolderName);
+
+    // The app's own ids only: a name from anywhere else could lead out of the folder.
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
+    private static partial Regex IdPattern();
+
+    private string Folder(string runId) =>
+        IdPattern().IsMatch(runId) ? Path.Combine(root, runId) : throw new ArgumentException($"\"{runId}\" isn't a run's id.", nameof(runId));
+
+    public string PathOf(string runId) => Path.Combine(Folder(runId), RunFile);
+
+    /// <summary>
+    /// Keeps <paramref name="run"/>, replacing what was kept for it. Throws when it can't (<see cref="IOException"/>,
+    /// <see cref="UnauthorizedAccessException"/>, or <see cref="InvalidOperationException"/> for a run a newer LlamaTree
+    /// saved): whoever asked must not go on as though it were kept.
+    /// </summary>
+    public void Save(EngineeringRun run)
+    {
+        var path = PathOf(run.RunId);
+        if (Newer(path) is { } theirs)
+            throw new InvalidOperationException($"This run was saved by a newer LlamaTree (format {theirs}; this one writes {EngineeringRun.CurrentSchema}), so it's left as it is.");
+        MakeFolder(Path.GetDirectoryName(path)!);
+        JsonFile.Write(path, JsonSerializer.Serialize(run, EngineeringRun.Json));
+    }
+
+    /// <summary>As <see cref="Save"/>, for a coordinator.</summary>
+    public Task SaveAsync(EngineeringRun run)
+    {
+        Save(run);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Every run that can be opened, and for each that can't, why (in words for the person). One a newer LlamaTree saved
+    /// is left untouched; one that can't be parsed is set aside and the copy before it used, as for the app's other files.
+    /// What was under way when LlamaTree closed is as it was saved: send each run <see cref="Restarted"/> before anything else.
+    /// </summary>
+    public (List<EngineeringRun> Runs, List<string> Problems) Load()
+    {
+        var (runs, problems) = (new List<EngineeringRun>(), new List<string>());
+        if (!Directory.Exists(root)) return (runs, problems);
+        foreach (var folder in Directory.EnumerateDirectories(root).Order(StringComparer.Ordinal))
+        {
+            var id = Path.GetFileName(folder);
+            var path = Path.Combine(folder, RunFile);
+            try
+            {
+                if (!IdPattern().IsMatch(id) || !(File.Exists(path) || File.Exists(JsonFile.BackupPath(path)))) continue;
+                if (Newer(path) is { } theirs)
+                {
+                    problems.Add($"The engineering run {id} was saved by a newer LlamaTree (format {theirs}), so it isn't shown here. It's kept as it is.");
+                    continue;
+                }
+                var run = JsonFile.Read<EngineeringRun>(path, EngineeringRun.Json);
+                if (run == null) continue;
+                if (run.SchemaVersion > EngineeringRun.CurrentSchema || run.RunId != id)
+                {
+                    // Came from the backup, after the file itself was set aside: not this version's to use either.
+                    problems.Add($"The engineering run {id} couldn't be read, and its earlier copy isn't one this LlamaTree can use.");
+                    continue;
+                }
+                runs.Add(run);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                problems.Add($"The engineering run {id} couldn't be read: {ex.Message}");
+            }
+        }
+        return (runs, problems);
+    }
+
+    /// <summary>The format of the run kept at <paramref name="path"/>, when it's newer than this LlamaTree writes; else null (also when there's no file, or it can't be parsed).</summary>
+    private static int? Newer(string path)
+    {
+        if (!File.Exists(path)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("schemaVersion", out var v) && v.TryGetInt32(out var n) && n > EngineeringRun.CurrentSchema
+                ? n : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    // ---------------------------------------------------------------- artifacts
+
+    /// <summary>
+    /// Keeps <paramref name="text"/> (a check's output, a diff) for a run and gives the id to read it by. It's written
+    /// whole before it has a name anyone could know: put the id in the run only after this returns.
+    /// </summary>
+    public string WriteArtifact(string runId, string text)
+    {
+        var folder = Path.Combine(Folder(runId), ArtifactFolder);
+        MakeFolder(folder);
+        var id = Guid.NewGuid().ToString("N");
+        if (text.Length > MaxArtifact) text = text[..MaxArtifact] + $"\n[cut here: the first {MaxArtifact:N0} characters of {text.Length:N0}]\n";
+        var temp = Path.Combine(folder, id + ".tmp");
+        using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            file.Write(Encoding.UTF8.GetBytes(text));
+            file.Flush(flushToDisk: true);
+        }
+        File.Move(temp, Path.Combine(folder, id + ".txt"));
+        return id;
+    }
+
+    /// <summary>An artifact's text, or null when this run has none by that id.</summary>
+    public string? ReadArtifact(string runId, string artifactId)
+    {
+        if (!IdPattern().IsMatch(artifactId)) return null;
+        var path = Path.Combine(Folder(runId), ArtifactFolder, artifactId + ".txt");
+        return File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8) : null;
+    }
+
+    /// <summary>The folder, made if it isn't there: on macOS and Linux for this account only, as it may hold what a repository's checks print.</summary>
+    private static void MakeFolder(string folder)
+    {
+        if (Directory.Exists(folder)) return;
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(folder);
+        else Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+}
