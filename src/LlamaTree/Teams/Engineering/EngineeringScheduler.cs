@@ -1,0 +1,423 @@
+using System.Text.Json;
+
+namespace LlamaTree.Teams.Engineering;
+
+/// <summary>Something that happened to a run, or that someone asks of it. One with a <see cref="RequestId"/> is answered once: sent again, it gets the same answer.</summary>
+internal abstract record EngineeringCommand(string? RequestId = null);
+
+/// <summary>The lead's plan, against the plan revision it was made for.</summary>
+internal sealed record SubmitPlan(string RequestId, int ExpectedPlanRevision, PlanProposal Plan) : EngineeringCommand(RequestId);
+/// <summary>A worker takes a ready task itself. The same step as being given it: one of two that ask wins.</summary>
+internal sealed record ClaimTask(string RequestId, string WorkerId, string TaskId, int ExpectedTaskVersion) : EngineeringCommand(RequestId);
+/// <summary>The worker an attempt was given to has read its brief: its time starts now.</summary>
+internal sealed record Acknowledge(string AttemptId) : EngineeringCommand;
+/// <summary>A worker needs something from the person before it can go on.</summary>
+internal sealed record AskQuestion(string RequestId, string WorkerId, string AttemptId, string Text) : EngineeringCommand(RequestId);
+/// <summary>The person's answer, given in the app.</summary>
+internal sealed record AnswerQuestion(string QuestionId, string Text) : EngineeringCommand;
+/// <summary>A worker hands its result in: for a review, with its verdict.</summary>
+internal sealed record SubmitResult(string RequestId, string WorkerId, string TaskId, string AttemptId, string HandoffId, string Summary, string? Verdict = null) : EngineeringCommand(RequestId);
+/// <summary>The app has recorded what an attempt produced (its commit, for one that changes files), so what depends on it can start.</summary>
+internal sealed record Capture(string AttemptId, string? OutputCommit) : EngineeringCommand;
+/// <summary>An attempt failed. One that failed for a passing reason is given out again, within the run's limit.</summary>
+internal sealed record Fail(string AttemptId, string Reason, bool Transient = false) : EngineeringCommand;
+/// <summary>An attempt's session was lost, or the app restarted: what became of it isn't known until someone looks.</summary>
+internal sealed record Interrupt(string AttemptId, string Reason) : EngineeringCommand;
+/// <summary>An interrupted task has been looked into, its work kept, and may be given out again.</summary>
+internal sealed record Release(string TaskId) : EngineeringCommand;
+/// <summary>The person lets a failed task be tried again.</summary>
+internal sealed record Retry(string TaskId) : EngineeringCommand;
+/// <summary>Something the app was to do is done; for a start, with the session it made.</summary>
+internal sealed record OperationDone(string OperationId, string? SessionId = null) : EngineeringCommand;
+internal sealed record Pause : EngineeringCommand;
+internal sealed record Resume : EngineeringCommand;
+internal sealed record Cancel : EngineeringCommand;
+/// <summary>Time has passed: anything overdue is to be looked into.</summary>
+internal sealed record Tick : EngineeringCommand;
+
+/// <summary>
+/// The rules of an engineering run: what each command changes, which tasks are ready, and who gets which next. It only
+/// changes the run it's given and reads the time it's given: no file, process, lock or clock, so every rule can be tried
+/// without an agent. Whoever calls it (<see cref="EngineeringCoordinator"/>) hands it a copy, one command at a time, and
+/// keeps the copy only when the command was accepted and saved. What's to be done outside the run (starting a session,
+/// combining commits) is left in <see cref="EngineeringRun.Operations"/> for the app to carry out afterwards.
+/// </summary>
+/// <param name="newId">Makes an id nothing else in the run has.</param>
+/// <param name="newSecret">Makes a hand-off id nobody could guess; random unless a test gives its own.</param>
+internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<string>? newSecret = null)
+{
+    /// <summary>Who has an attempt at a task the app does itself (combining, checking).</summary>
+    public const string Host = "host";
+
+    public const string Clean = "clean", Findings = "findings";
+
+    private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
+    private readonly Func<string> newSecret = newSecret ?? (() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)).ToLowerInvariant());
+
+    private static EngineeringResult No(string code, string message) => EngineeringResult.Refused(code, message);
+
+    /// <summary>
+    /// Applies <paramref name="command"/> to <paramref name="run"/> at <paramref name="now"/>, then makes ready what its
+    /// dependencies allow and hands out what can be. A refused command may leave the run half changed: keep the run only
+    /// when the result is <see cref="EngineeringResult.Ok"/>.
+    /// </summary>
+    public EngineeringResult Apply(EngineeringRun run, EngineeringCommand command, DateTime now)
+    {
+        var body = command.GetType().Name + JsonSerializer.Serialize(command, command.GetType(), EngineeringRun.Json);
+        if (command.RequestId is { Length: > 0 } asked && run.Receipts.TryGetValue(asked, out var had))
+            return had.Body == body ? had.Result : No("request_reused", $"The request id \"{asked}\" was used before for something else: give each request an id of its own.");
+
+        var result = command switch
+        {
+            SubmitPlan c => Plan(run, c),
+            ClaimTask c => Claim(run, c, now),
+            Acknowledge c => Started(run, c, now),
+            AskQuestion c => Ask(run, c, now),
+            AnswerQuestion c => Answer(run, c, now),
+            SubmitResult c => Submit(run, c, now),
+            Capture c => Captured(run, c),
+            Fail c => Failed(run, c, now),
+            Interrupt c => Interrupted(run, c),
+            Release c => Again(run, c.TaskId, WorkStatus.Interrupted, now),
+            Retry c => Again(run, c.TaskId, WorkStatus.Failed, now),
+            OperationDone c => Done(run, c),
+            Pause => Phase(run, RunPhase.Active, RunPhase.Paused),
+            Resume => Phase(run, RunPhase.Paused, RunPhase.Active),
+            Cancel => Cancelled(run),
+            Tick => Overdue(run, now),
+            _ => No("unknown_command", "LlamaTree doesn't know that command."),
+        };
+        if (!result.Ok) return result;
+
+        Ready(run, now);
+        Dispatch(run, now);
+        result.Version = ++run.Version;
+        if (command.RequestId is { Length: > 0 } id) run.Receipts[id] = new EngineeringReceipt { Body = body, Result = result };
+        return result;
+    }
+
+    // ---------------------------------------------------------------- what a run shows
+
+    /// <summary>What the run as a whole is doing, from its phase and its tasks (see <see cref="RunStatus"/>).</summary>
+    public static string Status(EngineeringRun run)
+    {
+        if (run.Phase != RunPhase.Active) return run.Phase;
+        if (run.Tasks.All(t => t.Status == WorkStatus.Accepted))
+            // A reviewer that found something isn't overruled by everything else being done.
+            return run.Tasks.Any(t => t.Kind == TaskKind.Review && run.Attempt(t.CurrentAttemptId)?.Verdict != Clean) ? RunStatus.NeedsDecision : RunStatus.Finished;
+        if (run.Tasks.Any(t => t.Status is WorkStatus.Reserved or WorkStatus.Running or WorkStatus.Submitted))
+            return run.Tasks.Where(t => t.Kind == TaskKind.Implementation).All(t => t.Status == WorkStatus.Accepted) ? RunStatus.Verifying : RunStatus.Active;
+        // Nothing is moving. Waiting for the person only then: a question alone doesn't stop the rest.
+        if (run.Tasks.Any(t => t.Status == WorkStatus.Blocked)) return RunStatus.WaitingForUser;
+        if (run.Tasks.Any(t => t.Status is WorkStatus.Failed or WorkStatus.Interrupted)) return RunStatus.NeedsDecision;
+        return RunStatus.Active;
+    }
+
+    // ---------------------------------------------------------------- the plan
+
+    private EngineeringResult Plan(EngineeringRun run, SubmitPlan c)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (c.ExpectedPlanRevision != run.PlanRevision)
+            return No("stale_plan", $"The plan was made for revision {c.ExpectedPlanRevision}, and the run is at {run.PlanRevision}: read where it stands, then plan from there.");
+        if (run.PlanRevision > 0) return No("replan_unsupported", "This run has its plan, and changing a plan under way isn't available yet: ask the person, who can stop the run and start another.");
+        var (tasks, ids, errors) = PlanValidator.Validate(run, c.Plan, newId);
+        if (errors.Count > 0) return new EngineeringResult { Ok = false, Code = "invalid_plan", Message = "The plan can't run as it is: " + string.Join(" ", errors), Errors = errors };
+        run.Tasks = tasks;
+        run.PlanRevision++;
+        run.Phase = RunPhase.Active;
+        return new EngineeringResult { TaskIds = ids };
+    }
+
+    // ---------------------------------------------------------------- who has what
+
+    /// <summary>Whether a worker has something: an attempt under way, or one that was interrupted and not yet looked into.</summary>
+    private static bool Busy(EngineeringRun run, string workerId) => run.Attempts.Any(a => a.WorkerId == workerId &&
+        (AttemptStatus.Active(a.Status) || (a.Status == AttemptStatus.Interrupted && run.TaskOf(a.TaskId) is { Status: WorkStatus.Interrupted } t && t.CurrentAttemptId == a.AttemptId)));
+
+    /// <summary>Tasks whose dependencies are all accepted become ready.</summary>
+    private static void Ready(EngineeringRun run, DateTime now)
+    {
+        if (run.Phase is RunPhase.Planning or RunPhase.Cancelled) return;
+        foreach (var t in run.Tasks.Where(t => t.Status == WorkStatus.Pending))
+            if (t.DependsOn.All(d => run.TaskOf(d)?.Status == WorkStatus.Accepted))
+                Set(t, WorkStatus.Ready, now);
+    }
+
+    private static void Set(EngineeringTask t, string status, DateTime? readyAt = null)
+    {
+        t.Status = status;
+        t.TaskVersion++;
+        if (status == WorkStatus.Ready) (t.ReadyAt, t.Note) = (readyAt, null);
+    }
+
+    /// <summary>
+    /// Hands out what can be: the app's own tasks straight away, then, unless workers claim for themselves, each ready task
+    /// to a free worker, the most pressing first (priority, then how long it has waited, then its place in the plan).
+    /// A task that can't go yet is passed over with the reason noted, and the next is tried.
+    /// </summary>
+    private void Dispatch(EngineeringRun run, DateTime now)
+    {
+        if (run.Phase != RunPhase.Active) return;
+        foreach (var t in run.Tasks.Where(t => t.Status == WorkStatus.Ready && TaskKind.ByHost(t.Kind)).ToList())
+        {
+            var a = Attempt(run, t, Host, null, now);
+            (a.Status, a.StartedAt, a.Deadline) = (AttemptStatus.Running, now, null);
+            Set(t, WorkStatus.Running);
+            run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = t.Kind == TaskKind.Integration ? EngineeringOperation.Integrate : EngineeringOperation.Verify, AttemptId = a.AttemptId });
+        }
+        if (!run.AutoAssign) return;
+        for (var given = true; given;)
+        {
+            given = false;
+            foreach (var t in run.Tasks.Where(t => t.Status == WorkStatus.Ready && !TaskKind.ByHost(t.Kind)).OrderByDescending(t => t.Priority).ThenBy(t => t.ReadyAt).ThenBy(t => t.Order))
+            {
+                var why = Assign(run, t, null, now);
+                if (why == null)
+                {
+                    given = true;
+                    break;   // the run has changed: look again from the most pressing
+                }
+                t.Note = why;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gives a ready task to <paramref name="workerId"/>, or to any free worker that may take it (a new one, where its
+    /// role and the run's limit allow). Null when it's given; else why it can't be now, in words for the board.
+    /// </summary>
+    private string? Assign(EngineeringRun run, EngineeringTask t, string? workerId, DateTime now)
+    {
+        // Two that change files at the same time don't share any: each has a worktree of its own, but the results have to combine.
+        if (t.Kind == TaskKind.Implementation &&
+            run.Tasks.FirstOrDefault(o => o != t && o.Kind == TaskKind.Implementation && (WorkStatus.Held(o.Status) || o.Status == WorkStatus.Interrupted) && PlanValidator.Overlap(t.WriteScopes, o.WriteScopes)) is { } other)
+            return $"Waiting for \"{other.Title}\", which may change the same files.";
+
+        var active = run.Workers.Count(w => Busy(run, w.Id));
+        if (active >= run.Limits.MaxActive) return $"Waiting for a free session: the run may use {run.Limits.MaxActive} at once.";
+        var worker = workerId != null ? run.Worker(workerId) : run.Workers.FirstOrDefault(w => t.AllowedRoleIds.Contains(w.RoleId) && !Busy(run, w.Id));
+        if (worker == null && workerId == null && t.AllowedRoleIds.Select(run.Role).OfType<EngineeringRole>().FirstOrDefault(r => run.Workers.Count(w => w.RoleId == r.Id) < Math.Max(1, r.Max)) is { } role)
+        {
+            worker = new EngineeringWorker { Id = newId(), RoleId = role.Id };
+            run.Workers.Add(worker);
+        }
+        if (worker == null) return "Waiting for someone who may take it: everyone in its roles is busy.";
+
+        var a = Attempt(run, t, worker.Id, worker.RoleId, now);
+        a.Deadline = now.AddMinutes(run.Limits.LaunchMinutes);
+        Set(t, WorkStatus.Reserved);
+        run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Launch, AttemptId = a.AttemptId });
+        return null;
+    }
+
+    private EngineeringAttempt Attempt(EngineeringRun run, EngineeringTask t, string workerId, string? roleId, DateTime now)
+    {
+        // It starts from what it depends on, exactly: the accepted results, or the run's base when it depends on nothing.
+        var inputs = t.DependsOn.Select(d => run.TaskOf(d)?.OutputCommit).OfType<string>().Distinct().ToList();
+        var a = new EngineeringAttempt
+        {
+            AttemptId = newId(), TaskId = t.Id, Number = run.Attempts.Count(x => x.TaskId == t.Id) + 1, WorkerId = workerId, RoleId = roleId,
+            InputCommits = inputs.Count > 0 ? inputs : [run.BaseCommit], HandoffId = newSecret(), ReservedAt = now,
+        };
+        run.Attempts.Add(a);
+        (t.CurrentAttemptId, t.Note) = (a.AttemptId, null);
+        return a;
+    }
+
+    private EngineeringResult Claim(EngineeringRun run, ClaimTask c, DateTime now)
+    {
+        if (run.Phase != RunPhase.Active) return No("not_active", "The run isn't handing out work now.");
+        if (run.TaskOf(c.TaskId) is not { } t) return No("unknown_task", $"There's no task {c.TaskId} in this run.");
+        if (run.Worker(c.WorkerId) is not { } w) return No("not_member", "Only a worker of this run can claim a task.");
+        if (WorkStatus.Held(t.Status))
+            return new EngineeringResult { Ok = false, Code = "already_claimed", Message = $"\"{t.Title}\" has been taken already.", TaskId = t.Id, OwnerId = run.Attempt(t.CurrentAttemptId)?.WorkerId };
+        if (t.Status != WorkStatus.Ready) return No("not_ready", $"\"{t.Title}\" isn't ready to be taken ({t.Status}).");
+        if (t.TaskVersion != c.ExpectedTaskVersion) return No("stale_task", $"\"{t.Title}\" has changed since you read it: read it again, then claim.");
+        if (TaskKind.ByHost(t.Kind) || !t.AllowedRoleIds.Contains(w.RoleId)) return No("not_allowed", $"\"{t.Title}\" isn't for your role.");
+        if (Busy(run, w.Id)) return No("busy", "You have a task already: hand it in first.");
+        return Assign(run, t, w.Id, now) is { } why ? No("unavailable", why) : new EngineeringResult { TaskId = t.Id, AttemptId = t.CurrentAttemptId, OwnerId = w.Id };
+    }
+
+    // ---------------------------------------------------------------- an attempt's course
+
+    private EngineeringResult Started(EngineeringRun run, Acknowledge c, DateTime now)
+    {
+        if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
+        if (!AttemptStatus.Active(a.Status)) return No("superseded", "That attempt is over.");
+        if (a.Status == AttemptStatus.Reserved) Start(run, a, t, now);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    private static void Start(EngineeringRun run, EngineeringAttempt a, EngineeringTask t, DateTime now)
+    {
+        (a.Status, a.StartedAt, a.Deadline, a.Overdue) = (AttemptStatus.Running, now, now.AddMinutes(run.Limits.TaskMinutes), false);
+        Set(t, WorkStatus.Running);
+    }
+
+    /// <summary>The attempt a worker's request is about, when it's that worker's and still the task's own; else why not.</summary>
+    private static (EngineeringAttempt? Attempt, EngineeringTask? Task, EngineeringResult? Refused) Own(EngineeringRun run, string workerId, string attemptId)
+    {
+        if (run.Phase == RunPhase.Cancelled) return (null, null, No("cancelled", "This run was stopped: nothing more is taken for it."));
+        if (run.Attempt(attemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return (null, null, No("unknown_attempt", "There's no such attempt in this run."));
+        if (a.WorkerId != workerId) return (null, null, No("not_owner", "That attempt was given to someone else."));
+        if (t.CurrentAttemptId != a.AttemptId || a.Status is AttemptStatus.Revoked or AttemptStatus.Interrupted or AttemptStatus.Failed)
+            return (null, null, No("superseded", "That attempt is over: the task was taken back or given out again. Stop work on it."));
+        return (a, t, null);
+    }
+
+    private EngineeringResult Ask(EngineeringRun run, AskQuestion c, DateTime now)
+    {
+        var (a, t, refused) = Own(run, c.WorkerId, c.AttemptId);
+        if (refused != null) return refused;
+        if (string.IsNullOrWhiteSpace(c.Text)) return No("empty", "Say what you need to know.");
+        if (a!.Status is not (AttemptStatus.Reserved or AttemptStatus.Running)) return No("not_running", a.Status == AttemptStatus.Blocked ? "You're waiting for an answer already." : "That attempt is handed in.");
+        if (a.Status == AttemptStatus.Reserved) Start(run, a, t!, now);   // asking shows it has its brief
+        // Its time stops while it waits for the person, and it keeps its task and its place.
+        (a.Status, a.Remaining, a.Deadline) = (AttemptStatus.Blocked, a.Deadline - now, null);
+        Set(t!, WorkStatus.Blocked);
+        var q = new EngineeringQuestion { QuestionId = newId(), AttemptId = a.AttemptId, Text = c.Text.Trim(), AskedAt = now };
+        run.Questions.Add(q);
+        return new EngineeringResult { TaskId = t!.Id, AttemptId = a.AttemptId, QuestionId = q.QuestionId };
+    }
+
+    private static EngineeringResult Answer(EngineeringRun run, AnswerQuestion c, DateTime now)
+    {
+        if (run.Questions.FirstOrDefault(q => q.QuestionId == c.QuestionId) is not { } q) return No("unknown_question", "There's no such question in this run.");
+        if (q.Status != EngineeringQuestion.Open) return No("question_closed", "That question isn't waiting for an answer any more.");
+        if (string.IsNullOrWhiteSpace(c.Text)) return No("empty", "Give the answer.");
+        if (run.Attempt(q.AttemptId) is not { Status: AttemptStatus.Blocked } a || run.TaskOf(a.TaskId) is not { } t) return No("question_closed", "Whoever asked is no longer waiting.");
+        (q.Status, q.Answer, q.AnsweredAt) = (EngineeringQuestion.Answered, c.Text.Trim(), now);
+        (a.Status, a.Deadline, a.Remaining) = (AttemptStatus.Running, now + (a.Remaining is { } left && left > TimeSpan.Zero ? left : TimeSpan.FromMinutes(run.Limits.TaskMinutes)), null);
+        Set(t, WorkStatus.Running);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId, QuestionId = q.QuestionId };
+    }
+
+    private static void Withdraw(EngineeringRun run, string attemptId)
+    {
+        foreach (var q in run.Questions.Where(q => q.AttemptId == attemptId && q.Status == EngineeringQuestion.Open)) q.Status = EngineeringQuestion.Withdrawn;
+    }
+
+    private static EngineeringResult Submit(EngineeringRun run, SubmitResult c, DateTime now)
+    {
+        var (a, t, refused) = Own(run, c.WorkerId, c.AttemptId);
+        if (refused != null) return refused;
+        if (t!.Id != c.TaskId) return No("wrong_task", "That attempt is at another task.");
+        // Only whoever was given the hand-off knows its id: a result without it isn't that worker's.
+        if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(c.HandoffId ?? ""), System.Text.Encoding.UTF8.GetBytes(a!.HandoffId)))
+            return No("wrong_handoff", "That isn't the hand-off id this attempt was given.");
+        if (a.Status is AttemptStatus.Submitted or AttemptStatus.Accepted) return No("already_submitted", "This attempt's result is in already.");
+        if (string.IsNullOrWhiteSpace(c.Summary)) return No("empty", "Say what you did or found (summary).");
+        var verdict = c.Verdict?.Trim().ToLowerInvariant();
+        // A review says clean or findings: one that doesn't say is never taken for clean.
+        if (t.Kind == TaskKind.Review && verdict is not (Clean or Findings)) return No("verdict_required", $"A review ends in a verdict: \"{Clean}\" when nothing needs fixing, \"{Findings}\" otherwise.");
+        Withdraw(run, a.AttemptId);
+        (a.Status, a.Summary, a.Verdict, a.Deadline, a.Remaining) = (AttemptStatus.Submitted, c.Summary.Trim(), t.Kind == TaskKind.Review ? verdict : null, null, null);
+        a.StartedAt ??= now;   // handed in before its brief was seen to be read: that's both
+        Set(t, WorkStatus.Submitted);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    private static EngineeringResult Captured(EngineeringRun run, Capture c)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
+        if (t.CurrentAttemptId != a.AttemptId) return No("superseded", "That attempt is over.");
+        // A worker's result is recorded once it has handed it in; the app's own work, while it's under way.
+        if (!(a.Status == AttemptStatus.Submitted || (a.Status == AttemptStatus.Running && a.WorkerId == Host))) return No("not_submitted", "That attempt has handed nothing in to record.");
+        var commit = string.IsNullOrWhiteSpace(c.OutputCommit) ? null : c.OutputCommit.Trim();
+        if (commit == null && t.Kind is TaskKind.Implementation or TaskKind.Integration) return No("no_output", "There's no commit holding its result, so nothing could start from it.");
+        (a.Status, a.OutputCommit) = (AttemptStatus.Accepted, commit);
+        t.OutputCommit = commit;
+        Set(t, WorkStatus.Accepted);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    private static EngineeringResult Failed(EngineeringRun run, Fail c, DateTime now)
+    {
+        if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
+        if (!AttemptStatus.Active(a.Status) || t.CurrentAttemptId != a.AttemptId) return No("superseded", "That attempt is over.");
+        Withdraw(run, a.AttemptId);
+        (a.Status, a.Error, a.Deadline) = (AttemptStatus.Failed, c.Reason, null);
+        // Given out again by itself only for a passing reason, and only as often as the person allowed.
+        if (c.Transient && a.Number <= run.Limits.Retries)
+        {
+            Set(t, WorkStatus.Ready, now);
+            t.Note = $"Given out again after: {c.Reason}";
+        }
+        else
+        {
+            Set(t, WorkStatus.Failed);
+            t.Note = c.Reason;
+        }
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    private static EngineeringResult Interrupted(EngineeringRun run, Interrupt c)
+    {
+        if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
+        if (!AttemptStatus.Active(a.Status) || t.CurrentAttemptId != a.AttemptId) return No("superseded", "That attempt is over.");
+        Withdraw(run, a.AttemptId);
+        // Nobody else gets the task, or this worker another, until someone has looked: its files may still be changing.
+        (a.Status, a.Error, a.Deadline) = (AttemptStatus.Interrupted, c.Reason, null);
+        Set(t, WorkStatus.Interrupted);
+        t.Note = c.Reason;
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    private static EngineeringResult Again(EngineeringRun run, string taskId, string from, DateTime now)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (run.TaskOf(taskId) is not { } t) return No("unknown_task", $"There's no task {taskId} in this run.");
+        if (t.Status != from) return No("not_" + from, $"\"{t.Title}\" isn't {from}, so there's nothing to give out again.");
+        Set(t, WorkStatus.Ready, now);
+        return new EngineeringResult { TaskId = t.Id };
+    }
+
+    private static EngineeringResult Done(EngineeringRun run, OperationDone c)
+    {
+        if (run.Operations.FirstOrDefault(o => o.OperationId == c.OperationId) is not { } op) return No("unknown_operation", "There's no such operation in this run.");
+        op.State = EngineeringOperation.Done;
+        if (op.Kind == EngineeringOperation.Launch && c.SessionId is { Length: > 0 } session && run.Worker(run.Attempt(op.AttemptId)?.WorkerId) is { } w) w.SessionId = session;
+        return new EngineeringResult { AttemptId = op.AttemptId };
+    }
+
+    // ---------------------------------------------------------------- the run as a whole
+
+    private static EngineeringResult Phase(EngineeringRun run, string from, string to)
+    {
+        if (run.Phase != from) return No("not_" + from, $"The run is {run.Phase}.");
+        run.Phase = to;
+        return new EngineeringResult();
+    }
+
+    private EngineeringResult Cancelled(EngineeringRun run)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped already.");
+        run.Phase = RunPhase.Cancelled;
+        // Whatever was to be started isn't; whoever is at work is to be stopped, and can hand nothing more in. Work is kept to look at.
+        foreach (var op in run.Operations.Where(o => o.State == EngineeringOperation.PendingState)) op.State = EngineeringOperation.Done;
+        foreach (var a in run.Attempts.Where(a => AttemptStatus.Active(a.Status)))
+        {
+            Withdraw(run, a.AttemptId);
+            (a.Status, a.Deadline) = (AttemptStatus.Revoked, null);
+            if (a.WorkerId != Host) run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Stop, AttemptId = a.AttemptId });
+        }
+        foreach (var t in run.Tasks.Where(t => t.Status != WorkStatus.Accepted)) Set(t, WorkStatus.Cancelled);
+        return new EngineeringResult();
+    }
+
+    /// <summary>
+    /// An attempt past its time is to be looked into, once. That alone gives its task to nobody else: whoever has it may
+    /// still be writing, and two at the same files is what the run exists to prevent.
+    /// </summary>
+    private EngineeringResult Overdue(EngineeringRun run, DateTime now)
+    {
+        foreach (var a in run.Attempts.Where(a => AttemptStatus.Active(a.Status) && !a.Overdue && a.Deadline is { } due && due <= now))
+        {
+            a.Overdue = true;
+            run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Reconcile, AttemptId = a.AttemptId });
+        }
+        return new EngineeringResult();
+    }
+}

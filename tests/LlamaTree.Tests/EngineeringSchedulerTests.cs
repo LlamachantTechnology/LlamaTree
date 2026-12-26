@@ -1,0 +1,551 @@
+using LlamaTree.Teams;
+using LlamaTree.Teams.Engineering;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// Engineering runs, before any agent is involved: a plan is checked against what the person agreed to; tasks become
+/// ready as what they depend on is accepted and are handed out in a settled order; one worker has a task at a time,
+/// whoever asks and however often; and a run that's paused, stopped or overdue starts nothing it shouldn't. No session,
+/// file or clock: the scheduler is given a run and a time, and the coordinator takes commands from many at once.
+/// </summary>
+public class EngineeringSchedulerTests
+{
+    private static readonly DateTime T0 = new(2026, 12, 26, 9, 0, 0, DateTimeKind.Utc);
+
+    /// <summary>A scheduler whose ids count up (t1, t2…), so a run is the same every time.</summary>
+    private static EngineeringScheduler Scheduler()
+    {
+        var (n, h) = (0, 0);
+        return new EngineeringScheduler(() => "t" + ++n, () => "h" + ++h);
+    }
+
+    /// <summary>A run with a writer role (up to two sessions) and one reviewer, two sessions at once, starting from the commit "base".</summary>
+    private static EngineeringRun NewRun(int active = 2, bool auto = true) => new()
+    {
+        RunId = "run", LeadSessionId = "lead", BaseCommit = "base", AutoAssign = auto,
+        Limits = new EngineeringLimits { MaxActive = active },
+        Roles =
+        [
+            new EngineeringRole { Id = "writer", Title = "Writer", Writes = true, Max = 2 },
+            new EngineeringRole { Id = "reviewer", Title = "Reviewer", Reviews = true },
+        ],
+    };
+
+    private static PlannedTask Planned(string key, string[]? after = null, string[]? scopes = null, int priority = 0, string role = "writer") => new()
+    {
+        Key = key, Title = "Do " + key, AllowedRoleIds = [role], DependsOn = [.. after ?? []], WriteScopes = [.. scopes ?? [key + "/"]],
+        Acceptance = [key + " works"], Priority = priority,
+    };
+
+    private static PlanProposal Plan(params PlannedTask[] tasks) => new() { Tasks = [.. tasks] };
+
+    private static EngineeringTask Of(EngineeringRun run, string key) => run.Tasks.Single(t => t.Key == key);
+    private static EngineeringTask Kind(EngineeringRun run, string kind) => run.Tasks.Single(t => t.Kind == kind);
+    private static EngineeringAttempt Now(EngineeringRun run, EngineeringTask task) => run.Attempt(task.CurrentAttemptId)!;
+
+    private static EngineeringResult Ok(EngineeringResult r)
+    {
+        Assert.True(r.Ok, r.Code + ": " + r.Message);
+        return r;
+    }
+
+    private static int request;
+    private static string Id() => "r" + Interlocked.Increment(ref request);
+
+    /// <summary>The worker with the task reads its brief, hands in, and the app records the commit: the task is accepted.</summary>
+    private static void Finish(EngineeringScheduler s, EngineeringRun run, string key, string commit)
+    {
+        var (t, a) = (Of(run, key), Now(run, Of(run, key)));
+        Ok(s.Apply(run, new Acknowledge(a.AttemptId), T0));
+        Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done"), T0));
+        Ok(s.Apply(run, new Capture(a.AttemptId, commit), T0));
+    }
+
+    // ---------------------------------------------------------------- the plan
+
+    [Fact]
+    public void An_accepted_plan_is_ordered_by_what_depends_on_what_and_gets_the_apps_own_tasks()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+
+        // "tests" is given first but needs "rule": it comes after it. A label stays a label; the ids are the app's.
+        var r = Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("tests", ["rule"]), Planned("rule"), Planned("wording"))), T0));
+
+        Assert.Equal(["rule", "tests", "wording", "", "", ""], run.Tasks.Select(t => t.Key));
+        Assert.Equal(Of(run, "rule").Id, r.TaskIds!["rule"]);
+        Assert.DoesNotContain(run.Tasks, t => t.Id is "rule" or "tests");
+        Assert.Equal(1, run.PlanRevision);
+        Assert.Equal(RunPhase.Active, run.Phase);
+
+        // Combined: what nothing else builds on ("rule" is inside "tests"). Checked and reviewed: the combined result.
+        var combine = Kind(run, TaskKind.Integration);
+        Assert.Equal([Of(run, "tests").Id, Of(run, "wording").Id], combine.DependsOn);
+        Assert.Equal([combine.Id], Kind(run, TaskKind.Verification).DependsOn);
+        Assert.Equal([combine.Id], Kind(run, TaskKind.Review).DependsOn);
+        Assert.Equal(["reviewer"], Kind(run, TaskKind.Review).AllowedRoleIds);
+    }
+
+    private static readonly (string Expected, PlannedTask[] Tasks)[] Bad =
+    [
+        ("no tasks", []),
+        ("Two tasks have the key \"A\"", [Planned("a"), Planned("A")]),
+        ("depends on itself", [Planned("a", ["a"])]),
+        ("isn't a task in the plan", [Planned("a", ["gone"])]),
+        ("in a circle", [Planned("a", ["b"]), Planned("b", ["a"]), Planned("c")]),
+        ("isn't in this run", [Planned("a", role: "admin")]),
+        ("may not", [Planned("a", role: "reviewer")]),
+        ("needs what it's accepted by", [new PlannedTask { Key = "a", Title = "A", AllowedRoleIds = ["writer"] }]),
+        ("needs what it's accepted by", [new PlannedTask { Key = "a", Title = "A", AllowedRoleIds = ["writer"], Acceptance = ["  "] }]),
+        ("needs a title", [new PlannedTask { Key = "a", AllowedRoleIds = ["writer"], Acceptance = ["x"] }]),
+        ("has no key", [new PlannedTask { Title = "A", AllowedRoleIds = ["writer"], Acceptance = ["x"] }]),
+        ("names nobody", [new PlannedTask { Key = "a", Title = "A", Acceptance = ["x"] }]),
+        ("LlamaTree adds the combining", [new PlannedTask { Key = "a", Kind = "verification", Title = "A", AllowedRoleIds = ["writer"], Acceptance = ["x"] }]),
+        ("isn't a path from the repository's top", [Planned("a", scopes: ["C:/Windows/"])]),
+        ("steps through", [Planned("a", scopes: ["src/../../secrets"])]),
+        ("allows 12", [.. Enumerable.Range(0, 13).Select(i => Planned("t" + i))]),
+    ];
+
+    public static TheoryData<int> BadPlans => [.. Enumerable.Range(0, Bad.Length)];
+
+    [Theory]
+    [MemberData(nameof(BadPlans))]
+    public void A_plan_that_cant_run_is_refused_whole_with_what_is_wrong(int which)
+    {
+        var (expected, tasks) = Bad[which];
+        var (s, run) = (Scheduler(), NewRun());
+
+        var r = s.Apply(run, new SubmitPlan("p1", 0, Plan(tasks)), T0);
+
+        Assert.False(r.Ok);
+        Assert.Equal("invalid_plan", r.Code);
+        Assert.Contains(r.Errors!, e => e.Contains(expected));
+        Assert.Empty(run.Tasks);
+        Assert.Equal(RunPhase.Planning, run.Phase);
+    }
+
+    [Fact]
+    public void A_plan_made_for_another_revision_is_refused()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+
+        Assert.Equal("stale_plan", s.Apply(run, new SubmitPlan("p0", 3, Plan(Planned("a"))), T0).Code);
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        Assert.Equal("stale_plan", s.Apply(run, new SubmitPlan("p2", 0, Plan(Planned("b"))), T0).Code);
+        // Changing a plan under way isn't built yet: it says so, and changes nothing.
+        Assert.Equal("replan_unsupported", s.Apply(run, new SubmitPlan("p3", 1, Plan(Planned("b"))), T0).Code);
+        Assert.Equal("a", run.Tasks[0].Key);
+    }
+
+    [Theory]
+    [InlineData("src/Leave/", "src/Leave/")]
+    [InlineData(@"src\Leave\", "src/Leave/")]
+    [InlineData(" docs/guide.md ", "docs/guide.md")]
+    [InlineData("/etc/passwd", null)]
+    [InlineData("~/notes", null)]
+    [InlineData("C:\\repo\\src", null)]
+    [InlineData("src/../other", null)]
+    [InlineData("./src", null)]
+    [InlineData("src//x", null)]
+    [InlineData(".git/hooks/", null)]
+    [InlineData("src/.GIT/x", null)]
+    [InlineData("src/name./x", null)]
+    [InlineData("src/*.cs", null)]
+    [InlineData("", null)]
+    public void A_write_scope_is_a_path_inside_the_repository(string raw, string? kept) =>
+        Assert.Equal(kept, PlanValidator.Scope(raw, out _));
+
+    [Theory]
+    [InlineData("src/", "src/Leave/", true)]
+    [InlineData("src/Leave/", "src/", true)]
+    [InlineData("src/a.cs", "src/a.cs", true)]
+    [InlineData("SRC/", "src/x.cs", true)]        // a file system that ignores case would make these one
+    [InlineData("src", "src/x.cs", true)]         // named without its "/", it's still the folder
+    [InlineData("src/", "srcs/", false)]
+    [InlineData("src/a.cs", "src/a.cs.bak", false)]
+    [InlineData("Domain/", "Tests/", false)]
+    public void Two_scopes_overlap_when_one_holds_the_other(string a, string b, bool overlap)
+    {
+        Assert.Equal(overlap, PlanValidator.Overlap([a], [b]));
+        Assert.True(PlanValidator.Overlap([], [b]));   // none given: anywhere
+    }
+
+    // ---------------------------------------------------------------- who gets what
+
+    [Fact]
+    public void A_task_starts_from_what_it_depends_on_while_an_unrelated_one_waits_for_the_person()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"), Planned("b"), Planned("c", ["a"]))), T0));
+
+        // Two places: a and b start, each with a worker of its own, from the run's base. c waits for a.
+        var (a, b, c) = (Of(run, "a"), Of(run, "b"), Of(run, "c"));
+        Assert.Equal([WorkStatus.Reserved, WorkStatus.Reserved, WorkStatus.Pending], new[] { a.Status, b.Status, c.Status });
+        Assert.NotEqual(Now(run, a).WorkerId, Now(run, b).WorkerId);
+        Assert.Equal(["base"], Now(run, a).InputCommits);
+        Assert.Equal(2, run.Operations.Count(o => o.Kind == EngineeringOperation.Launch));
+
+        // b asks the person something. It keeps its task and its worker.
+        Ok(s.Apply(run, new Acknowledge(Now(run, b).AttemptId), T0));
+        var q = Ok(s.Apply(run, new AskQuestion(Id(), Now(run, b).WorkerId, Now(run, b).AttemptId, "Half days too?"), T0));
+        Assert.Equal(WorkStatus.Blocked, b.Status);
+
+        // a is accepted: c starts, from a's commit, with a's worker, though b still waits.
+        var first = Now(run, a).WorkerId;
+        Finish(s, run, "a", "commit-a");
+        Assert.Equal(WorkStatus.Reserved, c.Status);
+        Assert.Equal(["commit-a"], Now(run, c).InputCommits);
+        Assert.Equal(first, Now(run, c).WorkerId);
+        Assert.Equal(WorkStatus.Blocked, b.Status);
+        Assert.Equal(RunStatus.Active, EngineeringScheduler.Status(run));   // a question alone doesn't hold the run
+
+        // c finishes before b is answered. Only then is the whole run waiting for the person.
+        Finish(s, run, "c", "commit-c");
+        Assert.Equal(WorkStatus.Accepted, c.Status);
+        Assert.Equal(RunStatus.WaitingForUser, EngineeringScheduler.Status(run));
+
+        Ok(s.Apply(run, new AnswerQuestion(q.QuestionId!, "Yes."), T0));
+        Assert.Equal(WorkStatus.Running, b.Status);
+        Assert.Equal(RunStatus.Active, EngineeringScheduler.Status(run));
+    }
+
+    [Fact]
+    public async Task Two_that_claim_one_task_at_the_same_moment_one_gets_it()
+    {
+        // Workers take tasks themselves here, and both are free once a is accepted.
+        var (s, run) = (Scheduler(), NewRun(auto: false));
+        run.Workers = [new EngineeringWorker { Id = "w1", RoleId = "writer" }, new EngineeringWorker { Id = "w2", RoleId = "writer" }];
+        var saved = 0;
+        await using var coordinator = new EngineeringCoordinator(run, s, save: _ => { Interlocked.Increment(ref saved); return Task.CompletedTask; });
+        Ok(await coordinator.SendAsync(new SubmitPlan("p1", 0, Plan(Planned("a"), Planned("c", ["a"])))));
+        var a = Of(coordinator.Run, "a");
+        var mine = Ok(await coordinator.SendAsync(new ClaimTask("c0", "w1", a.Id, a.TaskVersion)));
+        var attempt = coordinator.Run.Attempt(mine.AttemptId)!;
+        Ok(await coordinator.SendAsync(new SubmitResult("s0", "w1", a.Id, attempt.AttemptId, attempt.HandoffId, "done")));
+        Ok(await coordinator.SendAsync(new Capture(attempt.AttemptId, "commit-a")));
+        var c = Of(coordinator.Run, "c");
+        Assert.Equal(WorkStatus.Ready, c.Status);
+        var before = saved;
+
+        // Both ask at once, from their own threads, against the same version of the task.
+        using var go = new Barrier(2);
+        var answers = await Task.WhenAll(new[] { "w1", "w2" }.Select(w => Task.Run(() =>
+        {
+            go.SignalAndWait();
+            return coordinator.SendAsync(new ClaimTask("claim-" + w, w, c.Id, c.TaskVersion));
+        })));
+
+        var won = Assert.Single(answers, r => r.Ok);
+        var lost = Assert.Single(answers, r => !r.Ok);
+        Assert.Equal("already_claimed", lost.Code);
+        Assert.Equal(won.OwnerId, lost.OwnerId);   // the loser is told who has it
+        var after = coordinator.Run;
+        Assert.Single(after.Attempts, x => x.TaskId == c.Id);
+        Assert.Equal(won.OwnerId, after.Attempt(Of(after, "c").CurrentAttemptId)!.WorkerId);
+        Assert.Equal(["commit-a"], after.Attempt(won.AttemptId)!.InputCommits);
+        Assert.Equal(before + 1, saved);   // only the one that changed the run was kept
+    }
+
+    [Fact]
+    public void The_same_request_sent_again_gets_the_same_answer_and_changes_nothing()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        var (t, a) = (Of(run, "a"), Now(run, Of(run, "a")));
+        var send = new SubmitResult("s1", a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done");
+
+        var first = Ok(s.Apply(run, send, T0));
+        var version = run.Version;
+        var again = s.Apply(run, send with { }, T0.AddMinutes(5));   // a connection dropped: the worker asks again
+
+        Assert.Same(first, again);
+        Assert.Equal(version, run.Version);
+        Assert.Single(run.Attempts);
+
+        // The id of one request isn't another's.
+        Assert.Equal("request_reused", s.Apply(run, send with { Summary = "something else" }, T0).Code);
+        Assert.Equal("done", a.Summary);
+    }
+
+    [Fact]
+    public void Tasks_that_may_change_the_same_files_dont_run_at_the_same_time()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a", scopes: ["src/"]), Planned("b", scopes: ["src/Leave/"]), Planned("c", scopes: ["docs/"]))), T0));
+
+        // b is passed over, with the reason shown, and c behind it starts.
+        Assert.Equal([WorkStatus.Reserved, WorkStatus.Ready, WorkStatus.Reserved], run.Tasks.Take(3).Select(t => t.Status));
+        Assert.Contains("\"Do a\"", Of(run, "b").Note);
+
+        Finish(s, run, "a", "commit-a");
+        Assert.Equal(WorkStatus.Reserved, Of(run, "b").Status);
+        Assert.Null(Of(run, "b").Note);
+    }
+
+    [Fact]
+    public void With_one_place_the_most_pressing_goes_first_then_the_plans_own_order()
+    {
+        var (s, run) = (Scheduler(), NewRun(active: 1));
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("low"), Planned("also-low"), Planned("urgent", priority: 5))), T0));
+
+        // Why the others aren't started is on each of them, for the board.
+        Assert.Contains("may use 1 at once", Of(run, "low").Note);
+        var order = new List<string>();
+        while (run.Tasks.FirstOrDefault(t => t.Kind == TaskKind.Implementation && t.Status == WorkStatus.Reserved) is { } next)
+        {
+            Assert.Single(run.Tasks, t => WorkStatus.Held(t.Status));   // never two at once
+            order.Add(next.Key);
+            Finish(s, run, next.Key, "commit-" + next.Key);
+        }
+
+        Assert.Equal(["urgent", "low", "also-low"], order);
+    }
+
+    [Fact]
+    public void A_result_is_taken_only_from_the_worker_it_was_given_to_with_its_handoff_id()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"), Planned("b"))), T0));
+        var (t, a, other) = (Of(run, "a"), Now(run, Of(run, "a")), Now(run, Of(run, "b")));
+
+        Assert.Equal("not_owner", s.Apply(run, new SubmitResult(Id(), other.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done"), T0).Code);
+        Assert.Equal("wrong_handoff", s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, other.HandoffId, "done"), T0).Code);
+        Assert.Equal("wrong_task", s.Apply(run, new SubmitResult(Id(), a.WorkerId, Of(run, "b").Id, a.AttemptId, a.HandoffId, "done"), T0).Code);
+        Assert.Equal("empty", s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, " "), T0).Code);
+        Assert.Equal(WorkStatus.Reserved, t.Status);
+
+        // Handed in before the brief was seen to be read: that counts as both. Handing in isn't being accepted.
+        Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done"), T0));
+        Assert.Equal(WorkStatus.Submitted, t.Status);
+        Assert.Equal("already_submitted", s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "more"), T0).Code);
+        // Nothing can start from a result with no commit.
+        Assert.Equal("no_output", s.Apply(run, new Capture(a.AttemptId, null), T0).Code);
+        Assert.Equal("not_submitted", s.Apply(run, new Capture(other.AttemptId, "x"), T0).Code);
+    }
+
+    // ---------------------------------------------------------------- when things go wrong
+
+    [Fact]
+    public void An_overdue_worker_is_looked_into_once_and_its_task_goes_to_nobody_else()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        var (t, a) = (Of(run, "a"), Now(run, Of(run, "a")));
+        Ok(s.Apply(run, new Acknowledge(a.AttemptId), T0));
+
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(44)));
+        Assert.DoesNotContain(run.Operations, o => o.Kind == EngineeringOperation.Reconcile);
+
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(46)));
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(90)));
+        Assert.Single(run.Operations, o => o.Kind == EngineeringOperation.Reconcile && o.AttemptId == a.AttemptId);
+        // It may still be writing: the task is still its own, and it can still hand in.
+        Assert.Equal(WorkStatus.Running, t.Status);
+        Assert.Single(run.Attempts);
+        Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "late, but done"), T0.AddMinutes(91)));
+    }
+
+    [Fact]
+    public void Time_spent_waiting_for_the_person_isnt_the_workers()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        var a = Now(run, Of(run, "a"));
+        Ok(s.Apply(run, new Acknowledge(a.AttemptId), T0));
+        var q = Ok(s.Apply(run, new AskQuestion(Id(), a.WorkerId, a.AttemptId, "Which?"), T0.AddMinutes(10)));
+
+        Ok(s.Apply(run, new Tick(), T0.AddHours(8)));   // the person was away all day
+        Assert.DoesNotContain(run.Operations, o => o.Kind == EngineeringOperation.Reconcile);
+
+        Ok(s.Apply(run, new AnswerQuestion(q.QuestionId!, "That one."), T0.AddHours(8)));
+        Assert.Equal(T0.AddHours(8).AddMinutes(35), a.Deadline);   // the 35 minutes it had left
+        Assert.Equal("question_closed", s.Apply(run, new AnswerQuestion(q.QuestionId!, "Again."), T0).Code);
+    }
+
+    [Fact]
+    public void A_lost_worker_keeps_its_task_until_someone_has_looked_then_another_go_starts()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"), Planned("b", ["a"]))), T0));
+        var (t, a) = (Of(run, "a"), Now(run, Of(run, "a")));
+        Ok(s.Apply(run, new Acknowledge(a.AttemptId), T0));
+
+        Ok(s.Apply(run, new Interrupt(a.AttemptId, "Its session closed."), T0));
+        Assert.Equal(WorkStatus.Interrupted, t.Status);
+        Assert.Single(run.Attempts);   // not given out again by itself
+        Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(run));
+        Assert.Equal("superseded", s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done"), T0).Code);
+
+        Ok(s.Apply(run, new Release(t.Id), T0));
+        var second = Now(run, t);
+        Assert.Equal((2, WorkStatus.Reserved), (second.Number, t.Status));
+        Assert.NotEqual(a.HandoffId, second.HandoffId);
+        // The first go's hand-off is worth nothing now, even to the same worker.
+        Assert.Equal("superseded", s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done"), T0).Code);
+    }
+
+    [Fact]
+    public void A_passing_failure_is_tried_again_once_and_any_other_waits_for_the_person()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        var t = Of(run, "a");
+
+        Ok(s.Apply(run, new Fail(Now(run, t).AttemptId, "The agent's service was busy.", Transient: true), T0));
+        Assert.Equal((2, WorkStatus.Reserved), (Now(run, t).Number, t.Status));
+
+        Ok(s.Apply(run, new Fail(Now(run, t).AttemptId, "The agent's service was busy.", Transient: true), T0));
+        Assert.Equal(WorkStatus.Failed, t.Status);
+        Assert.Equal("The agent's service was busy.", t.Note);
+        Assert.Equal(2, run.Attempts.Count);
+        Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(run));
+
+        Assert.Equal("not_interrupted", s.Apply(run, new Release(t.Id), T0).Code);
+        Ok(s.Apply(run, new Retry(t.Id), T0));
+        Assert.Equal((3, WorkStatus.Reserved), (Now(run, t).Number, t.Status));
+    }
+
+    [Fact]
+    public void A_paused_run_starts_nothing_new_and_a_stopped_one_takes_nothing_more()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"), Planned("b", ["a"]), Planned("c"))), T0));
+        var c = Now(run, Of(run, "c"));
+
+        // Paused: what's under way goes on and is accepted, and b, now ready, isn't started.
+        Ok(s.Apply(run, new Pause(), T0));
+        Finish(s, run, "a", "commit-a");
+        Assert.Equal(WorkStatus.Ready, Of(run, "b").Status);
+        Assert.Equal(RunStatus.Paused, EngineeringScheduler.Status(run));
+        Ok(s.Apply(run, new Resume(), T0));
+        Assert.Equal(WorkStatus.Reserved, Of(run, "b").Status);
+
+        // Stopped: both workers are to be stopped, accepted work is kept, and a late result is refused.
+        Ok(s.Apply(run, new Cancel(), T0));
+        Assert.Equal(2, run.Operations.Count(o => o.Kind == EngineeringOperation.Stop && o.State == EngineeringOperation.PendingState));
+        Assert.DoesNotContain(run.Operations, o => o.Kind == EngineeringOperation.Launch && o.State == EngineeringOperation.PendingState);
+        Assert.Equal([WorkStatus.Accepted, WorkStatus.Cancelled, WorkStatus.Cancelled], run.Tasks.Take(3).Select(t => t.Status));
+        Assert.Equal(AttemptStatus.Revoked, c.Status);
+        Assert.Equal("cancelled", s.Apply(run, new SubmitResult(Id(), c.WorkerId, c.TaskId, c.AttemptId, c.HandoffId, "done"), T0).Code);
+        Assert.Equal("cancelled", s.Apply(run, new Retry(Of(run, "b").Id), T0).Code);
+        Assert.Equal(RunStatus.Cancelled, EngineeringScheduler.Status(run));
+    }
+
+    // ---------------------------------------------------------------- the whole run
+
+    [Theory]
+    [InlineData("clean", RunStatus.Finished)]
+    [InlineData("findings", RunStatus.NeedsDecision)]
+    public void A_run_ends_when_the_pieces_are_combined_checked_and_reviewed_and_a_reviewers_finding_isnt_overruled(string verdict, string ends)
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"), Planned("b"))), T0));
+        Finish(s, run, "a", "commit-a");
+        Finish(s, run, "b", "commit-b");
+
+        // Combining is the app's: it starts by itself, from both pieces, with nobody's session.
+        var combine = Kind(run, TaskKind.Integration);
+        Assert.Equal(WorkStatus.Running, combine.Status);
+        Assert.Equal(EngineeringScheduler.Host, Now(run, combine).WorkerId);
+        Assert.Equal(["commit-a", "commit-b"], Now(run, combine).InputCommits);
+        Assert.Single(run.Operations, o => o.Kind == EngineeringOperation.Integrate);
+        Assert.Equal(RunStatus.Verifying, EngineeringScheduler.Status(run));
+        Ok(s.Apply(run, new Capture(Now(run, combine).AttemptId, "candidate"), T0));
+
+        // The checks and the review both read the candidate, at the same time.
+        var (check, review) = (Kind(run, TaskKind.Verification), Kind(run, TaskKind.Review));
+        Assert.Equal(["candidate"], Now(run, check).InputCommits);
+        Assert.Equal(["candidate"], Now(run, review).InputCommits);
+        Assert.Equal("reviewer", Now(run, review).RoleId);
+        Ok(s.Apply(run, new Capture(Now(run, check).AttemptId, null), T0));
+
+        // A review that gives no verdict isn't in, whatever it says.
+        var r = Now(run, review);
+        Assert.Equal("verdict_required", s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Looks fine."), T0).Code);
+        Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", verdict), T0));
+        Ok(s.Apply(run, new Capture(r.AttemptId, null), T0));
+
+        Assert.All(run.Tasks, t => Assert.Equal(WorkStatus.Accepted, t.Status));
+        Assert.Equal(ends, EngineeringScheduler.Status(run));
+    }
+
+    [Fact]
+    public async Task A_change_that_cant_be_kept_isnt_made()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        var fail = false;
+        var seen = new List<int>();
+        await using var coordinator = new EngineeringCoordinator(run, s, save: _ => fail ? throw new IOException("The disk is full.") : Task.CompletedTask);
+        coordinator.Committed += r => seen.Add(r.Version);
+        Ok(await coordinator.SendAsync(new SubmitPlan("p1", 0, Plan(Planned("a")))));
+        var before = coordinator.Run;
+        var a = before.Attempt(Of(before, "a").CurrentAttemptId)!;
+
+        fail = true;
+        var r = await coordinator.SendAsync(new SubmitResult("s1", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done"));
+
+        Assert.Equal("not_saved", r.Code);
+        Assert.Contains("The disk is full.", r.Message);
+        Assert.Same(before, coordinator.Run);
+        Assert.Equal(WorkStatus.Reserved, Of(coordinator.Run, "a").Status);
+
+        // Once it can be kept, the same request goes through: nothing remembered it as done.
+        fail = false;
+        Ok(await coordinator.SendAsync(new SubmitResult("s1", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done")));
+        Assert.Equal(WorkStatus.Submitted, Of(coordinator.Run, "a").Status);
+        Assert.Equal([1, 2], seen);
+        // A refused command isn't kept either, and the run the others read is never changed under them.
+        Assert.Equal("unknown_task", (await coordinator.SendAsync(new Retry("nope"))).Code);
+        Assert.Equal(WorkStatus.Reserved, Of(before, "a").Status);
+    }
+
+    // ---------------------------------------------------------------- the preview's boundary
+
+    [Fact]
+    public void Engineering_runs_are_off_unless_the_profile_turns_the_preview_on()
+    {
+        using var temp = new TempFolder();
+        Assert.False(EngineeringFeature.Enabled(temp.Path));
+
+        foreach (var off in new[] { "", "not json", "[]", "{}", """{ "preview": false }""", """{ "preview": "true" }""" })
+        {
+            File.WriteAllText(temp.File(EngineeringFeature.FileName), off);
+            Assert.False(EngineeringFeature.Enabled(temp.Path), off);
+        }
+
+        File.WriteAllText(temp.File(EngineeringFeature.FileName), """{ "preview": true }""");
+        Assert.True(EngineeringFeature.Enabled(temp.Path));
+        Assert.False(EngineeringFeature.Enabled(temp.File("no-such-folder")));
+    }
+
+    [Fact]
+    public void A_session_works_in_one_team_at_a_time_of_either_kind()
+    {
+        var teams = new TeamStore(null);
+        teams.Add(new Team
+        {
+            Lead = "workflow-lead",
+            Members = [new TeamMember { Role = "lead", Lead = true, Session = "workflow-lead" }, new TeamMember { Role = "reviewer", Session = "workflow-helper" }],
+        });
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        Ok(s.Apply(run, new OperationDone(run.Operations.Single().OperationId, "run-worker"), T0));
+        EngineeringRun[] runs = [run];
+
+        Assert.Null(EngineeringFeature.WhyNotLead("free", teams, runs));
+        Assert.Contains("running a workflow", EngineeringFeature.WhyNotLead("workflow-lead", teams, runs));
+        Assert.Contains("collaborator in another session's workflow", EngineeringFeature.WhyNotLead("workflow-helper", teams, runs));
+        Assert.Contains("leading an engineering run already", EngineeringFeature.WhyNotLead("lead", teams, runs));
+        Assert.Contains("working in another session's engineering run", EngineeringFeature.WhyNotLead("run-worker", teams, runs));
+
+        // And the other way round: a run's sessions can't start a workflow.
+        Assert.Null(EngineeringFeature.WhyNotWorkflow("free", runs));
+        Assert.Contains("leading an engineering run", EngineeringFeature.WhyNotWorkflow("lead", runs));
+        Assert.Contains("working in another session's", EngineeringFeature.WhyNotWorkflow("run-worker", runs));
+
+        // A run that was stopped has no claim on anyone.
+        Ok(s.Apply(run, new Cancel(), T0));
+        Assert.Null(EngineeringFeature.WhyNotLead("lead", teams, runs));
+        Assert.Null(EngineeringFeature.WhyNotWorkflow("run-worker", runs));
+    }
+}

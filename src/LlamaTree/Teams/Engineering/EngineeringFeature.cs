@@ -1,0 +1,54 @@
+using System.Text.Json;
+
+namespace LlamaTree.Teams.Engineering;
+
+/// <summary>
+/// Whether engineering runs are on for a profile, and which sessions are spoken for. They're a preview, off unless the
+/// profile's data folder says otherwise, and with them off everything else (workflows, their tools, saved teams) is
+/// exactly as it was. A session works in one team at a time, of either kind: it can't lead a run while it leads or
+/// takes part in a workflow, nor the other way round.
+/// </summary>
+internal static class EngineeringFeature
+{
+    /// <summary>The file in the profile's data folder that turns the preview on: { "preview": true }.</summary>
+    public const string FileName = "engineering.json";
+
+    /// <summary>On only when <paramref name="dataFolder"/> has the file and it says so; anything else (no file, one that can't be read) is off.</summary>
+    public static bool Enabled(string dataFolder)
+    {
+        try
+        {
+            var path = Path.Combine(dataFolder, FileName);
+            if (!File.Exists(path)) return false;
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("preview", out var on) && on.ValueKind == JsonValueKind.True;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>A run that still has a claim on its sessions: not stopped, and not finished.</summary>
+    public static bool Live(EngineeringRun run) => run.Phase != RunPhase.Cancelled && EngineeringScheduler.Status(run) != RunStatus.Finished;
+
+    /// <summary>The live run <paramref name="session"/> leads or works in, or null.</summary>
+    public static EngineeringRun? RunOf(string session, IEnumerable<EngineeringRun> runs) =>
+        runs.FirstOrDefault(r => Live(r) && (r.LeadSessionId == session || r.Workers.Any(w => w.SessionId == session)));
+
+    /// <summary>Why <paramref name="session"/> can't lead a new run now, in words for the person; null when it can.</summary>
+    public static string? WhyNotLead(string session, TeamStore teams, IEnumerable<EngineeringRun> runs)
+    {
+        if (teams.IsLead(session)) return "This session is running a workflow. End that workflow first (its menu › Workflow › End this workflow).";
+        if (teams.OfCollaborator(session) is { } part) return $"This session is a collaborator in another session's workflow ({part.Member.Role}). Start the run in a session of your own.";
+        if (RunOf(session, runs) is { } run)
+            return run.LeadSessionId == session ? "This session is leading an engineering run already. Stop that run first." : "This session is working in another session's engineering run.";
+        return null;
+    }
+
+    /// <summary>Why <paramref name="session"/> can't start a workflow now; null when no engineering run has it.</summary>
+    public static string? WhyNotWorkflow(string session, IEnumerable<EngineeringRun> runs) =>
+        RunOf(session, runs) is not { } run ? null
+        : run.LeadSessionId == session ? "This session is leading an engineering run. Stop that run before starting a workflow."
+        : "This session is working in another session's engineering run.";
+}
