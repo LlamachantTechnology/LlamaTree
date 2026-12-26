@@ -1,0 +1,140 @@
+using System.Collections.Concurrent;
+
+namespace LlamaTree.Teams.Engineering;
+
+/// <summary>What the person chose for a new run: its goal, who takes part, its limits and its checks. None of it comes from an agent.</summary>
+internal sealed record EngineeringStart(string Goal, IReadOnlyList<EngineeringRole> Roles, IReadOnlyList<CheckProfile> Checks, EngineeringLimits? Limits = null,
+    IReadOnlyList<string>? Constraints = null);
+
+/// <summary>
+/// The engineering runs of one profile: read from disk when LlamaTree starts (and what was under way then held, see
+/// <see cref="Restarted"/>), each with the coordinator that takes its commands, and the one place that says which
+/// session is in which run. A session is in one team at a time, of either kind, and that's decided here and in
+/// <see cref="EngineeringFeature"/>, not by which tools an agent happens to see.
+/// </summary>
+/// <param name="teams">The fixed workflows' teams, so a session leading or working in one can't lead a run. Null: none (tests).</param>
+/// <param name="attach">Called for each run as it's opened or started, to carry out what it needs done (<see cref="EngineeringDispatch"/>).</param>
+internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null, Action<EngineeringCoordinator>? attach = null, Func<string>? newId = null)
+{
+    private readonly ConcurrentDictionary<string, EngineeringCoordinator> runs = new(StringComparer.Ordinal);
+    private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
+    private readonly Lock starting = new();
+
+    public EngineeringStore Store { get; } = new(dataFolder);
+
+    /// <summary>Whether the preview is on for this profile. Off, no run is started; those there already can still be read and stopped.</summary>
+    public bool Enabled => EngineeringFeature.Enabled(dataFolder);
+
+    public IReadOnlyList<EngineeringRun> All => [.. runs.Values.Select(c => c.Run)];
+
+    public EngineeringCoordinator? Of(string runId) => runs.GetValueOrDefault(runId);
+
+    /// <summary>Raised after any run changed, with the run as it now is.</summary>
+    public event Action<EngineeringRun>? Changed;
+
+    /// <summary>
+    /// Opens every run kept on disk. Call once, before any agent's call is taken: until then nobody is known to be in
+    /// a run. What couldn't be opened, in words for the person.
+    /// </summary>
+    public async Task<List<string>> OpenAsync()
+    {
+        var (found, problems) = Store.Load();
+        foreach (var run in found)
+        {
+            var coordinator = Add(run);
+            // Whatever was under way when LlamaTree closed is held until someone has looked: nothing starts twice.
+            var held = await coordinator.SendAsync(new Restarted());
+            if (!held.Ok) problems.Add($"The engineering run {run.RunId} couldn't be reopened: {held.Message}");
+            else attach?.Invoke(coordinator);
+        }
+        return problems;
+    }
+
+    private EngineeringCoordinator Add(EngineeringRun run)
+    {
+        var coordinator = new EngineeringCoordinator(run, new EngineeringScheduler(), save: Store.SaveAsync);
+        coordinator.Committed += r => Changed?.Invoke(r);
+        runs[run.RunId] = coordinator;
+        return coordinator;
+    }
+
+    /// <summary>
+    /// Starts a run led by <paramref name="lead"/> in the repository at <paramref name="directory"/>, from its current
+    /// commit. Throws <see cref="ArgumentException"/> in words for the person when it can't: the preview is off, the
+    /// session is in another team, or there's nothing to start from. Local work not committed is left alone and left
+    /// out; <see cref="CandidateBuilder.BaseAsync"/> lists it for whoever asks first.
+    /// </summary>
+    public async Task<EngineeringRun> StartAsync(string lead, string directory, EngineeringStart start)
+    {
+        if (!Enabled) throw new ArgumentException("Engineering runs are a preview that's off for this profile.");
+        if (string.IsNullOrWhiteSpace(start.Goal)) throw new ArgumentException("Say what the run is to do.");
+        if (start.Roles.Count == 0 || !start.Roles.Any(r => r.Writes)) throw new ArgumentException("A run needs someone who writes.");
+        if (start.Roles.Select(r => r.Id).Distinct().Count() != start.Roles.Count || start.Roles.Any(r => string.IsNullOrWhiteSpace(r.Id) || LlamaTree.Sessions.Agents.For(r.Command) == null))
+            throw new ArgumentException("Each role needs a name of its own and an AI agent LlamaTree can start.");
+        var from = await CandidateBuilder.BaseAsync(directory);
+        if (from.Commit == null) throw new ArgumentException(from.Problem);
+        var root = await Git.GitService.GetTopLevelAsync(directory) ?? throw new ArgumentException("This folder isn't in a Git repository.");
+
+        EngineeringCoordinator coordinator;
+        lock (starting)   // two starts for one session at the same moment: the second finds the first
+        {
+            if (EngineeringFeature.WhyNotLead(lead, teams ?? new TeamStore(null), All) is { } why) throw new ArgumentException(why);
+            var run = new EngineeringRun
+            {
+                RunId = newId(), LeadSessionId = lead, RepoIdentity = Path.GetFullPath(root), BaseCommit = from.Commit, Goal = start.Goal.Trim(),
+                Constraints = [.. start.Constraints ?? []], Limits = start.Limits ?? new EngineeringLimits(), Roles = [.. start.Roles], Checks = [.. start.Checks],
+            };
+            try { Store.Save(run); }   // on disk before anyone can act on it
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new ArgumentException("The run couldn't be saved, so it wasn't started: " + ex.Message); }
+            coordinator = Add(run);
+        }
+        attach?.Invoke(coordinator);
+        Changed?.Invoke(coordinator.Run);
+        return coordinator.Run;
+    }
+
+    /// <summary>The live run <paramref name="session"/> leads or works in, or null.</summary>
+    public EngineeringRun? RunOf(string session) => EngineeringFeature.RunOf(session, All);
+
+    /// <summary>Why <paramref name="session"/> can't start a workflow now; null when no run has it.</summary>
+    public string? WhyNotWorkflow(string session) => EngineeringFeature.WhyNotWorkflow(session, All);
+
+    /// <summary>Who is who among the sessions, for telling a name from an id; set by the app.</summary>
+    public Func<IReadOnlyList<(string Id, string Name)>> Known { get; set; } = () => [];
+
+    /// <summary>
+    /// Why <paramref name="caller"/>'s call of <paramref name="tool"/> (on the session <paramref name="target"/>, by name or
+    /// id, when it names one) isn't made, in words for the agent; null when engineering runs have nothing against it.
+    /// </summary>
+    public string? Refusal(string caller, string tool, string? target) => EngineeringPolicy.Refusal(caller, tool, target, All, Known());
+}
+
+/// <summary>
+/// What an engineering run closes off in the tools every session has. A run's workers are given their work by LlamaTree,
+/// one task each, from an exact commit: anyone prompting, answering for, stopping or closing one of them by another way
+/// would be driving it round that, so nobody does, the lead included. And nobody in a run starts sessions of their own:
+/// who takes part is the person's choice, made when the run started. Messages between sessions stay as they are.
+/// </summary>
+internal static class EngineeringPolicy
+{
+    private static readonly HashSet<string> Drives = new(StringComparer.Ordinal) { "send_prompt", "answer_prompt", "interrupt_session", "stop_session", "close_session" };
+
+    public static string? Refusal(string caller, string tool, string? target, IReadOnlyList<EngineeringRun> runs, IReadOnlyList<(string Id, string Name)> sessions)
+    {
+        if (tool == "start_session")
+            return EngineeringFeature.RunOf(caller, runs) is { } mine
+                ? mine.LeadSessionId == caller
+                    ? "This session is leading an engineering run, and who takes part in it was the person's choice when it started: put work that needs doing in the plan as a task instead. For anything else, ask the person."
+                    : "This session is working on a task of an engineering run, and doesn't start sessions of its own. If the task needs more than you can do, say so in your result or ask a question."
+                : null;
+        if (!Drives.Contains(tool) || string.IsNullOrWhiteSpace(target)) return null;
+        // A name or an id: whichever sessions it could mean, one of them at work in a run is enough to refuse.
+        var meant = sessions.Where(s => s.Id == target || string.Equals(s.Name, target.Trim(), StringComparison.OrdinalIgnoreCase)).Select(s => s.Id).Append(target).ToHashSet();
+        foreach (var run in runs.Where(EngineeringFeature.Live))
+            if (run.Workers.Any(w => w.SessionId != null && meant.Contains(w.SessionId)))
+                return tool == "answer_prompt"
+                    ? "That session is working on a task of an engineering run, and what it's allowed is the person's to decide: they answer its prompt in its own session."
+                    : "That session is working on a task of an engineering run. LlamaTree gives it its work and stops it; to ask it something, send it a message (send_message).";
+        return null;
+    }
+}

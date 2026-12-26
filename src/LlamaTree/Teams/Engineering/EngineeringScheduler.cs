@@ -34,6 +34,8 @@ internal sealed record Interrupt(string AttemptId, string Reason) : EngineeringC
 internal sealed record Release(string TaskId) : EngineeringCommand;
 /// <summary>The person lets a failed task be tried again.</summary>
 internal sealed record Retry(string TaskId) : EngineeringCommand;
+/// <summary>The app has made the folder an attempt works in, checked out at exactly <paramref name="StartCommit"/>.</summary>
+internal sealed record Provisioned(string AttemptId, string Worktree, string StartCommit) : EngineeringCommand;
 /// <summary>Something the app was to do is done; for a start, with the session it made.</summary>
 internal sealed record OperationDone(string OperationId, string? SessionId = null) : EngineeringCommand;
 /// <summary>LlamaTree has started again: what was under way when it closed is held until someone has looked.</summary>
@@ -92,6 +94,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Release c => Again(run, c.TaskId, WorkStatus.Interrupted, now),
             Retry c => Again(run, c.TaskId, WorkStatus.Failed, now),
             OperationDone c => Done(run, c),
+            Provisioned c => Placed(run, c),
             Pause => Phase(run, RunPhase.Active, RunPhase.Paused),
             Resume => Phase(run, RunPhase.Paused, RunPhase.Active),
             Cancel => Cancelled(run),
@@ -313,7 +316,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         foreach (var q in run.Questions.Where(q => q.AttemptId == attemptId && q.Status == EngineeringQuestion.Open)) q.Status = EngineeringQuestion.Withdrawn;
     }
 
-    private static EngineeringResult Submit(EngineeringRun run, SubmitResult c, DateTime now)
+    private EngineeringResult Submit(EngineeringRun run, SubmitResult c, DateTime now)
     {
         var (a, t, refused) = Own(run, c.WorkerId, c.AttemptId);
         if (refused != null) return refused;
@@ -330,6 +333,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         (a.Status, a.Summary, a.Verdict, a.Deadline, a.Remaining) = (AttemptStatus.Submitted, c.Summary.Trim(), t.Kind == TaskKind.Review ? verdict : null, null, null);
         a.StartedAt ??= now;   // handed in before its brief was seen to be read: that's both
         Set(t, WorkStatus.Submitted);
+        // What it produced is the app's to record, not the worker's to state.
+        run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Capture, AttemptId = a.AttemptId });
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 
@@ -437,11 +442,25 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         return new EngineeringResult { TaskId = t.Id };
     }
 
+    private static EngineeringResult Placed(EngineeringRun run, Provisioned c)
+    {
+        if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
+        if (t.CurrentAttemptId != a.AttemptId || a.Status != AttemptStatus.Reserved) return No("superseded", "That attempt is over, or already under way.");
+        (a.Worktree, a.StartCommit) = (c.Worktree, c.StartCommit);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
     private static EngineeringResult Done(EngineeringRun run, OperationDone c)
     {
         if (run.Operations.FirstOrDefault(o => o.OperationId == c.OperationId) is not { } op) return No("unknown_operation", "There's no such operation in this run.");
+        if (op.Kind == EngineeringOperation.Launch && c.SessionId is { Length: > 0 } session)
+        {
+            // This is the word that lets the session start. A run that was stopped meanwhile, or an attempt that's over, gets none.
+            if (run.Phase == RunPhase.Cancelled || run.Attempt(op.AttemptId) is not { Status: AttemptStatus.Reserved } a || run.TaskOf(a.TaskId)?.CurrentAttemptId != a.AttemptId || run.Worker(a.WorkerId) is not { } w)
+                return No("superseded", "That attempt is over, so no session is started for it.");
+            w.SessionId = session;
+        }
         op.State = EngineeringOperation.Done;
-        if (op.Kind == EngineeringOperation.Launch && c.SessionId is { Length: > 0 } session && run.Worker(run.Attempt(op.AttemptId)?.WorkerId) is { } w) w.SessionId = session;
         return new EngineeringResult { AttemptId = op.AttemptId };
     }
 

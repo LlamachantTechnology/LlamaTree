@@ -143,6 +143,9 @@ internal sealed class EngineeringAttempt
     public string? RoleId { get; set; }
     /// <summary>The commits it starts from: the run's base, or the accepted outputs of what it depends on (several are combined first).</summary>
     public List<string> InputCommits { get; set; } = [];
+    /// <summary>The worktree made for it, and the one commit it was checked out at (several inputs are combined first).</summary>
+    public string? Worktree { get; set; }
+    public string? StartCommit { get; set; }
     /// <summary>Known only to the worker it was given to: a result must carry it.</summary>
     public string HandoffId { get; set; } = "";
     public DateTime ReservedAt { get; set; }
@@ -243,7 +246,7 @@ internal sealed class EngineeringEvidence
 /// <summary>Something for the app to do outside the run's state (start a session, combine commits), noted before it's done so it's done once.</summary>
 internal sealed class EngineeringOperation
 {
-    public const string Launch = "launch", Integrate = "integrate", Verify = "verify", Reconcile = "reconcile", Stop = "stop";
+    public const string Launch = "launch", Capture = "capture", Integrate = "integrate", Verify = "verify", Reconcile = "reconcile", Stop = "stop";
     public const string PendingState = "pending", Done = "done";
 
     public string OperationId { get; set; } = "";

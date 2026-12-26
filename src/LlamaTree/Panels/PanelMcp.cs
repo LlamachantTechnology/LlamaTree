@@ -15,7 +15,8 @@ namespace LlamaTree.Panels;
 /// workflow for a session at any time after that.
 /// </param>
 /// <param name="design">Shows a workflow an agent drafted (workflow_design) to the person, who saves it; throws <see cref="ArgumentException"/> in words when it can't be one.</param>
-internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, Relay.SessionControl? control = null, Teams.TeamRunner? teams = null, Action<string, JsonElement>? design = null)
+internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, Relay.SessionControl? control = null, Teams.TeamRunner? teams = null, Action<string, JsonElement>? design = null,
+    Teams.Engineering.EngineeringRuns? engineering = null)
 {
     public const string ServerName = "llamatree";
 
@@ -95,6 +96,9 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                 var args = p.TryGetProperty("arguments", out var a) && a.ValueKind != JsonValueKind.Null ? a : NoArguments;
                 try
                 {
+                    // A session at work on an engineering run's task is given its work by LlamaTree alone: nobody drives it by another way.
+                    if (engineering?.Refusal(session, name.GetString()!, args.ValueKind == JsonValueKind.Object && args.TryGetProperty("session", out var whom) && whom.ValueKind == JsonValueKind.String ? whom.GetString() : null) is { } refused)
+                        throw new Relay.ControlException(refused);
                     var text = name.GetString() == "wait_for_reply" && relay != null && args.ValueKind == JsonValueKind.Object
                         ? await WaitForReplyAsync(relay, session, args, cancel)
                         : HasControl && args.ValueKind == JsonValueKind.Object && await ControlAsync(session, name.GetString()!, args, cancel) is { } done

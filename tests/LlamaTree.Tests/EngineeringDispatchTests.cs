@@ -1,0 +1,343 @@
+using System.Collections.Concurrent;
+using LlamaTree.Relay;
+using LlamaTree.Teams;
+using LlamaTree.Teams.Engineering;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// A run carried out: the scheduler's decisions turned into worktrees, sessions, recorded results, a combined candidate
+/// and checks, with real Git and real commands and only the agents played by the test. Also the boundary round it:
+/// which sessions a run has, what its tools refuse, and that a run and a workflow can't have the same session.
+/// </summary>
+public class EngineeringDispatchTests
+{
+    /// <summary>The workers' sessions: nothing runs, the test does what an agent would.</summary>
+    private sealed class Sessions : IWorkerSessions
+    {
+        public EngineeringCoordinator Coordinator = null!;
+        public readonly ConcurrentQueue<(string Id, string Name, string Command, string Brief, string Directory, SessionWork Work, bool BoundFirst)> Started = new();
+        public readonly ConcurrentQueue<string> Stopped = new();
+        public Func<string, string?> Refuse = _ => null;
+        private int n;
+
+        public async Task<string> StartAsync(string lead, string name, string command, string brief, string directory, SessionWork work, Func<string, Task> bound)
+        {
+            if (Refuse(name) is { } why) throw new ControlException(why);
+            var id = "s" + Interlocked.Increment(ref n);
+            await bound(id);
+            // By the time it starts, the run already has it down as this attempt's worker.
+            var run = Coordinator.Run;
+            Started.Enqueue((id, name, command, brief, directory, work, run.Worker(run.Attempt(work.Attempt)?.WorkerId)?.SessionId == id));
+            return id;
+        }
+
+        public void Stop(string lead, string session) => Stopped.Enqueue(session);
+    }
+
+    private sealed class Fixture : IAsyncDisposable
+    {
+        public readonly TempRepo Repo = new();
+        public readonly TempFolder Data = new();
+        public readonly Sessions Sessions = new();
+        public readonly EngineeringCoordinator Coordinator;
+        public readonly EngineeringDispatch Dispatch;
+        public readonly string Base;
+
+        public Fixture(IWorkspaces? workspaces = null)
+        {
+            Repo.Commit(("a.txt", "4\n"), ("b.txt", "4\n"),
+                ("rule.cmd", "@echo off\r\nset /p A=<a.txt\r\nset /p B=<b.txt\r\nset /a S=A+B\r\necho sum %S%\r\nif %S% GTR 10 exit /b 1\r\n"),
+                ("rule.sh", "S=$(( $(cat a.txt) + $(cat b.txt) ))\necho \"sum $S\"\n[ \"$S\" -le 10 ] || exit 1\n"));
+            Base = Repo.Git("rev-parse", "HEAD").Trim();
+            var store = new EngineeringStore(Data.Path);
+            var run = new EngineeringRun
+            {
+                RunId = "run1", LeadSessionId = "lead", RepoIdentity = Repo.Root, BaseCommit = Base, Goal = "Raise a and b, keeping a + b at 10 or less.",
+                Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 2 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
+                Checks = [new CheckProfile
+                {
+                    Id = "rule", Name = "Rule",
+                    Steps = [OperatingSystem.IsWindows() ? new CheckStep { Executable = "cmd", Arguments = ["/d", "/c", ".\\rule.cmd"] } : new CheckStep { Executable = "sh", Arguments = ["rule.sh"] }],
+                }],
+            };
+            Coordinator = new EngineeringCoordinator(run, new EngineeringScheduler(), save: store.SaveAsync);
+            Sessions.Coordinator = Coordinator;
+            Dispatch = new EngineeringDispatch(Coordinator, Sessions, workspaces ?? new GitWorkspaces(), new TeamSnapshots(), new CheckRunner(store));
+            Dispatch.Attach();
+        }
+
+        public EngineeringRun Run => Coordinator.Run;
+        public EngineeringTask Task(string key) => Run.Tasks.Single(t => t.Key == key);
+        public EngineeringTask Kind(string kind) => Run.Tasks.Single(t => t.Kind == kind);
+        public EngineeringAttempt Attempt(EngineeringTask t) => Run.Attempt(Run.TaskOf(t.Id)!.CurrentAttemptId)!;
+
+        public Task<EngineeringResult> PlanAsync(params (string Key, string Scope)[] tasks) => Coordinator.SendAsync(new SubmitPlan("p1", 0, new PlanProposal
+        {
+            Tasks = [.. tasks.Select(t => new PlannedTask { Key = t.Key, Title = "Change " + t.Key, AllowedRoleIds = ["writer"], WriteScopes = [t.Scope], Acceptance = [t.Key + " is raised"] })],
+        }));
+
+        /// <summary>Waits for something the run does by itself. No fixed sleeps: it's looked at until it's so, or a minute is up.</summary>
+        public async Task UntilAsync(Func<bool> so, string what)
+        {
+            for (var until = DateTime.UtcNow.AddMinutes(1); !so(); await System.Threading.Tasks.Task.Delay(20))
+                if (DateTime.UtcNow > until)
+                    throw new TimeoutException($"Waited a minute for: {what}. Tasks: {string.Join(", ", Run.Tasks.Select(t => $"{t.Kind}/{t.Key}={t.Status} {t.Note}"))}");
+        }
+
+        /// <summary>The worker with a task hands in, as its agent would through the run's tool.</summary>
+        public async Task HandInAsync(EngineeringTask task, string? verdict = null)
+        {
+            var a = Attempt(task);
+            var r = await Coordinator.SendAsync(new SubmitResult(Guid.NewGuid().ToString("N"), a.WorkerId, task.Id, a.AttemptId, a.HandoffId, "Done.", verdict));
+            Assert.True(r.Ok, r.Message);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await UntilAsync(() => Dispatch.Idle, "the run to come to rest");
+            await Coordinator.DisposeAsync();
+            // Every worktree made beside the repository, noted in the run or not.
+            foreach (var worktree in Directory.EnumerateDirectories(Path.GetDirectoryName(Repo.Root)!, Path.GetFileName(Repo.Root) + "-eng-*"))
+                try { FileSystemFixtures.DeleteTree(worktree); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            Repo.Dispose();
+            Data.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task A_run_goes_from_plan_to_a_verified_candidate_with_only_the_agents_played()
+    {
+        await using var f = new Fixture();
+        f.Repo.Write("notes.txt", "the lead's own, not committed\n");
+        var before = f.Repo.Snapshot();
+        Assert.True((await f.PlanAsync(("a", "a.txt"), ("b", "b.txt"))).Ok);
+
+        // Two writers, each started in a worktree of its own at the run's starting commit, on a branch named by the run.
+        await f.UntilAsync(() => f.Sessions.Started.Count == 2, "both writers' sessions");
+        foreach (var s in f.Sessions.Started)
+        {
+            Assert.True(s.BoundFirst, "the session was the attempt's before it started");
+            Assert.Equal(("codex", "run1"), (s.Command, s.Work.Run));
+            Assert.NotEqual(f.Repo.Root, s.Directory);
+            Assert.Equal(f.Base, new TempRepoAt(s.Directory).Head());
+            Assert.Contains($"attemptId {s.Work.Attempt}", s.Brief);
+            Assert.Contains("engineering_submit", s.Brief);
+        }
+        Assert.Equal(2, f.Repo.Git("for-each-ref", "--format=%(refname)", "refs/heads/team").Split('\n', StringSplitOptions.RemoveEmptyEntries).Count(b => b.Contains("/eng-run1-")));
+        var (a, b) = (f.Attempt(f.Task("a")), f.Attempt(f.Task("b")));
+        Assert.Equal((f.Base, f.Base), (a.StartCommit, b.StartCommit));
+        Assert.Contains(f.Sessions.Started, s => s.Directory == a.Worktree && s.Work.Attempt == a.AttemptId);
+
+        // Each does its work in its own folder, without committing, and hands in.
+        File.WriteAllText(Path.Combine(a.Worktree!, "a.txt"), "5\n");
+        File.WriteAllText(Path.Combine(b.Worktree!, "b.txt"), "5\n");
+        await f.HandInAsync(f.Task("a"));
+        await f.HandInAsync(f.Task("b"));
+
+        // From there the app goes on by itself: both recorded, combined, checked, and a reviewer started on the candidate.
+        await f.UntilAsync(() => f.Sessions.Started.Count == 3 && f.Kind(TaskKind.Verification).Status == WorkStatus.Accepted, "the checks to pass and the reviewer to start");
+        var candidate = f.Kind(TaskKind.Integration).OutputCommit!;
+        Assert.Equal(("5", "5"), (f.Repo.Git("show", candidate + ":a.txt").Trim(), f.Repo.Git("show", candidate + ":b.txt").Trim()));
+        var evidence = Assert.Single(f.Run.Evidence);
+        Assert.Equal((CheckOutcome.Passed, candidate), (evidence.Outcome, evidence.CandidateCommit));
+        var review = f.Sessions.Started.Last();
+        Assert.Equal(("claude", candidate), (review.Command, new TempRepoAt(review.Directory).Head()));
+        Assert.Contains("change no files", review.Brief);
+        // A writer that has handed in is stopped before its folder is recorded.
+        Assert.Equal(f.Sessions.Started.Take(2).Select(s => s.Id).Order(), f.Sessions.Stopped.Order());
+        Assert.Equal(RunStatus.Verifying, EngineeringScheduler.Status(f.Run));
+
+        await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
+        await f.UntilAsync(() => EngineeringScheduler.Status(f.Run) == RunStatus.Verified, "the run to be verified");
+
+        // Everything the run made is kept from Git's cleanup under its own refs, and the lead's folder never moved.
+        Assert.Equal(candidate, await CandidateBuilder.RetainedAsync(f.Repo.Root, "run1", f.Attempt(f.Kind(TaskKind.Integration)).AttemptId));
+        Assert.Equal(f.Task("a").OutputCommit, await CandidateBuilder.RetainedAsync(f.Repo.Root, "run1", a.AttemptId));
+        Assert.Equal(before, f.Repo.Snapshot());
+        Assert.Equal(f.Base, f.Repo.Git("rev-parse", "main").Trim());
+    }
+
+    /// <summary>A folder that's a worktree, to ask what it's on.</summary>
+    private sealed class TempRepoAt(string folder)
+    {
+        public string Head()
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("git") { WorkingDirectory = folder, RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
+            foreach (var arg in new[] { "rev-parse", "HEAD" }) psi.ArgumentList.Add(arg);
+            using var p = System.Diagnostics.Process.Start(psi)!;
+            var text = p.StandardOutput.ReadToEnd();
+            p.WaitForExit();
+            return text.Trim();
+        }
+    }
+
+    [Fact]
+    public async Task Pieces_that_pass_alone_and_break_the_rule_together_end_with_a_failed_check_not_a_verified_run()
+    {
+        await using var f = new Fixture();
+        Assert.True((await f.PlanAsync(("a", "a.txt"), ("b", "b.txt"))).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 2, "both writers' sessions");
+        File.WriteAllText(Path.Combine(f.Attempt(f.Task("a")).Worktree!, "a.txt"), "6\n");
+        File.WriteAllText(Path.Combine(f.Attempt(f.Task("b")).Worktree!, "b.txt"), "6\n");
+        await f.HandInAsync(f.Task("a"));
+        await f.HandInAsync(f.Task("b"));
+
+        await f.UntilAsync(() => f.Kind(TaskKind.Verification).Status == WorkStatus.Failed, "the checks to fail");
+
+        // Git combined them without complaint; the app's own check is what caught it.
+        Assert.Equal(WorkStatus.Accepted, f.Kind(TaskKind.Integration).Status);
+        Assert.Contains("failed (exit code 1)", f.Kind(TaskKind.Verification).Note);
+        Assert.Contains("so the change broke it", f.Kind(TaskKind.Verification).Note);
+        Assert.Equal(CheckOutcome.Failed, Assert.Single(f.Run.Evidence).Outcome);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 3, "the reviewer");
+        await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
+        await f.UntilAsync(() => f.Kind(TaskKind.Review).Status == WorkStatus.Accepted, "the review to be recorded");
+        Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(f.Run));   // a clean review doesn't outvote it
+    }
+
+    [Fact]
+    public async Task A_result_outside_what_the_task_may_change_is_refused_with_the_work_kept()
+    {
+        await using var f = new Fixture();
+        Assert.True((await f.PlanAsync(("a", "a.txt"))).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 1, "the writer's session");
+        var attempt = f.Attempt(f.Task("a"));
+        File.WriteAllText(Path.Combine(attempt.Worktree!, "a.txt"), "5\n");
+        File.WriteAllText(Path.Combine(attempt.Worktree!, "b.txt"), "1\n");   // not its to change
+
+        await f.HandInAsync(f.Task("a"));
+        await f.UntilAsync(() => f.Task("a").Status == WorkStatus.Failed, "the result to be refused");
+
+        Assert.Contains("1 file outside what the task may change (a.txt): b.txt", f.Task("a").Note);
+        Assert.Contains(attempt.Worktree!, f.Task("a").Note);
+        Assert.Equal("1", File.ReadAllText(Path.Combine(attempt.Worktree!, "b.txt")).Trim());              // the folder is as the worker left it
+        Assert.NotNull(await CandidateBuilder.RetainedAsync(f.Repo.Root, "run1", attempt.AttemptId));       // and what it made is kept to look at
+        Assert.Equal(WorkStatus.Pending, f.Kind(TaskKind.Integration).Status);                              // nothing was built on it
+    }
+
+    [Fact]
+    public async Task A_session_that_cant_be_started_fails_its_task_with_the_reason()
+    {
+        await using var f = new Fixture();
+        f.Sessions.Refuse = _ => "A rule in LlamaTree's Permissions stops this session starting sessions.";
+
+        Assert.True((await f.PlanAsync(("a", "a.txt"))).Ok);
+        await f.UntilAsync(() => f.Task("a").Status == WorkStatus.Failed && f.Dispatch.Idle, "the start to fail");
+
+        Assert.Equal("Its session couldn't be started: A rule in LlamaTree's Permissions stops this session starting sessions.", f.Task("a").Note);
+        Assert.Empty(f.Sessions.Started);
+        Assert.Null(f.Run.Workers.Single().SessionId);
+        Assert.DoesNotContain(f.Run.Operations, o => o.State == EngineeringOperation.PendingState);
+    }
+
+    /// <summary>Makes the worktree, and stops the run while doing it.</summary>
+    private sealed class StoppedMeanwhile : IWorkspaces
+    {
+        public Func<Task> During = () => Task.CompletedTask;
+
+        public async Task<string> ProvisionAsync(string repo, string runId, string attemptId, string commit)
+        {
+            var folder = await new GitWorkspaces().ProvisionAsync(repo, runId, attemptId, commit);
+            await During();
+            return folder;
+        }
+    }
+
+    [Fact]
+    public async Task A_run_stopped_while_a_workers_folder_was_being_made_starts_no_session_in_it()
+    {
+        var workspaces = new StoppedMeanwhile();
+        await using var f = new Fixture(workspaces);
+        workspaces.During = async () => Assert.True((await f.Coordinator.SendAsync(new Cancel())).Ok);
+
+        Assert.True((await f.PlanAsync(("a", "a.txt"))).Ok);
+        await f.UntilAsync(() => f.Run.Phase == RunPhase.Cancelled && f.Dispatch.Idle, "the stop to settle");
+
+        Assert.Empty(f.Sessions.Started);
+        Assert.Null(f.Run.Workers.Single().SessionId);
+        Assert.Equal(AttemptStatus.Revoked, f.Run.Attempts.Single().Status);
+    }
+
+    // ---------------------------------------------------------------- the boundary round a run
+
+    [Fact]
+    public void Nobody_drives_a_runs_worker_by_another_way_and_nobody_in_a_run_starts_sessions()
+    {
+        var run = new EngineeringRun
+        {
+            RunId = "run1", LeadSessionId = "lead", Phase = RunPhase.Active,
+            Workers = [new EngineeringWorker { Id = "w1", RoleId = "writer", SessionId = "s1" }, new EngineeringWorker { Id = "w2", RoleId = "writer" }],
+            Tasks = [new EngineeringTask { Id = "t1", Status = WorkStatus.Running }],
+        };
+        (string, string)[] sessions = [("lead", "Lead"), ("s1", "Writer: Change a"), ("other", "Someone else"), ("helper", "Helper")];
+        string? Refusal(string caller, string tool, string? target) => EngineeringPolicy.Refusal(caller, tool, target, [run], sessions);
+
+        // The lead, by id or by name, and anyone else too.
+        foreach (var tool in new[] { "send_prompt", "interrupt_session", "stop_session", "close_session" })
+        {
+            Assert.Contains("LlamaTree gives it its work", Refusal("lead", tool, "s1"));
+            Assert.Contains("LlamaTree gives it its work", Refusal("lead", tool, "writer: change a"));
+            Assert.Contains("LlamaTree gives it its work", Refusal("other", tool, "s1"));
+            Assert.Null(Refusal("lead", tool, "helper"));   // a session that isn't in the run is as it always was
+        }
+        Assert.Contains("the person's to decide", Refusal("lead", "answer_prompt", "s1"));
+        // Messages, and reading what a worker is doing, stay open.
+        foreach (var tool in new[] { "send_message", "read_messages", "get_session", "wait_for_session", "list_sessions", "team_status" })
+            Assert.Null(Refusal("lead", tool, "s1"));
+
+        Assert.Contains("put work that needs doing in the plan", Refusal("lead", "start_session", null));
+        Assert.Contains("doesn't start sessions of its own", Refusal("s1", "start_session", null));
+        Assert.Null(Refusal("other", "start_session", null));
+
+        // A run that was stopped has no hold on anyone.
+        run.Phase = RunPhase.Cancelled;
+        Assert.Null(Refusal("lead", "send_prompt", "s1"));
+        Assert.Null(Refusal("lead", "start_session", null));
+    }
+
+    [Fact]
+    public async Task A_run_is_started_only_with_the_preview_on_by_a_session_in_no_other_team_and_is_held_after_a_restart()
+    {
+        using var repo = new TempRepo();
+        using var data = new TempFolder();
+        repo.Commit(("a.txt", "4\n"));
+        var teams = new TeamStore(null);
+        teams.Add(new Team { Lead = "workflow-lead", Members = [new TeamMember { Role = "lead", Lead = true, Session = "workflow-lead" }] });
+        var start = new EngineeringStart("Raise a.", [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true }], []);
+        var attached = new List<string>();
+        var runs = new EngineeringRuns(data.Path, teams, c => attached.Add(c.Run.RunId));
+
+        // Off unless the profile says otherwise.
+        Assert.Contains("preview that's off", (await Assert.ThrowsAsync<ArgumentException>(() => runs.StartAsync("lead", repo.Root, start))).Message);
+        File.WriteAllText(data.File(EngineeringFeature.FileName), """{ "preview": true }""");
+
+        Assert.Contains("running a workflow", (await Assert.ThrowsAsync<ArgumentException>(() => runs.StartAsync("workflow-lead", repo.Root, start))).Message);
+        Assert.Contains("isn't in a Git repository", (await Assert.ThrowsAsync<ArgumentException>(() => runs.StartAsync("lead", data.Path, start))).Message);
+        Assert.Contains("someone who writes", (await Assert.ThrowsAsync<ArgumentException>(() => runs.StartAsync("lead", repo.Root, start with { Roles = [] }))).Message);
+        Assert.Contains("an AI agent LlamaTree can start", (await Assert.ThrowsAsync<ArgumentException>(() =>
+            runs.StartAsync("lead", repo.Root, start with { Roles = [new EngineeringRole { Id = "writer", Command = "powershell", Writes = true }] }))).Message);
+        Assert.Empty(runs.All);
+
+        var run = await runs.StartAsync("lead", repo.Root, start);
+        Assert.Equal((repo.Git("rev-parse", "HEAD").Trim(), RunPhase.Planning, "lead"), (run.BaseCommit, run.Phase, run.LeadSessionId));
+        Assert.Equal([run.RunId], attached);
+        Assert.Equal(run.RunId, runs.RunOf("lead")?.RunId);
+        // One team at a time, either way round.
+        Assert.Contains("leading an engineering run already", (await Assert.ThrowsAsync<ArgumentException>(() => runs.StartAsync("lead", repo.Root, start))).Message);
+        Assert.Contains("leading an engineering run", runs.WhyNotWorkflow("lead"));
+        Assert.Null(runs.WhyNotWorkflow("someone-else"));
+        Assert.Contains("put work that needs doing in the plan", runs.Refusal("lead", "start_session", null));
+
+        // LlamaTree closes with a task given out, and opens again: the run is there, and its worker's start is held.
+        var plan = new PlanProposal { Tasks = [new PlannedTask { Key = "a", Title = "Change a", AllowedRoleIds = ["writer"], Acceptance = ["a is raised"] }] };
+        Assert.True((await runs.Of(run.RunId)!.SendAsync(new SubmitPlan("p1", 0, plan))).Ok);
+        var reopened = new EngineeringRuns(data.Path, teams);
+        Assert.Empty(reopened.All);                        // nobody is in a run until they've been read
+        Assert.Empty(await reopened.OpenAsync());
+        var again = Assert.Single(reopened.All);
+        Assert.Equal((run.RunId, WorkStatus.Interrupted), (again.RunId, again.Tasks[0].Status));
+        Assert.DoesNotContain(again.Operations, o => o.State == EngineeringOperation.PendingState);
+        Assert.Contains("leading an engineering run", reopened.WhyNotWorkflow("lead"));
+    }
+}

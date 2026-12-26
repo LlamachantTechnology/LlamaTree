@@ -106,6 +106,7 @@ internal sealed partial class AppHost
         if (s.Agent == null) throw new ArgumentException("A workflow needs an AI agent as the lead, such as claude or codex. This session runs another command.");
         if (teams.Store.OfCollaborator(id) is { } part)
             throw new ArgumentException($"This session is a collaborator in another session's workflow ({part.Member.Role}). Start the workflow in a session of your own.");
+        if (engineering?.WhyNotWorkflow(id) is { } busy) throw new ArgumentException(busy);
         task = string.IsNullOrWhiteSpace(task) ? null : task.Trim();
         if (task?.Length > PanelSpec.MaxPrompt) throw new ArgumentException($"The task can be up to {PanelSpec.MaxPrompt} characters here: give the rest in the session once the workflow has started.");
         var team = Team.Build(WorkflowNamed(workflowId), id, s.Info.Command, await InstalledAgentsAsync());

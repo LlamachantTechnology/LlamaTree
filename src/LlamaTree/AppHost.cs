@@ -405,7 +405,7 @@ internal sealed partial class AppHost
     /// panel server's threads (a session here) or the app thread (a session on a server, see AppHost.Servers), and
     /// everything is done on the app thread.
     /// </summary>
-    private sealed class ControlHost(AppHost app) : IControlHost
+    private sealed class ControlHost(AppHost app) : IControlHost, IBindingHost
     {
         private T OnUi<T>(Func<T> f)
         {
@@ -434,8 +434,16 @@ internal sealed partial class AppHost
         /// <summary>The starter's own agent and options, never a command of the agent's choosing, in a conversation of its own.</summary>
         private static string CommandLike(string command) => TerminalSession.StripContinue(TerminalSession.TakeConversation(command).Command);
 
-        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null, string? command = null) => OnUiAsync(async () =>
+        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null, string? command = null) =>
+            StartAsync(parent, name, directory, prompt, within, conversation, command, null, null);
+
+        public Task<string> StartBoundAsync(string parent, string name, string directory, string prompt, string within, string command, SessionWork work, Func<string, Task> bound) =>
+            StartAsync(parent, name, directory, prompt, within, null, command, work, bound);
+
+        private Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation, string? command,
+            SessionWork? work, Func<string, Task>? bound) => OnUiAsync(async () =>
         {
+            if (work != null && app.serverSessions.ContainsKey(parent)) throw new ControlException("Engineering runs aren't available yet for a session on a server: open the lead on this computer.");
             if (app.serverSessions.TryGetValue(parent, out var sp))
             {
                 if (command != null) throw new ControlException("Collaborators aren't available yet for a session on a server: open the lead on this computer.");
@@ -491,6 +499,13 @@ internal sealed partial class AppHost
                 info.Conversation = conversation;
             }
             else if (TerminalSession.NeedsOwnConversation(info)) info.Conversation = Guid.NewGuid().ToString();
+            if (work != null)
+            {
+                // The task is told which session is its own before there is a session: one that can't be noted isn't started.
+                (info.Run, info.Attempt) = (work.Run, work.Attempt);
+                await bound!(info.Id);
+                if (!app.sessions.ContainsKey(parent)) throw new ControlException("That session isn't in LlamaTree any more.");
+            }
             var session = app.AddSessionRuntime(info);
             if (conversation == null) session.FirstPromptOnce = prompt;
             else if (prompt.Length > 0) session.ResumePrompt = prompt;
@@ -784,7 +799,8 @@ internal sealed partial class AppHost
         Driving.Changed += () => RunOnUi(() => Post(new { type = "control", state = ControlState() }));
         Driving.Policy.Changed += () => RunOnUi(() => Post(new { type = "control", state = ControlState() }));
         teams = StartTeams();
-        mcp = new PanelMcp(panelStore, relay, Driving, teams, ShowWorkflowDraft);
+        engineering = StartEngineering(teams);   // its runs are read and held before any agent's call is taken
+        mcp = new PanelMcp(panelStore, relay, Driving, teams, ShowWorkflowDraft, engineering);
         // A first prompt that couldn't go on the command line is typed once Claude is up (it connects as it starts).
         mcp.Initialized += id => RunOnUi(async () =>
         {

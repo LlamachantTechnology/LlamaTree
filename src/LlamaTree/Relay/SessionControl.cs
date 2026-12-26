@@ -86,6 +86,24 @@ internal sealed record ControlLogEntry(DateTime At, string From, string? Target,
 /// <summary>Something an agent asked that it can't have; the message says why, for the agent.</summary>
 internal sealed class ControlException(string message) : Exception(message);
 
+/// <summary>The task of an engineering run a session is started for: kept with the session, so the two can be matched again after a restart.</summary>
+internal sealed record SessionWork(string Run, string Attempt);
+
+/// <summary>
+/// A host that can say which session it's about to start before it starts it. Whoever starts a session for a task needs
+/// that: the session must be known as the task's before its agent can make its first call, and a session whose task
+/// can't be noted isn't started at all.
+/// </summary>
+internal interface IBindingHost
+{
+    /// <summary>
+    /// As <see cref="IControlHost.StartAsync"/> for a collaborator, with <paramref name="bound"/> called with the new
+    /// session's id once everything about it is checked and before it's added or started. When that throws, no session
+    /// is added, and the exception goes to the caller.
+    /// </summary>
+    Task<string> StartBoundAsync(string parent, string name, string directory, string prompt, string within, string command, SessionWork work, Func<string, Task> bound);
+}
+
 /// <summary>
 /// Lets a session's agent start sessions and drive them: type prompts into them, see what they're doing and what they
 /// answered, wait for them, answer their permission prompts, interrupt and stop them. A session controls only the
@@ -333,9 +351,14 @@ internal sealed class SessionControl
     /// in a new worktree on <paramref name="branch"/>, or in <paramref name="directory"/>, a worktree made for it before.
     /// The person chose the team themselves, so they aren't asked again; a rule against the lead starting sessions still
     /// holds, as do the limits. Called by LlamaTree for the team (never with an agent's own choice of command or folder).
+    /// With <paramref name="work"/> (an engineering run's task), <paramref name="bound"/> is told the session's id before
+    /// it's started (<see cref="IBindingHost"/>): a host that can't do that doesn't start it.
     /// </summary>
-    public async Task<(string Id, string Directory)> StartMemberAsync(string from, string name, string command, string prompt, string? branch = null, string? directory = null)
+    public async Task<(string Id, string Directory)> StartMemberAsync(string from, string name, string command, string prompt, string? branch = null, string? directory = null,
+        SessionWork? work = null, Func<string, Task>? bound = null)
     {
+        if ((work == null) != (bound == null)) throw new ArgumentException("A session started for a task needs both the task and who to tell.");
+        if (work != null && host is not IBindingHost) throw new ControlException("Sessions can't be started for an engineering run here.");
         var me = Me(from);
         name = (name ?? "").Trim();
         if (name.Length > MaxName) name = name[..MaxName];
@@ -351,7 +374,8 @@ internal sealed class SessionControl
         try
         {
             var dir = branch != null ? await host.AddWorktreeAsync(from, branch) : directory ?? me.Directory;
-            var id = await host.StartAsync(from, name, dir, prompt, dir, command: command);
+            var id = work != null ? await ((IBindingHost)host).StartBoundAsync(from, name, dir, prompt, dir, command, work, bound!)
+                : await host.StartAsync(from, name, dir, prompt, dir, command: command);
             lock (gate) prompted[id] = (now(), false, FirstStartGrace);
             AddLog(from, id, "start", $"\"{name}\" ({command}) in {dir}", true);
             return (id, dir);
