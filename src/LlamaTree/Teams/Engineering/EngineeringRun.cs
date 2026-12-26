@@ -298,6 +298,8 @@ internal sealed class EngineeringRun
     public string RepoIdentity { get; set; } = "";
     public string BaseCommit { get; set; } = "";
     public string Goal { get; set; } = "";
+    /// <summary>When the person started it. Null for a run kept before this was recorded.</summary>
+    public DateTime? StartedAt { get; set; }
     public List<string> Constraints { get; set; } = [];
     /// <summary>Goes up with each accepted plan; a plan sent against an older one is refused.</summary>
     public int PlanRevision { get; set; }

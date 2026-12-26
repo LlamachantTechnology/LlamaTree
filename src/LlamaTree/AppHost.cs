@@ -1346,6 +1346,7 @@ internal sealed partial class AppHost
                 Post(PanelsMessage());
                 Post(TeamsMessage());
                 Post(WorkflowsMessage());
+                Post(EngineeringMessage());
                 if (newConversations.Count > 0)
                 {
                     Post(new { type = "newConversations", ids = newConversations });
@@ -1930,6 +1931,8 @@ internal sealed partial class AppHost
             case "team.stop":
                 StopWorkflow(Str(msg, "id"));
                 return null;
+            case "engineering.start" or "engineering.decide" or "engineering.read":
+                return await EngineeringRequestAsync(type, msg);
             case "agents.installed":
                 // The agents a session here could start (their program is on the sessions' PATH), for the welcome screen.
                 return await Task.Run(() => Agents.All.Where(HeadlessAgent.CanStart).Select(a => a.Id).ToList());

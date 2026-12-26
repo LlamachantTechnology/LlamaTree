@@ -285,6 +285,7 @@ host.addEventListener('message', (e) => {
       break;
     }
     case 'teams': onTeams(m.teams || []); break;
+    case 'engineering': onEngineering(m); break;
     case 'workflows': onWorkflows(m); break;
     case 'workflow.draft': openWorkflowDesigner(m.workflow, { draft: true, session: state.byId.get(m.session) }); break;   // an agent's workflow_design
     case 'sessions': state.agents = m.agents || state.agents; state.suggestFallback = m.suggestFallback || state.suggestFallback; setServers(m.servers); syncSessions(m.sessions, m.projects || []); break;
@@ -355,6 +356,9 @@ const state = {
   workflows: [],             // the workflows a session can run: LlamaTree's own (builtIn), then those designed here
   workflowLimits: null,      // how long a workflow's names and texts may be, and how many steps and participants (the host's Workflow)
   teams: new Map(),          // lead session id -> its team (its workflow, the place it has reached, its members), as the host tells it
+  engineering: false,        // whether engineering runs (a preview) can be started in this profile
+  runs: new Map(),           // lead session id -> the engineering run it leads, as the host tells it (EngineeringBoard.Page)
+  runLimits: null,           // how long a run's goal, answers and reasons may be
   agents: [],                // the coding agents the host knows (AgentProfile.Describe): id, name, programs, choosesId, follows, …
   byId: new Map(),
   expandedId: null,          // the open session with the keyboard: one of paneIds, or null on the tiles
@@ -2707,6 +2711,7 @@ function renderTileHeader(s) {
     relayTileMark(s),
     startedByMark(s),
     teamMark(s),
+    runMark(s),
     h('span', { class: 'tile-title', title: s.title }, s.title),
     contextChip(s),
     gs && h(gitTabOn('changes') ? 'button' : 'span', {
@@ -4313,6 +4318,7 @@ function sessionMenu(s, x, y, from = 'session') {
     { label: 'Show conversation', action: () => openConversation(s) },
     readsReplies(s) && { label: 'Copy last reply', action: () => copyLastReply(s) },
     workflowItem(s),
+    runItem(s),
     { label: 'Permissions…', action: () => openPermissions('session', s.id) },
     { label: `Project view: ${projectName(groupOf(s))}${projectName(groupOf(s)).endsWith('s') ? '’' : '’s'} worktrees side by side`, action: () => openProjectView(groupOf(s)) },
     '-',
@@ -5867,6 +5873,205 @@ function showStartWorkflowDialog(s) {
     error,
   ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), h('button', { class: 'btn primary', onclick: start }, 'Start workflow')]);
   $('#modalHost .modal').classList.add('wide');
+}
+
+// ---- engineering runs (a preview, off unless the profile turns it on): the person starts one in a session, whose AI
+// plans it; LlamaTree starts a session for each task, combines what they made, runs the checks and has it reviewed
+// (Teams/Engineering). The board is the lead's Run panel; what only the person decides is in the dialog here.
+
+/** The runs changed (one started, a task moved, a check ended): the tiles' marks and the open dialog follow. */
+function onEngineering(m) {
+  state.engineering = !!m.enabled;
+  state.runLimits = m.limits || state.runLimits;
+  state.runs = new Map((m.runs || []).map((r) => [r.lead, r]));
+  for (const s of state.sessions) renderTileHeader(s);
+  document.dispatchEvent(new CustomEvent('engineering'));
+}
+
+/** The run a session leads ({ run, lead: true }) or has a task in ({ run, role }), else null. */
+function runOf(s) {
+  const led = state.runs.get(s.id);
+  if (led) return { run: led, lead: true };
+  for (const run of state.runs.values()) {
+    const w = !run.over && run.sessions.find((x) => x.session === s.id);
+    if (w) return { run, lead: false, role: w.role };
+  }
+  return null;
+}
+
+/** The tile's mark for a run: on the lead, where it stands (a click manages it); on a worker, its role. */
+function runMark(s) {
+  const r = runOf(s);
+  if (!r) return null;
+  return r.lead
+    ? h('button', {
+      class: 'chip team-mark run-mark' + (r.run.needsYou ? ' asking' : ''),
+      title: `Leads an engineering run: ${r.run.place}.\n${r.run.needsYou ? 'Something is waiting for you. ' : ''}Click to manage it.`,
+      onclick: (e) => { e.stopPropagation(); showRunDialog(s); },
+    }, iconEl('agent'), `Run: ${r.run.place}`)
+    : h('span', { class: 'chip team-mark', title: `Works on a task of an engineering run as ${r.role.toLowerCase()}. LlamaTree gives it its task and records what it hands in.` }, r.role);
+}
+
+/** Engineering run ▸ in a session's menu: start one, or manage the one it leads. Not there while the preview is off. */
+function runItem(s) {
+  const led = state.runs.get(s.id);
+  if ((!state.engineering && !led) || s.server || machine || !agentOf(s.command)) return null;
+  return {
+    label: 'Engineering run', kbd: led ? led.place : 'preview',
+    submenu: [
+      led && { label: 'Manage this run…', action: () => showRunDialog(s) },
+      (!led || led.over) && state.engineering && { label: led ? 'Start another run…' : 'Start a run…', action: () => showStartRunDialog(s) },
+    ].filter(Boolean),
+  };
+}
+
+/** Start a run in a session: the goal, who writes and who reviews, and the checks LlamaTree verifies the result with. */
+function showStartRunDialog(s) {
+  const own = agentOf(s.command);
+  const goal = h('textarea', { class: 'first-prompt', spellcheck: 'false', maxlength: String(state.runLimits?.goal ?? 6000), placeholder: 'What the run is to get done, and what it must not touch.' });
+  const writer = h('select', {});
+  const writers = h('select', { title: 'How many sessions may write at once, each on a task of its own in a worktree of its own' },
+    Array.from({ length: state.runLimits?.writers ?? 3 }, (_, i) => h('option', { value: String(i + 1) }, i === 0 ? 'one session' : `up to ${i + 1} sessions`)));
+  const reviewer = h('select', {});
+  const checks = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'dotnet test' });
+  const minutes = h('input', { type: 'number', min: '1', max: '120', value: '10', style: 'width:80px' });
+  const error = h('div', { class: 'form-error', hidden: true });
+  const go = h('button', { class: 'btn primary' }, 'Start run');
+  const agents = (installed) => {
+    const have = state.agents.filter((a) => !installed || installed.includes(a.id));
+    fill(writer, have.map((a) => h('option', { value: a.id, selected: a.id === own?.id }, a.name)));
+    const other = have.find((a) => a.id !== (writer.value || own?.id)) ?? have[0];
+    fill(reviewer, h('option', { value: '' }, 'Nobody: no review'), have.map((a) => h('option', { value: a.id, selected: a.id === other?.id }, a.name)));
+  };
+  agents(null);
+  request('agents.installed', {}).then((ids) => agents(ids || [])).catch(() => {});
+  go.addEventListener('click', async () => {
+    error.hidden = true;
+    go.disabled = true;
+    try {
+      const done = await request('engineering.start', {
+        id: s.id, goal: goal.value, writer: writer.value, writers: Number(writers.value), reviewer: reviewer.value,
+        checks: checks.value, checkMinutes: Number(minutes.value) || 10,
+      });
+      closeModal();
+      expand(s.id);
+      if (done?.leftOut?.length) toast(`${done.leftOut.length} file(s) with changes not committed are left out: the run starts from the last commit.`, false, 9000);
+    } catch (e) { error.hidden = false; error.textContent = e.message; go.disabled = false; }
+  });
+  openModal(`Start an engineering run in “${s.name}”`, [
+    h('div', { class: 'help' }, `A preview. “${s.name}” leads: its AI plans the work as tasks and changes no files itself. LlamaTree starts a session for each task in a Git worktree of its own, combines what they made, runs your checks on the result and has it reviewed. Nothing lands on a branch of yours until you take it.`),
+    field('Goal', goal),
+    field('Who writes', h('div', { class: 'inline' }, writer, writers)),
+    field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on.'),
+    field('Checks', checks, 'A command a line, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass.'),
+    field('Minutes each check may take', minutes),
+    error,
+  ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), go]);
+  $('#modalHost .modal').classList.add('wide');
+  setTimeout(() => goal.focus(), 30);
+}
+
+const RUN_TASK = {
+  pending: ['Waiting', 'neutral'], ready: ['Waiting', 'neutral'], reserved: ['Starting', 'info'], running: ['Working', 'info'], submitted: ['Handed in', 'info'],
+  blocked: ['Needs your answer', 'warning'], accepted: ['Done', 'success'], failed: ['Failed', 'danger'], interrupted: ['Interrupted', 'danger'], cancelled: ['Stopped', 'neutral'],
+};
+const RUN_KIND = { implementation: 'Task', integration: 'Combine', verification: 'Checks', review: 'Review' };
+
+/** A run's dialog: what's waiting for the person (questions, failures, findings), each task, what the checks came to, and pausing or stopping it. */
+function showRunDialog(s) {
+  const body = h('div', { class: 'run-board' });
+  const foot = h('div', { class: 'inline run-foot' });
+  const drafts = new Map();   // what's typed and not sent, kept across redraws
+  let accepting = null;       // the task whose "accept as it is" reason is being written
+  let output = null;          // { title, text, next, artifact }: what a check printed, when shown
+  let stale = false;
+
+  const decide = (payload) => request('engineering.decide', { run: state.runs.get(s.id)?.runId, ...payload }).catch((e) => toast(e.message, true));
+  const box = (key, placeholder, max) => {
+    const t = h('textarea', { class: 'first-prompt run-box', spellcheck: 'false', maxlength: String(max), placeholder });
+    t.value = drafts.get(key) ?? '';
+    t.addEventListener('input', () => drafts.set(key, t.value));
+    t.addEventListener('blur', () => { if (stale) setTimeout(render, 0); });
+    return t;
+  };
+  const badge = (text, tone_) => h('span', { class: `panel-badge tone-${tone(tone_)}` }, text);
+  const showOutput = async (e, more) => {
+    try {
+      const run = state.runs.get(s.id);
+      const got = await request('engineering.read', { run: run.runId, artifact: e.output, cursor: more ? output.next : 0 });
+      output = { title: `${e.checks}: ${e.note || e.outcome}`, artifact: e, text: (more ? output.text : '') + got.text, next: got.next };
+      render();
+    } catch (err) { toast(err.message, true); }
+  };
+
+  function render() {
+    stale = false;
+    const run = state.runs.get(s.id);
+    if (!run) { fill(body, h('div', { class: 'help' }, 'This run was stopped.')); fill(foot, h('button', { class: 'btn primary', onclick: closeModal }, 'Close')); return; }
+    if (output) {
+      fill(body, h('div', { class: 'run-section' }, output.title), h('pre', { class: 'run-output' }, output.text),
+        output.next != null && h('button', { class: 'btn', onclick: () => showOutput(output.artifact, true) }, 'Show more'));
+      fill(foot, h('button', { class: 'btn primary', onclick: () => { output = null; render(); } }, 'Back'));
+      return;
+    }
+    const taskRow = (t) => {
+      const [label, tn] = t.exception ? ['Accepted as it is', 'warning'] : t.kind === 'review' && t.status === 'accepted' && t.verdict === 'findings' ? ['Found something', 'warning'] : RUN_TASK[t.status] ?? [t.status, 'neutral'];
+      const owner = t.session && state.byId.get(t.session);
+      return h('div', { class: 'run-task' },
+        h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, RUN_KIND[t.kind] ?? t.kind), h('span', { class: 'run-title' }, t.title), badge(label, tn)),
+        (t.who || t.note || t.exception) && h('div', { class: 'help' }, [t.who, t.exception ? `accepted because: ${t.exception}` : t.note].filter(Boolean).join(' · ')),
+        t.summary && (t.canAccept || t.again) && h('div', { class: 'run-summary' }, t.summary),
+        (t.again || t.canAccept || owner) && h('div', { class: 'inline run-actions' },
+          owner && h('button', { class: 'btn', title: `Open ${owner.name}`, onclick: () => { closeModal(); expand(owner.id); } }, 'Open its session'),
+          t.again && h('button', { class: 'btn', onclick: () => decide({ action: t.again, task: t.id }) }, t.kind === 'verification' ? 'Run the checks again' : t.kind === 'integration' ? 'Combine again' : 'Give it out again'),
+          t.canAccept && accepting !== t.id && h('button', { class: 'btn', onclick: () => { accepting = t.id; render(); } }, 'Accept as it is…')),
+        t.canAccept && accepting === t.id && h('div', { class: 'run-accept' },
+          box('accept:' + t.id, 'Why it’s accepted with this not passing. The reason is kept with the run.', state.runLimits?.reason ?? 2000),
+          h('div', { class: 'inline' },
+            h('button', { class: 'btn', onclick: () => { accepting = null; render(); } }, 'Cancel'),
+            h('button', { class: 'btn primary', onclick: async () => { await decide({ action: 'accept', task: t.id, text: drafts.get('accept:' + t.id) ?? '' }); } }, 'Accept as it is'))));
+    };
+    fill(body,
+      h('div', { class: 'run-status' }, badge(run.place[0].toUpperCase() + run.place.slice(1), run.needsYou ? 'warning' : run.status === 'verified' ? 'success' : 'info'), h('span', { class: 'run-goal' }, run.goal)),
+      run.questions.length > 0 && [
+        h('div', { class: 'run-section' }, 'Asked of you'),
+        ...run.questions.map((q) => h('div', { class: 'run-task' },
+          h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, 'Question'), h('span', { class: 'run-title' }, q.task ?? ''), liveTime(q.askedAt)),
+          h('div', { class: 'run-summary' }, q.text),
+          box('answer:' + q.id, 'Your answer. The worker carries on with it.', state.runLimits?.answer ?? 4000),
+          h('div', { class: 'inline' }, h('button', { class: 'btn primary', onclick: () => decide({ action: 'answer', question: q.id, text: drafts.get('answer:' + q.id) ?? '' }) }, 'Answer')))),
+      ],
+      h('div', { class: 'run-section' }, run.tasks.length ? 'Tasks' : 'No plan yet'),
+      run.tasks.length ? run.tasks.map(taskRow) : h('div', { class: 'help' }, `“${s.name}” has been asked for the plan. Its tasks appear here once it gives one.`),
+      run.evidence.length > 0 && [
+        h('div', { class: 'run-section' }, 'What the checks came to'),
+        ...run.evidence.map((e) => h('div', { class: 'run-task' },
+          h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, 'Result'), h('span', { class: 'run-title' }, e.note || e.outcome),
+            badge(e.outcome === 'passed' ? 'Passed' : e.outcome === 'failed' ? 'Failed' : 'Not a pass', e.outcome === 'passed' ? 'success' : 'danger')),
+          h('div', { class: 'inline run-actions' }, h('span', { class: 'help' }, `on ${e.candidate.slice(0, 10)} · `, liveTime(e.at)),
+            e.output && h('button', { class: 'btn', onclick: () => showOutput(e, false) }, 'Show what they printed')))),
+      ],
+      run.status === 'verified' && run.candidate && h('div', { class: 'run-result' },
+        'Verified. The result is commit ', h('code', {}, run.candidate.slice(0, 12)), ', kept in this repository and on no branch of yours. To take it, in the repository: ',
+        h('code', {}, `git merge ${run.candidate.slice(0, 12)}`)),
+      h('div', { class: 'help' }, `Checks: ${run.checks.join(' · ') || 'none'}. Takes part: ${run.roles.map((r) => `${r.title} (${r.command}${r.max > 1 ? ` ×${r.max}` : ''})`).join(', ')}.`));
+    fill(foot,
+      !run.over && h('button', { class: 'btn danger', onclick: () => confirmDialog('Stop this run?', 'Its workers’ sessions are stopped and nothing more is started. What they committed so far is kept in the repository; their worktrees stay for you to look at or remove.', 'Stop run', true, () => decide({ action: 'stop' })) }, 'Stop run'),
+      !run.over && h('button', { class: 'btn', onclick: () => decide({ action: run.paused ? 'resume' : 'pause' }) }, run.paused ? 'Carry on' : 'Pause'),
+      h('button', { class: 'btn primary', onclick: closeModal }, 'Close'));
+  }
+
+  const onChange = () => {
+    // Not under the person's fingers: redrawn once they leave the box they're typing in.
+    if (body.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA') { stale = true; return; }
+    if (accepting && !state.runs.get(s.id)?.tasks.some((t) => t.id === accepting && t.canAccept)) accepting = null;
+    render();
+  };
+  openModal(`Engineering run in “${s.name}”`, body, foot);
+  $('#modalHost .modal').classList.add('wide');
+  document.addEventListener('engineering', onChange);
+  onModalClose = () => document.removeEventListener('engineering', onChange);
+  render();
 }
 
 // ---- the designer

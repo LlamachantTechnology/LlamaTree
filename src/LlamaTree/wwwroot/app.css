@@ -2107,6 +2107,30 @@ svg.sparkline circle { fill: var(--accent); }
 .chip.team-mark.asking { border-color: var(--asking); }
 .chip.team-mark { white-space: nowrap; }
 
+/* Engineering runs: the lead's mark, and the dialog where the person answers and decides. */
+button.chip.run-mark { font: inherit; font-size: inherit; cursor: pointer; color: inherit; background: none; }
+button.chip.run-mark:hover { background: var(--hover-strong); }
+.field textarea.run-checks { min-height: 56px; font-family: var(--mono, Consolas, monospace); }
+.run-board { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.run-status { display: flex; gap: 8px; align-items: baseline; }
+.run-goal { color: var(--text-dim); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.5em; overflow: auto; }
+.run-section { margin-top: 6px; font-weight: 600; }
+.run-task { display: flex; flex-direction: column; gap: 4px; padding: 7px 10px; border: 1px solid var(--border-soft); border-radius: 5px; }
+.run-task-head { display: flex; gap: 8px; align-items: baseline; }
+.run-kind { color: var(--text-faint); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; flex: none; }
+.run-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.run-task .help { color: var(--text-faint); overflow-wrap: anywhere; }
+.run-summary { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9em; overflow: auto; user-select: text; }
+.run-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.run-accept { display: flex; flex-direction: column; gap: 6px; }
+.run-board textarea.run-box { width: 100%; min-height: 56px; resize: vertical; background: var(--chrome-2); color: var(--text); border: 1px solid var(--border); border-radius: 4px; font: inherit; padding: 6px; outline: none; user-select: text; }
+.run-board textarea.run-box:focus { border-color: var(--focus); }
+.run-board .inline { display: flex; gap: 6px; }
+.run-result { padding: 8px 10px; border: 1px solid var(--ok); border-radius: 5px; user-select: text; }
+.run-output { margin: 0; padding: 8px; max-height: 50vh; overflow: auto; background: var(--chrome-2); border: 1px solid var(--border); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; font-size: 12px; }
+.run-foot { display: flex; gap: 6px; justify-content: flex-end; width: 100%; }
+.run-foot .btn.danger { margin-right: auto; }
+
 /* ---------------------------------------------------------------- notices */
 /* A suggestion under the title bar: quiet, one line, closed with the ×. Its colour is the accent unless the notice
    names another (data-color) or brings a #rrggbb of its own (--notice, set on the element); the text stays the

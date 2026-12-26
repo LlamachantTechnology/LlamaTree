@@ -81,7 +81,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             if (EngineeringFeature.WhyNotLead(lead, teams ?? new TeamStore(null), All) is { } why) throw new ArgumentException(why);
             var run = new EngineeringRun
             {
-                RunId = newId(), LeadSessionId = lead, RepoIdentity = Path.GetFullPath(root), BaseCommit = from.Commit, Goal = start.Goal.Trim(),
+                RunId = newId(), LeadSessionId = lead, RepoIdentity = Path.GetFullPath(root), BaseCommit = from.Commit, Goal = start.Goal.Trim(), StartedAt = DateTime.UtcNow,
                 Constraints = [.. start.Constraints ?? []], Limits = start.Limits ?? new EngineeringLimits(), Roles = [.. start.Roles], Checks = [.. start.Checks],
             };
             try { Store.Save(run); }   // on disk before anyone can act on it
