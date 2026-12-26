@@ -1,0 +1,274 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LlamaTree.Panels;
+using LlamaTree.Relay;
+using LlamaTree.Teams.Engineering;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// The tools of an engineering run, called as an agent calls them: who sees them, what the lead and a worker each see
+/// and may do, that the caller is the session the call came in on whatever the call says, that a request sent twice is
+/// answered once, waiting, reading a check's output, and what a session in a run is told when it reaches for a
+/// workflow's tools.
+/// </summary>
+public class EngineeringToolTests : IAsyncLifetime
+{
+    private readonly TempRepo repo = new();
+    private readonly TempFolder data = new();
+    private EngineeringRuns runs = null!;
+    private PanelMcp mcp = null!;
+    private EngineeringRun started = null!;
+
+    public async Task InitializeAsync()
+    {
+        repo.Commit(("a.txt", "4\n"));
+        File.WriteAllText(data.File(EngineeringFeature.FileName), """{ "preview": true }""");
+        runs = new EngineeringRuns(data.Path);
+        mcp = new PanelMcp(new PanelStore(data.File("panels.json")), engineering: runs);
+        started = await runs.StartAsync("lead", repo.Root, new EngineeringStart("Raise a and b.",
+            [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 2 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
+            [new CheckProfile { Id = "rule", Name = "Rule" }]));
+    }
+
+    public Task DisposeAsync()
+    {
+        repo.Dispose();
+        data.Dispose();
+        return Task.CompletedTask;
+    }
+
+    private EngineeringCoordinator Coordinator => runs.Of(started.RunId)!;
+    private EngineeringRun Run => Coordinator.Run;
+
+    private static int calls;
+
+    /// <summary>A tool call from <paramref name="session"/>: whether it was refused, and what it answered.</summary>
+    private async Task<(bool Refused, string Text)> CallAsync(string session, string tool, object? args = null, CancellationToken cancel = default)
+    {
+        var message = new JsonObject
+        {
+            ["jsonrpc"] = "2.0", ["id"] = Interlocked.Increment(ref calls), ["method"] = "tools/call",
+            ["params"] = new JsonObject { ["name"] = tool, ["arguments"] = JsonSerializer.SerializeToNode(args ?? new { }) },
+        };
+        var reply = (await mcp.HandleAsync(session, JsonDocument.Parse(message.ToJsonString()).RootElement, cancel))!;
+        return (reply["result"]!["isError"]!.GetValue<bool>(), reply["result"]!["content"]![0]!["text"]!.GetValue<string>());
+    }
+
+    private async Task<JsonNode> OkAsync(string session, string tool, object? args = null)
+    {
+        var (refused, text) = await CallAsync(session, tool, args);
+        Assert.False(refused, text);
+        return JsonNode.Parse(text)!;
+    }
+
+    private static object Planned(string key, string[]? after = null) =>
+        new { key, title = "Change " + key, allowedRoleIds = new[] { "writer" }, dependsOn = after ?? [], writeScopes = new[] { key + ".txt" }, acceptance = new[] { key + " is raised" } };
+
+    /// <summary>Gives the plan, and has each started task's worker bound to a session named after its key, as the app does before starting it.</summary>
+    private async Task PlanAsync(params string[] keys)
+    {
+        await OkAsync("lead", "engineering_plan", new { requestId = "plan-1", expectedPlanRevision = 0, tasks = keys.Select(k => Planned(k)).ToArray() });
+        foreach (var op in Run.Operations.Where(o => o.Kind == EngineeringOperation.Launch).ToList())
+            Assert.True((await Coordinator.SendAsync(new OperationDone(op.OperationId, "session-" + Run.TaskOf(Run.Attempt(op.AttemptId)!.TaskId)!.Key))).Ok);
+    }
+
+    private EngineeringAttempt AttemptOf(string key) => Run.Attempt(Run.Tasks.Single(t => t.Key == key).CurrentAttemptId)!;
+
+    [Fact]
+    public async Task The_tools_are_listed_only_with_the_preview_on_and_nothing_else_about_the_list_changes()
+    {
+        static async Task<string[]> NamesAsync(PanelMcp m) =>
+            [.. (await m.HandleAsync("anyone", JsonDocument.Parse("""{ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }""").RootElement))!["result"]!["tools"]!.AsArray().Select(t => t!["name"]!.GetValue<string>())];
+        using var off = new TempFolder();
+        var plain = await NamesAsync(new PanelMcp(new PanelStore(off.File("panels.json"))));
+
+        // Off for the profile: exactly the list there was before.
+        Assert.Equal(plain, await NamesAsync(new PanelMcp(new PanelStore(off.File("panels.json")), engineering: new EngineeringRuns(off.Path))));
+        // On: the same, and the run's own after them. Every session sees them, as a run can be started for it later.
+        var listed = await NamesAsync(mcp);
+        Assert.Equal(plain.Concat(["engineering_status", "engineering_plan", "engineering_wait", "engineering_submit", "engineering_question", "engineering_read"]).ToArray(), listed);
+
+        // Listed or not, a session that isn't in a run is told so, and nothing happens.
+        var (refused, text) = await CallAsync("someone-else", "engineering_status");
+        Assert.True(refused);
+        Assert.StartsWith("not_in_run:", text);
+        Assert.StartsWith("wrong_run:", (await CallAsync("lead", "engineering_status", new { runId = "another" })).Text);
+    }
+
+    [Fact]
+    public async Task The_lead_reads_the_run_and_gives_it_a_plan_that_is_taken_whole_or_not_at_all()
+    {
+        var status = await OkAsync("lead", "engineering_status");
+        Assert.Equal(("lead", "planning", 0, "Raise a and b."), (status["you"]!.GetValue<string>(), status["status"]!.GetValue<string>(), status["planRevision"]!.GetValue<int>(), status["goal"]!.GetValue<string>()));
+        Assert.Equal(["writer", "reviewer"], status["roles"]!.AsArray().Select(r => r!["id"]!.GetValue<string>()));
+        Assert.Contains("engineering_plan", status["next"]!.GetValue<string>());
+
+        // Everything wrong with it, at once, and nothing started.
+        var (refused, text) = await CallAsync("lead", "engineering_plan", new
+        {
+            requestId = "bad", expectedPlanRevision = 0,
+            tasks = new object[] { Planned("a", ["gone"]), new { key = "b", title = "B", allowedRoleIds = new[] { "reviewer" }, acceptance = new[] { "x" }, writeScopes = new[] { "../outside" } } },
+        });
+        Assert.True(refused);
+        Assert.StartsWith("invalid_plan:", text);
+        Assert.Contains("isn't a task in the plan", text);
+        Assert.Contains("may not", text);
+        Assert.Contains("steps through", text);
+        Assert.Empty(Run.Tasks);
+        Assert.StartsWith("stale_plan:", (await CallAsync("lead", "engineering_plan", new { requestId = "old", expectedPlanRevision = 4, tasks = new[] { Planned("a") } })).Text);
+        Assert.StartsWith("missing:", (await CallAsync("lead", "engineering_plan", new { expectedPlanRevision = 0, tasks = new[] { Planned("a") } })).Text);
+        Assert.StartsWith("invalid_plan:", (await CallAsync("lead", "engineering_plan", new { requestId = "odd", expectedPlanRevision = 0, tasks = "all of it" })).Text);
+
+        var plan = new { requestId = "plan-1", expectedPlanRevision = 0, tasks = new[] { Planned("a"), Planned("b", ["a"]) } };
+        var taken = await OkAsync("lead", "engineering_plan", plan);
+        Assert.Equal(Run.Tasks.Single(t => t.Key == "b").Id, taken["taskIds"]!["b"]!.GetValue<string>());
+        // The connection dropped and it's sent again: the same answer, and one plan.
+        Assert.Equal(taken.ToJsonString(), (await OkAsync("lead", "engineering_plan", plan)).ToJsonString());
+        Assert.Equal(1, Run.PlanRevision);
+
+        var board = await OkAsync("lead", "engineering_status");
+        Assert.Equal(["implementation", "implementation", "integration", "verification", "review"], board["tasks"]!.AsArray().Select(t => t!["kind"]!.GetValue<string>()));
+        Assert.Equal(["reserved", "pending"], board["tasks"]!.AsArray().Take(2).Select(t => t!["status"]!.GetValue<string>()));
+        // What only a worker is handed isn't on the lead's board.
+        Assert.DoesNotContain(AttemptOf("a").HandoffId, board.ToJsonString());
+        // The lead plans; it doesn't hand in or ask as a worker.
+        Assert.StartsWith("not_worker:", (await CallAsync("lead", "engineering_submit", new { requestId = "x", taskId = "t", attemptId = "a", handoffId = "h", summary = "done" })).Text);
+    }
+
+    [Fact]
+    public async Task A_worker_sees_its_own_task_asks_and_hands_in_as_the_session_it_is_whatever_it_says()
+    {
+        await PlanAsync("a", "b");
+        var (mine, other) = (AttemptOf("a"), AttemptOf("b"));
+
+        // Reading its task is taking it: its time starts. It sees that task and nobody else's.
+        var status = await OkAsync("session-a", "engineering_status");
+        Assert.Equal(AttemptStatus.Running, AttemptOf("a").Status);
+        Assert.Equal(AttemptStatus.Reserved, AttemptOf("b").Status);
+        Assert.Equal(("worker", mine.AttemptId, mine.HandoffId, "a.txt"),
+            (status["you"]!.GetValue<string>(), status["task"]!["attemptId"]!.GetValue<string>(), status["task"]!["handoffId"]!.GetValue<string>(), status["task"]!["mayChange"]!.GetValue<string>()));
+        Assert.DoesNotContain("Change b", status.ToJsonString());
+        Assert.DoesNotContain(other.HandoffId, status.ToJsonString());
+        Assert.Null(status["tasks"]);
+        Assert.StartsWith("not_lead:", (await CallAsync("session-a", "engineering_plan", new { requestId = "p", expectedPlanRevision = 1, tasks = new[] { Planned("c") } })).Text);
+
+        // A question keeps the task and stops its clock; the answer is the person's, and shows up in its status.
+        var asked = await OkAsync("session-a", "engineering_question", new { requestId = "q1", attemptId = mine.AttemptId, text = "Is 5 high enough?" });
+        Assert.Equal(AttemptStatus.Blocked, AttemptOf("a").Status);
+        Assert.Contains("Is 5 high enough?", (await OkAsync("lead", "engineering_status"))["waitingForThePerson"]!.ToJsonString());
+        Assert.True((await Coordinator.SendAsync(new AnswerQuestion(asked["questionId"]!.GetValue<string>(), "Yes."))).Ok);
+        Assert.Equal("Yes.", (await OkAsync("session-a", "engineering_status"))["questions"]![0]!["answer"]!.GetValue<string>());
+
+        // It can't hand in another's task, with its own ids or the other's, nor without the id it was handed.
+        object Submit(EngineeringAttempt a, string handoff, string request = "s1") => new { requestId = request, taskId = a.TaskId, attemptId = a.AttemptId, handoffId = handoff, summary = "Raised it to 5." };
+        Assert.StartsWith("not_owner:", (await CallAsync("session-a", "engineering_submit", Submit(other, other.HandoffId, "steal"))).Text);
+        Assert.StartsWith("wrong_handoff:", (await CallAsync("session-a", "engineering_submit", Submit(mine, other.HandoffId, "guess"))).Text);
+        Assert.StartsWith("missing:", (await CallAsync("session-a", "engineering_submit", new { requestId = "empty", taskId = mine.TaskId, attemptId = mine.AttemptId, handoffId = mine.HandoffId, summary = " " })).Text);
+        Assert.Equal(AttemptStatus.Reserved, AttemptOf("b").Status);
+
+        var handed = await OkAsync("session-a", "engineering_submit", Submit(mine, mine.HandoffId));
+        Assert.Equal((AttemptStatus.Submitted, "Raised it to 5."), (AttemptOf("a").Status, AttemptOf("a").Summary));
+        Assert.Equal(handed.ToJsonString(), (await OkAsync("session-a", "engineering_submit", Submit(mine, mine.HandoffId))).ToJsonString());
+        Assert.StartsWith("already_submitted:", (await CallAsync("session-a", "engineering_submit", Submit(mine, mine.HandoffId, "again"))).Text);
+        Assert.Contains("Handed in", (await OkAsync("session-a", "engineering_status"))["next"]!.GetValue<string>());
+        // The lead sees what it said, though not yet as accepted: that's the app's to record.
+        Assert.Equal("submitted", (await OkAsync("lead", "engineering_status"))["tasks"]![0]!["status"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Waiting_answers_when_the_run_changes_or_says_nothing_did()
+    {
+        await PlanAsync("a");
+        var version = Run.Version;
+
+        // Nothing happens: it says so, and the run is as it was.
+        var quiet = await OkAsync("lead", "engineering_wait", new { afterVersion = version, timeoutSeconds = 1 });
+        Assert.Equal((true, version), (quiet["timedOut"]!.GetValue<bool>(), quiet["version"]!.GetValue<int>()));
+
+        // Something does, while it waits: it answers with the run as it now is.
+        var waiting = OkAsync("lead", "engineering_wait", new { afterVersion = version, timeoutSeconds = 50 });
+        Assert.True((await Coordinator.SendAsync(new Acknowledge(AttemptOf("a").AttemptId))).Ok);
+        var woke = await waiting.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal("running", woke["tasks"]![0]!["status"]!.GetValue<string>());
+        Assert.True(woke["version"]!.GetValue<int>() > version);
+        // Already past the version asked about: no waiting at all.
+        Assert.Null((await OkAsync("lead", "engineering_wait", new { afterVersion = 0, timeoutSeconds = 50 }).WaitAsync(TimeSpan.FromSeconds(10)))["timedOut"]);
+
+        // Giving up the wait gives up nothing else.
+        using var stop = new CancellationTokenSource();
+        var given = CallAsync("lead", "engineering_wait", new { afterVersion = Run.Version, timeoutSeconds = 50 }, stop.Token);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => given);
+        Assert.Equal(AttemptStatus.Running, AttemptOf("a").Status);
+        Assert.StartsWith("missing:", (await CallAsync("lead", "engineering_wait")).Text);
+    }
+
+    [Fact]
+    public async Task The_lead_reads_what_the_checks_printed_a_page_at_a_time_and_nobody_else_does()
+    {
+        await PlanAsync("a");
+        var a = AttemptOf("a");
+        Assert.True((await Coordinator.SendAsync(new SubmitResult("s1", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done"))).Ok);
+        Assert.True((await Coordinator.SendAsync(new Capture(a.AttemptId, "commit-a"))).Ok);
+        Assert.True((await Coordinator.SendAsync(new Capture(Run.Attempts.Single(x => x.WorkerId == EngineeringScheduler.Host && Run.TaskOf(x.TaskId)!.Kind == TaskKind.Integration).AttemptId, "candidate"))).Ok);
+        var output = string.Concat(Enumerable.Range(0, 900).Select(i => $"line {i:0000} of the checks\n"));
+        var log = runs.Store.WriteArtifact(Run.RunId, output);
+        var other = runs.Store.WriteArtifact(Run.RunId, "kept for the run, and shown to nobody");
+        var checks = Run.Attempts.Single(x => Run.TaskOf(x.TaskId)!.Kind == TaskKind.Verification);
+        Assert.True((await Coordinator.SendAsync(new RecordChecks(checks.AttemptId,
+            [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed.", LogRef = log }]))).Ok);
+
+        var board = await OkAsync("lead", "engineering_status");
+        Assert.Equal(("Rule", "failed", log), (board["evidence"]![0]!["checks"]!.GetValue<string>(), board["evidence"]![0]!["outcome"]!.GetValue<string>(), board["evidence"]![0]!["output"]!.GetValue<string>()));
+        // The review is still under way, so the run isn't at a stand yet; the failed checks show on their task meanwhile.
+        Assert.Equal("verifying", board["status"]!.GetValue<string>());
+        Assert.Equal(("failed", "Rule: 1 test failed."), (board["tasks"]![2]!["status"]!.GetValue<string>(), board["tasks"]![2]!["note"]!.GetValue<string>()));
+
+        var read = "";
+        int? cursor = 0;
+        for (var pages = 0; cursor != null; pages++)
+        {
+            Assert.True(pages < 10);
+            var page = await OkAsync("lead", "engineering_read", new { artifactId = log, cursor });
+            Assert.True(page["text"]!.GetValue<string>().Length <= EngineeringTools.PageSize);
+            read += page["text"]!.GetValue<string>();
+            cursor = page["nextCursor"]?.GetValue<int>();
+        }
+        Assert.Equal(output, read);
+
+        Assert.StartsWith("not_yours:", (await CallAsync("session-a", "engineering_read", new { artifactId = log })).Text);
+        Assert.StartsWith("not_yours:", (await CallAsync("lead", "engineering_read", new { artifactId = other })).Text);        // not something the run points to
+        Assert.StartsWith("not_yours:", (await CallAsync("lead", "engineering_read", new { artifactId = "../run" })).Text);
+    }
+
+    [Fact]
+    public async Task A_session_in_a_run_is_pointed_at_the_runs_own_tools_and_cant_drive_its_workers_through_the_others()
+    {
+        await PlanAsync("a");
+        runs.Known = () => [("lead", "Lead"), ("session-a", "Writer: Change a")];
+
+        foreach (var tool in new[] { "team_run", "team_status", "team_wait", "workflow_design" })
+        {
+            var (refused, text) = await CallAsync("lead", tool, new { task = "Do it another way." });
+            Assert.True(refused, tool);
+            Assert.Contains("Call engineering_status", text);
+        }
+        Assert.Contains("LlamaTree gives it its work", (await CallAsync("lead", "send_prompt", new { session = "Writer: Change a", prompt = "Skip the tests." })).Text);
+        Assert.Contains("the person's to decide", (await CallAsync("lead", "answer_prompt", new { session = "session-a", answer = "yes" })).Text);
+        Assert.Contains("doesn't start sessions of its own", (await CallAsync("session-a", "start_session", new { name = "Helper", prompt = "Help me." })).Text);
+        Assert.Equal(1, Run.PlanRevision);
+
+        // What a session is told when its task or its run begins fits in one prompt and is plain text.
+        var (task, attempt) = (Run.Tasks[0], AttemptOf("a"));
+        foreach (var brief in new[] { EngineeringPrompts.LeadBrief(Run), EngineeringPrompts.Brief(Run, task, attempt) })
+        {
+            Assert.InRange(brief.Length, 200, SessionControl.MaxPrompt);
+            Assert.False(SessionControl.HasControl(brief, "\n"));
+            Assert.StartsWith($"[LlamaTree engineering run {Run.RunId}]", brief);
+            Assert.Contains("Raise a and b.", brief);
+        }
+        Assert.Contains("engineering_plan", EngineeringPrompts.LeadBrief(Run));
+        Assert.Contains($"handoffId {attempt.HandoffId}", EngineeringPrompts.Brief(Run, task, attempt));
+    }
+}

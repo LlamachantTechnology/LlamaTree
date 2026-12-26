@@ -66,6 +66,23 @@ internal static class EngineeringPrompts
         return text.Length <= SessionControl.MaxPrompt ? text : text[..SessionControl.MaxPrompt];
     }
 
+    /// <summary>What the lead is told when the person starts a run in its session: typed into its conversation as it stands.</summary>
+    public static string LeadBrief(EngineeringRun run)
+    {
+        var b = new StringBuilder();
+        b.Append($"[LlamaTree engineering run {run.RunId}] The person has started an engineering run in this session, with you as its lead. You plan; LlamaTree does the rest: ");
+        b.Append("it starts a session for each task in a worktree of its own, records what each produced, combines the pieces, runs the checks the person approved and has the result reviewed. ");
+        b.Append("You don't edit files for the run, start sessions, or prompt the workers; you can message them (send_message).\n\n");
+        b.Append($"Goal: {Limit(run.Goal, 2000)}\n");
+        foreach (var c in run.Constraints.Take(10)) b.Append($"Constraint: {Limit(c, 300)}\n");
+        b.Append("Taking part: " + string.Join("; ", run.Roles.Select(r => $"\"{r.Id}\" ({r.Title}, {(r.Writes ? "writes" : r.Reviews ? "reviews" : "reads")})")) + ".\n");
+        b.Append($"Limits: up to {run.Limits.MaxTasks} tasks, {run.Limits.MaxActive} sessions at once.\n\n");
+        b.Append("Call engineering_status, then give the plan with engineering_plan (expectedPlanRevision 0): tasks that change files, each with what it's accepted by, the roles that may take it, ");
+        b.Append("what it depends on and where it may write. Then wait with engineering_wait, or return to the person. The run's state is LlamaTree's, not this conversation's: read it rather than remember it.");
+        var text = b.ToString();
+        return text.Length <= SessionControl.MaxPrompt ? text : text[..SessionControl.MaxPrompt];
+    }
+
     private static string Limit(string s, int max) => s.Length <= max ? s : s[..max] + "…";
 }
 

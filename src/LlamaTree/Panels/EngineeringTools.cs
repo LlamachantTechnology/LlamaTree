@@ -1,0 +1,293 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LlamaTree.Relay;
+using LlamaTree.Teams.Engineering;
+
+namespace LlamaTree.Panels;
+
+/// <summary>
+/// The tools of an engineering run, for the sessions in one: the lead reads where the run stands and gives it its plan;
+/// a worker reads its task, asks the person a question, and hands in. Who is calling is the session the call came in
+/// on, never anything the call says: a worker is the session the app started for an attempt and noted before it
+/// existed. Every answer is a small JSON text with the run's version, so a caller can wait for what comes after it.
+/// </summary>
+/// <remarks>
+/// There's no tool here to answer a question, accept a failed check or change who takes part: those are the person's,
+/// in the window. What a tool refuses changes nothing, and says what to do instead.
+/// </remarks>
+internal sealed class EngineeringTools(EngineeringRuns runs)
+{
+    public const int DefaultWait = 25, MaxWait = 50, PageSize = 6000, MaxSummary = 8000, MaxQuestion = 2000, MaxRequestId = 100;
+
+    /// <summary>
+    /// Whether the tools are listed: fixed when LlamaTree starts, since an agent reads its tools once. With the preview
+    /// off they aren't listed, and a call to one still says why it can't be made.
+    /// </summary>
+    public bool Listed { get; } = runs.Enabled;
+
+    public static bool Mine(string tool) => tool.StartsWith("engineering_", StringComparison.Ordinal);
+
+    private static ControlException No(string code, string message) => new($"{code}: {message}");
+
+    /// <summary>Answers a call to one of the tools. Throws <see cref="ControlException"/> ("code: what to do") when it's refused.</summary>
+    public async Task<string> CallAsync(string session, string tool, JsonElement args, CancellationToken cancel)
+    {
+        string? Text(string name) => args.ValueKind == JsonValueKind.Object && args.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        int? Number(string name) => args.ValueKind == JsonValueKind.Object && args.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : null;
+        string Needed(string name, int max)
+        {
+            var value = (Text(name) ?? "").Trim();
+            if (value.Length == 0) throw No("missing", $"Give {name}.");
+            return value.Length <= max ? value : throw No("too_long", $"{name} can be up to {max} characters; this is {value.Length}.");
+        }
+
+        var run = runs.RunOf(session) ?? throw No("not_in_run", "This session isn't in an engineering run. The person starts one from the session's menu.");
+        if (Text("runId") is { } named && named != run.RunId) throw No("wrong_run", $"This session is in the run {run.RunId}, not {named}.");
+        var coordinator = runs.Of(run.RunId) ?? throw No("not_in_run", "That run isn't open.");
+        var lead = run.LeadSessionId == session;
+        var worker = lead ? null : run.Workers.FirstOrDefault(w => w.SessionId == session);
+
+        async Task<string> Send(EngineeringCommand command)
+        {
+            var r = await coordinator.SendAsync(command);
+            if (!r.Ok) throw No(r.Code ?? "refused", r.Message ?? "That wasn't taken.");
+            var answer = new JsonObject { ["ok"] = true, ["version"] = r.Version };
+            if (r.TaskId != null) answer["taskId"] = r.TaskId;
+            if (r.AttemptId != null) answer["attemptId"] = r.AttemptId;
+            if (r.QuestionId != null) answer["questionId"] = r.QuestionId;
+            if (r.TaskIds != null) answer["taskIds"] = new JsonObject(r.TaskIds.Select(p => KeyValuePair.Create(p.Key, (JsonNode?)p.Value)));
+            return answer.ToJsonString();
+        }
+
+        switch (tool)
+        {
+            case "engineering_status":
+                // A worker reading its task is how the app knows it has it: its time starts here.
+                if (worker != null && run.ActiveOf(worker.Id) is { Status: AttemptStatus.Reserved } fresh)
+                    await coordinator.SendAsync(new Acknowledge(fresh.AttemptId));
+                return View(coordinator.Run, session).ToJsonString();
+
+            case "engineering_wait":
+            {
+                var after = Number("afterVersion") ?? throw No("missing", "Give afterVersion: the version your last answer carried.");
+                var seconds = Math.Clamp(Number("timeoutSeconds") ?? DefaultWait, 1, MaxWait);
+                var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void On(EngineeringRun r) { if (r.RunId == run.RunId && r.Version > after) changed.TrySetResult(); }
+                runs.Changed += On;
+                try
+                {
+                    if (coordinator.Run.Version <= after)
+                        await Task.WhenAny(changed.Task, Task.Delay(TimeSpan.FromSeconds(seconds), cancel));
+                    cancel.ThrowIfCancellationRequested();   // the wait was given up: the run goes on
+                }
+                finally { runs.Changed -= On; }
+                var now = coordinator.Run;
+                return now.Version > after ? View(now, session).ToJsonString()
+                    : new JsonObject { ["timedOut"] = true, ["version"] = now.Version, ["next"] = "Nothing has changed. Wait again, or go back to the person: the run carries on without you." }.ToJsonString();
+            }
+
+            case "engineering_plan":
+            {
+                if (!lead) throw No("not_lead", "Only the run's lead gives it its plan. If your task needs more work than you were given, say so in your result.");
+                var request = Needed("requestId", MaxRequestId);
+                var expected = Number("expectedPlanRevision") ?? throw No("missing", "Give expectedPlanRevision: the planRevision engineering_status shows.");
+                PlanProposal? plan;
+                try { plan = args.Deserialize<PlanProposal>(EngineeringRun.Json); }
+                catch (JsonException ex) { throw No("invalid_plan", "The plan isn't in the shape the tool describes: " + ex.Message); }
+                return await Send(new SubmitPlan(request, expected, plan ?? new PlanProposal()));
+            }
+
+            case "engineering_submit":
+            {
+                if (worker == null) throw No("not_worker", "Only a worker hands in a task. As the lead you plan, and LlamaTree records the results.");
+                return await Send(new SubmitResult(Needed("requestId", MaxRequestId), worker.Id, Needed("taskId", 64), Needed("attemptId", 64), Needed("handoffId", 64),
+                    Needed("summary", MaxSummary), Text("verdict")));
+            }
+
+            case "engineering_question":
+            {
+                if (worker == null) throw No("not_worker", "A worker's question goes to the person through here. As the lead, ask the person in your own conversation.");
+                return await Send(new AskQuestion(Needed("requestId", MaxRequestId), worker.Id, Needed("attemptId", 64), Needed("text", MaxQuestion)));
+            }
+
+            case "engineering_read":
+            {
+                var id = Needed("artifactId", 64);
+                // What a check printed, for the lead. Workers are given what they need in their folder and their task.
+                if (!lead || run.Evidence.All(e => e.LogRef != id)) throw No("not_yours", "There's nothing by that id for this session to read.");
+                var text = runs.Store.ReadArtifact(run.RunId, id) ?? throw No("gone", "That output is no longer kept.");
+                var from = Math.Clamp(Number("cursor") ?? 0, 0, text.Length);
+                var page = text.Substring(from, Math.Min(PageSize, text.Length - from));
+                var answer = new JsonObject { ["text"] = page, ["version"] = run.Version };
+                if (from + page.Length < text.Length) answer["nextCursor"] = from + page.Length;
+                return answer.ToJsonString();
+            }
+        }
+        throw No("unknown_tool", $"There's no tool {tool}.");
+    }
+
+    /// <summary>What <paramref name="session"/> may see of <paramref name="run"/>: the lead the whole board; a worker its own task and nothing of anyone else's.</summary>
+    internal static JsonObject View(EngineeringRun run, string session)
+    {
+        var status = EngineeringScheduler.Status(run);
+        var view = new JsonObject { ["runId"] = run.RunId, ["version"] = run.Version, ["planRevision"] = run.PlanRevision, ["status"] = status };
+        if (run.LeadSessionId == session)
+        {
+            view["you"] = "lead";
+            view["goal"] = run.Goal;
+            if (run.Constraints.Count > 0) view["constraints"] = new JsonArray([.. run.Constraints.Select(c => (JsonNode)c)]);
+            view["roles"] = new JsonArray([.. run.Roles.Select(r => (JsonNode)new JsonObject { ["id"] = r.Id, ["title"] = r.Title, ["writes"] = r.Writes, ["reviews"] = r.Reviews })]);
+            view["limits"] = new JsonObject { ["maxTasks"] = run.Limits.MaxTasks, ["sessionsAtOnce"] = run.Limits.MaxActive, ["minutesPerTask"] = run.Limits.TaskMinutes };
+            view["checks"] = new JsonArray([.. run.Checks.Select(c => (JsonNode)c.Name)]);
+            view["tasks"] = new JsonArray([.. run.Tasks.Select(t =>
+            {
+                var o = new JsonObject { ["id"] = t.Id, ["kind"] = t.Kind, ["title"] = t.Title, ["status"] = t.Status };
+                if (t.Key.Length > 0) o["key"] = t.Key;
+                if (t.DependsOn.Count > 0) o["dependsOn"] = new JsonArray([.. t.DependsOn.Select(d => (JsonNode)d)]);
+                if (t.Note != null) o["note"] = t.Note;
+                if (t.Exception != null) o["acceptedAsItIsBecause"] = t.Exception;
+                if (run.Attempt(t.CurrentAttemptId) is { } a)
+                {
+                    if (a.Summary != null) o["summary"] = a.Summary;
+                    if (a.Verdict != null) o["verdict"] = a.Verdict;
+                }
+                return (JsonNode)o;
+            })]);
+            view["evidence"] = new JsonArray([.. run.Evidence.Select(e => (JsonNode)new JsonObject
+            {
+                ["checks"] = run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, ["outcome"] = e.Outcome, ["note"] = e.Note, ["candidate"] = e.CandidateCommit, ["output"] = e.LogRef,
+            })]);
+            var open = run.Questions.Where(q => q.Status == EngineeringQuestion.Open).ToList();
+            if (open.Count > 0) view["waitingForThePerson"] = new JsonArray([.. open.Select(q => (JsonNode)q.Text)]);
+            view["next"] = status switch
+            {
+                RunStatus.Planning => "Give the run its plan with engineering_plan: implementation tasks only, each with what it's accepted by, who may take it and where it may write. LlamaTree adds the combining, the checks and the reviews, starts the sessions, and records the results.",
+                RunStatus.Active or RunStatus.Verifying => "The run is under way; LlamaTree hands out the tasks and checks the result. Wait with engineering_wait (afterVersion: this version), or go back to the person.",
+                RunStatus.WaitingForUser => "Nothing can go on until the person answers what's listed under waitingForThePerson, in LlamaTree's window. Tell them.",
+                RunStatus.NeedsDecision => "Something failed or was found that the run can't settle: see the tasks' notes. Tell the person what and why; what happens next is theirs to decide in LlamaTree's window.",
+                RunStatus.Paused => "The person paused the run.",
+                RunStatus.Verified => "Done: every task is accepted, the checks passed on the candidate and the reviews are clean. Tell the person; the candidate isn't on any branch of theirs until they put it there.",
+                RunStatus.AcceptedWithException => "Over: the person accepted it as it is, with something not passing. Say so plainly if you report on it.",
+                _ => "The run was stopped.",
+            };
+            return view;
+        }
+
+        view["you"] = "worker";
+        var mine = run.Workers.FirstOrDefault(w => w.SessionId == session);
+        if (mine == null || run.ActiveOf(mine.Id) is not { } attempt || run.TaskOf(attempt.TaskId) is not { } task)
+        {
+            view["next"] = "You have no task now: what you were given is handed in, was taken back, or the run is over. There's nothing more to do here.";
+            return view;
+        }
+        view["task"] = new JsonObject
+        {
+            ["taskId"] = task.Id, ["attemptId"] = attempt.AttemptId, ["handoffId"] = attempt.HandoffId, ["kind"] = task.Kind, ["title"] = task.Title, ["status"] = attempt.Status,
+            ["acceptance"] = new JsonArray([.. task.Acceptance.Select(a => (JsonNode)a)]),
+            ["mayChange"] = task.Kind == TaskKind.Review ? "nothing" : task.WriteScopes.Count > 0 ? string.Join(", ", task.WriteScopes) : "anywhere in the repository",
+            ["folder"] = attempt.Worktree, ["startsFrom"] = attempt.StartCommit,
+        };
+        view["goal"] = run.Goal;
+        var asked = run.Questions.Where(q => q.AttemptId == attempt.AttemptId).ToList();
+        if (asked.Count > 0)
+            view["questions"] = new JsonArray([.. asked.Select(q => (JsonNode)new JsonObject { ["text"] = q.Text, ["status"] = q.Status, ["answer"] = q.Answer })]);
+        view["next"] = attempt.Status switch
+        {
+            AttemptStatus.Blocked => "You're waiting for the person's answer. Wait with engineering_wait (afterVersion: this version); the answer appears under questions.",
+            AttemptStatus.Submitted => "Handed in. LlamaTree records what's in your folder; there's nothing more to do.",
+            _ => task.Kind == TaskKind.Review
+                ? "Read the candidate in your folder, change nothing, and hand in with engineering_submit: a summary, and verdict \"clean\" or \"findings\"."
+                : "Do the task in your folder and hand in with engineering_submit. You needn't commit. If you can't go on without a decision, ask with engineering_question.",
+        };
+        return view;
+    }
+
+    public const string ToolsJson = """
+          {
+            "name": "engineering_status",
+            "description": "For a session in a LlamaTree engineering run (it's told so by a [LlamaTree engineering run] message). The lead sees the goal, who takes part, the tasks and where each stands, what the checks came to and what to do next. A worker sees its own task: what it's accepted by, where it may write, and the ids to hand in with. Call it first, and whenever unsure.",
+            "inputSchema": { "type": "object", "properties": {} }
+          },
+          {
+            "name": "engineering_plan",
+            "description": "For the lead of an engineering run: gives the run its plan, as tasks that change files. LlamaTree checks it whole and either takes it or says everything wrong with it. It then starts a session for each task in a worktree of its own, as their dependencies allow, records what each produced, combines the pieces, runs the checks the person approved and has the candidate reviewed: none of that goes in the plan.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "requestId": { "type": "string", "description": "An id of your own for this request. Sent again with the same plan (after a dropped connection), it gets the same answer." },
+                "expectedPlanRevision": { "type": "integer", "description": "The planRevision engineering_status shows: 0 for the first plan." },
+                "tasks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "key": { "type": "string", "description": "A short label of your own for the task (letters, digits, - and _), which other tasks' dependsOn use." },
+                      "title": { "type": "string" },
+                      "allowedRoleIds": { "type": "array", "items": { "type": "string" }, "description": "The roles that may take it, by id (engineering_status lists them). Only roles that write." },
+                      "dependsOn": { "type": "array", "items": { "type": "string" }, "description": "Keys of tasks whose accepted result this one starts from." },
+                      "writeScopes": { "type": "array", "items": { "type": "string" }, "description": "Where it may change files: paths from the repository's top, a folder ending in /. Tasks whose scopes overlap don't run at the same time; none means anywhere." },
+                      "acceptance": { "type": "array", "items": { "type": "string" }, "description": "What must be true for it to be done." },
+                      "priority": { "type": "integer", "description": "Higher goes first when there's a choice. Default 0." }
+                    },
+                    "required": ["key", "title", "allowedRoleIds", "acceptance"]
+                  }
+                }
+              },
+              "required": ["requestId", "expectedPlanRevision", "tasks"]
+            }
+          },
+          {
+            "name": "engineering_wait",
+            "description": "For a session in an engineering run: waits until the run has changed since the version you last saw, then answers as engineering_status does. Answers timedOut when nothing changed in time; the run carries on either way.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "afterVersion": { "type": "integer", "description": "The version your last answer carried." },
+                "timeoutSeconds": { "type": "number", "description": "How long to wait, up to 50 seconds. Default 25." }
+              },
+              "required": ["afterVersion"]
+            }
+          },
+          {
+            "name": "engineering_submit",
+            "description": "For a worker in an engineering run: hands in your task. LlamaTree then stops this session and records your folder as it is (you needn't commit), so finish writing first. Only this counts as done: what you say in the conversation doesn't.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "requestId": { "type": "string", "description": "An id of your own for this request. Sent again unchanged, it gets the same answer." },
+                "taskId": { "type": "string" },
+                "attemptId": { "type": "string" },
+                "handoffId": { "type": "string", "description": "The id your task was handed to you with." },
+                "summary": { "type": "string", "description": "What you did, or for a review what you found and where, written for whoever acts next." },
+                "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "For a review only, and required there: clean when nothing needs fixing." }
+              },
+              "required": ["requestId", "taskId", "attemptId", "handoffId", "summary"]
+            }
+          },
+          {
+            "name": "engineering_question",
+            "description": "For a worker in an engineering run: asks the person something you can't go on without (what the product should do, whether a wider change is wanted). Your task stays yours and its time stops while you wait; the answer appears in engineering_status. Not for permission to run something: the person answers those prompts in your session.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "requestId": { "type": "string", "description": "An id of your own for this request." },
+                "attemptId": { "type": "string" },
+                "text": { "type": "string", "description": "The question, written to make sense on its own." }
+              },
+              "required": ["requestId", "attemptId", "text"]
+            }
+          },
+          {
+            "name": "engineering_read",
+            "description": "For the lead of an engineering run: reads what a set of checks printed, a page at a time, by the id engineering_status shows as an evidence entry's output.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "artifactId": { "type": "string" },
+                "cursor": { "type": "integer", "description": "Where to read from: the nextCursor of the page before. Leave out for the start." }
+              },
+              "required": ["artifactId"]
+            }
+          }
+        """;
+}

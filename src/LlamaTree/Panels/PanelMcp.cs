@@ -53,6 +53,13 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
 
     private bool HasControl => relay != null && control != null;
 
+    /// <summary>The tools of engineering runs, when this profile has them (see <see cref="EngineeringTools"/>).</summary>
+    private readonly EngineeringTools? engineeringTools = engineering == null ? null : new EngineeringTools(engineering);
+
+    /// <summary>A list of tools with the engineering runs' own added, when they're listed for this profile.</summary>
+    private string WithEngineering(string tools) =>
+        engineeringTools is { Listed: true } ? tools[..tools.LastIndexOf(']')] + "," + EngineeringTools.ToolsJson + "]" : tools;
+
     /// <summary>Whether <paramref name="session"/> leads a team now, so is told so as it connects.</summary>
     private bool LeadsTeam(string session) => HasControl && teams?.IsLead(session) == true;
 
@@ -88,7 +95,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             case "ping":
                 return Result(id, new JsonObject());
             case "tools/list":
-                return Result(id, new JsonObject { ["tools"] = JsonNode.Parse(relay == null ? ToolsJson : HasControl && teams != null ? ToolsWithTeamJson : HasControl ? ToolsWithControlJson : ToolsWithRelayJson) });
+                return Result(id, new JsonObject { ["tools"] = JsonNode.Parse(WithEngineering(relay == null ? ToolsJson : HasControl && teams != null ? ToolsWithTeamJson : HasControl ? ToolsWithControlJson : ToolsWithRelayJson)) });
             case "tools/call":
             {
                 if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
@@ -99,6 +106,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                     // A session at work on an engineering run's task is given its work by LlamaTree alone: nobody drives it by another way.
                     if (engineering?.Refusal(session, name.GetString()!, args.ValueKind == JsonValueKind.Object && args.TryGetProperty("session", out var whom) && whom.ValueKind == JsonValueKind.String ? whom.GetString() : null) is { } refused)
                         throw new Relay.ControlException(refused);
+                    if (engineeringTools != null && EngineeringTools.Mine(name.GetString()!))
+                        return Result(id, ToolResult(await engineeringTools.CallAsync(session, name.GetString()!, args, cancel), isError: false));
                     var text = name.GetString() == "wait_for_reply" && relay != null && args.ValueKind == JsonValueKind.Object
                         ? await WaitForReplyAsync(relay, session, args, cancel)
                         : HasControl && args.ValueKind == JsonValueKind.Object && await ControlAsync(session, name.GetString()!, args, cancel) is { } done

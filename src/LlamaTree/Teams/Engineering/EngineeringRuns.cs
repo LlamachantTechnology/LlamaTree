@@ -127,6 +127,11 @@ internal static class EngineeringPolicy
                     ? "This session is leading an engineering run, and who takes part in it was the person's choice when it started: put work that needs doing in the plan as a task instead. For anything else, ask the person."
                     : "This session is working on a task of an engineering run, and doesn't start sessions of its own. If the task needs more than you can do, say so in your result or ask a question."
                 : null;
+        // The workflows' tools are for a workflow's team: a session in a run is pointed at its own, and nothing changes.
+        if (tool.StartsWith("team_", StringComparison.Ordinal) || tool == "workflow_design")
+            return EngineeringFeature.RunOf(caller, runs) is { } theirs
+                ? $"This session is in an engineering run ({theirs.RunId}), not a workflow, so the team_ tools aren't for it. Call engineering_status for where the run stands and what you do next."
+                : null;
         if (!Drives.Contains(tool) || string.IsNullOrWhiteSpace(target)) return null;
         // A name or an id: whichever sessions it could mean, one of them at work in a run is enough to refuse.
         var meant = sessions.Where(s => s.Id == target || string.Equals(s.Name, target.Trim(), StringComparison.OrdinalIgnoreCase)).Select(s => s.Id).Append(target).ToHashSet();

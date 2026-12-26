@@ -283,7 +283,7 @@ public class EngineeringDispatchTests
         }
         Assert.Contains("the person's to decide", Refusal("lead", "answer_prompt", "s1"));
         // Messages, and reading what a worker is doing, stay open.
-        foreach (var tool in new[] { "send_message", "read_messages", "get_session", "wait_for_session", "list_sessions", "team_status" })
+        foreach (var tool in new[] { "send_message", "read_messages", "get_session", "wait_for_session", "list_sessions" })
             Assert.Null(Refusal("lead", tool, "s1"));
 
         Assert.Contains("put work that needs doing in the plan", Refusal("lead", "start_session", null));
