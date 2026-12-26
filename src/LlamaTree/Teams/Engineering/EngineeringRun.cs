@@ -24,8 +24,13 @@ internal static class RunStatus
     public const string Verifying = "verifying";
     /// <summary>Something failed or was found that the run can't settle within its limits.</summary>
     public const string NeedsDecision = "needsDecision";
-    /// <summary>Every task is accepted and every review clean. Not "verified": that needs the evidence of the checks, kept with it.</summary>
-    public const string Finished = "finished";
+    /// <summary>Every task is accepted, every review clean, and the agreed checks passed on the very candidate that was reviewed.</summary>
+    public const string Verified = "verified";
+    /// <summary>As verified, but for something the person accepted as it is (a failed check, a finding), kept with their reason.</summary>
+    public const string AcceptedWithException = "acceptedWithException";
+
+    /// <summary>The run is over, one way or another, and has no more claim on its sessions.</summary>
+    public static bool Over(string status) => status is Verified or AcceptedWithException or Cancelled;
 }
 
 internal static class TaskKind
@@ -122,6 +127,8 @@ internal sealed class EngineeringTask
     public string? OutputCommit { get; set; }
     /// <summary>Why it's ready and not started, or failed, in words for the board.</summary>
     public string? Note { get; set; }
+    /// <summary>The person's reason for accepting it as it is, though a check failed or a reviewer found something.</summary>
+    public string? Exception { get; set; }
 }
 
 /// <summary>One go at a task by one worker, from one exact starting point.</summary>
@@ -166,6 +173,71 @@ internal sealed class EngineeringQuestion
     public string? Answer { get; set; }
     public DateTime AskedAt { get; set; }
     public DateTime? AnsweredAt { get; set; }
+}
+
+/// <summary>What one go at a profile of checks came to (see <see cref="CheckRunner"/>).</summary>
+internal static class CheckOutcome
+{
+    public const string Passed = "passed";
+    /// <summary>A check failed on the candidate.</summary>
+    public const string Failed = "failed";
+    /// <summary>It fails on the candidate, and on the commit the run started from too: not this run's doing, and still not passing.</summary>
+    public const string ExistingFailure = "existingFailure";
+    /// <summary>Nothing can be said: a tool is missing, it ran out of time, no tests ran, or the checks changed the files they were checking.</summary>
+    public const string Incomplete = "incomplete";
+}
+
+/// <summary>One command of a check: the program and its arguments apart, never a line for a shell to read.</summary>
+internal sealed class CheckStep
+{
+    public string Executable { get; set; } = "";
+    public List<string> Arguments { get; set; } = [];
+    public int TimeoutSeconds { get; set; } = 600;
+    /// <summary>
+    /// How to read from its output how many tests ran: a pattern whose first group is a number (each match is added
+    /// up). Without one, its output isn't looked at for that.
+    /// </summary>
+    public string? CountPattern { get; set; }
+}
+
+/// <summary>A named set of checks the person approved for the run. A model can ask for one by name; it can't add to it.</summary>
+internal sealed class CheckProfile
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    /// <summary>Goes up when its steps change: a result under an older one says nothing about this one.</summary>
+    public int Version { get; set; } = 1;
+    public List<CheckStep> Steps { get; set; } = [];
+    /// <summary>Whether a go in which no test was seen to run counts as nothing (incomplete) rather than a pass. Needs a step with a <see cref="CheckStep.CountPattern"/>.</summary>
+    public bool RequireTests { get; set; }
+}
+
+/// <summary>What a profile of checks came to on one exact candidate. It says nothing about any other commit, plan, profile version or machine.</summary>
+internal sealed class EngineeringEvidence
+{
+    public string EvidenceId { get; set; } = "";
+    public string ProfileId { get; set; } = "";
+    public int ProfileVersion { get; set; }
+    public string CandidateCommit { get; set; } = "";
+    public string TreeId { get; set; } = "";
+    public int PlanRevision { get; set; }
+    /// <summary>The machine and tools it ran with, as a short fingerprint.</summary>
+    public string EnvironmentId { get; set; } = "";
+    public string Outcome { get; set; } = CheckOutcome.Incomplete;
+    /// <summary>The exit code of the step that decided it; null when none ran to its end.</summary>
+    public int? ExitCode { get; set; }
+    /// <summary>How many tests were seen to run; null when nothing says.</summary>
+    public int? Tests { get; set; }
+    public long DurationMs { get; set; }
+    /// <summary>The artifact holding everything the checks printed.</summary>
+    public string? LogRef { get; set; }
+    /// <summary>What it came to, in words for the board.</summary>
+    public string? Note { get; set; }
+    public DateTime At { get; set; }
+
+    /// <summary>Whether this is about exactly <paramref name="tree"/>, under this plan, this version of the profile and this environment. Anything else is stale.</summary>
+    public bool Covers(string tree, int planRevision, CheckProfile profile, string environmentId) =>
+        TreeId == tree && PlanRevision == planRevision && ProfileId == profile.Id && ProfileVersion == profile.Version && EnvironmentId == environmentId;
 }
 
 /// <summary>Something for the app to do outside the run's state (start a session, combine commits), noted before it's done so it's done once.</summary>
@@ -233,6 +305,10 @@ internal sealed class EngineeringRun
     public bool AutoAssign { get; set; } = true;
     public EngineeringLimits Limits { get; set; } = new();
     public List<EngineeringRole> Roles { get; set; } = [];
+    /// <summary>The checks the person approved, fixed when the run starts.</summary>
+    public List<CheckProfile> Checks { get; set; } = [];
+    /// <summary>What the checks came to, every go kept.</summary>
+    public List<EngineeringEvidence> Evidence { get; set; } = [];
     public List<EngineeringWorker> Workers { get; set; } = [];
     public List<EngineeringTask> Tasks { get; set; } = [];
     public List<EngineeringAttempt> Attempts { get; set; } = [];

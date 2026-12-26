@@ -198,7 +198,6 @@ public class EngineeringStoreTests
         File.WriteAllText(path, "{ \"runId\": \"run1\", \"tasks\": [ cut short");
 
         var (runs, problems) = store.Load();
-        JsonFile.TakeProblems();   // what would be told to the person: not this test's
 
         Assert.Empty(problems);
         Assert.Equal("first", Assert.Single(runs).Goal);

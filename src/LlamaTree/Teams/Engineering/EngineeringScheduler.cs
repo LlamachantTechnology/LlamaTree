@@ -19,6 +19,13 @@ internal sealed record AnswerQuestion(string QuestionId, string Text) : Engineer
 internal sealed record SubmitResult(string RequestId, string WorkerId, string TaskId, string AttemptId, string HandoffId, string Summary, string? Verdict = null) : EngineeringCommand(RequestId);
 /// <summary>The app has recorded what an attempt produced (its commit, for one that changes files), so what depends on it can start.</summary>
 internal sealed record Capture(string AttemptId, string? OutputCommit) : EngineeringCommand;
+/// <summary>
+/// What the agreed checks came to on the candidate: one piece of evidence for each profile. Only all of them passing, on
+/// exactly the commit the checks were given, accepts the task.
+/// </summary>
+internal sealed record RecordChecks(string AttemptId, IReadOnlyList<EngineeringEvidence> Evidence) : EngineeringCommand;
+/// <summary>The person accepts a failed check or a reviewer's finding as it is, and says why. Theirs alone: no agent can send it.</summary>
+internal sealed record AcceptException(string TaskId, string Reason) : EngineeringCommand;
 /// <summary>An attempt failed. One that failed for a passing reason is given out again, within the run's limit.</summary>
 internal sealed record Fail(string AttemptId, string Reason, bool Transient = false) : EngineeringCommand;
 /// <summary>An attempt's session was lost, or the app restarted: what became of it isn't known until someone looks.</summary>
@@ -78,6 +85,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             AnswerQuestion c => Answer(run, c, now),
             SubmitResult c => Submit(run, c, now),
             Capture c => Captured(run, c),
+            RecordChecks c => Checked(run, c),
+            AcceptException c => Excepted(run, c),
             Fail c => Failed(run, c, now),
             Interrupt c => Interrupted(run, c),
             Release c => Again(run, c.TaskId, WorkStatus.Interrupted, now),
@@ -106,8 +115,11 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     {
         if (run.Phase != RunPhase.Active) return run.Phase;
         if (run.Tasks.All(t => t.Status == WorkStatus.Accepted))
-            // A reviewer that found something isn't overruled by everything else being done.
-            return run.Tasks.Any(t => t.Kind == TaskKind.Review && run.Attempt(t.CurrentAttemptId)?.Verdict != Clean) ? RunStatus.NeedsDecision : RunStatus.Finished;
+        {
+            // A reviewer that found something isn't overruled by everything else being done: only by the person.
+            if (run.Tasks.Any(t => t.Kind == TaskKind.Review && t.Exception == null && run.Attempt(t.CurrentAttemptId)?.Verdict != Clean)) return RunStatus.NeedsDecision;
+            return run.Tasks.Any(t => t.Exception != null) ? RunStatus.AcceptedWithException : RunStatus.Verified;
+        }
         if (run.Tasks.Any(t => t.Status is WorkStatus.Reserved or WorkStatus.Running or WorkStatus.Submitted))
             return run.Tasks.Where(t => t.Kind == TaskKind.Implementation).All(t => t.Status == WorkStatus.Accepted) ? RunStatus.Verifying : RunStatus.Active;
         // Nothing is moving. Waiting for the person only then: a question alone doesn't stop the rest.
@@ -326,6 +338,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
         if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
         if (t.CurrentAttemptId != a.AttemptId) return No("superseded", "That attempt is over.");
+        // Checks are accepted by what they came to, never by being said to be done.
+        if (t.Kind == TaskKind.Verification) return No("evidence_required", "Checks are recorded with their evidence, not as done.");
         // A worker's result is recorded once it has handed it in; the app's own work, while it's under way.
         if (!(a.Status == AttemptStatus.Submitted || (a.Status == AttemptStatus.Running && a.WorkerId == Host))) return No("not_submitted", "That attempt has handed nothing in to record.");
         var commit = string.IsNullOrWhiteSpace(c.OutputCommit) ? null : c.OutputCommit.Trim();
@@ -334,6 +348,52 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         t.OutputCommit = commit;
         Set(t, WorkStatus.Accepted);
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    private static EngineeringResult Checked(EngineeringRun run, RecordChecks c)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { Kind: TaskKind.Verification } t) return No("unknown_attempt", "There's no such go at the checks in this run.");
+        if (t.CurrentAttemptId != a.AttemptId || a.Status != AttemptStatus.Running) return No("superseded", "That go at the checks is over.");
+        // About the candidate these checks were given, under the plan as it is, by a profile as the person approved it:
+        // a result from anything else says nothing here, however green.
+        var candidate = a.InputCommits.Count == 1 ? a.InputCommits[0] : null;
+        foreach (var e in c.Evidence)
+            if (e.CandidateCommit != candidate || e.PlanRevision != run.PlanRevision || run.Checks.FirstOrDefault(p => p.Id == e.ProfileId) is not { } profile || profile.Version != e.ProfileVersion)
+                return No("stale_evidence", "Those results are for another candidate, plan or version of the checks, so they say nothing about this one.");
+        run.Evidence.AddRange(c.Evidence);
+        var missing = run.Checks.Where(p => c.Evidence.All(e => e.ProfileId != p.Id)).Select(p => p.Name).ToList();
+        var bad = c.Evidence.Where(e => e.Outcome != CheckOutcome.Passed).ToList();
+        a.Deadline = null;
+        if (run.Checks.Count > 0 && missing.Count == 0 && bad.Count == 0)
+        {
+            a.Status = AttemptStatus.Accepted;
+            Set(t, WorkStatus.Accepted);
+        }
+        else
+        {
+            a.Status = AttemptStatus.Failed;
+            Set(t, WorkStatus.Failed);
+            t.Note = run.Checks.Count == 0 ? "No checks were agreed for this run, so nothing has verified the candidate."
+                : missing.Count > 0 ? "Not run: " + string.Join(", ", missing) + "."
+                : string.Join(" ", bad.Select(e => $"{run.Checks.First(p => p.Id == e.ProfileId).Name}: {e.Note ?? e.Outcome}"));
+            a.Error = t.Note;
+        }
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    private static EngineeringResult Excepted(EngineeringRun run, AcceptException c)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (run.TaskOf(c.TaskId) is not { } t) return No("unknown_task", $"There's no task {c.TaskId} in this run.");
+        if (string.IsNullOrWhiteSpace(c.Reason)) return No("empty", "Say why it's accepted as it is: the reason is kept with the run.");
+        var failedChecks = t.Kind == TaskKind.Verification && t.Status == WorkStatus.Failed;
+        var finding = t.Kind == TaskKind.Review && t.Status == WorkStatus.Accepted && t.Exception == null && run.Attempt(t.CurrentAttemptId)?.Verdict == Findings;
+        if (!failedChecks && !finding) return No("nothing_to_accept", $"\"{t.Title}\" has no failed check or finding to accept as it is.");
+        t.Exception = c.Reason.Trim();
+        if (failedChecks) Set(t, WorkStatus.Accepted);
+        else t.TaskVersion++;
+        return new EngineeringResult { TaskId = t.Id };
     }
 
     private static EngineeringResult Failed(EngineeringRun run, Fail c, DateTime now)

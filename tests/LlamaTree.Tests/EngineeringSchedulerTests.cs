@@ -25,6 +25,7 @@ public class EngineeringSchedulerTests
     {
         RunId = "run", LeadSessionId = "lead", BaseCommit = "base", AutoAssign = auto,
         Limits = new EngineeringLimits { MaxActive = active },
+        Checks = [new CheckProfile { Id = "tests", Name = "Tests", Version = 2 }],
         Roles =
         [
             new EngineeringRole { Id = "writer", Title = "Writer", Writes = true, Max = 2 },
@@ -49,6 +50,13 @@ public class EngineeringSchedulerTests
         Assert.True(r.Ok, r.Code + ": " + r.Message);
         return r;
     }
+
+    /// <summary>What the "Tests" checks came to on the candidate a go at the checks was given.</summary>
+    private static EngineeringEvidence Evidence(EngineeringRun run, EngineeringAttempt checks, string outcome = CheckOutcome.Passed, string? note = null) => new()
+    {
+        EvidenceId = Id(), ProfileId = "tests", ProfileVersion = 2, CandidateCommit = checks.InputCommits[0], TreeId = "tree-of-" + checks.InputCommits[0],
+        PlanRevision = run.PlanRevision, EnvironmentId = "here", Outcome = outcome, Note = note,
+    };
 
     private static int request;
     private static string Id() => "r" + Interlocked.Increment(ref request);
@@ -434,7 +442,7 @@ public class EngineeringSchedulerTests
     // ---------------------------------------------------------------- the whole run
 
     [Theory]
-    [InlineData("clean", RunStatus.Finished)]
+    [InlineData("clean", RunStatus.Verified)]
     [InlineData("findings", RunStatus.NeedsDecision)]
     public void A_run_ends_when_the_pieces_are_combined_checked_and_reviewed_and_a_reviewers_finding_isnt_overruled(string verdict, string ends)
     {
@@ -457,7 +465,10 @@ public class EngineeringSchedulerTests
         Assert.Equal(["candidate"], Now(run, check).InputCommits);
         Assert.Equal(["candidate"], Now(run, review).InputCommits);
         Assert.Equal("reviewer", Now(run, review).RoleId);
-        Ok(s.Apply(run, new Capture(Now(run, check).AttemptId, null), T0));
+        // The checks aren't done by being said to be: only their evidence, all of it passing, accepts them.
+        Assert.Equal("evidence_required", s.Apply(run, new Capture(Now(run, check).AttemptId, null), T0).Code);
+        Ok(s.Apply(run, new RecordChecks(Now(run, check).AttemptId, [Evidence(run, Now(run, check))]), T0));
+        Assert.Equal(WorkStatus.Accepted, check.Status);
 
         // A review that gives no verdict isn't in, whatever it says.
         var r = Now(run, review);
@@ -467,6 +478,104 @@ public class EngineeringSchedulerTests
 
         Assert.All(run.Tasks, t => Assert.Equal(WorkStatus.Accepted, t.Status));
         Assert.Equal(ends, EngineeringScheduler.Status(run));
+    }
+
+    /// <summary>A run of one piece, taken as far as its candidate: the checks and the review are under way.</summary>
+    private static (EngineeringScheduler, EngineeringRun, EngineeringTask Checks, EngineeringTask Review) AtCandidate()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        Finish(s, run, "a", "commit-a");
+        Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, "commit-a"), T0));
+        return (s, run, Kind(run, TaskKind.Verification), Kind(run, TaskKind.Review));
+    }
+
+    private static void Review(EngineeringScheduler s, EngineeringRun run, string verdict)
+    {
+        var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", verdict), T0));
+        Ok(s.Apply(run, new Capture(r.AttemptId, null), T0));
+    }
+
+    [Theory]
+    [InlineData(CheckOutcome.Failed)]
+    [InlineData(CheckOutcome.ExistingFailure)]   // there before the run, and still not passing
+    [InlineData(CheckOutcome.Incomplete)]        // nothing ran, a tool was missing: not a pass
+    public void A_candidate_whose_checks_dont_pass_isnt_verified_however_clean_the_review(string outcome)
+    {
+        var (s, run, checks, _) = AtCandidate();
+        Review(s, run, "clean");
+
+        Ok(s.Apply(run, new RecordChecks(Now(run, checks).AttemptId, [Evidence(run, Now(run, checks), outcome, "2 of 40 tests failed.")]), T0));
+
+        Assert.Equal(WorkStatus.Failed, checks.Status);
+        Assert.Equal("Tests: 2 of 40 tests failed.", checks.Note);
+        Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(run));
+        Assert.Equal(outcome, Assert.Single(run.Evidence).Outcome);   // kept, whatever it came to
+    }
+
+    [Fact]
+    public void Results_for_another_candidate_plan_or_version_of_the_checks_say_nothing_about_this_one()
+    {
+        var (s, run, checks, _) = AtCandidate();
+        var a = Now(run, checks);
+        EngineeringEvidence Changed(Action<EngineeringEvidence> change)
+        {
+            var e = Evidence(run, a);
+            change(e);
+            return e;
+        }
+
+        foreach (var stale in new[]
+                 {
+                     Changed(e => e.CandidateCommit = "an-earlier-candidate"), Changed(e => e.PlanRevision = 0),
+                     Changed(e => e.ProfileVersion = 1), Changed(e => e.ProfileId = "something-nobody-approved"),
+                 })
+            Assert.Equal("stale_evidence", s.Apply(run, new RecordChecks(a.AttemptId, [Evidence(run, a), stale]), T0).Code);
+        Assert.Empty(run.Evidence);
+        Assert.Equal(WorkStatus.Running, checks.Status);
+
+        // Passing evidence says what it's about, and only that.
+        var good = Evidence(run, a);
+        var profile = run.Checks[0];
+        Assert.True(good.Covers("tree-of-commit-a", 1, profile, "here"));
+        Assert.False(good.Covers("another-tree", 1, profile, "here"));
+        Assert.False(good.Covers("tree-of-commit-a", 2, profile, "here"));
+        Assert.False(good.Covers("tree-of-commit-a", 1, profile, "another-machine"));
+        Assert.False(good.Covers("tree-of-commit-a", 1, new CheckProfile { Id = "tests", Version = 3 }, "here"));
+
+        // A set of checks that wasn't run leaves the candidate unverified, as does a run that agreed none.
+        run.Checks.Add(new CheckProfile { Id = "lint", Name = "Lint" });
+        Ok(s.Apply(run, new RecordChecks(a.AttemptId, [good]), T0));
+        Assert.Equal((WorkStatus.Failed, "Not run: Lint."), (checks.Status, checks.Note));
+
+        var (s2, none, unchecked2, _) = AtCandidate();
+        none.Checks.Clear();
+        Ok(s2.Apply(none, new RecordChecks(Now(none, unchecked2).AttemptId, []), T0));
+        Assert.Equal(WorkStatus.Failed, unchecked2.Status);
+        Assert.Contains("No checks were agreed", unchecked2.Note);
+    }
+
+    [Fact]
+    public void Only_the_person_accepts_a_failed_check_or_a_finding_as_it_is_and_their_reason_is_kept()
+    {
+        var (s, run, checks, review) = AtCandidate();
+        Ok(s.Apply(run, new RecordChecks(Now(run, checks).AttemptId, [Evidence(run, Now(run, checks), CheckOutcome.Failed, "1 test failed.")]), T0));
+        Review(s, run, "findings");
+        Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(run));
+
+        Assert.Equal("empty", s.Apply(run, new AcceptException(checks.Id, " "), T0).Code);
+        Assert.Equal("nothing_to_accept", s.Apply(run, new AcceptException(Of(run, "a").Id, "Fine."), T0).Code);
+
+        Ok(s.Apply(run, new AcceptException(checks.Id, "That test is flaky on this machine."), T0));
+        Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(run));   // the finding still stands
+        Ok(s.Apply(run, new AcceptException(review.Id, "Out of scope; noted for later."), T0));
+
+        // Over, and never called verified: the failed evidence and both reasons stay with it.
+        Assert.Equal(RunStatus.AcceptedWithException, EngineeringScheduler.Status(run));
+        Assert.Equal(("That test is flaky on this machine.", "Out of scope; noted for later."), (checks.Exception, review.Exception));
+        Assert.Equal(CheckOutcome.Failed, Assert.Single(run.Evidence).Outcome);
+        Assert.Equal("nothing_to_accept", s.Apply(run, new AcceptException(review.Id, "Again."), T0).Code);
     }
 
     [Fact]

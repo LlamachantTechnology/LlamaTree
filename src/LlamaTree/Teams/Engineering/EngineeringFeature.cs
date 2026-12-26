@@ -29,8 +29,8 @@ internal static class EngineeringFeature
         }
     }
 
-    /// <summary>A run that still has a claim on its sessions: not stopped, and not finished.</summary>
-    public static bool Live(EngineeringRun run) => run.Phase != RunPhase.Cancelled && EngineeringScheduler.Status(run) != RunStatus.Finished;
+    /// <summary>A run that still has a claim on its sessions: not stopped, and not over.</summary>
+    public static bool Live(EngineeringRun run) => !RunStatus.Over(EngineeringScheduler.Status(run));
 
     /// <summary>The live run <paramref name="session"/> leads or works in, or null.</summary>
     public static EngineeringRun? RunOf(string session, IEnumerable<EngineeringRun> runs) =>
