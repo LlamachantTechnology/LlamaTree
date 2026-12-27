@@ -33,7 +33,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// </summary>
     private void Freed(EngineeringRun run)
     {
-        var busy = EngineeringScheduler.Active(run);
+        var busy = EngineeringScheduler.AtWork(run);
         var was = lastBusy.GetValueOrDefault(run.RunId, 0);
         lastBusy[run.RunId] = busy;
         if (busy >= was) return;
@@ -121,9 +121,9 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     private EngineeringCoordinator Add(EngineeringRun run)
     {
         var id = run.RunId;
-        var scheduler = new EngineeringScheduler(elsewhere: _ => (runs.Values.Where(c => c.Run.RunId != id).Sum(c => EngineeringScheduler.Active(c.Run)), MaxSessions));
+        var scheduler = new EngineeringScheduler(elsewhere: _ => (runs.Values.Where(c => c.Run.RunId != id).Sum(c => EngineeringScheduler.AtWork(c.Run)), MaxSessions));
         var coordinator = new EngineeringCoordinator(run, scheduler, save: Store.SaveAsync, turn: turn);
-        lastBusy[id] = EngineeringScheduler.Active(run);
+        lastBusy[id] = EngineeringScheduler.AtWork(run);
         coordinator.Committed += r =>
         {
             Changed?.Invoke(r);

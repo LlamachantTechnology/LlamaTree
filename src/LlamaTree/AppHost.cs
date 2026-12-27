@@ -33,6 +33,8 @@ internal sealed partial class AppHost
     private readonly Dictionary<string, OutputTail> tails = [];
     /// <summary>Sessions to redraw at their next resize: a window has just attached, and its terminals start empty.</summary>
     private readonly HashSet<string> repaint = [];
+    /// <summary>Sessions that wrote something while no window was open (under <see cref="pendingOutput"/>'s lock): one that has ended since is still shown what it wrote.</summary>
+    private readonly HashSet<string> unseen = [];
     private readonly System.Threading.Timer flushTimer;
     private int flushQueued;
     private volatile bool webReady;   // read by sessions' output threads too
@@ -1009,7 +1011,11 @@ internal sealed partial class AppHost
             tail.Append(text);
             lock (pendingOutput)
             {
-                if (!webReady) return;   // no page to send it to: the tail keeps it for the next window
+                if (!webReady)
+                {
+                    unseen.Add(session.Id);   // no page to send it to: the tail keeps it for the next window
+                    return;
+                }
                 if (!pendingOutput.TryGetValue(session.Id, out var sb)) pendingOutput[session.Id] = sb = new StringBuilder();
                 sb.Append(text);
             }
@@ -1343,6 +1349,16 @@ internal sealed partial class AppHost
                     if (tails[s.Id].ToString() is { Length: > 0 } shown) Post(new { type = "replay", id = s.Id, data = shown });
                     repaint.Add(s.Id);
                 }
+                // One that ran and ended with nobody watching: what it wrote last, and that it has ended.
+                List<string> ended;
+                lock (pendingOutput)
+                {
+                    ended = [.. unseen.Where(id => sessions.TryGetValue(id, out var s) && !s.IsRunning)];
+                    unseen.Clear();
+                }
+                foreach (var id in ended)
+                    if (tails[id].ToString() is { Length: > 0 } wrote)
+                        Post(new { type = "replay", id, data = wrote + "\u001b[0m\u001b[999;1H\r\n\u001b[90m[It ran and ended while no window was open: this is the last of what it wrote. Press Enter to start it again]\u001b[0m\r\n" });
                 webReady = true;   // after the replay, so live output follows it
                 ServersPageReady();
                 Post(PanelsMessage());

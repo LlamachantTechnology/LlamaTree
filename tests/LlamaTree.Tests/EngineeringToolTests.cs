@@ -316,6 +316,14 @@ public class EngineeringToolTests : IAsyncLifetime
         Assert.Equal((2, 0), (EngineeringScheduler.Active(one.Run), EngineeringScheduler.Active(two.Run)));
         Assert.All(two.Run.Tasks.Where(t => t.Kind == TaskKind.Implementation), t => Assert.Contains("this profile's runs may use 2 at once", t.Note));
 
+        // One of the first's tasks is interrupted and waits for the person: no session is at work on it, so the second
+        // run takes that place, though the task still holds its worker in its own run.
+        var held = one.Run.Attempts.First(a => AttemptStatus.Active(a.Status));
+        Assert.True((await one.SendAsync(new Interrupt(held.AttemptId, "Its session was lost."))).Ok);
+        for (var until = DateTime.UtcNow.AddSeconds(30); EngineeringScheduler.AtWork(two.Run) != 1; await Task.Delay(20))
+            Assert.True(DateTime.UtcNow < until, "the second run to take the place of the interrupted task");
+        Assert.Equal((2, 1), (EngineeringScheduler.Active(one.Run), EngineeringScheduler.AtWork(one.Run)));
+
         // The first is stopped: its places come free, and the second takes them without being asked.
         Assert.True((await one.SendAsync(new Cancel())).Ok);
         for (var until = DateTime.UtcNow.AddSeconds(30); EngineeringScheduler.Active(two.Run) != 2; await Task.Delay(20))

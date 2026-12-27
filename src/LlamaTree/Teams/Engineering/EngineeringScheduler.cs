@@ -226,9 +226,16 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
     // ---------------------------------------------------------------- who has what
 
-    /// <summary>Whether a worker has something: an attempt under way, or one that was interrupted and not yet looked into.</summary>
     /// <summary>How many of a run's workers have something now: what counts against the sessions it may use at once.</summary>
     internal static int Active(EngineeringRun run) => run.Phase == RunPhase.Cancelled ? 0 : run.Workers.Count(w => Busy(run, w.Id));
+
+    /// <summary>
+    /// How many of a run's workers have a session at work now: what counts against the sessions a profile's runs share.
+    /// A task that was interrupted and waits for the person keeps its worker's place in its own run, and no session.
+    /// </summary>
+    internal static int AtWork(EngineeringRun run) => run.Phase == RunPhase.Cancelled ? 0 : run.Workers.Count(w => run.Attempts.Any(a => a.WorkerId == w.Id && AttemptStatus.Active(a.Status)));
+
+    /// <summary>Whether a worker has something: an attempt under way, or one that was interrupted and not yet looked into.</summary>
 
     private static bool Busy(EngineeringRun run, string workerId) => run.Attempts.Any(a => a.WorkerId == workerId &&
         (AttemptStatus.Active(a.Status) || (a.Status == AttemptStatus.Interrupted && run.TaskOf(a.TaskId) is { Status: WorkStatus.Interrupted } t && t.CurrentAttemptId == a.AttemptId)));
@@ -306,7 +313,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
         var active = run.Workers.Count(w => Busy(run, w.Id));
         if (active >= run.Limits.MaxActive) return $"Waiting for a free session: the run may use {run.Limits.MaxActive} at once.";
-        if (elsewhere?.Invoke(run.RunId) is { } shared && active + shared.Busy >= shared.Max)
+        if (elsewhere?.Invoke(run.RunId) is { } shared && AtWork(run) + shared.Busy >= shared.Max)
             return $"Waiting for a free session: this profile's runs may use {shared.Max} at once between them, and the others have {shared.Busy}.";
         var worker = workerId != null ? run.Worker(workerId) : run.Workers.FirstOrDefault(w => t.AllowedRoleIds.Contains(w.RoleId) && !Busy(run, w.Id));
         if (worker == null && workerId == null && t.AllowedRoleIds.Select(run.Role).OfType<EngineeringRole>().FirstOrDefault(r => run.Workers.Count(w => w.RoleId == r.Id) < Math.Max(1, r.Max)) is { } role)

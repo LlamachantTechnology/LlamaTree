@@ -251,7 +251,12 @@ internal static class EngineeringBoard
             new() { Id = "developer", Title = "Developer", Command = Command(Text(msg, "writer"), "writes"), Writes = true, Max = Number(msg, "writers", 1, 1, MaxWriters) },
         };
         if (Text(msg, "reviewer") is { Length: > 0 } reviewer)
+        {
             roles.Add(new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = Command(reviewer, "reviews"), Reviews = true });
+            // A second, independent review of the same candidate: the two can't message each other until both are in.
+            if (Text(msg, "reviewer2") is { Length: > 0 } second)
+                roles.Add(new EngineeringRole { Id = "reviewer-2", Title = "Second reviewer", Command = Command(second, "reviews as well"), Reviews = true });
+        }
 
         var timeout = Number(msg, "checkMinutes", 10, 1, 120) * 60;
         var steps = Text(msg, "checks").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).Select(l => Step(l, timeout)).ToList();

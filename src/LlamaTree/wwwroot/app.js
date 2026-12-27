@@ -6009,6 +6009,7 @@ function showStartRunDialog(s) {
   const writers = h('select', { title: 'How many sessions may write at once, each on a task of its own in a worktree of its own' },
     Array.from({ length: state.runLimits?.writers ?? 3 }, (_, i) => h('option', { value: String(i + 1) }, i === 0 ? 'one session' : `up to ${i + 1} sessions`)));
   const reviewer = h('select', {});
+  const reviewer2 = h('select', {});
   const checks = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'dotnet test' });
   const minutes = h('input', { type: 'number', min: '1', max: '120', value: '10', style: 'width:80px' });
   const choose = h('input', { type: 'checkbox' });
@@ -6019,6 +6020,7 @@ function showStartRunDialog(s) {
     fill(writer, have.map((a) => h('option', { value: a.id, selected: a.id === own?.id }, a.name)));
     const other = have.find((a) => a.id !== (writer.value || own?.id)) ?? have[0];
     fill(reviewer, h('option', { value: '' }, 'Nobody: no review'), have.map((a) => h('option', { value: a.id, selected: a.id === other?.id }, a.name)));
+    fill(reviewer2, h('option', { value: '' }, 'Nobody: one review'), have.map((a) => h('option', { value: a.id }, a.name)));
   };
   agents(null);
   request('agents.installed', {}).then((ids) => agents(ids || [])).catch(() => {});
@@ -6027,7 +6029,7 @@ function showStartRunDialog(s) {
     go.disabled = true;
     try {
       const done = await request('engineering.start', {
-        id: s.id, goal: goal.value, writer: writer.value, writers: Number(writers.value), reviewer: reviewer.value,
+        id: s.id, goal: goal.value, writer: writer.value, writers: Number(writers.value), reviewer: reviewer.value, reviewer2: reviewer.value ? reviewer2.value : '',
         checks: checks.value, checkMinutes: Number(minutes.value) || 10, workersChoose: choose.checked,
       });
       closeModal();
@@ -6040,6 +6042,7 @@ function showStartRunDialog(s) {
     field('Goal', goal),
     field('Who writes', h('div', { class: 'inline' }, writer, writers)),
     field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on.'),
+    field('Who reviews as well', reviewer2, 'Optional: a second review of the same result, made without seeing the first. The two reviewers can’t message each other until both are in.'),
     field('Checks', checks, 'A command a line, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass.'),
     field('Minutes each check may take', minutes),
     h('label', { class: 'help run-left', title: 'A writer that has handed a task in keeps its session. With this ticked, it is told when another task is ready and takes it itself; one nobody takes in ten minutes is given out as usual.' }, choose, ' Writers take their next task themselves'),
