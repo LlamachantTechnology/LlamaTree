@@ -3,8 +3,9 @@ using System.Collections.Concurrent;
 namespace LlamaTree.Teams.Engineering;
 
 /// <summary>What the person chose for a new run: its goal, who takes part, its limits and its checks. None of it comes from an agent.</summary>
+/// <param name="WorkersChoose">Whether someone who writes and is free takes their next task themselves, rather than being given it.</param>
 internal sealed record EngineeringStart(string Goal, IReadOnlyList<EngineeringRole> Roles, IReadOnlyList<CheckProfile> Checks, EngineeringLimits? Limits = null,
-    IReadOnlyList<string>? Constraints = null);
+    IReadOnlyList<string>? Constraints = null, bool WorkersChoose = false);
 
 /// <summary>
 /// The engineering runs of one profile: read from disk when LlamaTree starts (and what was under way then held, see
@@ -90,10 +91,28 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         foreach (var c in runs.Values.ToList())
         {
             var run = c.Run;
-            if (run.Phase == RunPhase.Cancelled || !run.Attempts.Any(a => AttemptStatus.Active(a.Status) && !a.Overdue && a.Deadline is { } due && due <= at)) continue;
+            if (run.Phase == RunPhase.Cancelled) continue;
+            var late = run.Attempts.Any(a => AttemptStatus.Active(a.Status) && !a.Overdue && a.Deadline is { } due && due <= at);
+            // A task left for a free worker to take, which nobody took: given out after all.
+            var untaken = !run.AutoAssign && run.Phase == RunPhase.Active && run.Tasks.Any(t => t.Status == WorkStatus.Ready && !TaskKind.ByHost(t.Kind) && !EngineeringScheduler.Claimable(run, t, at));
+            if (!late && !untaken) continue;
             try { await c.SendAsync(new Tick()); }
             catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { /* the app is closing */ }
         }
+    }
+
+    /// <summary>
+    /// A worker's session can't be started until LlamaTree's window is open (<paramref name="held"/>), or now has been:
+    /// its task's time stands still meanwhile, and the task says why.
+    /// </summary>
+    public async Task HeldAsync(string session, bool held)
+    {
+        foreach (var c in runs.Values)
+            if (c.Run.ActiveIn(session) is { } attempt)
+            {
+                await c.SendAsync(held ? new Hold(attempt.AttemptId, "Its session starts once LlamaTree's window is open: this AI's first prompt has to be typed for it there.") : new Unhold(attempt.AttemptId));
+                return;
+            }
     }
 
     private EngineeringCoordinator Add(EngineeringRun run)
@@ -135,6 +154,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             var run = new EngineeringRun
             {
                 RunId = newId(), LeadSessionId = lead, RepoIdentity = Path.GetFullPath(root), BaseCommit = from.Commit, Goal = start.Goal.Trim(), StartedAt = DateTime.UtcNow,
+                AutoAssign = !start.WorkersChoose,
                 Constraints = [.. start.Constraints ?? []], Limits = start.Limits ?? new EngineeringLimits(), Roles = [.. start.Roles], Checks = [.. start.Checks],
             };
             try { Store.Save(run); }   // on disk before anyone can act on it

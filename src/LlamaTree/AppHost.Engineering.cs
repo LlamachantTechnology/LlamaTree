@@ -4,6 +4,7 @@ using LlamaTree.Relay;
 using LlamaTree.Sessions;
 using LlamaTree.Teams;
 using LlamaTree.Teams.Engineering;
+using LlamaTree.Terminal;
 
 namespace LlamaTree;
 
@@ -17,8 +18,12 @@ internal sealed partial class AppHost
     private EngineeringRuns? engineering;
 
     /// <summary>A run's workers' sessions, started and stopped as a workflow's collaborators are: by LlamaTree, for the lead.</summary>
-    private sealed class WorkerSessions(SessionControl control) : IWorkerSessions
+    private sealed class WorkerSessions(SessionControl control, AppHost app) : IWorkerSessions
     {
+        public bool Running(string session) => control.Find(session) is { Running: true };
+
+        public void Prompt(string session, string text) => app.RunOnUi(() => app.TypeWithOrWithoutWindow(session, text));
+
         public async Task<string> StartAsync(string lead, string name, string command, string brief, string directory, SessionWork work, Func<string, Task> bound) =>
             (await control.StartMemberAsync(lead, name, command, brief, directory: directory, work: work, bound: bound)).Id;
 
@@ -33,7 +38,7 @@ internal sealed partial class AppHost
     {
         var store = new EngineeringStore(SessionStore.AppDataFolder);
         var checks = new CheckRunner(store);
-        var workers = new WorkerSessions(Driving);
+        var workers = new WorkerSessions(Driving, this);
         var (workspaces, changes) = (new GitWorkspaces(), new TeamSnapshots());
         var host = new ControlHost(this);
         var runs = new EngineeringRuns(SessionStore.AppDataFolder, teams.Store, c => new EngineeringDispatch(c, workers, workspaces, changes, checks).Attach())
@@ -51,6 +56,67 @@ internal sealed partial class AppHost
         foreach (var lead in runs.All.Select(r => r.LeadSessionId).Distinct().ToList()) ShowRunPanel(runs, lead);
         runs.KeepTime();
         return runs;
+    }
+
+    // ---------------------------------------------------------------- with no window open
+
+    /// <summary>The size a session is started at when there's no window to say: a window that attaches later gives it its own.</summary>
+    private const int NoWindowCols = 120, NoWindowRows = 40;
+
+    /// <summary>Workers' sessions that couldn't be started without a window, to be started by the next one.</summary>
+    private readonly HashSet<string> heldForWindow = [];
+
+    /// <summary>
+    /// Starts a run's worker session when no window is open to do it. An AI whose first prompt goes on its command line
+    /// is started here, at a size of the app's choosing, and works on with nobody watching. One whose prompt has to be
+    /// typed once it's up can't be: its task is held, saying so, until a window opens and starts it. On the app thread.
+    /// </summary>
+    private async void StartWithoutWindow(TerminalSession s)
+    {
+        try
+        {
+            if (webReady || s.IsRunning || !sessions.ContainsKey(s.Id)) return;
+            if (s.FirstPromptOnce != null && CommandLineResolver.RunsDirectly(s.Info.Command, SessionEnvironment.Build()) && await AgentReady(s) && !webReady && !s.IsRunning)
+            {
+                tails[s.Id].Clear();
+                using var size = JsonDocument.Parse($$"""{ "cols": {{NoWindowCols}}, "rows": {{NoWindowRows}} }""");
+                StartProcess(s, size.RootElement);
+                FollowAgent(s);
+                NoteRunning(s, true);
+                RunningChanged?.Invoke();
+                return;
+            }
+            if (webReady || s.IsRunning) return;
+            heldForWindow.Add(s.Id);
+            if (engineering != null) await engineering.HeldAsync(s.Id, true);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
+        {
+            AppLog.Warn($"engineering: \"{s.Info.Name}\" couldn't be started without a window: {ex.Message}");
+            heldForWindow.Add(s.Id);
+        }
+    }
+
+    /// <summary>A window's page is ready: the workers' sessions that waited for one are started by it.</summary>
+    private void StartHeldForWindow()
+    {
+        foreach (var id in heldForWindow.ToList())
+            if (sessions.TryGetValue(id, out var s) && !s.IsRunning) Post(new { type = "control.start", id });
+            else heldForWindow.Remove(id);
+    }
+
+    /// <summary>A session is being started by the window: if it was held for one, its task's time runs again.</summary>
+    private void NoLongerHeld(string id)
+    {
+        if (heldForWindow.Remove(id) && engineering is { } runs) _ = runs.HeldAsync(id, false);
+    }
+
+    /// <summary>Types a kept session's next task into it: by the page, as you would; or, with no window open, straight to its terminal.</summary>
+    private void TypeWithOrWithoutWindow(string id, string text)
+    {
+        if (webReady || !sessions.TryGetValue(id, out var s) || !s.IsRunning) { new ControlHost(this).TypePrompt(id, text); return; }
+        s.Write(text.Replace("\r", "").Replace('\n', ' '));
+        _ = Task.Delay(700).ContinueWith(_ => RunOnUi(() => { if (s.IsRunning) s.Write("\r"); }), TaskScheduler.Default);
     }
 
     /// <summary>The runs as the page shows them: one for each lead (its latest that wasn't stopped), and whether a new one can be started.</summary>

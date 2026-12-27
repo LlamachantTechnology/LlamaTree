@@ -16,6 +16,12 @@ internal interface IWorkerSessions
 
     /// <summary>Stops the session, if it's there and running. Its conversation and its folder stay.</summary>
     void Stop(string lead, string session);
+
+    /// <summary>Whether the session is there and its agent running: one that is can be given its next task where it is.</summary>
+    bool Running(string session) => false;
+
+    /// <summary>Types <paramref name="text"/> into a running session and sends it, as LlamaTree itself (a kept session's next task).</summary>
+    void Prompt(string session, string text) { }
 }
 
 /// <summary>The folders a run's workers work in.</summary>
@@ -23,6 +29,13 @@ internal interface IWorkspaces
 {
     /// <summary>A new worktree of <paramref name="repo"/> for one attempt, checked out at exactly <paramref name="commit"/>; its folder. Throws <see cref="InvalidOperationException"/> in words for the person.</summary>
     Task<string> ProvisionAsync(string repo, string runId, string attemptId, string commit);
+
+    /// <summary>
+    /// Puts <paramref name="folder"/>, a worktree made for an earlier attempt whose result is recorded, at exactly
+    /// <paramref name="commit"/> on a branch of this attempt's own, with nothing of the earlier work left in it (files
+    /// Git ignores stay). Throws <see cref="InvalidOperationException"/> in words for the person.
+    /// </summary>
+    Task ReuseAsync(string folder, string runId, string attemptId, string commit) => throw new InvalidOperationException("This folder can't be used again here.");
 }
 
 /// <summary>Worktrees beside the repository, each on a branch of its own named by the app's ids: team/eng-&lt;run&gt;-&lt;attempt&gt;.</summary>
@@ -40,17 +53,34 @@ internal sealed class GitWorkspaces : IWorkspaces
         if (!head.Ok || head.Text.Trim() != commit) throw new InvalidOperationException($"The new worktree {path} isn't at the commit the task starts from. It was left as it is.");
         return path;
     }
+
+    public async Task ReuseAsync(string folder, string runId, string attemptId, string commit)
+    {
+        // What was in it is recorded already (the caller saw to that): cleared, then on a new branch at the new start.
+        foreach (var args in new string[][] { ["reset", "-q", "--hard"], ["clean", "-q", "-fd"], ["checkout", "-q", "-B", EngineeringCleanup.BranchOf(runId, attemptId), commit] })
+            if (await GitService.RunAsync(folder, args, timeout: TimeSpan.FromMinutes(2)) is { Ok: false } failed)
+                throw new InvalidOperationException(string.IsNullOrWhiteSpace(failed.Error) ? $"git {args[0]} failed in {folder}." : failed.Error.Trim());
+        var head = await GitService.RunAsync(folder, ["rev-parse", "--verify", "-q", "HEAD^{commit}"]);
+        var left = await GitService.RunAsync(folder, ["status", "--porcelain"]);
+        if (!head.Ok || head.Text.Trim() != commit || !left.Ok || left.Text.Trim().Length > 0)
+            throw new InvalidOperationException($"{folder} couldn't be put at the commit the task starts from.");
+    }
 }
 
 /// <summary>What a worker is told when it's given a task. The tools it names are the run's own; everything else it needs is in its folder.</summary>
 internal static class EngineeringPrompts
 {
-    public static string Brief(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt)
+    /// <param name="guard">For a review started so that it can't change files: how, in words.</param>
+    /// <param name="next">Whether this goes to a session that has done a task of this run already, in the same folder.</param>
+    public static string Brief(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt, string? guard = null, bool next = false)
     {
         var b = new StringBuilder();
-        b.Append($"[LlamaTree engineering run {run.RunId}] You've been given one task of a run that several AI agents are working on. LlamaTree hands out the tasks and checks the result itself. ");
+        b.Append(next
+            ? $"[LlamaTree engineering run {run.RunId}] Your next task in the same run. What you handed in before is recorded. Your folder has been put at the commit this task starts from, so nothing of the earlier task is in it unless this one builds on it: read it afresh. "
+            : $"[LlamaTree engineering run {run.RunId}] You've been given one task of a run that several AI agents are working on. LlamaTree hands out the tasks and checks the result itself. ");
         b.Append(task.Kind == TaskKind.Review
-            ? "Your task is a review: read the candidate in this folder, change no files, and give a verdict.\n\n"
+            ? "Your task is a review: read the candidate in this folder, change no files, and give a verdict." +
+              (guard != null ? $" Your session was started so that it can't change files ({guard}): don't try to work round that, and if something you need can't be done without writing, say so in what you hand in." : "") + "\n\n"
             : task.Kind == TaskKind.Fix
             ? "Your task is to mend the run's combined result: this folder is a worktree of your own holding it exactly, and nobody else writes here. Change only what the mending needs.\n\n"
             : "This folder is a worktree of your own, at the exact commit the task starts from. Nobody else writes here.\n\n");
@@ -66,7 +96,9 @@ internal static class EngineeringPrompts
                   + (task.Kind == TaskKind.Fix ? " That is everywhere the plan's tasks could write: if it can't be mended within that, don't reach outside, ask the person with engineering_question.\n" : "\n"));
         b.Append($"\ntaskId {task.Id} · attemptId {attempt.AttemptId} · handoffId {attempt.HandoffId}\n");
         b.Append("When you're done, hand in with engineering_submit (taskId, attemptId, handoffId, a summary");
-        b.Append(task.Kind == TaskKind.Review ? $", and verdict: \"{EngineeringScheduler.Clean}\" or \"{EngineeringScheduler.Findings}\"). " : "). You needn't commit: LlamaTree records the folder as it is. ");
+        b.Append(task.Kind == TaskKind.Review ? $", and verdict: \"{EngineeringScheduler.Clean}\" or \"{EngineeringScheduler.Findings}\"). "
+            : run.Limits.KeepSessions ? "). You needn't commit: LlamaTree records the folder as it is the moment you hand in, so finish writing first, and change nothing in it afterwards. Your session stays: if the run has another task for you, it's given to you here. "
+            : "). You needn't commit: LlamaTree records the folder as it is. ");
         b.Append("If you need a decision from the person first, ask with engineering_question. Only what you hand in through those tools counts: what you write here in the conversation doesn't.");
         var text = b.ToString();
         return text.Length <= SessionControl.MaxPrompt ? text : text[..SessionControl.MaxPrompt];
@@ -102,8 +134,10 @@ internal static class EngineeringPrompts
 internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IWorkerSessions sessions, IWorkspaces workspaces, ITeamChanges changes, CheckRunner checks)
 {
     private readonly HashSet<string> taken = [];
+    private readonly HashSet<string> told = [];   // "session/task": a free worker told once that a task is ready to take
     private readonly Lock gate = new();
     private int running;
+    private bool ended;
 
     /// <summary>Follows the run from here on: whatever it notes to be done is carried out.</summary>
     public void Attach()
@@ -116,6 +150,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     /// <summary>Carries out everything pending that isn't already being carried out, and returns once those are done (others may have been noted meanwhile).</summary>
     public async Task PumpAsync()
     {
+        Release(coordinator.Run);
+        Offer(coordinator.Run);
         List<EngineeringOperation> todo;
         lock (gate)
         {
@@ -136,6 +172,37 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 lock (gate) running--;
             }
         }));
+    }
+
+    /// <summary>Once a run is over, the sessions it kept for a next task are stopped: there won't be one. Their folders and conversations stay.</summary>
+    private void Release(EngineeringRun run)
+    {
+        if (!RunStatus.Over(EngineeringScheduler.Status(run))) { lock (gate) ended = false; return; }
+        lock (gate)
+        {
+            if (ended) return;
+            ended = true;
+        }
+        foreach (var session in run.Attempts.Select(a => a.SessionId).OfType<string>().Distinct().Where(sessions.Running)) sessions.Stop(run.LeadSessionId, session);
+    }
+
+    /// <summary>Where workers take their own tasks: each free one whose session is still there is told, once for each task, that one is ready.</summary>
+    private void Offer(EngineeringRun run)
+    {
+        if (run.AutoAssign || run.Phase != RunPhase.Active) return;
+        var now = DateTime.UtcNow;
+        foreach (var t in run.Tasks.Where(t => EngineeringScheduler.Claimable(run, t, now)))
+            foreach (var w in run.Workers.Where(w => t.AllowedRoleIds.Contains(w.RoleId) && w.SessionId != null && run.ActiveOf(w.Id) == null))
+            {
+                if (!sessions.Running(w.SessionId!))
+                {
+                    _ = coordinator.SendAsync(new SessionGone(w.Id, w.SessionId!));   // nobody there to take it
+                    continue;
+                }
+                lock (gate) if (!told.Add(w.SessionId + "/" + t.Id + "/" + t.TaskVersion)) continue;
+                
+                    sessions.Prompt(w.SessionId!, $"[LlamaTree engineering run {run.RunId}] A task is ready that you may take: \"{t.Title}\". To take it, call engineering_claim with taskId {t.Id}; you're then given it here. If nobody takes it within {run.Limits.LaunchMinutes} minutes, LlamaTree gives it out itself.");
+            }
     }
 
     /// <summary>Whether nothing is pending or under way: for tests, and for knowing a stopped run has come to rest.</summary>
@@ -215,17 +282,24 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, "in-" + attempt.AttemptId, combined.Commit!) is { } notKept) { await GiveUp(notKept); return; }
             start = combined.Commit!;
         }
+        // Someone who writes and has handed in a task of this run already takes this one in the session it has, where it is.
+        if (task.Kind != TaskKind.Review && run.Limits.KeepSessions && await ContinueAsync(run, op, task, attempt, worker, start)) return;
+
+        // A reviewer's session is started so that it can't change files, where its AI has a way LlamaTree has seen work.
+        var (command, guard) = (role.Command, (string?)null);
+        if (task.Kind == TaskKind.Review && LlamaTree.Sessions.Agents.For(role.Command) is { } agent && agent.ReadOnlyCommand(role.Command) is { } readOnly)
+            (command, guard) = (readOnly, agent.ReadOnlyWords);
         string folder;
         try { folder = await workspaces.ProvisionAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, start); }
         catch (InvalidOperationException ex) { await GiveUp("Its worktree couldn't be made: " + ex.Message); return; }
-        if (!(await Send(new Provisioned(attempt.AttemptId, folder, start))).Ok)
+        if (!(await Send(new Provisioned(attempt.AttemptId, folder, start, guard))).Ok)
         {
             await Send(new OperationDone(op.OperationId));   // stopped or taken back meanwhile: the folder stays, nothing starts in it
             return;
         }
         try
         {
-            await sessions.StartAsync(run.LeadSessionId, $"{role.Title}: {task.Title}", role.Command, EngineeringPrompts.Brief(run, task, attempt), folder,
+            await sessions.StartAsync(run.LeadSessionId, $"{role.Title}: {task.Title}", command, EngineeringPrompts.Brief(run, task, attempt, guard), folder,
                 new SessionWork(run.RunId, attempt.AttemptId), async session =>
                 {
                     // Saved as this attempt's before it exists. Refused (the run was stopped meanwhile), it isn't started.
@@ -239,25 +313,68 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         }
     }
 
-    /// <summary>What a worker produced, recorded by the app once it has handed in: its session stopped first, then its folder as it is.</summary>
+    /// <summary>
+    /// Gives <paramref name="attempt"/> to the session its worker already has, when that session did a task of this run
+    /// before, handed it in, and is still running: whatever is in its folder beyond what was recorded is kept as a
+    /// commit, the folder is put at the commit this task starts from, and the brief is typed into the session. False
+    /// when there's no such session (or its folder couldn't be used again): a new one is started as ever.
+    /// </summary>
+    private async Task<bool> ContinueAsync(EngineeringRun run, EngineeringOperation op, EngineeringTask task, EngineeringAttempt attempt, EngineeringWorker worker, string start)
+    {
+        if (run.Attempts.LastOrDefault(a => a.WorkerId == worker.Id && a.AttemptId != attempt.AttemptId && a.SessionId != null) is not { Status: AttemptStatus.Accepted, Worktree: { } folder, OutputCommit: { } recorded, SessionId: { } session } before
+            || !sessions.Running(session) || !Directory.Exists(folder))
+            return false;
+        // Written since it handed in: not part of what was recorded, and not lost either.
+        if (await changes.SnapshotAsync(folder) is not { } now) return Fresh();
+        var same = await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "-q", now + "^{tree}", recorded + "^{tree}"]);
+        if (!(same.Ok && same.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is [var x, var y] && x == y)
+            && await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, EngineeringCleanup.LeftName(before.AttemptId), now) != null)
+            return Fresh();
+        try { await workspaces.ReuseAsync(folder, run.RunId, attempt.AttemptId, start); }
+        catch (InvalidOperationException) { return Fresh(); }
+        if (!(await Send(new Provisioned(attempt.AttemptId, folder, start))).Ok || !(await Send(new OperationDone(op.OperationId, session))).Ok)
+        {
+            await Send(new OperationDone(op.OperationId));   // stopped or taken back meanwhile
+            return true;
+        }
+        sessions.Prompt(session, EngineeringPrompts.Brief(run, task, coordinator.Run.Attempt(attempt.AttemptId) ?? attempt, next: true));
+        return true;
+
+        bool Fresh()
+        {
+            // Its folder is left as it is to be looked at, and its session ends: the task gets a new one of each.
+            sessions.Stop(run.LeadSessionId, session);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// What a worker produced, recorded by the app once it has handed in: its folder as it is. A reviewer's session is
+    /// stopped first, and so is anyone's whose session isn't kept for a next task, or whose result is refused.
+    /// </summary>
     private async Task CaptureAsync(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt)
     {
         if (attempt.Status != AttemptStatus.Submitted || task.CurrentAttemptId != attempt.AttemptId) return;
-        // It has said it's done: stopped, so that what's recorded is all there is.
-        if (run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session);
+        void End() { if (run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session); }
+        async Task Refuse(string why)
+        {
+            End();   // nothing more is written to what's kept to be looked at
+            await Send(new Fail(attempt.AttemptId, why));
+        }
+        if (task.Kind == TaskKind.Review || !run.Limits.KeepSessions) End();
         if (task.Kind == TaskKind.Review)
         {
             await Send(new Capture(attempt.AttemptId, null));
             return;
         }
-        if (attempt.Worktree == null || attempt.StartCommit == null) { await Send(new Fail(attempt.AttemptId, "LlamaTree has no record of the folder this was worked on in.")); return; }
+        if (attempt.Worktree == null || attempt.StartCommit == null) { await Refuse("LlamaTree has no record of the folder this was worked on in."); return; }
         var output = await changes.SnapshotAsync(attempt.Worktree);
-        if (output == null) { await Send(new Fail(attempt.AttemptId, $"What's in {attempt.Worktree} couldn't be recorded. The folder is left as it is.")); return; }
+        if (output == null) { await Refuse($"What's in {attempt.Worktree} couldn't be recorded. The folder is left as it is."); return; }
         // Kept first: a refused result is still worth looking at.
-        if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, output) is { } notKept) { await Send(new Fail(attempt.AttemptId, notKept)); return; }
+        if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, output) is { } notKept) { await Refuse(notKept); return; }
         if (await CandidateBuilder.CheckOutputAsync(run.RepoIdentity, attempt.StartCommit, output, task.WriteScopes) is { } refused)
         {
-            await Send(new Fail(attempt.AttemptId, refused + $" The work is kept in {attempt.Worktree}."));
+            await Refuse(refused + $" The work is kept in {attempt.Worktree}.");
             return;
         }
         await Send(new Capture(attempt.AttemptId, output));

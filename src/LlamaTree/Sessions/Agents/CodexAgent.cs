@@ -54,6 +54,20 @@ internal sealed class CodexAgent : AgentProfile
 
     public override IConversationStore Conversations { get; } = new CodexConversationStore();
 
+    /// <summary>
+    /// Codex's read-only sandbox (checked with codex-cli 0.179.0 on Windows: a command that writes a file is refused, and
+    /// Codex then asks for approval to run it outside the sandbox, which the person answers in its session). A command
+    /// that sets its own sandbox or approvals, or a profile that may, is left alone.
+    /// </summary>
+    public override string? ReadOnlyCommand(string command)
+    {
+        var parsed = ParsedCommand.Parse(Command, command);
+        return parsed.Subcommand != null || parsed.Has("-s", "--sandbox", "-p", "--profile", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox") ? null
+            : command.Trim() + " --sandbox read-only";
+    }
+
+    public override string ReadOnlyWords => "it runs in its read-only sandbox, and asks you in its own session before anything that writes";
+
     public override string CompactCommand => "/compact";
 
     /// <summary>

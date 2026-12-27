@@ -34,6 +34,21 @@ internal sealed class ClaudeAgent(Func<string?, string?>? themeFile = null) : Ag
 
     public override IConversationStore Conversations { get; } = new ClaudeConversationStore();
 
+    /// <summary>
+    /// Claude's file tools taken away (--disallowedTools; checked with Claude Code 2.1.358: asked to write a file, it
+    /// says the tool is off and writes nothing). Its shell stays, under the session's own permissions, so a command
+    /// that writes still asks unless the person's settings let it through. A command that picks its tools itself is
+    /// left alone.
+    /// </summary>
+    public override string? ReadOnlyCommand(string command)
+    {
+        var parsed = ParsedCommand.Parse(Command, command);
+        return !parsed.IsInteractive || parsed.Has("--disallowedTools", "--disallowed-tools", "--tools") ? null
+            : command.Trim() + " --disallowedTools Edit,Write,NotebookEdit";
+    }
+
+    public override string ReadOnlyWords => "its file-editing tools are off; a shell command that writes still goes by its own permission settings";
+
     public override string CompactCommand => "/compact";
 
     /// <summary>

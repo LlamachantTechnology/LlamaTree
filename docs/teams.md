@@ -136,7 +136,8 @@ The dialog's last line gives **the run in numbers**: how long it took, how many 
 
 - The lead must be an AI agent on this computer, and a session is in one team at a time: it can't lead a run while it leads or takes part in a workflow.
 - A run has up to 12 tasks and two sessions at work at once, reviewers included. All the runs of a profile together use up to four sessions at once; `"maxSessions"` in `engineering.json` changes that (1 to 16).
-- A session is started for each task and stopped when it hands in. Sessions aren't kept from task to task, and workers don't pick their own tasks.
-- A reviewer is told to change nothing, and its folder isn't recorded. Nothing stops it writing there.
-- Sessions are started through the window, so a run needs a LlamaTree window open.
+- Someone who writes keeps their session for the whole run. When they hand a task in, their folder is recorded as it is; their next task is typed into the same session, with the folder put at the commit that task starts from. Anything written after handing in is kept as a commit and isn't carried over. All the sessions are stopped when the run ends.
+- **Writers take their next task themselves**, a tick in the start dialog, has a free writer told when a task is ready, to take it with `engineering_claim`. A task nobody takes in ten minutes is given out as usual, and so is the first task of each writer, and every review.
+- A reviewer gets a new session for each review. Claude's is started without its file-editing tools, and Codex's in its read-only sandbox, and the task's row says "can't change files". Another AI's reviewer is only told to change nothing. A command a Claude reviewer runs in its shell can still write; the reviewer's folder isn't recorded either way.
+- With no window open, a run goes on: checks run, and a worker whose AI is a program LlamaTree starts directly with its task (Claude's usually is) starts and works unseen until you open a window. One whose first prompt has to be typed once it's up (an AI started through a script, as Codex usually is) waits for a window; its task says so, and its time doesn't run meanwhile. Closing LlamaTree altogether (**Quit**) still stops everything.
 - Separate worktrees keep the workers out of each other's files by arrangement, not by force: they all run as you.

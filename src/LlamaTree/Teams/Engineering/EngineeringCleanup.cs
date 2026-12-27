@@ -45,12 +45,15 @@ internal static class EngineeringCleanup
         var title = run.TaskOf(a.TaskId)?.Title ?? "a task the plan no longer has";
         Look Kept(string why) => new(new Leftover(run.RunId, a.AttemptId, title, folder, branch, false, why, []), null, null, false);
 
-        var at = listed.FindIndex(w => PathText.SamePlace(w.Path, folder));
+        // A kept session's folder goes from task to task: it's the last one's to remove, and of the earlier only the branch is left.
+        var passedOn = run.Attempts.Last(x => x.Worktree != null && PathText.SamePlace(x.Worktree, folder)).AttemptId != a.AttemptId;
+        var at = passedOn ? -1 : listed.FindIndex(w => PathText.SamePlace(w.Path, folder));
         var tipOf = await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "--verify", "-q", $"refs/heads/{branch}^{{commit}}"]);
         var tip = tipOf.Ok ? tipOf.Text.Trim() : null;
-        if (at < 0 && !Directory.Exists(folder))
-            // The folder is gone already: only the branch may be left.
-            return tip == null ? null : new(new Leftover(run.RunId, a.AttemptId, title, folder, branch, true, "Its folder is gone already; only the branch is left.", []), null, tip, false);
+        if (passedOn || (at < 0 && !Directory.Exists(folder)))
+            // The folder is gone already, or went on to a later task: only the branch may be left.
+            return tip == null ? null : new(new Leftover(run.RunId, a.AttemptId, title, folder, branch, true,
+                passedOn ? "Its folder went on to a later task of the same session; only the branch is left." : "Its folder is gone already; only the branch is left.", []), null, tip, false);
         if (at == 0) return Kept("This is the repository's own folder, not one the run made.");
         if (at < 0) return Kept("It isn't a worktree of this repository any more, so LlamaTree leaves it alone.");
         if (listed[at].Branch != branch) return Kept($"It's on another branch now ({listed[at].Branch ?? "none"}), so it isn't the run's to remove.");

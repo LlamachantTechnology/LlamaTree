@@ -513,6 +513,7 @@ internal sealed partial class AppHost
             app.SaveSessions();
             app.Post(app.SessionList());
             app.Post(new { type = "control.start", id = info.Id });   // the page starts it, at its tile's size
+            if (work != null && !app.webReady) app.StartWithoutWindow(session);   // a run's worker, and no window to start it
             return info.Id;
         });
 
@@ -1347,6 +1348,7 @@ internal sealed partial class AppHost
                 Post(TeamsMessage());
                 Post(WorkflowsMessage());
                 Post(EngineeringMessage());
+                StartHeldForWindow();
                 if (newConversations.Count > 0)
                 {
                     Post(new { type = "newConversations", ids = newConversations });
@@ -1366,6 +1368,8 @@ internal sealed partial class AppHost
             {
                 var s = Get(msg);
                 if (!await AgentReady(s)) return new { prompted = false };
+                if (s.IsRunning) return new { prompted = false };   // started meanwhile with no window open
+                NoLongerHeld(s.Id);
                 tails[s.Id].Clear();
                 var prompted = s.FirstPromptOnce != null;   // starts on a prompt: its first output is work, not start-up
                 try { StartProcess(s, msg); }

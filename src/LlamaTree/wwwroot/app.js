@@ -6011,6 +6011,7 @@ function showStartRunDialog(s) {
   const reviewer = h('select', {});
   const checks = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'dotnet test' });
   const minutes = h('input', { type: 'number', min: '1', max: '120', value: '10', style: 'width:80px' });
+  const choose = h('input', { type: 'checkbox' });
   const error = h('div', { class: 'form-error', hidden: true });
   const go = h('button', { class: 'btn primary' }, 'Start run');
   const agents = (installed) => {
@@ -6027,7 +6028,7 @@ function showStartRunDialog(s) {
     try {
       const done = await request('engineering.start', {
         id: s.id, goal: goal.value, writer: writer.value, writers: Number(writers.value), reviewer: reviewer.value,
-        checks: checks.value, checkMinutes: Number(minutes.value) || 10,
+        checks: checks.value, checkMinutes: Number(minutes.value) || 10, workersChoose: choose.checked,
       });
       closeModal();
       expand(s.id);
@@ -6041,6 +6042,7 @@ function showStartRunDialog(s) {
     field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on.'),
     field('Checks', checks, 'A command a line, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass.'),
     field('Minutes each check may take', minutes),
+    h('label', { class: 'help run-left', title: 'A writer that has handed a task in keeps its session. With this ticked, it is told when another task is ready and takes it itself; one nobody takes in ten minutes is given out as usual.' }, choose, ' Writers take their next task themselves'),
     h('div', { class: 'help' }, 'Limits: up to 12 tasks, 45 minutes a task (time waiting for you not counted), two tries at mending a result that fails, and three changes of plan. All the runs of this profile together use up to ' + (state.runLimits?.sessions ?? 4) + ' sessions at once.'),
     error,
   ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), go]);

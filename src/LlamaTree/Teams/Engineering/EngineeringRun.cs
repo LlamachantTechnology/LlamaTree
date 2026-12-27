@@ -84,6 +84,11 @@ internal sealed class EngineeringLimits
     public int FixRounds { get; set; } = 2;
     /// <summary>Times the lead may change the plan once the run has one.</summary>
     public int Replans { get; set; } = 3;
+    /// <summary>
+    /// Whether someone who writes keeps their session from one task to the next: it's given its next task where it
+    /// is, with its folder put at the commit that task starts from. A reviewer's never is: each review is a fresh one.
+    /// </summary>
+    public bool KeepSessions { get; set; } = true;
 }
 
 /// <summary>A part someone can take in the run, which the person chose: who writes, who reviews.</summary>
@@ -160,6 +165,8 @@ internal sealed class EngineeringAttempt
     /// <summary>The worktree made for it, and the one commit it was checked out at (several inputs are combined first).</summary>
     public string? Worktree { get; set; }
     public string? StartCommit { get; set; }
+    /// <summary>For a review whose session was started so that it can't change files: how, in words. Null when it was only told not to.</summary>
+    public string? Guard { get; set; }
     /// <summary>Known only to the worker it was given to: a result must carry it.</summary>
     public string HandoffId { get; set; } = "";
     public DateTime ReservedAt { get; set; }

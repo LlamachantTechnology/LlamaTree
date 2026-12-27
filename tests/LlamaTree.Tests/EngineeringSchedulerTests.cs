@@ -221,7 +221,7 @@ public class EngineeringSchedulerTests
     {
         // Workers take tasks themselves here, and both are free once a is accepted.
         var (s, run) = (Scheduler(), NewRun(auto: false));
-        run.Workers = [new EngineeringWorker { Id = "w1", RoleId = "writer" }, new EngineeringWorker { Id = "w2", RoleId = "writer" }];
+        run.Workers = [new EngineeringWorker { Id = "w1", RoleId = "writer", SessionId = "s1" }, new EngineeringWorker { Id = "w2", RoleId = "writer", SessionId = "s2" }];
         var saved = 0;
         await using var coordinator = new EngineeringCoordinator(run, s, save: _ => { Interlocked.Increment(ref saved); return Task.CompletedTask; });
         Ok(await coordinator.SendAsync(new SubmitPlan("p1", 0, Plan(Planned("a"), Planned("c", ["a"])))));
@@ -965,5 +965,50 @@ public class EngineeringSchedulerTests
         Ok(s.Apply(run, new SubmitResult(Id(), second.WorkerId, reviews[1].Id, second.AttemptId, second.HandoffId, "Read it all.", "clean"), T0));
         Ok(s.Apply(run, new Capture(second.AttemptId, null), T0));
         Assert.Null(Refused("review-0", "review-1"));
+    }
+
+    [Fact]
+    public void An_attempt_held_for_the_window_loses_no_time_and_says_why()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        var a = Of(run, "a");
+        var due = Now(run, a).Deadline!.Value;
+        Ok(s.Apply(run, new Hold(Now(run, a).AttemptId, "Its session starts once LlamaTree's window is open."), T0.AddMinutes(1)));
+        Assert.Null(Now(run, a).Deadline);
+        Assert.Contains("window", a.Note);
+        // An hour on, nothing is late.
+        Ok(s.Apply(run, new Tick(), T0.AddHours(1)));
+        Assert.False(Now(run, a).Overdue);
+        Ok(s.Apply(run, new Unhold(Now(run, a).AttemptId), T0.AddHours(1)));
+        Assert.Equal(T0.AddHours(1) + (due - T0.AddMinutes(1)), Now(run, a).Deadline);
+        Assert.Null(a.Note);
+        Assert.Equal("superseded", s.Apply(run, new Unhold(Now(run, a).AttemptId), T0.AddHours(1)).Code);
+    }
+
+    [Fact]
+    public void A_task_left_for_a_free_worker_that_nobody_takes_is_given_out_in_the_end()
+    {
+        var (s, run) = (Scheduler(), NewRun(auto: false));
+        run.Workers = [new EngineeringWorker { Id = "w1", RoleId = "writer", SessionId = "s1" }];
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        var a = Of(run, "a");
+        Assert.Equal(WorkStatus.Ready, a.Status);
+        Assert.True(EngineeringScheduler.Claimable(run, a, T0.AddMinutes(1)));
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(run.Limits.LaunchMinutes + 1)));
+        Assert.True(WorkStatus.Held(a.Status));
+        Assert.Equal("w1", Now(run, a).WorkerId);
+    }
+
+    [Fact]
+    public void A_free_worker_whose_session_is_gone_no_longer_holds_a_task_back()
+    {
+        var (s, run) = (Scheduler(), NewRun(auto: false));
+        run.Workers = [new EngineeringWorker { Id = "w1", RoleId = "writer", SessionId = "s1" }];
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        Assert.Equal(WorkStatus.Ready, Of(run, "a").Status);
+        Assert.Equal("superseded", s.Apply(run, new SessionGone("w1", "another"), T0).Code);
+        Ok(s.Apply(run, new SessionGone("w1", "s1"), T0));
+        Assert.True(WorkStatus.Held(Of(run, "a").Status));
     }
 }

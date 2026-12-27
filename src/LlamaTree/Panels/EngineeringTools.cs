@@ -101,6 +101,15 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                     Needed("summary", MaxSummary), Text("verdict")));
             }
 
+            case "engineering_claim":
+            {
+                if (worker == null) throw No("not_worker", "Only a worker of the run takes a task. As the lead you plan, and LlamaTree hands the tasks out.");
+                var taskId = Needed("taskId", 64);
+                // Against the task as it is now: whoever asks second finds it taken.
+                var wanted = run.TaskOf(taskId) ?? throw No("unknown_task", $"There's no task {taskId} in this run.");
+                return await Send(new ClaimTask(Needed("requestId", MaxRequestId), worker.Id, taskId, wanted.TaskVersion));
+            }
+
             case "engineering_question":
             {
                 if (worker == null) throw No("not_worker", "A worker's question goes to the person through here. As the lead, ask the person in your own conversation.");
@@ -178,7 +187,22 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         // Its own go, by the session it was started for: not whatever its place in the run has been given since.
         if (run.ActiveIn(session) is not { } attempt || run.TaskOf(attempt.TaskId) is not { } task)
         {
-            view["next"] = "You have no task now: what you were given is handed in, was taken back, or the run is over. There's nothing more to do here.";
+            // Where workers take their own: what's ready for this one's role, if its place in the run is still its own.
+            var me = run.Workers.FirstOrDefault(w => w.SessionId == session);
+            var ready = me == null || run.AutoAssign || run.Phase != RunPhase.Active || run.ActiveOf(me.Id) != null ? []
+                : run.Tasks.Where(t => t.Status == WorkStatus.Ready && !TaskKind.ByHost(t.Kind) && t.Kind != TaskKind.Review && t.AllowedRoleIds.Contains(me.RoleId)).ToList();
+            if (ready.Count > 0)
+            {
+                view["ready"] = new JsonArray([.. ready.Select(t => (JsonNode)new JsonObject
+                {
+                    ["taskId"] = t.Id, ["title"] = t.Title, ["acceptance"] = new JsonArray([.. t.Acceptance.Select(a => (JsonNode)a)]),
+                    ["mayChange"] = t.WriteScopes.Count > 0 ? string.Join(", ", t.WriteScopes) : "anywhere in the repository",
+                })]);
+                view["next"] = "You have no task now, and these are ready for you to take: pick one with engineering_claim (taskId). You're then given it here, in this session. One nobody takes is given out by LlamaTree after a while.";
+                return view;
+            }
+            view["next"] = RunStatus.Over(status) ? "You have no task now, and the run is over. There's nothing more to do here."
+                : "You have no task now: what you were given is handed in, or was taken back. If the run has another task for you, it's given to you here; until then there's nothing to do.";
             return view;
         }
         view["task"] = new JsonObject
@@ -263,6 +287,18 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "For a review only, and required there: clean when nothing needs fixing." }
               },
               "required": ["requestId", "taskId", "attemptId", "handoffId", "summary"]
+            }
+          },
+          {
+            "name": "engineering_claim",
+            "description": "For a worker in an engineering run that has handed its task in and has none: takes a task that is ready, in a run where workers take their own (engineering_status lists them under ready). If two ask for one task, one has it and the other is told who. You're then given the task in this session.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "requestId": { "type": "string", "description": "An id of your own for this request." },
+                "taskId": { "type": "string" }
+              },
+              "required": ["requestId", "taskId"]
             }
           },
           {

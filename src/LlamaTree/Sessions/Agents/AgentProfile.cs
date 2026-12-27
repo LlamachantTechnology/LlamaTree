@@ -93,6 +93,18 @@ internal abstract class AgentProfile
     /// </summary>
     public virtual Task Follow(AgentServer server, Func<bool> running, Action<string> report) => Task.CompletedTask;
 
+    // ---------------------------------------------------------------- a session that only reads
+
+    /// <summary>
+    /// <paramref name="command"/> with the agent's own options that keep an interactive session from changing files
+    /// (a team's reviewer or planner, whose parts only read), or null when the agent has none the app has seen work, or
+    /// the command already sets them its own way. What that amounts to differs: see <see cref="ReadOnlyWords"/>.
+    /// </summary>
+    public virtual string? ReadOnlyCommand(string command) => null;
+
+    /// <summary>What <see cref="ReadOnlyCommand"/> does, for the person and the session itself: "its file-editing tools are off".</summary>
+    public virtual string ReadOnlyWords => "";
+
     // ---------------------------------------------------------------- one-off prompts
 
     /// <summary>

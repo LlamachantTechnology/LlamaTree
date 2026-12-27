@@ -55,7 +55,7 @@ internal static class EngineeringBoard
     private static string Worker(EngineeringRun run, EngineeringTask t) =>
         run.Attempt(t.CurrentAttemptId) is not { } a ? ""
         : a.WorkerId == EngineeringScheduler.Host ? "LlamaTree"
-        : run.Role(a.RoleId ?? "")?.Title ?? a.RoleId ?? "";
+        : (run.Role(a.RoleId ?? "")?.Title ?? a.RoleId ?? "") + (a.Guard != null ? " (can't change files)" : "");
 
     /// <summary>The run for the window: all of it, with what the person can do about each task.</summary>
     public static JsonObject Page(EngineeringRun run)
@@ -90,7 +90,7 @@ internal static class EngineeringBoard
             ["candidate"] = run.CandidateTask()?.OutputCommit,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
             ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds,
-            ["planChanges"] = Math.Max(0, run.PlanRevision - 1), ["planChangesAllowed"] = run.Limits.Replans,
+            ["planChanges"] = Math.Max(0, run.PlanRevision - 1), ["planChangesAllowed"] = run.Limits.Replans, ["workersChoose"] = !run.AutoAssign,
             ["summary"] = Summary(run, DateTime.UtcNow),
         };
     }
@@ -259,6 +259,7 @@ internal static class EngineeringBoard
         if (steps.Count > MaxChecks) throw new ArgumentException($"A run can have up to {MaxChecks} checks.");
         var limits = new EngineeringLimits { MaxActive = Number(msg, "atOnce", 2, 1, 4), TaskMinutes = Number(msg, "taskMinutes", 45, 5, 240) };
         var constraints = Text(msg, "constraints").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).Take(20).Select(l => Clip(l, 500)).ToList();
-        return new EngineeringStart(goal, roles, [new CheckProfile { Id = "checks", Name = "Checks", Steps = steps }], limits, constraints);
+        var choose = msg.ValueKind == JsonValueKind.Object && msg.TryGetProperty("workersChoose", out var wc) && wc.ValueKind == JsonValueKind.True;
+        return new EngineeringStart(goal, roles, [new CheckProfile { Id = "checks", Name = "Checks", Steps = steps }], limits, constraints, choose);
     }
 }

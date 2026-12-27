@@ -37,7 +37,13 @@ internal sealed record Retry(string TaskId) : EngineeringCommand;
 /// <summary>The person has the candidate mended: what failed or was found goes to someone who writes, and the result is checked and reviewed again.</summary>
 internal sealed record RequestFix(string? Note = null) : EngineeringCommand;
 /// <summary>The app has made the folder an attempt works in, checked out at exactly <paramref name="StartCommit"/>.</summary>
-internal sealed record Provisioned(string AttemptId, string Worktree, string StartCommit) : EngineeringCommand;
+internal sealed record Provisioned(string AttemptId, string Worktree, string StartCommit, string? Guard = null) : EngineeringCommand;
+/// <summary>An attempt's session can't be started until LlamaTree's window is open: its time stands still meanwhile, and its task says why.</summary>
+internal sealed record Hold(string AttemptId, string Note) : EngineeringCommand;
+/// <summary>What an attempt was held for is over: its time runs again.</summary>
+internal sealed record Unhold(string AttemptId) : EngineeringCommand;
+/// <summary>A free worker's kept session has ended: it has none now, so a task waiting for it to take is given out instead.</summary>
+internal sealed record SessionGone(string WorkerId, string Session) : EngineeringCommand;
 /// <summary>Something the app was to do is done; for a start, with the session it made.</summary>
 internal sealed record OperationDone(string OperationId, string? SessionId = null) : EngineeringCommand;
 /// <summary>LlamaTree has started again: what was under way when it closed is held until someone has looked.</summary>
@@ -102,6 +108,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             RequestFix c => Mend(run, c.Note),
             OperationDone c => Done(run, c, now),
             Provisioned c => Placed(run, c),
+            Hold c => Held(run, c, now),
+            Unhold c => Unheld(run, c, now),
+            SessionGone c => Gone(run, c),
             Pause => Phase(run, RunPhase.Active, RunPhase.Paused),
             Resume => Phase(run, RunPhase.Paused, RunPhase.Active),
             Cancel => Cancelled(run),
@@ -255,12 +264,18 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Set(t, WorkStatus.Running);
             run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = t.Kind == TaskKind.Integration ? EngineeringOperation.Integrate : EngineeringOperation.Verify, AttemptId = a.AttemptId });
         }
-        if (!run.AutoAssign) return;
         for (var given = true; given;)
         {
             given = false;
             foreach (var t in run.Tasks.Where(t => t.Status == WorkStatus.Ready && !TaskKind.ByHost(t.Kind)).OrderByDescending(t => t.Priority).ThenBy(t => t.ReadyAt).ThenBy(t => t.Order))
             {
+                // Where workers take their own: a task someone free could take is left for them a while. One nobody is
+                // free for (a session has to be started for it), a review, or one left too long, is given out as ever.
+                if (!run.AutoAssign && Claimable(run, t, now))
+                {
+                    t.Note = "Ready for a free worker to take.";
+                    continue;
+                }
                 var why = Assign(run, t, null, now);
                 if (why == null)
                 {
@@ -271,6 +286,12 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             }
         }
     }
+
+    /// <summary>Whether a ready task is waiting for a free worker to take it itself (see <see cref="ClaimTask"/>), rather than for the app to give it out.</summary>
+    internal static bool Claimable(EngineeringRun run, EngineeringTask t, DateTime now) =>
+        t.Status == WorkStatus.Ready && t.Kind != TaskKind.Review && !TaskKind.ByHost(t.Kind) &&
+        run.Limits.KeepSessions && run.Workers.Any(w => t.AllowedRoleIds.Contains(w.RoleId) && w.SessionId != null && !Busy(run, w.Id)) &&
+        (t.ReadyAt is not { } since || now < since.AddMinutes(run.Limits.LaunchMinutes));
 
     /// <summary>
     /// Gives a ready task to <paramref name="workerId"/>, or to any free worker that may take it (a new one, where its
@@ -583,7 +604,30 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     {
         if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
         if (t.CurrentAttemptId != a.AttemptId || a.Status != AttemptStatus.Reserved) return No("superseded", "That attempt is over, or already under way.");
-        (a.Worktree, a.StartCommit) = (c.Worktree, c.StartCommit);
+        (a.Worktree, a.StartCommit, a.Guard) = (c.Worktree, c.StartCommit, c.Guard);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    private static EngineeringResult Held(EngineeringRun run, Hold c, DateTime now)
+    {
+        if (run.Attempt(c.AttemptId) is not { Deadline: { } due } a || !AttemptStatus.Active(a.Status) || run.TaskOf(a.TaskId) is not { } t || t.CurrentAttemptId != a.AttemptId)
+            return No("superseded", "That attempt has no time running.");
+        (a.Remaining, a.Deadline, t.Note) = (due - now, null, c.Note);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    private static EngineeringResult Gone(EngineeringRun run, SessionGone c)
+    {
+        if (run.Worker(c.WorkerId) is not { } w || w.SessionId != c.Session || Busy(run, w.Id)) return No("superseded", "That worker has another session by now, or a task.");
+        w.SessionId = null;
+        return new EngineeringResult();
+    }
+
+    private static EngineeringResult Unheld(EngineeringRun run, Unhold c, DateTime now)
+    {
+        if (run.Attempt(c.AttemptId) is not { Deadline: null, Remaining: { } left } a || !AttemptStatus.Active(a.Status) || a.Status == AttemptStatus.Blocked || run.TaskOf(a.TaskId) is not { } t || t.CurrentAttemptId != a.AttemptId)
+            return No("superseded", "That attempt isn't held.");
+        (a.Deadline, a.Remaining, t.Note) = (now + (left > TimeSpan.Zero ? left : TimeSpan.FromMinutes(run.Limits.LaunchMinutes)), null, null);
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 

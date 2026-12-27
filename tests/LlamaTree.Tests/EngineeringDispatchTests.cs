@@ -33,6 +33,10 @@ public class EngineeringDispatchTests
         }
 
         public void Stop(string lead, string session) => Stopped.Enqueue(session);
+
+        public readonly ConcurrentQueue<(string Session, string Text)> Prompted = new();
+        public bool Running(string session) => Started.Any(s => s.Id == session) && !Stopped.Contains(session);
+        public void Prompt(string session, string text) => Prompted.Enqueue((session, text));
     }
 
     private sealed class Fixture : IAsyncDisposable
@@ -44,7 +48,7 @@ public class EngineeringDispatchTests
         public readonly EngineeringDispatch Dispatch;
         public readonly string Base;
 
-        public Fixture(IWorkspaces? workspaces = null, EngineeringLimits? limits = null)
+        public Fixture(IWorkspaces? workspaces = null, EngineeringLimits? limits = null, bool choose = false)
         {
             Repo.Commit(("a.txt", "4\n"), ("b.txt", "4\n"),
                 ("rule.cmd", "@echo off\r\nset /p A=<a.txt\r\nset /p B=<b.txt\r\nset /a S=A+B\r\necho sum %S%\r\nif %S% GTR 10 exit /b 1\r\n"),
@@ -54,6 +58,7 @@ public class EngineeringDispatchTests
             var run = new EngineeringRun
             {
                 RunId = "run1", LeadSessionId = "lead", RepoIdentity = Repo.Root, BaseCommit = Base, Goal = "Raise a and b, keeping a + b at 10 or less.",
+                AutoAssign = !choose,
                 Limits = limits ?? new EngineeringLimits { FixRounds = 0 },   // nothing is sent back to be mended unless a test is about that
                 Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 2 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
                 Checks = [new CheckProfile
@@ -143,14 +148,19 @@ public class EngineeringDispatchTests
         var evidence = Assert.Single(f.Run.Evidence);
         Assert.Equal((CheckOutcome.Passed, candidate), (evidence.Outcome, evidence.CandidateCommit));
         var review = f.Sessions.Started.Last();
-        Assert.Equal(("claude", candidate), (review.Command, new TempRepoAt(review.Directory).Head()));
+        // The reviewer's session is started so that it can't change files, and is told so.
+        Assert.Equal(("claude --disallowedTools Edit,Write,NotebookEdit", candidate), (review.Command, new TempRepoAt(review.Directory).Head()));
         Assert.Contains("change no files", review.Brief);
-        // A writer that has handed in is stopped before its folder is recorded.
-        Assert.Equal(f.Sessions.Started.Take(2).Select(s => s.Id).Order(), f.Sessions.Stopped.Order());
+        Assert.Contains("started so that it can't change files", review.Brief);
+        Assert.NotNull(f.Attempt(f.Kind(TaskKind.Review)).Guard);
+        // A writer that has handed in keeps its session: the run may have another task for it.
+        Assert.Empty(f.Sessions.Stopped);
         Assert.Equal(RunStatus.Verifying, EngineeringScheduler.Status(f.Run));
 
         await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
         await f.UntilAsync(() => EngineeringScheduler.Status(f.Run) == RunStatus.Verified, "the run to be verified");
+        // Over: nobody's session is left running.
+        await f.UntilAsync(() => f.Sessions.Stopped.Distinct().Count() == 3, "every session to be stopped");
 
         // Everything the run made is kept from Git's cleanup under its own refs, and the lead's folder never moved.
         Assert.Equal(candidate, await CandidateBuilder.RetainedAsync(f.Repo.Root, "run1", f.Attempt(f.Kind(TaskKind.Integration)).AttemptId));
@@ -200,7 +210,7 @@ public class EngineeringDispatchTests
     [Fact]
     public async Task A_failed_check_is_mended_from_the_candidate_and_what_is_verified_is_the_mended_one()
     {
-        await using var f = new Fixture(limits: new EngineeringLimits { FixRounds = 1 });
+        await using var f = new Fixture(limits: new EngineeringLimits { FixRounds = 1, KeepSessions = false });   // each mending in a session of its own here
         Assert.True((await f.PlanAsync(("a", "a.txt"), ("b", "b.txt"))).Ok);
         await f.UntilAsync(() => f.Sessions.Started.Count == 2, "both writers' sessions");
         File.WriteAllText(Path.Combine(f.Attempt(f.Task("a")).Worktree!, "a.txt"), "6\n");
@@ -519,5 +529,128 @@ public class EngineeringDispatchTests
         Assert.Empty(await EngineeringCleanup.PreviewAsync(f.Run, changes));
         // The person's own folder and branch are as they were.
         Assert.Equal(("4", "4", "main"), (File.ReadAllText(Path.Combine(f.Repo.Root, "a.txt")).Trim(), File.ReadAllText(Path.Combine(f.Repo.Root, "b.txt")).Trim(), f.Repo.Git("branch", "--show-current").Trim()));
+    }
+
+    private static Task<EngineeringResult> ChainAsync(Fixture f) => f.Coordinator.SendAsync(new SubmitPlan("p1", 0, new PlanProposal
+    {
+        Tasks =
+        [
+            new PlannedTask { Key = "a", Title = "Change a", AllowedRoleIds = ["writer"], WriteScopes = ["a.txt"], Acceptance = ["a is raised"] },
+            new PlannedTask { Key = "b", Title = "Change b", AllowedRoleIds = ["writer"], WriteScopes = ["b.txt"], Acceptance = ["b is raised"], DependsOn = ["a"] },
+        ],
+    }));
+
+    [Fact]
+    public async Task A_writer_keeps_its_session_and_takes_its_next_task_in_the_same_folder()
+    {
+        await using var f = new Fixture();
+        Assert.True((await ChainAsync(f)).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 1, "the writer's session");
+        var first = f.Attempt(f.Task("a"));
+        var (session, folder) = (f.Sessions.Started.Single().Id, first.Worktree!);
+        File.WriteAllText(Path.Combine(folder, "a.txt"), "5\n");
+        await f.HandInAsync(f.Task("a"));
+
+        // b follows a: given to the same session, where it is, with nothing started and nothing stopped.
+        await f.UntilAsync(() => f.Sessions.Prompted.Count == 1, "the next task to be given to the session there is");
+        var second = f.Attempt(f.Task("b"));
+        var (to, brief) = f.Sessions.Prompted.Single();
+        Assert.Equal((session, folder, session), (to, second.Worktree, second.SessionId));
+        Assert.Single(f.Sessions.Started);
+        Assert.Empty(f.Sessions.Stopped);
+        Assert.Contains("Your next task", brief);
+        Assert.Contains($"attemptId {second.AttemptId}", brief);
+        // Its folder is at the commit b starts from, which has a's work, on a branch of b's own, with nothing else in it.
+        var at = new TempRepoAt(folder);
+        Assert.Equal(second.StartCommit, at.Head());
+        Assert.Equal("5", File.ReadAllText(Path.Combine(folder, "a.txt")).Trim());
+        Assert.Equal(EngineeringCleanup.BranchOf("run1", second.AttemptId), f.Repo.Git("-C", folder, "branch", "--show-current").Trim());
+        Assert.Equal("", f.Repo.Git("-C", folder, "status", "--porcelain").Trim());
+        // The tools know the session by its new task, and not by the one it handed in.
+        Assert.Equal(second.AttemptId, f.Run.ActiveIn(session)?.AttemptId);
+
+        File.WriteAllText(Path.Combine(folder, "b.txt"), "5\n");
+        await f.HandInAsync(f.Task("b"));
+        await f.UntilAsync(() => f.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && f.Sessions.Started.Count == 2, "the checks to pass and the reviewer to start");
+        await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
+        await f.UntilAsync(() => EngineeringScheduler.Status(f.Run) == RunStatus.Verified && f.Sessions.Stopped.Contains(session), "the run to be verified and the kept session stopped");
+        await f.UntilAsync(() => f.Dispatch.Idle, "the run to come to rest");
+
+        // Cleared up after: the folder is the last task's to remove, and of the first only the branch is left.
+        var changes = new TeamSnapshots();
+        var left = await EngineeringCleanup.PreviewAsync(f.Run, changes);
+        Assert.Contains(left, l => l.AttemptId == first.AttemptId && l.Note.Contains("went on to a later task"));
+        var done = await EngineeringCleanup.RemoveAsync(f.Run, [.. left.Select(l => l.AttemptId)], withIgnored: true, changes);
+        Assert.All(done, d => Assert.True(d.Ok, d.Message));
+        Assert.False(Directory.Exists(folder));
+        Assert.Empty(await EngineeringCleanup.PreviewAsync(f.Run, changes));
+    }
+
+    [Fact]
+    public async Task What_a_kept_session_wrote_after_handing_in_is_kept_as_a_commit_and_not_carried_into_its_next_task()
+    {
+        await using var f = new Fixture();
+        Assert.True((await ChainAsync(f)).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 1, "the writer's session");
+        var first = f.Attempt(f.Task("a"));
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.txt"), "5\n");
+        // Hand-in and the next task are held apart here, so that something can be written between them.
+        Assert.True((await f.Coordinator.SendAsync(new Pause())).Ok);
+        await f.HandInAsync(f.Task("a"));
+        await f.UntilAsync(() => f.Task("a").Status == WorkStatus.Accepted, "a to be recorded");
+        File.WriteAllText(Path.Combine(first.Worktree!, "late.txt"), "written after handing in\n");
+        Assert.True((await f.Coordinator.SendAsync(new Resume())).Ok);
+
+        await f.UntilAsync(() => f.Sessions.Prompted.Count == 1, "the next task to be given");
+        Assert.False(File.Exists(Path.Combine(first.Worktree!, "late.txt")));
+        var kept = await CandidateBuilder.RetainedAsync(f.Repo.Root, "run1", EngineeringCleanup.LeftName(first.AttemptId));
+        Assert.NotNull(kept);
+        Assert.Equal("written after handing in", f.Repo.Git("show", kept + ":late.txt").Trim());
+        Assert.True((await f.Coordinator.SendAsync(new Cancel())).Ok);
+    }
+
+    [Fact]
+    public async Task Where_workers_choose_a_free_one_is_told_of_a_ready_task_and_takes_it_in_its_own_session()
+    {
+        await using var f = new Fixture(choose: true);
+        Assert.True((await ChainAsync(f)).Ok);
+        // Nobody has a session yet, so the first task is given out as ever.
+        await f.UntilAsync(() => f.Sessions.Started.Count == 1, "the writer's session");
+        var first = f.Attempt(f.Task("a"));
+        var session = f.Sessions.Started.Single().Id;
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.txt"), "5\n");
+        await f.HandInAsync(f.Task("a"));
+
+        // b is ready and isn't given out: the free worker is told, once, and asked to take it.
+        await f.UntilAsync(() => f.Sessions.Prompted.Count == 1, "the free worker to be told");
+        var b = f.Task("b");
+        Assert.Equal(WorkStatus.Ready, b.Status);
+        Assert.Contains("engineering_claim", f.Sessions.Prompted.Single().Text);
+        Assert.Contains(b.Id, f.Sessions.Prompted.Single().Text);
+
+        Assert.True((await f.Coordinator.SendAsync(new ClaimTask("c1", first.WorkerId, b.Id, b.TaskVersion))).Ok);
+        await f.UntilAsync(() => f.Sessions.Prompted.Count == 2, "the task it took to be given to it");
+        Assert.Equal((session, session), (f.Sessions.Prompted.Last().Session, f.Attempt(f.Task("b")).SessionId));
+        Assert.Contains("Your next task", f.Sessions.Prompted.Last().Text);
+        Assert.Single(f.Sessions.Started);
+        Assert.True((await f.Coordinator.SendAsync(new Cancel())).Ok);
+    }
+
+    [Fact]
+    public async Task Where_workers_choose_a_task_whose_free_worker_is_gone_is_given_out_after_all()
+    {
+        await using var f = new Fixture(choose: true);
+        Assert.True((await ChainAsync(f)).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 1, "the writer's session");
+        var first = f.Attempt(f.Task("a"));
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.txt"), "5\n");
+        // Its session ends the moment it has handed in (closed by the person, say).
+        f.Sessions.Stopped.Enqueue(f.Sessions.Started.Single().Id);
+        await f.HandInAsync(f.Task("a"));
+
+        await f.UntilAsync(() => f.Sessions.Started.Count == 2, "a new session for b");
+        Assert.Empty(f.Sessions.Prompted);
+        Assert.NotEqual(first.Worktree, f.Attempt(f.Task("b")).Worktree);
+        Assert.True((await f.Coordinator.SendAsync(new Cancel())).Ok);
     }
 }

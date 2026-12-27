@@ -64,6 +64,8 @@ The chip needs a credential for the remote in Git Credential Manager. Looking up
 Open the lead session's menu › **Engineering run** › **Manage this run…**. Each task says what it's waiting for.
 
 - **"Waiting for a free session"**: the run, or all the runs of this profile together, have as many sessions at work as they may. It goes on when one hands in.
+- **"Ready for a free worker to take"**: the run was started with **Writers take their next task themselves**. If nobody takes it in ten minutes, LlamaTree gives it out.
+- **"Its session starts once LlamaTree's window is open"**: that AI's first prompt has to be typed for it, which needs a window. Open one; the session starts by itself.
 - **"Waiting for …, which may change the same files"**: two tasks whose write scopes overlap don't run at once.
 - **Needs your answer**: a worker asked something. Answer it in the dialog.
 - **A worker's tile shows "needs your answer"**: its agent is asking permission to run something. Open its session and answer there.
