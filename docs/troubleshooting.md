@@ -59,6 +59,19 @@ The log never holds what a message said, only what kind it was, its size and whi
 
 The chip needs a credential for the remote in Git Credential Manager. Looking up the pull request never opens a sign-in window, so without a stored credential there's simply no chip. Run `git fetch` in that repository from a terminal once, sign in when asked, and the chip appears within a few minutes.
 
+## An engineering run isn't moving
+
+Open the lead session's menu › **Engineering run** › **Manage this run…**. Each task says what it's waiting for.
+
+- **"Waiting for a free session"**: the run, or all the runs of this profile together, have as many sessions at work as they may. It goes on when one hands in.
+- **"Waiting for …, which may change the same files"**: two tasks whose write scopes overlap don't run at once.
+- **Needs your answer**: a worker asked something. Answer it in the dialog.
+- **A worker's tile shows "needs your answer"**: its agent is asking permission to run something. Open its session and answer there.
+- **Interrupted**: its session was lost, ran past its time, or LlamaTree was closed. Look at its folder if you want what it did, then **Give it out again**.
+- **Waiting for the lead's plan** for a long time: the lead's AI didn't call its tools. Say "call engineering_status" in its session. A session started before the preview was turned on doesn't have those tools until it's restarted.
+
+A run can always be stopped from its dialog. Its folders and branches stay until you clear them up (**Engineering run** › **Clear up after finished runs…**), and its record is in the `engineering` folder of LlamaTree's data folder.
+
 ## Moving or resetting your data
 
 Everything is in `%APPDATA%\LlamaTree` on Windows, `~/.config/LlamaTree` on Linux and `~/Library/Application Support/LlamaTree` on macOS. Set the `LLAMATREE_DATA` environment variable to use another folder, for example a separate profile for testing. Your agents' conversations are kept by the agents themselves, not by LlamaTree.

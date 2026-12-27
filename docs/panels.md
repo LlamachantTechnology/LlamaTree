@@ -66,6 +66,8 @@ The tools agents get are:
 
 Agents can also start and drive sessions of their own: see [Helper sessions](helpers.md).
 
+With the [engineering runs](teams.md#engineering-runs-preview) preview on, sessions also get the run's own tools: `engineering_status`, `engineering_plan` and `engineering_read` for a run's lead, `engineering_submit` and `engineering_question` for a worker, and `engineering_wait` for both. A session that isn't in a run is told so. While a run is under way nobody prompts, answers for, stops or closes one of its workers through the session tools, its lead included, and two reviewers of one candidate can't message each other until both reviews are in.
+
 ### You decide who may message whom
 
 The first time a session messages one it has no rule for, LlamaTree asks you. Your answer can be for **this time only** (delivered or dropped, and you're asked again next time), or a rule: for that pair of sessions, for that session messaging any session in its project, or any session at all, or for every session (the **All sessions** rules). Closing the dialog leaves the message waiting. Rules go one way, and a session can always reply to a message it was sent, for an hour.

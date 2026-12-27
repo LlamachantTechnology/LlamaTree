@@ -95,3 +95,48 @@ Collaborators are sessions started by the lead, so Permissions › **Agents** ap
 - A session started before LlamaTree was updated to a version with workflows doesn't have those tools until it's restarted.
 - Snapshots are commits nothing refers to. Git clears them out by itself in time (about two weeks, by default).
 - Collaborators' states come from their terminals, so they follow while a LlamaTree window is open.
+
+## Engineering runs (preview)
+
+An **engineering run** is another way for a team of AIs to work, for a task that splits into pieces. Where a workflow goes through fixed steps, a run is given a goal: the lead's AI plans it as tasks, and LlamaTree does the rest itself. It is a preview, off unless you turn it on, and with it off nothing about workflows changes.
+
+**Turning it on.** Put a file named `engineering.json` in LlamaTree's data folder (see [Troubleshooting](troubleshooting.md#moving-or-resetting-your-data)) holding `{ "preview": true }`, and restart LlamaTree. Try it first in a separate profile and a repository you can throw away.
+
+**Starting one.** In an AI session on this computer, open its menu › **Engineering run** › **Start a run…** and give:
+
+- the **goal**, and anything the run must not touch;
+- **who writes** (one AI, in up to three sessions at once) and **who reviews**;
+- the **checks**, a command a line, such as `dotnet test`. LlamaTree runs them itself, in a clean copy of the result, not through a shell and not through an AI.
+
+The run starts from the session's current commit. Work you haven't committed is left alone and left out, and the dialog's answer lists it.
+
+**What happens.**
+
+1. The lead's AI is asked for a plan: tasks that change files, each with what it's accepted by, where it may write, and what it builds on. The lead changes no files itself.
+2. LlamaTree starts a session for each task in a Git [worktree](git.md) of its own, at exactly the commit the task starts from. Tasks that could touch the same files don't run at the same time. A task that builds on another starts from that one's result.
+3. A worker hands in with a tool, and LlamaTree stops its session and records its folder as it is. A change outside what the task was allowed is refused, with the work kept.
+4. LlamaTree combines the pieces into one **candidate** commit, runs your checks on it, and starts the reviewer on it. Two reviewers of one candidate can't message each other until both reviews are in.
+5. When the checks pass and every review is clean, the run is **verified**. The candidate is a commit kept in the repository, on no branch of yours; the run's dialog shows the `git merge` line that takes it.
+
+**When something isn't right.**
+
+- **A check fails, or a reviewer finds something.** LlamaTree gives the candidate to someone who writes, to be mended, and then checks and reviews the result again from nothing. It does this by itself up to twice. After that, or for a check that failed the same way before the run began, it's yours: **Have it mended**, or **Accept as it is…** with a reason that is kept with the run. Nothing an AI says turns a failed check into a pass.
+- **A worker needs a decision.** Its question appears in the run's dialog, and its task's time stops while it waits. The other tasks carry on.
+- **A worker takes too long.** After 45 minutes on one task its session is stopped and the task is held for you, with its folder kept. **Give it out again** starts a new session on it.
+- **The plan was wrong.** The lead can give the plan again, up to three times. A task given exactly as before keeps its work; whoever was at work on a task that changed or was left out is stopped, with their folder kept; and the combining, the checks and the reviews are done again.
+- **LlamaTree closed while a run was under way.** Nothing is started again by itself. What was under way shows as interrupted until you give it out again.
+
+**Your side of it** is the run's dialog (the session's menu › **Engineering run** › **Manage this run…**) and the **Run** panel beside the lead's terminal: answer questions, decide on failures, **Pause**, **Carry on**, **Stop run**. A worker's permission prompts are answered in its own session, which the dialog opens.
+
+**Afterwards.** Each go at a task leaves a worktree and a branch (`team/eng-…`). **Engineering run** › **Clear up after finished runs…** lists them, and removes the ones you tick. Before a folder goes, anything in it that was never handed in is kept as a commit; files Git ignores are kept nowhere, so a folder that has any goes only when you tick that too. A folder that is no longer on the run's branch is left alone.
+
+The dialog's last line gives **the run in numbers**: how long it took, how many minutes agents were at work, what was done twice, and how many decisions were yours. To compare a run with one AI working alone, give both the same commit, goal and checks. What the agents used (tokens, cost) isn't known to LlamaTree.
+
+**Limits of the preview.**
+
+- The lead must be an AI agent on this computer, and a session is in one team at a time: it can't lead a run while it leads or takes part in a workflow.
+- A run has up to 12 tasks and two sessions at work at once, reviewers included. All the runs of a profile together use up to four sessions at once; `"maxSessions"` in `engineering.json` changes that (1 to 16).
+- A session is started for each task and stopped when it hands in. Sessions aren't kept from task to task, and workers don't pick their own tasks.
+- A reviewer is told to change nothing, and its folder isn't recorded. Nothing stops it writing there.
+- Sessions are started through the window, so a run needs a LlamaTree window open.
+- Separate worktrees keep the workers out of each other's files by arrangement, not by force: they all run as you.

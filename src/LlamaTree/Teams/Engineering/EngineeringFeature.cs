@@ -29,6 +29,26 @@ internal static class EngineeringFeature
         }
     }
 
+    /// <summary>How many sessions this profile's runs may have at work between them, unless the file says otherwise ("maxSessions").</summary>
+    public const int DefaultMaxSessions = 4, MostSessions = 16;
+
+    /// <summary>The sessions all of a profile's runs may have at work at once: "maxSessions" in the file, between 1 and <see cref="MostSessions"/>, else <see cref="DefaultMaxSessions"/>.</summary>
+    public static int MaxSessions(string dataFolder)
+    {
+        try
+        {
+            var path = Path.Combine(dataFolder, FileName);
+            if (!File.Exists(path)) return DefaultMaxSessions;
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("maxSessions", out var n) && n.TryGetInt32(out var max)
+                ? Math.Clamp(max, 1, MostSessions) : DefaultMaxSessions;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return DefaultMaxSessions;
+        }
+    }
+
     /// <summary>A run that still has a claim on its sessions: not stopped, and not over.</summary>
     public static bool Live(EngineeringRun run) => !RunStatus.Over(EngineeringScheduler.Status(run));
 

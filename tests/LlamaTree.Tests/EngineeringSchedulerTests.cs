@@ -141,8 +141,6 @@ public class EngineeringSchedulerTests
         Assert.Equal("stale_plan", s.Apply(run, new SubmitPlan("p0", 3, Plan(Planned("a"))), T0).Code);
         Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
         Assert.Equal("stale_plan", s.Apply(run, new SubmitPlan("p2", 0, Plan(Planned("b"))), T0).Code);
-        // Changing a plan under way isn't built yet: it says so, and changes nothing.
-        Assert.Equal("replan_unsupported", s.Apply(run, new SubmitPlan("p3", 1, Plan(Planned("b"))), T0).Code);
         Assert.Equal("a", run.Tasks[0].Key);
     }
 
@@ -794,5 +792,177 @@ public class EngineeringSchedulerTests
         Ok(s4.Apply(settled, new Tick(), T0));
         Assert.Equal((0, RunStatus.AcceptedWithException), (settled.FixRound, EngineeringScheduler.Status(settled)));
         _ = (review, checks3);
+    }
+
+    // ---------------------------------------------------------------- changing the plan, sharing sessions, counting
+
+    private static PlannedTask Reworded(PlannedTask t, string title)
+    {
+        t.Title = title;
+        return t;
+    }
+
+    [Fact]
+    public void A_changed_plan_keeps_what_is_the_same_and_starts_over_only_what_isnt()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"), Planned("b"), Planned("c", after: ["a"]))), T0));
+        Finish(s, run, "a", "commit-a");
+        var (a, b, c) = (Of(run, "a"), Of(run, "b"), Of(run, "c"));
+        var (atB, atC) = (Now(run, b), Now(run, c));
+        var gates = run.Tasks.Where(t => t.Kind != TaskKind.Implementation).Select(t => t.Id).ToList();
+
+        // The same plan again changes nothing, and says so. One made for an older revision is refused.
+        Assert.Equal("same_plan", s.Apply(run, new SubmitPlan("p2", 1, Plan(Planned("a"), Planned("b"), Planned("c", after: ["a"]))), T0).Code);
+        Assert.Equal("stale_plan", s.Apply(run, new SubmitPlan("p3", 0, Plan(Planned("a"))), T0).Code);
+        Assert.Equal(1, run.PlanRevision);
+
+        // b is worded differently, and d is new. a and c are given exactly as they were.
+        var r = Ok(s.Apply(run, new SubmitPlan("p4", 1, Plan(Planned("a"), Reworded(Planned("b"), "Do b another way"), Planned("c", after: ["a"]), Planned("d", after: ["b"]))), T0));
+        Assert.Equal(2, run.PlanRevision);
+        Assert.Equal((a.Id, WorkStatus.Accepted, "commit-a"), (Of(run, "a").Id, a.Status, a.OutputCommit));
+        Assert.Equal((c.Id, atC.AttemptId, AttemptStatus.Reserved), (Of(run, "c").Id, Of(run, "c").CurrentAttemptId, atC.Status));
+        Assert.Equal((a.Id, c.Id), (r.TaskIds!["a"], r.TaskIds["c"]));
+
+        // Whoever was at b is stopped and can hand nothing in. b as it now reads is a task of its own, from the start.
+        var b2 = Of(run, "b");
+        Assert.NotEqual(b.Id, b2.Id);
+        Assert.Equal(b2.Id, r.TaskIds["b"]);
+        Assert.Equal(AttemptStatus.Revoked, atB.Status);
+        Assert.Single(run.Operations, o => o.Kind == EngineeringOperation.Stop && o.AttemptId == atB.AttemptId);
+        Assert.DoesNotContain(run.Operations, o => o.AttemptId == atB.AttemptId && o.Kind == EngineeringOperation.Launch && o.State == EngineeringOperation.PendingState);
+        Assert.Equal("superseded", s.Apply(run, new SubmitResult(Id(), atB.WorkerId, b.Id, atB.AttemptId, atB.HandoffId, "late"), T0).Code);
+        Assert.Equal((WorkStatus.Reserved, 1, atB.WorkerId), (b2.Status, Now(run, b2).Number, Now(run, b2).WorkerId));   // its place went to the new task
+        Assert.Equal(WorkStatus.Pending, Of(run, "d").Status);
+        Assert.Equal([b2.Id], Of(run, "d").DependsOn);
+
+        // The combining, the checks and the review are new ones: they're about another set of pieces.
+        Assert.DoesNotContain(run.Tasks, t => gates.Contains(t.Id));
+        Assert.Equal([c.Id, Of(run, "d").Id], Kind(run, TaskKind.Integration).DependsOn);
+        Assert.Equal(Enumerable.Range(0, run.Tasks.Count), run.Tasks.Select(t => t.Order));
+
+        // Only the order of what waits is different: everything stands, the app's own tasks too.
+        var standing = run.Tasks.Where(t => t.Kind != TaskKind.Implementation).Select(t => t.Id).ToList();
+        Ok(s.Apply(run, new SubmitPlan("p5", 2, Plan(Planned("a"), Reworded(Planned("b"), "Do b another way"), Planned("c", after: ["a"]), Planned("d", after: ["b"], priority: 5))), T0));
+        Assert.Equal((3, 5), (run.PlanRevision, Of(run, "d").Priority));
+        Assert.Equal(standing, run.Tasks.Where(t => t.Kind != TaskKind.Implementation).Select(t => t.Id));
+        Assert.Equal((b2.Id, AttemptStatus.Reserved), (Of(run, "b").Id, Now(run, b2).Status));
+    }
+
+    [Fact]
+    public void A_plan_changed_while_the_candidate_is_being_checked_has_it_all_done_afresh()
+    {
+        var (s, run, checks, review) = AtCandidate();
+        var (atChecks, atReview) = (Now(run, checks), Now(run, review));
+
+        Ok(s.Apply(run, new SubmitPlan("p2", 1, Plan(Planned("a"), Planned("b"))), T0));
+
+        // The reviewer is stopped; the app's own go at the checks is simply over. Nothing either says counts any more.
+        Assert.Equal((AttemptStatus.Revoked, AttemptStatus.Revoked), (atChecks.Status, atReview.Status));
+        Assert.Single(run.Operations, o => o.Kind == EngineeringOperation.Stop && o.AttemptId == atReview.AttemptId);
+        Assert.DoesNotContain(run.Operations, o => o.Kind == EngineeringOperation.Stop && o.AttemptId == atChecks.AttemptId);
+        Assert.False(s.Apply(run, new RecordChecks(atChecks.AttemptId, [Evidence(run, atChecks)]), T0).Ok);
+        Assert.Equal("superseded", s.Apply(run, new SubmitResult(Id(), atReview.WorkerId, review.Id, atReview.AttemptId, atReview.HandoffId, "Read it.", "clean"), T0).Code);
+        Assert.Empty(run.Evidence);
+        // What was done and is still in the plan stays done; the rest waits for the new piece.
+        Assert.Equal((WorkStatus.Accepted, "commit-a"), (Of(run, "a").Status, Of(run, "a").OutputCommit));
+        Assert.Equal((WorkStatus.Pending, WorkStatus.Pending, WorkStatus.Pending), (Kind(run, TaskKind.Integration).Status, Kind(run, TaskKind.Verification).Status, Kind(run, TaskKind.Review).Status));
+        Assert.Equal(RunStatus.Active, EngineeringScheduler.Status(run));
+    }
+
+    [Fact]
+    public void A_plan_is_changed_only_so_often_and_not_once_the_run_is_over()
+    {
+        var (s, run) = (Scheduler(), NewRun());
+        run.Limits.Replans = 1;
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        Ok(s.Apply(run, new SubmitPlan("p2", 1, Plan(Planned("a"), Planned("b"))), T0));
+        Assert.Equal("replan_limit", s.Apply(run, new SubmitPlan("p3", 2, Plan(Planned("a"))), T0).Code);
+        Assert.Equal(2, run.Tasks.Count(t => t.Kind == TaskKind.Implementation));
+        // A plan that can't run is refused whole, as the first one would be, and changes nothing.
+        var (s1, kept) = (Scheduler(), NewRun());
+        Ok(s1.Apply(kept, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        Assert.Equal("invalid_plan", s1.Apply(kept, new SubmitPlan("p2", 1, Plan(Planned("a"), Planned("b", after: ["nowhere"]))), T0).Code);
+        Assert.Equal((1, 1), (kept.PlanRevision, kept.Tasks.Count(t => t.Kind == TaskKind.Implementation)));
+
+        var (s2, done, _, _) = AtCandidate();
+        Checks(s2, done, CheckOutcome.Passed);
+        Review(s2, done, "clean");
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(done));
+        Assert.Equal("run_over", s2.Apply(done, new SubmitPlan("late", 1, Plan(Planned("a"), Planned("z"))), T0).Code);
+    }
+
+    [Fact]
+    public void Runs_that_share_a_profiles_sessions_wait_for_each_other()
+    {
+        var (n, h, others) = (0, 0, 1);
+        var s = new EngineeringScheduler(() => "t" + ++n, () => "h" + ++h, _ => (others, 2));
+        var run = NewRun();
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"), Planned("b"))), T0));
+
+        // Its own limit is two, but another run has one of the profile's two.
+        Assert.Equal((WorkStatus.Reserved, WorkStatus.Ready, 1), (Of(run, "a").Status, Of(run, "b").Status, EngineeringScheduler.Active(run)));
+        Assert.Contains("this profile's runs may use 2 at once between them, and the others have 1", Of(run, "b").Note);
+
+        others = 0;
+        Ok(s.Apply(run, new Tick(), T0));
+        Assert.Equal((WorkStatus.Reserved, 2), (Of(run, "b").Status, EngineeringScheduler.Active(run)));
+    }
+
+    [Fact]
+    public void What_the_person_had_to_do_is_counted_and_a_run_that_ends_says_when()
+    {
+        var (s, run, checks, _) = AtCandidate();
+        run.StartedAt = T0;
+        Review(s, run, "clean");
+        Checks(s, run, CheckOutcome.Failed);
+        Assert.Equal((0, null), (run.Interventions, run.EndedAt));
+
+        Ok(s.Apply(run, new Retry(checks.Id), T0.AddMinutes(1)));
+        Checks(s, run, CheckOutcome.Failed);
+        Ok(s.Apply(run, new AcceptException(checks.Id, "Known."), T0.AddMinutes(5)));
+        Assert.Equal((2, T0.AddMinutes(5), RunStatus.AcceptedWithException), (run.Interventions, run.EndedAt, EngineeringScheduler.Status(run)));
+
+        // Read an hour later, it's still the five minutes it took.
+        var numbers = EngineeringBoard.Summary(run, T0.AddHours(1));
+        Assert.Equal((5.0, 2, 2, 0), (numbers["minutes"]!.GetValue<double>(), numbers["yourDecisions"]!.GetValue<int>(), numbers["checkRuns"]!.GetValue<int>(), numbers["checkRunsPassed"]!.GetValue<int>()));
+        Assert.Equal((1, 1, 2), (numbers["tasks"]!.GetValue<int>(), numbers["tasksDone"]!.GetValue<int>(), numbers["sessions"]!.GetValue<int>()));
+        Assert.Contains("not known", numbers["usage"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Two_reviewers_of_one_candidate_dont_confer_until_both_reviews_are_in()
+    {
+        var (s, run) = (Scheduler(), NewRun(active: 3));
+        run.Roles.Add(new EngineeringRole { Id = "second", Title = "Second reviewer", Reviews = true });
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"))), T0));
+        Ok(s.Apply(run, new OperationDone(run.Operations.Single(o => o.Kind == EngineeringOperation.Launch).OperationId, "writer-1"), T0));
+        Finish(s, run, "a", "commit-a");
+        Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, "commit-a"), T0));
+        var reviews = run.Tasks.Where(t => t.Kind == TaskKind.Review).ToList();
+        Assert.Equal(2, reviews.Count);
+        for (var i = 0; i < reviews.Count; i++)
+            Ok(s.Apply(run, new OperationDone(run.Operations.Single(o => o.Kind == EngineeringOperation.Launch && o.AttemptId == reviews[i].CurrentAttemptId).OperationId, "review-" + i), T0));
+        IReadOnlyList<(string Id, string Name)> known = [("review-0", "First"), ("review-1", "Second"), ("lead", "Lead"), ("writer-1", "Writer")];
+        string? Refused(string from, string to) => EngineeringPolicy.Refusal(from, "send_message", to, [run], known);
+
+        Assert.Contains("each review is made on its own", Refused("review-0", "review-1"));
+        Assert.Contains("each review is made on its own", Refused("review-1", "First"));   // by name too
+        // Anyone else they can write to, and be written to by.
+        Assert.Null(Refused("review-0", "lead"));
+        Assert.Null(Refused("lead", "review-0"));
+        Assert.Null(Refused("writer-1", "review-1"));
+
+        // One is in: it still can't tell the other what it found.
+        var first = Now(run, reviews[0]);
+        Ok(s.Apply(run, new SubmitResult(Id(), first.WorkerId, reviews[0].Id, first.AttemptId, first.HandoffId, "Read it all.", "findings"), T0));
+        Ok(s.Apply(run, new Capture(first.AttemptId, null), T0));
+        Assert.NotNull(Refused("review-0", "review-1"));
+        Assert.NotNull(Refused("review-1", "review-0"));
+
+        var second = Now(run, reviews[1]);
+        Ok(s.Apply(run, new SubmitResult(Id(), second.WorkerId, reviews[1].Id, second.AttemptId, second.HandoffId, "Read it all.", "clean"), T0));
+        Ok(s.Apply(run, new Capture(second.AttemptId, null), T0));
+        Assert.Null(Refused("review-0", "review-1"));
     }
 }

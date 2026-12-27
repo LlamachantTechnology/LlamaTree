@@ -152,6 +152,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         var run = coordinator.Run;
         var attempt = run.Attempt(op.AttemptId);
         var task = run.TaskOf(attempt?.TaskId);
+        // Whoever was at work on a task a new plan dropped is still to be stopped, though the task is gone.
+        if (attempt != null && task == null && op.Kind == EngineeringOperation.Stop && run.SessionOf(attempt) is { } dropped)
+            sessions.Stop(run.LeadSessionId, dropped);
         if (attempt == null || task == null)
         {
             await Send(new OperationDone(op.OperationId));
@@ -172,14 +175,14 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 await VerifyAsync(run, attempt);
                 break;
             case EngineeringOperation.Stop:
-                if (run.Worker(attempt.WorkerId)?.SessionId is { } session) sessions.Stop(run.LeadSessionId, session);
+                if (run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session);
                 break;
             case EngineeringOperation.Reconcile:
                 // Past its time. Its session is stopped, so its folder stops changing, and its task is held for the person:
                 // what it did is still there to look at, and nobody else is given the task until they say.
                 if (attempt is { Overdue: true } && AttemptStatus.Active(attempt.Status) && attempt.WorkerId != EngineeringScheduler.Host && task.CurrentAttemptId == attempt.AttemptId)
                 {
-                    if (run.Worker(attempt.WorkerId)?.SessionId is { } late) sessions.Stop(run.LeadSessionId, late);
+                    if (run.SessionOf(attempt) is { } late) sessions.Stop(run.LeadSessionId, late);
                     await Send(new Interrupt(attempt.AttemptId, attempt.StartedAt == null
                         ? $"It didn't start within {run.Limits.LaunchMinutes} minutes."
                         : $"It wasn't handed in within {run.Limits.TaskMinutes} minutes, so its session was stopped. What it did is in {attempt.Worktree}."));
@@ -239,7 +242,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     {
         if (attempt.Status != AttemptStatus.Submitted || task.CurrentAttemptId != attempt.AttemptId) return;
         // It has said it's done: stopped, so that what's recorded is all there is.
-        if (run.Worker(attempt.WorkerId)?.SessionId is { } session) sessions.Stop(run.LeadSessionId, session);
+        if (run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session);
         if (task.Kind == TaskKind.Review)
         {
             await Send(new Capture(attempt.AttemptId, null));

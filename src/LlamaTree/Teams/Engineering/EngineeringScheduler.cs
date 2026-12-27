@@ -57,7 +57,11 @@ internal sealed record Tick : EngineeringCommand;
 /// </summary>
 /// <param name="newId">Makes an id nothing else in the run has.</param>
 /// <param name="newSecret">Makes a hand-off id nobody could guess; random unless a test gives its own.</param>
-internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<string>? newSecret = null)
+/// <param name="elsewhere">
+/// For a run that shares this profile's sessions with others: how many the other runs have at work now, and how many
+/// all of them may have together. Null: the run's own limit is the only one.
+/// </param>
+internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<string>? newSecret = null, Func<string, (int Busy, int Max)>? elsewhere = null)
 {
     /// <summary>Who has an attempt at a task the app does itself (combining, checking).</summary>
     public const string Host = "host";
@@ -112,6 +116,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Mend(run, null);
         Ready(run, now);
         Dispatch(run, now);
+        if (command is AnswerQuestion or AcceptException or Release or Retry or RequestFix) run.Interventions++;
+        run.EndedAt = RunStatus.Over(Status(run)) ? run.EndedAt ?? now : null;
         result.Version = ++run.Version;
         if (command.RequestId is { Length: > 0 } id) run.Receipts[id] = new EngineeringReceipt { Body = body, Result = result };
         return result;
@@ -144,18 +150,77 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
         if (c.ExpectedPlanRevision != run.PlanRevision)
             return No("stale_plan", $"The plan was made for revision {c.ExpectedPlanRevision}, and the run is at {run.PlanRevision}: read where it stands, then plan from there.");
-        if (run.PlanRevision > 0) return No("replan_unsupported", "This run has its plan, and changing a plan under way isn't available yet: ask the person, who can stop the run and start another.");
+        if (run.PlanRevision > 0 && RunStatus.Over(Status(run))) return No("run_over", "This run is over, so its plan isn't changed any more: the person can start another.");
+        if (run.PlanRevision > run.Limits.Replans)
+            return No("replan_limit", $"The plan has been changed {run.Limits.Replans} time{(run.Limits.Replans == 1 ? "" : "s")}, which is as often as this run allows. Tell the person what you'd change and why.");
         var (tasks, ids, errors) = PlanValidator.Validate(run, c.Plan, newId);
         if (errors.Count > 0) return new EngineeringResult { Ok = false, Code = "invalid_plan", Message = "The plan can't run as it is: " + string.Join(" ", errors), Errors = errors };
+        if (run.PlanRevision > 0) return Replan(run, tasks, ids);
         run.Tasks = tasks;
         run.PlanRevision++;
         run.Phase = RunPhase.Active;
         return new EngineeringResult { TaskIds = ids };
     }
 
+    /// <summary>
+    /// Changes a plan under way to <paramref name="proposed"/> (already checked, with ids of its own). A task that is
+    /// the same as before, label, wording, roles, scopes and all it builds on, stays exactly as it is: its work, its
+    /// worker and its result. Anything else is a new task. Whoever is at work on a task the new plan changed or dropped
+    /// is stopped first, with its folder kept, and can hand nothing more in. Once any piece differs, the combining, the
+    /// checks and the reviews are all done afresh: nothing said about the old candidate counts for the new one.
+    /// </summary>
+    private EngineeringResult Replan(EngineeringRun run, List<EngineeringTask> proposed, Dictionary<string, string> ids)
+    {
+        var before = run.Tasks.Where(t => t.Kind == TaskKind.Implementation).ToDictionary(t => t.Key, StringComparer.OrdinalIgnoreCase);
+        var keptAs = new Dictionary<string, string>();   // a proposed task's id -> the id of the task it's the same as
+        var pieces = new List<EngineeringTask>();
+        var reordered = false;
+        foreach (var t in proposed.Where(t => t.Kind == TaskKind.Implementation))   // what a task builds on comes before it
+        {
+            t.DependsOn = [.. t.DependsOn.Select(d => keptAs.GetValueOrDefault(d, d))];
+            if (before.TryGetValue(t.Key, out var old) && Same(old, t))
+            {
+                keptAs[t.Id] = old.Id;
+                reordered |= old.Priority != t.Priority;
+                old.Priority = t.Priority;
+                pieces.Add(old);
+            }
+            else pieces.Add(t);
+        }
+        var changed = pieces.Count != before.Count || pieces.Any(t => !keptAs.ContainsValue(t.Id));
+        if (!changed && !reordered) return No("same_plan", "That is the plan the run already has, so nothing was changed.");
+
+        // Only the order of what's waiting differs: everything stands, the app's own tasks included.
+        var gates = changed
+            ? proposed.Where(t => t.Kind != TaskKind.Implementation).Select(t => { t.DependsOn = [.. t.DependsOn.Select(d => keptAs.GetValueOrDefault(d, d))]; return t; }).ToList()
+            : run.Tasks.Where(t => t.Kind != TaskKind.Implementation).ToList();
+        run.Tasks = [.. pieces, .. gates];
+        for (var i = 0; i < run.Tasks.Count; i++) run.Tasks[i].Order = i;
+
+        var live = run.Tasks.Select(t => t.Id).ToHashSet();
+        foreach (var a in run.Attempts.Where(a => AttemptStatus.Active(a.Status) && !live.Contains(a.TaskId)))
+        {
+            Withdraw(run, a.AttemptId);
+            (a.Status, a.Deadline, a.Error) = (AttemptStatus.Revoked, null, "The plan was changed, and this task with it.");
+            foreach (var op in run.Operations.Where(o => o.AttemptId == a.AttemptId && o.State == EngineeringOperation.PendingState)) op.State = EngineeringOperation.Done;
+            if (a.WorkerId != Host) run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Stop, AttemptId = a.AttemptId });
+        }
+        run.PlanRevision++;
+        return new EngineeringResult { TaskIds = ids.ToDictionary(p => p.Key, p => keptAs.GetValueOrDefault(p.Value, p.Value)) };
+
+        static bool Same(EngineeringTask old, EngineeringTask now) =>
+            old.Title == now.Title && old.Acceptance.SequenceEqual(now.Acceptance) &&
+            old.AllowedRoleIds.ToHashSet().SetEquals(now.AllowedRoleIds) &&
+            old.WriteScopes.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(now.WriteScopes) &&
+            old.DependsOn.ToHashSet().SetEquals(now.DependsOn);   // which holds only when all it builds on was kept too
+    }
+
     // ---------------------------------------------------------------- who has what
 
     /// <summary>Whether a worker has something: an attempt under way, or one that was interrupted and not yet looked into.</summary>
+    /// <summary>How many of a run's workers have something now: what counts against the sessions it may use at once.</summary>
+    internal static int Active(EngineeringRun run) => run.Phase == RunPhase.Cancelled ? 0 : run.Workers.Count(w => Busy(run, w.Id));
+
     private static bool Busy(EngineeringRun run, string workerId) => run.Attempts.Any(a => a.WorkerId == workerId &&
         (AttemptStatus.Active(a.Status) || (a.Status == AttemptStatus.Interrupted && run.TaskOf(a.TaskId) is { Status: WorkStatus.Interrupted } t && t.CurrentAttemptId == a.AttemptId)));
 
@@ -220,6 +285,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
         var active = run.Workers.Count(w => Busy(run, w.Id));
         if (active >= run.Limits.MaxActive) return $"Waiting for a free session: the run may use {run.Limits.MaxActive} at once.";
+        if (elsewhere?.Invoke(run.RunId) is { } shared && active + shared.Busy >= shared.Max)
+            return $"Waiting for a free session: this profile's runs may use {shared.Max} at once between them, and the others have {shared.Busy}.";
         var worker = workerId != null ? run.Worker(workerId) : run.Workers.FirstOrDefault(w => t.AllowedRoleIds.Contains(w.RoleId) && !Busy(run, w.Id));
         if (worker == null && workerId == null && t.AllowedRoleIds.Select(run.Role).OfType<EngineeringRole>().FirstOrDefault(r => run.Workers.Count(w => w.RoleId == r.Id) < Math.Max(1, r.Max)) is { } role)
         {
@@ -283,9 +350,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     private static (EngineeringAttempt? Attempt, EngineeringTask? Task, EngineeringResult? Refused) Own(EngineeringRun run, string workerId, string attemptId)
     {
         if (run.Phase == RunPhase.Cancelled) return (null, null, No("cancelled", "This run was stopped: nothing more is taken for it."));
-        if (run.Attempt(attemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return (null, null, No("unknown_attempt", "There's no such attempt in this run."));
+        if (run.Attempt(attemptId) is not { } a) return (null, null, No("unknown_attempt", "There's no such attempt in this run."));
         if (a.WorkerId != workerId) return (null, null, No("not_owner", "That attempt was given to someone else."));
-        if (t.CurrentAttemptId != a.AttemptId || a.Status is AttemptStatus.Revoked or AttemptStatus.Interrupted or AttemptStatus.Failed)
+        if (run.TaskOf(a.TaskId) is not { } t || t.CurrentAttemptId != a.AttemptId || a.Status is AttemptStatus.Revoked or AttemptStatus.Interrupted or AttemptStatus.Failed)
             return (null, null, No("superseded", "That attempt is over: the task was taken back or given out again. Stop work on it."));
         return (a, t, null);
     }
@@ -338,6 +405,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         Withdraw(run, a.AttemptId);
         (a.Status, a.Summary, a.Verdict, a.Deadline, a.Remaining) = (AttemptStatus.Submitted, c.Summary.Trim(), t.Kind == TaskKind.Review ? verdict : null, null, null);
         a.StartedAt ??= now;   // handed in before its brief was seen to be read: that's both
+        a.SubmittedAt = now;
         Set(t, WorkStatus.Submitted);
         // What it produced is the app's to record, not the worker's to state.
         run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Capture, AttemptId = a.AttemptId });
@@ -523,7 +591,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             // This is the word that lets the session start. A run that was stopped meanwhile, or an attempt that's over, gets none.
             if (run.Phase == RunPhase.Cancelled || run.Attempt(op.AttemptId) is not { Status: AttemptStatus.Reserved } a || run.TaskOf(a.TaskId)?.CurrentAttemptId != a.AttemptId || run.Worker(a.WorkerId) is not { } w)
                 return No("superseded", "That attempt is over, so no session is started for it.");
-            w.SessionId = session;
+            (w.SessionId, a.SessionId) = (session, session);
             // Its session exists and has its brief: its time for the task runs from here, whether or not it reads its status.
             if (run.TaskOf(a.TaskId) is { } begun) Start(run, a, begun, now);
         }

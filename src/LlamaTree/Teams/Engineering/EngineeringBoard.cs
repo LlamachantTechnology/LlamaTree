@@ -74,7 +74,7 @@ internal static class EngineeringBoard
                 return (JsonNode)new JsonObject
                 {
                     ["id"] = t.Id, ["kind"] = t.Kind, ["title"] = t.Title, ["status"] = t.Status, ["note"] = t.Note, ["exception"] = t.Exception, ["who"] = Worker(run, t),
-                    ["session"] = a == null ? null : run.Worker(a.WorkerId)?.SessionId, ["summary"] = a?.Summary, ["verdict"] = a?.Verdict, ["commit"] = t.OutputCommit,
+                    ["session"] = a == null ? null : run.SessionOf(a), ["summary"] = a?.Summary, ["verdict"] = a?.Verdict, ["commit"] = t.OutputCommit,
                     ["again"] = Again(run, t), ["canAccept"] = CanAccept(run, t),
                 };
             })]),
@@ -90,6 +90,38 @@ internal static class EngineeringBoard
             ["candidate"] = run.CandidateTask()?.OutputCommit,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
             ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds,
+            ["planChanges"] = Math.Max(0, run.PlanRevision - 1), ["planChangesAllowed"] = run.Limits.Replans,
+            ["summary"] = Summary(run, DateTime.UtcNow),
+        };
+    }
+
+    /// <summary>
+    /// A run in numbers, for comparing one run with another (or with one agent doing the same task alone, from the same
+    /// commit with the same checks): how long it took, how much of that was agents at work, how often something was
+    /// done twice, and how often the person had to step in. What the agents used (tokens, cost) isn't known to
+    /// LlamaTree, and the numbers say so rather than leave it out.
+    /// </summary>
+    public static JsonObject Summary(EngineeringRun run, DateTime now)
+    {
+        var workers = run.Attempts.Where(a => a.WorkerId != EngineeringScheduler.Host).ToList();
+        var worked = workers.Where(a => a.StartedAt != null && a.SubmittedAt != null).Sum(a => (a.SubmittedAt!.Value - a.StartedAt!.Value).TotalMinutes);
+        return new JsonObject
+        {
+            ["minutes"] = run.StartedAt is { } from ? Math.Round(((run.EndedAt ?? now) - from).TotalMinutes, 1) : null,
+            ["workerMinutes"] = Math.Round(worked, 1),
+            ["tasks"] = run.Tasks.Count(t => t.Kind == TaskKind.Implementation),
+            ["tasksDone"] = run.Tasks.Count(t => t.Kind == TaskKind.Implementation && t.Status == WorkStatus.Accepted),
+            ["sessions"] = workers.Count(a => a.StartedAt != null),
+            ["givenOutAgain"] = workers.Count(a => a.Number > 1),
+            ["interrupted"] = workers.Count(a => a.Status == AttemptStatus.Interrupted),
+            ["failed"] = workers.Count(a => a.Status == AttemptStatus.Failed),
+            ["questions"] = run.Questions.Count,
+            ["yourDecisions"] = run.Interventions,
+            ["mendings"] = run.FixRound,
+            ["planChanges"] = Math.Max(0, run.PlanRevision - 1),
+            ["checkRuns"] = run.Evidence.Count,
+            ["checkRunsPassed"] = run.Evidence.Count(e => e.Outcome == CheckOutcome.Passed),
+            ["usage"] = "not known to LlamaTree: see each agent's own account of what it used",
         };
     }
 

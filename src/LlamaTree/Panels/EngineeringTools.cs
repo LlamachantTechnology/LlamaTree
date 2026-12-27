@@ -62,9 +62,6 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         switch (tool)
         {
             case "engineering_status":
-                // A worker reading its task is how the app knows it has it: its time starts here.
-                if (worker != null && run.ActiveOf(worker.Id) is { Status: AttemptStatus.Reserved } fresh)
-                    await coordinator.SendAsync(new Acknowledge(fresh.AttemptId));
                 return View(coordinator.Run, session).ToJsonString();
 
             case "engineering_wait":
@@ -137,7 +134,11 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             view["goal"] = run.Goal;
             if (run.Constraints.Count > 0) view["constraints"] = new JsonArray([.. run.Constraints.Select(c => (JsonNode)c)]);
             view["roles"] = new JsonArray([.. run.Roles.Select(r => (JsonNode)new JsonObject { ["id"] = r.Id, ["title"] = r.Title, ["writes"] = r.Writes, ["reviews"] = r.Reviews })]);
-            view["limits"] = new JsonObject { ["maxTasks"] = run.Limits.MaxTasks, ["sessionsAtOnce"] = run.Limits.MaxActive, ["minutesPerTask"] = run.Limits.TaskMinutes };
+            view["limits"] = new JsonObject
+            {
+                ["maxTasks"] = run.Limits.MaxTasks, ["sessionsAtOnce"] = run.Limits.MaxActive, ["minutesPerTask"] = run.Limits.TaskMinutes,
+                ["planChangesLeft"] = Math.Max(0, run.Limits.Replans - Math.Max(0, run.PlanRevision - 1)),
+            };
             view["checks"] = new JsonArray([.. run.Checks.Select(c => (JsonNode)c.Name)]);
             view["tasks"] = new JsonArray([.. run.Tasks.Select(t =>
             {
@@ -162,9 +163,9 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             view["next"] = status switch
             {
                 RunStatus.Planning => "Give the run its plan with engineering_plan: implementation tasks only, each with what it's accepted by, who may take it and where it may write. LlamaTree adds the combining, the checks and the reviews, starts the sessions, and records the results.",
-                RunStatus.Active or RunStatus.Verifying => "The run is under way; LlamaTree hands out the tasks and checks the result. Wait with engineering_wait (afterVersion: this version), or go back to the person.",
+                RunStatus.Active or RunStatus.Verifying => "The run is under way; LlamaTree hands out the tasks and checks the result. Wait with engineering_wait (afterVersion: this version), or go back to the person. If the plan turns out wrong, give the whole plan again with engineering_plan (expectedPlanRevision: this planRevision).",
                 RunStatus.WaitingForUser => "Nothing can go on until the person answers what's listed under waitingForThePerson, in LlamaTree's window. Tell them.",
-                RunStatus.NeedsDecision => "Something failed or was found that the run can't settle: see the tasks' notes. Tell the person what and why; what happens next is theirs to decide in LlamaTree's window.",
+                RunStatus.NeedsDecision => "Something failed or was found that the run can't settle: see the tasks' notes. Tell the person what and why; what happens next is theirs to decide in LlamaTree's window. A task that failed because the plan was wrong you can put right yourself: give the whole plan again with that task changed (engineering_plan, expectedPlanRevision: this planRevision).",
                 RunStatus.Paused => "The person paused the run.",
                 RunStatus.Verified => "Done: every task is accepted, the checks passed on the candidate and the reviews are clean. Tell the person; the candidate isn't on any branch of theirs until they put it there.",
                 RunStatus.AcceptedWithException => "Over: the person accepted it as it is, with something not passing. Say so plainly if you report on it.",
@@ -174,8 +175,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         }
 
         view["you"] = "worker";
-        var mine = run.Workers.FirstOrDefault(w => w.SessionId == session);
-        if (mine == null || run.ActiveOf(mine.Id) is not { } attempt || run.TaskOf(attempt.TaskId) is not { } task)
+        // Its own go, by the session it was started for: not whatever its place in the run has been given since.
+        if (run.ActiveIn(session) is not { } attempt || run.TaskOf(attempt.TaskId) is not { } task)
         {
             view["next"] = "You have no task now: what you were given is handed in, was taken back, or the run is over. There's nothing more to do here.";
             return view;
@@ -210,12 +211,12 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
           },
           {
             "name": "engineering_plan",
-            "description": "For the lead of an engineering run: gives the run its plan, as tasks that change files. LlamaTree checks it whole and either takes it or says everything wrong with it. It then starts a session for each task in a worktree of its own, as their dependencies allow, records what each produced, combines the pieces, runs the checks the person approved and has the candidate reviewed: none of that goes in the plan.",
+            "description": "For the lead of an engineering run: gives the run its plan, as tasks that change files. LlamaTree checks it whole and either takes it or says everything wrong with it. It then starts a session for each task in a worktree of its own, as their dependencies allow, records what each produced, combines the pieces, runs the checks the person approved and has the candidate reviewed: none of that goes in the plan. To change a plan under way, give the whole plan again (every task that should exist, not only the new ones) with the planRevision the run is at: a task given exactly as before (same key, title, acceptance, roles, scopes and dependencies) keeps its work and its result; any other is a new task, and whoever was at work on a task you changed or left out is stopped. The combining, the checks and the reviews are then done afresh. A run allows a few changes only (limits.planChangesLeft).",
             "inputSchema": {
               "type": "object",
               "properties": {
                 "requestId": { "type": "string", "description": "An id of your own for this request. Sent again with the same plan (after a dropped connection), it gets the same answer." },
-                "expectedPlanRevision": { "type": "integer", "description": "The planRevision engineering_status shows: 0 for the first plan." },
+                "expectedPlanRevision": { "type": "integer", "description": "The planRevision engineering_status shows: 0 for the first plan, the current one to change it." },
                 "tasks": {
                   "type": "array",
                   "items": {

@@ -14,7 +14,11 @@ namespace LlamaTree.Teams.Engineering;
 /// <paramref name="save"/> and <see cref="Committed"/>.
 /// </remarks>
 /// <param name="save">Keeps a run that's about to become the current one; when it throws, the command is refused and nothing changes. Null keeps nothing (tests).</param>
-internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringScheduler scheduler, TimeProvider? time = null, Func<EngineeringRun, Task>? save = null) : IAsyncDisposable
+/// <param name="turn">
+/// Shared by the runs that share a limit: a command is applied while it's held, so what one run reads of the others
+/// (how many sessions they have) can't change under it. Null: this run's commands wait for nobody else's.
+/// </param>
+internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringScheduler scheduler, TimeProvider? time = null, Func<EngineeringRun, Task>? save = null, SemaphoreSlim? turn = null) : IAsyncDisposable
 {
     private readonly Channel<(EngineeringCommand Command, TaskCompletionSource<EngineeringResult> Answer)> queue =
         Channel.CreateUnbounded<(EngineeringCommand, TaskCompletionSource<EngineeringResult>)>(new UnboundedChannelOptions { SingleReader = true });
@@ -44,6 +48,7 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
         {
             EngineeringResult result;
             var applied = false;
+            if (turn != null) await turn.WaitAsync();
             try
             {
                 var next = Run.Copy();
@@ -54,8 +59,6 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
                     // Saved before anyone is told it happened: a result that isn't kept was never accepted.
                     if (save != null) await save(next);
                     Volatile.Write(ref current, next);
-                    try { Committed?.Invoke(next); }
-                    catch (Exception) { /* a listener's trouble isn't the command's */ }
                 }
             }
             catch (Exception ex)
@@ -65,6 +68,13 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
                     ? EngineeringResult.Refused("not_saved", "LlamaTree couldn't keep that change, so it wasn't made: " + ex.Message)
                     : EngineeringResult.Refused("failed", "LlamaTree couldn't apply that, and nothing was changed: " + ex.Message);
             }
+            finally
+            {
+                turn?.Release();
+            }
+            if (result.Ok)
+                try { Committed?.Invoke(Run); }
+                catch (Exception) { /* a listener's trouble isn't the command's */ }
             answer.SetResult(result);
         }
     }

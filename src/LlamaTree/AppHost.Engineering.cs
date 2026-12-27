@@ -61,7 +61,13 @@ internal sealed partial class AppHost
         type = "engineering",
         enabled = runs?.Enabled == true,
         runs = (runs?.All ?? []).Select(r => r.LeadSessionId).Distinct().Select(lead => EngineeringBoard.Shown(runs!.All, lead)).OfType<EngineeringRun>().Select(EngineeringBoard.Page),
-        limits = new { goal = EngineeringBoard.MaxGoal, reason = EngineeringBoard.MaxReason, answer = EngineeringBoard.MaxAnswer, writers = EngineeringBoard.MaxWriters },
+        // The sessions with a run that's over, stopped ones included: what it left behind can be cleared up from their menu.
+        finished = (runs?.All ?? []).Where(r => RunStatus.Over(EngineeringScheduler.Status(r))).Select(r => r.LeadSessionId).Distinct(),
+        limits = new
+        {
+            goal = EngineeringBoard.MaxGoal, reason = EngineeringBoard.MaxReason, answer = EngineeringBoard.MaxAnswer, writers = EngineeringBoard.MaxWriters,
+            sessions = runs?.MaxSessions ?? EngineeringFeature.DefaultMaxSessions,
+        },
     };
 
     /// <summary>The lead's Run panel: the run the window shows for it (see <see cref="EngineeringBoard.Shown"/>), or none once every run of its was stopped.</summary>
@@ -105,6 +111,29 @@ internal sealed partial class AppHost
             }
             else Post(new { type = "control.prompt", id, text = brief });
             return new { runId = run.RunId, leftOut = from.LocalEdits };
+        }
+
+        if (type == "engineering.cleanup")
+        {
+            // What the finished runs a session led left behind; with "remove", those of them the person picked are removed first.
+            var lead = Str(msg, "id");
+            var over = runs.All.Where(r => r.LeadSessionId == lead && RunStatus.Over(EngineeringScheduler.Status(r))).ToList();
+            var changes = new TeamSnapshots();
+            var done = new List<Removed>();
+            if (msg.TryGetProperty("remove", out var picked) && picked.ValueKind == JsonValueKind.Array)
+            {
+                var chosen = picked.EnumerateArray().Where(p => p.ValueKind == JsonValueKind.Object).Select(p => (Run: OptStr(p, "run") ?? "", Attempt: OptStr(p, "attempt") ?? "")).ToList();
+                var withIgnored = msg.TryGetProperty("ignored", out var ig) && ig.ValueKind == JsonValueKind.True;
+                foreach (var run in over)
+                    done.AddRange(await EngineeringCleanup.RemoveAsync(run, [.. chosen.Where(c => c.Run == run.RunId).Select(c => c.Attempt)], withIgnored, changes));
+            }
+            var left = new List<Leftover>();
+            foreach (var run in over) left.AddRange(await EngineeringCleanup.PreviewAsync(run, changes));
+            return new
+            {
+                items = left.Select(l => new { run = l.RunId, attempt = l.AttemptId, task = l.Task, folder = l.Folder, branch = l.Branch, removable = l.Removable, note = l.Note, ignored = l.Ignored }),
+                done = done.Select(d => new { run = d.RunId, attempt = d.AttemptId, ok = d.Ok, message = d.Message }),
+            };
         }
 
         var coordinator = runs.Of(Str(msg, "run")) ?? throw new ArgumentException("That run isn't here any more.");

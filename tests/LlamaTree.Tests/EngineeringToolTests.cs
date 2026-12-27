@@ -270,4 +270,56 @@ public class EngineeringToolTests : IAsyncLifetime
         Assert.Contains("engineering_plan", EngineeringPrompts.LeadBrief(Run));
         Assert.Contains($"handoffId {attempt.HandoffId}", EngineeringPrompts.Brief(Run, task, attempt));
     }
+
+    [Fact]
+    public async Task The_lead_changes_the_plan_with_the_same_tool_and_is_told_how_often_it_still_can()
+    {
+        await PlanAsync("a", "b");
+        var before = await OkAsync("lead", "engineering_status");
+        Assert.Equal((1, 3), (before["planRevision"]!.GetValue<int>(), before["limits"]!["planChangesLeft"]!.GetValue<int>()));
+        var a = Run.Tasks.Single(t => t.Key == "a").Id;
+
+        // A plan for the revision before is refused; the plan given again with c for b is taken.
+        Assert.StartsWith("stale_plan:", (await CallAsync("lead", "engineering_plan", new { requestId = "plan-2", expectedPlanRevision = 0, tasks = new[] { Planned("a") } })).Text);
+        var changed = await OkAsync("lead", "engineering_plan", new { requestId = "plan-3", expectedPlanRevision = 1, tasks = new[] { Planned("a"), Planned("c") } });
+        Assert.Equal(a, changed["taskIds"]!["a"]!.GetValue<string>());   // a is the task it was
+        Assert.Equal(["a", "c"], Run.Tasks.Where(t => t.Kind == TaskKind.Implementation).Select(t => t.Key));
+
+        var after = await OkAsync("lead", "engineering_status");
+        Assert.Equal((2, 2), (after["planRevision"]!.GetValue<int>(), after["limits"]!["planChangesLeft"]!.GetValue<int>()));
+        // Whoever had b has nothing now, and is told so; a's worker has what it had.
+        Assert.False((await OkAsync("session-b", "engineering_status")).AsObject().ContainsKey("task"));
+        Assert.Equal(a, (await OkAsync("session-a", "engineering_status"))["task"]!["taskId"]!.GetValue<string>());
+        // A worker doesn't change the plan.
+        Assert.StartsWith("not_lead:", (await CallAsync("session-a", "engineering_plan", new { requestId = "mine", expectedPlanRevision = 2, tasks = new[] { Planned("a") } })).Text);
+    }
+
+    [Fact]
+    public async Task The_runs_of_a_profile_share_its_sessions_and_one_that_lets_go_wakes_the_others()
+    {
+        using var shared = new TempFolder();
+        File.WriteAllText(shared.File(EngineeringFeature.FileName), """{ "preview": true, "maxSessions": 2 }""");
+        var both = new EngineeringRuns(shared.Path);
+        Assert.Equal(2, both.MaxSessions);
+        Assert.Equal(EngineeringFeature.DefaultMaxSessions, runs.MaxSessions);   // nothing said: the usual
+        var start = new EngineeringStart("Raise a.", [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 2 }], []);
+        var one = both.Of((await both.StartAsync("lead-1", repo.Root, start)).RunId)!;
+        var two = both.Of((await both.StartAsync("lead-2", repo.Root, start)).RunId)!;
+        static PlanProposal Two() => new()
+        {
+            Tasks = [.. new[] { "x", "y" }.Select(k => new PlannedTask { Key = k, Title = "Change " + k, AllowedRoleIds = ["writer"], WriteScopes = [k + ".txt"], Acceptance = [k + " is raised"] })],
+        };
+
+        Assert.True((await one.SendAsync(new SubmitPlan("p", 0, Two()))).Ok);
+        Assert.True((await two.SendAsync(new SubmitPlan("p", 0, Two()))).Ok);
+        // The first has both of the profile's places; the second has work ready and nobody to give it to, and says why.
+        Assert.Equal((2, 0), (EngineeringScheduler.Active(one.Run), EngineeringScheduler.Active(two.Run)));
+        Assert.All(two.Run.Tasks.Where(t => t.Kind == TaskKind.Implementation), t => Assert.Contains("this profile's runs may use 2 at once", t.Note));
+
+        // The first is stopped: its places come free, and the second takes them without being asked.
+        Assert.True((await one.SendAsync(new Cancel())).Ok);
+        for (var until = DateTime.UtcNow.AddSeconds(30); EngineeringScheduler.Active(two.Run) != 2; await Task.Delay(20))
+            Assert.True(DateTime.UtcNow < until, "the second run to take the places the first let go");
+        Assert.Equal(0, EngineeringScheduler.Active(one.Run));
+    }
 }

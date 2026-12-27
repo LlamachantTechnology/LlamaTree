@@ -407,4 +407,103 @@ public class EngineeringDispatchTests
         Assert.DoesNotContain(again.Operations, o => o.State == EngineeringOperation.PendingState);
         Assert.Contains("leading an engineering run", reopened.WhyNotWorkflow("lead"));
     }
+
+    [Fact]
+    public async Task A_changed_plan_stops_whoever_was_at_work_on_what_it_dropped_and_keeps_their_folder()
+    {
+        await using var f = new Fixture();
+        Assert.True((await f.PlanAsync(("a", "a.txt"), ("b", "b.txt"))).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 2, "both writers' sessions");
+        var (atA, atB) = (f.Attempt(f.Task("a")), f.Attempt(f.Task("b")));
+        var session = f.Run.Worker(atB.WorkerId)!.SessionId!;
+        File.WriteAllText(Path.Combine(atB.Worktree!, "b.txt"), "9\n");
+
+        // The plan again, with a exactly as it was and b left out.
+        var changed = await f.Coordinator.SendAsync(new SubmitPlan("p2", 1, new PlanProposal
+        {
+            Tasks = [new PlannedTask { Key = "a", Title = "Change a", AllowedRoleIds = ["writer"], WriteScopes = ["a.txt"], Acceptance = ["a is raised"] }],
+        }));
+        Assert.True(changed.Ok, changed.Message);
+
+        await f.UntilAsync(() => f.Sessions.Stopped.Contains(session), "b's session to be stopped");
+        await f.UntilAsync(() => f.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal("9", File.ReadAllText(Path.Combine(atB.Worktree!, "b.txt")).Trim());   // what it did is still there
+        // a goes on as it was: the same go, the same session, nothing started again.
+        Assert.Equal((atA.AttemptId, AttemptStatus.Running), (f.Attempt(f.Task("a")).AttemptId, f.Attempt(f.Task("a")).Status));
+        Assert.Equal(2, f.Sessions.Started.Count);
+        Assert.DoesNotContain(f.Run.Worker(atA.WorkerId)!.SessionId!, f.Sessions.Stopped);
+
+        // And the run ends on a alone.
+        File.WriteAllText(Path.Combine(atA.Worktree!, "a.txt"), "5\n");
+        await f.HandInAsync(f.Task("a"));
+        await f.UntilAsync(() => f.Sessions.Started.Count == 3 && f.Kind(TaskKind.Verification).Status == WorkStatus.Accepted, "the checks to pass and the reviewer to start");
+        await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
+        await f.UntilAsync(() => EngineeringScheduler.Status(f.Run) == RunStatus.Verified, "the run to be verified");
+        Assert.Equal(("5", "4"), (f.Repo.Git("show", f.Run.CandidateTask()!.OutputCommit + ":a.txt").Trim(), f.Repo.Git("show", f.Run.CandidateTask()!.OutputCommit + ":b.txt").Trim()));
+    }
+
+    [Fact]
+    public async Task What_a_finished_run_left_is_removed_only_when_picked_and_work_never_handed_in_is_kept_first()
+    {
+        await using var f = new Fixture();
+        var changes = new TeamSnapshots();
+        Assert.True((await f.PlanAsync(("a", "a.txt"), ("b", "b.txt"))).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 2, "both writers' sessions");
+        var (a, b) = (f.Attempt(f.Task("a")).AttemptId, f.Attempt(f.Task("b")).AttemptId);
+        var (folderA, folderB) = (f.Run.Attempt(a)!.Worktree!, f.Run.Attempt(b)!.Worktree!);
+        File.WriteAllText(Path.Combine(folderA, "a.txt"), "5\n");
+        await f.HandInAsync(f.Task("a"));
+        await f.UntilAsync(() => f.Task("a").Status == WorkStatus.Accepted, "a to be recorded");
+        File.WriteAllText(Path.Combine(folderB, "b.txt"), "5\n");   // written, never handed in
+
+        // While the run is under way nothing is offered for removal.
+        Assert.Empty(await EngineeringCleanup.PreviewAsync(f.Run, changes));
+        Assert.Empty(await EngineeringCleanup.RemoveAsync(f.Run, [a, b], true, changes));
+        Assert.True((await f.Coordinator.SendAsync(new Cancel())).Ok);
+        await f.UntilAsync(() => f.Dispatch.Idle, "the run to come to rest");
+
+        var left = await EngineeringCleanup.PreviewAsync(f.Run, changes);
+        Assert.Equal(2, left.Count);
+        Assert.All(left, l => Assert.True(l.Removable, l.Note));
+        Assert.Null(left.Single(l => l.AttemptId == a).Note);
+        Assert.Contains("never handed in", left.Single(l => l.AttemptId == b).Note);
+
+        // Only what's picked goes: a's folder and its branch. Its result is still in the repository.
+        var first = Assert.Single(await EngineeringCleanup.RemoveAsync(f.Run, [a], false, changes));
+        Assert.True(first.Ok, first.Message);
+        Assert.False(Directory.Exists(folderA));
+        Assert.True(Directory.Exists(folderB));
+        Assert.DoesNotContain(EngineeringCleanup.BranchOf(f.Run.RunId, a), f.Repo.Git("branch", "--list"));
+        Assert.Contains(EngineeringCleanup.BranchOf(f.Run.RunId, b), f.Repo.Git("branch", "--list"));
+        Assert.Equal("5", f.Repo.Git("show", f.Run.Attempt(a)!.OutputCommit + ":a.txt").Trim());
+
+        // A folder someone has since put on a branch of their own isn't the run's to remove.
+        f.Repo.Git("-C", folderB, "checkout", "-q", "-b", "mine");
+        var theirs = Assert.Single(await EngineeringCleanup.PreviewAsync(f.Run, changes));
+        Assert.False(theirs.Removable);
+        Assert.Contains("another branch", theirs.Note);
+        Assert.False(Assert.Single(await EngineeringCleanup.RemoveAsync(f.Run, [b], true, changes)).Ok);
+        Assert.True(Directory.Exists(folderB));
+        f.Repo.Git("-C", folderB, "checkout", "-q", EngineeringCleanup.BranchOf(f.Run.RunId, b));
+        f.Repo.Git("branch", "-q", "-D", "mine");
+
+        // Files Git ignores are kept nowhere, so a folder with any goes only when that has been seen.
+        File.AppendAllText(Path.Combine(f.Repo.Root, ".git", "info", "exclude"), "\n*.log\n");
+        File.WriteAllText(Path.Combine(folderB, "build.log"), "x");
+        var held = Assert.Single(await EngineeringCleanup.RemoveAsync(f.Run, [b], false, changes));
+        Assert.False(held.Ok);
+        Assert.Contains("Git ignores", held.Message);
+        Assert.True(Directory.Exists(folderB));
+
+        // Seen and agreed: it goes, and what was written in it and never handed in is kept as a commit first.
+        var second = Assert.Single(await EngineeringCleanup.RemoveAsync(f.Run, [b], true, changes));
+        Assert.True(second.Ok, second.Message);
+        Assert.False(Directory.Exists(folderB));
+        var kept = await CandidateBuilder.RetainedAsync(f.Repo.Root, f.Run.RunId, EngineeringCleanup.LeftName(b));
+        Assert.NotNull(kept);
+        Assert.Equal("5", f.Repo.Git("show", kept + ":b.txt").Trim());
+        Assert.Empty(await EngineeringCleanup.PreviewAsync(f.Run, changes));
+        // The person's own folder and branch are as they were.
+        Assert.Equal(("4", "4", "main"), (File.ReadAllText(Path.Combine(f.Repo.Root, "a.txt")).Trim(), File.ReadAllText(Path.Combine(f.Repo.Root, "b.txt")).Trim(), f.Repo.Git("branch", "--show-current").Trim()));
+    }
 }

@@ -82,6 +82,8 @@ internal sealed class EngineeringLimits
     public int Retries { get; set; } = 1;
     /// <summary>Times the app has the candidate mended by itself after failed checks or a reviewer's findings, before it's left to the person.</summary>
     public int FixRounds { get; set; } = 2;
+    /// <summary>Times the lead may change the plan once the run has one.</summary>
+    public int Replans { get; set; } = 3;
 }
 
 /// <summary>A part someone can take in the run, which the person chose: who writes, who reviews.</summary>
@@ -148,6 +150,11 @@ internal sealed class EngineeringAttempt
     /// <summary>The worker that has it; <see cref="EngineeringScheduler.Host"/> for what the app does itself.</summary>
     public string WorkerId { get; set; } = "";
     public string? RoleId { get; set; }
+    /// <summary>
+    /// The session started for this go, once there is one. A worker's place is kept from task to task, its session
+    /// isn't: so what a session may see and hand in is the go it was started for, never the next one its place is given.
+    /// </summary>
+    public string? SessionId { get; set; }
     /// <summary>The commits it starts from: the run's base, or the accepted outputs of what it depends on (several are combined first).</summary>
     public List<string> InputCommits { get; set; } = [];
     /// <summary>The worktree made for it, and the one commit it was checked out at (several inputs are combined first).</summary>
@@ -157,6 +164,8 @@ internal sealed class EngineeringAttempt
     public string HandoffId { get; set; } = "";
     public DateTime ReservedAt { get; set; }
     public DateTime? StartedAt { get; set; }
+    /// <summary>When it was handed in.</summary>
+    public DateTime? SubmittedAt { get; set; }
     /// <summary>When it's overdue: to pick the task up while reserved, to finish once running. Null while it waits for the person.</summary>
     public DateTime? Deadline { get; set; }
     /// <summary>The time it had left when it stopped to wait for the person.</summary>
@@ -314,6 +323,10 @@ internal sealed class EngineeringRun
     public int Version { get; set; }
     /// <summary>How many times the candidate has been sent back to be mended.</summary>
     public int FixRound { get; set; }
+    /// <summary>How many times the person had to step in: an answer, a task given out again, something accepted as it is, a mending asked for.</summary>
+    public int Interventions { get; set; }
+    /// <summary>When it came to its end (verified, accepted as it is, or stopped). Null while it's under way, and again if it's taken up after.</summary>
+    public DateTime? EndedAt { get; set; }
     public string Phase { get; set; } = RunPhase.Planning;
     /// <summary>Whether ready tasks are handed out by themselves; otherwise workers claim them.</summary>
     public bool AutoAssign { get; set; } = true;
@@ -335,10 +348,16 @@ internal sealed class EngineeringRun
     public EngineeringAttempt? Attempt(string? id) => Attempts.FirstOrDefault(a => a.AttemptId == id);
     public EngineeringWorker? Worker(string? id) => Workers.FirstOrDefault(w => w.Id == id);
 
-    /// <summary>The attempt a worker has under way, if any: it has at most one.</summary>
     /// <summary>The task whose result is the candidate: what the checks are run on (the combined pieces, or the latest mending of them). Null before there's a plan.</summary>
     public EngineeringTask? CandidateTask() => Tasks.FirstOrDefault(t => t.Kind == TaskKind.Verification) is { DependsOn.Count: 1 } checks ? TaskOf(checks.DependsOn[0]) : null;
 
+    /// <summary>The session at work on <paramref name="attempt"/>, if one was started for it.</summary>
+    public string? SessionOf(EngineeringAttempt attempt) => attempt.SessionId;
+
+    /// <summary>The go under way that <paramref name="session"/> was started for, if any.</summary>
+    public EngineeringAttempt? ActiveIn(string session) => Attempts.FirstOrDefault(a => a.SessionId == session && AttemptStatus.Active(a.Status));
+
+    /// <summary>The attempt a worker has under way, if any: it has at most one.</summary>
     public EngineeringAttempt? ActiveOf(string workerId) => Attempts.FirstOrDefault(a => a.WorkerId == workerId && AttemptStatus.Active(a.Status));
 
     /// <summary>A copy to try a change on: the run itself is only replaced once the change is whole.</summary>

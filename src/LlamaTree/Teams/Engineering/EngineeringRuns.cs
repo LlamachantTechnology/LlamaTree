@@ -19,6 +19,26 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     private readonly ConcurrentDictionary<string, EngineeringCoordinator> runs = new(StringComparer.Ordinal);
     private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
     private readonly Lock starting = new();
+    // The runs share this profile's sessions: one command at a time across them, so none reads another's count mid-change.
+    private readonly SemaphoreSlim turn = new(1, 1);
+    private readonly ConcurrentDictionary<string, int> lastBusy = new(StringComparer.Ordinal);
+
+    /// <summary>How many sessions all the runs may have at work between them (see <see cref="EngineeringFeature.MaxSessions"/>).</summary>
+    public int MaxSessions { get; } = EngineeringFeature.MaxSessions(dataFolder);
+
+    /// <summary>
+    /// When a run lets a session go, the others that have work waiting are told to look again: a place may have come
+    /// free for them. Only then, so two waiting runs don't keep waking each other.
+    /// </summary>
+    private void Freed(EngineeringRun run)
+    {
+        var busy = EngineeringScheduler.Active(run);
+        var was = lastBusy.GetValueOrDefault(run.RunId, 0);
+        lastBusy[run.RunId] = busy;
+        if (busy >= was) return;
+        foreach (var other in runs.Values.Where(c => c.Run.RunId != run.RunId && c.Run.Phase == RunPhase.Active && c.Run.Tasks.Any(t => t.Status == WorkStatus.Ready && !TaskKind.ByHost(t.Kind))))
+            _ = other.SendAsync(new Tick());
+    }
 
     public EngineeringStore Store { get; } = new(dataFolder);
 
@@ -78,8 +98,15 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
 
     private EngineeringCoordinator Add(EngineeringRun run)
     {
-        var coordinator = new EngineeringCoordinator(run, new EngineeringScheduler(), save: Store.SaveAsync);
-        coordinator.Committed += r => Changed?.Invoke(r);
+        var id = run.RunId;
+        var scheduler = new EngineeringScheduler(elsewhere: _ => (runs.Values.Where(c => c.Run.RunId != id).Sum(c => EngineeringScheduler.Active(c.Run)), MaxSessions));
+        var coordinator = new EngineeringCoordinator(run, scheduler, save: Store.SaveAsync, turn: turn);
+        lastBusy[id] = EngineeringScheduler.Active(run);
+        coordinator.Committed += r =>
+        {
+            Changed?.Invoke(r);
+            Freed(r);
+        };
         runs[run.RunId] = coordinator;
         return coordinator;
     }
@@ -139,11 +166,15 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
 /// What an engineering run closes off in the tools every session has. A run's workers are given their work by LlamaTree,
 /// one task each, from an exact commit: anyone prompting, answering for, stopping or closing one of them by another way
 /// would be driving it round that, so nobody does, the lead included. And nobody in a run starts sessions of their own:
-/// who takes part is the person's choice, made when the run started. Messages between sessions stay as they are.
+/// who takes part is the person's choice, made when the run started. Messages between sessions stay as they are, but for
+/// two reviewers of one candidate: each review is made on its own, so nothing passes between them until both are in.
 /// </summary>
 internal static class EngineeringPolicy
 {
     private static readonly HashSet<string> Drives = new(StringComparer.Ordinal) { "send_prompt", "answer_prompt", "interrupt_session", "stop_session", "close_session" };
+
+    /// <summary>Whether one of <paramref name="run"/>'s workers that <paramref name="who"/> picks is there to review.</summary>
+    private static bool Reviewer(EngineeringRun run, Func<EngineeringWorker, bool> who) => run.Workers.Where(who).Any(w => run.Role(w.RoleId)?.Reviews == true);
 
     public static string? Refusal(string caller, string tool, string? target, IReadOnlyList<EngineeringRun> runs, IReadOnlyList<(string Id, string Name)> sessions)
     {
@@ -158,9 +189,19 @@ internal static class EngineeringPolicy
             return EngineeringFeature.RunOf(caller, runs) is { } theirs
                 ? $"This session is in an engineering run ({theirs.RunId}), not a workflow, so the team_ tools aren't for it. Call engineering_status for where the run stands and what you do next."
                 : null;
-        if (!Drives.Contains(tool) || string.IsNullOrWhiteSpace(target)) return null;
+        if (string.IsNullOrWhiteSpace(target)) return null;
         // A name or an id: whichever sessions it could mean, one of them at work in a run is enough to refuse.
         var meant = sessions.Where(s => s.Id == target || string.Equals(s.Name, target.Trim(), StringComparison.OrdinalIgnoreCase)).Select(s => s.Id).Append(target).ToHashSet();
+        if (tool == "send_message")
+        {
+            // Each review of a candidate is made on its own: two at work on one don't compare notes until both are handed in.
+            foreach (var run in runs.Where(EngineeringFeature.Live))
+                if (run.Tasks.Any(t => t.Kind == TaskKind.Review && t.Status != WorkStatus.Accepted) &&
+                    Reviewer(run, w => w.SessionId == caller) && Reviewer(run, w => w.SessionId != null && w.SessionId != caller && meant.Contains(w.SessionId)))
+                    return "You and that session each review the same candidate, and each review is made on its own: nothing passes between you until every review of it is in.";
+            return null;
+        }
+        if (!Drives.Contains(tool)) return null;
         foreach (var run in runs.Where(EngineeringFeature.Live))
             if (run.Workers.Any(w => w.SessionId != null && meant.Contains(w.SessionId)))
                 return tool == "answer_prompt"

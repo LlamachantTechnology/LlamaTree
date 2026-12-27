@@ -104,7 +104,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                 try
                 {
                     // A session at work on an engineering run's task is given its work by LlamaTree alone: nobody drives it by another way.
-                    if (engineering?.Refusal(session, name.GetString()!, args.ValueKind == JsonValueKind.Object && args.TryGetProperty("session", out var whom) && whom.ValueKind == JsonValueKind.String ? whom.GetString() : null) is { } refused)
+                    if (engineering?.Refusal(session, name.GetString()!, args.ValueKind == JsonValueKind.Object && args.TryGetProperty(name.GetString() == "send_message" ? "to" : "session", out var whom) && whom.ValueKind == JsonValueKind.String ? whom.GetString() : null) is { } refused)
                         throw new Relay.ControlException(refused);
                     if (engineeringTools != null && EngineeringTools.Mine(name.GetString()!))
                         return Result(id, ToolResult(await engineeringTools.CallAsync(session, name.GetString()!, args, cancel), isError: false));

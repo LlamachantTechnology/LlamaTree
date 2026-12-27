@@ -5884,6 +5884,7 @@ function onEngineering(m) {
   state.engineering = !!m.enabled;
   state.runLimits = m.limits || state.runLimits;
   state.runs = new Map((m.runs || []).map((r) => [r.lead, r]));
+  state.runsFinished = new Set(m.finished || []);
   for (const s of state.sessions) renderTileHeader(s);
   document.dispatchEvent(new CustomEvent('engineering'));
 }
@@ -5915,14 +5916,89 @@ function runMark(s) {
 /** Engineering run ▸ in a session's menu: start one, or manage the one it leads. Not there while the preview is off. */
 function runItem(s) {
   const led = state.runs.get(s.id);
-  if ((!state.engineering && !led) || s.server || machine || !agentOf(s.command)) return null;
+  const finished = state.runsFinished?.has(s.id);
+  if ((!state.engineering && !led && !finished) || s.server || machine || !agentOf(s.command)) return null;
   return {
     label: 'Engineering run', kbd: led ? led.place : 'preview',
     submenu: [
       led && { label: 'Manage this run…', action: () => showRunDialog(s) },
       (!led || led.over) && state.engineering && { label: led ? 'Start another run…' : 'Start a run…', action: () => showStartRunDialog(s) },
+      finished && { label: 'Clear up after finished runs…', action: () => showRunCleanupDialog(s) },
     ].filter(Boolean),
   };
+}
+
+/**
+ * What the finished runs a session led left behind: a worktree and a branch for each go at a task. Nothing goes unless
+ * it's ticked here. Work in a folder that was never handed in is kept as a commit first; files Git ignores are not.
+ */
+function showRunCleanupDialog(s) {
+  const body = h('div', { class: 'run-board' });
+  const foot = h('div', { class: 'inline run-foot' });
+  const picked = new Set();
+  let items = null, done = [], withIgnored = false, busy = false;
+  const key = (i) => i.run + '/' + i.attempt;
+  const plural = (n) => (n === 1 ? '' : 's');
+  const load = async (payload = {}) => {
+    busy = true; render();
+    try {
+      const got = await request('engineering.cleanup', { id: s.id, ...payload });
+      items = got.items; done = got.done || [];
+      for (const k of [...picked]) if (!items.some((i) => key(i) === k && i.removable)) picked.delete(k);
+    } catch (e) { toast(e.message, true); }
+    busy = false; render();
+  };
+  function render() {
+    if (items == null) { fill(body, h('div', { class: 'help' }, 'Looking at what the runs left…')); fill(foot, h('button', { class: 'btn primary', onclick: closeModal }, 'Close')); return; }
+    const ignored = items.filter((i) => picked.has(key(i)) && i.ignored.length > 0);
+    const allow = h('input', { type: 'checkbox' });
+    allow.checked = withIgnored;
+    allow.addEventListener('change', () => { withIgnored = allow.checked; render(); });
+    fill(body,
+      h('div', { class: 'help' }, 'Each go at a task had a worktree and a branch of its own. Results that were handed in are kept in the repository whether or not their folders stay. Tick what to remove.'),
+      ...done.map((d) => h('div', { class: d.ok ? 'help' : 'form-error' }, d.message)),
+      items.length === 0 && h('div', { class: 'run-section' }, 'Nothing is left to clear up.'),
+      ...items.map((i) => {
+        const tick = h('input', { type: 'checkbox' });
+        tick.checked = picked.has(key(i));
+        tick.disabled = !i.removable || busy;
+        tick.addEventListener('change', () => { if (tick.checked) picked.add(key(i)); else picked.delete(key(i)); render(); });
+        return h('label', { class: 'run-task run-left' },
+          h('div', { class: 'run-task-head' }, tick, h('span', { class: 'run-title' }, i.task), !i.removable && h('span', { class: 'panel-badge tone-neutral' }, 'Kept')),
+          h('div', { class: 'help' }, i.folder + ' · branch ' + i.branch),
+          i.note && h('div', { class: 'help' }, i.note),
+          i.ignored.length > 0 && h('div', { class: 'help' }, 'Holds ' + i.ignored.length + ' file' + plural(i.ignored.length) + ' or folder' + plural(i.ignored.length) + ' Git ignores, kept nowhere else: ' + i.ignored.slice(0, 5).join(', ') + (i.ignored.length > 5 ? '…' : '')));
+      }),
+      ignored.length > 0 && h('label', { class: 'help run-left' }, allow, ' Delete the files Git ignores in those folders too. They are kept nowhere else.'));
+    const all = items.filter((i) => i.removable);
+    const every = all.length > 0 && all.every((i) => picked.has(key(i)));
+    fill(foot,
+      all.length > 0 && h('button', { class: 'btn', disabled: busy, onclick: () => { for (const i of all) { if (every) picked.delete(key(i)); else picked.add(key(i)); } render(); } }, every ? 'Untick all' : 'Tick all'),
+      h('button', {
+        class: 'btn danger', disabled: busy || picked.size === 0 || (ignored.length > 0 && !withIgnored),
+        onclick: () => load({ remove: items.filter((i) => picked.has(key(i))).map((i) => ({ run: i.run, attempt: i.attempt })), ignored: withIgnored }),
+      }, picked.size ? 'Remove ' + picked.size : 'Remove'),
+      h('button', { class: 'btn primary', onclick: closeModal }, 'Close'));
+  }
+  openModal('Clear up after runs in “' + s.name + '”', body, foot);
+  $('#modalHost .modal').classList.add('wide');
+  load();
+}
+
+/** A run in numbers, as one line: how long, how much was done twice, and how often the person stepped in. */
+function runNumbers(run) {
+  const n = run.summary;
+  const s = (count, one, many) => count + ' ' + (count === 1 ? one : many);
+  return [
+    n.minutes != null && (run.over ? 'Took ' : 'Running for ') + n.minutes + ' min',
+    n.workerMinutes + ' min of agents at work in ' + s(n.sessions, 'session', 'sessions'),
+    n.tasksDone + ' of ' + s(n.tasks, 'task', 'tasks') + ' done',
+    n.givenOutAgain > 0 && s(n.givenOutAgain, 'task', 'tasks') + ' given out again',
+    n.mendings > 0 && 'mended ' + s(n.mendings, 'time', 'times'),
+    n.planChanges > 0 && 'plan changed ' + s(n.planChanges, 'time', 'times'),
+    'checks run ' + s(n.checkRuns, 'time', 'times'),
+    s(n.yourDecisions, 'decision', 'decisions') + ' by you',
+  ].filter(Boolean).join(' · ') + '.';
 }
 
 /** Start a run in a session: the goal, who writes and who reviews, and the checks LlamaTree verifies the result with. */
@@ -5965,6 +6041,7 @@ function showStartRunDialog(s) {
     field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on.'),
     field('Checks', checks, 'A command a line, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass.'),
     field('Minutes each check may take', minutes),
+    h('div', { class: 'help' }, 'Limits: up to 12 tasks, 45 minutes a task (time waiting for you not counted), two tries at mending a result that fails, and three changes of plan. All the runs of this profile together use up to ' + (state.runLimits?.sessions ?? 4) + ' sessions at once.'),
     error,
   ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), go]);
   $('#modalHost .modal').classList.add('wide');
@@ -6055,7 +6132,8 @@ function showRunDialog(s) {
       run.status === 'verified' && run.candidate && h('div', { class: 'run-result' },
         'Verified. The result is commit ', h('code', {}, run.candidate.slice(0, 12)), ', kept in this repository and on no branch of yours. To take it, in the repository: ',
         h('code', {}, `git merge ${run.candidate.slice(0, 12)}`)),
-      h('div', { class: 'help' }, `Checks: ${run.checks.join(' · ') || 'none'}. Takes part: ${run.roles.map((r) => `${r.title} (${r.command}${r.max > 1 ? ` ×${r.max}` : ''})`).join(', ')}.`));
+      h('div', { class: 'help' }, `Checks: ${run.checks.join(' · ') || 'none'}. Takes part: ${run.roles.map((r) => `${r.title} (${r.command}${r.max > 1 ? ` ×${r.max}` : ''})`).join(', ')}.`),
+      run.summary && h('div', { class: 'help', title: 'For comparing one run with another, or with one agent doing the same task alone from the same commit with the same checks. What the agents used (tokens, cost) isn’t known to LlamaTree.' }, runNumbers(run)));
     fill(foot,
       !run.over && h('button', { class: 'btn danger', onclick: () => confirmDialog('Stop this run?', 'Its workers’ sessions are stopped and nothing more is started. What they committed so far is kept in the repository; their worktrees stay for you to look at or remove.', 'Stop run', true, () => decide({ action: 'stop' })) }, 'Stop run'),
       !run.over && h('button', { class: 'btn', onclick: () => decide({ action: run.paused ? 'resume' : 'pause' }) }, run.paused ? 'Carry on' : 'Pause'),
