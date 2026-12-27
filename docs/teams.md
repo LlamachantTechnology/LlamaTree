@@ -98,14 +98,24 @@ Collaborators are sessions started by the lead, so Permissions › **Agents** ap
 
 ## Engineering runs (preview)
 
-An **engineering run** is another way for a team of AIs to work, for a task that splits into pieces. Where a workflow goes through fixed steps, a run is given a goal: the lead's AI plans it as tasks, and LlamaTree does the rest itself. It is a preview, off unless you turn it on, and with it off nothing about workflows changes.
+An **engineering run** is another way for a team of AIs to work, for a task that splits into pieces. Where a workflow goes through fixed steps, a run is given a goal: the lead's AI plans it as tasks, and LlamaTree hands the tasks out, combines what comes back, runs your checks on the result and has it reviewed. It is a preview, off unless you turn it on, and with it off nothing about workflows changes.
+
+**What it gives you.**
+
+- **Several AIs writing at once, without getting in each other's way.** Each task is done in a Git worktree of its own, and two tasks that could touch the same files never run at the same time.
+- **A result that was checked, not one that is said to be fine.** LlamaTree runs your checks itself on the combined result, and only a passing check counts. Nothing an AI says turns a failed check into a pass.
+- **A review by someone who didn't write it.** A reviewer gets a fresh session on the combined result and, where its AI allows, is started so that it can't change files. A second reviewer can review the same result without seeing the first review.
+- **Nothing of yours touched until you take it.** Your folder, your staged changes and your branches stay as they are. The result is a commit that sits on no branch of yours until you merge it.
+- **It recovers without you where it can, and stops for you where it can't.** A failed check or a finding is sent back to be mended and checked again; a worker that runs too long is stopped; a question waits for your answer while the other tasks go on.
+- **It goes on with the window closed**, as far as its AIs allow (see [How sessions are used](#how-sessions-are-used)).
 
 **Turning it on.** Put a file named `engineering.json` in LlamaTree's data folder (see [Troubleshooting](troubleshooting.md#moving-or-resetting-your-data)) holding `{ "preview": true }`, and restart LlamaTree. Try it first in a separate profile and a repository you can throw away.
 
 **Starting one.** In an AI session on this computer, open its menu › **Engineering run** › **Start a run…** and give:
 
 - the **goal**, and anything the run must not touch;
-- **who writes** (one AI, in up to three sessions at once) and **who reviews**;
+- **who writes** (one AI, in up to three sessions at once), **who reviews**, and optionally **who reviews as well**;
+- whether **writers take their next task themselves** (see [How sessions are used](#how-sessions-are-used));
 - the **checks**, a command a line, such as `dotnet test`. LlamaTree runs them itself, in a clean copy of the result, not through a shell and not through an AI.
 
 The run starts from the session's current commit. Work you haven't committed is left alone and left out, and the dialog's answer lists it.
@@ -113,9 +123,9 @@ The run starts from the session's current commit. Work you haven't committed is 
 **What happens.**
 
 1. The lead's AI is asked for a plan: tasks that change files, each with what it's accepted by, where it may write, and what it builds on. The lead changes no files itself.
-2. LlamaTree starts a session for each task in a Git [worktree](git.md) of its own, at exactly the commit the task starts from. Tasks that could touch the same files don't run at the same time. A task that builds on another starts from that one's result.
-3. A worker hands in with a tool, and LlamaTree stops its session and records its folder as it is. A change outside what the task was allowed is refused, with the work kept.
-4. LlamaTree combines the pieces into one **candidate** commit, runs your checks on it, and starts the reviewer on it. Two reviewers of one candidate can't message each other until both reviews are in.
+2. LlamaTree gives each task to a writer's session, in a Git [worktree](git.md) of its own at exactly the commit the task starts from. Tasks that could touch the same files don't run at the same time. A task that builds on another starts from that one's result.
+3. A worker hands in with a tool, and LlamaTree records its folder as it is at that moment. A change outside what the task was allowed is refused, with the work kept.
+4. LlamaTree combines the pieces into one **candidate** commit, runs your checks on it, and starts each reviewer on it in a new session. Two reviewers of one candidate can't message each other until both reviews are in.
 5. When the checks pass and every review is clean, the run is **verified**. The candidate is a commit kept in the repository, on no branch of yours; the run's dialog shows the `git merge` line that takes it.
 
 **When something isn't right.**
@@ -124,7 +134,7 @@ The run starts from the session's current commit. Work you haven't committed is 
 - **A worker needs a decision.** Its question appears in the run's dialog, and its task's time stops while it waits. The other tasks carry on.
 - **A worker takes too long.** After 45 minutes on one task its session is stopped and the task is held for you, with its folder kept. **Give it out again** starts a new session on it.
 - **The plan was wrong.** The lead can give the plan again, up to three times. A task given exactly as before keeps its work; whoever was at work on a task that changed or was left out is stopped, with their folder kept; and the combining, the checks and the reviews are done again.
-- **LlamaTree closed while a run was under way.** Nothing is started again by itself. What was under way shows as interrupted until you give it out again.
+- **LlamaTree quit while a run was under way.** Nothing is started again by itself. What was under way shows as interrupted until you give it out again.
 
 **Your side of it** is the run's dialog (the session's menu › **Engineering run** › **Manage this run…**) and the **Run** panel beside the lead's terminal: answer questions, decide on failures, **Pause**, **Carry on**, **Stop run**. A worker's permission prompts are answered in its own session, which the dialog opens.
 
@@ -132,13 +142,16 @@ The run starts from the session's current commit. Work you haven't committed is 
 
 The dialog's last line gives **the run in numbers**: how long it took, how many minutes agents were at work, what was done twice, and how many decisions were yours. To compare a run with one AI working alone, give both the same commit, goal and checks. What the agents used (tokens, cost) isn't known to LlamaTree.
 
+### How sessions are used
+
+- **A writer keeps its session for the whole run.** When it hands a task in, its folder is recorded as it is. Its next task is typed into the same session, with the folder put at the commit that task starts from. Anything it wrote after handing in is kept as a commit and isn't carried over. All the sessions are stopped when the run ends.
+- **Writers take their next task themselves**, if you tick that when starting. A free writer is told when a task is ready and takes it with `engineering_claim`. A task nobody takes in ten minutes is given out by LlamaTree, and so is each writer's first task, and every review.
+- **A reviewer gets a new session for each review.** Claude's is started without its file-editing tools, and Codex's in its read-only sandbox, and the task's row says "can't change files". Another AI's reviewer is only told to change nothing. A command a Claude reviewer runs in its shell can still write; a reviewer's folder isn't recorded either way.
+- **With no window open, a run goes on.** Checks run. A worker whose AI is a program LlamaTree starts directly with its task (Claude's usually is) starts and works unseen, and its terminal shows what it wrote when you open a window. One whose first prompt has to be typed once it's up (an AI started through a script, as Codex usually is) waits for a window: its task says so, and its time doesn't run meanwhile. **Quit** still stops everything.
+- **How many at once.** A run has two sessions at work at once, reviewers included, and all the runs of a profile together have four; `"maxSessions"` in `engineering.json` changes that (1 to 16). A task that is waiting for you holds no session.
+
 **Limits of the preview.**
 
 - The lead must be an AI agent on this computer, and a session is in one team at a time: it can't lead a run while it leads or takes part in a workflow.
-- A run has up to 12 tasks and two sessions at work at once, reviewers included. All the runs of a profile together use up to four sessions at once; `"maxSessions"` in `engineering.json` changes that (1 to 16).
-- Someone who writes keeps their session for the whole run. When they hand a task in, their folder is recorded as it is; their next task is typed into the same session, with the folder put at the commit that task starts from. Anything written after handing in is kept as a commit and isn't carried over. All the sessions are stopped when the run ends.
-- **Writers take their next task themselves**, a tick in the start dialog, has a free writer told when a task is ready, to take it with `engineering_claim`. A task nobody takes in ten minutes is given out as usual, and so is the first task of each writer, and every review.
-- A run can have a second reviewer (**Who reviews as well**): each reviews the same result on their own, and the two can't message each other until both reviews are in.
-- A reviewer gets a new session for each review. Claude's is started without its file-editing tools, and Codex's in its read-only sandbox, and the task's row says "can't change files". Another AI's reviewer is only told to change nothing. A command a Claude reviewer runs in its shell can still write; the reviewer's folder isn't recorded either way.
-- With no window open, a run goes on: checks run, and a worker whose AI is a program LlamaTree starts directly with its task (Claude's usually is) starts and works unseen until you open a window. One whose first prompt has to be typed once it's up (an AI started through a script, as Codex usually is) waits for a window; its task says so, and its time doesn't run meanwhile. Closing LlamaTree altogether (**Quit**) still stops everything.
+- A run has up to 12 tasks.
 - Separate worktrees keep the workers out of each other's files by arrangement, not by force: they all run as you.
