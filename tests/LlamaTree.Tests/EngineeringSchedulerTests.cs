@@ -700,6 +700,7 @@ public class EngineeringSchedulerTests
         Assert.Equal((1, WorkStatus.Reserved, "writer"), (run.FixRound, fix.Status, Now(run, fix).RoleId));
         Assert.Equal(["commit-a"], Now(run, fix).InputCommits);   // it starts from the candidate exactly
         Assert.Equal(["writer"], fix.AllowedRoleIds);
+        Assert.Equal(["a/"], fix.WriteScopes);   // where the plan's tasks could write, and no further
         Assert.Contains("2 of 40 tests failed.", fix.Acceptance[0]);
         Assert.Contains("Read it all.", fix.Acceptance[1]);
         // The checks and the review wait for it, and nothing said about the old candidate stands.

@@ -220,11 +220,25 @@ public class EngineeringDispatchTests
         Assert.Contains("mend the run's combined result", brief);
         Assert.Contains("failed (exit code 1)", brief);
         Assert.Contains("rule", brief);
-        Assert.Contains("You may change files anywhere in the repository.", brief);
+        Assert.Contains("You may change files only under: a.txt, b.txt.", brief);   // where the plan's tasks could write, and no further
+
+        // Mended by reaching outside that, it's refused like any other task's result, with the work kept; given out again, it's done within.
+        File.WriteAllText(Path.Combine(mending.Worktree!, "rule.cmd"), "@exit /b 0\r\n");
+        File.WriteAllText(Path.Combine(mending.Worktree!, "rule.sh"), "exit 0\n");
+        await f.HandInAsync(fix);
+        await f.UntilAsync(() => f.Kind(TaskKind.Fix).Status == WorkStatus.Failed, "the mending to be refused");
+        Assert.Contains("rule.", f.Kind(TaskKind.Fix).Note);
+        Assert.True(File.Exists(Path.Combine(mending.Worktree!, "rule.cmd")));
+        Assert.Equal(WorkStatus.Pending, f.Kind(TaskKind.Verification).Status);   // nothing is checked until it's mended properly
+        Assert.True((await f.Coordinator.SendAsync(new Retry(fix.Id))).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 5, "another session to mend it");
+        fix = f.Kind(TaskKind.Fix);
+        mending = f.Attempt(fix);
+        Assert.Equal(first, mending.StartCommit);
 
         File.WriteAllText(Path.Combine(mending.Worktree!, "a.txt"), "4\n");
         await f.HandInAsync(fix);
-        await f.UntilAsync(() => f.Sessions.Started.Count == 5 && f.Kind(TaskKind.Verification).Status == WorkStatus.Accepted, "the checks to pass on the mended candidate and its review to start");
+        await f.UntilAsync(() => f.Sessions.Started.Count == 6 && f.Kind(TaskKind.Verification).Status == WorkStatus.Accepted, "the checks to pass on the mended candidate and its review to start");
         await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
         await f.UntilAsync(() => EngineeringScheduler.Status(f.Run) == RunStatus.Verified, "the run to be verified");
 

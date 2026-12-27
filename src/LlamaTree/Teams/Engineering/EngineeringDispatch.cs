@@ -61,7 +61,9 @@ internal static class EngineeringPrompts
         if (task.Kind == TaskKind.Fix && run.Checks.Sum(c => c.Steps.Count) > 0)
             b.Append("The checks LlamaTree runs on what you hand in, which you can run here yourself: " + string.Join("; ", run.Checks.SelectMany(c => c.Steps).Select(EngineeringBoard.Line)) + "\n");
         if (task.Kind is TaskKind.Implementation or TaskKind.Fix)
-            b.Append(task.WriteScopes.Count > 0 ? $"You may change files only under: {string.Join(", ", task.WriteScopes)}. A change outside is refused.\n" : "You may change files anywhere in the repository.\n");
+            b.Append(task.WriteScopes.Count == 0 ? "You may change files anywhere in the repository.\n"
+                : $"You may change files only under: {string.Join(", ", task.WriteScopes)}. A change outside is refused."
+                  + (task.Kind == TaskKind.Fix ? " That is everywhere the plan's tasks could write: if it can't be mended within that, don't reach outside, ask the person with engineering_question.\n" : "\n"));
         b.Append($"\ntaskId {task.Id} · attemptId {attempt.AttemptId} · handoffId {attempt.HandoffId}\n");
         b.Append("When you're done, hand in with engineering_submit (taskId, attemptId, handoffId, a summary");
         b.Append(task.Kind == TaskKind.Review ? $", and verdict: \"{EngineeringScheduler.Clean}\" or \"{EngineeringScheduler.Findings}\"). " : "). You needn't commit: LlamaTree records the folder as it is. ");

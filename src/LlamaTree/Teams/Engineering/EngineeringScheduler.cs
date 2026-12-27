@@ -499,7 +499,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
     /// <summary>
     /// Sends the candidate back: a task for someone who writes, starting from the candidate exactly, accepted when what
-    /// failed passes and what was found is dealt with. The checks and every review then wait for its result, and are
+    /// failed passes and what was found is dealt with. It may write wherever any of the plan's tasks could (anywhere,
+    /// if one of them could), and a result that changes something else is refused like any other task's. The checks and every review then wait for its result, and are
     /// done afresh on it: nothing said about the old candidate counts for the new one.
     /// </summary>
     private EngineeringResult Mend(EngineeringRun run, string? note)
@@ -516,10 +517,13 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             accepted.Add(Clip($"What {run.Role(run.Attempt(review.CurrentAttemptId)?.RoleId ?? "")?.Title ?? "the reviewer"} found is dealt with: {run.Attempt(review.CurrentAttemptId)?.Summary}", 2500));
         if (!string.IsNullOrWhiteSpace(note)) accepted.Add(Clip("The person says: " + note.Trim(), 1500));
         run.FixRound++;
+        // It may write where the plan's tasks could, and nowhere else: mending isn't leave to change what the plan kept out of reach.
+        var pieces = run.Tasks.Where(t => t.Kind == TaskKind.Implementation).ToList();
+        var scopes = pieces.Any(t => t.WriteScopes.Count == 0) ? [] : pieces.SelectMany(t => t.WriteScopes).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var fix = new EngineeringTask
         {
             Id = newId(), Kind = TaskKind.Fix, Title = $"Mend the candidate ({(wrong.Checks != null ? "the checks failed" : "a reviewer found something")}), time {run.FixRound}",
-            DependsOn = [basis.Id], AllowedRoleIds = writers, Acceptance = accepted, Priority = int.MaxValue, Order = run.Tasks.Count,
+            DependsOn = [basis.Id], AllowedRoleIds = writers, Acceptance = accepted, WriteScopes = scopes, Priority = int.MaxValue, Order = run.Tasks.Count,
         };
         run.Tasks.Add(fix);
         // What its result is checked and reviewed as: the new candidate, from nothing.

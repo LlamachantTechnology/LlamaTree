@@ -120,7 +120,7 @@ The run starts from the session's current commit. Work you haven't committed is 
 
 **When something isn't right.**
 
-- **A check fails, or a reviewer finds something.** LlamaTree gives the candidate to someone who writes, to be mended, and then checks and reviews the result again from nothing. It does this by itself up to twice. After that, or for a check that failed the same way before the run began, it's yours: **Have it mended**, or **Accept as it is…** with a reason that is kept with the run. Nothing an AI says turns a failed check into a pass.
+- **A check fails, or a reviewer finds something.** LlamaTree gives the candidate to someone who writes, to be mended, and then checks and reviews the result again from nothing. Whoever mends it may change only the files the plan's tasks could; if that isn't enough, it asks you. It does this by itself up to twice. After that, or for a check that failed the same way before the run began, it's yours: **Have it mended**, or **Accept as it is…** with a reason that is kept with the run. Nothing an AI says turns a failed check into a pass.
 - **A worker needs a decision.** Its question appears in the run's dialog, and its task's time stops while it waits. The other tasks carry on.
 - **A worker takes too long.** After 45 minutes on one task its session is stopped and the task is held for you, with its folder kept. **Give it out again** starts a new session on it.
 - **The plan was wrong.** The lead can give the plan again, up to three times. A task given exactly as before keeps its work; whoever was at work on a task that changed or was left out is stopped, with their folder kept; and the combining, the checks and the reviews are done again.
