@@ -97,10 +97,23 @@ internal sealed partial class AppHost
         }
     }
 
+    /// <summary>
+    /// Workers' sessions with a task under way that were never started: the window was asked to, and went before it did
+    /// (or there was none). Their first prompt is still theirs to be given.
+    /// </summary>
+    private List<TerminalSession> UnstartedWorkers() => engineering is not { } runs ? []
+        : [.. sessions.Values.Where(s => s.Info.Run != null && !s.IsRunning && s.FirstPromptOnce != null && runs.Working(s.Id))];
+
+    /// <summary>The window has gone: a worker it was asked to start and didn't is started here, or held for the next window.</summary>
+    private void WindowGoneForWorkers()
+    {
+        foreach (var s in UnstartedWorkers()) StartWithoutWindow(s);
+    }
+
     /// <summary>A window's page is ready: the workers' sessions that waited for one are started by it.</summary>
     private void StartHeldForWindow()
     {
-        foreach (var id in heldForWindow.ToList())
+        foreach (var id in heldForWindow.Union(UnstartedWorkers().Select(s => s.Id)).ToList())
             if (sessions.TryGetValue(id, out var s) && !s.IsRunning) Post(new { type = "control.start", id });
             else heldForWindow.Remove(id);
     }

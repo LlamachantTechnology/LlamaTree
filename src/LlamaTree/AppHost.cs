@@ -951,6 +951,7 @@ internal sealed partial class AppHost
         webReady = false;
         lock (pendingOutput) pendingOutput.Clear();
         uploads.AbandonAll();
+        WindowGoneForWorkers();
     }
 
     /// <summary>The app is ending: stop the sessions, each noting the conversation it's in so it reopens there. Once only.</summary>

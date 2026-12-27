@@ -115,6 +115,9 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             }
     }
 
+    /// <summary>Whether the session has a task of a run under way.</summary>
+    public bool Working(string session) => runs.Values.Any(c => c.Run.ActiveIn(session) != null);
+
     private EngineeringCoordinator Add(EngineeringRun run)
     {
         var id = run.RunId;
