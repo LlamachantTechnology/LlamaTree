@@ -148,7 +148,10 @@ public class EngineeringStoreTests
         using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
             refused = await coordinator.SendAsync(new SubmitResult("s1", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done"));
 
-        if (OperatingSystem.IsWindows())   // elsewhere an open file can be replaced, and the save goes through
+        // Windows refuses it always. Elsewhere it depends on how the file is held (.NET keeps to its own locks within
+        // one process, the system doesn't): either the save was refused whole, or it went through.
+        if (OperatingSystem.IsWindows()) Assert.False(refused.Ok);
+        if (!refused.Ok)
         {
             Assert.Equal("not_saved", refused.Code);
             Assert.Equal(WorkStatus.Reserved, Of(coordinator.Run, "a").Status);
