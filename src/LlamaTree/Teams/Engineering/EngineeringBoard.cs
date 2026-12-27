@@ -34,6 +34,21 @@ internal static class EngineeringBoard
         run.Phase == RunPhase.Cancelled ? null : t.Status == WorkStatus.Failed ? "retry" : t.Status == WorkStatus.Interrupted ? "release" : null;
 
     /// <summary>What the run as a whole is doing, in words for the person.</summary>
+    /// <summary>
+    /// What the person takes when a run is over and has a result: the candidate by its full id (a short one can be read
+    /// as a branch of that name), the tree the checks ran on when there is evidence for it, and what was accepted as it
+    /// is, with the reasons. Null while the run has no result to take.
+    /// </summary>
+    public static (string Commit, string? Tree, IReadOnlyList<string> Accepted)? Result(EngineeringRun run)
+    {
+        if (EngineeringScheduler.Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException) || run.CandidateTask()?.OutputCommit is not { } commit) return null;
+        var tree = run.Evidence.LastOrDefault(e => e.CandidateCommit == commit && e.TreeId.Length > 0)?.TreeId;
+        return (commit, tree, [.. run.Tasks.Where(t => t.Exception != null).Select(t => $"{t.Title}: {t.Exception}")]);
+    }
+
+    /// <summary>The one command that takes a result: it moves the branch to the candidate itself or does nothing, and never makes a combination nobody checked.</summary>
+    public static string Take(string commit) => "git merge --ff-only " + commit;
+
     public static string Place(EngineeringRun run) => EngineeringScheduler.Status(run) switch
     {
         RunStatus.Planning => "waiting for the lead's plan",
@@ -88,6 +103,10 @@ internal static class EngineeringBoard
                 ["candidate"] = e.CandidateCommit, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"),
             })]),
             ["candidate"] = run.CandidateTask()?.OutputCommit,
+            ["take"] = Result(run) is { } result ? new JsonObject
+            {
+                ["command"] = Take(result.Commit), ["tree"] = result.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
+            } : null,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
             ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds,
             ["planChanges"] = Math.Max(0, run.PlanRevision - 1), ["planChangesAllowed"] = run.Limits.Replans, ["workersChoose"] = !run.AutoAssign,
@@ -136,8 +155,12 @@ internal static class EngineeringBoard
         details.Append("\n\n**The checks LlamaTree runs**\n\n" + (run.Checks.Sum(c => c.Steps.Count) == 0 ? "None." : string.Join("\n", run.Checks.SelectMany(c => c.Steps).Select(s => $"- `{Line(s)}`"))));
         foreach (var q in run.Questions.Where(q => q.Status == EngineeringQuestion.Open))
             details.Append($"\n\n**Asked of you** ({run.TaskOf(run.Attempt(q.AttemptId)?.TaskId)?.Title})\n\n{Clip(q.Text, 2000)}");
-        if (status == RunStatus.Verified && run.CandidateTask()?.OutputCommit is { } commit)
-            details.Append($"\n\n**The result**\n\nCommit `{commit}`, kept in this repository and on no branch of yours. To take it: `git merge {commit[..Math.Min(12, commit.Length)]}`.");
+        if (Result(run) is { } result)
+            details.Append($"\n\n**The result**\n\n"
+                + (result.Accepted.Count == 0 ? "Verified." : "Not verified: accepted as it is.\n\n" + string.Join("\n", result.Accepted.Select(a => "- " + Clip(a, 400))) + "\n\n")
+                + $" Commit `{result.Commit}`, kept in this repository and on no branch of yours. To take it, on the branch the run started from: `{Take(result.Commit)}`."
+                + " If Git refuses, the branch has moved since the run began, and what a merge would make was never checked."
+                + (result.Tree != null ? $" Afterwards `git rev-parse HEAD^{{tree}}` prints `{result.Tree}`, the files the checks ran on." : ""));
 
         var first = new JsonObject
         {

@@ -128,13 +128,14 @@ internal static class EngineeringPrompts
 /// Carries out what a run's scheduler has decided and noted (<see cref="EngineeringRun.Operations"/>): making a worker's
 /// folder and starting its session, recording what it produced once it has handed in, combining the pieces, running the
 /// checks, stopping sessions. Each is done once, after the intent is saved, outside the run's own queue, and its outcome
-/// goes back as a command; nothing here changes the run directly. A step that fails fails its attempt with the reason,
-/// and the work is left where it is.
+/// goes back as a command, saved together with the step's being done (<see cref="Finish"/>); nothing here changes the
+/// run directly. A step that fails fails its attempt with the reason, and the work is left where it is.
 /// </summary>
 internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IWorkerSessions sessions, IWorkspaces workspaces, ITeamChanges changes, CheckRunner checks)
 {
     private readonly HashSet<string> taken = [];
     private readonly HashSet<string> told = [];   // "session/task": a free worker told once that a task is ready to take
+    private readonly Dictionary<string, CancellationTokenSource> checking = [];   // a go at the checks under way, by its attempt
     private readonly Lock gate = new();
     private int running;
     private bool ended;
@@ -151,6 +152,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     public async Task PumpAsync()
     {
         Release(coordinator.Run);
+        StopUnwanted(coordinator.Run);
         Offer(coordinator.Run);
         List<EngineeringOperation> todo;
         lock (gate)
@@ -164,8 +166,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 // Nothing is left half noted: the attempt fails with what went wrong, for the person to see.
-                await coordinator.SendAsync(new Fail(op.AttemptId, "LlamaTree couldn't carry out a step for it: " + ex.Message));
-                await coordinator.SendAsync(new OperationDone(op.OperationId));
+                await FinishAsync(op, new Fail(op.AttemptId, "LlamaTree couldn't carry out a step for it: " + ex.Message));
             }
             finally
             {
@@ -185,6 +186,21 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         }
         foreach (var session in run.Attempts.Select(a => a.SessionId).OfType<string>().Distinct().Where(sessions.Running)) sessions.Stop(run.LeadSessionId, session);
     }
+
+    /// <summary>
+    /// Stops each go at the checks nobody is waiting for any more: the run was stopped, or its attempt is over (the plan
+    /// changed, the person had them run again). Its result would be refused anyway; this spares the machine, and keeps
+    /// two goes from running at once.
+    /// </summary>
+    private void StopUnwanted(EngineeringRun run)
+    {
+        lock (gate)
+            foreach (var (attemptId, stop) in checking)
+                if (!Wanted(run, attemptId)) stop.Cancel();
+    }
+
+    private static bool Wanted(EngineeringRun run, string attemptId) =>
+        run.Phase != RunPhase.Cancelled && run.Attempt(attemptId) is { } a && AttemptStatus.Active(a.Status) && run.TaskOf(a.TaskId)?.CurrentAttemptId == a.AttemptId;
 
     /// <summary>Where workers take their own tasks: each free one whose session is still there is told, once for each task, that one is ready.</summary>
     private void Offer(EngineeringRun run)
@@ -229,19 +245,21 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             await Send(new OperationDone(op.OperationId));
             return;
         }
+        // What the step came to, as the command that records it: given with the step's being done, in one change.
+        EngineeringCommand? outcome = null;
         switch (op.Kind)
         {
             case EngineeringOperation.Launch:
                 await LaunchAsync(run, op, task, attempt);
                 return;   // done by the session being bound, or by failing
             case EngineeringOperation.Capture:
-                await CaptureAsync(run, task, attempt);
+                outcome = await CaptureAsync(run, task, attempt);
                 break;
             case EngineeringOperation.Integrate:
-                await IntegrateAsync(run, attempt);
+                outcome = await IntegrateAsync(run, attempt);
                 break;
             case EngineeringOperation.Verify:
-                await VerifyAsync(run, attempt);
+                outcome = await VerifyAsync(run, attempt);
                 break;
             case EngineeringOperation.Stop:
                 if (run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session);
@@ -252,22 +270,36 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 if (attempt is { Overdue: true } && AttemptStatus.Active(attempt.Status) && attempt.WorkerId != EngineeringScheduler.Host && task.CurrentAttemptId == attempt.AttemptId)
                 {
                     if (run.SessionOf(attempt) is { } late) sessions.Stop(run.LeadSessionId, late);
-                    await Send(new Interrupt(attempt.AttemptId, attempt.StartedAt == null
+                    outcome = new Interrupt(attempt.AttemptId, attempt.StartedAt == null
                         ? $"It didn't start within {run.Limits.LaunchMinutes} minutes."
-                        : $"It wasn't handed in within {run.Limits.TaskMinutes} minutes, so its session was stopped. What it did is in {attempt.Worktree}."));
+                        : $"It wasn't handed in within {run.Limits.TaskMinutes} minutes, so its session was stopped. What it did is in {attempt.Worktree}.");
                 }
                 break;
         }
-        await Send(new OperationDone(op.OperationId));
+        await FinishAsync(op, outcome);
+    }
+
+    /// <summary>How long after a save that failed the same result is given again: further apart each time, then at the last of these for as long as it takes.</summary>
+    internal static readonly IReadOnlyList<TimeSpan> SaveAgainAfter = [TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30)];
+
+    /// <summary>
+    /// Records what a step came to and that the step is done, as one saved change (<see cref="Finish"/>): a step marked
+    /// done whose result was never kept would leave its task waiting for good, with nothing noted to do for it. When
+    /// the change can't be saved (a file another program holds open for a moment, a disk that's full), the result is
+    /// in hand and is given again until it's kept: the step counts as under way meanwhile. It ends when the change is
+    /// saved, when the run refuses it, or when the run is closed (the step is then still noted, and carried out afresh
+    /// when LlamaTree next starts).
+    /// </summary>
+    private async Task FinishAsync(EngineeringOperation op, EngineeringCommand? outcome)
+    {
+        var finish = new Finish(op.OperationId, outcome);
+        for (var again = 0; (await Send(finish)).Code == "not_saved"; again++)
+            await Task.Delay(SaveAgainAfter[Math.Min(again, SaveAgainAfter.Count - 1)]);
     }
 
     private async Task LaunchAsync(EngineeringRun run, EngineeringOperation op, EngineeringTask task, EngineeringAttempt attempt)
     {
-        async Task GiveUp(string why)
-        {
-            await Send(new Fail(attempt.AttemptId, why));
-            await Send(new OperationDone(op.OperationId));
-        }
+        Task GiveUp(string why) => FinishAsync(op, new Fail(attempt.AttemptId, why));
         if (attempt.Status != AttemptStatus.Reserved || run.Worker(attempt.WorkerId) is not { } worker || run.Role(worker.RoleId) is not { } role)
         {
             await Send(new OperationDone(op.OperationId));
@@ -350,52 +382,68 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
 
     /// <summary>
     /// What a worker produced, recorded by the app once it has handed in: its folder as it is. A reviewer's session is
-    /// stopped first, and so is anyone's whose session isn't kept for a next task, or whose result is refused.
+    /// stopped first, and so is anyone's whose session isn't kept for a next task, or whose result is refused. Gives the
+    /// command that records it (or fails the attempt with why not); null when there's nothing of this attempt's to record.
     /// </summary>
-    private async Task CaptureAsync(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt)
+    private async Task<EngineeringCommand?> CaptureAsync(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt)
     {
-        if (attempt.Status != AttemptStatus.Submitted || task.CurrentAttemptId != attempt.AttemptId) return;
+        if (attempt.Status != AttemptStatus.Submitted || task.CurrentAttemptId != attempt.AttemptId) return null;
         void End() { if (run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session); }
-        async Task Refuse(string why)
+        EngineeringCommand Refuse(string why)
         {
             End();   // nothing more is written to what's kept to be looked at
-            await Send(new Fail(attempt.AttemptId, why));
+            return new Fail(attempt.AttemptId, why);
         }
         if (task.Kind == TaskKind.Review || !run.Limits.KeepSessions) End();
-        if (task.Kind == TaskKind.Review)
+        if (task.Kind == TaskKind.Review) return new Capture(attempt.AttemptId, null);
+        if (attempt.Worktree == null || attempt.StartCommit == null) return Refuse("LlamaTree has no record of the folder this was worked on in.");
+        // A first go at this step may have got as far as keeping the folder (LlamaTree closed, or its record couldn't
+        // be saved): that's the folder as it was handed in, and what's recorded.
+        var output = await CandidateBuilder.RetainedAsync(run.RepoIdentity, run.RunId, attempt.AttemptId);
+        if (output == null)
         {
-            await Send(new Capture(attempt.AttemptId, null));
-            return;
+            output = await changes.SnapshotAsync(attempt.Worktree);
+            if (output == null) return Refuse($"What's in {attempt.Worktree} couldn't be recorded. The folder is left as it is.");
+            // Kept first: a refused result is still worth looking at.
+            if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, output) is { } notKept) return Refuse(notKept);
         }
-        if (attempt.Worktree == null || attempt.StartCommit == null) { await Refuse("LlamaTree has no record of the folder this was worked on in."); return; }
-        var output = await changes.SnapshotAsync(attempt.Worktree);
-        if (output == null) { await Refuse($"What's in {attempt.Worktree} couldn't be recorded. The folder is left as it is."); return; }
-        // Kept first: a refused result is still worth looking at.
-        if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, output) is { } notKept) { await Refuse(notKept); return; }
         if (await CandidateBuilder.CheckOutputAsync(run.RepoIdentity, attempt.StartCommit, output, task.WriteScopes) is { } refused)
-        {
-            await Refuse(refused + $" The work is kept in {attempt.Worktree}.");
-            return;
-        }
-        await Send(new Capture(attempt.AttemptId, output));
+            return Refuse(refused + $" The work is kept in {attempt.Worktree}.");
+        return new Capture(attempt.AttemptId, output);
     }
 
-    private async Task IntegrateAsync(EngineeringRun run, EngineeringAttempt attempt)
+    private async Task<EngineeringCommand?> IntegrateAsync(EngineeringRun run, EngineeringAttempt attempt)
     {
-        if (attempt.Status != AttemptStatus.Running) return;
+        if (attempt.Status != AttemptStatus.Running) return null;
+        // A first go at this step may have got as far as keeping the candidate (LlamaTree closed, or its record couldn't be saved): that's the one.
+        if (await CandidateBuilder.RetainedAsync(run.RepoIdentity, run.RunId, attempt.AttemptId) is { } kept) return new Capture(attempt.AttemptId, kept);
         var candidate = await CandidateBuilder.CombineAsync(run.RepoIdentity, attempt.InputCommits);
-        if (candidate.Status != CombineStatus.Clean) { await Send(new Fail(attempt.AttemptId, Why(candidate, "The pieces"))); return; }
-        if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, candidate.Commit!) is { } notKept) { await Send(new Fail(attempt.AttemptId, notKept)); return; }
-        await Send(new Capture(attempt.AttemptId, candidate.Commit));
+        if (candidate.Status != CombineStatus.Clean) return new Fail(attempt.AttemptId, Why(candidate, "The pieces"));
+        if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, candidate.Commit!) is { } notKept) return new Fail(attempt.AttemptId, notKept);
+        return new Capture(attempt.AttemptId, candidate.Commit);
     }
 
-    private async Task VerifyAsync(EngineeringRun run, EngineeringAttempt attempt)
+    private async Task<EngineeringCommand?> VerifyAsync(EngineeringRun run, EngineeringAttempt attempt)
     {
-        if (attempt.Status != AttemptStatus.Running || attempt.InputCommits.Count != 1) return;
-        var evidence = new List<EngineeringEvidence>();
-        foreach (var profile in run.Checks)
-            evidence.Add(await checks.RunAsync(run.RepoIdentity, run, profile, attempt.InputCommits[0], run.BaseCommit));
-        await Send(new RecordChecks(attempt.AttemptId, evidence));
+        if (attempt.Status != AttemptStatus.Running || attempt.InputCommits.Count != 1) return null;
+        using var stop = new CancellationTokenSource();
+        lock (gate) checking[attempt.AttemptId] = stop;
+        try
+        {
+            if (!Wanted(coordinator.Run, attempt.AttemptId)) return null;   // over between being noted and being carried out
+            var evidence = new List<EngineeringEvidence>();
+            foreach (var profile in run.Checks)
+                evidence.Add(await checks.RunAsync(run.RepoIdentity, run, profile, attempt.InputCommits[0], run.BaseCommit, stop.Token));
+            return new RecordChecks(attempt.AttemptId, evidence);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            return null;   // stopped because nobody waits for it: there's nothing to record
+        }
+        finally
+        {
+            lock (gate) checking.Remove(attempt.AttemptId);
+        }
     }
 
     private static string Why(Candidate c, string what) => c.Status == CombineStatus.Conflict

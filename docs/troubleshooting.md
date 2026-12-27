@@ -69,6 +69,7 @@ Open the lead session's menu › **Engineering run** › **Manage this run…**.
 - **"Waiting for …, which may change the same files"**: two tasks whose write scopes overlap don't run at once.
 - **Needs your answer**: a worker asked something. Answer it in the dialog.
 - **A worker's tile shows "needs your answer"**: its agent is asking permission to run something. Open its session and answer there.
+- **Failed, with "LlamaTree couldn't record what this came to"**: the work was done, and LlamaTree couldn't keep its result (the run's file couldn't be saved, or the plan changed under a check). Nothing was found wrong with the work itself: **Run the checks again**, **Combine again** or **Give it out again**.
 - **Interrupted**: its session was lost, ran past its time, or LlamaTree was closed. Look at its folder if you want what it did, then **Give it out again**.
 - **Waiting for the lead's plan** for a long time: the lead's AI didn't call its tools. Say "call engineering_status" in its session. A session started before the preview was turned on doesn't have those tools until it's restarted.
 

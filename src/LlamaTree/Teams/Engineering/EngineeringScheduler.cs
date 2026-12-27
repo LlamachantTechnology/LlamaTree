@@ -46,6 +46,13 @@ internal sealed record Unhold(string AttemptId) : EngineeringCommand;
 internal sealed record SessionGone(string WorkerId, string Session) : EngineeringCommand;
 /// <summary>Something the app was to do is done; for a start, with the session it made.</summary>
 internal sealed record OperationDone(string OperationId, string? SessionId = null) : EngineeringCommand;
+/// <summary>
+/// What a step the app carried out came to, and the step done, as one change: so a result is never kept with its step
+/// still to be done, nor a step marked done whose result was never kept. <paramref name="Outcome"/> is the command that
+/// records the result (<see cref="Capture"/>, <see cref="RecordChecks"/>, <see cref="Fail"/>, <see cref="Interrupt"/>);
+/// null when the step has nothing to record.
+/// </summary>
+internal sealed record Finish(string OperationId, EngineeringCommand? Outcome = null) : EngineeringCommand;
 /// <summary>LlamaTree has started again: what was under way when it closed is held until someone has looked.</summary>
 internal sealed record Restarted : EngineeringCommand;
 internal sealed record Pause : EngineeringCommand;
@@ -107,6 +114,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Retry c => Again(run, c.TaskId, WorkStatus.Failed, now),
             RequestFix c => Mend(run, c.Note),
             OperationDone c => Done(run, c, now),
+            Finish c => Finished(run, c, now),
             Provisioned c => Placed(run, c),
             Hold c => Held(run, c, now),
             Unhold c => Unheld(run, c, now),
@@ -183,21 +191,27 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         var before = run.Tasks.Where(t => t.Kind == TaskKind.Implementation).ToDictionary(t => t.Key, StringComparer.OrdinalIgnoreCase);
         var keptAs = new Dictionary<string, string>();   // a proposed task's id -> the id of the task it's the same as
         var pieces = new List<EngineeringTask>();
-        var reordered = false;
+        var priorities = new List<(EngineeringTask Task, int Priority)>();   // set once the plan is known to be taken
         foreach (var t in proposed.Where(t => t.Kind == TaskKind.Implementation))   // what a task builds on comes before it
         {
             t.DependsOn = [.. t.DependsOn.Select(d => keptAs.GetValueOrDefault(d, d))];
             if (before.TryGetValue(t.Key, out var old) && Same(old, t))
             {
                 keptAs[t.Id] = old.Id;
-                reordered |= old.Priority != t.Priority;
-                old.Priority = t.Priority;
+                if (old.Priority != t.Priority) priorities.Add((old, t.Priority));
                 pieces.Add(old);
             }
             else pieces.Add(t);
         }
         var changed = pieces.Count != before.Count || pieces.Any(t => !keptAs.ContainsValue(t.Id));
-        if (!changed && !reordered) return No("same_plan", "That is the plan the run already has, so nothing was changed.");
+        // Priorities settle which waiting task goes first. With every piece done there's nothing left to put in another
+        // order, and the candidate, its checks and its reviews are about the same pieces as before: nothing has changed,
+        // so the plan's revision stands, and with it what the checks under way will come to.
+        var reordered = priorities.Count > 0 && before.Values.Any(t => t.Status != WorkStatus.Accepted);
+        if (!changed && !reordered)
+            return No("same_plan", priorities.Count > 0 ? "Every task of the plan is done, so there's nothing left to put in another order: nothing was changed."
+                : "That is the plan the run already has, so nothing was changed.");
+        foreach (var (task, priority) in priorities) task.Priority = priority;
 
         // Only the order of what's waiting differs: everything stands, the app's own tasks included.
         var gates = changed
@@ -468,6 +482,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         foreach (var e in c.Evidence)
             if (e.CandidateCommit != candidate || e.PlanRevision != run.PlanRevision || run.Checks.FirstOrDefault(p => p.Id == e.ProfileId) is not { } profile || profile.Version != e.ProfileVersion)
                 return No("stale_evidence", "Those results are for another candidate, plan or version of the checks, so they say nothing about this one.");
+        foreach (var e in c.Evidence) e.AttemptId = a.AttemptId;
         run.Evidence.AddRange(c.Evidence);
         var missing = run.Checks.Where(p => c.Evidence.All(e => e.ProfileId != p.Id)).Select(p => p.Name).ToList();
         var bad = c.Evidence.Where(e => e.Outcome != CheckOutcome.Passed).ToList();
@@ -519,9 +534,13 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         var failed = checks.Status == WorkStatus.Failed ? checks : null;
         var findings = reviews.Where(r => r.Exception == null && run.Attempt(r.CurrentAttemptId)?.Verdict == Findings).ToList();
         if (failed == null && findings.Count == 0) return null;
-        // Only what ran and newly failed is taken up unasked: nothing agreed, nothing run, or failing as before, isn't.
-        var results = run.Checks.Select(p => run.Evidence.LastOrDefault(e => e.ProfileId == p.Id && e.CandidateCommit == candidate)).ToList();
-        var newlyFailed = failed != null && results.Count > 0 && results.All(e => e != null) && results.Any(e => e!.Outcome is CheckOutcome.Failed or CheckOutcome.Incomplete);
+        // What this go at the checks found, and nothing an earlier go at the same candidate did: a go that left no
+        // result (LlamaTree couldn't record it) says nothing about the candidate. Evidence kept before the go was
+        // noted with it counts as before.
+        var results = run.Checks.Select(p => run.Evidence.LastOrDefault(e => e.ProfileId == p.Id && e.CandidateCommit == candidate && (e.AttemptId == null || e.AttemptId == checks.CurrentAttemptId))).ToList();
+        // Only a check that ran and failed where it passed before is taken up unasked. One that couldn't be run, that
+        // fails as it did before the run began, or whose failure can't be told from one that was there, is the person's.
+        var newlyFailed = failed != null && results.Count > 0 && results.All(e => e != null) && results.Any(e => e!.Outcome == CheckOutcome.Failed);
         return (failed, findings, newlyFailed || findings.Count > 0);
     }
 
@@ -652,6 +671,31 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         }
         op.State = EngineeringOperation.Done;
         return new EngineeringResult { AttemptId = op.AttemptId };
+    }
+
+    /// <summary>
+    /// What a step the app carried out came to, and the step done, in one change (see <see cref="Finish"/>). What came
+    /// of an attempt that's over (the plan changed, the run was stopped, its task was given out again) is dropped: the
+    /// outcome's own rule refuses it, and the step is simply done. An outcome the run can't take for an attempt that's
+    /// still its task's own fails that task with the reason, for the person to have it done again: the trouble is
+    /// LlamaTree's, and says nothing about the work.
+    /// </summary>
+    private EngineeringResult Finished(EngineeringRun run, Finish c, DateTime now)
+    {
+        if (run.Operations.FirstOrDefault(o => o.OperationId == c.OperationId) is not { } op) return No("unknown_operation", "There's no such operation in this run.");
+        var result = c.Outcome switch
+        {
+            null => new EngineeringResult(),
+            Capture o => Captured(run, o),
+            RecordChecks o => Checked(run, o),
+            Fail o => Failed(run, o, now),
+            Interrupt o => Interrupted(run, o),
+            _ => No("unknown_command", "That isn't something a step comes to."),
+        };
+        if (!result.Ok && run.Phase != RunPhase.Cancelled && run.Attempt(op.AttemptId) is { } a && AttemptStatus.Active(a.Status) && run.TaskOf(a.TaskId) is { } t && t.CurrentAttemptId == a.AttemptId)
+            Failed(run, new Fail(a.AttemptId, $"LlamaTree couldn't record what this came to ({result.Code}): {result.Message} Nothing was found wrong with the work itself: have it done again."), now);
+        op.State = EngineeringOperation.Done;
+        return new EngineeringResult { TaskId = run.Attempt(op.AttemptId)?.TaskId, AttemptId = op.AttemptId };
     }
 
     // ---------------------------------------------------------------- the run as a whole

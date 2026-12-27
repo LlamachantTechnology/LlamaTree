@@ -211,6 +211,12 @@ internal static class CheckOutcome
     public const string ExistingFailure = "existingFailure";
     /// <summary>Nothing can be said: a tool is missing, it ran out of time, no tests ran, or the checks changed the files they were checking.</summary>
     public const string Incomplete = "incomplete";
+    /// <summary>
+    /// It fails on the candidate, and the commit the run started from doesn't pass either, though not in a way that can
+    /// be told to be the same: it stops at an earlier step there, or the step says something else, or couldn't be run.
+    /// Not passing, and whether it's this run's doing isn't known.
+    /// </summary>
+    public const string UnclassifiedFailure = "unclassifiedFailure";
 }
 
 /// <summary>One command of a check: the program and its arguments apart, never a line for a shell to read.</summary>
@@ -247,6 +253,8 @@ internal sealed class EngineeringEvidence
     public string CandidateCommit { get; set; } = "";
     public string TreeId { get; set; } = "";
     public int PlanRevision { get; set; }
+    /// <summary>The go at the checks it was recorded for. Null in a run kept before this was noted.</summary>
+    public string? AttemptId { get; set; }
     /// <summary>The machine and tools it ran with, as a short fingerprint.</summary>
     public string EnvironmentId { get; set; } = "";
     public string Outcome { get; set; } = CheckOutcome.Incomplete;

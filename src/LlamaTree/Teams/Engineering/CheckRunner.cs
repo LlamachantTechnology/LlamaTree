@@ -63,7 +63,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// Runs <paramref name="profile"/> on <paramref name="candidate"/> (a full commit id in <paramref name="repo"/>) and
     /// gives the evidence, its log already kept. When it fails and <paramref name="baseline"/> is given (the commit the
     /// run started from), the same checks are run there too, to tell a failure the run made from one that was there
-    /// before. Never throws for what the checks do; cancelling stops them.
+    /// before, by the step that failed: new when that step passes there, there before when it fails there saying the
+    /// same, and otherwise not known (<see cref="CheckOutcome.UnclassifiedFailure"/>). Never throws for what the checks
+    /// do; cancelling stops them.
     /// </summary>
     public async Task<EngineeringEvidence> RunAsync(string repo, EngineeringRun run, CheckProfile profile, string candidate, string? baseline = null, CancellationToken ct = default)
     {
@@ -81,10 +83,19 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         {
             log.Append("\n==== The same checks on the commit the run started from ====\n");
             var was = await OnceAsync(repo, profile, baseline, log, ct);
-            if (was.Outcome == CheckOutcome.Failed)
-                (evidence.Outcome, evidence.Note) = (CheckOutcome.ExistingFailure, once.Note + " It fails the same way on the commit the run started from, so it was there before; it still isn't passing.");
-            else if (was.Outcome == CheckOutcome.Passed)
+            // What's compared is the step that fails now: whether the starting commit got past it, and what it said there.
+            // Failing there too isn't enough to call it the same failure: an old failing test would hide a new build error.
+            if (was.Outcome == CheckOutcome.Passed)
                 evidence.Note = once.Note + " It passes on the commit the run started from, so the change broke it.";
+            else if (was.Outcome == CheckOutcome.Failed && was.Step > once.Step)
+                evidence.Note = once.Note + " That step passes on the commit the run started from, where a later one fails: the change broke this one.";
+            else if (was.Outcome == CheckOutcome.Failed && was.Step == once.Step && was.ExitCode == once.ExitCode && was.Said == once.Said)
+                (evidence.Outcome, evidence.Note) = (CheckOutcome.ExistingFailure, once.Note + " It fails the same way on the commit the run started from, so it was there before; it still isn't passing.");
+            else
+                (evidence.Outcome, evidence.Note) = (CheckOutcome.UnclassifiedFailure, once.Note + (
+                    was.Outcome != CheckOutcome.Failed ? $" Whether it was there before the run isn't known: on the commit the run started from the checks couldn't be finished ({was.Note.TrimEnd('.')})."
+                    : was.Step < once.Step ? " Whether it was there before the run isn't known: on the commit the run started from the checks stop at an earlier step."
+                    : " The same step fails on the commit the run started from too, though not saying the same, so whether it's the same failure isn't known."));
         }
 
         evidence.DurationMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
@@ -101,7 +112,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         return evidence;
     }
 
-    private sealed record Once(string Outcome, string? Tree, int? ExitCode, int? Tests, string Note);
+    /// <param name="Step">For a failure: which of the profile's steps failed, counted from 0.</param>
+    /// <param name="Said">For a failure: what that step printed, with the folder of this go's own left out of it.</param>
+    private sealed record Once(string Outcome, string? Tree, int? ExitCode, int? Tests, string Note, int Step = -1, string? Said = null);
 
     /// <summary>One go at the profile on one commit, in a fresh copy of its files that's removed afterwards.</summary>
     private async Task<Once> OnceAsync(string repo, CheckProfile profile, string commit, StringBuilder log, CancellationToken ct)
@@ -125,8 +138,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             log.Append($"Commit {commit}\nTree {tree}\n");
 
             var (tests, counted) = (0, false);
-            foreach (var step in profile.Steps)
+            for (var i = 0; i < profile.Steps.Count; i++)
             {
+                var step = profile.Steps[i];
                 log.Append($"\n$ {step.Executable} {string.Join(' ', step.Arguments)}\n");
                 var ran = await StepAsync(step, folder, ct);
                 log.Append(ran.Output);
@@ -139,7 +153,8 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                 log.Append($"\n[exit code {ran.ExitCode}]\n");
                 if (Count(step, ran.Output) is { } n) (tests, counted) = (tests + n, true);
                 if (ran.ExitCode != 0)
-                    return new Once(CheckOutcome.Failed, tree, ran.ExitCode, counted ? tests : null, $"\"{step.Executable} {string.Join(' ', step.Arguments)}\" failed (exit code {ran.ExitCode}).");
+                    return new Once(CheckOutcome.Failed, tree, ran.ExitCode, counted ? tests : null, $"\"{step.Executable} {string.Join(' ', step.Arguments)}\" failed (exit code {ran.ExitCode}).",
+                        i, ran.Output.Replace(folder, ".", OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
             }
 
             // What was checked must still be what the commit holds: a check that rewrites the source checked something else.

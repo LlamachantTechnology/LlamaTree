@@ -2127,6 +2127,8 @@ button.chip.run-mark:hover { background: var(--hover-strong); }
 .run-board textarea.run-box:focus { border-color: var(--focus); }
 .run-board .inline { display: flex; gap: 6px; }
 .run-result { padding: 8px 10px; border: 1px solid var(--ok); border-radius: 5px; user-select: text; }
+.run-result.accepted { border-color: var(--warn); }
+.run-result code { overflow-wrap: anywhere; }
 .run-output { margin: 0; padding: 8px; max-height: 50vh; overflow: auto; background: var(--chrome-2); border: 1px solid var(--border); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; font-size: 12px; }
 .run-left { display: block; cursor: default; }
 .run-left input[type=checkbox] { margin-right: 6px; }
