@@ -70,6 +70,10 @@ Open the lead session's menu › **Engineering run** › **Manage this run…**.
 - **Needs your answer**: a worker asked something. Answer it in the dialog.
 - **A worker's tile shows "needs your answer"**: its agent is asking permission to run something. Open its session and answer there.
 - **Failed, with "LlamaTree couldn't record what this came to"**: the work was done, and LlamaTree couldn't keep its result (the run's file couldn't be saved, or the plan changed under a check). Nothing was found wrong with the work itself: **Run the checks again**, **Combine again** or **Give it out again**.
+- **"LlamaTree can't save this run"** at the top of the dialog: the run's file can't be written (a full disk, a file another program holds, a folder that became read-only). The run stands still and keeps trying; nothing is lost while LlamaTree stays open. Free the disk or the file and it goes on by itself.
+- **A review is failed with "The reviewer changed what it was reviewing"**: its folder wasn't as it was given when the review came in, so the review isn't counted. The files are named and the folder is kept. **Give it out again** for a fresh review.
+- **The checks are "not a pass" though they ended well**: a test command ran no tests, or ran fewer than on the commit the run started from. The row says which. Fix the command or the tests, or accept it with the reason.
+- **"Check it against my branch" offers nothing**: the result combined with your branch as it now is fails the run's checks, or the two change the same lines. The reason is beside it. Merge them yourself and check the outcome, or start a run from where your branch is now.
 - **Interrupted**: its session was lost, ran past its time, or LlamaTree was closed. Look at its folder if you want what it did, then **Give it out again**.
 - **Waiting for the lead's plan** for a long time: the lead's AI didn't call its tools. Say "call engineering_status" in its session. A session started before the preview was turned on doesn't have those tools until it's restarted.
 

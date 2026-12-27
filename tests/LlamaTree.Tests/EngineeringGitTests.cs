@@ -72,6 +72,25 @@ public class EngineeringGitTests
     }
 
     [Fact]
+    public async Task A_copy_with_one_source_file_broken_is_made_without_touching_anything()
+    {
+        using var f = new Fixture();
+        f.Repo.Commit(("src/app.py", "def total(a, b):\n    return a + b\n"), ("src/small.py", "x = 1\n"), ("tests/test_app.py", "def test_total():\n    assert True\n# long enough to be the largest file here, were tests not left out of the choice\n"));
+        var head = f.Head();
+
+        // The largest source file that isn't a test, and only where the plan's tasks may write.
+        Assert.Equal("src/app.py", await CandidateBuilder.SourceToBreakAsync(f.Repo.Root, head, []));
+        Assert.Equal("src/small.py", await CandidateBuilder.SourceToBreakAsync(f.Repo.Root, head, ["src/small.py", "docs/"]));
+        Assert.Null(await CandidateBuilder.SourceToBreakAsync(f.Repo.Root, head, ["notes.txt"]));
+
+        var broken = await CandidateBuilder.BrokenAsync(f.Repo.Root, head, "src/app.py");
+        Assert.NotNull(broken);
+        Assert.Contains("broke this file on purpose", f.Repo.Git("show", broken + ":src/app.py"));
+        Assert.Equal(["src/app.py"], f.Repo.Git("diff", "--name-only", head, broken!).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        Assert.Equal((head, ""), (f.Head(), f.Repo.Git("status", "--porcelain").Trim()));
+    }
+
+    [Fact]
     public async Task Pieces_that_change_the_same_line_are_a_conflict_with_both_kept()
     {
         using var f = new Fixture();

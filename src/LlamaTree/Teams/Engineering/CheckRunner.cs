@@ -91,6 +91,18 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                 evidence.Note = once.Note + " That step passes on the commit the run started from, where a later one fails: the change broke this one.";
             else if (was.Outcome == CheckOutcome.Failed && was.Step == once.Step && was.ExitCode == once.ExitCode && was.Said == once.Said)
                 (evidence.Outcome, evidence.Note) = (CheckOutcome.ExistingFailure, once.Note + " It fails the same way on the commit the run started from, so it was there before; it still isn't passing.");
+            else if (was.Outcome == CheckOutcome.Failed && was.Step == once.Step && Failures(once.Said) is { Count: > 0 } now)
+            {
+                // The same step fails on both, saying something else: told apart by what each names as failing.
+                var before = Failures(was.Said);
+                var fresh = now.Where(f => !before.Contains(f)).ToList();
+                if (fresh.Count == 0)
+                    (evidence.Outcome, evidence.Note) = (CheckOutcome.ExistingFailure, once.Note + $" What fails ({Counted(now.Count)}) fails on the commit the run started from too, so it was there before; it still isn't passing.");
+                else
+                    evidence.Note = once.Note + $" New in this run: {fresh[0]}{(fresh.Count > 1 ? $", and {fresh.Count - 1} more" : "")}."
+                        + (now.Count > fresh.Count ? $" {Counted(now.Count - fresh.Count)} besides {(now.Count - fresh.Count == 1 ? "was" : "were")} there before the run." : "");
+                log.Append($"\n==== Told apart by what each names as failing ====\nOn the candidate:\n{string.Join("\n", now.Select(f => "  " + f))}\nOn the commit the run started from:\n{string.Join("\n", before.Select(f => "  " + f))}\n");
+            }
             else
                 (evidence.Outcome, evidence.Note) = (CheckOutcome.UnclassifiedFailure, once.Note + (
                     was.Outcome != CheckOutcome.Failed ? $" Whether it was there before the run isn't known: on the commit the run started from the checks couldn't be finished ({was.Note.TrimEnd('.')})."
@@ -151,7 +163,14 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                     return Incomplete($"\"{step.Executable}\" was stopped after {step.TimeoutSeconds} s without finishing.", tree);
                 }
                 log.Append($"\n[exit code {ran.ExitCode}]\n");
-                if (Count(step, ran.Output) is { } n) (tests, counted) = (tests + n, true);
+                var seen = Count(step, ran.Output);
+                if (seen is { } n) (tests, counted) = (tests + n, true);
+                // A step that is there to run tests proves nothing by ending well: it must say it ran some, itself.
+                if (ran.ExitCode == 0 && step.Tests && seen is null or 0)
+                {
+                    log.Append("\n[no test was seen to run in this step]\n");
+                    return Incomplete($"\"{step.Executable} {string.Join(' ', step.Arguments)}\" ended well, and {(seen == null ? "nothing it printed says any test ran" : "no test ran in it")}. That isn't a pass.", tree, 0);
+                }
                 if (ran.ExitCode != 0)
                     return new Once(CheckOutcome.Failed, tree, ran.ExitCode, counted ? tests : null, $"\"{step.Executable} {string.Join(' ', step.Arguments)}\" failed (exit code {ran.ExitCode}).",
                         i, ran.Output.Replace(folder, ".", OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
@@ -197,6 +216,39 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         }
     }
 
+    private static string Counted(int n) => n == 1 ? "1 failure" : n + " failures";
+
+    private static readonly (Regex Pattern, string Named)[] Naming =
+    [
+        // A compiler's diagnostic with the line left out, so code moving down a file isn't a new failure: file(1,2): error CS0103: ...
+        (new Regex(@"^\s*(?:\d+>)?(?<file>[^\s(][^(\r\n]*?)\(\d+(?:,\d+)*\):\s*error\s+(?<code>\w+)\s*:\s*(?<text>[^\r\n\[]+)", RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "${file}: error ${code}: ${text}"),
+        // file:12:3: error: ...
+        (new Regex(@"^(?<file>[^\s:][^:\r\n]*):\d+(?::\d+)?:\s*(?:fatal\s+)?error(?:\[(?<code>\w+)\])?:\s*(?<text>[^\r\n]+)", RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "${file}: error ${code}: ${text}"),
+        // Test runners: "  Failed Name [12 ms]", "Name [FAIL]", "FAILED path::name", "test name ... FAILED".
+        (new Regex(@"^\s*Failed\s+(?<name>\S+)\s+\[", RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "test ${name}"),
+        (new Regex(@"(?<name>\S+)\s+\[FAIL\]", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "test ${name}"),
+        (new Regex(@"^FAILED\s+(?<name>\S+)", RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "test ${name}"),
+        (new Regex(@"^test\s+(?<name>\S+)\s+\.\.\.\s+FAILED", RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "test ${name}"),
+    ];
+
+    /// <summary>
+    /// What a failed step's output names as failing: each test a runner reports failed, and each error a compiler
+    /// reports, without its line number. In the order first seen, each once. Empty when nothing it printed is of a
+    /// kind known here, and then nothing is concluded from it.
+    /// </summary>
+    internal static IReadOnlyList<string> Failures(string? output)
+    {
+        var found = new List<string>();
+        if (string.IsNullOrEmpty(output)) return found;
+        try
+        {
+            foreach (var m in Naming.SelectMany(n => n.Pattern.Matches(output).Select(m => (m.Index, Text: m.Result(n.Named).Trim()))).OrderBy(m => m.Index))
+                if (!found.Contains(m.Text) && found.Count < 500) found.Add(m.Text);
+        }
+        catch (RegexMatchTimeoutException) { found.Clear(); }
+        return found;
+    }
+
     private sealed record Ran(int ExitCode, string Output, bool TimedOut = false, bool Missing = false);
 
     /// <summary>One step in <paramref name="folder"/>: the program started directly with its arguments, both of its outputs read together, stopped with everything it started when its time is up.</summary>
@@ -209,6 +261,8 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         };
         foreach (var a in step.Arguments) psi.ArgumentList.Add(a);
         foreach (var name in psi.Environment.Keys.Where(Withheld).ToList()) psi.Environment.Remove(name);
+        // .NET's tools say what they did in English whatever the machine's language, so their counts can be read.
+        (psi.Environment["DOTNET_CLI_UI_LANGUAGE"], psi.Environment["VSLANG"]) = ("en", "1033");
 
         using var process = new Process { StartInfo = psi };
         var output = new Kept();

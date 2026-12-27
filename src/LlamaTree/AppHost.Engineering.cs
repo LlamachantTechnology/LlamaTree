@@ -41,7 +41,9 @@ internal sealed partial class AppHost
         var workers = new WorkerSessions(Driving, this);
         var (workspaces, changes) = (new GitWorkspaces(), new TeamSnapshots());
         var host = new ControlHost(this);
-        var runs = new EngineeringRuns(SessionStore.AppDataFolder, teams.Store, c => new EngineeringDispatch(c, workers, workspaces, changes, checks).Attach())
+        EngineeringRuns? made = null;
+        var runs = made = new EngineeringRuns(SessionStore.AppDataFolder, teams.Store,
+            c => new EngineeringDispatch(c, workers, workspaces, changes, checks, what => made?.Troubled(c.Run.RunId, what)).Attach())
         {
             Known = () => [.. host.Sessions().Select(s => (s.Id, s.Name))],
         };
@@ -139,7 +141,13 @@ internal sealed partial class AppHost
     {
         type = "engineering",
         enabled = runs?.Enabled == true,
-        runs = (runs?.All ?? []).Select(r => r.LeadSessionId).Distinct().Select(lead => EngineeringBoard.Shown(runs!.All, lead)).OfType<EngineeringRun>().Select(EngineeringBoard.Page),
+        runs = (runs?.All ?? []).Select(r => r.LeadSessionId).Distinct().Select(lead => EngineeringBoard.Shown(runs!.All, lead)).OfType<EngineeringRun>().Select(r =>
+        {
+            var page = EngineeringBoard.Page(r);
+            if (runs!.TroubleOf(r.RunId) is { } trouble) page["trouble"] = trouble;
+            if (runs.Landing(r.RunId)) page["landing"] = true;
+            return page;
+        }),
         // The sessions with a run that's over, stopped ones included: what it left behind can be cleared up from their menu.
         finished = (runs?.All ?? []).Where(r => RunStatus.Over(EngineeringScheduler.Status(r))).Select(r => r.LeadSessionId).Distinct(),
         limits = new
@@ -220,11 +228,37 @@ internal sealed partial class AppHost
         {
             // Only what the run's checks printed, a piece at a time.
             var artifact = Str(msg, "artifact");
-            if (coordinator.Run.Evidence.All(e => e.LogRef != artifact) || runs.Store.ReadArtifact(coordinator.Run.RunId, artifact) is not { } text)
+            if ((coordinator.Run.Evidence.All(e => e.LogRef != artifact) && (coordinator.Run.Preflight?.Checks ?? []).All(p => p.LogRef != artifact && p.BrokenLogRef != artifact)) || runs.Store.ReadArtifact(coordinator.Run.RunId, artifact) is not { } text)
                 throw new ArgumentException("That output isn't kept any more.");
             var at = msg.TryGetProperty("cursor", out var c) && c.TryGetInt32(out var n) ? Math.Clamp(n, 0, text.Length) : 0;
             var end = Math.Min(text.Length, at + 60_000);
             return new { text = text[at..end], next = end < text.Length ? end : (int?)null };
+        }
+
+        if (type == "engineering.record")
+        {
+            // The run written down to be checked again without LlamaTree; shown in its folder, sent nowhere.
+            var run = coordinator.Run;
+            var record = EngineeringRecord.Build(run, reference => runs.Store.ReadArtifact(run.RunId, reference), DateTime.UtcNow);
+            try
+            {
+                var path = runs.Store.WriteRecord(run.RunId, record.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), EngineeringRecord.Text(record));
+                ShowInFolder(path);
+                return new { path };
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new ArgumentException("The record couldn't be written: " + ex.Message);
+            }
+        }
+
+        if (type == "engineering.land")
+        {
+            // What would land on the lead's branch as it is now: the result, or the result combined with it and checked.
+            var lead = coordinator.Run.LeadSessionId;
+            var folder = sessions.TryGetValue(lead, out var led) ? led.Info.Directory : coordinator.Run.RepoIdentity;
+            runs.Land(coordinator.Run.RunId, folder, new CheckRunner(runs.Store));
+            return null;
         }
 
         var words = (OptStr(msg, "text") ?? "").Trim();

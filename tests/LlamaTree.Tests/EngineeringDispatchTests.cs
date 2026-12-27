@@ -50,7 +50,7 @@ public class EngineeringDispatchTests
 
         public Fixture(IWorkspaces? workspaces = null, EngineeringLimits? limits = null, bool choose = false)
         {
-            Repo.Commit(("a.txt", "4\n"), ("b.txt", "4\n"),
+            Repo.Commit(("a.txt", "4\n"), ("b.txt", "4\n"), ("lib.py", "def total(a, b):\n    return a + b\n"),
                 ("rule.cmd", "@echo off\r\nset /p A=<a.txt\r\nset /p B=<b.txt\r\nset /a S=A+B\r\necho sum %S%\r\nif %S% GTR 10 exit /b 1\r\n"),
                 ("rule.sh", "S=$(( $(cat a.txt) + $(cat b.txt) ))\necho \"sum $S\"\n[ \"$S\" -le 10 ] || exit 1\n"));
             Base = Repo.Git("rev-parse", "HEAD").Trim();
@@ -159,6 +159,7 @@ public class EngineeringDispatchTests
 
         await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
         await f.UntilAsync(() => EngineeringScheduler.Status(f.Run) == RunStatus.Verified, "the run to be verified");
+        Assert.True(f.Attempt(f.Kind(TaskKind.Review)).FolderUnchanged);   // counted because its folder was as it was given
         // Over: nobody's session is left running.
         await f.UntilAsync(() => f.Sessions.Stopped.Distinct().Count() == 3, "every session to be stopped");
 
@@ -205,6 +206,71 @@ public class EngineeringDispatchTests
         await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
         await f.UntilAsync(() => f.Kind(TaskKind.Review).Status == WorkStatus.Accepted, "the review to be recorded");
         Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(f.Run));   // a clean review doesn't outvote it
+    }
+
+    [Fact]
+    public async Task The_checks_are_tried_on_the_starting_commit_while_the_work_is_under_way_and_said_not_to_notice_broken_code_when_they_dont()
+    {
+        await using var f = new Fixture();
+        // One task may change a source file. The run's check only adds up two text files: it can't notice that file broken.
+        Assert.True((await f.PlanAsync(("a", "a.txt"), ("lib", "lib.py"))).Ok);
+
+        await f.UntilAsync(() => f.Run.Preflight != null, "the checks to be tried on the starting commit");
+        var tried = Assert.Single(f.Run.Preflight!.Checks);
+        Assert.Equal((CheckOutcome.Passed, "lib.py", false), (tried.Outcome, tried.Broke, tried.Noticed));
+        var said = EngineeringBoard.Preflight(f.Run).ToList();
+        Assert.Contains(said, p => p.Tone == "success" && p.Text.Contains("pass on the commit the run started from"));
+        Assert.Contains(said, p => p.Tone == "danger" && p.Text.Contains("lib.py broken on purpose") && p.Text.Contains("still passed"));
+        Assert.Contains("Look at this.", EngineeringBoard.Panel(f.Run).ToJsonString());
+        // All of it in copies: the lead's folder and branch are as they were, and the work goes on meanwhile.
+        Assert.Equal((f.Base, ""), (f.Repo.Git("rev-parse", "HEAD").Trim(), f.Repo.Git("status", "--porcelain").Trim()));
+        await f.UntilAsync(() => f.Sessions.Started.Count == 2, "both writers' sessions");
+    }
+
+    [Fact]
+    public void A_pass_that_ran_fewer_tests_than_the_starting_commit_did_is_the_persons_to_settle()
+    {
+        var profile = new CheckProfile { Id = "tests", Name = "Tests", Version = 2 };
+        var run = new EngineeringRun { Checks = [profile], Preflight = new EngineeringPreflight { Checks = [new PreflightCheck { ProfileId = "tests", ProfileVersion = 2, Outcome = CheckOutcome.Passed, Tests = 30 }] } };
+        EngineeringEvidence Ran(int? tests, string outcome = CheckOutcome.Passed) => EngineeringDispatch.Counted(run, profile, new EngineeringEvidence { Outcome = outcome, Tests = tests, Note = "Passed." });
+
+        Assert.Equal(CheckOutcome.Passed, Ran(30).Outcome);
+        Assert.Equal(CheckOutcome.Passed, Ran(34).Outcome);
+        var fewer = Ran(29);
+        Assert.Equal(CheckOutcome.FewerTests, fewer.Outcome);
+        Assert.Contains("29 tests where 30 ran", fewer.Note);
+        Assert.Equal(CheckOutcome.Passed, Ran(null).Outcome);                         // nothing counted: nothing to compare
+        Assert.Equal(CheckOutcome.Failed, Ran(3, CheckOutcome.Failed).Outcome);       // a failure stays what it is
+        run.Preflight = null;
+        Assert.Equal(CheckOutcome.Passed, Ran(1).Outcome);                            // and with nothing known of the start, nothing is said
+    }
+
+    [Fact]
+    public async Task A_review_whose_reviewer_changed_what_it_was_reviewing_isnt_counted()
+    {
+        await using var f = new Fixture();
+        Assert.True((await f.PlanAsync(("a", "a.txt"), ("b", "b.txt"))).Ok);
+        await f.UntilAsync(() => f.Sessions.Started.Count == 2, "both writers' sessions");
+        File.WriteAllText(Path.Combine(f.Attempt(f.Task("a")).Worktree!, "a.txt"), "5\n");
+        File.WriteAllText(Path.Combine(f.Attempt(f.Task("b")).Worktree!, "b.txt"), "5\n");
+        await f.HandInAsync(f.Task("a"));
+        await f.HandInAsync(f.Task("b"));
+        await f.UntilAsync(() => f.Sessions.Started.Count == 3 && f.Kind(TaskKind.Verification).Status == WorkStatus.Accepted, "the checks to pass and the reviewer to start");
+
+        // The reviewer "fixes" something while it reads, and adds a file, whatever it was told and however it was started.
+        var folder = f.Sessions.Started.Last().Directory;
+        File.WriteAllText(Path.Combine(folder, "a.txt"), "6\n");
+        File.WriteAllText(Path.Combine(folder, "notes-from-review.txt"), "looked fine\n");
+        await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
+
+        await f.UntilAsync(() => f.Kind(TaskKind.Review).Status != WorkStatus.Submitted && f.Dispatch.Idle, "the review to be settled");
+        var review = f.Kind(TaskKind.Review);
+        Assert.Equal(WorkStatus.Failed, review.Status);
+        Assert.Contains("changed what it was reviewing", review.Note);
+        Assert.Contains("a.txt", review.Note);
+        Assert.Contains("notes-from-review.txt", review.Note);
+        Assert.NotEqual(RunStatus.Verified, EngineeringScheduler.Status(f.Run));   // a "clean" from it verifies nothing
+        Assert.Equal("retry", EngineeringBoard.Again(f.Run, review));              // and the person can have it reviewed again
     }
 
     [Fact]

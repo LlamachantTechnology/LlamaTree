@@ -158,6 +158,56 @@ internal static partial class CandidateBuilder
     private static bool Within(string path, IReadOnlyList<string> scopes) =>
         scopes.Any(s => path.Equals(s.TrimEnd('/'), StringComparison.OrdinalIgnoreCase) || path.StartsWith(s.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase));
 
+    // ---------------------------------------------------------------- a copy with one file broken
+
+    private static readonly HashSet<string> Source = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".cs", ".fs", ".vb", ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".go", ".rs", ".java", ".kt", ".scala", ".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".swift", ".rb", ".php", ".dart", ".ex", ".exs",
+    };
+
+    /// <summary>
+    /// A source file in <paramref name="commit"/> that the plan's tasks may change (<paramref name="scopes"/>; none:
+    /// anywhere) and that isn't itself a test, to break in a copy: the largest, as the likeliest to matter. Null when
+    /// there's none.
+    /// </summary>
+    public static async Task<string?> SourceToBreakAsync(string repo, string commit, IReadOnlyList<string> scopes)
+    {
+        var listed = await GitService.RunAsync(repo, ["ls-tree", "-r", "-l", "-z", "--full-tree", commit], maxOutputBytes: 16 << 20);
+        if (!listed.Ok || listed.Truncated) return null;
+        return listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Split('\t', 2)).Where(p => p.Length == 2 && p[0].StartsWith("100", StringComparison.Ordinal))
+            .Select(p => (Path: p[1], Size: long.TryParse(p[0].Split(' ', StringSplitOptions.RemoveEmptyEntries).LastOrDefault(), out var n) ? n : 0))
+            .Where(f => Source.Contains(Path.GetExtension(f.Path)) && !f.Path.Contains("test", StringComparison.OrdinalIgnoreCase) && !f.Path.Contains("spec", StringComparison.OrdinalIgnoreCase)
+                && (scopes.Count == 0 || Within(f.Path, scopes)))
+            .OrderByDescending(f => f.Size).ThenBy(f => f.Path, StringComparer.Ordinal).Select(f => f.Path).FirstOrDefault();
+    }
+
+    /// <summary>
+    /// A commit that is <paramref name="commit"/> with the file <paramref name="path"/> replaced by text no language
+    /// reads as code. Made in Git's object store with an index of its own: nobody's folder or index is touched, and no
+    /// ref points at it, so Git clears it away in time. Null when it couldn't be made.
+    /// </summary>
+    public static async Task<string?> BrokenAsync(string repo, string commit, string path)
+    {
+        var blob = await GitService.RunAsync(repo, ["hash-object", "-w", "--stdin"], stdin: "@@@ ((( LlamaTree broke this file on purpose, in a copy, to see whether the checks notice. ]]] !!!\n");
+        if (!blob.Ok || !IsSha(blob.Text.Trim())) return null;
+        var index = Path.Combine(Path.GetTempPath(), "lt-break-" + Guid.NewGuid().ToString("N"));
+        var env = new Dictionary<string, string?>(Identity) { ["GIT_INDEX_FILE"] = index };
+        try
+        {
+            if (!(await GitService.RunAsync(repo, ["read-tree", commit], environment: env)).Ok) return null;
+            if (!(await GitService.RunAsync(repo, ["update-index", "--cacheinfo", "100644," + blob.Text.Trim() + "," + path], environment: env)).Ok) return null;
+            var tree = await GitService.RunAsync(repo, ["write-tree"], environment: env);
+            if (!tree.Ok || !IsSha(tree.Text.Trim())) return null;
+            var made = await GitService.RunAsync(repo, ["commit-tree", "--no-gpg-sign", tree.Text.Trim(), "-p", commit, "-m", "LlamaTree engineering run: one file broken, to see whether the checks notice"], environment: Identity);
+            return made.Ok && IsSha(made.Text.Trim()) ? made.Text.Trim() : null;
+        }
+        finally
+        {
+            try { File.Delete(index); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
     // ---------------------------------------------------------------- one candidate from the pieces
 
     /// <summary>

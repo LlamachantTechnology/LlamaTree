@@ -131,7 +131,8 @@ internal static class EngineeringPrompts
 /// goes back as a command, saved together with the step's being done (<see cref="Finish"/>); nothing here changes the
 /// run directly. A step that fails fails its attempt with the reason, and the work is left where it is.
 /// </summary>
-internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IWorkerSessions sessions, IWorkspaces workspaces, ITeamChanges changes, CheckRunner checks)
+/// <param name="trouble">Told when the run's changes can't be saved though they keep being given again, in words for the person; and told null once one is saved.</param>
+internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IWorkerSessions sessions, IWorkspaces workspaces, ITeamChanges changes, CheckRunner checks, Action<string?>? trouble = null)
 {
     private readonly HashSet<string> taken = [];
     private readonly HashSet<string> told = [];   // "session/task": a free worker told once that a task is ready to take
@@ -153,6 +154,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     {
         Release(coordinator.Run);
         StopUnwanted(coordinator.Run);
+        Preflight(coordinator.Run);
         Offer(coordinator.Run);
         List<EngineeringOperation> todo;
         lock (gate)
@@ -197,6 +199,52 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         lock (gate)
             foreach (var (attemptId, stop) in checking)
                 if (!Wanted(run, attemptId)) stop.Cancel();
+    }
+
+    private CancellationTokenSource? preflight;
+
+    /// <summary>
+    /// Once a run has its plan, its checks are tried on the commit it started from, beside the writers and not in their
+    /// way: so that checks that can't be run here, that already fail, or that don't notice broken code are known while
+    /// the work is under way and not after it. Once for a run; stopped with the run.
+    /// </summary>
+    private void Preflight(EngineeringRun run)
+    {
+        lock (gate)
+        {
+            if (run.Phase == RunPhase.Cancelled) { preflight?.Cancel(); return; }
+            if (preflight != null || run.Preflight != null || run.Checks.Count == 0 || RunStatus.Over(EngineeringScheduler.Status(run))
+                || !run.Tasks.Any(t => t.Kind == TaskKind.Implementation)) return;
+            preflight = new CancellationTokenSource();
+            running++;   // under way like any step, so a run isn't taken to be at rest in the middle of it
+        }
+        var stop = preflight.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var scopes = run.Tasks.Where(t => t.Kind == TaskKind.Implementation).SelectMany(t => t.WriteScopes).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                var result = new EngineeringPreflight { PlanRevision = run.PlanRevision, At = DateTime.UtcNow };
+                foreach (var profile in run.Checks)
+                {
+                    var plain = await checks.RunAsync(run.RepoIdentity, run, profile, run.BaseCommit, ct: stop);
+                    var one = new PreflightCheck { ProfileId = profile.Id, ProfileVersion = profile.Version, Outcome = plain.Outcome, Note = plain.Note, Tests = plain.Tests, LogRef = plain.LogRef };
+                    result.Checks.Add(one);
+                    // Only checks that pass can be seen to stop passing.
+                    if (plain.Outcome != CheckOutcome.Passed || await CandidateBuilder.SourceToBreakAsync(run.RepoIdentity, run.BaseCommit, scopes) is not { } file
+                        || await CandidateBuilder.BrokenAsync(run.RepoIdentity, run.BaseCommit, file) is not { } broken) continue;
+                    var with = await checks.RunAsync(run.RepoIdentity, run, profile, broken, ct: stop);
+                    (one.Broke, one.BrokenLogRef) = (file, with.LogRef);
+                    one.Noticed = with.Outcome switch { CheckOutcome.Passed => false, CheckOutcome.Failed => true, _ => null };
+                }
+                await coordinator.SendAsync(new RecordPreflight(result));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { /* nothing rests on it: the run's own checks still decide */ }
+            finally
+            {
+                lock (gate) running--;
+            }
+        }, CancellationToken.None);
     }
 
     private static bool Wanted(EngineeringRun run, string attemptId) =>
@@ -290,11 +338,26 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     /// saved, when the run refuses it, or when the run is closed (the step is then still noted, and carried out afresh
     /// when LlamaTree next starts).
     /// </summary>
+    /// <summary>How many times a save fails in a row before the person is told.</summary>
+    internal const int TellAfter = 2;
+
     private async Task FinishAsync(EngineeringOperation op, EngineeringCommand? outcome)
     {
         var finish = new Finish(op.OperationId, outcome);
-        for (var again = 0; (await Send(finish)).Code == "not_saved"; again++)
+        var told = false;
+        for (var again = 0; ; again++)
+        {
+            var answer = await Send(finish);
+            if (answer.Code != "not_saved") break;
+            // A moment's trouble isn't worth a word; trouble that lasts is, since nothing else will say why the run stands still.
+            if (again >= TellAfter && trouble != null)
+            {
+                told = true;
+                trouble("LlamaTree can't save this run, so it can't go on: " + answer.Message + " It keeps trying; nothing is lost while LlamaTree stays open.");
+            }
             await Task.Delay(SaveAgainAfter[Math.Min(again, SaveAgainAfter.Count - 1)]);
+        }
+        if (told) trouble!(null);
     }
 
     private async Task LaunchAsync(EngineeringRun run, EngineeringOperation op, EngineeringTask task, EngineeringAttempt attempt)
@@ -395,7 +458,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             return new Fail(attempt.AttemptId, why);
         }
         if (task.Kind == TaskKind.Review || !run.Limits.KeepSessions) End();
-        if (task.Kind == TaskKind.Review) return new Capture(attempt.AttemptId, null);
+        if (task.Kind == TaskKind.Review) return await ReviewedAsync(run, attempt);
         if (attempt.Worktree == null || attempt.StartCommit == null) return Refuse("LlamaTree has no record of the folder this was worked on in.");
         // A first go at this step may have got as far as keeping the folder (LlamaTree closed, or its record couldn't
         // be saved): that's the folder as it was handed in, and what's recorded.
@@ -410,6 +473,28 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         if (await CandidateBuilder.CheckOutputAsync(run.RepoIdentity, attempt.StartCommit, output, task.WriteScopes) is { } refused)
             return Refuse(refused + $" The work is kept in {attempt.Worktree}.");
         return new Capture(attempt.AttemptId, output);
+    }
+
+    /// <summary>
+    /// A review counts only if the folder it was made in is still exactly what it was given to review. That holds for
+    /// any agent, with or without a way of starting it so it can't write: its session is stopped by now, and its folder
+    /// is compared with the commit it started at. One that changed anything is refused, with what it changed kept to
+    /// look at; files Git is told to ignore (what a build leaves) don't count.
+    /// </summary>
+    private async Task<EngineeringCommand> ReviewedAsync(EngineeringRun run, EngineeringAttempt attempt)
+    {
+        if (attempt.Worktree == null || attempt.StartCommit == null) return new Capture(attempt.AttemptId, null);   // it was given no folder of its own
+        if (await changes.SnapshotAsync(attempt.Worktree) is not { } now)
+            return new Fail(attempt.AttemptId, $"LlamaTree couldn't confirm the reviewer left {attempt.Worktree} as it was given, so its review isn't counted. Give it out again.");
+        var trees = await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "-q", now + "^{tree}", attempt.StartCommit + "^{tree}"]);
+        if (trees.Ok && trees.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is [var a, var b] && a == b)
+            return new Capture(attempt.AttemptId, null, Unchanged: true);
+        await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, now);   // kept to look at; the folder stays too
+        var files = await GitService.RunAsync(run.RepoIdentity, ["diff", "--name-only", "-z", attempt.StartCommit, now], maxOutputBytes: 1 << 20);
+        var names = files.Ok ? files.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries) : [];
+        return new Fail(attempt.AttemptId, "The reviewer changed what it was reviewing"
+            + (names.Length > 0 ? $" ({string.Join(", ", names.Take(5))}{(names.Length > 5 ? $", and {names.Length - 5} more" : "")})" : "")
+            + $", so its review isn't counted: what it read may not be the candidate. Its folder is kept in {attempt.Worktree}. Give the review out again.");
     }
 
     private async Task<EngineeringCommand?> IntegrateAsync(EngineeringRun run, EngineeringAttempt attempt)
@@ -433,7 +518,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             if (!Wanted(coordinator.Run, attempt.AttemptId)) return null;   // over between being noted and being carried out
             var evidence = new List<EngineeringEvidence>();
             foreach (var profile in run.Checks)
-                evidence.Add(await checks.RunAsync(run.RepoIdentity, run, profile, attempt.InputCommits[0], run.BaseCommit, stop.Token));
+                evidence.Add(Counted(coordinator.Run, profile, await checks.RunAsync(run.RepoIdentity, run, profile, attempt.InputCommits[0], run.BaseCommit, stop.Token)));
             return new RecordChecks(attempt.AttemptId, evidence);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -444,6 +529,19 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         {
             lock (gate) checking.Remove(attempt.AttemptId);
         }
+    }
+
+    /// <summary>
+    /// A pass that ran fewer tests than the same checks ran on the commit the run started from isn't taken as one:
+    /// deleting or skipping the tests that fail is the cheapest way to make them pass. The person decides.
+    /// </summary>
+    internal static EngineeringEvidence Counted(EngineeringRun run, CheckProfile profile, EngineeringEvidence evidence)
+    {
+        if (evidence.Outcome == CheckOutcome.Passed && evidence.Tests is { } now
+            && run.Preflight?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id && p.ProfileVersion == profile.Version) is { Outcome: CheckOutcome.Passed, Tests: { } before } && now < before)
+            (evidence.Outcome, evidence.Note) = (CheckOutcome.FewerTests,
+                $"The checks ended well, having run {now} test{(now == 1 ? "" : "s")} where {before} ran on the commit the run started from. If tests were meant to go, accept it as it is with the reason; else have it mended.");
+        return evidence;
     }
 
     private static string Why(Candidate c, string what) => c.Status == CombineStatus.Conflict

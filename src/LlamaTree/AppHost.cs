@@ -1952,7 +1952,7 @@ internal sealed partial class AppHost
             case "team.stop":
                 StopWorkflow(Str(msg, "id"));
                 return null;
-            case "engineering.start" or "engineering.decide" or "engineering.read" or "engineering.cleanup":
+            case "engineering.start" or "engineering.decide" or "engineering.read" or "engineering.cleanup" or "engineering.land" or "engineering.record":
                 return await EngineeringRequestAsync(type, msg);
             case "agents.installed":
                 // The agents a session here could start (their program is on the sessions' PATH), for the welcome screen.

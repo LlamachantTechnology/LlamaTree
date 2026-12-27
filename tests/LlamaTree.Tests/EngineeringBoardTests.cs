@@ -22,6 +22,14 @@ public class EngineeringBoardTests
         Assert.Equal("dotnet test \"my tests/All Tests.csproj\" --filter Name~Fast", EngineeringBoard.Line(step));
         Assert.Equal(["", "x"], EngineeringBoard.Step("tool \"\" x", 1).Arguments);   // an empty argument stays one
 
+        // A test runner LlamaTree can read is held to having run tests; anything else passes by its exit code.
+        Assert.All(new[] { "dotnet test", "dotnet.exe test My.sln -c Release", "pytest -q", "python -m pytest tests", "cargo test", "npx vitest run" }, l => Assert.True(EngineeringBoard.Step(l, 1).Tests, l));
+        Assert.All(new[] { "dotnet build", "python setup.py", "npm test", "make test" }, l => Assert.False(EngineeringBoard.Step(l, 1).Tests, l));
+        var count = new System.Text.RegularExpressions.Regex(EngineeringBoard.Step("dotnet test", 1).CountPattern!);
+        Assert.Equal("30", count.Match("Passed!  - Failed:     0, Passed:    30, Skipped:     2, Total:    32, Duration: 1 s").Groups[1].Value);
+        Assert.Equal("12", count.Match("Test summary: total: 12, failed: 0, succeeded: 12, skipped: 0, duration: 1.2s").Groups[1].Value);
+        Assert.DoesNotMatch(count, "No test is available in C:\\x\\Tests.dll. Make sure that test discoverer & executors are registered.");
+
         foreach (var line in new[] { "npm test && npm run lint", "dotnet test | tee out.txt", "make > log", "a ; b" })
             Assert.Contains("only a shell understands", Assert.Throws<ArgumentException>(() => EngineeringBoard.Step(line, 1)).Message);
         Assert.Contains("isn't closed", Assert.Throws<ArgumentException>(() => EngineeringBoard.Step("dotnet \"test", 1)).Message);

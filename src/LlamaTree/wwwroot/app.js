@@ -6116,6 +6116,7 @@ function showRunDialog(s) {
     };
     fill(body,
       h('div', { class: 'run-status' }, badge(run.place[0].toUpperCase() + run.place.slice(1), run.needsYou ? 'warning' : run.status === 'verified' ? 'success' : 'info'), h('span', { class: 'run-goal' }, run.goal)),
+      run.trouble && h('div', { class: 'run-result accepted' }, run.trouble),
       run.questions.length > 0 && [
         h('div', { class: 'run-section' }, 'Asked of you'),
         ...run.questions.map((q) => h('div', { class: 'run-task' },
@@ -6126,6 +6127,12 @@ function showRunDialog(s) {
       ],
       h('div', { class: 'run-section' }, run.tasks.length ? 'Tasks' : 'No plan yet'),
       run.tasks.length ? run.tasks.map(taskRow) : h('div', { class: 'help' }, `“${s.name}” has been asked for the plan. Its tasks appear here once it gives one.`),
+      run.preflight.length > 0 && [
+        h('div', { class: 'run-section' }, 'The checks, tried before the work came in'),
+        ...run.preflight.map((p) => h('div', { class: 'run-task' },
+          h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, p.checks), h('span', { class: 'run-title' }, p.text), badge(p.tone === 'danger' ? 'Look at this' : 'As it should be', p.tone)),
+          p.output && h('div', { class: 'inline run-actions' }, h('button', { class: 'btn', onclick: () => showOutput({ checks: p.checks, note: p.text, outcome: '', output: p.output }, false) }, 'Show what they printed')))),
+      ],
       run.evidence.length > 0 && [
         h('div', { class: 'run-section' }, 'What the checks came to'),
         ...run.evidence.map((e) => h('div', { class: 'run-task' },
@@ -6139,7 +6146,18 @@ function showRunDialog(s) {
         'The result is commit ', h('code', {}, run.candidate.slice(0, 12)), ', kept in this repository and on no branch of yours. To take it, on the branch the run started from: ',
         h('code', {}, run.take.command),
         h('div', { class: 'help' }, 'If Git refuses, the branch has moved since the run began, and what a merge would make was never checked.',
-          run.take.tree && [' Afterwards ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' prints ', h('code', {}, run.take.tree), ', the files the checks ran on.'])),
+          run.take.tree && [' Afterwards ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' prints ', h('code', {}, run.take.tree), ', the files the checks ran on.']),
+        run.take.landing && h('div', { class: 'run-landing' },
+          h('div', {}, badge(run.take.landing.outcome === 'passed' || run.take.landing.outcome === 'asItIs' ? 'Checked for your branch' : run.take.landing.outcome === 'taken' ? 'Already there' : 'Not offered',
+            run.take.landing.outcome === 'passed' || run.take.landing.outcome === 'asItIs' ? 'success' : run.take.landing.outcome === 'taken' ? 'info' : 'danger'),
+            ' ', run.take.landing.note, ' ', h('span', { class: 'help' }, liveTime(run.take.landing.at))),
+          run.take.landing.outcome === 'passed' && h('div', {}, 'To take that: ', h('code', {}, run.take.landing.command))),
+        h('div', { class: 'inline run-actions' },
+          h('button', { class: 'btn', disabled: !!run.landing, title: 'Looks at your branch as it is now. If it has moved since the run began, the result is combined with it in Git’s own store, the run’s checks are run on exactly that, and you are offered it only if they pass. Nothing in your folder is touched.',
+            onclick: () => request('engineering.land', { run: run.runId }).catch((e) => toast(e.message, true)) }, run.landing ? 'Checking it against your branch…' : 'Check it against my branch as it is now'))),
+      run.over && h('div', { class: 'inline run-actions' },
+        h('button', { class: 'btn', title: 'Writes what this run was asked, what it came to, the exact files its checks ran on, each command and each result, who reviewed, and what you accepted and why: as record.md and record.json, on this computer. With it and the repository, anyone can check a branch against the run without LlamaTree. Nothing is sent anywhere.',
+          onclick: () => request('engineering.record', { run: run.runId }).then((r) => toast('The record is in ' + r.path)).catch((e) => toast(e.message, true)) }, 'Write this run’s record…')),
       h('div', { class: 'help' }, `Checks: ${run.checks.join(' · ') || 'none'}. Takes part: ${run.roles.map((r) => `${r.title} (${r.command}${r.max > 1 ? ` ×${r.max}` : ''})`).join(', ')}.`),
       run.summary && h('div', { class: 'help', title: 'For comparing one run with another, or with one agent doing the same task alone from the same commit with the same checks. What the agents used (tokens, cost) isn’t known to LlamaTree.' }, runNumbers(run)));
     fill(foot,

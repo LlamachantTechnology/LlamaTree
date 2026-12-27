@@ -135,6 +135,25 @@ public class EngineeringStrandedRunTests
         Assert.Equal((0, RunStatus.NeedsDecision), (run.FixRound, EngineeringScheduler.Status(run)));
     }
 
+    [Fact]
+    public void A_run_kept_with_a_task_waiting_on_nothing_is_given_a_way_on_when_LlamaTree_reopens()
+    {
+        // As an earlier build could leave it: the checks marked as carried out, with their result never kept.
+        var (s, run) = AtCandidate();
+        var checks = Kind(run, TaskKind.Verification);
+        foreach (var op in run.Operations.Where(o => o.AttemptId == checks.CurrentAttemptId)) op.State = EngineeringOperation.Done;
+
+        Ok(s.Apply(run, new Restarted(), T0));
+
+        Assert.Equal(WorkStatus.Failed, checks.Status);
+        Assert.Contains("couldn't record", checks.Note);
+        Assert.Equal("retry", EngineeringBoard.Again(run, checks));   // the person can have them run again
+        // And what was properly under way, with its step still noted, is left to be carried out.
+        var (s2, run2) = AtCandidate();
+        Ok(s2.Apply(run2, new Restarted(), T0));
+        Assert.Equal(AttemptStatus.Running, Now(run2, Kind(run2, TaskKind.Verification)).Status);
+    }
+
     // ---------------------------------------------------------------- what the person is given to take
 
     [Fact]
@@ -160,6 +179,37 @@ public class EngineeringStrandedRunTests
     }
 
     [Fact]
+    public void A_runs_record_says_what_was_checked_and_a_tree_can_be_held_against_it()
+    {
+        var (s, run) = AtCandidate();
+        var go = Now(run, Kind(run, TaskKind.Verification));
+        var passed = Evidence(run, go);
+        passed.LogRef = "log1";
+        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [passed]), T0));
+        Review(s, run, "clean");
+        Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l1", Tip = "tip", Commit = "landed", Tree = "tree-landed", Outcome = LandingOutcome.Passed, Note = "Passes.", At = T0 }, []), T0));
+        Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l2", Tip = "tip2", Commit = "landed2", Tree = "tree-bad", Outcome = LandingOutcome.NotPassed, Note = "Fails.", At = T0 }, []), T0));
+
+        var record = EngineeringRecord.Build(run, reference => reference == "log1" ? "sum 10\n" : null, T0);
+        Assert.Equal((true, "candidate", "tree-of-candidate", "base"),
+            (record["verified"]!.GetValue<bool>(), record["result"]!["commit"]!.GetValue<string>(), record["result"]!["tree"]!.GetValue<string>(), record["startedFrom"]!.GetValue<string>()));
+        Assert.StartsWith("sha256:", record["goes"]![0]!["output"]!.GetValue<string>());
+        Assert.Equal("clean", record["reviews"]![0]!["verdict"]!.GetValue<string>());
+
+        // Read back as someone else would have it: only trees it says were checked and passed are held.
+        var read = System.Text.Json.Nodes.JsonNode.Parse(record.ToJsonString())!;
+        Assert.Null(EngineeringRecord.Holds(read, "tree-of-candidate"));
+        Assert.Null(EngineeringRecord.Holds(read, "tree-landed"));
+        Assert.NotNull(EngineeringRecord.Holds(read, "tree-bad"));
+        Assert.NotNull(EngineeringRecord.Holds(read, "some-other-tree"));
+
+        var text = EngineeringRecord.Text(record);
+        Assert.Contains("git merge --ff-only candidate", text);
+        Assert.Contains("git rev-parse <branch>^{tree}", text);
+        Assert.Contains("tree-of-candidate", text);
+    }
+
+    [Fact]
     public void A_result_accepted_as_it_is_can_be_taken_too_and_isnt_called_verified()
     {
         var (s, run) = AtCandidate();
@@ -178,6 +228,10 @@ public class EngineeringStrandedRunTests
         Assert.Contains("Known flaky test.", panel);
         Assert.Contains("git merge --ff-only candidate", panel);
         Assert.Single(EngineeringBoard.Page(run)["take"]!["accepted"]!.AsArray());
+        // Its record says so too, and its tree isn't held as verified.
+        var record = EngineeringRecord.Build(run, _ => null, T0);
+        Assert.False(record["verified"]!.GetValue<bool>());
+        Assert.Contains("accepted as it is and not verified", EngineeringRecord.Holds(record, record["result"]!["tree"]!.GetValue<string>()));
     }
 
     // ---------------------------------------------------------------- carried out: real Git, real checks, the agents played
@@ -211,11 +265,13 @@ public class EngineeringStrandedRunTests
         public EngineeringCoordinator Coordinator;
         public EngineeringDispatch Dispatch;
         private readonly EngineeringStore store;
-        private Func<EngineeringRun, bool>? failOnce, failFrom;
+        private Func<EngineeringRun, bool>? failOnce, failFrom, failWhile;
         private volatile bool failing;
         private int failed;
 
         /// <param name="check">The run's one check, when it isn't to be the rule that a + b stays at 10 or less.</param>
+        public readonly ConcurrentQueue<string?> Told = new();
+
         public Fixture(CheckStep? check = null)
         {
             Repo.Commit(("a.txt", "4\n"), ("b.txt", "4\n"),
@@ -236,12 +292,13 @@ public class EngineeringStrandedRunTests
             store.Save(run);
             Coordinator = new EngineeringCoordinator(run, new EngineeringScheduler(), save: next =>
             {
+                if (Volatile.Read(ref failWhile)?.Invoke(next) == true) { Interlocked.Increment(ref failed); throw new IOException("There is not enough space on the disk."); }
                 if (failing || Volatile.Read(ref failFrom)?.Invoke(next) == true) failing = true;
                 else if (!(Volatile.Read(ref failOnce) is { } so && so(next) && Interlocked.CompareExchange(ref failOnce, null, so) == so)) return store.SaveAsync(next);
                 Interlocked.Increment(ref failed);
                 throw new IOException("The process cannot access the file because it is being used by another process.");
             });
-            Dispatch = new EngineeringDispatch(Coordinator, Sessions, new GitWorkspaces(), new TeamSnapshots(), new CheckRunner(store));
+            Dispatch = new EngineeringDispatch(Coordinator, Sessions, new GitWorkspaces(), new TeamSnapshots(), new CheckRunner(store), Told.Enqueue);
             Dispatch.Attach();
         }
 
@@ -270,6 +327,9 @@ public class EngineeringStrandedRunTests
 
         /// <summary>From the first save of a run that <paramref name="so"/> is true of, no save works, until LlamaTree is reopened.</summary>
         public void FailSavesFrom(Func<EngineeringRun, bool> so) => Volatile.Write(ref failFrom, so);
+
+        /// <summary>Every save of a run that <paramref name="so"/> is true of fails, for as long as it is.</summary>
+        public void FailSavesWhile(Func<EngineeringRun, bool> so) => Volatile.Write(ref failWhile, so);
 
         public int SavesFailed => Volatile.Read(ref failed);
 
@@ -374,6 +434,23 @@ public class EngineeringStrandedRunTests
 
         Assert.Equal(1, f.SavesFailed);
         Assert.True(f.Stranded() == null, Left(f));
+    }
+
+    [Fact]
+    public async Task The_person_is_told_while_a_run_cant_be_saved_and_told_no_more_once_it_can()
+    {
+        await using var f = new Fixture();
+        var failing = true;
+        f.FailSavesWhile(run => Volatile.Read(ref failing) && run.Tasks.Any(t => t.Key == "a" && t.Status == WorkStatus.Accepted));
+        await f.WritersStartAsync();
+        await f.HandInAsync("a");
+
+        await f.UntilAsync(() => f.Told.Any(t => t != null), "the person to be told the run can't be saved");
+        Assert.Contains("can't save this run", f.Told.First(t => t != null));
+        Assert.Equal(WorkStatus.Submitted, f.Task("a").Status);   // nothing was lost, and nothing pretended
+
+        Volatile.Write(ref failing, false);   // the disk is writable again
+        await f.UntilAsync(() => f.Task("a").Status == WorkStatus.Accepted && f.Told.Last() == null, "the piece to be recorded and the notice withdrawn");
     }
 
     [Fact]

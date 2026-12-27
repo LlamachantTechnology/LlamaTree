@@ -46,6 +46,29 @@ internal static class EngineeringBoard
         return (commit, tree, [.. run.Tasks.Where(t => t.Exception != null).Select(t => $"{t.Title}: {t.Exception}")]);
     }
 
+    /// <summary>
+    /// What trying the checks on the starting commit showed, a line for each thing worth knowing, in words for the
+    /// person: tone "danger" for what means a pass can't be had or can't be believed, "success" otherwise.
+    /// </summary>
+    public static IEnumerable<(string Checks, string Text, string Tone, string? LogRef)> Preflight(EngineeringRun run)
+    {
+        foreach (var p in run.Preflight?.Checks ?? [])
+        {
+            var name = run.Checks.FirstOrDefault(c => c.Id == p.ProfileId)?.Name ?? p.ProfileId;
+            if (p.Outcome != CheckOutcome.Passed)
+            {
+                yield return (name, (p.Outcome == CheckOutcome.Failed ? "The checks already fail on the commit the run started from, before any of its work: " : "The checks couldn't be run on the commit the run started from: ")
+                    + p.Note + " The run can't end verified unless that changes.", "danger", p.LogRef);
+                continue;
+            }
+            yield return (name, $"The checks pass on the commit the run started from{(p.Tests is { } n ? $", running {n} test{(n == 1 ? "" : "s")}" : "")}.", "success", p.LogRef);
+            if (p.Broke != null && p.Noticed == false)
+                yield return (name, $"With {p.Broke} broken on purpose in a copy, the checks still passed. Either they don't cover that file, or they don't read the copy LlamaTree gives them and test some other folder. A pass from them says less than it seems to.", "danger", p.BrokenLogRef);
+            else if (p.Broke != null && p.Noticed == true)
+                yield return (name, $"With {p.Broke} broken on purpose in a copy, the checks failed, as they should: they read what they're given.", "success", p.BrokenLogRef);
+        }
+    }
+
     /// <summary>The one command that takes a result: it moves the branch to the candidate itself or does nothing, and never makes a combination nobody checked.</summary>
     public static string Take(string commit) => "git merge --ff-only " + commit;
 
@@ -102,10 +125,16 @@ internal static class EngineeringBoard
                 ["checks"] = run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, ["outcome"] = e.Outcome, ["note"] = e.Note, ["tests"] = e.Tests,
                 ["candidate"] = e.CandidateCommit, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"),
             })]),
+            ["preflight"] = new JsonArray([.. Preflight(run).Select(p => (JsonNode)new JsonObject { ["text"] = p.Text, ["tone"] = p.Tone, ["checks"] = p.Checks, ["output"] = p.LogRef })]),
             ["candidate"] = run.CandidateTask()?.OutputCommit,
             ["take"] = Result(run) is { } result ? new JsonObject
             {
                 ["command"] = Take(result.Commit), ["tree"] = result.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
+                ["landing"] = run.Landings.LastOrDefault() is { } landing ? new JsonObject
+                {
+                    ["outcome"] = landing.Outcome, ["note"] = landing.Note, ["tip"] = landing.Tip, ["branch"] = landing.Branch, ["tree"] = landing.Tree,
+                    ["command"] = landing.Takeable ? Take(landing.Commit!) : null, ["at"] = landing.At.ToString("o"),
+                } : null,
             } : null,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
             ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds,
@@ -153,6 +182,8 @@ internal static class EngineeringBoard
         var details = new StringBuilder("**The goal**\n\n" + Clip(run.Goal, 3000));
         details.Append("\n\n**Who takes part**\n\n" + string.Join("\n", run.Roles.Select(r => $"- {r.Title} ({r.Command}){(r.Max > 1 ? $", up to {r.Max} at once" : "")}: {(r.Reviews ? "reviews, changes no files" : "writes, in a worktree of its own")}")));
         details.Append("\n\n**The checks LlamaTree runs**\n\n" + (run.Checks.Sum(c => c.Steps.Count) == 0 ? "None." : string.Join("\n", run.Checks.SelectMany(c => c.Steps).Select(s => $"- `{Line(s)}`"))));
+        if (run.Preflight != null)
+            details.Append("\n\n**The checks, tried before the work came in**\n\n" + string.Join("\n", Preflight(run).Select(p => $"- {(p.Tone == "danger" ? "**Look at this.** " : "")}{Clip(p.Text, 600)}")));
         foreach (var q in run.Questions.Where(q => q.Status == EngineeringQuestion.Open))
             details.Append($"\n\n**Asked of you** ({run.TaskOf(run.Attempt(q.AttemptId)?.TaskId)?.Title})\n\n{Clip(q.Text, 2000)}");
         if (Result(run) is { } result)
@@ -160,7 +191,9 @@ internal static class EngineeringBoard
                 + (result.Accepted.Count == 0 ? "Verified." : "Not verified: accepted as it is.\n\n" + string.Join("\n", result.Accepted.Select(a => "- " + Clip(a, 400))) + "\n\n")
                 + $" Commit `{result.Commit}`, kept in this repository and on no branch of yours. To take it, on the branch the run started from: `{Take(result.Commit)}`."
                 + " If Git refuses, the branch has moved since the run began, and what a merge would make was never checked."
-                + (result.Tree != null ? $" Afterwards `git rev-parse HEAD^{{tree}}` prints `{result.Tree}`, the files the checks ran on." : ""));
+                + (result.Tree != null ? $" Afterwards `git rev-parse HEAD^{{tree}}` prints `{result.Tree}`, the files the checks ran on." : "")
+                + (run.Landings.LastOrDefault() is { } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
+                    + (landing is { Takeable: true, Outcome: LandingOutcome.Passed } ? $" To take that: `{Take(landing.Commit!)}`." : "") : ""));
 
         var first = new JsonObject
         {
@@ -247,7 +280,7 @@ internal static class EngineeringBoard
         if (parts.FirstOrDefault(p => p is "&&" or "||" or "|" or ";" or ">" or ">>" or "<" or "&" or "2>&1") is { } shell)
             throw new ArgumentException($"The check \"{line.Trim()}\" uses \"{shell}\", which only a shell understands. Each line is one command, run as written: put each command on a line of its own.");
         if (line.Any(c => char.IsControl(c) && c != '\t')) throw new ArgumentException("A check's command has a character that can't be typed.");
-        return new CheckStep { Executable = parts[0], Arguments = parts[1..], TimeoutSeconds = timeoutSeconds };
+        return new CheckStep { Executable = parts[0], Arguments = parts[1..], TimeoutSeconds = timeoutSeconds }.Recognised();
     }
 
     /// <summary>

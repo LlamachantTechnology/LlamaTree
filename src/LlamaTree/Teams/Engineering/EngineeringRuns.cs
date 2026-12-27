@@ -43,6 +43,57 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
 
     public EngineeringStore Store { get; } = new(dataFolder);
 
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> landing = new(StringComparer.Ordinal);
+
+    /// <summary>Whether what would land on the person's branch is being prepared for this run now.</summary>
+    public bool Landing(string runId) => landing.ContainsKey(runId);
+
+    /// <summary>
+    /// Prepares what would land if the run's result were taken onto the branch checked out in <paramref name="folder"/>
+    /// (see <see cref="EngineeringLandings"/>), in the background: its checks can take as long as the run's own. One at
+    /// a time for a run. Throws <see cref="ArgumentException"/> in words for the person when it can't begin.
+    /// </summary>
+    public void Land(string runId, string folder, CheckRunner checks)
+    {
+        var coordinator = Of(runId) ?? throw new ArgumentException("That run isn't here any more.");
+        var run = coordinator.Run;
+        if (EngineeringBoard.Result(run) is not { } result) throw new ArgumentException("This run has no result to take yet.");
+        var stop = new CancellationTokenSource();
+        if (!landing.TryAdd(runId, stop)) throw new ArgumentException("That is already being prepared.");
+        Changed?.Invoke(run);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var (made, evidence) = await EngineeringLandings.PrepareAsync(run, result.Commit, folder, checks, newId(), DateTime.UtcNow, stop.Token);
+                await coordinator.SendAsync(new RecordLanding(made, evidence));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                await coordinator.SendAsync(new RecordLanding(new EngineeringLanding { Id = newId(), At = DateTime.UtcNow, Note = "It couldn't be prepared: " + ex.Message }, []));
+            }
+            finally
+            {
+                landing.TryRemove(runId, out _);
+                stop.Dispose();
+                Changed?.Invoke(coordinator.Run);
+            }
+        });
+    }
+
+    private readonly ConcurrentDictionary<string, string> trouble = new(StringComparer.Ordinal);
+
+    /// <summary>What is keeping a run from going on that isn't in the run itself (it can't be saved), in words for the person; null when nothing is.</summary>
+    public string? TroubleOf(string runId) => trouble.GetValueOrDefault(runId);
+
+    /// <summary>Notes, or with null clears, what is keeping a run from going on, and tells whoever shows it.</summary>
+    public void Troubled(string runId, string? what)
+    {
+        if (what == null ? !trouble.TryRemove(runId, out _) : trouble.TryGetValue(runId, out var was) && was == what) return;
+        if (what != null) trouble[runId] = what;
+        if (Of(runId) is { } c) Changed?.Invoke(c.Run);
+    }
+
     /// <summary>Whether the preview is on for this profile. Off, no run is started; those there already can still be read and stopped.</summary>
     public bool Enabled => EngineeringFeature.Enabled(dataFolder);
 

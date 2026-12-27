@@ -31,6 +31,10 @@ public class EngineeringCheckTests
                 // The rule, and one line a test runner would print.
                 ("rule.cmd", "@echo off\r\nset /p A=<a.txt\r\nset /p B=<b.txt\r\nset /a S=A+B\r\necho sum %S%\r\nif %S% GTR 10 exit /b 1\r\necho Passed: 3 tests\r\n"),
                 ("rule.sh", "S=$(( $(cat a.txt) + $(cat b.txt) ))\necho \"sum $S\"\n[ \"$S\" -le 10 ] || exit 1\necho \"Passed: 3 tests\"\n"),
+                // What a test runner prints for its failures, from a file a commit can change; it always fails.
+                ("named.cmd", "@echo off\r\ntype failures.txt\r\nexit /b 1\r\n"),
+                ("named.sh", "cat failures.txt\nexit 1\n"),
+                ("failures.txt", "  Failed Old.Test [12 ms]\nsrc/A.cs(10,5): error CS0103: The name 'x' does not exist\n"),
                 ("quiet.cmd", "@echo off\r\necho nothing to see\r\n"),
                 ("quiet.sh", "echo nothing to see\n"),
                 ("slow.cmd", "@echo off\r\necho starting\r\nping -n 60 127.0.0.1 >nul\r\n"),
@@ -121,6 +125,74 @@ public class EngineeringCheckTests
     }
 
     [Fact]
+    public async Task The_same_step_failing_before_and_now_is_told_apart_by_what_it_names_as_failing()
+    {
+        using var f = new Fixture();
+        var profile = Fixture.Profile(Fixture.Script("named"));
+
+        // The old failures, timed differently and a few lines further down the file: nothing new.
+        var moved = f.Branch("moved", "failures.txt", "  Failed Old.Test [340 ms]\nsrc/A.cs(14,5): error CS0103: The name 'x' does not exist\n");
+        var same = await f.Runner.RunAsync(f.Repo.Root, f.Run, profile, moved, f.Base);
+        Assert.Equal(CheckOutcome.ExistingFailure, same.Outcome);
+        Assert.Contains("2 failures", same.Note);
+
+        // One of the old ones and one the run made: a new failure, named, with the old one counted apart.
+        var broke = f.Branch("broke", "failures.txt", "  Failed Old.Test [12 ms]\n  Failed New.Test [3 ms]\n");
+        var fresh = await f.Runner.RunAsync(f.Repo.Root, f.Run, profile, broke, f.Base);
+        Assert.Equal(CheckOutcome.Failed, fresh.Outcome);
+        Assert.Contains("New in this run: test New.Test.", fresh.Note);
+        Assert.Contains("1 failure besides was there before", fresh.Note);
+        Assert.Contains("Told apart by what each names as failing", f.Log(fresh));
+
+        // It says something else and names nothing known: not concluded either way.
+        var vague = f.Branch("vague", "failures.txt", "something went wrong\n");
+        Assert.Equal(CheckOutcome.UnclassifiedFailure, (await f.Runner.RunAsync(f.Repo.Root, f.Run, profile, vague, f.Base)).Outcome);
+
+        Assert.Equal(["a.c: error : expected ';'", "test tests/test_x.py::test_y", "test pkg::fails"],
+            CheckRunner.Failures("a.c:3:9: error: expected ';'\nFAILED tests/test_x.py::test_y - assert 1 == 2\ntest pkg::fails ... FAILED\ntest pkg::fine ... ok\n"));
+    }
+
+    [Fact]
+    public async Task What_is_offered_for_a_branch_that_moved_is_the_two_combined_and_only_if_that_passes()
+    {
+        using var f = new Fixture();
+        f.Run.RepoIdentity = f.Repo.Root;
+        f.Run.Checks = [Fixture.Profile(Fixture.Script("rule"))];
+        var candidate = f.Branch("result", "a.txt", "6\n");   // 6 + 4: within the rule
+        Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> Prepare(string id) =>
+            EngineeringLandings.PrepareAsync(f.Run, candidate, f.Repo.Root, f.Runner, id, DateTime.UtcNow);
+
+        // The branch is where the run began: the result itself lands, with nothing more to check.
+        var (still, none) = await Prepare("l1");
+        Assert.Equal((LandingOutcome.AsItIs, candidate, true), (still.Outcome, still.Commit, still.Takeable));
+        Assert.Empty(none);
+
+        // The branch moves in a way that agrees with the result: the two together are checked, and that is what's offered.
+        f.Repo.Commit(("notes.txt", "elsewhere\n"));
+        var (moved, checkedOnce) = await Prepare("l2");
+        Assert.Equal(LandingOutcome.Passed, moved.Outcome);
+        Assert.NotEqual(candidate, moved.Commit);
+        Assert.Equal((CheckOutcome.Passed, moved.Commit), (Assert.Single(checkedOnce).Outcome, checkedOnce[0].CandidateCommit));
+        Assert.Equal(moved.Tree, checkedOnce[0].TreeId);
+        // Taking it can only fast-forward, and what the branch then holds is the very tree the checks ran on.
+        f.Repo.Git("merge", "--ff-only", moved.Commit!);
+        Assert.Equal((moved.Commit, moved.Tree), (f.Head(), f.Repo.Git("rev-parse", "HEAD^{tree}").Trim()));
+        Assert.Equal(LandingOutcome.Taken, (await Prepare("l3")).Landing.Outcome);
+
+        // Another result, and a branch that moved so that each passes alone and the two together break the rule.
+        f.Repo.Commit(("a.txt", "3\n"));                         // 3 + 4
+        var second = f.Branch("second", "a.txt", "5\n");         // the result: 5 + 4
+        f.Repo.Commit(("b.txt", "6\n"));                         // the branch meanwhile: 3 + 6
+        var before = f.Head();
+        var (broken, why) = await EngineeringLandings.PrepareAsync(f.Run, second, f.Repo.Root, f.Runner, "l4", DateTime.UtcNow);
+        Assert.Equal((LandingOutcome.NotPassed, false), (broken.Outcome, broken.Takeable));
+        Assert.Equal(CheckOutcome.Failed, Assert.Single(why).Outcome);
+        Assert.Contains("Nothing is offered", broken.Note);
+        Assert.Equal(before, f.Head());   // and nobody's branch moved
+        Assert.Equal("", f.Repo.Git("status", "--porcelain").Trim());
+    }
+
+    [Fact]
     public async Task When_nothing_can_be_said_it_isnt_called_a_pass()
     {
         using var f = new Fixture();
@@ -141,6 +213,14 @@ public class EngineeringCheckTests
         var counted = Fixture.Profile(Fixture.Script("rule"));
         counted.RequireTests = true;
         Assert.Equal((CheckOutcome.Passed, 3), await f.Runner.RunAsync(f.Repo.Root, f.Run, counted, f.Base) is var ok ? (ok.Outcome, ok.Tests) : default);
+
+        // A step that is there to run tests must say so itself: thirty in an earlier step don't stand in for none in this one.
+        CheckStep Testing(string name) { var s = Fixture.Script(name); s.Tests = true; return s; }
+        Assert.Equal((CheckOutcome.Passed, 3), await f.Runner.RunAsync(f.Repo.Root, f.Run, Fixture.Profile(Testing("rule")), f.Base) is var ran ? (ran.Outcome, ran.Tests) : default);
+        var second = await f.Runner.RunAsync(f.Repo.Root, f.Run, Fixture.Profile(Testing("rule"), Testing("quiet")), f.Base);
+        Assert.Equal(CheckOutcome.Incomplete, second.Outcome);
+        Assert.Contains("quiet", second.Note);
+        Assert.Contains("nothing it printed says any test ran", second.Note);
 
         // No steps, and a commit that isn't there.
         Assert.Equal(CheckOutcome.Incomplete, (await f.Runner.RunAsync(f.Repo.Root, f.Run, Fixture.Profile(), f.Base)).Outcome);

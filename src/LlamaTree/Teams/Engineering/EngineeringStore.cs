@@ -110,6 +110,16 @@ internal sealed partial class EngineeringStore(string dataFolder)
         }
     }
 
+    /// <summary>Writes the run's record beside the run (record.json and record.md), replacing an earlier one, and gives the readable one's path.</summary>
+    public string WriteRecord(string runId, string json, string text)
+    {
+        MakeFolder(Folder(runId));
+        File.WriteAllText(Path.Combine(Folder(runId), "record.json"), json, new UTF8Encoding(false));
+        var readable = Path.Combine(Folder(runId), "record.md");
+        File.WriteAllText(readable, text, new UTF8Encoding(false));
+        return readable;
+    }
+
     // ---------------------------------------------------------------- artifacts
 
     /// <summary>

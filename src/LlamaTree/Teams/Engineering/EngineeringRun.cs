@@ -167,6 +167,8 @@ internal sealed class EngineeringAttempt
     public string? StartCommit { get; set; }
     /// <summary>For a review whose session was started so that it can't change files: how, in words. Null when it was only told not to.</summary>
     public string? Guard { get; set; }
+    /// <summary>For a review: whether its folder was compared with what it was given once it had handed in, and found the same.</summary>
+    public bool FolderUnchanged { get; set; }
     /// <summary>Known only to the worker it was given to: a result must carry it.</summary>
     public string HandoffId { get; set; } = "";
     public DateTime ReservedAt { get; set; }
@@ -217,6 +219,38 @@ internal static class CheckOutcome
     /// Not passing, and whether it's this run's doing isn't known.
     /// </summary>
     public const string UnclassifiedFailure = "unclassifiedFailure";
+    /// <summary>
+    /// The checks ended well, having run fewer tests than they ran on the commit the run started from: tests were
+    /// removed or are no longer found. That may be meant; it isn't taken as a pass without the person saying so.
+    /// </summary>
+    public const string FewerTests = "fewerTests";
+}
+
+/// <summary>
+/// What one set of checks came to before any work was handed in, on the commit the run started from: whether they pass
+/// there at all, how many tests they ran, and whether they notice a source file being broken.
+/// </summary>
+internal sealed class PreflightCheck
+{
+    public string ProfileId { get; set; } = "";
+    public int ProfileVersion { get; set; }
+    /// <summary>How the checks came out on the starting commit as it is (a <see cref="CheckOutcome"/>).</summary>
+    public string Outcome { get; set; } = CheckOutcome.Incomplete;
+    public string? Note { get; set; }
+    public int? Tests { get; set; }
+    public string? LogRef { get; set; }
+    /// <summary>The file that was broken in a copy to see whether the checks notice; null when none was tried.</summary>
+    public string? Broke { get; set; }
+    /// <summary>Whether the checks stopped passing with that file broken. Null when it wasn't tried, or couldn't be told.</summary>
+    public bool? Noticed { get; set; }
+    public string? BrokenLogRef { get; set; }
+}
+
+internal sealed class EngineeringPreflight
+{
+    public int PlanRevision { get; set; }
+    public DateTime At { get; set; }
+    public List<PreflightCheck> Checks { get; set; } = [];
 }
 
 /// <summary>One command of a check: the program and its arguments apart, never a line for a shell to read.</summary>
@@ -230,6 +264,35 @@ internal sealed class CheckStep
     /// up). Without one, its output isn't looked at for that.
     /// </summary>
     public string? CountPattern { get; set; }
+    /// <summary>
+    /// Whether this step is there to run tests. One that is must be seen, in its own output, to have run at least one:
+    /// a test command that finds no tests ends as if all was well, and a count from another step doesn't stand in for it.
+    /// </summary>
+    public bool Tests { get; set; }
+
+    /// <summary>
+    /// Marks the step as one that runs tests when its command is a test runner LlamaTree knows how to read
+    /// (<c>dotnet test</c>, pytest, <c>cargo test</c>, jest, vitest), with how its output says how many passed. Any
+    /// other command is left as it is: it passes by its exit code alone.
+    /// </summary>
+    public CheckStep Recognised()
+    {
+        var program = Path.GetFileNameWithoutExtension(Executable).ToLowerInvariant();
+        string? Arg(int i) => Arguments.Count > i ? Arguments[i].ToLowerInvariant() : null;
+        var pattern = program switch
+        {
+            // VSTest: "Passed!  - Failed: 0, Passed: 30, ..."; Microsoft.Testing.Platform: "... succeeded: 30, ...".
+            "dotnet" when Arg(0) is "test" or "vstest" => @"(?i)\b(?:passed|succeeded):\s*(\d+)",
+            "pytest" or "py.test" => @"\b(\d+) passed\b",
+            "python" or "python3" or "py" when Arg(0) == "-m" && Arg(1) == "pytest" => @"\b(\d+) passed\b",
+            "cargo" when Arg(0) is "test" or "nextest" => @"(?:test result: \w+\. |\b)(\d+) (?:tests run: \d+ )?passed\b",
+            "jest" or "vitest" => @"(?m)^\s*Tests:?\s+.*?(\d+) passed",
+            "npx" or "pnpm" or "yarn" when Arg(0) is "jest" or "vitest" => @"(?m)^\s*Tests:?\s+.*?(\d+) passed",
+            _ => null,
+        };
+        if (pattern != null) (Tests, CountPattern) = (true, pattern);
+        return this;
+    }
 }
 
 /// <summary>A named set of checks the person approved for the run. A model can ask for one by name; it can't add to it.</summary>
@@ -351,6 +414,10 @@ internal sealed class EngineeringRun
     public List<CheckProfile> Checks { get; set; } = [];
     /// <summary>What the checks came to, every go kept.</summary>
     public List<EngineeringEvidence> Evidence { get; set; } = [];
+    /// <summary>What was prepared to land on the person's branch, each time they asked; the last is the one that counts.</summary>
+    public List<EngineeringLanding> Landings { get; set; } = [];
+    /// <summary>The checks tried on the starting commit while the work is under way; null until that's done.</summary>
+    public EngineeringPreflight? Preflight { get; set; }
     public List<EngineeringWorker> Workers { get; set; } = [];
     public List<EngineeringTask> Tasks { get; set; } = [];
     public List<EngineeringAttempt> Attempts { get; set; } = [];

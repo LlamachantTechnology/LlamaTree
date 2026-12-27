@@ -18,7 +18,8 @@ internal sealed record AnswerQuestion(string QuestionId, string Text) : Engineer
 /// <summary>A worker hands its result in: for a review, with its verdict.</summary>
 internal sealed record SubmitResult(string RequestId, string WorkerId, string TaskId, string AttemptId, string HandoffId, string Summary, string? Verdict = null) : EngineeringCommand(RequestId);
 /// <summary>The app has recorded what an attempt produced (its commit, for one that changes files), so what depends on it can start.</summary>
-internal sealed record Capture(string AttemptId, string? OutputCommit) : EngineeringCommand;
+/// <param name="Unchanged">For a review: its folder was compared with what it was given once it had handed in, and was the same.</param>
+internal sealed record Capture(string AttemptId, string? OutputCommit, bool Unchanged = false) : EngineeringCommand;
 /// <summary>
 /// What the agreed checks came to on the candidate: one piece of evidence for each profile. Only all of them passing, on
 /// exactly the commit the checks were given, accepts the task.
@@ -53,6 +54,10 @@ internal sealed record OperationDone(string OperationId, string? SessionId = nul
 /// null when the step has nothing to record.
 /// </summary>
 internal sealed record Finish(string OperationId, EngineeringCommand? Outcome = null) : EngineeringCommand;
+/// <summary>What the checks came to on the commit the run started from, tried while the work is under way.</summary>
+internal sealed record RecordPreflight(EngineeringPreflight Preflight) : EngineeringCommand;
+/// <summary>What was prepared to land on the person's branch, with the evidence of the checks run on it.</summary>
+internal sealed record RecordLanding(EngineeringLanding Landing, IReadOnlyList<EngineeringEvidence> Evidence) : EngineeringCommand;
 /// <summary>LlamaTree has started again: what was under way when it closed is held until someone has looked.</summary>
 internal sealed record Restarted : EngineeringCommand;
 internal sealed record Pause : EngineeringCommand;
@@ -122,7 +127,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Pause => Phase(run, RunPhase.Active, RunPhase.Paused),
             Resume => Phase(run, RunPhase.Paused, RunPhase.Active),
             Cancel => Cancelled(run),
-            Restarted => Reopened(run),
+            Restarted => Reopened(run, now),
+            RecordLanding c => Landed(run, c),
+            RecordPreflight c => Preflown(run, c),
             Tick => Overdue(run, now),
             _ => No("unknown_command", "LlamaTree doesn't know that command."),
         };
@@ -465,7 +472,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (!(a.Status == AttemptStatus.Submitted || (a.Status == AttemptStatus.Running && a.WorkerId == Host))) return No("not_submitted", "That attempt has handed nothing in to record.");
         var commit = string.IsNullOrWhiteSpace(c.OutputCommit) ? null : c.OutputCommit.Trim();
         if (commit == null && t.Kind is TaskKind.Implementation or TaskKind.Integration or TaskKind.Fix) return No("no_output", "There's no commit holding its result, so nothing could start from it.");
-        (a.Status, a.OutputCommit) = (AttemptStatus.Accepted, commit);
+        (a.Status, a.OutputCommit, a.FolderUnchanged) = (AttemptStatus.Accepted, commit, c.Unchanged);
         t.OutputCommit = commit;
         Set(t, WorkStatus.Accepted);
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
@@ -729,7 +736,27 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// that was noted but may or may not have happened is not made again. What was already handed in stays handed in,
     /// and the app's own work, which can be done twice without harm, is simply to be done.
     /// </summary>
-    private static EngineeringResult Reopened(EngineeringRun run)
+    /// <summary>Kept when it's about the checks as they are now; it changes nothing else about the run.</summary>
+    private static EngineeringResult Preflown(EngineeringRun run, RecordPreflight c)
+    {
+        if (c.Preflight.Checks.Any(p => run.Checks.FirstOrDefault(x => x.Id == p.ProfileId)?.Version != p.ProfileVersion))
+            return No("stale_evidence", "That was for another version of the checks.");
+        run.Preflight = c.Preflight;
+        return new EngineeringResult();
+    }
+
+    /// <summary>Kept only for a run that has a result to take. Its evidence is about the landing commit, and is noted as such: it settles nothing about the candidate.</summary>
+    private static EngineeringResult Landed(EngineeringRun run, RecordLanding c)
+    {
+        if (Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException)) return No("no_result", "This run has no result to take.");
+        foreach (var e in c.Evidence) e.AttemptId = "landing:" + c.Landing.Id;
+        run.Evidence.AddRange(c.Evidence);
+        run.Landings.Add(c.Landing);
+        if (run.Landings.Count > 20) run.Landings.RemoveRange(0, run.Landings.Count - 20);
+        return new EngineeringResult();
+    }
+
+    private static EngineeringResult Reopened(EngineeringRun run, DateTime now)
     {
         if (run.Phase == RunPhase.Cancelled) return new EngineeringResult();
         foreach (var a in run.Attempts.Where(a => a.WorkerId != Host && a.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked))
@@ -742,6 +769,13 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             foreach (var op in run.Operations.Where(o => o.AttemptId == a.AttemptId && o.Kind == EngineeringOperation.Launch && o.State == EngineeringOperation.PendingState))
                 op.State = EngineeringOperation.Done;
         }
+        // A task that waits on LlamaTree itself (handed in and to be recorded, or the app's own combining or checking)
+        // with nothing noted to be done for it would wait for good: a run kept by an earlier build could be left so.
+        // It fails with the reason, which is what offers the person a way on.
+        foreach (var t in run.Tasks.ToList())
+            if (run.Attempt(t.CurrentAttemptId) is { } a && (a.Status == AttemptStatus.Submitted || (a.Status == AttemptStatus.Running && a.WorkerId == Host))
+                && !run.Operations.Any(o => o.AttemptId == a.AttemptId && o.State == EngineeringOperation.PendingState))
+                Failed(run, new Fail(a.AttemptId, "LlamaTree couldn't record what this came to before it closed. Nothing was found wrong with the work itself: have it done again."), now);
         return new EngineeringResult();
     }
 
