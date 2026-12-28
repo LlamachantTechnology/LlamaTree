@@ -278,6 +278,12 @@ internal sealed class PreflightCheck
     public bool? Noticed { get; set; }
     public string? BrokenLogRef { get; set; }
     /// <summary>
+    /// Every time a file was broken on purpose for these checks, in the order they were tried, each with its own
+    /// output. Null in a run kept before each was noted: then <see cref="Broke"/> and <see cref="BrokenLogRef"/> are
+    /// all that is known (see <see cref="EngineeringLogs.Probes(PreflightCheck, string)"/>).
+    /// </summary>
+    public List<EngineeringProbe>? Probes { get; set; }
+    /// <summary>
     /// For each step, whether it itself stopped ending well with that file broken (the later ones were run all the
     /// same): null for one that wasn't seen either way. Null in a run kept before this was noted.
     /// </summary>
@@ -289,6 +295,47 @@ internal sealed class PreflightCheck
     public string? EnvironmentId { get; set; }
     /// <summary>Why there is nothing here to compare with, when the checks couldn't be tried at all (LlamaTree's own trouble, not the checks').</summary>
     public string? Unavailable { get; set; }
+}
+
+/// <summary>
+/// One time a file was broken on purpose in a copy of a commit and the checks run on that copy, every step of them, to
+/// see which steps notice: which file, what the go came to, what each step did, and where what it printed is kept.
+/// </summary>
+internal sealed class EngineeringProbe
+{
+    /// <summary>Its own id, which tells it from every other try of the run.</summary>
+    public string Id { get; set; } = "";
+    /// <summary>Which try it was for its checks on that commit: 1, then 2.</summary>
+    public int Number { get; set; } = 1;
+    /// <summary>The file that was made into nonsense, from the top of the repository.</summary>
+    public string File { get; set; } = "";
+    /// <summary>The commit the copy was made of.</summary>
+    public string Commit { get; set; } = "";
+    /// <summary>What the checks as a whole came to on the copy (a <see cref="CheckOutcome"/>): failed is what a check that reads the copy should come to.</summary>
+    public string Outcome { get; set; } = CheckOutcome.Incomplete;
+    /// <summary>The artifact holding what the checks printed on the copy. Null when it couldn't be kept, which <see cref="Note"/> then says.</summary>
+    public string? LogRef { get; set; }
+    public string? Note { get; set; }
+    /// <summary>Whether a step that runs tests stopped before any test ran.</summary>
+    public bool BeforeTests { get; set; }
+    /// <summary>What each step did on the copy. Empty when that wasn't noted (a run kept before each try was).</summary>
+    public List<ProbeStep> Steps { get; set; } = [];
+    public DateTime? At { get; set; }
+}
+
+/// <summary>What one step of the checks did on a copy with a file broken on purpose.</summary>
+internal sealed class ProbeStep
+{
+    /// <summary>Its place among the checks' steps, from 0.</summary>
+    public int Step { get; set; }
+    public string Command { get; set; } = "";
+    /// <summary>The check row it is (<see cref="CheckStep.Id"/>), when rows have ids.</summary>
+    public string? CheckId { get; set; }
+    public bool Ran { get; set; }
+    /// <summary>What it came to there (a <see cref="StepOutcome"/>); null when it didn't run to its end.</summary>
+    public string? Outcome { get; set; }
+    /// <summary>Whether it itself stopped ending well, or ran fewer tests: it reads the copy. Null when that couldn't be seen.</summary>
+    public bool? Noticed { get; set; }
 }
 
 /// <summary>How a step's tests are known.</summary>
@@ -516,9 +563,16 @@ internal sealed class EngineeringEvidence
     public List<bool?>? NoticedSteps { get; set; }
     /// <summary>Whether, with the file broken, a step that runs tests stopped before any test ran: it read the copy, and its tests were never reached.</summary>
     public bool? NoticedBeforeTests { get; set; }
-    /// <summary>The source file broken in a copy of this candidate to see which steps notice, when that was tried.</summary>
+    /// <summary>The source file broken in a copy of this candidate to see which steps notice, when that was tried: "a, then b" when a second was tried after the first.</summary>
     public string? Broke { get; set; }
+    /// <summary>What the checks printed with the last of those files broken. Each try's own output is in <see cref="Probes"/>.</summary>
     public string? BrokenLogRef { get; set; }
+    /// <summary>
+    /// Every time a file was broken on purpose in a copy of this candidate, in the order they were tried, each with
+    /// its own output: a second try never takes the place of the first. Null in a run kept before each was noted:
+    /// then <see cref="Broke"/> and <see cref="BrokenLogRef"/> are all that is known (see <see cref="EngineeringLogs.Probes(EngineeringEvidence)"/>).
+    /// </summary>
+    public List<EngineeringProbe>? Probes { get; set; }
 
     /// <summary>Whether this is about exactly <paramref name="tree"/>, under this plan, this version of the profile and this environment. Anything else is stale.</summary>
     public bool Covers(string tree, int planRevision, CheckProfile profile, string environmentId) =>

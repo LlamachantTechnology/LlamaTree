@@ -1098,6 +1098,21 @@ public class EngineeringVerificationTests
         var both = await verifier.CandidateAsync(f.Run, Fixture.Profile(Named("reads")), f.Branch("both", ("aaa.py", "y = 2\n"), ("lib.py", "x = 3\n")), before, null, [], default);
         Assert.True(both.Outcome == CheckOutcome.Passed, both.Note);
         Assert.Equal(("aaa.py, then lib.py", true), (both.Broke, both.NoticedSteps!.Single()));
+        // Each try keeps its own output, the file it broke, what the checks came to and what each step did: the
+        // second isn't written over the first.
+        Assert.NotNull(both.Probes);
+        Assert.Equal([(1, "aaa.py", CheckOutcome.Passed, false), (2, "lib.py", CheckOutcome.Failed, true)], both.Probes!.Select(t => (t.Number, t.File, t.Outcome, t.Steps.Single().Noticed == true)));
+        Assert.All(both.Probes!, t => Assert.Equal((both.CandidateCommit, EngineeringBoard.Line(Named("reads")), 0), (t.Commit, t.Steps.Single().Command, t.Steps.Single().Step)));
+        Assert.Equal(2, both.Probes!.Select(t => t.LogRef).OfType<string>().Distinct().Count());
+        Assert.Equal(2, both.Probes!.Select(t => t.Id).Where(id => id.Length > 0).Distinct().Count());
+        var (firstTry, secondTry) = (f.Store.ReadArtifact("run1", both.Probes![0].LogRef!)!, f.Store.ReadArtifact("run1", both.Probes![1].LogRef!)!);
+        Assert.Contains("Passed: 1 tests", firstTry);
+        Assert.DoesNotContain("lib.py: error: not code", firstTry);
+        Assert.Contains("lib.py: error: not code", secondTry);
+        Assert.Equal(both.Probes![1].LogRef, both.BrokenLogRef);   // the single field stays what it was: the last try's
+        // One file tried is one try, kept the same way; and the checks tried before the work came in keep theirs.
+        Assert.Equal(("aaa.py", CheckOutcome.Passed, e.BrokenLogRef), (Assert.Single(e.Probes!).File, e.Probes![0].Outcome, e.Probes![0].LogRef));
+        Assert.Equal((before.Broke, before.BrokenLogRef, f.Base), (Assert.Single(before.Probes!).File, before.Probes![0].LogRef, before.Probes![0].Commit));
 
         before = await verifier.BaselineAsync(f.Run, Fixture.Profile(Named("deaf")), [], null, default);
         var none = await verifier.CandidateAsync(f.Run, Fixture.Profile(Named("deaf")), work, before, null, [], default);

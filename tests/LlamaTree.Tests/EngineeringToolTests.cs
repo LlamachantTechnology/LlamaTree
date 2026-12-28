@@ -220,9 +220,11 @@ public class EngineeringToolTests : IAsyncLifetime
         var output = string.Concat(Enumerable.Range(0, 900).Select(i => $"line {i:0000} of the checks\n"));
         var log = runs.Store.WriteArtifact(Run.RunId, output);
         var other = runs.Store.WriteArtifact(Run.RunId, "kept for the run, and shown to nobody");
+        var broken = runs.Store.WriteArtifact(Run.RunId, "what the checks printed with a.txt broken on purpose\n");
         var checks = Run.Attempts.Single(x => Run.TaskOf(x.TaskId)!.Kind == TaskKind.Verification);
         Assert.True((await Coordinator.SendAsync(new RecordChecks(checks.AttemptId,
-            [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed.", LogRef = log }]))).Ok);
+            [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed.", LogRef = log,
+                Probes = [new EngineeringProbe { Id = "p1", Number = 1, File = "a.txt", Commit = "candidate", Outcome = CheckOutcome.Failed, LogRef = broken }] }]))).Ok);
 
         var board = await OkAsync("lead", "engineering_status");
         Assert.Equal(("Rule", "failed", log), (board["evidence"]![0]!["checks"]!.GetValue<string>(), board["evidence"]![0]!["outcome"]!.GetValue<string>(), board["evidence"]![0]!["output"]!.GetValue<string>()));
@@ -241,6 +243,10 @@ public class EngineeringToolTests : IAsyncLifetime
             cursor = page["nextCursor"]?.GetValue<int>();
         }
         Assert.Equal(output, read);
+        // The same checks with a file broken on purpose: the lead is shown where that go's own output is, and reads it by that id.
+        Assert.Equal(("a.txt", broken), (board["evidence"]![0]!["probes"]![0]!["file"]!.GetValue<string>(), board["evidence"]![0]!["probes"]![0]!["output"]!.GetValue<string>()));
+        Assert.Equal("what the checks printed with a.txt broken on purpose\n", (await OkAsync("lead", "engineering_read", new { artifactId = broken }))["text"]!.GetValue<string>());
+        Assert.StartsWith("not_yours:", (await CallAsync("session-a", "engineering_read", new { artifactId = broken })).Text);
 
         Assert.StartsWith("not_yours:", (await CallAsync("session-a", "engineering_read", new { artifactId = log })).Text);
         Assert.StartsWith("not_yours:", (await CallAsync("lead", "engineering_read", new { artifactId = other })).Text);        // not something the run points to

@@ -203,13 +203,16 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             case "engineering_read":
             {
                 var id = Needed("artifactId", 64);
-                // What a check printed, for the lead. Workers are given what they need in their folder and their task.
-                if (!lead || run.Evidence.All(e => e.LogRef != id)) throw No("not_yours", "There's nothing by that id for this session to read.");
-                var text = runs.Store.ReadArtifact(run.RunId, id) ?? throw No("gone", "That output is no longer kept.");
-                var from = Math.Clamp(Number("cursor") ?? 0, 0, text.Length);
-                var page = text.Substring(from, Math.Min(PageSize, text.Length - from));
-                var answer = new JsonObject { ["text"] = page, ["version"] = run.Version };
-                if (from + page.Length < text.Length) answer["nextCursor"] = from + page.Length;
+                // The lead's own scope, narrower than the window's (EngineeringLogs.ForLead): what the checks printed on
+                // a result or on what would land, and there with a file broken on purpose. Looked up in this run alone.
+                // Workers are given what they need in their folder and their task, and read nothing here.
+                if (!lead || EngineeringLogs.Read(run, runs.Store, id, Number("cursor") ?? 0, PageSize, leadOnly: true) is not { } page)
+                    throw No("not_yours", "There's nothing by that id for this session to read.");
+                // Gone is said as gone, by what it was: no other go's output is given for it.
+                if (page.State == EngineeringLogs.Expired) throw No("gone", page.Note ?? "That output is no longer kept.");
+                var answer = new JsonObject { ["text"] = page.Text, ["what"] = page.Log.What, ["characters"] = page.Characters, ["version"] = run.Version };
+                if (page.Next is { } next) answer["nextCursor"] = next;
+                if (page.Cut) (answer["cut"], answer["note"]) = (true, page.Note);
                 return answer.ToJsonString();
             }
         }
@@ -325,6 +328,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             view["limits"] = new JsonObject
             {
                 ["maxTasks"] = run.Limits.MaxTasks, ["sessionsAtOnce"] = run.Limits.MaxActive, ["minutesPerTask"] = run.Limits.TaskMinutes,
+                // How many may write, and how many of them at once: the lower of that and sessionsAtOnce.
+                ["writerPool"] = EngineeringBoard.Concurrency(run).WriterPool, ["writersAtOnce"] = EngineeringBoard.Concurrency(run).Effective,
                 ["planChangesLeft"] = Math.Max(0, run.Limits.Replans - Math.Max(0, run.PlanRevision - 1)),
             };
             view["checks"] = new JsonArray([.. run.Checks.Select(c => (JsonNode)c.Name)]);
@@ -352,6 +357,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 ["for"] = e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? "landing" : "result",
                 // Each step for itself: what it came to, the exit code it ended with, and where the two disagree.
                 ["steps"] = EngineeringBoard.Steps(e),
+                // Each time a file was broken on purpose for this go, with the id its own output is read by (engineering_read).
+                ["probes"] = EngineeringBoard.Probes(EngineeringLogs.Probes(e)),
             })]);
             // What the result is said to be, worked out in one place: report it in these terms and no others.
             var decision = ResultDecision.Of(run);
@@ -553,11 +560,11 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
           },
           {
             "name": "engineering_read",
-            "description": "For the lead of an engineering run: reads what a set of checks printed, a page at a time, by the id engineering_status shows as an evidence entry's output. Also for a run of its own that is over.",
+            "description": "For the lead of an engineering run: reads what the run's checks printed, a page at a time (up to 6,000 characters; nextCursor is where the next page starts). It reads exactly these logs, each by the id engineering_status shows for it under evidence: an entry's output (what the checks printed on the result, or for an entry marked for landing on what would land on the person's branch), and the output of each of that entry's probes (the same checks run on a copy with a file broken on purpose, one log for each try). Not what the checks printed on the commit the run started from, not the lists of tests by name, not another run's logs, and nothing of a worker's: those ids are refused (not_yours), as is any call from a worker. A log that is no longer kept is refused as gone, naming which it was; one that was cut short when it was kept says so (cut, note). Also for a run of its own that is over.",
             "inputSchema": {
               "type": "object",
               "properties": {
-                "artifactId": { "type": "string" },
+                "artifactId": { "type": "string", "description": "The id of the log: an evidence entry's output, or the output of one of its probes." },
                 "runId": { "type": "string", "description": "A run of your own that is over, when it isn't the run you are in or your latest." },
                 "cursor": { "type": "integer", "description": "Where to read from: the nextCursor of the page before. Leave out for the start." }
               },

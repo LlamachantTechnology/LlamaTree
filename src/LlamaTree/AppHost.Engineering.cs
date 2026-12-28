@@ -163,17 +163,23 @@ internal sealed partial class AppHost
     /// <summary>The runs as the page shows them: one for each lead (its latest that wasn't stopped), and whether a new one can be started.</summary>
     private object EngineeringMessage() => EngineeringMessage(engineering);
 
-    private static object EngineeringMessage(EngineeringRuns? runs) => new
+    internal static object EngineeringMessage(EngineeringRuns? runs) => new
     {
         type = "engineering",
         enabled = runs?.Enabled == true,
         runs = (runs?.All ?? []).Select(r => r.LeadSessionId).Distinct().Select(lead => EngineeringBoard.Shown(runs!.All, lead)).OfType<EngineeringRun>().Select(r => runs!.PageOf(r)),
         // The sessions with a run that's over, stopped ones included: what it left behind can be cleared up from their menu.
         finished = (runs?.All ?? []).Where(r => RunStatus.Over(EngineeringScheduler.Status(r))).Select(r => r.LeadSessionId).Distinct(),
+        // Every limit the start dialog states before a run is started, so what it says is what the host holds to:
+        // how many may write, how many of a run's sessions may have a task at once, how long a task may take, how
+        // many constraints and checks and how long each constraint; and of the sessions all this profile's runs
+        // share (sessions), how many have work now (sessionsBusy).
         limits = new
         {
             goal = EngineeringBoard.MaxGoal, reason = EngineeringBoard.MaxReason, answer = EngineeringBoard.MaxAnswer, writers = EngineeringBoard.MaxWriters,
-            sessions = runs?.MaxSessions ?? EngineeringFeature.DefaultMaxSessions,
+            atOnce = EngineeringBoard.MaxAtOnce, taskMinutesMin = EngineeringBoard.MinTaskMinutes, taskMinutesMax = EngineeringBoard.MaxTaskMinutes,
+            constraints = EngineeringBoard.MaxConstraints, constraint = EngineeringBoard.MaxConstraint, checks = EngineeringBoard.MaxChecks,
+            sessions = runs?.MaxSessions ?? EngineeringFeature.DefaultMaxSessions, sessionsBusy = runs?.Busy ?? 0,
         },
     };
 
@@ -246,16 +252,7 @@ internal sealed partial class AppHost
         }
 
         var coordinator = runs.Of(Str(msg, "run")) ?? throw new ArgumentException("That run isn't here any more.");
-        if (type == "engineering.read")
-        {
-            // Only what the run's checks printed, a piece at a time.
-            var artifact = Str(msg, "artifact");
-            if ((coordinator.Run.Evidence.All(e => e.LogRef != artifact) && (coordinator.Run.Preflight?.Checks ?? []).All(p => p.LogRef != artifact && p.BrokenLogRef != artifact)) || runs.Store.ReadArtifact(coordinator.Run.RunId, artifact) is not { } text)
-                throw new ArgumentException("That output isn't kept any more.");
-            var at = msg.TryGetProperty("cursor", out var c) && c.TryGetInt32(out var n) ? Math.Clamp(n, 0, text.Length) : 0;
-            var end = Math.Min(text.Length, at + 60_000);
-            return new { text = text[at..end], next = end < text.Length ? end : (int?)null };
-        }
+        if (type == "engineering.read") return EngineeringRead(runs, msg);
 
         if (type == "engineering.record")
         {
@@ -305,6 +302,25 @@ internal sealed partial class AppHost
             throw new ArgumentException(result.Message);
         }
         return null;
+    }
+
+    /// <summary>
+    /// What a check of a run printed, a piece at a time, for the window (an "engineering.read" message: the run, the
+    /// log's reference under "artifact", and where to read from under "cursor"). Any log of that run is read
+    /// (<see cref="EngineeringLogs.Of"/>: the checks tried before the work came in, each go at them on a result or on
+    /// what would land, and each of those with a file broken on purpose), up to <see cref="EngineeringLogs.DesktopPage"/>
+    /// characters at a time, and nothing else is: not another run's log, not something this run keeps that isn't a
+    /// log, not anything that isn't a reference. The answer says which log it is (what), where it stands (state:
+    /// "kept", or "expired" for one that is no longer on disk, which then has no text), whether it was cut short when
+    /// it was kept (cut), and what must be said with it (note). Throws <see cref="ArgumentException"/> in words for the person.
+    /// </summary>
+    internal static object EngineeringRead(EngineeringRuns runs, JsonElement msg)
+    {
+        var coordinator = runs.Of(Str(msg, "run")) ?? throw new ArgumentException("That run isn't here any more.");
+        var cursor = msg.TryGetProperty("cursor", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetInt32(out var n) ? n : 0;
+        var page = EngineeringLogs.Read(coordinator.Run, runs.Store, OptStr(msg, "artifact"), cursor, EngineeringLogs.DesktopPage)
+            ?? throw new ArgumentException("That isn't a log of this run's checks, so there is nothing to show for it.");
+        return new { text = page.Text, next = page.Next, state = page.State, cut = page.Cut, note = page.Note, what = page.Log.What, kind = page.Log.Kind, characters = page.Characters };
     }
 
     /// <summary>Whether a decision was refused for what it was made on: the task isn't as it was shown, or the decision doesn't say what it was shown.</summary>

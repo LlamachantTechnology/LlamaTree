@@ -45,6 +45,14 @@ public class EngineeringBoardTests
         Assert.Equal(["dotnet build", "dotnet test"], start.Checks.Single().Steps.Select(EngineeringBoard.Line));
         Assert.All(start.Checks.Single().Steps, s => Assert.Equal(180, s.TimeoutSeconds));
         Assert.Equal(["Leave docs alone."], start.Constraints);
+        // Each check is given an id of its own, also when only lines were sent: no two the same, none empty.
+        Assert.Equal(2, start.Checks.Single().Steps.Select(s => s.Id).Where(id => !string.IsNullOrEmpty(id)).Distinct().Count());
+        // How many work at once and how long a task may take are the run's limits as sent; left out, they are the run's own.
+        Assert.Equal((2, 45), (start.Limits!.MaxActive, start.Limits.TaskMinutes));
+        var limited = EngineeringBoard.Start(Json(new { goal = "g", writer = "claude", writers = 3, atOnce = 3, taskMinutes = 30, checks = "x" }), Installed);
+        Assert.Equal((3, 3, 30), (limited.Roles.Single().Max, limited.Limits!.MaxActive, limited.Limits.TaskMinutes));
+        var beyond = EngineeringBoard.Start(Json(new { goal = "g", writer = "claude", atOnce = 99, taskMinutes = 1, checks = "x" }), Installed);
+        Assert.Equal((EngineeringBoard.MaxAtOnce, EngineeringBoard.MinTaskMinutes), (beyond.Limits!.MaxActive, beyond.Limits.TaskMinutes));
         // No reviewer is a choice; no writer, goal or check isn't.
         Assert.Single(EngineeringBoard.Start(Json(new { goal = "g", writer = "claude", reviewer = "", checks = "x" }), Installed).Roles);
 
@@ -77,6 +85,11 @@ public class EngineeringBoardTests
 
         Shows();
         Assert.Equal(("waiting for the lead's plan", false), (EngineeringBoard.Place(Now()), EngineeringBoard.NeedsPerson(Now())));
+        // The page says how many may write, how many of the run's sessions work at once, and what that comes to; and each check as it was set.
+        var first = EngineeringBoard.Page(Now());
+        Assert.Equal((1, 2, 1, 45), (first["concurrency"]!["writerPool"]!.GetValue<int>(), first["concurrency"]!["atOnce"]!.GetValue<int>(), first["concurrency"]!["effective"]!.GetValue<int>(), first["taskMinutes"]!.GetValue<int>()));
+        Assert.Equal(("dotnet test", true, 1), (first["checkRows"]![0]!["line"]!.GetValue<string>(), first["checkRows"]![0]!["tests"]!.GetValue<bool>(), first["checkRows"]![0]!["atLeast"]!.GetValue<int>()));
+        Assert.Empty(first["logs"]!.AsArray());
         await Ok(new SubmitPlan("p", 0, new PlanProposal { Tasks = [new PlannedTask { Key = "a", Title = "Change a", AllowedRoleIds = ["developer"], WriteScopes = ["a.txt"], Acceptance = ["a is raised"] }] }));
         var a = Now().Attempt(Now().Tasks[0].CurrentAttemptId)!;
         await Ok(new OperationDone(Now().Operations.Single(o => o.Kind == EngineeringOperation.Launch).OperationId, "w1"));
@@ -110,6 +123,9 @@ public class EngineeringBoardTests
         Assert.Equal(("retry", true), (Task_("verification")["again"]!.GetValue<string>(), Task_("verification")["canAccept"]!.GetValue<bool>()));
         Assert.Equal(1, EngineeringBoard.Page(Now())["tasks"]!.AsArray().Count(t => t!["canAccept"]!.GetValue<bool>()));
         Assert.Equal("log1", EngineeringBoard.Page(Now())["evidence"]![0]!["output"]!.GetValue<string>());
+        // The go's output is the run's one log so far, by the same reference; no file was broken for it, so it has no tries.
+        Assert.Equal(("log1", EngineeringLogs.Result), (EngineeringBoard.Page(Now())["logs"]![0]!["ref"]!.GetValue<string>(), EngineeringBoard.Page(Now())["logs"]![0]!["kind"]!.GetValue<string>()));
+        Assert.Empty(EngineeringBoard.Page(Now())["evidence"]![0]!["probes"]!.AsArray());
         Shows();
         // A decision is sent with what the page showed the task as, and is taken for exactly that.
         await Ok(new AcceptException(Task_("verification")["id"]!.GetValue<string>(), "Known flaky test.", DecisionBinding.Read(JsonDocument.Parse(new System.Text.Json.Nodes.JsonObject { ["seen"] = Task_("verification")["seen"]!.DeepClone() }.ToJsonString()).RootElement)));

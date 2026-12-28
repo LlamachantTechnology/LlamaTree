@@ -27,12 +27,15 @@ internal sealed record LandingOffer(EngineeringLanding? Latest, bool Current, st
 /// An engineering run as the person sees it, and what they chose for a new one as the window sends it. The person sees
 /// everything, and which decisions are open to them; no agent is shown this (see EngineeringTools.View for theirs).
 /// </summary>
-internal static class EngineeringBoard
+internal static partial class EngineeringBoard
 {
     /// <summary>The id of the panel that shows a lead's run.</summary>
     public const string PanelId = "run";
 
     public const int MaxGoal = 6000, MaxReason = 2000, MaxAnswer = 4000, MaxChecks = 8, MaxWriters = 3, MaxConstraints = 20, MaxConstraint = 500;
+
+    /// <summary>The most sessions a run may be set to have at work at once, and how long a worker may be given for one task, in minutes.</summary>
+    public const int MaxAtOnce = 4, MinTaskMinutes = 5, MaxTaskMinutes = 240;
 
     /// <summary>The run the window shows for <paramref name="lead"/>: its latest that wasn't stopped, or null.</summary>
     public static EngineeringRun? Shown(IEnumerable<EngineeringRun> runs, string lead) =>
@@ -173,6 +176,29 @@ internal static class EngineeringBoard
     })]);
 
     /// <summary>
+    /// Every time a file was broken on purpose for one go at the checks, as the window, the lead's tools and the
+    /// record list them: which try, which file, in a copy of which commit, what the checks came to, what each step
+    /// did, and the reference its own output is read with (null when it couldn't be kept, which <c>text</c> then says).
+    /// </summary>
+    public static JsonArray Probes(IReadOnlyList<EngineeringProbe> tries) => new([.. tries.Select(p => (JsonNode)new JsonObject
+    {
+        ["id"] = p.Id.Length > 0 ? p.Id : null, ["try"] = p.Number, ["of"] = tries.Count, ["file"] = p.File, ["commit"] = p.Commit, ["outcome"] = p.Outcome, ["output"] = p.LogRef,
+        ["stoppedBeforeAnyTest"] = p.BeforeTests, ["text"] = Clip(EngineeringLogs.ProbeText(p, tries.Count), 900),
+        ["steps"] = new JsonArray([.. p.Steps.Select(s => (JsonNode)new JsonObject { ["step"] = s.Step, ["check"] = s.CheckId, ["command"] = s.Command, ["ran"] = s.Ran, ["outcome"] = s.Outcome, ["noticed"] = s.Noticed })]),
+    })]);
+
+    /// <summary>
+    /// How many of a run's sessions work at once, in the three numbers the person chose or is held to: how many
+    /// sessions may write (the roles that write, added up), how many of the run's sessions may have a task at the same
+    /// time, and how many writers that comes to (the lower of the two, as <see cref="EngineeringScheduler"/> gives work out).
+    /// </summary>
+    public static (int WriterPool, int AtOnce, int Effective) Concurrency(EngineeringRun run)
+    {
+        var pool = run.Roles.Where(r => r.Writes).Sum(r => Math.Max(1, r.Max));
+        return (pool, run.Limits.MaxActive, Math.Min(pool, run.Limits.MaxActive));
+    }
+
+    /// <summary>
     /// What the reviews say of what a landing offers, in words: from the reviews there were (<see cref="EngineeringLanding.Reviews"/>),
     /// never from the commit being the same as the result. Null when nothing is offered or nothing is known.
     /// </summary>
@@ -263,12 +289,23 @@ internal static class EngineeringBoard
     {
         var status = EngineeringScheduler.Status(run);
         var offer = Offer(run, sight);
+        var at = Concurrency(run);
         var page = new JsonObject
         {
             ["runId"] = run.RunId, ["lead"] = run.LeadSessionId, ["status"] = status, ["place"] = Place(run), ["over"] = RunStatus.Over(status), ["paused"] = run.Phase == RunPhase.Paused,
             ["needsYou"] = NeedsPerson(run), ["goal"] = run.Goal, ["version"] = run.Version, ["repo"] = run.RepoIdentity, ["base"] = run.BaseCommit, ["startedAt"] = run.StartedAt?.ToString("o"),
             ["roles"] = new JsonArray([.. run.Roles.Select(r => (JsonNode)new JsonObject { ["id"] = r.Id, ["title"] = r.Title, ["command"] = r.Command, ["writes"] = r.Writes, ["reviews"] = r.Reviews, ["max"] = r.Max })]),
             ["checks"] = new JsonArray([.. run.Checks.SelectMany(c => c.Steps).Select(s => (JsonNode)Line(s))]),
+            // Each check as it was set, by its own id: two rows with one command are two entries here.
+            ["checkRows"] = new JsonArray([.. run.Checks.SelectMany(c => c.Steps).Select(s => (JsonNode)new JsonObject
+            {
+                ["id"] = s.Id, ["line"] = Line(s), ["tests"] = s.Tests, ["atLeast"] = s.Tests ? Math.Max(1, s.MinTests) : null, ["report"] = s.Report, ["reportAt"] = s.ReportPath,
+                ["namePattern"] = s.NamePattern, ["countPattern"] = s.CountPattern, ["minutes"] = Math.Round(s.TimeoutSeconds / 60.0, 1), ["judged"] = Judged(s),
+            })]),
+            // The limits as they were chosen, and what they come to: how many may write, how many of the run's sessions may have a task at once, and the lower of the two.
+            ["concurrency"] = new JsonObject { ["writerPool"] = at.WriterPool, ["atOnce"] = at.AtOnce, ["effective"] = at.Effective },
+            ["taskMinutes"] = run.Limits.TaskMinutes,
+            ["constraints"] = new JsonArray([.. run.Constraints.Select(c => (JsonNode)c)]),
             ["sessions"] = new JsonArray([.. run.Workers.Where(w => w.SessionId != null).Select(w => (JsonNode)new JsonObject { ["session"] = w.SessionId, ["role"] = run.Role(w.RoleId)?.Title ?? w.RoleId, ["busy"] = run.ActiveOf(w.Id) != null })]),
             ["tasks"] = new JsonArray([.. run.Tasks.Select(t =>
             {
@@ -294,7 +331,11 @@ internal static class EngineeringBoard
                 ["reasons"] = new JsonArray([.. (e.Reasons ?? []).Select(r => (JsonNode)Clip(r, 600))]),
                 ["missing"] = new JsonArray([.. (e.Missing ?? []).Select(m => (JsonNode)m)]),
                 ["countOnly"] = e.CountOnly, ["broke"] = e.Broke, ["brokeOutput"] = e.BrokenLogRef,
+                // Every time a file was broken on purpose for this go, each with its own output.
+                ["probes"] = Probes(EngineeringLogs.Probes(e)),
             })]),
+            // Every log the run has, by the reference it is read with: nothing else of the run's can be read as one.
+            ["logs"] = new JsonArray([.. EngineeringLogs.Of(run).Select(l => (JsonNode)new JsonObject { ["ref"] = l.Ref, ["kind"] = l.Kind, ["what"] = l.What })]),
             ["preflight"] = new JsonArray([.. Preflight(run).Select(p => (JsonNode)new JsonObject { ["text"] = p.Text, ["tone"] = p.Tone, ["checks"] = p.Checks, ["output"] = p.LogRef })]),
             ["candidate"] = run.CandidateTask()?.OutputCommit,
             ["decision"] = ResultDecision.Of(run).ToJson(),
@@ -392,6 +433,9 @@ internal static class EngineeringBoard
         var needs = held == null && NeedsPerson(run);
         var details = new StringBuilder((held != null ? "**This run is held**\n\n" + Clip(held, 1500) + "\n\n" : "") + "**The goal**\n\n" + Clip(run.Goal, 3000));
         details.Append("\n\n**Who takes part**\n\n" + string.Join("\n", run.Roles.Select(r => $"- {r.Title} ({r.Command}){(r.Max > 1 ? $", up to {r.Max} at once" : "")}: {(r.Reviews ? "reviews, changes no files" : "writes, in a worktree of its own")}")));
+        var at = Concurrency(run);
+        details.Append($"\n\n**How many work at once**\n\n- Writer pool: {at.WriterPool}.\n- At once in this run: {at.AtOnce} session{(at.AtOnce == 1 ? "" : "s")} with a task, so {at.Effective} writer{(at.Effective == 1 ? "" : "s")} at once.\n- A task may take {run.Limits.TaskMinutes} minutes.");
+        if (run.Constraints.Count > 0) details.Append("\n\n**Constraints**\n\n" + string.Join("\n", run.Constraints.Select(c => "- " + Clip(c, MaxConstraint + 1))));
         details.Append("\n\n**The checks LlamaTree runs**\n\n" + (run.Checks.Sum(c => c.Steps.Count) == 0 ? "None." : string.Join("\n", run.Checks.SelectMany(c => c.Steps).Select(s => $"- `{Line(s)}`: {Judged(s)}")))
             + (run.Checks.SelectMany(c => c.Resources).ToList() is { Count: > 0 } shared ? $"\n\nA go at them waits its turn for: {string.Join(", ", shared)}." : ""));
         if (run.Preflight != null)
@@ -463,9 +507,11 @@ internal static class EngineeringBoard
                 ["key"] = "Result",
                 ["title"] = Clip(run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, 150),
                 ["subtitle"] = Clip($"{e.Note ?? e.Outcome} · on {e.CandidateCommit[..Math.Min(10, e.CandidateCommit.Length)]}", 300),
-                ["details"] = e.Reasons is { Count: > 0 } || e.Steps is { Count: > 0 }
+                ["details"] = e.Reasons is { Count: > 0 } || e.Steps is { Count: > 0 } || EngineeringLogs.Probes(e).Count > 0
                     ? Clip($"Tree `{e.TreeId}`\n\n" + string.Join("\n", (e.Reasons ?? []).Select(r => "- " + r))
-                        + (e.Steps is { Count: > 0 } ? "\n\n**Each step**\n\n" + string.Join("\n", e.Steps.Select(s => "- " + StepText(s))) : ""), PanelSpec.MaxDetails)
+                        + (e.Steps is { Count: > 0 } ? "\n\n**Each step**\n\n" + string.Join("\n", e.Steps.Select(s => "- " + StepText(s))) : "")
+                        // Each try for itself: which file, what the checks came to, which steps noticed.
+                        + (EngineeringLogs.Probes(e) is { Count: > 0 } tries ? "\n\n**With a file broken on purpose**\n\n" + string.Join("\n", tries.Select(p => "- " + EngineeringLogs.ProbeText(p, tries.Count))) : ""), PanelSpec.MaxDetails)
                     : null,
                 ["time"] = e.At.ToString("o"),
                 ["badges"] = new JsonArray(new JsonObject { ["text"] = e.Outcome == CheckOutcome.Passed ? "Passed" : e.Outcome == CheckOutcome.Failed ? "Failed" : "Not a pass", ["tone"] = e.Outcome == CheckOutcome.Passed ? "success" : "danger" }),
@@ -550,13 +596,29 @@ internal static class EngineeringBoard
     {
         var step = Step(line, timeoutSeconds);
         var shown = line.Trim();
+        // What was set for knowing its tests, in words: said back when it doesn't fit what the check is, and never left out without a word.
+        var set = string.Join(", ", new[]
+        {
+            counted switch
+            {
+                TestReports.Trx => "a TRX report at " + (value.Length > 0 ? value : "a place not given"), TestReports.JUnit => "a JUnit report at " + (value.Length > 0 ? value : "a place not given"),
+                ByNames => "a pattern for the names it prints", ByCount => "a pattern for a number it prints",
+                "" => value.Length > 0 ? $"\"{value}\"" : null, _ => $"\"{counted}\"",
+            },
+            min != 1 ? $"at least {min} tests" : null,
+        }.Where(p => p != null));
         if (kind == "command")
         {
+            if (set.Length > 0)
+                throw new SettingsConflict($"\"{shown}\" is set as a Command, and also says how its tests are known ({set}). A Command isn't taken to run tests, so that would be left out: make it Required tests to keep it, or clear it.");
             (step.Tests, step.CountPattern) = (false, null);
             return step;
         }
+        if (kind is not ("tests" or "")) throw new ArgumentException($"\"{kind}\" isn't a kind of check: \"{shown}\" is a Command or Required tests.");
         if (kind != "tests")
         {
+            if (set.Length > 0)
+                throw new SettingsConflict($"Say what \"{shown}\" is: it has {set} set for it, and isn't said to be Required tests. Make it Required tests to keep that, or a Command and clear it.");
             // Left to LlamaTree: a runner it reads is there to run tests; anything else is a command, unless it looks like a way of running tests.
             if (!step.Tests && step.LooksLikeTests())
                 throw new ArgumentException($"Say what \"{shown}\" is: it looks like it runs tests, and LlamaTree can't read from it how many ran. Choose Required tests and say how they are counted, or Command if ending well is all that's asked of it.");
@@ -577,7 +639,13 @@ internal static class EngineeringBoard
             }
             return value;
         }
-        (step.Tests, step.MinTests) = (true, Math.Clamp(min, 1, 1_000_000));
+        // Not made into a number that could be meant: the person is shown what they wrote.
+        if (min is < 1 or > MaxMinTests) throw new ArgumentException($"The fewest tests \"{shown}\" must be seen to run is between 1 and 1,000,000, and this says {(min == int.MaxValue ? "something that isn't a whole number in that range" : min.ToString(System.Globalization.CultureInfo.InvariantCulture))}.");
+        if (counted is not ("" or ByCount or ByNames or TestReports.Trx or TestReports.JUnit))
+            throw new ArgumentException($"\"{counted}\" isn't a way LlamaTree knows a check's tests by: for \"{shown}\", choose a TRX or JUnit report it writes, the names it prints, or a number it prints.");
+        if (counted.Length == 0 && value.Length > 0)
+            throw new SettingsConflict($"\"{shown}\" has \"{value}\" set for it and doesn't say which that is: where a TRX or JUnit report is written, or a pattern for what it prints. Choose one, or clear it.");
+        (step.Tests, step.MinTests) = (true, min);
         switch (counted)
         {
             case ByCount: step.CountPattern = Pattern(value, shown); break;
@@ -595,39 +663,133 @@ internal static class EngineeringBoard
     }
 
     /// <summary>The checks as the window sent them: each with what the person set for it (<c>checkSteps</c>), or else a command a line (<c>checks</c>).</summary>
-    private static IEnumerable<(string Line, string Kind, string Counted, string Value, int Min)> Sent(JsonElement msg)
+    private static IEnumerable<(string? Id, string Line, string Kind, string Counted, string Value, int Min)> Sent(JsonElement msg)
     {
         static string Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
         if (msg.ValueKind == JsonValueKind.Object && msg.TryGetProperty("checkSteps", out var steps) && steps.ValueKind == JsonValueKind.Array)
         {
             foreach (var s in steps.EnumerateArray().Take(MaxChecks + 1))
                 if (Text(s, "line") is { Length: > 0 } line)
-                    yield return (line, Text(s, "kind"), Text(s, "counted"), Text(s, "value"), s.TryGetProperty("min", out var m) && m.ValueKind == JsonValueKind.Number && m.TryGetInt32(out var n) ? n : 1);
+                    yield return (s.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null, line, Text(s, "kind"), Text(s, "counted"), Text(s, "value"),
+                        // A number that isn't a whole one in range is passed on as one that will be refused, not read as "one".
+                        !s.TryGetProperty("min", out var m) || m.ValueKind == JsonValueKind.Null ? 1 : m.ValueKind == JsonValueKind.Number && m.TryGetInt32(out var n) ? n : m.ValueKind == JsonValueKind.Number && m.GetDouble() > 0 ? int.MaxValue : 0);
             yield break;
         }
-        foreach (var line in Text(msg, "checks").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0)) yield return (line, "", "", "", 1);
+        foreach (var line in Text(msg, "checks").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0)) yield return (null, line, "", "", "", 1);
+    }
+
+    /// <summary>The most a check can be asked to run at the least.</summary>
+    public const int MaxMinTests = 1_000_000;
+
+    /// <summary>A check's settings that don't fit together: it is said, for the person to put right, rather than part of it being left out.</summary>
+    internal sealed class SettingsConflict(string message) : ArgumentException(message);
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")]
+    private static partial System.Text.RegularExpressions.Regex RowId();
+
+    /// <summary>
+    /// The id a check row is known by: the window's own for it when it sent one, which is how the row's settings stay
+    /// with the row whatever its command says and wherever it stands; else one made here. Never the same as another
+    /// row's (<paramref name="taken"/>). Throws <see cref="ArgumentException"/> in words for the person.
+    /// </summary>
+    private static string IdOf(string? sent, string line, HashSet<string> taken)
+    {
+        if (sent == null)
+        {
+            string made;
+            do made = "c" + Guid.NewGuid().ToString("N")[..8]; while (!taken.Add(made));
+            return made;
+        }
+        if (!RowId().IsMatch(sent)) throw new ArgumentException($"\"{Clip(sent, 60)}\" isn't an id a check can have (\"{line}\"): LlamaTree's window gives each row its own.");
+        if (!taken.Add(sent)) throw new ArgumentException($"Two checks were sent under one id (\"{sent}\"): each row is a check of its own, with an id of its own, so neither was taken for the other.");
+        return sent;
+    }
+
+    /// <summary>
+    /// The arguments LlamaTree suggests adding to a check's command so that its tests are known by name, from a TRX
+    /// or JUnit report, rather than by number: what would be added, the command as it would then read, and where the
+    /// report would be. A preview only: nothing is changed unless the person takes it. The person's own arguments are
+    /// all kept, in their order; what is added goes after them, and before a bare <c>--</c> (what follows that is
+    /// passed on to something else). An argument of theirs that already does the job is used and not doubled. Null
+    /// for a command LlamaTree knows no report arguments for, and where a report couldn't be looked for (a folder
+    /// outside the copy).
+    /// </summary>
+    public static JsonObject? Suggest(CheckStep step)
+    {
+        var program = Path.GetFileNameWithoutExtension(step.Executable).ToLowerInvariant();
+        var args = step.Arguments;
+        var end = args.IndexOf("--") is >= 0 and var dashes ? dashes : args.Count;
+        var own = args.Take(end).ToList();
+        // "--name value", "--name=value" and "--name:value", each time the name is given.
+        IEnumerable<string> Values(params string[] names)
+        {
+            for (var i = 0; i < own.Count; i++)
+                foreach (var name in names)
+                    if (own[i].Equals(name, StringComparison.OrdinalIgnoreCase)) { if (i + 1 < own.Count) yield return own[i + 1]; }
+                    else if (own[i].StartsWith(name + "=", StringComparison.OrdinalIgnoreCase) || own[i].StartsWith(name + ":", StringComparison.OrdinalIgnoreCase)) yield return own[i][(name.Length + 1)..];
+        }
+        var add = new List<string>();
+        string report, path;
+        if (program == "dotnet" && own.Count > 0 && own[0].Equals("test", StringComparison.OrdinalIgnoreCase))
+        {
+            var logger = Values("--logger", "-l").FirstOrDefault(v => v.Split(';')[0].Trim().Equals("trx", StringComparison.OrdinalIgnoreCase));
+            var folder = Values("--results-directory").LastOrDefault();
+            // Each project writes a file of its own name there, so a solution's reports are all read; a name the person fixed is theirs.
+            var file = logger?.Split(';').Skip(1).Select(o => o.Trim()).FirstOrDefault(o => o.StartsWith("LogFileName=", StringComparison.OrdinalIgnoreCase))?["LogFileName=".Length..] is { Length: > 0 } named ? named : "*.trx";
+            if (logger == null) add.AddRange(["--logger", "trx"]);
+            if (folder == null) add.AddRange(["--results-directory", folder = "TestResults/llamatree"]);
+            (report, path) = (TestReports.Trx, folder.Replace('\\', '/').TrimEnd('/') + "/" + file);
+        }
+        else if (program is "pytest" or "py.test" || (new CheckStep { Executable = step.Executable, Arguments = step.Arguments }.Recognised().Tests && own.Any(a => a is "pytest" or "py.test")))
+        {
+            var theirs = Values("--junitxml", "--junit-xml").LastOrDefault();
+            (report, path) = (TestReports.JUnit, (theirs ?? "test-results/llamatree-junit.xml").Replace('\\', '/'));
+            if (theirs == null) add.Add("--junitxml=" + path);
+        }
+        else return null;
+        if (TestReports.PathProblem(path) != null) return null;
+        var kind = report == TestReports.Trx ? "TRX" : "JUnit";
+        return new JsonObject
+        {
+            ["report"] = report, ["path"] = path, ["add"] = new JsonArray([.. add.Select(a => (JsonNode)a)]),
+            ["line"] = Line(new CheckStep { Executable = step.Executable, Arguments = [.. own, .. add, .. args.Skip(end)] }),
+            ["text"] = (add.Count > 0
+                ? $"LlamaTree can know these tests by name rather than by number: add {string.Join(' ', add)} to the command, and it reads the {kind} report written at {path}."
+                : $"This command already writes a {kind} report: LlamaTree can read it at {path} and know the tests by name rather than by number.")
+                + " Nothing is changed unless you choose it; your own arguments stay as they are, in their order.",
+        };
     }
 
     /// <summary>
     /// How each check the window is showing would be taken, before the person starts the run: whether it is a command
-    /// or there to run tests, how it would be judged, whether they must say which it is, and what is wrong with it.
+    /// or there to run tests, how it would be judged, whether they must say which it is (<c>needsPurpose</c>), what is
+    /// wrong with it (<c>error</c>; <c>conflict</c> when what was set for it doesn't fit together), and the arguments
+    /// LlamaTree suggests for knowing its tests by name (<c>suggest</c>, see <see cref="Suggest"/>). Each answer
+    /// carries the <c>id</c> its row was sent with: two rows that read the same are told apart by it.
     /// </summary>
     public static JsonArray Describe(JsonElement msg)
     {
         var found = new JsonArray();
-        foreach (var (line, kind, counted, value, min) in Sent(msg).Take(MaxChecks))
+        var taken = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (id, line, kind, counted, value, min) in Sent(msg).Take(MaxChecks))
         {
-            var one = new JsonObject { ["line"] = line };
+            // Which row it is of, as the window named it: what is said here is put back on that row, not on one that reads the same.
+            var one = new JsonObject { ["id"] = id, ["line"] = line, ["needsPurpose"] = false, ["conflict"] = false };
             try
             {
                 var plain = Step(line, 60);
                 (one["reads"], one["looksLikeTests"]) = (plain.Tests, plain.LooksLikeTests());
+                // Looks like a way of running tests, can't be read, and nobody has said which it is: the person is asked.
+                one["needsPurpose"] = kind.Length == 0 && !plain.Tests && plain.LooksLikeTests();
+                // Offered for any check that isn't a plain command and isn't known from a report already.
+                if (kind != "command" && counted is not (TestReports.Trx or TestReports.JUnit)) one["suggest"] = Suggest(plain);
+                if (id != null) IdOf(id, line, taken);
                 var step = Typed(line, 60, kind, counted, value, min);
                 (one["tests"], one["text"]) = (step.Tests, Judged(step));
             }
             catch (ArgumentException ex)
             {
-                one["error"] = ex.Message;
+                (one["error"], one["conflict"]) = (ex.Message, ex is SettingsConflict);
             }
             found.Add(one);
         }
@@ -636,7 +798,9 @@ internal static class EngineeringBoard
 
     /// <summary>
     /// What the window sent for a new run, as the run's start: the goal, one role that writes (one to three sessions of
-    /// one agent) and optionally one that reviews, and the checks, a command a line. <paramref name="installed"/>: the ids
+    /// one agent) and optionally one that reviews, how many of the run's sessions may have a task at once
+    /// (<c>atOnce</c>) and how long a task may take (<c>taskMinutes</c>), the constraints a line each, and the checks:
+    /// each row with what was set for it and its id (<c>checkSteps</c>), or else a command a line (<c>checks</c>). <paramref name="installed"/>: the ids
     /// of the agents that can be started here. Throws <see cref="ArgumentException"/> in words for the person.
     /// </summary>
     public static EngineeringStart Start(JsonElement msg, IReadOnlyCollection<string> installed)
@@ -667,9 +831,14 @@ internal static class EngineeringBoard
 
         var timeout = Number(msg, "checkMinutes", 10, 1, 120) * 60;
         var steps = Sent(msg).Select(s => Typed(s.Line, timeout, s.Kind, s.Counted, s.Value, s.Min)).ToList();
+        // Each row is a check of its own from here on, by an id that doesn't come from what it says or where it stands:
+        // the window's for the row when it sent one, so what was set for a row is what its check is held to.
+        var taken = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (step, sent) in steps.Zip(Sent(msg)).Where(p => p.Second.Id != null)) step.Id = IdOf(sent.Id, sent.Line, taken);
+        foreach (var step in steps.Where(s => s.Id == null)) step.Id = IdOf(null, "", taken);
         if (steps.Count == 0) throw new ArgumentException("Give at least one check, such as the command that runs the tests: it's what LlamaTree verifies the result with.");
         if (steps.Count > MaxChecks) throw new ArgumentException($"A run can have up to {MaxChecks} checks.");
-        var limits = new EngineeringLimits { MaxActive = Number(msg, "atOnce", 2, 1, 4), TaskMinutes = Number(msg, "taskMinutes", 45, 5, 240) };
+        var limits = new EngineeringLimits { MaxActive = Number(msg, "atOnce", 2, 1, MaxAtOnce), TaskMinutes = Number(msg, "taskMinutes", 45, MinTaskMinutes, MaxTaskMinutes) };
         // Said before anything starts, and nothing is cut to fit: a constraint the person wrote and the run dropped would bind nobody.
         var constraints = Text(msg, "constraints").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
         if (constraints.Count > MaxConstraints)

@@ -31,6 +31,9 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// <summary>How many sessions all the runs may have at work between them (see <see cref="EngineeringFeature.MaxSessions"/>).</summary>
     public int MaxSessions { get; } = EngineeringFeature.MaxSessions(dataFolder);
 
+    /// <summary>How many sessions have work now, over all of this profile's runs: what is taken of <see cref="MaxSessions"/>.</summary>
+    public int Busy => runs.Values.Sum(c => EngineeringScheduler.AtWork(c.Run));
+
     /// <summary>
     /// When a run lets a session go, the others that have work waiting are told to look again: a place may have come
     /// free for them. Only then, so two waiting runs don't keep waking each other.
@@ -190,6 +193,8 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     public System.Text.Json.Nodes.JsonObject PageOf(EngineeringRun run)
     {
         var page = EngineeringBoard.Page(run, Sight(run.RunId));
+        // The third number beside the run's own two: the sessions all of this profile's runs share, and how many have work now.
+        (page["concurrency"]!["profileCapacity"], page["concurrency"]!["profileBusy"]) = (MaxSessions, Busy);
         if (TroubleOf(run.RunId) is { } trouble) page["trouble"] = trouble;
         if (Landing(run.RunId)) page["landing"] = true;
         return page;

@@ -1,0 +1,42 @@
+{
+  "about": "What the start dialog holds (form) and the message it sends for it (message). tests/web/engineering-checks.test.js builds the message from the form with the dialog's own function; EngineeringCheckSetupTests reads the message with the host's parser. Change both tests' expectations with it.",
+  "form": {
+    "session": "s1",
+    "goal": "  Raise the limit.  ",
+    "writer": "codex",
+    "writers": 3,
+    "atOnce": 2,
+    "taskMinutes": 30,
+    "reviewer": "claude",
+    "reviewer2": "",
+    "constraints": "Leave docs alone.\n\nNo new packages.\n",
+    "checkMinutes": 7,
+    "shared": "test database",
+    "workersChoose": true,
+    "rows": [
+      { "id": "r-1", "line": "npm test", "kind": "tests", "counted": "junit", "values": { "junit": "reports/a.xml", "trx": "old/*.trx" }, "min": 3 },
+      { "id": "r-2", "line": "dotnet build", "kind": "", "counted": "", "values": {}, "min": 1 },
+      { "id": "r-3", "line": " npm test ", "kind": "tests", "counted": "names", "values": { "names": "^ok \\d+ - (.+)$" }, "min": 1 },
+      { "id": "r-4", "line": "   ", "kind": "", "counted": "", "values": {}, "min": 1 }
+    ]
+  },
+  "message": {
+    "id": "s1",
+    "goal": "  Raise the limit.  ",
+    "writer": "codex",
+    "writers": 3,
+    "atOnce": 2,
+    "taskMinutes": 30,
+    "reviewer": "claude",
+    "reviewer2": "",
+    "constraints": "Leave docs alone.\n\nNo new packages.\n",
+    "checkSteps": [
+      { "id": "r-1", "line": "npm test", "kind": "tests", "counted": "junit", "value": "reports/a.xml", "min": 3 },
+      { "id": "r-2", "line": "dotnet build", "kind": "", "counted": "", "value": "", "min": 1 },
+      { "id": "r-3", "line": "npm test", "kind": "tests", "counted": "names", "value": "^ok \\d+ - (.+)$", "min": 1 }
+    ],
+    "shared": "test database",
+    "checkMinutes": 7,
+    "workersChoose": true
+  }
+}

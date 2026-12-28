@@ -6008,63 +6008,132 @@ function runNumbers(run) {
   ].filter(Boolean).join(' · ') + '.';
 }
 
-/** Start a run in a session: the goal, who writes and who reviews, and the checks LlamaTree verifies the result with. */
+/**
+ * Start a run in a session: the goal, who writes and who reviews, how many work at once, what binds everyone
+ * (constraints), and the checks LlamaTree verifies the result with. Each check is a row of its own, known by an id
+ * that has nothing to do with what its command says or where it stands (EngineeringChecks), so two rows with the same
+ * command are two checks with their own settings; the host is asked how it would take each (engineering.checks).
+ */
 function showStartRunDialog(s) {
+  const EC = EngineeringChecks;
+  const lim = () => state.runLimits ?? {};
   const own = agentOf(s.command);
-  const goal = h('textarea', { class: 'first-prompt', spellcheck: 'false', maxlength: String(state.runLimits?.goal ?? 6000), placeholder: 'What the run is to get done, and what it must not touch.' });
+  const goal = h('textarea', { class: 'first-prompt', spellcheck: 'false', maxlength: String(lim().goal ?? 6000), placeholder: 'What the run is to get done, and what it must not touch.' });
   const writer = h('select', {});
-  const writers = h('select', { title: 'How many sessions may write at once, each on a task of its own in a worktree of its own' },
-    Array.from({ length: state.runLimits?.writers ?? 3 }, (_, i) => h('option', { value: String(i + 1) }, i === 0 ? 'one session' : `up to ${i + 1} sessions`)));
+  const writers = h('select', { title: 'The writer pool: how many sessions may write, each on a task of its own in a worktree of its own' },
+    Array.from({ length: lim().writers ?? 3 }, (_, i) => h('option', { value: String(i + 1) }, i === 0 ? 'one session' : `up to ${i + 1} sessions`)));
+  const atOnce = h('input', { type: 'number', min: '1', max: String(lim().atOnce ?? 4), value: '2', style: 'width:70px', title: 'How many of this run’s sessions may have a task at the same time. Reviewers count towards it while they review.' });
+  const taskMinutes = h('input', { type: 'number', min: String(lim().taskMinutesMin ?? 5), max: String(lim().taskMinutesMax ?? 240), value: '45', style: 'width:80px', title: 'How long a worker may take over one task, not counting the time it waits for you. One that runs over is stopped, and its task is yours to give out again.' });
   const reviewer = h('select', {});
   const reviewer2 = h('select', {});
-  const checks = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'dotnet test' });
+  const constraints = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'Leave the public API as it is.\nNo new packages.' });
+  const constraintNote = h('div', { class: 'help' });
+  const numbers = h('div', { class: 'run-numbers' });
   const minutes = h('input', { type: 'number', min: '1', max: '120', value: '10', style: 'width:80px' });
   const choose = h('input', { type: 'checkbox' });
   const shared = h('input', { type: 'text', spellcheck: 'false', maxlength: '300', placeholder: 'for example: test database, port 5432' });
   const error = h('div', { class: 'form-error', hidden: true });
   const go = h('button', { class: 'btn primary' }, 'Start run');
-  // Each check as the person set it, by its command: whether it is a command or there to run tests, and how those are known.
-  const set = new Map();
-  const rows = h('div', { class: 'run-check-rows' });
-  const lines = () => checks.value.split('\n').map((l) => l.trim()).filter(Boolean);
-  const sent = () => lines().map((line) => ({ line, ...(set.get(line) ?? { kind: '', counted: '', value: '', min: 1 }) }));
-  let asked = 0;
+  const rowsEl = h('div', { class: 'run-check-rows' });
+  let rows = [EC.newRow('')];   // each check, by its own id
+  let found = new Map();        // what the host said of each, by that id
+  let asked = 0, later = 0;
+
   const describe = async () => {
     const mine = ++asked;
-    if (lines().length === 0) { fill(rows); return; }
-    let found;
-    try { found = await request('engineering.checks', { checkSteps: sent() }); } catch { return; }
+    const sent = EC.sentRows(rows);
+    if (sent.length === 0) { found = new Map(); renderRows(); return; }
+    let got;
+    try { got = await request('engineering.checks', { checkSteps: sent }); } catch { return; }
     if (mine !== asked) return;
-    fill(rows, found.map((c) => {
-      const mineIs = set.get(c.line) ?? { kind: '', counted: '', value: '', min: 1 };
-      const change = (patch) => { set.set(c.line, { ...mineIs, ...patch }); describe(); };
-      const choice = mineIs.kind || (c.tests ? 'tests' : c.looksLikeTests && c.error ? '' : 'command');
-      const kind = h('select', { title: 'What this check is', onchange: (e) => change({ kind: e.target.value }) },
-        choice === '' && h('option', { value: '', selected: true }, 'Choose…'),
-        h('option', { value: 'command', selected: choice === 'command' }, 'Command'),
-        h('option', { value: 'tests', selected: choice === 'tests' }, 'Required tests'));
-      const how = choice === 'tests' && h('select', { title: 'How LlamaTree knows which tests ran', onchange: (e) => change({ kind: 'tests', counted: e.target.value, value: '' }) },
-        c.reads && h('option', { value: '', selected: !mineIs.counted }, 'As this runner prints it (a number)'),
-        !c.reads && !mineIs.counted && h('option', { value: '', selected: true }, 'Choose how they are known…'),
-        h('option', { value: 'trx', selected: mineIs.counted === 'trx' }, 'A TRX report it writes (names)'),
-        h('option', { value: 'junit', selected: mineIs.counted === 'junit' }, 'A JUnit XML report it writes (names)'),
-        h('option', { value: 'names', selected: mineIs.counted === 'names' }, 'Names it prints (a pattern)'),
-        h('option', { value: 'count', selected: mineIs.counted === 'count' }, 'A number it prints (a pattern)'));
-      const value = choice === 'tests' && mineIs.counted && h('input', {
-        type: 'text', spellcheck: 'false', maxlength: '300', value: mineIs.value,
-        placeholder: mineIs.counted === 'trx' ? 'TestResults/*.trx' : mineIs.counted === 'junit' ? 'reports/junit.xml' : mineIs.counted === 'names' ? '^ok \\d+ - (.+)$' : '(\\d+) passed',
-        title: mineIs.counted === 'trx' || mineIs.counted === 'junit' ? 'Where the command writes its report, from the top of the repository. * stands for part of a file’s name.' : 'A pattern for what the command prints. The part in brackets is ' + (mineIs.counted === 'names' ? 'a test’s name: each match is one test.' : 'how many tests ran.'),
-        onchange: (e) => change({ value: e.target.value.trim() }),
-      });
-      const least = choice === 'tests' && h('input', { type: 'number', min: '1', max: '1000000', value: String(mineIs.min || 1), style: 'width:70px', title: 'The fewest tests it must be seen to run', onchange: (e) => change({ min: Math.max(1, Number(e.target.value) || 1) }) });
-      return h('div', { class: 'run-check-row' + (c.error ? ' warn' : '') },
-        h('code', {}, c.line),
-        h('div', { class: 'inline' }, kind, how, value, least && h('span', { class: 'help' }, 'at least'), least),
-        h('div', { class: c.error ? 'form-error' : 'help' }, c.error ?? c.text));
-    }));
+    found = EC.described(got);
+    renderRows();
   };
-  let later = 0;
-  checks.addEventListener('input', () => { clearTimeout(later); later = setTimeout(describe, 300); });
+  const soon = () => { clearTimeout(later); later = setTimeout(describe, 300); };
+  // A choice redraws at once; typing doesn't (the box being typed in stays as it is) and asks the host a moment later.
+  const change = (id, patch, typing) => { rows = EC.edit(rows, id, patch); if (typing) soon(); else { renderRows(); describe(); } };
+  const replace = (next) => { rows = next; renderRows(); describe(); };
+
+  function renderRows() {
+    // Redrawn under the person's fingers when the host answers: the box they are in, and where they are in it, is kept.
+    const at = document.activeElement;
+    const kept = at && rowsEl.contains(at) && at.dataset.row ? { row: at.dataset.row, field: at.dataset.field, start: at.selectionStart, end: at.selectionEnd } : null;
+    const most = lim().checks ?? 8;
+    fill(rowsEl, rows.map((row, i) => {
+      const c = found.get(row.id);
+      const has = row.line.trim().length > 0;
+      const choice = row.kind || (!c ? '' : c.tests ? 'tests' : c.needsPurpose ? '' : 'command');
+      const line = h('input', {
+        type: 'text', spellcheck: 'false', maxlength: '2000', value: row.line, placeholder: i === 0 ? 'dotnet test' : 'another command', 'data-row': row.id, 'data-field': 'line',
+        title: 'One command, run as written in a clean copy of the result: not by a shell, and not by an AI',
+        oninput: (e) => change(row.id, { line: e.target.value }, true),
+      });
+      const kind = has && h('select', { title: 'What this check is', 'data-row': row.id, 'data-field': 'kind', onchange: (e) => change(row.id, { kind: e.target.value }) },
+        choice === '' && h('option', { value: '', selected: true }, 'Choose what it is…'),
+        h('option', { value: 'command', selected: choice === 'command' }, 'Command: passes when it ends well'),
+        h('option', { value: 'tests', selected: choice === 'tests' }, 'Required tests: must be seen to run them'));
+      const how = has && choice === 'tests' && h('select', { title: 'How LlamaTree knows which tests ran', 'data-row': row.id, 'data-field': 'counted', onchange: (e) => change(row.id, { kind: 'tests', counted: e.target.value }) },
+        c?.reads && h('option', { value: '', selected: !row.counted }, 'As this runner prints it (a number)'),
+        !c?.reads && !row.counted && h('option', { value: '', selected: true }, 'Choose how they are known…'),
+        h('option', { value: 'trx', selected: row.counted === 'trx' }, 'A TRX report it writes (names)'),
+        h('option', { value: 'junit', selected: row.counted === 'junit' }, 'A JUnit XML report it writes (names)'),
+        h('option', { value: 'names', selected: row.counted === 'names' }, 'Names it prints (a pattern)'),
+        h('option', { value: 'count', selected: row.counted === 'count' }, 'A number it prints (a pattern)'));
+      const value = has && choice === 'tests' && row.counted && h('input', {
+        type: 'text', spellcheck: 'false', maxlength: '300', value: row.values[row.counted] ?? '', 'data-row': row.id, 'data-field': 'value',
+        placeholder: row.counted === 'trx' ? 'TestResults/*.trx' : row.counted === 'junit' ? 'reports/junit.xml' : row.counted === 'names' ? '^ok \\d+ - (.+)$' : '(\\d+) passed',
+        title: row.counted === 'trx' || row.counted === 'junit' ? 'Where the command writes its report, from the top of the repository. * stands for part of a file’s name.' : 'A pattern for what the command prints. The part in brackets is ' + (row.counted === 'names' ? 'a test’s name: each match is one test.' : 'how many tests ran.'),
+        oninput: (e) => change(row.id, { value: e.target.value }, true),
+      });
+      const least = has && choice === 'tests' && h('input', { type: 'number', min: '1', max: '1000000', value: String(row.min), style: 'width:80px', title: 'The fewest tests it must be seen to run', 'data-row': row.id, 'data-field': 'min',
+        oninput: (e) => change(row.id, { min: e.target.value === '' ? 1 : Number(e.target.value) }, true) });
+      return h('div', { class: 'run-check-row' + (c?.error ? ' warn' : '') },
+        h('div', { class: 'inline' }, line,
+          h('button', { class: 'btn', title: 'Move this check up. What is set for it goes with it.', disabled: i === 0, onclick: () => replace(EC.move(rows, row.id, -1)) }, '↑'),
+          h('button', { class: 'btn', title: 'Move this check down. What is set for it goes with it.', disabled: i === rows.length - 1, onclick: () => replace(EC.move(rows, row.id, 1)) }, '↓'),
+          h('button', { class: 'btn', title: 'Remove this check', disabled: rows.length === 1 && !has, onclick: () => replace(rows.length === 1 ? [EC.newRow('')] : EC.remove(rows, row.id)) }, 'Remove')),
+        has && h('div', { class: 'inline' }, kind, how, value, least && h('span', { class: 'help' }, 'at least'), least, least && h('span', { class: 'help' }, 'tests')),
+        // Looks like a way of running tests and can't be read: which it is is the person's to say, and either answer is one click.
+        has && c?.needsPurpose && h('div', { class: 'inline run-actions' },
+          h('span', { class: 'form-error' }, 'This looks like it runs tests, and LlamaTree can’t read from it whether any ran. Which is it?'),
+          h('button', { class: 'btn', title: 'It passes when it ends well. It is never taken to have run a test.', onclick: () => change(row.id, { kind: 'command' }) }, 'A command'),
+          h('button', { class: 'btn', title: 'It must be seen to run tests: you then say how they are known, a report it writes or a pattern for what it prints.', onclick: () => change(row.id, { kind: 'tests' }) }, 'Required tests')),
+        has && c && !(c.needsPurpose && !row.kind) && h('div', { class: c.error ? 'form-error' : 'help' }, c.error ?? c.text),
+        // What was set for it doesn't fit together: it is shown, with the way to clear it, and never left out without a word.
+        has && c?.conflict && h('div', { class: 'inline run-actions' },
+          h('button', { class: 'btn', title: 'Clears how its tests are known, where its report is and the fewest it must run. Its command and what it is stay.', onclick: () => replace(rows.map((r) => (r.id === row.id ? EC.clearSettings(r) : r))) }, 'Clear what doesn’t fit'),
+          row.kind !== 'tests' && h('button', { class: 'btn', onclick: () => change(row.id, { kind: 'tests' }) }, 'Make it Required tests')),
+        // A preview: nothing about the command changes unless this is pressed.
+        has && c?.suggest && h('div', { class: 'run-suggest' },
+          h('div', { class: 'help' }, c.suggest.text),
+          c.suggest.add.length > 0 && h('div', { class: 'help' }, 'It would read: ', h('code', {}, c.suggest.line)),
+          h('div', { class: 'inline run-actions' }, h('button', { class: 'btn', onclick: () => replace(rows.map((r) => (r.id === row.id ? EC.takeSuggestion(r, c.suggest) : r))) }, c.suggest.add.length > 0 ? 'Add these and read the report' : 'Read that report'))));
+    }),
+    h('div', { class: 'inline run-actions' },
+      h('button', { class: 'btn', disabled: rows.length >= most, onclick: () => { const row = EC.newRow(''); rows = [...rows, row]; renderRows(); rowsEl.querySelector(`[data-row="${row.id}"][data-field="line"]`)?.focus(); } }, 'Add a check'),
+      h('span', { class: 'help' }, `${EC.sentRows(rows).length} of up to ${most} checks.`)));
+    if (kept) {
+      const el = rowsEl.querySelector(`[data-row="${kept.row}"][data-field="${kept.field}"]`);
+      if (el) { el.focus(); try { el.setSelectionRange(kept.start, kept.end); } catch { /* a number box has no selection */ } }
+    }
+  }
+
+  // The two limits on constraints, said before they are passed: the host refuses the run rather than leave one out or cut one.
+  const limits = () => {
+    const state_ = EC.constraintState(constraints.value, lim());
+    constraintNote.className = state_.over ? 'form-error' : 'help';
+    constraintNote.textContent = state_.text + (state_.over ? '' : ' Each binds the lead and every worker.');
+    const at = EC.concurrency(writers.value, atOnce.value, lim());
+    fill(numbers, at.lines.map((l) => h('div', { class: 'help' }, l)), at.notes.map((n) => h('div', { class: 'help run-note' }, n)));
+    go.disabled = state_.over;
+    go.title = state_.over ? 'The constraints are past what a run takes: see under Constraints.' : '';
+  };
+  constraints.addEventListener('input', limits);
+  writers.addEventListener('change', limits);
+  atOnce.addEventListener('input', limits);
+  const onLimits = () => limits();   // another run took or let go of a session, or the limits arrived
+  document.addEventListener('engineering', onLimits);
+
   const agents = (installed) => {
     const have = state.agents.filter((a) => !installed || installed.includes(a.id));
     fill(writer, have.map((a) => h('option', { value: a.id, selected: a.id === own?.id }, a.name)));
@@ -6078,30 +6147,38 @@ function showStartRunDialog(s) {
     error.hidden = true;
     go.disabled = true;
     try {
-      const done = await request('engineering.start', {
-        id: s.id, goal: goal.value, writer: writer.value, writers: Number(writers.value), reviewer: reviewer.value, reviewer2: reviewer.value ? reviewer2.value : '',
-        checks: checks.value, checkSteps: sent(), shared: shared.value, checkMinutes: Number(minutes.value) || 10, workersChoose: choose.checked,
-      });
+      // The message is built where it can be tested without a window, and read by the host's EngineeringBoard.Start.
+      const done = await request('engineering.start', EC.startMessage({
+        session: s.id, goal: goal.value, writer: writer.value, writers: Number(writers.value), atOnce: Number(atOnce.value) || 2, taskMinutes: Number(taskMinutes.value) || 45,
+        reviewer: reviewer.value, reviewer2: reviewer2.value, constraints: constraints.value, rows, shared: shared.value, checkMinutes: Number(minutes.value) || 10, workersChoose: choose.checked,
+      }));
       closeModal();
       expand(s.id);
       if (done?.leftOut?.length) toast(`${done.leftOut.length} file(s) with changes not committed are left out: the run starts from the last commit.`, false, 9000);
-    } catch (e) { error.hidden = false; error.textContent = e.message; go.disabled = false; }
+    } catch (e) { error.hidden = false; error.textContent = e.message; limits(); }
   });
   openModal(`Start an engineering run in “${s.name}”`, [
     h('div', { class: 'help' }, `A preview. “${s.name}” leads: its AI plans the work as tasks and changes no files itself. LlamaTree starts a session for each task in a Git worktree of its own, combines what they made, runs your checks on the result and has it reviewed. Nothing lands on a branch of yours until you take it.`),
     field('Goal', goal),
     field('Who writes', h('div', { class: 'inline' }, writer, writers)),
+    field('At once in this run', h('div', { class: 'inline' }, atOnce, h('span', { class: 'help' }, 'sessions with a task at the same time')), 'A cap on this run, whatever the writer pool is: the lower of the two is how many writers work at once.'),
+    numbers,
+    field('Minutes a task may take', taskMinutes),
     field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on. With nobody reviewing, a result whose checks pass is shown as “Checks passed. No review requested”, and never as verified.'),
     field('Who reviews as well', reviewer2, 'Optional: a second review of the same result, made without seeing the first. The two reviewers can’t message each other until both are in.'),
-    field('Checks', checks, 'A command a line, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass. Below, say for each whether it is there to run tests: one that is must be seen to run them, all those it ran before.'),
-    rows,
+    field('Constraints', constraints, 'Optional. What the run must keep to, a line each: the lead and every worker are given all of them.'),
+    constraintNote,
+    field('Checks', rowsEl, 'Each is one command, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass. Say for each whether it is there to run tests: one that is must be seen to run them, all those it ran before. The same command can be two checks, each with its own settings.'),
     field('Minutes each check may take', minutes),
     field('What the checks can’t share', shared, 'Optional. If two goes at these checks at once would get in each other’s way (one database, one port), name each such thing, with commas between. A go waits its turn for each, whichever run it is for. Leave empty and goes may overlap.'),
     h('label', { class: 'help run-left', title: 'A writer that has handed a task in keeps its session. With this ticked, it is told when another task is ready and takes it itself; one nobody takes in ten minutes is given out as usual.' }, choose, ' Writers take their next task themselves'),
-    h('div', { class: 'help' }, 'Limits: up to 12 tasks, 45 minutes a task (time waiting for you not counted), two tries at mending a result that fails, and three changes of plan. All the runs of this profile together use up to ' + (state.runLimits?.sessions ?? 4) + ' sessions at once.'),
+    h('div', { class: 'help' }, 'Other limits: up to 12 tasks (time waiting for you is not counted against a task), two tries at mending a result that fails, and three changes of plan.'),
     error,
   ], [h('button', { class: 'btn', onclick: closeModal }, 'Cancel'), go]);
   $('#modalHost .modal').classList.add('wide');
+  onModalClose = () => document.removeEventListener('engineering', onLimits);
+  renderRows();
+  limits();
   setTimeout(() => goal.focus(), 30);
 }
 
@@ -6117,7 +6194,7 @@ function showRunDialog(s) {
   const foot = h('div', { class: 'inline run-foot' });
   const drafts = new Map();   // what's typed and not sent, kept across redraws
   let accepting = null;       // what the "accept as it is" reason being written is for: a task as it is shown (shownAs)
-  let output = null;          // { title, text, next, artifact }: what a check printed, when shown
+  let output = null;          // { title, text, next, artifact, what, state, note }: what a check printed, when shown
   let stale = false;
 
   const decide = (payload) => request('engineering.decide', { run: state.runs.get(s.id)?.runId, ...payload }).catch((e) => toast(e.message, true));
@@ -6137,8 +6214,10 @@ function showRunDialog(s) {
   const showOutput = async (e, more) => {
     try {
       const run = state.runs.get(s.id);
+      // Read by its own reference, as a log of this run and nothing else. One that is gone comes back saying so, with
+      // no text; one that was cut short when it was kept says that. Neither is ever made up from another go's output.
       const got = await request('engineering.read', { run: run.runId, artifact: e.output, cursor: more ? output.next : 0 });
-      output = { title: `${e.checks}: ${e.note || e.outcome}`, artifact: e, text: (more ? output.text : '') + got.text, next: got.next };
+      output = { title: `${e.checks}: ${e.note || e.outcome}`, artifact: e, text: (more ? output.text : '') + got.text, next: got.next, what: got.what, state: got.state, note: got.note };
       render();
     } catch (err) { toast(err.message, true); }
   };
@@ -6148,7 +6227,10 @@ function showRunDialog(s) {
     const run = state.runs.get(s.id);
     if (!run) { fill(body, h('div', { class: 'help' }, 'This run was stopped.')); fill(foot, h('button', { class: 'btn primary', onclick: closeModal }, 'Close')); return; }
     if (output) {
-      fill(body, h('div', { class: 'run-section' }, output.title), h('pre', { class: 'run-output' }, output.text),
+      fill(body, h('div', { class: 'run-section' }, output.title),
+        output.what && h('div', { class: 'help' }, output.what[0].toUpperCase() + output.what.slice(1) + '.'),
+        output.note && h('div', { class: 'form-error' }, output.note),
+        output.state !== 'expired' && h('pre', { class: 'run-output' }, output.text),
         output.next != null && h('button', { class: 'btn', onclick: () => showOutput(output.artifact, true) }, 'Show more'));
       fill(foot, h('button', { class: 'btn primary', onclick: () => { output = null; render(); } }, 'Back'));
       return;
@@ -6209,9 +6291,12 @@ function showRunDialog(s) {
           (e.reasons ?? []).filter((r) => r !== e.note).map((r) => h('div', { class: 'help' }, r)),
           // Each step for itself: what it came to, the exit code it ended with, where the two disagree, and what was shortened or is known by number only.
           (e.steps ?? []).map((st) => h('div', { class: 'help run-step' + (st.conflict ? ' conflict' : st.outcome === 'failed' ? ' failed' : '') }, st.text)),
+          // Each time a file was broken on purpose for this go, with its own output: a second try doesn't take the first one's place.
+          (e.probes ?? []).map((p) => h('div', { class: 'inline run-actions' }, h('span', { class: 'help' }, p.text),
+            p.output && h('button', { class: 'btn', title: 'The same checks on a copy with ' + p.file + ' broken on purpose, to see which of them notice',
+              onclick: () => showOutput({ checks: e.checks, note: `With ${p.file} broken on purpose${p.of > 1 ? ` (try ${p.try} of ${p.of})` : ''}`, outcome: '', output: p.output }, false) }, 'Show what they printed'))),
           h('div', { class: 'inline run-actions' }, h('span', { class: 'help' }, `${e.for === 'landing' ? 'for your branch, ' : ''}on ${e.candidate.slice(0, 10)} · `, liveTime(e.at)),
-            e.output && h('button', { class: 'btn', onclick: () => showOutput(e, false) }, 'Show what they printed'),
-            e.brokeOutput && h('button', { class: 'btn', title: 'The same checks with ' + e.broke + ' broken on purpose in a copy, to see which of them notice', onclick: () => showOutput({ checks: e.checks, note: 'With ' + e.broke + ' broken on purpose', outcome: '', output: e.brokeOutput }, false) }, 'With a file broken')))),
+            e.output ? h('button', { class: 'btn', onclick: () => showOutput(e, false) }, 'Show what they printed') : h('span', { class: 'help' }, 'What they printed wasn’t kept.')))),
       ],
       // What the result is said to be is the run's one decision, as the lead's tools and the record have it: “Verified” only
       // for that label, each review as the state it is in, and what was accepted with what it was accepted for.
@@ -6251,7 +6336,13 @@ function showRunDialog(s) {
       run.over && h('div', { class: 'inline run-actions' },
         h('button', { class: 'btn', title: 'Writes what this run was asked, what it came to, the exact files its checks ran on, each command and each result, who reviewed, and what you accepted and why: as record.md and record.json, on this computer. With it and the repository, anyone can check a branch against the run without LlamaTree. Nothing is sent anywhere.',
           onclick: () => request('engineering.record', { run: run.runId }).then((r) => toast('The record is in ' + r.path)).catch((e) => toast(e.message, true)) }, 'Write this run’s record…')),
-      h('div', { class: 'help' }, `Checks: ${run.checks.join(' · ') || 'none'}. Takes part: ${run.roles.map((r) => `${r.title} (${r.command}${r.max > 1 ? ` ×${r.max}` : ''})`).join(', ')}.`),
+      // Each check as it was set, a row each: two with the same command are two, told apart by what was set for them.
+      h('div', { class: 'help' }, 'Checks: ', (run.checkRows ?? []).length === 0 ? 'none.' : run.checkRows.map((r) => h('div', { title: r.judged }, h('code', {}, r.line),
+        r.tests ? ` · required tests, at least ${r.atLeast}${r.report ? `, known from the ${r.report === 'trx' ? 'TRX' : 'JUnit'} report at ${r.reportAt}` : r.namePattern ? ', known by the names it prints' : ', counted from what it prints'}` : ' · command'))),
+      h('div', { class: 'help' }, `Takes part: ${run.roles.map((r) => `${r.title} (${r.command}${r.max > 1 ? ` ×${r.max}` : ''})`).join(', ')}.`),
+      // The limits as they were chosen: three numbers, kept apart.
+      run.concurrency && h('div', { class: 'help' }, `Writer pool: ${run.concurrency.writerPool}. At once in this run: ${run.concurrency.atOnce} sessions with a task, so ${run.concurrency.effective} ${run.concurrency.effective === 1 ? 'writer' : 'writers'} at once. This profile’s runs share ${run.concurrency.profileCapacity} sessions, ${run.concurrency.profileBusy} with work now. A task may take ${run.taskMinutes} minutes.`),
+      (run.constraints ?? []).length > 0 && h('div', { class: 'help' }, 'Constraints: ', run.constraints.map((c) => h('div', {}, c))),
       run.summary && h('div', { class: 'help', title: 'For comparing one run with another, or with one agent doing the same task alone from the same commit with the same checks. What the agents used (tokens, cost) isn’t known to LlamaTree.' }, runNumbers(run)));
     fill(foot,
       !run.over && !run.quarantined && h('button', { class: 'btn danger', onclick: () => confirmDialog('Stop this run?', 'Its workers’ sessions are stopped and nothing more is started. What they committed so far is kept in the repository; their worktrees stay for you to look at or remove.', 'Stop run', true, () => decide({ action: 'stop' })) }, 'Stop run'),

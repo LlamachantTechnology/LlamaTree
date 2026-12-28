@@ -27,6 +27,15 @@ internal static class EngineeringRecord
         var result = EngineeringBoard.Result(run);
         var decision = ResultDecision.Of(run);
         string? Digest(string? reference) => reference != null && output(reference) is { } text ? "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text))) : null;
+        // Each time a file was broken on purpose, told apart: which try, which file in a copy of which commit, what the
+        // checks came to and what each step did, and its own output by digest, with where that output stands
+        // ("kept", "cut" short when it was kept, "expired" from the disk since, or "missing": never kept).
+        JsonArray Tries(IReadOnlyList<EngineeringProbe> tries) => new([.. tries.Select(p => (JsonNode)new JsonObject
+        {
+            ["id"] = p.Id.Length > 0 ? p.Id : null, ["try"] = p.Number, ["of"] = tries.Count, ["file"] = p.File, ["commit"] = p.Commit, ["outcome"] = p.Outcome, ["at"] = p.At?.ToString("o"),
+            ["output"] = Digest(p.LogRef), ["outputState"] = EngineeringLogs.StateOf(p.LogRef, output), ["stoppedBeforeAnyTest"] = p.BeforeTests, ["said"] = EngineeringLogs.ProbeText(p, tries.Count),
+            ["steps"] = new JsonArray([.. p.Steps.Select(s => (JsonNode)new JsonObject { ["step"] = s.Step, ["check"] = s.CheckId, ["command"] = s.Command, ["ran"] = s.Ran, ["outcome"] = s.Outcome, ["noticed"] = s.Noticed })]),
+        })]);
         return new JsonObject
         {
             ["format"] = Format, ["madeBy"] = "LlamaTree engineering run", ["madeAt"] = now.ToString("o"),
@@ -47,7 +56,7 @@ internal static class EngineeringRecord
                 ["id"] = c.Id, ["name"] = c.Name, ["version"] = c.Version,
                 ["commands"] = new JsonArray([.. c.Steps.Select(s => (JsonNode)new JsonObject
                 {
-                    ["command"] = EngineeringBoard.Line(s), ["mustRunTests"] = s.Tests, ["atLeast"] = s.Tests ? Math.Max(1, s.MinTests) : null, ["judged"] = EngineeringBoard.Judged(s),
+                    ["id"] = s.Id, ["command"] = EngineeringBoard.Line(s), ["mustRunTests"] = s.Tests, ["atLeast"] = s.Tests ? Math.Max(1, s.MinTests) : null, ["judged"] = EngineeringBoard.Judged(s),
                     ["report"] = s.Report, ["reportAt"] = s.ReportPath, ["countPattern"] = s.CountPattern, ["namePattern"] = s.NamePattern, ["minutes"] = Math.Round(s.TimeoutSeconds / 60.0, 1),
                 })]),
                 ["cannotShare"] = new JsonArray([.. c.Resources.Select(r => (JsonNode)r)]),
@@ -57,13 +66,14 @@ internal static class EngineeringRecord
                 ["id"] = e.EvidenceId, ["checks"] = e.ProfileId, ["checksVersion"] = e.ProfileVersion, ["commit"] = e.CandidateCommit, ["tree"] = e.TreeId, ["outcome"] = e.Outcome,
                 ["exitCode"] = e.ExitCode, ["tests"] = e.Tests, ["note"] = e.Note, ["machine"] = e.EnvironmentId, ["at"] = e.At.ToString("o"),
                 ["for"] = e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? "what would land on a branch that had moved" : "the result",
-                ["output"] = Digest(e.LogRef),
+                ["output"] = Digest(e.LogRef), ["outputState"] = EngineeringLogs.StateOf(e.LogRef, output),
                 // What the verdict rests on. Null where a run was kept before this was noted: not known, which isn't the same as none.
                 ["heldAgainst"] = e.BaselineId == null ? null : new JsonObject { ["commit"] = run.BaseCommit, ["checksTriedThere"] = e.BaselineId },
                 ["earlierRules"] = EngineeringBoard.Earlier(run, e) ? EngineeringBoard.EarlierNote : null,
                 ["comparedWith"] = e.BaselineCommit, ["why"] = e.Reasons == null ? null : new JsonArray([.. e.Reasons.Select(r => (JsonNode)r)]),
                 ["missingTests"] = e.Missing == null ? null : new JsonArray([.. e.Missing.Select(m => (JsonNode)m)]), ["countOnly"] = e.CountOnly,
                 ["brokenOnPurpose"] = e.Broke, ["stoppedBeforeAnyTest"] = e.NoticedBeforeTests, ["brokenOutput"] = Digest(e.BrokenLogRef),
+                ["probes"] = Tries(EngineeringLogs.Probes(e)),
                 ["steps"] = e.Steps == null ? null : new JsonArray([.. e.Steps.Select((s, i) => (JsonNode)new JsonObject
                 {
                     ["command"] = s.Command, ["mustRunTests"] = s.Tests, ["ran"] = s.Ran, ["exitCode"] = s.ExitCode, ["tests"] = s.Executed, ["passed"] = s.Passed, ["failed"] = s.Failed, ["skipped"] = s.Skipped,
@@ -74,6 +84,12 @@ internal static class EngineeringRecord
                 })]),
             })]),
             ["beforeTheWork"] = new JsonArray([.. EngineeringBoard.Preflight(run).Select(p => (JsonNode)new JsonObject { ["checks"] = p.Checks, ["found"] = p.Text, ["asItShouldBe"] = p.Tone != "danger" })]),
+            // The checks as they were tried before the work came in, each with its own output and every try with a file broken.
+            ["beforeTheWorkGoes"] = new JsonArray([.. (run.Preflight?.Checks ?? []).Select(p => (JsonNode)new JsonObject
+            {
+                ["checks"] = p.ProfileId, ["checksVersion"] = p.ProfileVersion, ["commit"] = run.BaseCommit, ["tree"] = p.Tree, ["outcome"] = p.Outcome,
+                ["output"] = Digest(p.LogRef), ["outputState"] = p.Unavailable != null ? null : EngineeringLogs.StateOf(p.LogRef, output), ["probes"] = Tries(EngineeringLogs.Probes(p, run.BaseCommit)),
+            })]),
             ["reviews"] = new JsonArray([.. run.Tasks.Where(t => t.Kind == TaskKind.Review).Select(t =>
             {
                 var a = run.Attempt(t.CurrentAttemptId);
@@ -123,6 +139,17 @@ internal static class EngineeringRecord
     public static string Text(JsonObject record)
     {
         string S(JsonNode? n) => n?.ToString() ?? "";
+        // Where what was printed stands, after its digest: never left to be taken for whole, or for there, when it isn't.
+        string Output(JsonNode of, string what) => S(of["outputState"]) switch
+        {
+            EngineeringLogs.Expired => $" {what} is no longer kept.",
+            EngineeringLogs.CutShort => $" Output {S(of["output"])}; it was cut short when it was kept, and the rest was never kept.",
+            _ => of["output"] != null ? $" Output {S(of["output"])}." : "",
+        };
+        void Tries(StringBuilder to, JsonNode of)
+        {
+            foreach (var t in of["probes"]?.AsArray() ?? []) to.Append($"  - {S(t!["said"])}{Output(t, "Its output")}\n");
+        }
         var text = new StringBuilder($"# Engineering run {S(record["run"])}\n\n{S(record["goal"])}\n\n");
         // What it came to is the decision, in its own words: the run's state says only when it was over.
         if (record["decision"] is { } decision)
@@ -144,10 +171,12 @@ internal static class EngineeringRecord
         text.Append("\n## Each go at them\n\n");
         foreach (var g in record["goes"]!.AsArray())
         {
-            text.Append($"- {S(g!["at"])}: **{S(g["outcome"])}** on `{S(g["commit"])}` (tree `{S(g["tree"])}`), for {S(g["for"])}{(g["tests"] != null ? $", {S(g["tests"])} tests" : "")}. {S(g["note"])}{(g["output"] != null ? $" Output {S(g["output"])}." : "")}\n");
+            text.Append($"- {S(g!["at"])}: **{S(g["outcome"])}** on `{S(g["commit"])}` (tree `{S(g["tree"])}`), for {S(g["for"])}{(g["tests"] != null ? $", {S(g["tests"])} tests" : "")}. {S(g["note"])}{Output(g, "Its output")}\n");
             if (g["comparedWith"] != null) text.Append($"  - A failure was compared with `{S(g["comparedWith"])}`.\n");
             foreach (var why in g["why"]?.AsArray() ?? []) text.Append($"  - {S(why)}\n");
+            // The files, then each try for itself; a record written before they were told apart has only the files' names.
             if (g["brokenOnPurpose"] != null) text.Append($"  - Broken on purpose in a copy, to see which steps notice: {S(g["brokenOnPurpose"])}.\n");
+            Tries(text, g);
             if (g["heldAgainst"] != null) text.Append($"  - Held against the same checks on `{S(g["heldAgainst"]!["commit"])}`, the commit the run started from.\n");
             if (g["earlierRules"] != null) text.Append($"  - {S(g["earlierRules"])}\n");
             else if (g["steps"] == null) text.Append("  - What each step did wasn't recorded for this go: not known.\n");
@@ -155,6 +184,11 @@ internal static class EngineeringRecord
         }
         if (record["beforeTheWork"]!.AsArray().Count > 0) text.Append("\n## The checks, tried before the work came in\n\n");
         foreach (var p in record["beforeTheWork"]!.AsArray()) text.Append($"- {(p!["asItShouldBe"]!.GetValue<bool>() ? "" : "**Look at this.** ")}{S(p["found"])}\n");
+        foreach (var p in record["beforeTheWorkGoes"]?.AsArray() ?? [])
+        {
+            if (p!["outputState"] != null) text.Append($"- {S(p["checks"])} on `{S(p["commit"])}`: **{S(p["outcome"])}**.{Output(p, "Its output")}\n");
+            Tries(text, p);
+        }
         text.Append("\n## Reviews\n\n");
         if (record["reviews"]!.AsArray().Count == 0) text.Append("- No review was requested: nobody but its writers has read the result.\n");
         foreach (var r in record["reviews"]!.AsArray())

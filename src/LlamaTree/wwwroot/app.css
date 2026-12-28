@@ -2126,6 +2126,11 @@ button.chip.run-mark:hover { background: var(--hover-strong); }
 .run-check-row code { font-size: 12px; }
 .run-check-row .inline { flex-wrap: wrap; gap: 6px; }
 .run-check-row input[type=text] { flex: 1; min-width: 180px; }
+.run-check-row .btn { flex: none; }
+.run-suggest { border: 1px dashed var(--border); border-radius: 4px; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+.run-suggest code { overflow-wrap: anywhere; user-select: text; }
+.run-numbers { display: flex; flex-direction: column; gap: 2px; margin: -4px 0 10px; }
+.run-numbers .help.run-note { color: var(--text-dim); border-left: 2px solid var(--warn); padding-left: 6px; }
 .run-summary { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9em; overflow: auto; user-select: text; }
 .run-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .run-accept { display: flex; flex-direction: column; gap: 6px; }
