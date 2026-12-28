@@ -614,7 +614,16 @@ public class EngineeringOriginTests
         Assert.Null(not.Steps[0].Origin);   // a build runs no tests: nothing is asked of it
 
         // Every folder the steps' processes wrote what they loaded into is gone again.
-        Assert.Equal(leftBefore, Traces());
+        // Held as "nothing more is left than there was": other tests share the machine's temporary folder, so a folder
+        // of theirs that was there before may be gone by now, and one of theirs that is there now goes when their step
+        // ends. One of this test's that was left would stay, however long it is waited for.
+        var left = Traces().Except(leftBefore).ToArray();
+        for (var waited = 0; left.Length > 0 && waited < 120; waited++)
+        {
+            await Task.Delay(500);
+            left = [.. left.Where(Directory.Exists)];
+        }
+        Assert.Empty(left);
     }
 
     /// <summary>

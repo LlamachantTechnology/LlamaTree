@@ -305,7 +305,15 @@ public class EngineeringExamplesRunTests
         // Nothing was left in the repository by any of it, and the kept files are as recorded.
         Assert.Equal("", b.Repo.Git("status", "--porcelain"));
         Assert.Null(sets.Changed(b.RunId, newer));
-        Assert.Empty(Directory.EnumerateDirectories(Path.GetTempPath(), "llamatree-examples-*"));
+        // Other tests share the machine's temporary folder, and a folder of theirs goes when their evaluator ends: one
+        // that this run left would stay, however long it is waited for.
+        var left = Directory.EnumerateDirectories(Path.GetTempPath(), "llamatree-examples-*").ToArray();
+        for (var waited = 0; left.Length > 0 && waited < 120; waited++)
+        {
+            await Task.Delay(500);
+            left = [.. left.Where(Directory.Exists)];
+        }
+        Assert.Empty(left);
     }
 
     private static string? ExamplesLog(Bench b, BehaviourEvidence e) => b.Runs.Store.ReadArtifact(b.RunId, e.LogRef!);
