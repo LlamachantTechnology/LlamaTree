@@ -49,7 +49,9 @@ internal static class CheckPolicy
     /// the copy, no longer settles it), and a count alone doesn't stand once the work touched its own tests. 4: the
     /// tests' own assembly is never taken for the application they test (a strict grade given under 3 could rest on
     /// that alone), a failure read from one report file of several stays a failure, and a TRX report whose totals
-    /// and rows disagree by kind isn't relied on. It goes
+    /// and rows disagree by kind isn't relied on. 5: a changed file is the code of every project whose own file
+    /// names it, whatever it is called and wherever it lies, and a text file or a picture inside a project's folder
+    /// is that project's and no documentation (a strict grade given under 4 could have passed either over). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.

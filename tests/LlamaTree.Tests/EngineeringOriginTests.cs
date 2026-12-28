@@ -841,6 +841,234 @@ public class EngineeringOriginTests
     }
 
     /// <summary>
+    /// The same three projects, with a source file of the application's kept outside its folder and compiled into it
+    /// by a linked item: shared/LatestRates.cs. No project's folder holds it, and "Latest" has the letters of "test"
+    /// in it, which makes it no test. The work that changed only it changed the application that compiles it, and
+    /// the helper the tests loaded doesn't make the step strict.
+    /// </summary>
+    [Fact]
+    public async Task A_source_file_a_project_compiles_from_outside_its_folder_is_that_projects_code_whatever_it_is_called()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        const string Plain = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework></PropertyGroup>LINKED
+            </Project>
+            """;
+        static string Rates(int rate) => $"namespace App;\npublic static class LatestRates {{ public static int Rate() => {rate}; }}\n";
+        f.Start(("src/App/App.csproj", Plain.Replace("LINKED", "\n  <ItemGroup><Compile Include=\"../../shared/LatestRates.cs\" Link=\"LatestRates.cs\" /></ItemGroup>")),
+            ("src/App/Booking.cs", DotNetProject.Booking("<")), ("shared/LatestRates.cs", Rates(1)),
+            ("src/FixtureSupport/FixtureSupport.csproj", Plain.Replace("LINKED", "")), ("src/FixtureSupport/Numbers.cs", "namespace FixtureSupport;\npublic static class Numbers { public static int Two() => 2; }\n"),
+            ("tests/Suite.Tests/Suite.Tests.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+                    <PackageReference Include="xunit" Version="2.9.3" />
+                    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+                    <ProjectReference Include="../../src/App/App.csproj" />
+                    <ProjectReference Include="../../src/FixtureSupport/FixtureSupport.csproj" />
+                  </ItemGroup>
+                </Project>
+                """),
+            ("tests/Suite.Tests/SuiteTests.cs", "public class SuiteTests { [Xunit.Fact] public void Holds() => Xunit.Assert.Equal(2, FixtureSupport.Numbers.Two()); }\n"));
+        static CheckStep Step(params string[] arguments) => new CheckStep { Executable = "dotnet", Arguments = [.. arguments], TimeoutSeconds = 600 }.Recognised();
+        var verifier = new Verifier(f.Runner);
+        var profile = EngineeringVerificationTests.Fixture.Profile(Step("test", "tests/Suite.Tests", "-nologo", "--logger", "trx;LogFileName=r.trx", "--results-directory", "TestResults"));
+        (profile.Steps[0].Report, profile.Steps[0].ReportPath, profile.Steps[0].CountPattern) = (TestReports.Trx, "TestResults/*.trx", null);
+        var plain = await f.Runner.RunAsync(f.Repo.Root, f.Run, profile, f.Base, everyStep: true, origin: false);
+        Assert.True(plain.Outcome == CheckOutcome.Passed, plain.Note + "\n" + f.Log(plain));
+        var start = new PreflightCheck { ProfileId = profile.Id, ProfileVersion = profile.Version, Outcome = CheckOutcome.Passed, Steps = [plain.Steps!.Single()], Tree = plain.TreeId, EnvironmentId = CheckRunner.EnvironmentOf(profile) };
+
+        var application = f.Branch("rates", ("shared/LatestRates.cs", Rates(2)));
+        var not = await verifier.CandidateAsync(f.Run, profile, application, start, null, [], default);
+        var seen = not.Steps!.Single();
+        Assert.True(OriginRules.Grade(seen.Origin!) != OriginGrade.Strict, "strict: " + seen.Origin!.Loaded.Why);
+        Assert.Contains(not.Reasons!, r => r.Contains("The work changed src/App (App.dll)") && r.Contains("the test process loaded FixtureSupport.dll") && r.Contains("and not App.dll"));
+        Assert.True(not.Outcome == CheckOutcome.Incomplete, not.Outcome + ": " + not.Note + "\n" + f.Log(not));
+    }
+
+    /// <summary>
+    /// A changed source file that no project's folder holds, decided from recorded inputs. What it is called settles
+    /// nothing: it is the code of the projects whose own files name it, each of which must have been loaded unless it
+    /// is a test project; named by none, or where a file that isn't a project's own (a props file) or an item that
+    /// can't be read may name it too, which assembly holds it isn't known, and the step isn't strict.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_changed_source_file_in_no_projects_folder_is_never_passed_over_for_its_name(bool windows)
+    {
+        var p = new Place(windows);
+        string helper = new('e', 64);
+        var tests = (p.TestBin(p.Copy, "App.Tests.dll"), (string?)NewTests);
+        var (app, support) = ((p.TestBin(p.Copy, "App.dll"), (string?)New), (p.TestBin(p.Copy, "Support.dll"), (string?)helper));
+        BuildManifest Build(Included[]? ofApp = null, Included[]? ofTests = null, Included[]? loose = null) => new(p.Copy,
+        [
+            new BuiltAssembly("App.dll", false, [New], "src/App", ofApp), new BuiltAssembly("Support.dll", false, [helper], "src/Support"),
+            new BuiltAssembly("App.Tests.dll", true, [NewTests], "tests/App.Tests", ofTests),
+        ], loose);
+        StepOrigin Decide(BuildManifest build, string changed, params (string, string?)[] loaded) =>
+            DotNetOrigin.Decide(0, build, [Host([tests, .. loaded])], [tests.Item1], 3, windows, new WorkChanged([new ChangedPath(changed, "M")]));
+
+        // Named by no project: not known whose it is, whether or not its name has "test" or "spec" in it.
+        foreach (var path in new[] { "shared/LatestRates.cs", "shared/Inspector.cs", "shared/SharedTests.cs", "shared/Clock.cs" })
+        {
+            var unknown = Decide(Build(), path, support, app);
+            Assert.Equal((OriginGrade.Unproven, OriginState.NotShown), (Grade(unknown), unknown.Loaded.State));
+            Assert.Contains($"The work changed {path}, which is in no project's folder in the copy", unknown.Loaded.Why);
+        }
+
+        // Compiled into the application by its own project file: the application's code, which must have been loaded.
+        Included[] linked = [new("Compile", "shared/LatestRates.cs")];
+        var not = Decide(Build(linked), "shared/LatestRates.cs", support);
+        Assert.Equal(OriginGrade.Unproven, Grade(not));
+        Assert.Equal("The work changed src/App (App.dll), and the test process loaded Support.dll and not App.dll as the copy built it: its tests ran without the code the work changed.", not.Loaded.Why);
+        var strict = Decide(Build(linked), "shared/LatestRates.cs", support, app);
+        Assert.Equal(OriginGrade.Strict, Grade(strict));
+        Assert.Contains("That is every application project the work changed (src/App).", strict.Loaded.Why);
+        // By a pattern, and without regard to the case of its letters.
+        Assert.Equal(OriginGrade.Unproven, Grade(Decide(Build([new("Compile", "shared/**/*.cs")]), "shared/rates/LatestRates.cs", support)));
+        Assert.Equal(OriginGrade.Unproven, Grade(Decide(Build([new("Compile", "Shared/*.cs")]), "shared/LatestRates.cs", support)));
+        Assert.Contains("in no project's folder", Decide(Build([new("Compile", "shared/*.cs")]), "shared/rates/LatestRates.cs", support, app).Loaded.Why);
+        // Compiled into the test project only: the tests' own code, as a file in their folder is.
+        var own = Decide(Build(ofTests: [new("Compile", "shared/SharedTests.cs")]), "shared/SharedTests.cs", support);
+        Assert.Equal(OriginGrade.Strict, Grade(own));
+        Assert.Contains("The work changed no file of an application project in the copy", own.Loaded.Why);
+        // Into both: the application must still have been loaded.
+        Assert.Equal(OriginGrade.Unproven, Grade(Decide(Build(linked, [new("Compile", "shared/*.cs")]), "shared/LatestRates.cs", support)));
+        // A file that isn't a project's own may name it too, or an item somewhere couldn't be read: who else compiles it isn't known.
+        foreach (var loose in new Included[] { new("Compile", "shared/*.cs"), new("Compile", DotNetOrigin.Unread) })
+        {
+            var open = Decide(Build(linked, loose: [loose]), "shared/LatestRates.cs", support, app);
+            Assert.Equal(OriginGrade.Unproven, Grade(open));
+            Assert.Contains("The work changed shared/LatestRates.cs, which is in no project's folder in the copy", open.Loaded.Why);
+        }
+        // A file inside one project's folder that another compiles as well is the code of both.
+        var shared = Decide(Build([new("Compile", "src/Support/Two.cs")]), "src/Support/Two.cs", support);
+        Assert.Contains("The work changed src/App (App.dll), and the test process loaded Support.dll and not App.dll", shared.Loaded.Why);
+    }
+
+    /// <summary>
+    /// A file inside a project's folder is documentation only when it is prose that no build reads: a Markdown-type
+    /// file, or one named exactly README, LICENSE, CHANGELOG or NOTICE, that no item but None names. A text file or
+    /// a picture there can be a resource the application embeds or reads, so it is that project's, which must then
+    /// have been loaded. Documentation outside every project's folder stays documentation.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_text_file_or_a_picture_inside_a_projects_folder_is_that_projects_and_only_prose_no_build_reads_is_documentation(bool windows)
+    {
+        var p = new Place(windows);
+        string helper = new('e', 64);
+        var tests = (p.TestBin(p.Copy, "App.Tests.dll"), (string?)NewTests);
+        var (app, support) = ((p.TestBin(p.Copy, "App.dll"), (string?)New), (p.TestBin(p.Copy, "Support.dll"), (string?)helper));
+        var build = new BuildManifest(p.Copy,
+        [
+            new BuiltAssembly("App.dll", false, [New], "src/App"), new BuiltAssembly("Support.dll", false, [helper], "src/Support"),
+            new BuiltAssembly("App.Tests.dll", true, [NewTests], "tests/App.Tests"),
+        ]);
+        StepOrigin Decide(BuildManifest build, string changed, params (string, string?)[] loaded) =>
+            DotNetOrigin.Decide(0, build, [Host([tests, .. loaded])], [tests.Item1], 3, windows, new WorkChanged([new ChangedPath(changed, "M")]));
+
+        foreach (var path in new[] { "src/App/Rates.txt", "src/App/Resources/logo.png", "src/App/help.pdf", "src/App/icon.svg", "src/App/NOTICE.txt", "src/App/docs/guide.html" })
+        {
+            var not = Decide(build, path, support);
+            Assert.True(Grade(not) == OriginGrade.Unproven, path + ": " + not.Loaded.Why);
+            Assert.Contains("The work changed src/App (App.dll), and the test process loaded Support.dll and not App.dll", not.Loaded.Why);
+            Assert.Equal(OriginGrade.Strict, Grade(Decide(build, path, support, app)));
+        }
+        // Prose stays documentation inside a project's folder, and everything written for people does outside every project's.
+        foreach (var path in new[] { "src/App/README.md", "src/App/notes.rst", "src/App/LICENSE", "src/App/docs/guide.md", "notes.txt", "docs/logo.png", "docs/guide.html", "LICENSE.txt", "README.md" })
+        {
+            var only = Decide(build, path, support);
+            Assert.True(Grade(only) == OriginGrade.Strict, path + ": " + only.Loaded.Why);
+            Assert.Contains("The work changed no file of an application project in the copy", only.Loaded.Why);
+        }
+        // Prose a project embeds is a resource of it, inside its folder or outside; packed beside it (None), it is still documentation.
+        BuildManifest With(params Included[] ofApp) => build with { Assemblies = [build.Assemblies[0] with { Includes = ofApp }, .. build.Assemblies.Skip(1)] };
+        Assert.Equal(OriginGrade.Unproven, Grade(Decide(With(new Included("EmbeddedResource", "src/App/help/*.md")), "src/App/help/start.md", support)));
+        Assert.Contains("The work changed src/App (App.dll)", Decide(With(new Included("EmbeddedResource", "docs/help.md")), "docs/help.md", support).Loaded.Why);
+        Assert.Equal(OriginGrade.Strict, Grade(Decide(With(new Included("None", "README.md")), "README.md", support)));
+        Assert.Equal(OriginGrade.Strict, Grade(Decide(With(new Included("None", "src/App/README.md")), "src/App/README.md", support)));
+        // Embedded by a file that isn't a project's own: whose resource it is isn't known.
+        Assert.Contains("The work changed docs/help.md, which is in no project's folder in the copy", Decide(build with { Loose = [new("EmbeddedResource", "docs/*.md")] }, "docs/help.md", support, app).Loaded.Why);
+        Assert.Equal(OriginGrade.Strict, Grade(Decide(build with { Loose = [new("Compile", DotNetOrigin.Unread)] }, "README.md", support, app)));
+    }
+
+    /// <summary>
+    /// What a project's own file says it builds from, beside what its folder holds: each item's Include, from the top
+    /// of the copy. A props file's are kept apart, as nobody's in particular, and so is one that can't be read (a
+    /// property this doesn't know).
+    /// </summary>
+    [Fact]
+    public void The_files_a_projects_own_file_names_are_listed_from_the_top_of_the_copy_and_what_cant_be_read_is_said()
+    {
+        using var copy = new TempFolder();
+        void Write(string path, string text)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(copy.Path, path))!);
+            File.WriteAllText(Path.Combine(copy.Path, path), text);
+        }
+        Write("src/App/App.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <ItemGroup>
+                <Compile Include="..\..\shared\LatestRates.cs" Link="LatestRates.cs" />
+                <Compile Include="../../shared/more/**/*.cs;$(MSBuildThisFileDirectory)..\Other\One.cs" />
+                <EmbeddedResource Include='Resources/help.md' />
+                <None Include="$(MSBuildProjectDirectory)/../../README.md" Pack="true" />
+                <Compile Include="$(SharedFolder)/Clock.cs" />
+                <Compile Include="../../../outside/Gone.cs" />
+                <PackageReference Include="Some.Package" Version="1.0.0" />
+                <ProjectReference Include="../Other/Other.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+        Write("src/Other/Other.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        Write("Directory.Build.props", "<Project><ItemGroup><Compile Include=\"$(MSBuildThisFileDirectory)shared/Everywhere.cs\" /><AdditionalFiles Include=\"stylecop.json\" /></ItemGroup></Project>");
+
+        var listed = DotNetOrigin.Manifest(copy.Path);
+        Assert.Equal([("Compile", "shared/LatestRates.cs"), ("Compile", "shared/more/**/*.cs"), ("Compile", "src/Other/One.cs"), ("EmbeddedResource", "src/App/Resources/help.md"), ("None", "README.md")],
+            listed.Assemblies.Single(a => a.Name == "App.dll").Includes!.Select(i => (i.Item, i.Pattern)));
+        Assert.Empty(listed.Assemblies.Single(a => a.Name == "Other.dll").Includes!);
+        // The project's item with a property this doesn't know; the props file's own, and its item whose folder is whichever project's reads it.
+        Assert.Equal([("AdditionalFiles", DotNetOrigin.Unread), ("Compile", DotNetOrigin.Unread), ("Compile", "shared/Everywhere.cs")], listed.Loose!.Select(i => (i.Item, i.Pattern)).Order());
+    }
+
+    /// <summary>
+    /// A path is a test by a word of it, not by letters inside another word: "Latest" and "Inspector" are no tests,
+    /// and what was a test by its name or a folder above it still is.
+    /// </summary>
+    [Theory]
+    [InlineData("tests/App.Tests/BookingTests.cs", true)]
+    [InlineData("src/App/BookingTest.cs", true)]
+    [InlineData("UnitTest1.cs", true)]
+    [InlineData("test_booking.py", true)]
+    [InlineData("booking_test.go", true)]
+    [InlineData("booking.spec.ts", true)]
+    [InlineData("src/__tests__/booking.js", true)]
+    [InlineData("spec/booking_spec.rb", true)]
+    [InlineData("Specs/BookingSpecs.cs", true)]
+    [InlineData("TESTS/BOOKING.CS", true)]
+    [InlineData("src/XMLTests.cs", true)]
+    [InlineData("conftest.py", true)]
+    [InlineData("testdata/rates.json", true)]
+    [InlineData("src/testutils.py", true)]
+    [InlineData("IntegrationTesting/Run.cs", true)]
+    [InlineData("unittests/a.py", true)]
+    [InlineData("shared/LatestRates.cs", false)]
+    [InlineData("src/App/Inspector.cs", false)]
+    [InlineData("src/Contest/Entry.cs", false)]
+    [InlineData("src/fastest.py", false)]
+    [InlineData("src/App/Specification.cs", false)]
+    [InlineData("src/App/Testimonials.cs", false)]
+    [InlineData("src/App/AspectRatio.cs", false)]
+    [InlineData("src/App/Booking.cs", false)]
+    public void A_path_is_a_test_by_a_word_of_it_and_not_by_letters_inside_another_word(string path, bool test) =>
+        Assert.Equal(test, ProbeChoice.IsTest(path));
+
+    /// <summary>
     /// What counts as written for people only: a documentation ending, or a file named exactly README, LICENSE,
     /// CHANGELOG or NOTICE with no ending or a documentation one. Nothing with a source, project or settings ending
     /// is documentation, whatever it is called and wherever it is.
