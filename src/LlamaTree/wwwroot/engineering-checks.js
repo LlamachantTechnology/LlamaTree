@@ -159,10 +159,33 @@
       reviewer: form.reviewer, reviewer2: form.reviewer ? form.reviewer2 : '',
       constraints: form.constraints, checkSteps: sentRows(form.rows), shared: form.shared, checkMinutes: form.checkMinutes, workersChoose: form.workersChoose,
       ...(form.mode ? { mode: modeState(form.mode).mode } : {}),
+      // Sent only when it is ticked and someone reviews: the host takes nothing but true for it (EngineeringBoard.Start).
+      ...(independentState(form.reviewer, form.independentReview).checked ? { independentReview: true } : {}),
       ...budgetFields(form.tokenBudget, form.budgetMinutes),
       ...acceptanceFields(form.acceptance),
     };
   }
+
+  /**
+   * The box that keeps a run's reviews independent, as the dialog holds it: off and unticked while nobody reviews
+   * (there is then no review to keep anything from), and otherwise as it was ticked. label and title are its words.
+   */
+  function independentState(reviewer, ticked) {
+    const reviews = String(reviewer ?? '') !== '';
+    return {
+      disabled: !reviews, checked: reviews && ticked === true,
+      label: 'Keep the reviews independent',
+      title: reviews
+        ? 'While a review of the result is still to come in, nothing goes to a reviewer from the lead or from anyone who wrote: no message, no prompt and no request between tasks. Two reviewers of one result are kept apart from each other either way.'
+        : 'Nobody reviews in this run, so there is no review to keep independent. Pick who reviews first.',
+    };
+  }
+
+  /** What the two boxes that raise a reached budget are for: each is the whole run's budget, held against everything counted since the run began. */
+  const raiseBudgetLabels = Object.freeze({
+    tokens: 'Token budget for the whole run, held against all the tokens counted since it began; empty for none',
+    minutes: 'Time budget in minutes from when the run began; empty for none',
+  });
 
   /** The bounds of a budget, as the host has them (RunBudget). */
   const budgetLimits = { tokensMin: 1000, tokensMax: 100000000000, minutesMin: 1, minutesMax: 10080 };
@@ -396,7 +419,7 @@
   const api = {
     landingBadge,
     newId, newRow, rowsFromLines, rowsFromProfile, untouched, splitRow, edit, move, remove, clearSettings, takeSuggestion, sentRow, sentRows, described, requests, fillAround,
-    startMessage, constraintState, defaults, limit, limitsState, startState, concurrency, modes, defaultMode, modeState, budgetLimits, budgetState, budgetFields, raiseBudgetMessage,
+    startMessage, constraintState, defaults, limit, limitsState, startState, concurrency, modes, defaultMode, modeState, independentState, budgetLimits, budgetState, budgetFields, raiseBudgetMessage, raiseBudgetLabels,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.EngineeringChecks = api;

@@ -443,3 +443,38 @@ test('suggested checks become rows only as the host gave them, and a row is spli
   assert.deepEqual(checks.splitRow([before, row], 'nobody', ['a', 'b']), [before, row]);
   assert.deepEqual(checks.splitRow([before, row], row.id, ['only one']), [before, row]);
 });
+
+test('a run started with its reviews kept independent says so to the host, and only when the box is ticked and someone reviews', () => {
+  // What the host reads (EngineeringBoard.Start): independentReview, and nothing but true turns it on.
+  assert.equal(checks.startMessage({ ...fixture.form, independentReview: true }).independentReview, true);
+  // Not ticked: the message is the one sent before there was a box, key for key.
+  assert.deepEqual(checks.startMessage({ ...fixture.form, independentReview: false }), fixture.message);
+  assert.equal('independentReview' in checks.startMessage(fixture.form), false);
+  // Ticked and then nobody picked to review: there is no review to keep independent, and it isn't sent.
+  assert.equal('independentReview' in checks.startMessage({ ...fixture.form, reviewer: '', independentReview: true }), false);
+  // Only the tick itself counts, as for the host.
+  assert.equal('independentReview' in checks.startMessage({ ...fixture.form, independentReview: 'yes' }), false);
+  // The box as the dialog shows it: off and unticked with nobody reviewing, and it says why.
+  const none = checks.independentState('', true);
+  assert.deepEqual([none.disabled, none.checked], [true, false]);
+  assert.match(none.title, /Nobody reviews in this run/);
+  const some = checks.independentState('claude', true);
+  assert.deepEqual([some.disabled, some.checked, checks.independentState('claude', false).checked], [false, true, false]);
+  assert.match(some.title, /nothing goes to a reviewer from the lead or from anyone who wrote/);
+  assert.equal(some.label, 'Keep the reviews independent');
+  // The window uses these and sends what is ticked.
+  const app = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'LlamaTree', 'wwwroot', 'app.js'), 'utf8');
+  assert.match(app, /independentReview: independent\.checked/);
+  assert.match(app, /EC\.independentState\(reviewer\.value, independent\.checked\)/);
+});
+
+test('the boxes that raise a reached budget say they are the whole run\u2019s budget, not a budget from now', () => {
+  // The host holds the token budget against everything counted since the run began (RunBudget), and refuses a number at or under that.
+  assert.match(checks.raiseBudgetLabels.tokens, /for the whole run/);
+  assert.match(checks.raiseBudgetLabels.tokens, /since it began/);
+  assert.doesNotMatch(checks.raiseBudgetLabels.tokens, /from now/);
+  assert.match(checks.raiseBudgetLabels.minutes, /from when the run began/);
+  const app = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'LlamaTree', 'wwwroot', 'app.js'), 'utf8');
+  assert.doesNotMatch(app, /Token budget from now/);
+  assert.match(app, /raiseBudgetLabels\.tokens/);
+});

@@ -6070,6 +6070,16 @@ function showStartRunDialog(s) {
   const budgetNote = h('div', { class: 'help', hidden: true });
   let starting = false;         // from Start being pressed until the host refuses: nothing redrawn meanwhile turns Start back on
   const choose = h('input', { type: 'checkbox' });
+  // Keeps the run's reviews independent of the lead and the writers. Off while nobody reviews; its state and words are EC.independentState's.
+  const independent = h('input', { type: 'checkbox' });
+  const independentLabel = h('label', { class: 'help run-left' }, independent, ' ' + EC.independentState('', false).label);
+  const showIndependent = () => {
+    const state = EC.independentState(reviewer.value, independent.checked);
+    independent.disabled = state.disabled;
+    independent.checked = state.checked;
+    independentLabel.title = state.title;
+  };
+  reviewer.addEventListener('change', showIndependent);
   const shared = h('input', { type: 'text', spellcheck: 'false', maxlength: '300', placeholder: 'for example: test database, port 5432' });
   // Optional: examples of your own that the result is held to besides its own tests. Kept by LlamaTree outside the repository.
   const exampleKind = h('select', { title: 'A bug fix: the examples must fail on the commit the run starts from and hold on the result. A refactor: they must hold on both. A new feature: they must hold on the result.' },
@@ -6271,6 +6281,7 @@ function showStartRunDialog(s) {
     const other = have.find((a) => a.id !== (writer.value || own?.id)) ?? have[0];
     fill(reviewer, h('option', { value: '' }, 'Nobody: no review'), have.map((a) => h('option', { value: a.id, selected: a.id === other?.id }, a.name)));
     fill(reviewer2, h('option', { value: '' }, 'Nobody: one review'), have.map((a) => h('option', { value: a.id }, a.name)));
+    showIndependent();
   };
   agents(null);
   request('agents.installed', {}).then((ids) => agents(ids || [])).catch(() => {});
@@ -6286,7 +6297,7 @@ function showStartRunDialog(s) {
       // Its limits are the numbers the dialog is showing (set.values), each as typed or the one default for a box left empty.
       const done = await request('engineering.start', EC.startMessage({
         session: s.id, goal: goal.value, writer: writer.value, ...set.values, mode: pickedMode(), tokenBudget: tokenBudget.value, budgetMinutes: budgetMinutes.value,
-        reviewer: reviewer.value, reviewer2: reviewer2.value, constraints: constraints.value, rows, shared: shared.value, workersChoose: choose.checked,
+        reviewer: reviewer.value, reviewer2: reviewer2.value, constraints: constraints.value, rows, shared: shared.value, workersChoose: choose.checked, independentReview: independent.checked,
         acceptance: { kind: exampleKind.value, command: exampleCommand.value, files: exampleFiles.value, examples: examples.value },
       }));
       closeModal();
@@ -6310,6 +6321,7 @@ function showStartRunDialog(s) {
     budgetNote,
     field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on. With nobody reviewing, a result whose checks pass is shown as “Checks passed. No review requested”, and never as verified.'),
     field('Who reviews as well', reviewer2, 'Optional: a second review of the same result, made without seeing the first. The two reviewers can’t message each other until both are in.'),
+    independentLabel,
     field('Constraints', constraints, 'Optional. What the run must keep to, a line each: the lead and every worker are given all of them.'),
     constraintNote,
     field('Checks', h('div', {}, profileEl, rowsEl), 'Each is one command, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass. Say for each whether it is there to run tests: one that is must be seen to run them, all those it ran before. The same command can be two checks, each with its own settings.'),
@@ -6366,7 +6378,8 @@ function showRunDialog(s) {
     return t;
   };
   const badge = (text, tone_) => h('span', { class: `panel-badge tone-${tone(tone_)}` }, text);
-  // A run at its budget: the budget as it is to be from now, typed here, and the one button that carries the run on. What
+  // A run at its budget: the whole run's budget as it is to be (held against everything counted since the run began, not
+  // only what is used from now), typed here, and the one button that carries the run on. What
   // is typed is kept for the stop it was typed for, and is sent bound to that stop: one raised or reached again since refuses it.
   const raiseBudgetRow = (run) => {
     const key = (which) => `budget:${run.budget.stop.id}:${which}`;
@@ -6376,8 +6389,8 @@ function showRunDialog(s) {
       i.addEventListener('input', () => drafts.set(key(which), i.value));
       return i;
     };
-    const tokens = input('tokens', run.budget.tokens, 140, 'Token budget from now; empty for none');
-    const minutes = input('minutes', run.budget.minutes, 80, 'Time budget in minutes from when the run began; empty for none');
+    const tokens = input('tokens', run.budget.tokens, 140, EngineeringChecks.raiseBudgetLabels.tokens);
+    const minutes = input('minutes', run.budget.minutes, 80, EngineeringChecks.raiseBudgetLabels.minutes);
     return h('div', { class: 'inline run-actions' }, tokens, h('span', { class: 'help' }, 'tokens'), minutes, h('span', { class: 'help' }, 'minutes'),
       h('button', { class: 'btn primary', title: 'Sets the budget to these numbers and gives work out again. They must be more than what is used. What was stopped is ready to be taken again; what was kept of it stays kept.',
         onclick: () => {
