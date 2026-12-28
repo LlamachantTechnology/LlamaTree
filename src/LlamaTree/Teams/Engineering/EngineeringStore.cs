@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using LlamaTree.Platform;
+using LlamaTree.Sessions;
 
 namespace LlamaTree.Teams.Engineering;
 
@@ -122,6 +123,24 @@ internal sealed partial class EngineeringStore(string dataFolder)
         // Format 4 adds the requests between tasks and the choice to keep reviews independent. A run kept before has
         // none of the first and never made the second: an empty list and "no", which is how it was run.
         if (run.SchemaVersion < 4) (run.Decisions, run.Limits.IndependentReview) = ([], false);
+        // And what each session used is kept reading by reading. What an older run counted stands as it was counted,
+        // with the totals it was last read at to measure the next reading from; which conversation that was, and
+        // which reading, it never noted. What it never noted at all (each go at the checks, the waits) stays empty:
+        // unknown, and shown as unknown.
+        if (run.SchemaVersion < 4 && run.Usage is { } used)
+        {
+            run.Ledger =
+            [
+                .. used.Select(u => new SessionUsage
+                {
+                    Session = u.Session, Role = u.Role, Agent = u.Agent, Lead = u.Lead, Used = new(u.Sent, u.Cached, u.Written), Seen = new(u.SeenSent, u.SeenCached, u.SeenWritten),
+                    // The lead's conversation was there before the run: what it stood at then, as near as what was kept tells it.
+                    Offset = u.Lead ? new TokenUse(u.SeenSent, u.SeenCached, u.SeenWritten) - new TokenUse(u.Sent, u.Cached, u.Written) : null,
+                    Conversations = 1, At = u.At,
+                }),
+            ];
+            run.Usage = null;
+        }
     }
 
     /// <summary>The format of the run kept at <paramref name="path"/>, when it's newer than this LlamaTree writes; else null (also when there's no file, or it can't be parsed).</summary>

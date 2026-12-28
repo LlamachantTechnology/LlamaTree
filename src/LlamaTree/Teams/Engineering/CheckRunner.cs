@@ -108,20 +108,29 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         bool everyStep = false, string there = "the commit the run started from", bool origin = true)
     {
         var started = Stopwatch.GetTimestamp();
+        // What this go is for, by whoever asked for it (Begin); nobody having said, it isn't known.
+        var noted = Noted.Value;
+        var purpose = noted?.For(candidate, baseline != null) ?? CheckPurpose.Unknown;
+        var (waited, waitedThere) = (new Waited(), (Waited?)null);
         var log = new StringBuilder();
         var evidence = new EngineeringEvidence
         {
             EvidenceId = Guid.NewGuid().ToString("N")[..12], ProfileId = profile.Id, ProfileVersion = profile.Version, CandidateCommit = candidate,
             PlanRevision = run.PlanRevision, EnvironmentId = EnvironmentOf(profile), At = time.GetUtcNow().UtcDateTime,
         };
-        var once = await OnceAsync(repo, profile, candidate, log, everyStep, ct, origin);
+        var once = await OnceAsync(repo, profile, candidate, log, everyStep, ct, origin, waited);
+        noted?.Add(new CheckInvocation(purpose, profile.Id, candidate, evidence.At, once.Steps.Sum(s => s.DurationMs), (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds,
+            waited.Ms, waited.For, once.Outcome, baseline != null ? evidence.EvidenceId : null));
         (evidence.TreeId, evidence.Outcome, evidence.ExitCode, evidence.Tests, evidence.Note) = (once.Tree ?? "", once.Outcome, once.ExitCode, once.Tests, once.Note);
 
         if (once.Outcome == CheckOutcome.Failed && baseline != null && baseline != candidate && once.Step >= 0)
         {
             evidence.BaselineCommit = baseline;
             log.Append($"\n==== The same checks on {there}, every step of them ====\n");
-            var was = await OnceAsync(repo, profile, baseline, log, everyStep: true, ct);
+            var (thereAt, thereFrom) = (time.GetUtcNow().UtcDateTime, Stopwatch.GetTimestamp());
+            var was = await OnceAsync(repo, profile, baseline, log, everyStep: true, ct, wait: waitedThere = new Waited());
+            noted?.Add(new CheckInvocation(CheckPurpose.Comparison, profile.Id, baseline, thereAt, was.Steps.Sum(s => s.DurationMs), (long)Stopwatch.GetElapsedTime(thereFrom).TotalMilliseconds,
+                waitedThere.Ms, waitedThere.For, was.Outcome, evidence.EvidenceId));
             var (now, step) = (once.Did[once.Step], once.Step < was.Did.Count ? was.Did[once.Step] : null);
             static Dictionary<TestCase, int>? Times(Did d, Func<TestSeen, bool> which) => d.Count.Names?.Where(which).GroupBy(n => n.Case).ToDictionary(g => g.Key, g => g.Count());
             // What it printed is cut short when lines were dropped from it or one was shortened: either keeps two failures from being called the same.
@@ -141,6 +150,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         foreach (var d in once.Did) KeepNames(run.RunId, d.Evidence, d.Count);
 
         evidence.DurationMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        (evidence.Purpose, evidence.WaitedMs, evidence.WaitedFor) = (purpose, waited.Ms + (waitedThere?.Ms ?? 0), waited.For ?? waitedThere?.For);
         try
         {
             evidence.LogRef = store.WriteArtifact(run.RunId, log.ToString());
@@ -178,6 +188,60 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ByNumber($"The names of its tests couldn't be kept ({ex.Message.TrimEnd('.')}): they are known by number only."); }
     }
 
+    /// <summary>How long one go waited for something another go was using, and for what: nothing, until it had to.</summary>
+    private sealed class Waited
+    {
+        public long Ms;
+        public string? For;
+    }
+
+    /// <summary>A resource as the person wrote it in <paramref name="profile"/>, for the key it is compared by.</summary>
+    private static string Named(CheckProfile profile, string key) => profile.Resources.FirstOrDefault(r => CheckLeases.KeyOf(r) == key)?.Trim() ?? key;
+
+    /// <summary>Told when a go finds something it needs in use and begins to wait for it, with the resource's name as it is compared.</summary>
+    internal Action<string>? Waiting { get; set; }
+
+    private static readonly AsyncLocal<Asked?> Noted = new();
+
+    /// <summary>
+    /// Says what the goes at the checks made from here on are for, until what is returned is disposed: whoever asks
+    /// for checks knows why, and each go is kept with it (<see cref="Asked.Goes"/>, <see cref="EngineeringEvidence.Purpose"/>).
+    /// It holds for everything awaited inside the method that called this, whichever runner makes the go, and for
+    /// nothing outside it. A go that is given a commit to compare a failure with is the one a result rests on:
+    /// <paramref name="judged"/>, and the comparison inside it is noted apart. Any other go is <paramref name="plain"/>
+    /// when it is of <paramref name="plainCommit"/> (or, with no commit named, when it comes before the judged one),
+    /// and otherwise a copy with a file broken on purpose (<see cref="CheckPurpose.Probe"/>).
+    /// </summary>
+    public static Asked Begin(string judged, string? plain = null, string? plainCommit = null)
+    {
+        var asked = new Asked(judged, plain, plainCommit, Noted.Value);
+        Noted.Value = asked;
+        return asked;
+    }
+
+    /// <summary>What a stretch of goes at the checks is for (<see cref="Begin"/>), and each go made in it.</summary>
+    internal sealed class Asked(string judged, string? plain, string? plainCommit, Asked? before) : IDisposable
+    {
+        private readonly List<CheckInvocation> goes = [];
+        private bool judgedYet;
+
+        /// <summary>Each go made so far, in the order they began.</summary>
+        public IReadOnlyList<CheckInvocation> Goes { get { lock (goes) return [.. goes]; } }
+
+        internal string For(string commit, bool compared)
+        {
+            lock (goes)
+            {
+                if (compared) { judgedYet = true; return judged; }
+                return plain != null && (plainCommit != null ? commit == plainCommit : !judgedYet) ? plain : CheckPurpose.Probe;
+            }
+        }
+
+        internal void Add(CheckInvocation go) { lock (goes) goes.Add(go); }
+
+        public void Dispose() { if (Noted.Value == this) Noted.Value = before; }
+    }
+
     /// <summary>One step as it went: what is kept of it, what it printed (the folder of its own go left out), and the tests it showed.</summary>
     private sealed record Did(StepEvidence Evidence, string Said, TestCount Count);
 
@@ -194,7 +258,8 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// the go is still what its first trouble made it.
     /// </summary>
     /// <param name="origin">Whether to look into where each step's tests take their code from.</param>
-    private async Task<Once> OnceAsync(string repo, CheckProfile profile, string commit, StringBuilder log, bool everyStep, CancellationToken ct, bool origin = false)
+    /// <param name="wait">Told how long it waited for something another go was using, and for what.</param>
+    private async Task<Once> OnceAsync(string repo, CheckProfile profile, string commit, StringBuilder log, bool everyStep, CancellationToken ct, bool origin = false, Waited? wait = null)
     {
         var did = new List<Did>();
         Once Incomplete(string why, string? tree = null, int? code = null, int step = -1) => new(CheckOutcome.Incomplete, tree, code, null, why, step, did);
@@ -212,7 +277,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             // What these checks can't share with another go is held from before the first step to after the last.
             var waited = Stopwatch.GetTimestamp();
             string? waitedFor = null;
-            lease = await CheckLeases.AcquireAsync(profile.Resources, ct, name => waitedFor ??= name);
+            lease = await CheckLeases.AcquireAsync(profile.Resources, ct, name => { waitedFor ??= name; Waiting?.Invoke(name); });
+            // Kept with the go, and not only in what it printed: none when everything was free at once.
+            if (waitedFor != null && wait != null) (wait.Ms, wait.For) = ((long)Stopwatch.GetElapsedTime(waited).TotalMilliseconds, Named(profile, waitedFor));
             if (waitedFor != null) log.Append($"[waited {Stopwatch.GetElapsedTime(waited).TotalSeconds:N0} s for \"{waitedFor}\", which another go at some checks was using]\n");
 
             Directory.CreateDirectory(folder);

@@ -464,58 +464,70 @@ internal static partial class EngineeringBoard
     /// </summary>
     public static JsonObject Summary(EngineeringRun run, DateTime now)
     {
+        var m = RunTimings.Of(run, now);
         var workers = run.Attempts.Where(a => a.WorkerId != EngineeringScheduler.Host).ToList();
-        var worked = workers.Where(a => a.StartedAt != null && a.SubmittedAt != null).Sum(a => (a.SubmittedAt!.Value - a.StartedAt!.Value).TotalMinutes);
+        static double Minutes(TimeSpan t) => Math.Round(t.TotalMinutes, 1);
+        // A go that was picked up with no session noted for it (a worker that claimed its task itself) was worked in its worker's session: one for each such worker.
+        var unnoted = workers.Where(a => a.SessionId == null && a.StartedAt != null).Select(a => a.WorkerId).Distinct().Count(w => !workers.Any(a => a.WorkerId == w && a.SessionId != null));
+        var report = UsageLedger.Report(run.Ledger, [.. m.Sessions.Select(c => c.Session)]);
         return new JsonObject
         {
-            ["minutes"] = run.StartedAt is { } from ? Math.Round(((run.EndedAt ?? now) - from).TotalMinutes, 1) : null,
-            ["workerMinutes"] = Math.Round(worked, 1),
+            ["minutes"] = m.Elapsed is { } took ? Minutes(took) : null,
+            // Time at work added up over everyone, less what was spent waiting for the person: more than the minutes above when work went on side by side.
+            ["workerMinutes"] = Minutes(m.Active),
             ["tasks"] = run.Tasks.Count(t => t.Kind == TaskKind.Implementation),
             ["tasksDone"] = run.Tasks.Count(t => t.Kind == TaskKind.Implementation && t.Status == WorkStatus.Accepted),
-            ["sessions"] = workers.Count(a => a.StartedAt != null),
-            ["givenOutAgain"] = workers.Count(a => a.Number > 1),
+            // Sessions and goes are two numbers: a session kept from one task to the next is one session with two goes.
+            ["sessions"] = m.Sessions.Count + unnoted,
+            ["attempts"] = m.Attempts,
+            ["givenOutAgain"] = m.Retries,
             ["interrupted"] = workers.Count(a => a.Status == AttemptStatus.Interrupted),
             ["failed"] = workers.Count(a => a.Status == AttemptStatus.Failed),
             ["questions"] = run.Questions.Count,
             ["yourDecisions"] = run.Interventions,
             ["mendings"] = run.FixRound,
             ["planChanges"] = Math.Max(0, run.PlanRevision - 1),
-            ["checkRuns"] = run.Evidence.Count,
+            ["waits"] = new JsonObject
+            {
+                // Each in minutes, added up; "unknown" where the run didn't keep it, which is never shown as none.
+                ["queued"] = Minutes(m.Queue), ["queuedUnknownFor"] = m.QueueUnknown,
+                ["forYourAnswers"] = Minutes(m.WaitingForPerson),
+                ["forYourDecision"] = m.WaitingForDecision is { } deciding ? Minutes(deciding) : Unknown,
+                ["forSomethingShared"] = m.WaitingForResource is { } shared ? Minutes(shared) : m.Checks.Count == 0 ? 0.0 : Unknown,
+            },
+            // The goes a result rests on (the candidate's, and what would land), then every go with what it was for.
+            ["checkRuns"] = m.Checks.Count(c => c.Purpose is CheckPurpose.Candidate or CheckPurpose.Landing or CheckPurpose.Unknown),
             ["checkRunsPassed"] = run.Evidence.Count(e => e.Outcome == CheckOutcome.Passed),
-            ["tokens"] = Tokens(run, workers),
-            ["usage"] = Usage(run, workers),
+            ["checkGoes"] = m.Checks.Count,
+            ["checks"] = new JsonObject([.. CheckPurpose.All.Append(CheckPurpose.Unknown).Select(p => KeyValuePair.Create(p, (JsonNode?)m.ChecksFor(p))),
+                KeyValuePair.Create("minutes", (JsonNode?)Minutes(m.CheckCompute)), KeyValuePair.Create("untimed", (JsonNode?)m.ChecksUntimed)]),
+            ["tokens"] = Tokens(run, report),
+            ["usage"] = report.Words(),
+            ["cannotTell"] = new JsonArray([.. m.CannotTell.Select(c => (JsonNode)c)]),
         };
     }
 
-    /// <summary>The sessions that took part, whose agent doesn't say what they used (or which were gone before anyone looked).</summary>
-    private static int Uncounted(EngineeringRun run, List<EngineeringAttempt> workers) =>
-        workers.Where(a => a.StartedAt != null).Select(a => a.SessionId).OfType<string>().Distinct().Count(s => run.Usage.All(u => u.Session != s));
+    /// <summary>What a number of the run's is given as when the run didn't keep what it takes to know it.</summary>
+    public const string Unknown = "unknown";
 
-    private static JsonObject? Tokens(EngineeringRun run, List<EngineeringAttempt> workers)
+    /// <summary>
+    /// What the run used in tokens, as counted (<see cref="UsageLedger.Report"/>): the totals, how many sessions they
+    /// are of and how many aren't counted, what is only an estimate, and each session with what it used (nothing
+    /// given for one whose agent doesn't say). Null when no session is counted: not known, which is not nothing.
+    /// </summary>
+    private static JsonObject? Tokens(EngineeringRun run, UsageReport report)
     {
-        if (run.Usage.Count == 0) return null;
+        if (report.Actual is not { } used) return null;
         return new JsonObject
         {
-            ["sent"] = run.Usage.Sum(u => u.Sent), ["cached"] = run.Usage.Sum(u => u.Cached), ["written"] = run.Usage.Sum(u => u.Written),
-            ["total"] = run.Usage.Sum(u => u.Sent + u.Written), ["sessions"] = run.Usage.Count, ["notCounted"] = Uncounted(run, workers),
-            ["bySession"] = new JsonArray([.. run.Usage.Select(u => (JsonNode)new JsonObject
+            ["sent"] = used.Sent, ["cached"] = used.Cached, ["written"] = used.Written, ["total"] = used.Total, ["sessions"] = report.Counted, ["notCounted"] = report.Missing.Count,
+            ["estimatedMore"] = report.Estimated?.Total, ["estimatedSessions"] = report.EstimatedSessions, ["conversationsBegunAgain"] = report.Resets,
+            ["bySession"] = new JsonArray([.. run.Ledger.Select(u => (JsonNode)new JsonObject
             {
-                ["role"] = u.Role, ["agent"] = u.Agent, ["lead"] = u.Lead, ["sent"] = u.Sent, ["cached"] = u.Cached, ["written"] = u.Written,
+                ["role"] = u.Role, ["agent"] = u.Agent, ["lead"] = u.Lead, ["counted"] = u.Used != null, ["sent"] = u.Used?.Sent, ["cached"] = u.Used?.Cached, ["written"] = u.Used?.Written,
+                ["conversations"] = u.Conversations, ["estimatedMore"] = u.Suspected?.Total,
             })]),
         };
-    }
-
-    /// <summary>What the run used, in a sentence that also says what isn't in it.</summary>
-    private static string Usage(EngineeringRun run, List<EngineeringAttempt> workers)
-    {
-        if (run.Usage.Count == 0) return "not known to LlamaTree: see each agent's own account of what it used";
-        static string N(long n) => n.ToString("N0", System.Globalization.CultureInfo.InvariantCulture);
-        var (sent, cached, written, missing) = (run.Usage.Sum(u => u.Sent), run.Usage.Sum(u => u.Cached), run.Usage.Sum(u => u.Written), Uncounted(run, workers));
-        return $"{N(sent + written)} tokens: {N(sent)} sent to the models ({N(cached)} of them read from cache) and {N(written)} written by them, in {run.Usage.Count} session{(run.Usage.Count == 1 ? "" : "s")}, "
-             + "as their agents' own transcripts tell it"
-             + (run.Usage.Any(u => u.Lead) ? "; the lead's session is counted from when the run began" : "")
-             + (missing > 0 ? $"; {missing} session{(missing == 1 ? " isn't" : "s aren't")} counted, whose agent doesn't say" : "")
-             + ". What it cost isn't worked out: that depends on your plan.";
     }
 
     /// <summary>The lead's Run panel: where the run stands, then each task with who has it and what came of it, then what the checks came to.</summary>

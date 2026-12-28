@@ -218,10 +218,14 @@ internal sealed class EngineeringAttempt
     public bool FolderUnchanged { get; set; }
     /// <summary>Known only to the worker it was given to: a result must carry it.</summary>
     public string HandoffId { get; set; } = "";
+    /// <summary>When its task became ready to be given out for this go. Null when that isn't known (a run kept before this was noted, or a task given by hand before it was ready).</summary>
+    public DateTime? ReadyAt { get; set; }
     public DateTime ReservedAt { get; set; }
     public DateTime? StartedAt { get; set; }
     /// <summary>When it was handed in.</summary>
     public DateTime? SubmittedAt { get; set; }
+    /// <summary>When it was over, however it ended (accepted, failed, interrupted, taken back). Null while it is under way, and in a run kept before this was noted: not known.</summary>
+    public DateTime? EndedAt { get; set; }
     /// <summary>When it's overdue: to pick the task up while reserved, to finish once running. Null while it waits for the person.</summary>
     public DateTime? Deadline { get; set; }
     /// <summary>The time it had left when it stopped to wait for the person.</summary>
@@ -311,6 +315,15 @@ internal sealed class PreflightCheck
     public string? LogRef { get; set; }
     /// <summary>The file that was broken in a copy to see whether the checks notice; null when none was tried.</summary>
     public string? Broke { get; set; }
+    /// <summary>What this go was for (<see cref="CheckPurpose.Baseline"/>). Null in a run kept before this was noted.</summary>
+    public string? Purpose { get; set; }
+    /// <summary>
+    /// How long the go waited for something another go at some checks was using (<see cref="CheckProfile.Resources"/>),
+    /// and what for. Null when not known: a run kept before this was noted, or a result taken over from an earlier
+    /// trying and not run again. Never "didn't wait": that is 0.
+    /// </summary>
+    public long? WaitedMs { get; set; }
+    public string? WaitedFor { get; set; }
     /// <summary>Whether the checks stopped passing with that file broken. Null when it wasn't tried, or couldn't be told.</summary>
     public bool? Noticed { get; set; }
     public string? BrokenLogRef { get; set; }
@@ -602,6 +615,15 @@ internal sealed class EngineeringEvidence
     /// <summary>How many tests were seen to run; null when nothing says.</summary>
     public int? Tests { get; set; }
     public long DurationMs { get; set; }
+    /// <summary>What this go was for (a <see cref="CheckPurpose"/>): the candidate's own checks, or what would land. Null in a run kept before this was noted.</summary>
+    public string? Purpose { get; set; }
+    /// <summary>
+    /// How long it waited for something another go at some checks was using (<see cref="CheckProfile.Resources"/>),
+    /// the comparison run inside it included, and what for. Part of <see cref="DurationMs"/>. Null in a run kept
+    /// before this was noted: not known, which is not "didn't wait" (that is 0).
+    /// </summary>
+    public long? WaitedMs { get; set; }
+    public string? WaitedFor { get; set; }
     /// <summary>The artifact holding everything the checks printed.</summary>
     public string? LogRef { get; set; }
     /// <summary>What it came to, in words for the board.</summary>
@@ -710,6 +732,13 @@ internal sealed class EngineeringResult
     public static EngineeringResult Refused(string code, string message) => new() { Ok = false, Code = code, Message = message };
 }
 
+/// <summary>A stretch in which a run waited for the person to decide something: when it began, and when it went on (null while it waits).</summary>
+internal sealed class DecisionWait
+{
+    public DateTime From { get; set; }
+    public DateTime? To { get; set; }
+}
+
 /// <summary>A run: the goal, who may take part, the plan as a graph of tasks, every attempt at them, and what's left for the app to do.</summary>
 internal sealed class EngineeringRun
 {
@@ -761,8 +790,29 @@ internal sealed class EngineeringRun
     public List<EngineeringLanding> Landings { get; set; } = [];
     /// <summary>The checks tried on the starting commit while the work is under way; null until that's done.</summary>
     public EngineeringPreflight? Preflight { get; set; }
-    /// <summary>What each of the run's sessions has used, as far as its agent says; a session whose agent doesn't isn't here.</summary>
-    public List<EngineeringUsage> Usage { get; set; } = [];
+    /// <summary>
+    /// What each of the run's sessions has used, as its agent's own totals were read one reading after another
+    /// (<see cref="UsageLedger"/>): a late or repeated reading adds nothing, a conversation that began again is
+    /// counted on top, and a session whose agent doesn't say is here with nothing counted, which is unknown and not none.
+    /// </summary>
+    public List<SessionUsage> Ledger { get; set; } = [];
+    /// <summary>
+    /// What a LlamaTree writing format 3 or earlier kept of the sessions' use. Only read: opened, it is carried into
+    /// <see cref="Ledger"/> and no longer written. Null in a run of this format.
+    /// </summary>
+    public List<EngineeringUsage>? Usage { get; set; }
+    /// <summary>
+    /// Each go at the checks, with what it was for (<see cref="CheckPurpose"/>), what it took and how long it waited
+    /// for something shared. A run kept before these were noted has none for what it did then
+    /// (<see cref="RunTimings.Kept"/> tells those from its evidence, as far as that goes).
+    /// </summary>
+    public List<CheckInvocation> CheckGoes { get; set; } = [];
+    /// <summary>
+    /// Each stretch the run stood waiting for the person to decide something (<see cref="RunStatus.NeedsDecision"/>),
+    /// from when it came to wait to when it went on; the last one has no end while it still waits. A run kept before
+    /// this was noted has none for the time before, which is then unknown.
+    /// </summary>
+    public List<DecisionWait> DecisionWaits { get; set; } = [];
     public List<EngineeringWorker> Workers { get; set; } = [];
     public List<EngineeringTask> Tasks { get; set; } = [];
     public List<EngineeringAttempt> Attempts { get; set; } = [];

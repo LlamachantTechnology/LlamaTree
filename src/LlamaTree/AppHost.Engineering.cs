@@ -20,8 +20,16 @@ internal sealed partial class AppHost
     /// <summary>A run's workers' sessions, started and stopped as a workflow's collaborators are: by LlamaTree, for the lead.</summary>
     private sealed class WorkerSessions(SessionControl control, AppHost app) : IWorkerSessions
     {
-        /// <summary>The session is found on the app's thread, as everywhere; its agent's transcript is read off it.</summary>
-        public TokenUse? Used(string session)
+        public TokenUse? Used(string session) => Read(session).Totals;
+
+        /// <summary>
+        /// The session is found on the app's thread, as everywhere; its agent's transcript is read off it. Claude
+        /// Code, Codex and Antigravity each name the conversation a session is in, and it is that conversation's
+        /// transcript the totals are read from: the name goes with them, taken before and after the read, and left
+        /// out when the session moved to another conversation in between. None of them says in so many words that a
+        /// conversation began again, and no other agent writes down what it uses.
+        /// </summary>
+        public SessionRead Read(string session)
         {
             TerminalSession? found;
             if (Environment.CurrentManagedThreadId == app.appThread) found = app.sessions.GetValueOrDefault(session);
@@ -33,7 +41,10 @@ internal sealed partial class AppHost
                 if (!done.Task.Wait(TimeSpan.FromSeconds(3))) throw new TimeoutException();
                 found = done.Task.Result;
             }
-            return found is { Agent.Conversations: { } store } s ? store.Used(s) : null;
+            if (found is not { Agent.Conversations: { } store } s) return new SessionRead(null);
+            var before = s.Info.Conversation;
+            var used = store.Used(s);
+            return new SessionRead(used, used != null && before == s.Info.Conversation ? before : null);
         }
 
         public bool Running(string session) => control.Find(session) is { Running: true };

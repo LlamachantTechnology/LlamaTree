@@ -128,6 +128,8 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             return $"LlamaTree couldn't note that it was about to check the result against your branch, so it didn't begin, and nothing is offered to take: {begun.Message} Try again once that is put right.";
 
         string failure;
+        // Each go at the checks made for this is noted with what it was for: the branch as it stands first, then what would land.
+        using var asked = CheckRunner.Begin(CheckPurpose.Landing, CheckPurpose.Target);
         try
         {
             var (made, evidence) = await prepare(coordinator.Run, candidate, id, ct);
@@ -138,7 +140,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
                 failure = $"Your branch moved while this was being prepared (it was at {Short(made.Tip)} and is at {Short(now)} now), so what was prepared isn't offered. Check it against your branch again.";
             else
             {
-                var kept = await coordinator.SendAsync(new RecordLanding(made, evidence));
+                var kept = await coordinator.SendAsync(new RecordLanding(made, evidence, asked.Goes));
                 if (kept.Ok)
                 {
                     // Kept. The branch is looked at once more, now that nothing is left to be done for this go: it was
@@ -157,7 +159,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         }
         // It failed, or what it came to wasn't kept. That much is kept when it can be, so that the run itself says
         // nothing is offered; when even that can't be, the person is told all the same.
-        var ended = await coordinator.SendAsync(new RecordLanding(new EngineeringLanding { Id = id, State = EngineeringLanding.Failed, At = DateTime.UtcNow, Note = failure }, []));
+        var ended = await coordinator.SendAsync(new RecordLanding(new EngineeringLanding { Id = id, State = EngineeringLanding.Failed, At = DateTime.UtcNow, Note = failure }, [], asked.Goes));
         return ended.Ok ? null : $"{failure} That couldn't be kept with the run either, so nothing is offered to take until it is tried again: {ended.Message}";
     }
 

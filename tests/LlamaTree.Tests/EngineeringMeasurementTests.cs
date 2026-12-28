@@ -19,39 +19,100 @@ public class EngineeringMeasurementTests
 
     private static SessionUsage Apply(params UsageReading[] readings) => readings.Aggregate((SessionUsage?)null, UsageLedger.Apply)!;
 
-    // ---- what the rule in use today does, before anything replaces it ----
+    // ---- the run itself counts this way: what was the rule before is gone ----
 
     [Fact]
-    public void Todays_rule_bills_a_late_lower_reading_as_a_second_conversation()
+    public void A_late_lower_reading_recorded_by_the_run_is_not_billed_as_a_second_conversation()
     {
         var (n, h) = (0, 0);
         var s = new EngineeringScheduler(() => "t" + ++n, () => "h" + ++h);
         var run = new EngineeringRun { RunId = "run", LeadSessionId = "lead", BaseCommit = "base", StartedAt = T0 };
+        long Sent() => run.Ledger.Single(u => u.Session == "s1").Used!.Sent;
+        void Record(UsageReading reading) => Assert.True(s.Apply(run, new RecordUsage([reading]), reading.At).Ok);
 
-        // One conversation read twice, the earlier reading arriving second: 120, then 100.
-        Assert.True(s.Apply(run, new RecordUsage([new UsageSample("s1", "Writer", "Codex", false, 120, 0, 0)]), T0).Ok);
-        Assert.Equal(120L, run.Usage[0].Sent);
-        Assert.True(s.Apply(run, new RecordUsage([new UsageSample("s1", "Writer", "Codex", false, 100, 0, 0)]), T0.AddMinutes(1)).Ok);
+        // One conversation read three times, the first reading arriving second: 120, then the earlier 100, then 120 again.
+        // (The rule before took the lower total for a new conversation and added all of it: 220, then 240.)
+        Record(Read("s1", 2, 120, conversation: "c1"));
+        Assert.Equal(120L, Sent());
+        Record(Read("s1", 1, 100, conversation: "c1"));
+        Assert.Equal((120L, 120L, 1), (Sent(), run.Ledger[0].Seen!.Sent, run.Ledger[0].Stale));   // nothing billed, and what the next is measured from not lowered
+        Record(Read("s1", 3, 120, conversation: "c1"));
+        Assert.Equal((120L, 1, 0), (Sent(), run.Ledger[0].Conversations, run.Ledger[0].Resets.Count));
+        // The same reading sent twice, and the three in the order they were taken, come to the same.
+        Record(Read("s1", 3, 120, conversation: "c1"));
+        Assert.Equal((120L, 1), (Sent(), run.Ledger[0].Repeats));
+        Assert.Equal(120L, Apply(Read("s1", 1, 100, conversation: "c1"), Read("s1", 2, 120, conversation: "c1"), Read("s1", 3, 120, conversation: "c1")).Used!.Sent);
 
-        // Today: the total went down, so it is taken for a new conversation and all of its 100 is added. 220 for a conversation that used 120.
-        Assert.Equal(220L, run.Usage[0].Sent);
-        // And what the next reading is measured from was lowered, so the true 120 read again adds 20 more.
-        Assert.Equal(100L, run.Usage[0].SeenSent);
-        Assert.True(s.Apply(run, new RecordUsage([new UsageSample("s1", "Writer", "Codex", false, 120, 0, 0)]), T0.AddMinutes(2)).Ok);
-        Assert.Equal(240L, run.Usage[0].Sent);
+        // Control: a reading that is further on does add, and one of another conversation is a conversation begun again, counted on top.
+        Record(Read("s1", 4, 150, conversation: "c1"));
+        Assert.Equal(150L, Sent());
+        Record(Read("s1", 5, 40, conversation: "c2"));
+        Assert.Equal((190L, 2, UsageReset.OtherConversation), (Sent(), run.Ledger[0].Conversations, Assert.Single(run.Ledger[0].Resets).Why));
+        var tokens = EngineeringBoard.Summary(run, T0.AddHours(1))["tokens"]!;
+        Assert.Equal((190L, 1, 1), (tokens["sent"]!.GetValue<long>(), tokens["sessions"]!.GetValue<int>(), tokens["conversationsBegunAgain"]!.GetValue<int>()));
 
-        // The same readings through the ledger, in the order they were taken (2, then 1 arriving late, then 3): 120.
-        var kept = Apply(Read("s1", 2, 120, conversation: "c1"), Read("s1", 1, 100, conversation: "c1"), Read("s1", 3, 120, conversation: "c1"));
-        Assert.Equal((120L, 1, 0), (kept.Used!.Sent, kept.Conversations, kept.Resets.Count));
+        // With no name for the conversation, a later reading that is lower can't be told from one begun again: not billed, kept apart as an estimate.
+        Record(Read("s2", 6, 300));
+        Record(Read("s2", 7, 80));
+        var unnamed = run.Ledger.Single(u => u.Session == "s2");
+        Assert.Equal((300L, 80L, UsageStep.Unexplained), (unnamed.Used!.Sent, unnamed.Suspected!.Sent, unnamed.Last));
+        var numbers = EngineeringBoard.Summary(run, T0.AddHours(1));
+        Assert.Equal((490L, 80L, 1), (numbers["tokens"]!["sent"]!.GetValue<long>(), numbers["tokens"]!["estimatedMore"]!.GetValue<long>(), numbers["tokens"]!["estimatedSessions"]!.GetValue<int>()));
+        Assert.Contains("Perhaps 80 more", numbers["usage"]!.GetValue<string>());
+
+        // A session whose agent doesn't say is kept as one, with nothing counted: unknown everywhere, never 0.
+        Record(new UsageReading("s3", 8, T0.AddMinutes(8), null, Role: "Reviewer", Agent: "Grok"));
+        var silent = run.Ledger.Single(u => u.Session == "s3");
+        Assert.Equal((null, UsageStep.Unmetered), (silent.Used, silent.Last));
+        numbers = EngineeringBoard.Summary(run, T0.AddHours(1));
+        var shown = numbers["tokens"]!["bySession"]!.AsArray().Single(u => u!["role"]!.GetValue<string>() == "Reviewer")!;
+        Assert.Equal((false, null, null, 490L, 2, 1), (shown["counted"]!.GetValue<bool>(), shown["sent"], shown["written"], numbers["tokens"]!["sent"]!.GetValue<long>(), numbers["tokens"]!["sessions"]!.GetValue<int>(), numbers["tokens"]!["notCounted"]!.GetValue<int>()));
+        Assert.Contains("1 session isn't counted, whose agent doesn't say: what it used is unknown, not nothing.", numbers["usage"]!.GetValue<string>());
+        // And a run none of whose sessions says anything has no totals at all, rather than totals of nothing.
+        var none = new EngineeringRun { RunId = "run", LeadSessionId = "lead", BaseCommit = "base", StartedAt = T0 };
+        Assert.True(s.Apply(none, new RecordUsage([new UsageReading("s3", 1, T0, null)]), T0).Ok);
+        Assert.Null(EngineeringBoard.Summary(none, T0)["tokens"]);
+        Assert.Contains("not known", EngineeringBoard.Summary(none, T0)["usage"]!.GetValue<string>());
     }
 
     [Fact]
-    public void Todays_summary_counts_a_session_once_for_each_go_it_had()
+    public void A_session_kept_for_two_tasks_reads_as_one_session_and_two_goes_in_the_window_to_the_lead_and_in_the_record()
     {
         var run = TeamRun();
-        // One writer's session kept for two tasks and two reviewers: three sessions, which today's summary calls four.
-        Assert.Equal(4, EngineeringBoard.Summary(run, T0.AddHours(1))["sessions"]!.GetValue<int>());
-        Assert.Equal(3, RunTimings.Of(run, T0.AddHours(1)).Sessions.Count);
+        var at = T0.AddHours(1);
+        // One writer's session kept for two tasks and two reviewers: three sessions and four goes. (The summary before counted a session for each go: four.)
+        Assert.Equal((3, 4), (RunTimings.Of(run, at).Sessions.Count, RunTimings.Of(run, at).Attempts));
+        var window = EngineeringBoard.Page(run)["summary"]!;
+        var record = EngineeringRecord.Build(run, _ => null, at);
+        foreach (var numbers in new[] { EngineeringBoard.Summary(run, at), window, record["numbers"]! })
+            Assert.Equal((3, 4, 0), (numbers["sessions"]!.GetValue<int>(), numbers["attempts"]!.GetValue<int>(), numbers["givenOutAgain"]!.GetValue<int>()));
+        Assert.Contains("\"sessions\": 3", EngineeringRecord.Text(record));
+        Assert.Contains("\"attempts\": 4", EngineeringRecord.Text(record));
+        // Time at work is added up over everyone, and is not the time on the clock: 8 + 9 + 10 + 14 minutes of work in a run of 40.
+        Assert.Equal((40.0, 41.0), (window["minutes"]!.GetValue<double>(), window["workerMinutes"]!.GetValue<double>()));
+
+        // A worker that picked its task up with no session noted for the go worked in its own: one more session, and one more go.
+        run.Attempts.Add(new EngineeringAttempt { AttemptId = "a9", TaskId = "t2", Number = 2, WorkerId = "w9", RoleId = "writer", ReservedAt = T0.AddMinutes(30), StartedAt = T0.AddMinutes(31), SubmittedAt = T0.AddMinutes(32), Status = AttemptStatus.Accepted });
+        Assert.Equal((4, 5, 1), (EngineeringBoard.Summary(run, at)["sessions"]!.GetValue<int>(), EngineeringBoard.Summary(run, at)["attempts"]!.GetValue<int>(), EngineeringBoard.Summary(run, at)["givenOutAgain"]!.GetValue<int>()));
+    }
+
+    [Fact]
+    public async Task The_lead_is_given_the_same_numbers_by_its_tool()
+    {
+        using var data = new TempFolder();
+        File.WriteAllText(data.File(EngineeringFeature.FileName), """{ "preview": true }""");
+        var run = TeamRun();
+        new EngineeringStore(data.Path).Save(run);
+        var runs = new EngineeringRuns(data.Path);
+        Assert.Empty(await runs.OpenAsync());
+        var mcp = new LlamaTree.Panels.PanelMcp(new LlamaTree.Panels.PanelStore(data.File("panels.json")), new LlamaTree.Relay.RelayHub(new LlamaTree.Relay.RelayPolicy(null)), engineering: runs);
+        var call = JsonDocument.Parse("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"engineering_status","arguments":{}}}""").RootElement;
+        var reply = (await mcp.HandleAsync("lead", call, default))!["result"]!;
+        Assert.False(reply["isError"]!.GetValue<bool>(), reply.ToJsonString());
+        var numbers = System.Text.Json.Nodes.JsonNode.Parse(reply["content"]![0]!["text"]!.GetValue<string>())!["numbers"]!;
+        Assert.Equal((3, 4), (numbers["sessions"]!.GetValue<int>(), numbers["attempts"]!.GetValue<int>()));
+        Assert.Equal(EngineeringBoard.Page(runs.All.Single())["summary"]!["checks"]!.ToJsonString(), numbers["checks"]!.ToJsonString());
+        foreach (var c in runs.All) await runs.Of(c.RunId)!.DisposeAsync();
     }
 
     // ---- what a session used ----
@@ -224,7 +285,7 @@ public class EngineeringMeasurementTests
     /// A run with one writer whose session was kept for two tasks, two reviewers each in a session of their own, and
     /// the app's own combining and checking. Times in minutes after T0.
     /// </summary>
-    private static EngineeringRun TeamRun()
+    internal static EngineeringRun TeamRun()
     {
         static EngineeringTask Task(string id, string kind, double ready) => new() { Id = id, Key = id, Title = id, Kind = kind, Status = WorkStatus.Accepted, ReadyAt = T0.AddMinutes(ready) };
         static EngineeringAttempt Go(string id, string task, string worker, string? role, string? session, double reserved, double? started, double? submitted, string status = AttemptStatus.Accepted) => new()
@@ -335,7 +396,9 @@ public class EngineeringMeasurementTests
             // The candidate failed and was compared with the starting commit inside the same go: 100 s in all, 30 s of it the candidate's own steps.
             new EngineeringEvidence { EvidenceId = "e1", ProfileId = "tests", CandidateCommit = "c1", AttemptId = "h2", Outcome = CheckOutcome.Failed, DurationMs = 100_000, Steps = Steps(10_000, 20_000), BaselineCommit = "base", At = T0.AddMinutes(21) },
             // The mended candidate passed, and two files were broken in copies of it.
-            new EngineeringEvidence { EvidenceId = "e2", ProfileId = "tests", CandidateCommit = "c2", AttemptId = "h2", Outcome = CheckOutcome.Passed, DurationMs = 35_000, Steps = Steps(10_000, 20_000), Broke = "src/A.cs, then src/B.cs", At = T0.AddMinutes(30) },
+            new EngineeringEvidence { EvidenceId = "e2", ProfileId = "tests", CandidateCommit = "c2", AttemptId = "h2", Outcome = CheckOutcome.Passed, DurationMs = 35_000, Steps = Steps(10_000, 20_000), Broke = "src/A.cs, then src/B.cs", At = T0.AddMinutes(30),
+                // Each try is kept as one of its own, and it is those that are counted (not the names in the line above, which a file's own name could split).
+                Probes = [new EngineeringProbe { Number = 1, File = "src/A.cs", Commit = "c2", At = T0.AddMinutes(31) }, new EngineeringProbe { Number = 2, File = "src/B.cs", Commit = "c2", At = T0.AddMinutes(32) }] },
             new EngineeringEvidence { EvidenceId = "e3", ProfileId = "tests", CandidateCommit = "l1", AttemptId = "landing:L1", Outcome = CheckOutcome.Passed, DurationMs = 31_000, Steps = Steps(30_000), At = T0.AddMinutes(38) },
             new EngineeringEvidence { EvidenceId = "e4", ProfileId = "tests", CandidateCommit = "c0", Outcome = CheckOutcome.Passed, DurationMs = 9_000, At = T0.AddMinutes(5) },   // kept before a go was noted
         ];

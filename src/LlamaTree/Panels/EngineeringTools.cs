@@ -451,6 +451,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             // Every request between tasks, as a peer may see it. One passed to the lead is the lead's to settle, through the plan.
             if (run.Decisions.Count > 0) view["requests"] = EngineeringBoard.Requests(run.Decisions.Select(TaskDecisions.View));
             if (run.Limits.IndependentReview) view["independentReview"] = "On: while a review of the candidate is still to come in, nothing goes from you or from anyone who wrote to a reviewer.";
+            // The run in numbers, the same as the window and the record give them: sessions and goes apart, the waits, each kind of go at the checks, and what was used.
+            view["numbers"] = EngineeringBoard.Summary(run, DateTime.UtcNow);
             var open = run.Questions.Where(q => q.Status == EngineeringQuestion.Open).ToList();
             if (open.Count > 0) view["waitingForThePerson"] = new JsonArray([.. open.Select(q => (JsonNode)q.Text)]);
             view["next"] = status switch

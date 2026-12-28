@@ -927,6 +927,68 @@ public class EngineeringSchedulerTests
     }
 
     [Fact]
+    public void How_long_the_run_waits_for_the_person_to_decide_is_kept_from_when_it_comes_to_wait_and_a_go_says_when_it_was_ready_and_when_it_ended()
+    {
+        var (s, run, checks, _) = AtCandidate();
+        run.StartedAt = T0;
+        Review(s, run, "clean");
+        static object Waited(EngineeringRun run, double minutes) => EngineeringBoard.Summary(run, T0.AddMinutes(minutes))["waits"]!["forYourDecision"]!.GetValue<object>().ToString()!;
+        Assert.Empty(run.DecisionWaits);
+        Assert.Equal("0", Waited(run, 1));   // it has never waited, and the run would have noted it: none, and known to be none
+
+        // The checks fail at two minutes: the run can't settle that, and waits for the person from then.
+        var go = Now(run, checks);
+        Assert.Equal((checks.ReadyAt, (DateTime?)null), (go.ReadyAt, go.EndedAt));
+        Assert.NotNull(go.ReadyAt);
+        // As the runner hands it in: the evidence says what it was for, and each go made for it names it.
+        var failed = Evidence(run, go, CheckOutcome.Failed, "1 test failed.");
+        (failed.Purpose, failed.WaitedMs, failed.WaitedFor) = (CheckPurpose.Candidate, 12_000, "database");
+        var goes = new[]
+        {
+            new CheckInvocation(CheckPurpose.Candidate, "tests", go.InputCommits[0], T0.AddMinutes(1), 30_000, 45_000, 12_000, "database", CheckOutcome.Failed, failed.EvidenceId),
+            new CheckInvocation(CheckPurpose.Comparison, "tests", run.BaseCommit, T0.AddMinutes(1), 20_000, 21_000, 0, EvidenceId: failed.EvidenceId),
+        };
+        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [failed], goes), T0.AddMinutes(2)));
+        Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(run));
+        Assert.Equal((T0.AddMinutes(2), null), (Assert.Single(run.DecisionWaits).From, run.DecisionWaits[0].To));
+        Assert.Equal(T0.AddMinutes(2), go.EndedAt);
+        Assert.Equal("3", Waited(run, 5));   // still waiting: measured to the time handed in
+        // The goes that were made for it are kept with it, each with what it was for.
+        Assert.Equal(goes, run.CheckGoes);
+
+        // The person has the checks run again at four minutes: the wait is over, and stays two minutes whenever it is read.
+        Ok(s.Apply(run, new Retry(checks.Id, DecisionBinding.Of(run, checks)), T0.AddMinutes(4)));
+        Assert.Equal(T0.AddMinutes(4), run.DecisionWaits[0].To);
+        Assert.Equal(("2", "2"), (Waited(run, 5), Waited(run, 50)));
+        // They fail again at six, and are accepted as they are at nine: a second wait, added to the first.
+        var again = Now(run, checks);
+        Assert.NotEqual(go.AttemptId, again.AttemptId);
+        Ok(s.Apply(run, new RecordChecks(again.AttemptId, [Evidence(run, again, CheckOutcome.Failed, "1 test failed.")]), T0.AddMinutes(6)));
+        Ok(s.Apply(run, new AcceptException(checks.Id, "Known.", DecisionBinding.Of(run, checks)), T0.AddMinutes(9)));
+        Assert.Equal([(T0.AddMinutes(2), (DateTime?)T0.AddMinutes(4)), (T0.AddMinutes(6), T0.AddMinutes(9))], run.DecisionWaits.Select(w => (w.From, w.To)));
+        Assert.Equal("5", Waited(run, 60));
+        var m = RunTimings.Of(run, T0.AddHours(1));
+        Assert.Equal((TimeSpan.FromMinutes(5), 2, TimeSpan.FromSeconds(12)), (m.WaitingForDecision, m.DecisionWaits, m.WaitingForResource));
+        // The first go kept what it was for; the second was recorded without, and is told from its evidence: counted, and said to be so.
+        Assert.Equal((2, 1, 3), (m.ChecksFor(CheckPurpose.Candidate), m.ChecksFor(CheckPurpose.Comparison), m.Checks.Count));
+        Assert.Contains(m.CannotTell, c => c.Contains("for the 1 of 3 told from the evidence"));
+        Assert.Equal(2, EngineeringBoard.Summary(run, T0.AddHours(1))["checkRuns"]!.GetValue<int>());
+
+        // Results that are refused keep nothing, their goes included.
+        var (s2, other, checks2, _) = AtCandidate();
+        var stale = Evidence(other, Now(other, checks2));
+        stale.CandidateCommit = "an-earlier-candidate";
+        Assert.Equal("stale_evidence", s2.Apply(other.Copy(), new RecordChecks(Now(other, checks2).AttemptId, [stale], goes), T0).Code);
+        Assert.Empty(other.CheckGoes);
+
+        // A run that was kept for a time by a LlamaTree that didn't note when it came to wait: how long isn't known, and is never shown as none.
+        run.UpgradedFrom = 3;
+        Assert.Equal(EngineeringBoard.Unknown, Waited(run, 60));
+        Assert.Null(RunTimings.Of(run, T0.AddHours(1)).WaitingForDecision);
+        Assert.Contains(RunTimings.Of(run, T0.AddHours(1)).CannotTell, c => c.StartsWith("How long the run stood waiting for the person to decide"));
+    }
+
+    [Fact]
     public void What_the_person_had_to_do_is_counted_and_a_run_that_ends_says_when()
     {
         var (s, run, checks, _) = AtCandidate();

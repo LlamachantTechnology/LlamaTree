@@ -63,7 +63,7 @@ internal sealed record ConfirmResult(string RequestId, string WorkerId, string T
 /// What the agreed checks came to on the candidate: one piece of evidence for each profile. Only all of them passing, on
 /// exactly the commit the checks were given, accepts the task.
 /// </summary>
-internal sealed record RecordChecks(string AttemptId, IReadOnlyList<EngineeringEvidence> Evidence) : EngineeringCommand;
+internal sealed record RecordChecks(string AttemptId, IReadOnlyList<EngineeringEvidence> Evidence, IReadOnlyList<CheckInvocation>? Goes = null) : EngineeringCommand;
 /// <summary>The person accepts a failed check or a reviewer's finding as it is, and says why. Theirs alone: no agent can send it.</summary>
 /// <param name="Seen">What the person was shown when they decided (see <see cref="DecisionBinding"/>): taken only while the task is still exactly that.</param>
 internal sealed record AcceptException(string TaskId, string Reason, DecisionBinding? Seen = null) : EngineeringCommand;
@@ -103,11 +103,14 @@ internal sealed record OperationDone(string OperationId, string? SessionId = nul
 /// </summary>
 internal sealed record Finish(string OperationId, EngineeringCommand? Outcome = null) : EngineeringCommand;
 /// <summary>What the checks came to on the commit the run started from, tried while the work is under way.</summary>
-internal sealed record RecordPreflight(EngineeringPreflight Preflight) : EngineeringCommand;
-/// <summary>What a session's conversation has used in all, as its agent's transcript says now.</summary>
-internal sealed record UsageSample(string Session, string Role, string? Agent, bool Lead, long Sent, long Cached, long Written);
-/// <summary>What the run's sessions have used, read again: kept as the run's numbers, and nothing else about the run changes.</summary>
-internal sealed record RecordUsage(IReadOnlyList<UsageSample> Samples) : EngineeringCommand;
+/// <param name="Goes">Each go at the checks that was made for it, with what it was for (kept in <see cref="EngineeringRun.CheckGoes"/>); the same on <see cref="RecordChecks"/> and <see cref="RecordLanding"/>.</param>
+internal sealed record RecordPreflight(EngineeringPreflight Preflight, IReadOnlyList<CheckInvocation>? Goes = null) : EngineeringCommand;
+/// <summary>
+/// What the run's sessions have used, read again: each reading with the order it was taken in, when, which
+/// conversation it is of where its agent names one, and its totals (none for a session whose agent doesn't say).
+/// Kept as the run's numbers through <see cref="UsageLedger"/>, and nothing else about the run changes.
+/// </summary>
+internal sealed record RecordUsage(IReadOnlyList<UsageReading> Readings) : EngineeringCommand;
 /// <summary>
 /// A go at preparing what would land on the person's branch is about to begin, and is noted before any of its work:
 /// for the run's result <paramref name="Result"/>, under the plan and the checks as they stand, with the branch as it
@@ -120,7 +123,7 @@ internal sealed record OfferLanding(string LandingId, string Result, string? Bra
 /// the go that is still the current one, begun by <see cref="OfferLanding"/>. With the landing's state
 /// <see cref="EngineeringLanding.Failed"/> it only ends that go, saying why.
 /// </summary>
-internal sealed record RecordLanding(EngineeringLanding Landing, IReadOnlyList<EngineeringEvidence> Evidence) : EngineeringCommand;
+internal sealed record RecordLanding(EngineeringLanding Landing, IReadOnlyList<EngineeringEvidence> Evidence, IReadOnlyList<CheckInvocation>? Goes = null) : EngineeringCommand;
 /// <summary>
 /// The worker at work in <paramref name="Session"/> asks whoever has the task called <paramref name="ToTask"/> (its name
 /// in the run) something the two can settle between them; or, with <paramref name="Kind"/> saying so, something that is
@@ -287,6 +290,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             if (run.Receipts.ContainsKey(key)) return Reused(asked);
         }
 
+        // The goes at tasks that are under way before this: one that isn't after it ended now.
+        var underWay = run.Attempts.Where(a => AttemptStatus.Active(a.Status)).ToList();
         var result = command switch
         {
             SubmitPlan c => Plan(run, c, now),
@@ -321,7 +326,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             OfferLanding c => Offered(run, c, now),
             RecordLanding c => Landed(run, c),
             RecordPreflight c => Preflown(run, c),
-            RecordUsage c => Used(run, c, now),
+            RecordUsage c => Used(run, c),
             AskPeer or AnswerPeer or WithdrawPeer or PeerNotified => Decided(run, command, now),
             Tick => Overdue(run, now),
             _ => No("unknown_command", "LlamaTree doesn't know that command."),
@@ -344,11 +349,17 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Ready(run, now);
             Dispatch(run, now);
             if (command is AnswerQuestion or AcceptException or Release or Retry or RequestFix) run.Interventions++;
+            foreach (var a in underWay.Where(a => !AttemptStatus.Active(a.Status))) a.EndedAt ??= now;
         }
         // Whatever this changed (the plan, who has a task, a task ending, the run stopping or opening again), the
         // requests between tasks are brought in line with it: one whose plan or owners changed is withdrawn, with why.
         if (run.Decisions.Count > 0 && TaskDecisions.Reconcile(run.Decisions, run, now) is { Changed: true } reconciled) run.Decisions = [.. reconciled.Decisions];
-        run.EndedAt = RunStatus.Over(Status(run)) ? run.EndedAt ?? now : null;
+        var status = Status(run);
+        run.EndedAt = RunStatus.Over(status) ? run.EndedAt ?? now : null;
+        // How long the run stands waiting for the person to decide something is kept from when it comes to wait to when it goes on.
+        var waits = run.DecisionWaits.Count > 0 && run.DecisionWaits[^1].To == null ? run.DecisionWaits[^1] : null;
+        if (status == RunStatus.NeedsDecision && waits == null) run.DecisionWaits.Add(new DecisionWait { From = now });
+        else if (status != RunStatus.NeedsDecision && waits != null) waits.To = now;
         result.Version = ++run.Version;
         if (key != null && result.Ok) run.Receipts[key] = new EngineeringReceipt { Body = body, Actor = actor, Result = result };
         return result;
@@ -617,7 +628,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         var a = new EngineeringAttempt
         {
             AttemptId = newId(), TaskId = t.Id, Number = run.Attempts.Count(x => x.TaskId == t.Id) + 1, WorkerId = workerId, RoleId = roleId,
-            InputCommits = inputs.Count > 0 ? inputs : [run.BaseCommit], HandoffId = newSecret(), ReservedAt = now,
+            InputCommits = inputs.Count > 0 ? inputs : [run.BaseCommit], HandoffId = newSecret(), ReservedAt = now, ReadyAt = t.ReadyAt is { } ready && ready <= now ? ready : null,
         };
         run.Attempts.Add(a);
         (t.CurrentAttemptId, t.Note) = (a.AttemptId, null);
@@ -872,6 +883,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
                 (e.Outcome, e.Note) = (CheckOutcome.Incomplete, "The checks ended well, and what they were to be held against (the same checks on the commit the run started from) isn't what the run holds now. Run them again.");
         }
         run.Evidence.AddRange(c.Evidence);
+        // And each go that was made for them, with what it was for: kept where the results are, and not where they are refused.
+        if (c.Goes != null) run.CheckGoes.AddRange(c.Goes);
         var missing = run.Checks.Where(p => c.Evidence.All(e => e.ProfileId != p.Id)).Select(p => p.Name).ToList();
         var bad = c.Evidence.Where(e => e.Outcome != CheckOutcome.Passed).ToList();
         a.Deadline = null;
@@ -1227,30 +1240,19 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (c.Preflight.Checks.Any(p => run.Checks.FirstOrDefault(x => x.Id == p.ProfileId)?.Version != p.ProfileVersion))
             return No("stale_evidence", "That was for another version of the checks.");
         run.Preflight = c.Preflight;
+        if (c.Goes != null) run.CheckGoes.AddRange(c.Goes);
         return new EngineeringResult();
     }
 
     /// <summary>
-    /// Adds what each session has used since it was last read. A total that has gone down is a new conversation in the
-    /// same session, counted from nothing. The lead's session was there before the run: its first reading is where
-    /// counting starts, so what it had used by then isn't the run's.
+    /// Takes each reading of what a session has used into what the run keeps for it (<see cref="UsageLedger"/>): a
+    /// reading that is late, sent twice or lower than one already counted adds nothing; a conversation proven to have
+    /// begun again is counted on top of the one before; one with no totals leaves the session as not known. The
+    /// lead's session was there before the run: its first reading is where counting starts.
     /// </summary>
-    private static EngineeringResult Used(EngineeringRun run, RecordUsage c, DateTime now)
+    private static EngineeringResult Used(EngineeringRun run, RecordUsage c)
     {
-        foreach (var s in c.Samples)
-        {
-            var u = run.Usage.FirstOrDefault(x => x.Session == s.Session);
-            if (u == null)
-            {
-                run.Usage.Add(u = new EngineeringUsage { Session = s.Session, Role = s.Role, Agent = s.Agent, Lead = s.Lead });
-                if (s.Lead) (u.SeenSent, u.SeenCached, u.SeenWritten) = (s.Sent, s.Cached, s.Written);
-            }
-            var fresh = s.Sent + s.Written < u.SeenSent + u.SeenWritten;
-            u.Sent += fresh ? s.Sent : Math.Max(0, s.Sent - u.SeenSent);
-            u.Cached += fresh ? s.Cached : Math.Max(0, s.Cached - u.SeenCached);
-            u.Written += fresh ? s.Written : Math.Max(0, s.Written - u.SeenWritten);
-            (u.SeenSent, u.SeenCached, u.SeenWritten, u.At, u.Agent) = (s.Sent, s.Cached, s.Written, now, s.Agent ?? u.Agent);
-        }
+        foreach (var reading in c.Readings) run.Ledger = [.. UsageLedger.Record(run.Ledger, reading)];
         return new EngineeringResult();
     }
 
@@ -1292,6 +1294,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             // That it came to nothing is kept whatever has become of the run: it offers nothing, and ends the go.
             begun.Abandon(c.Landing.Note.Length > 0 ? c.Landing.Note : "This check against your branch came to nothing.");
             if (c.Landing.Tip.Length > 0) (begun.Tip, begun.Branch) = (c.Landing.Tip, c.Landing.Branch);
+            if (c.Goes != null) run.CheckGoes.AddRange(c.Goes);   // the goes it made were made, whatever it came to
             return new EngineeringResult();
         }
         if (Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException) || run.CandidateTask()?.OutputCommit is not { } candidate) return No("no_result", "This run has no result to take.");
@@ -1299,6 +1302,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             return No(StaleLanding, "The run's result, its plan or its checks changed while that was being prepared, so what was prepared isn't kept.");
         foreach (var e in c.Evidence) e.AttemptId = "landing:" + c.Landing.Id;
         run.Evidence.AddRange(c.Evidence);
+        if (c.Goes != null) run.CheckGoes.AddRange(c.Goes);
         (c.Landing.PlanRevision, c.Landing.Profiles) = (begun.PlanRevision, begun.Profiles);
         // Over, with something to say; one that couldn't be prepared at all failed, and offers nothing.
         if (c.Landing.Outcome == LandingOutcome.Unknown) c.Landing.Abandon(c.Landing.Note);

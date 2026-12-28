@@ -37,6 +37,9 @@ public class EngineeringDispatchTests
         /// <summary>What a session's agent says its conversation has used, when a test gives it one.</summary>
         public Func<string, LlamaTree.Sessions.TokenUse?> UsedBy = _ => null;
         public LlamaTree.Sessions.TokenUse? Used(string session) => UsedBy(session);
+        /// <summary>The conversation each session's agent says it is in; none unless a test gives one.</summary>
+        public Func<string, string?> ConversationOf = _ => null;
+        public SessionRead Read(string session) => new(UsedBy(session), ConversationOf(session));
 
         public readonly ConcurrentQueue<(string Session, string Text)> Prompted = new();
         public bool Running(string session) => Started.Any(s => s.Id == session) && !Stopped.Contains(session);
@@ -185,10 +188,25 @@ public class EngineeringDispatchTests
         await f.UntilAsync(() => EngineeringScheduler.Status(f.Run) == RunStatus.Verified, "the run to be verified");
         Assert.True(f.Attempt(f.Kind(TaskKind.Review)).FolderUnchanged);   // counted because its folder was as it was given
         // What the run used is in its numbers: both writers from their first word, the lead from the run's start, the reviewer named as missing.
-        await f.UntilAsync(() => f.Run.Usage.Count == 3 && f.Run.Usage.Sum(u => u.Sent) == 9_000, "what the sessions used to be recorded");
+        await f.UntilAsync(() => f.Run.Ledger.Count(u => u.Used != null) == 3 && f.Run.Ledger.Sum(u => u.Used?.Sent ?? 0) == 9_000 && f.Run.Ledger.Count == 4, "what the sessions used to be recorded");
+        // The reviewer's agent doesn't say: its session is kept as one that took part, with nothing counted, which is unknown and not none.
+        Assert.Null(f.Run.Ledger.Single(u => u.Role == "Reviewer").Used);
         var tokens = EngineeringBoard.Summary(f.Run, DateTime.UtcNow)["tokens"]!;
         Assert.Equal((9_000L, 7_000L, 700L, 1), (tokens["sent"]!.GetValue<long>(), tokens["cached"]!.GetValue<long>(), tokens["written"]!.GetValue<long>(), tokens["notCounted"]!.GetValue<int>()));
         Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(f.Run));   // recording numbers changed nothing about the result
+        // Each go at the checks is kept with what it was for: the starting commit as it is, and the candidate's own, which names its evidence.
+        // Nothing else had anything they share, so each waited for nothing: 0, which is known.
+        Assert.Equal((CheckPurpose.Candidate, 0L), (evidence.Purpose, evidence.WaitedMs));
+        Assert.Equal((CheckPurpose.Baseline, 0L), (f.Run.Preflight!.Checks[0].Purpose, f.Run.Preflight.Checks[0].WaitedMs));
+        Assert.Equal(evidence.EvidenceId, Assert.Single(f.Run.CheckGoes, g => g.Purpose == CheckPurpose.Candidate).EvidenceId);
+        Assert.Contains(f.Run.CheckGoes, g => g.Purpose == CheckPurpose.Baseline && g.Commit == f.Run.BaseCommit);
+        Assert.All(f.Run.CheckGoes, g => Assert.True(g.Purpose is CheckPurpose.Baseline or CheckPurpose.Candidate or CheckPurpose.Probe && g.WaitedMs == 0, g.ToString()));
+        var numbers = EngineeringBoard.Summary(f.Run, DateTime.UtcNow);
+        Assert.Equal((1, f.Run.CheckGoes.Count, 0.0), (numbers["checkRuns"]!.GetValue<int>(), numbers["checkGoes"]!.GetValue<int>(), numbers["waits"]!["forSomethingShared"]!.GetValue<double>()));
+        // Three sessions (two writers and a reviewer), a go each; every go says when its task was ready for it and when it was over.
+        Assert.Equal((3, 3), (numbers["sessions"]!.GetValue<int>(), numbers["attempts"]!.GetValue<int>()));
+        Assert.All(f.Run.Attempts, a => Assert.True(a.ReadyAt <= a.ReservedAt && a.EndedAt >= a.ReservedAt, $"{a.AttemptId}: ready {a.ReadyAt}, reserved {a.ReservedAt}, ended {a.EndedAt}"));
+        Assert.DoesNotContain(numbers["cannotTell"]!.AsArray(), c => c!.GetValue<string>().Contains("stood ready") || c.GetValue<string>().Contains("(diagnostic)"));
         // Over: nobody's session is left running.
         await f.UntilAsync(() => f.Sessions.Stopped.Distinct().Count() == 3, "every session to be stopped");
 

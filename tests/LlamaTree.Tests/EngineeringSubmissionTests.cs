@@ -824,7 +824,7 @@ public class EngineeringSubmissionTests
         };
         await b.OkAsync(a.SessionId!, "engineering_submit", b.HandIn("a"));
 
-        await b.UntilAsync(() => b.Run.Usage.Any(u => u.Session == a.SessionId) && b.Dispatch.Idle, "what the writer used to be recorded");
+        await b.UntilAsync(() => b.Run.Ledger.Any(u => u.Session == a.SessionId && u.Used != null) && b.Dispatch.Idle, "what the writer used to be recorded");
         Assert.NotEmpty(frozenFirst);
         Assert.All(frozenFirst, frozen => Assert.True(frozen, "The writer's transcript was read while its hand-in was still waiting to be frozen."));
     }

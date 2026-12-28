@@ -25,7 +25,20 @@ internal interface IWorkerSessions
 
     /// <summary>What the session's conversation has used in all, from its agent's transcript; null when the session is gone or its agent doesn't say.</summary>
     Sessions.TokenUse? Used(string session) => null;
+
+    /// <summary>
+    /// The same, with which conversation the totals are of where the session's agent gives its conversations a name
+    /// of their own, and whether the agent itself says the conversation began again. Without either, a count that
+    /// goes down can't be told from a late reading, and is kept apart as an estimate.
+    /// </summary>
+    SessionRead Read(string session) => new(Used(session));
 }
+
+/// <summary>What a session's agent says its conversation has used (<see cref="IWorkerSessions.Read"/>).</summary>
+/// <param name="Totals">The conversation's totals so far. Null: the session is gone, or its agent doesn't say.</param>
+/// <param name="Conversation">The conversation's own id, where its agent has one. Null: not known.</param>
+/// <param name="Restarted">Whether the agent itself says the conversation began again since it was last read.</param>
+internal sealed record SessionRead(Sessions.TokenUse? Totals, string? Conversation = null, bool Restarted = false);
 
 /// <summary>The folders a run's workers work in.</summary>
 internal interface IWorkspaces
@@ -343,22 +356,35 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         }, CancellationToken.None);
     }
 
+    /// <summary>The order readings of what the sessions used are begun in: later than any before, also one begun before LlamaTree was last closed.</summary>
+    private static long reads;
+
     /// <summary>
-    /// Reads what each of the run's sessions has used so far from its agent's own transcript, and records what's new:
-    /// once work that was handed in is frozen, and once more when the run is over. A session whose agent doesn't write
-    /// that down is left out, and the run's numbers say so.
+    /// Reads what each of the run's sessions has used so far from its agent's own transcript, and has what's new
+    /// recorded: once work that was handed in is frozen, and once more when the run is over. Each reading carries the
+    /// number taken when the reading began, before any transcript was opened: two that are under way at once may
+    /// reach the run in either order, and it is the number that tells which totals are the later
+    /// (<see cref="UsageLedger"/>). A session whose agent doesn't write down what it uses is read too, with no
+    /// totals, once: it is kept as not known, and the run's numbers say so.
     /// </summary>
-    private async Task TallyAsync()
+    internal async Task TallyAsync()
     {
         var run = coordinator.Run;
-        var samples = await Task.Run(() =>
+        var at = DateTime.UtcNow;
+        long sequence, last;
+        do { last = Interlocked.Read(ref reads); sequence = Math.Max(last + 1, at.Ticks); }
+        while (Interlocked.CompareExchange(ref reads, sequence, last) != last);
+        var readings = await Task.Run(() =>
         {
-            var found = new List<UsageSample>();
+            var found = new List<UsageReading>();
             void Read(string session, string role, string? agent, bool lead)
             {
-                if (found.Any(s => s.Session == session) || sessions.Used(session) is not { } used) return;
-                if (run.Usage.FirstOrDefault(u => u.Session == session) is { } known && (known.SeenSent, known.SeenCached, known.SeenWritten) == (used.Sent, used.Cached, used.Written)) return;
-                found.Add(new UsageSample(session, role, agent, lead, used.Sent, used.Cached, used.Written));
+                if (found.Any(s => s.Session == session)) return;
+                var read = sessions.Read(session);
+                var known = run.Ledger.FirstOrDefault(u => u.Session == session);
+                // Nothing to say that isn't kept already: no totals for one that is known (as counted or as not known), or the very totals last read of the same conversation.
+                if (read.Totals is not { } used ? known != null : known?.Seen is { } seen && (seen.Sent, seen.Cached, seen.Written) == (used.Sent, used.Cached, used.Written) && (read.Conversation ?? known.Conversation) == known.Conversation && !read.Restarted) return;
+                found.Add(new UsageReading(session, sequence, at, read.Totals, read.Conversation, read.Restarted, lead, role, agent));
             }
             Read(run.LeadSessionId, "Lead", null, true);
             foreach (var a in run.Attempts)
@@ -366,7 +392,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                     Read(session, role.Title, LlamaTree.Sessions.Agents.For(role.Command)?.Name, false);
             return found;
         });
-        if (samples.Count > 0) await coordinator.SendAsync(new RecordUsage(samples));
+        if (readings.Count > 0) await coordinator.SendAsync(new RecordUsage(readings));
     }
 
     /// <summary>
@@ -460,12 +486,20 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         {
             var scopes = Scopes(run);
             var result = new EngineeringPreflight { Id = Guid.NewGuid().ToString("N")[..12], Scopes = string.Join("\n", scopes), PlanRevision = run.PlanRevision, At = DateTime.UtcNow };
+            // Each go made for this is noted with what it was for: the starting commit as it is, or a copy of it with a file broken.
+            using var asked = CheckRunner.Begin(CheckPurpose.Baseline, CheckPurpose.Baseline, run.BaseCommit);
             foreach (var profile in run.Checks)
             {
                 var earlier = run.Preflight?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id && p.PolicyVersion >= CheckPolicy.Version);   // never one read by earlier rules
                 try
                 {
-                    result.Checks.Add(await verifier.BaselineAsync(run, profile, scopes, earlier, stop));
+                    var tried = await verifier.BaselineAsync(run, profile, scopes, earlier, stop);
+                    // How long the go on the starting commit waited for something shared, when one was made now: a
+                    // result taken over from an earlier trying didn't keep it, and stays unknown.
+                    tried.Purpose = CheckPurpose.Baseline;
+                    if (asked.Goes.LastOrDefault(g => g.ProfileId == profile.Id && g.Purpose == CheckPurpose.Baseline) is { } go) (tried.WaitedMs, tried.WaitedFor) = (go.WaitedMs, go.WaitedFor);
+                    else if (earlier != null) (tried.WaitedMs, tried.WaitedFor) = (earlier.WaitedMs, earlier.WaitedFor);
+                    result.Checks.Add(tried);
                 }
                 catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
                 {
@@ -479,7 +513,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             // Kept in the run before anything is held against it. A save that fails is tried a few times, then said.
             for (var again = 0; ; again++)
             {
-                var kept = await coordinator.SendAsync(new RecordPreflight(result));
+                var kept = await coordinator.SendAsync(new RecordPreflight(result, asked.Goes));
                 if (kept.Ok) break;
                 if (kept.Code != "not_saved" || again >= 2)
                 {
@@ -969,6 +1003,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             var tried = Usable(now) ? now.Preflight : null;
             var scopes = Scopes(now);
             var evidence = new List<EngineeringEvidence>();
+            // Each go made for this is noted with what it was for: the candidate's own, the comparison inside it, a copy with a file broken.
+            using var asked = CheckRunner.Begin(CheckPurpose.Candidate);
             foreach (var profile in now.Checks)
             {
                 var before = tried?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id && p.ProfileVersion == profile.Version)
@@ -977,7 +1013,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 e.BaselineId = before == null ? null : now.Preflight?.Id;
                 evidence.Add(e);
             }
-            return new RecordChecks(attempt.AttemptId, evidence);
+            return new RecordChecks(attempt.AttemptId, evidence, asked.Goes);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {

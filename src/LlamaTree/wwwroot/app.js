@@ -5997,15 +5997,39 @@ function runNumbers(run) {
   const s = (count, one, many) => count + ' ' + (count === 1 ? one : many);
   return [
     n.minutes != null && (run.over ? 'Took ' : 'Running for ') + n.minutes + ' min',
-    n.workerMinutes + ' min of agents at work in ' + s(n.sessions, 'session', 'sessions'),
+    n.workerMinutes + ' min of agents at work in ' + s(n.sessions, 'session', 'sessions') + (n.attempts != null && n.attempts !== n.sessions ? ' (' + s(n.attempts, 'go', 'goes') + ' at tasks)' : ''),
     n.tasksDone + ' of ' + s(n.tasks, 'task', 'tasks') + ' done',
     n.givenOutAgain > 0 && s(n.givenOutAgain, 'task', 'tasks') + ' given out again',
     n.mendings > 0 && 'mended ' + s(n.mendings, 'time', 'times'),
     n.planChanges > 0 && 'plan changed ' + s(n.planChanges, 'time', 'times'),
-    'checks run ' + s(n.checkRuns, 'time', 'times'),
+    'checks run ' + s(n.checkRuns, 'time', 'times') + runCheckGoes(n),
     s(n.yourDecisions, 'decision', 'decisions') + ' by you',
-    n.tokens && tokenCount(n.tokens.total) + ' tokens' + (n.tokens.cached > 0 ? ' (' + tokenCount(n.tokens.cached) + ' read from cache)' : '') + (n.tokens.notCounted > 0 ? ', ' + s(n.tokens.notCounted, 'session', 'sessions') + ' not counted' : ''),
+    runWaits(n),
+    n.tokens && tokenCount(n.tokens.total) + ' tokens' + (n.tokens.cached > 0 ? ' (' + tokenCount(n.tokens.cached) + ' read from cache)' : '') + (n.tokens.estimatedMore > 0 ? ', perhaps ' + tokenCount(n.tokens.estimatedMore) + ' more' : '')
+      + (n.tokens.notCounted > 0 ? ', ' + s(n.tokens.notCounted, 'session', 'sessions') + ' not counted (unknown)' : ''),
+    !n.tokens && 'tokens used: unknown',
   ].filter(Boolean).join(' · ') + '.';
+}
+
+/** The goes at the checks that no result rests on, each kind by what it was for: " (and 2 on the starting commit, 1 with a file broken)". */
+function runCheckGoes(n) {
+  const c = n.checks;
+  if (!c) return '';
+  const others = [[c.baseline, 'on the starting commit'], [c.comparison, 'to compare a failure with'], [c.probe, 'with a file broken on purpose'], [c.diagnostic, 'again on the same tree'], [c.target, 'on your branch as it stood']]
+    .filter(([count]) => count > 0).map(([count, what]) => count + ' ' + what);
+  return others.length ? ' (and ' + others.join(', ') + ')' : '';
+}
+
+/** What the run waited for, in minutes; "unknown" where it didn't keep that, never none. */
+function runWaits(n) {
+  const w = n.waits;
+  if (!w) return '';
+  const min = v => (typeof v === 'number' ? v + ' min' : 'unknown');
+  const parts = [
+    (w.forYourAnswers > 0 || w.forYourDecision === 'unknown' || w.forYourDecision > 0) && 'waited for you: ' + min(w.forYourAnswers) + ' on questions, ' + min(w.forYourDecision) + ' on decisions',
+    (w.forSomethingShared === 'unknown' || w.forSomethingShared > 0) && 'checks waited ' + min(w.forSomethingShared) + ' for something shared',
+  ].filter(Boolean);
+  return parts.join(' · ');
 }
 
 /**

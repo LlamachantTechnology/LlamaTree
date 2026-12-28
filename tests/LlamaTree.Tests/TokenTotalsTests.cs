@@ -74,17 +74,21 @@ public class TokenTotalsTests
         Assert.Null(EngineeringBoard.Summary(run, T0)["tokens"]);
 
         // The lead had a conversation before the run: what it had used by the first look isn't the run's.
-        Assert.True(s.Apply(run, new RecordUsage([new UsageSample("lead", "Lead", null, true, 50_000, 40_000, 2_000), new UsageSample("s1", "Writer", "Codex", false, 1_000, 600, 100)]), T0).Ok);
-        Assert.Equal((0L, 1_000L), (run.Usage[0].Sent, run.Usage[1].Sent));
+        // (Each reading says which it is in the order they were taken, and which conversation it is of: the run counts by those.)
+        static UsageReading Lead(long sequence, long sent, long cached, long written) => new("lead", sequence, T0.AddMinutes(sequence), new TokenUse(sent, cached, written), "lead-1", Lead: true, Role: "Lead");
+        static UsageReading Writer(long sequence, string conversation, long sent, long cached, long written) => new("s1", sequence, T0.AddMinutes(sequence), new TokenUse(sent, cached, written), conversation, Role: "Writer", Agent: "Codex");
+        Assert.True(s.Apply(run, new RecordUsage([Lead(1, 50_000, 40_000, 2_000), Writer(1, "c1", 1_000, 600, 100)]), T0).Ok);
+        Assert.Equal((0L, 1_000L), (run.Ledger[0].Used!.Sent, run.Ledger[1].Used!.Sent));
 
         // Read again later: only what's new is added.
-        Assert.True(s.Apply(run, new RecordUsage([new UsageSample("lead", "Lead", null, true, 58_000, 46_000, 2_500), new UsageSample("s1", "Writer", "Codex", false, 4_000, 3_000, 350)]), T0.AddMinutes(5)).Ok);
-        Assert.Equal((8_000L, 6_000L, 500L), (run.Usage[0].Sent, run.Usage[0].Cached, run.Usage[0].Written));
-        Assert.Equal((4_000L, 3_000L, 350L), (run.Usage[1].Sent, run.Usage[1].Cached, run.Usage[1].Written));
+        Assert.True(s.Apply(run, new RecordUsage([Lead(5, 58_000, 46_000, 2_500), Writer(5, "c1", 4_000, 3_000, 350)]), T0.AddMinutes(5)).Ok);
+        Assert.Equal(new TokenUse(8_000, 6_000, 500), run.Ledger[0].Used);
+        Assert.Equal(new TokenUse(4_000, 3_000, 350), run.Ledger[1].Used);
 
-        // A total that went down is a new conversation in the same session: counted from nothing, on top of the old.
-        Assert.True(s.Apply(run, new RecordUsage([new UsageSample("s1", "Writer", "Codex", false, 700, 0, 50)]), T0.AddMinutes(6)).Ok);
-        Assert.Equal((4_700L, 3_000L, 400L), (run.Usage[1].Sent, run.Usage[1].Cached, run.Usage[1].Written));
+        // Another conversation in the same session, by its own name: counted from nothing, on top of the old. (That its
+        // total is lower no longer says so by itself: a late reading of the same conversation is lower too.)
+        Assert.True(s.Apply(run, new RecordUsage([Writer(6, "c2", 700, 0, 50)]), T0.AddMinutes(6)).Ok);
+        Assert.Equal(new TokenUse(4_700, 3_000, 400), run.Ledger[1].Used);
 
         // A session that worked and whose agent doesn't say is named as not counted.
         run.Attempts.Add(new EngineeringAttempt { AttemptId = "a1", WorkerId = "w1", RoleId = "writer", SessionId = "s1", StartedAt = T0 });
@@ -95,9 +99,10 @@ public class TokenTotalsTests
         Assert.Equal((2, 1), (tokens["sessions"]!.GetValue<int>(), tokens["notCounted"]!.GetValue<int>()));
         Assert.Equal(("Writer", "Codex", 4_700L), (tokens["bySession"]![1]!["role"]!.GetValue<string>(), tokens["bySession"]![1]!["agent"]!.GetValue<string>(), tokens["bySession"]![1]!["sent"]!.GetValue<long>()));
         var usage = numbers["usage"]!.GetValue<string>();
-        Assert.Contains("13,600 tokens: 12,700 sent to the models (9,000 of them read from cache) and 900 written by them, in 2 sessions", usage);
+        Assert.Contains("13,600 tokens counted in 2 sessions, as their agents' own transcripts tell it: 12,700 sent to the models (9,000 of them read from cache, 3,700 sent afresh) and 900 written by them.", usage);
         Assert.Contains("1 session isn't counted, whose agent doesn't say", usage);
-        Assert.Contains("the lead's session is counted from when the run began", usage);
+        Assert.Contains("1 conversation began again and is counted from nothing, on top of the one before.", usage);
+        Assert.Contains("The lead's session is counted from when the run began", usage);
         Assert.Contains("What it cost isn't worked out", usage);
 
         // And it's in the record someone else can read.

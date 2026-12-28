@@ -78,6 +78,13 @@ internal sealed record RunMeasure
     /// <summary>Time workers waited for the person to answer, added up; and the questions whose end isn't kept.</summary>
     public TimeSpan WaitingForPerson { get; init; }
     public int PersonWaitsUnknown { get; init; }
+    /// <summary>
+    /// Time the run stood waiting for the person to decide something (a failed check, a finding), added up over the
+    /// <see cref="DecisionWaits"/> times it did. Null: the run was kept, for some of its time, by a LlamaTree that
+    /// didn't note when it came to wait, so it isn't known (not "none").
+    /// </summary>
+    public TimeSpan? WaitingForDecision { get; init; }
+    public int DecisionWaits { get; init; }
     /// <summary>Time goes at the checks waited for a shared resource. Null: no go kept it, so it isn't known (not "none").</summary>
     public TimeSpan? WaitingForResource { get; init; }
 
@@ -100,8 +107,8 @@ internal static class RunTimings
 {
     /// <summary>
     /// <paramref name="run"/> in counts and times as of <paramref name="now"/> (a run that is over is measured to its
-    /// end). <paramref name="recorded"/> are the goes at the checks as kept one by one, once the run keeps them so;
-    /// without them they are told from the evidence, as far as it goes (<see cref="ChecksOf"/>).
+    /// end). <paramref name="recorded"/> are the goes at the checks to count; without them, the ones the run keeps
+    /// one by one, and for a run kept before it did, those told from its evidence as far as that goes (<see cref="Kept"/>).
     /// </summary>
     public static RunMeasure Of(EngineeringRun run, DateTime now, IReadOnlyList<CheckInvocation>? recorded = null)
     {
@@ -110,10 +117,12 @@ internal static class RunTimings
         var workers = run.Attempts.Where(a => a.WorkerId != EngineeringScheduler.Host).ToList();
         var cannot = new List<string>();
 
-        // Queue: a task keeps only when it last became ready, so a go's wait is known when that was for this go.
+        // Queue: each go keeps when its task became ready for it. One kept before that was noted has only its task
+        // to go by, which keeps when it last became ready: its wait is known when that was for this go.
         var (queue, queueKnown) = (TimeSpan.Zero, 0);
         foreach (var a in workers)
-            if (run.TaskOf(a.TaskId)?.ReadyAt is { } ready && ready <= a.ReservedAt && !workers.Any(b => b != a && b.TaskId == a.TaskId && b.ReservedAt >= ready && b.ReservedAt < a.ReservedAt))
+            if (a.ReadyAt is { } noted) (queue, queueKnown) = (queue + Span(noted, a.ReservedAt), queueKnown + 1);
+            else if (run.TaskOf(a.TaskId)?.ReadyAt is { } ready && ready <= a.ReservedAt && !workers.Any(b => b != a && b.TaskId == a.TaskId && b.ReservedAt >= ready && b.ReservedAt < a.ReservedAt))
                 (queue, queueKnown) = (queue + (a.ReservedAt - ready), queueKnown + 1);
         var queuedNow = run.Tasks.Where(t => t.Status == WorkStatus.Ready && !TaskKind.ByHost(t.Kind) && t.ReadyAt != null).Aggregate(TimeSpan.Zero, (sum, t) => sum + Span(t.ReadyAt!.Value, at));
 
@@ -127,28 +136,32 @@ internal static class RunTimings
             waits.Add((q.AttemptId, q.AskedAt, until));
         }
 
-        // At work: from picked up to handed in, or to now for one still at it, less the waiting for the person inside that.
+        // At work: from picked up to handed in (or to when it ended without), or to now for one still at it, less the waiting for the person inside that.
         var (active, activeUnknown) = (TimeSpan.Zero, 0);
         foreach (var a in workers.Where(a => a.StartedAt != null))
         {
             var from = a.StartedAt!.Value;
-            if ((a.SubmittedAt ?? (AttemptStatus.Active(a.Status) ? at : (DateTime?)null)) is not { } to) { activeUnknown++; continue; }
+            if ((a.SubmittedAt ?? a.EndedAt ?? (AttemptStatus.Active(a.Status) ? at : (DateTime?)null)) is not { } to) { activeUnknown++; continue; }
             var waited = waits.Where(w => w.Attempt == a.AttemptId).Aggregate(TimeSpan.Zero, (sum, w) => sum + Span(w.From > from ? w.From : from, w.To < to ? w.To : to));
             var worked = Span(from, to) - waited;
             if (worked > TimeSpan.Zero) active += worked;
         }
 
-        var checks = recorded ?? ChecksOf(run);
+        var checks = recorded ?? Kept(run);
+        // Waiting for the person to decide: kept stretch by stretch by a run of this format, from its first day.
+        TimeSpan? deciding = run.UpgradedFrom is null or >= 4 ? run.DecisionWaits.Aggregate(TimeSpan.Zero, (sum, w) => sum + Span(w.From, w.To ?? at)) : null;
         var fixes = run.Tasks.Where(t => t.Kind == TaskKind.Fix).Select(t => t.Id).ToHashSet();
 
-        if (queueKnown < workers.Count) cannot.Add($"How long {workers.Count - queueKnown} of {workers.Count} goes stood ready before they were given out: a task keeps only when it last became ready, not when it did for each go.");
-        if (activeUnknown > 0) cannot.Add($"How long {activeUnknown} go{(activeUnknown == 1 ? "" : "es")} that ended without handing in worked: when a go ended that way isn't kept.");
+        if (queueKnown < workers.Count) cannot.Add($"How long {workers.Count - queueKnown} of {workers.Count} goes stood ready before they were given out: when their task became ready for them wasn't kept.");
+        if (activeUnknown > 0) cannot.Add($"How long {activeUnknown} go{(activeUnknown == 1 ? "" : "es")} that ended without handing in worked: when {(activeUnknown == 1 ? "it" : "they")} ended wasn't kept.");
         if (askedUnknown > 0) cannot.Add($"How long {askedUnknown} question{(askedUnknown == 1 ? "" : "s")} taken back unanswered kept a worker waiting: when it was taken back isn't kept.");
         if (run.StartedAt == null) cannot.Add("How long the run took: when it started wasn't kept.");
-        cannot.Add("How long the run stood waiting for the person to decide something (a failed check, a finding): when it began to wait isn't kept. Only questions are timed.");
-        if (checks.Count > 0 && checks.All(c => c.WaitedMs == null)) cannot.Add("How long the checks waited for a shared resource: a go notes it in its output only.");
+        if (deciding == null) cannot.Add("How long the run stood waiting for the person to decide something (a failed check, a finding): it was kept for a time by a LlamaTree that didn't note when it came to wait. Only questions are timed.");
+        if (checks.Count > 0 && checks.All(c => c.WaitedMs == null)) cannot.Add("How long the checks waited for a shared resource: no go at them kept it.");
+        else if (checks.Any(c => c.WaitedMs == null)) cannot.Add($"How long {checks.Count(c => c.WaitedMs == null)} of {checks.Count} goes at the checks waited for a shared resource: they didn't keep it, so the time given is of the others.");
         if (checks.Any(c => c.RunMs == null)) cannot.Add($"What {checks.Count(c => c.RunMs == null)} of {checks.Count} goes at the checks took by themselves (a comparison with the starting commit, a copy broken on purpose): their time isn't kept apart from the go they were part of.");
-        if (recorded == null) cannot.Add("Whether a go at the checks was a second run of the same tree (diagnostic) or a run on the branch to land on (target): the evidence doesn't say what a go was for.");
+        if (recorded == null && checks.Count > run.CheckGoes.Count)
+            cannot.Add($"Whether a go at the checks was a second run of the same tree (diagnostic) or a run on the branch to land on (target), for the {checks.Count - run.CheckGoes.Count} of {checks.Count} told from the evidence: it was recorded without what each go was for.");
 
         return new RunMeasure
         {
@@ -158,6 +171,7 @@ internal static class RunTimings
             Elapsed = run.StartedAt is { } started ? Span(started, at) : null,
             Queue = queue, QueueKnown = queueKnown, QueueUnknown = workers.Count - queueKnown, QueuedNow = queuedNow,
             Active = active, ActiveUnknown = activeUnknown, WaitingForPerson = asked, PersonWaitsUnknown = askedUnknown,
+            WaitingForDecision = deciding, DecisionWaits = run.DecisionWaits.Count,
             WaitingForResource = checks.Any(c => c.WaitedMs != null) ? TimeSpan.FromMilliseconds(checks.Sum(c => c.WaitedMs ?? 0)) : null,
             Checks = checks, CheckCompute = TimeSpan.FromMilliseconds(checks.Sum(c => c.RunMs ?? 0)), ChecksUntimed = checks.Count(c => c.RunMs == null),
             CannotTell = cannot,
@@ -165,45 +179,60 @@ internal static class RunTimings
     }
 
     /// <summary>
-    /// Each go at the checks the run's evidence shows, with what it was for as far as that can be told today:
+    /// The goes at the checks to count for <paramref name="run"/>: the ones it keeps one by one
+    /// (<see cref="EngineeringRun.CheckGoes"/>), each with what it was for. What was recorded before the run kept
+    /// them so has none: those goes are told from the evidence (<see cref="ChecksOf(EngineeringRun)"/>), for every
+    /// piece of evidence that doesn't say what it was for or that no kept go names, and for the checks as tried on
+    /// the starting commit while they don't say what they were for.
+    /// </summary>
+    public static IReadOnlyList<CheckInvocation> Kept(EngineeringRun run)
+    {
+        var named = run.CheckGoes.Select(c => c.EvidenceId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        return [.. ChecksOf(run, p => p.Purpose == null, e => e.Purpose == null || !named.Contains(e.EvidenceId)), .. run.CheckGoes];
+    }
+
+    /// <summary>
+    /// Each go at the checks the run's evidence shows, with what it was for as far as that can be told from it
+    /// (a run kept before each go was noted with its purpose):
     /// <list type="bullet">
     /// <item>baseline: each profile tried on the starting commit (<see cref="EngineeringRun.Preflight"/>), unless it couldn't be tried at all.</item>
     /// <item>candidate: evidence recorded for a go at a verification task.</item>
     /// <item>landing: evidence recorded with a landing ("landing:" before its id).</item>
     /// <item>comparison: evidence that names a commit it was compared with; the comparison ran inside that go, and its own time and outcome aren't kept.</item>
-    /// <item>probe: a file was broken on purpose (twice when two are named); neither its time nor when it ran is kept.</item>
+    /// <item>probe: one for each time a file was broken on purpose (<see cref="EngineeringLogs.Probes(EngineeringEvidence)"/>); what it took isn't kept.</item>
     /// <item>unknown: evidence that names no go, or one that isn't a verification.</item>
     /// </list>
     /// Diagnostic and target goes can't be told from the evidence at all.
     /// </summary>
-    public static IReadOnlyList<CheckInvocation> ChecksOf(EngineeringRun run)
+    public static IReadOnlyList<CheckInvocation> ChecksOf(EngineeringRun run) => ChecksOf(run, _ => true, _ => true);
+
+    private static IReadOnlyList<CheckInvocation> ChecksOf(EngineeringRun run, Func<PreflightCheck, bool> start, Func<EngineeringEvidence, bool> which)
     {
         var found = new List<CheckInvocation>();
         static long? Ms(List<StepEvidence>? steps) => steps?.Sum(s => s.DurationMs);
-        void Probes(string? broke, string profile, string commit, string? evidence)
+        void Probes(IReadOnlyList<EngineeringProbe> tries, string profile, string? evidence)
         {
-            if (broke == null) return;
-            for (var i = 0; i <= (broke.Contains(", then ", StringComparison.Ordinal) ? 1 : 0); i++)
-                found.Add(new CheckInvocation(CheckPurpose.Probe, profile, commit, null, null, EvidenceId: evidence, Note: "Run on a copy with a file broken on purpose; how long it took isn't kept."));
+            foreach (var t in tries)
+                found.Add(new CheckInvocation(CheckPurpose.Probe, profile, t.Commit, t.At, null, Outcome: t.Outcome, EvidenceId: evidence, Note: "Run on a copy with a file broken on purpose; how long it took isn't kept."));
         }
         foreach (var p in run.Preflight?.Checks ?? [])
         {
-            if (p.Unavailable != null) continue;
-            found.Add(new CheckInvocation(CheckPurpose.Baseline, p.ProfileId, run.BaseCommit, run.Preflight!.At, Ms(p.Steps), Outcome: p.Outcome));
-            Probes(p.Broke, p.ProfileId, run.BaseCommit, null);
+            if (p.Unavailable != null || !start(p)) continue;
+            found.Add(new CheckInvocation(p.Purpose ?? CheckPurpose.Baseline, p.ProfileId, run.BaseCommit, run.Preflight!.At, Ms(p.Steps), WaitedMs: p.WaitedMs, WaitedFor: p.WaitedFor, Outcome: p.Outcome));
+            Probes(EngineeringLogs.Probes(p, run.BaseCommit), p.ProfileId, null);
         }
-        foreach (var e in run.Evidence)
+        foreach (var e in run.Evidence.Where(which))
         {
-            var purpose = e.AttemptId switch
+            var purpose = e.Purpose ?? e.AttemptId switch
             {
                 null => CheckPurpose.Unknown,
                 var id when id.StartsWith("landing:", StringComparison.Ordinal) => CheckPurpose.Landing,
                 var id => run.TaskOf(run.Attempt(id)?.TaskId)?.Kind == TaskKind.Verification ? CheckPurpose.Candidate : CheckPurpose.Unknown,
             };
-            found.Add(new CheckInvocation(purpose, e.ProfileId, e.CandidateCommit, e.At, Ms(e.Steps), e.DurationMs, Outcome: e.Outcome, EvidenceId: e.EvidenceId));
+            found.Add(new CheckInvocation(purpose, e.ProfileId, e.CandidateCommit, e.At, Ms(e.Steps), e.DurationMs, e.WaitedMs, e.WaitedFor, e.Outcome, e.EvidenceId));
             if (e.BaselineCommit != null)
                 found.Add(new CheckInvocation(CheckPurpose.Comparison, e.ProfileId, e.BaselineCommit, null, null, EvidenceId: e.EvidenceId, Note: "Run inside the go it was compared for; its own time is part of that go's elapsed time."));
-            Probes(e.Broke, e.ProfileId, e.CandidateCommit, e.EvidenceId);
+            Probes(EngineeringLogs.Probes(e), e.ProfileId, e.EvidenceId);
         }
         return found;
     }
