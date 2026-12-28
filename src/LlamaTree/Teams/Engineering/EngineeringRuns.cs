@@ -462,6 +462,13 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// id, when it names one) isn't made, in words for the agent; null when engineering runs have nothing against it.
     /// </summary>
     public string? Refusal(string caller, string tool, string? target) => EngineeringPolicy.Refusal(caller, tool, target, All, Known());
+
+    /// <summary>
+    /// Why a message from the session <paramref name="from"/> to the session <paramref name="to"/> isn't carried, as
+    /// the runs stand, in words for the sender; null when none has anything against it (see <see cref="ReviewContact"/>).
+    /// What the relay asks before it carries anything, and again before it delivers what waited.
+    /// </summary>
+    public string? Contact(string from, string to) => ReviewContact.Refusal(All, from, to, run => run.Limits.IndependentReview);
 }
 
 /// <summary>
@@ -500,8 +507,10 @@ internal static class EngineeringPolicy
             foreach (var run in runs.Where(EngineeringFeature.Live))
                 if (run.Tasks.Any(t => t.Kind == TaskKind.Review && t.Status != WorkStatus.Accepted) &&
                     Reviewer(run, w => w.SessionId == caller) && Reviewer(run, w => w.SessionId != null && w.SessionId != caller && meant.Contains(w.SessionId)))
-                    return "You and that session each review the same candidate, and each review is made on its own: nothing passes between you until every review of it is in.";
-            return null;
+                    return ReviewContact.Reviewers;
+            // And what a run that keeps its reviews independent closes besides: an author or the lead writing to a
+            // reviewer. Said here, by name, before the message is tried; the relay refuses it again when it is sent.
+            return meant.Select(to => ReviewContact.Refusal(runs, caller, to, run => run.Limits.IndependentReview)).FirstOrDefault(why => why != null);
         }
         if (!Drives.Contains(tool)) return null;
         foreach (var run in runs.Where(EngineeringFeature.Live))

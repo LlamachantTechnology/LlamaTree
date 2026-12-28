@@ -121,6 +121,19 @@ internal sealed record OfferLanding(string LandingId, string Result, string? Bra
 /// <see cref="EngineeringLanding.Failed"/> it only ends that go, saying why.
 /// </summary>
 internal sealed record RecordLanding(EngineeringLanding Landing, IReadOnlyList<EngineeringEvidence> Evidence) : EngineeringCommand;
+/// <summary>
+/// The worker at work in <paramref name="Session"/> asks whoever has the task called <paramref name="ToTask"/> (its name
+/// in the run) something the two can settle between them; or, with <paramref name="Kind"/> saying so, something that is
+/// the lead's or the person's. Kept as a <see cref="TaskDecision"/> under an id made from who asked and the id they gave
+/// (<see cref="EngineeringScheduler.DecisionIdOf"/>), so the same call sent again is the same request.
+/// </summary>
+internal sealed record AskPeer(string RequestId, string WorkerId, string Session, string ToTask, string Question, string Kind = DecisionKind.Peer) : EngineeringCommand(RequestId);
+/// <summary>Whoever was asked, at work in <paramref name="Session"/>, answers the request <paramref name="DecisionId"/>, or says with <paramref name="Kind"/> that it isn't theirs to settle.</summary>
+internal sealed record AnswerPeer(string Session, string DecisionId, string Decision, string Kind = DecisionKind.Peer) : EngineeringCommand;
+/// <summary>Whoever asked, at work in <paramref name="Session"/>, takes the request <paramref name="DecisionId"/> back.</summary>
+internal sealed record WithdrawPeer(string Session, string DecisionId) : EngineeringCommand;
+/// <summary>The app has given the news of the request <paramref name="DecisionId"/> (<see cref="DecisionNotice.Request"/> or <see cref="DecisionNotice.Outcome"/>): it isn't given again.</summary>
+internal sealed record PeerNotified(string DecisionId, string What) : EngineeringCommand;
 /// <summary>LlamaTree has started again: what was under way when it closed is held until someone has looked.</summary>
 internal sealed record Restarted : EngineeringCommand;
 /// <summary>The person pauses the run, has it carry on, or stops it. Only for a run still under way: one that is over stays as it ended.</summary>
@@ -203,6 +216,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         SubmitPlan => Lead,
         ClaimTask c => "worker:" + c.WorkerId,
         AskQuestion c => "worker:" + c.WorkerId,
+        AskPeer c => "worker:" + c.WorkerId,
         SubmitResult c => "worker:" + c.WorkerId,
         // Confirming is a step of its own, with answers of its own: kept apart from everything else the worker asks, so
         // that the id it confirms under (the hand-in's own) is no id it could have used, or may yet use, for anything else.
@@ -308,21 +322,86 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             RecordLanding c => Landed(run, c),
             RecordPreflight c => Preflown(run, c),
             RecordUsage c => Used(run, c, now),
+            AskPeer or AnswerPeer or WithdrawPeer or PeerNotified => Decided(run, command, now),
             Tick => Overdue(run, now),
             _ => No("unknown_command", "LlamaTree doesn't know that command."),
         };
-        if (!result.Ok) return result;
+        // Refused, and nothing to keep. A refusal about a request between tasks can leave the request changed (an
+        // answer that came too late marks it stale): that alone is kept, below, and nothing else of the run moves.
+        if (!result.Ok && !result.Changed) return result;
+        // The very request or answer that is kept already: nothing changed, so nothing is saved or told.
+        if (result.Replayed)
+        {
+            result.Version = run.Version;
+            return result;
+        }
 
-        // The checks and the reviews have all come to something, and it isn't clean: mended by itself while rounds are left.
-        if (command is not (RequestFix or Pause or Cancel) && run.Phase == RunPhase.Active && run.FixRound < run.Limits.FixRounds && Unsettled(run) is { Auto: true })
-            Mend(run, null, now);
-        Ready(run, now);
-        Dispatch(run, now);
-        if (command is AnswerQuestion or AcceptException or Release or Retry or RequestFix) run.Interventions++;
+        if (result.Ok)
+        {
+            // The checks and the reviews have all come to something, and it isn't clean: mended by itself while rounds are left.
+            if (command is not (RequestFix or Pause or Cancel) && run.Phase == RunPhase.Active && run.FixRound < run.Limits.FixRounds && Unsettled(run) is { Auto: true })
+                Mend(run, null, now);
+            Ready(run, now);
+            Dispatch(run, now);
+            if (command is AnswerQuestion or AcceptException or Release or Retry or RequestFix) run.Interventions++;
+        }
+        // Whatever this changed (the plan, who has a task, a task ending, the run stopping or opening again), the
+        // requests between tasks are brought in line with it: one whose plan or owners changed is withdrawn, with why.
+        if (run.Decisions.Count > 0 && TaskDecisions.Reconcile(run.Decisions, run, now) is { Changed: true } reconciled) run.Decisions = [.. reconciled.Decisions];
         run.EndedAt = RunStatus.Over(Status(run)) ? run.EndedAt ?? now : null;
         result.Version = ++run.Version;
-        if (key != null) run.Receipts[key] = new EngineeringReceipt { Body = body, Actor = actor, Result = result };
+        if (key != null && result.Ok) run.Receipts[key] = new EngineeringReceipt { Body = body, Actor = actor, Result = result };
         return result;
+    }
+
+    // ---------------------------------------------------------------- requests between tasks
+
+    /// <summary>
+    /// The run's id for a request between tasks: made from who asked and the id they gave their call, so the same call
+    /// sent again names the same request, two workers that pick the same id don't meet, and what a peer is shown
+    /// names neither a worker nor a go at a task.
+    /// </summary>
+    internal static string DecisionIdOf(EngineeringRun run, string actor, string requestId) =>
+        "q" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(run.RunId + "\n" + actor + "\n" + requestId)))[..10].ToLowerInvariant();
+
+    /// <summary>Why a question or an answer isn't taken where it would bring an author's or the lead's words to a reviewer.</summary>
+    public const string KeptApart = "kept_apart";
+
+    /// <summary>
+    /// Applies a command about a request between tasks through <see cref="TaskDecisions"/>, which holds the rules: the
+    /// run's list of them is replaced when something changed, also by a refusal (<see cref="EngineeringResult.Changed"/>).
+    /// Before that, what the run keeps apart is kept apart here too: a question whose answer could not come back to
+    /// whoever asks (they review, and the other wrote), and an answer that would go to someone the answerer may not write to.
+    /// </summary>
+    private static EngineeringResult Decided(EngineeringRun run, EngineeringCommand command, DateTime now)
+    {
+        var independent = run.Limits.IndependentReview;
+        DecisionCommand asked;
+        switch (command)
+        {
+            case AskPeer c:
+                if (c.Kind == DecisionKind.Peer && TaskDecisions.Named(run, c.ToTask) is { } to && run.Attempt(to.CurrentAttemptId) is { SessionId: { } theirs } &&
+                    ReviewContact.Refusal(run, c.Session, theirs, independent) == null && ReviewContact.Refusal(run, theirs, c.Session, independent) != null)
+                    return No(KeptApart, "You are reviewing this run's candidate, and this run keeps its reviews independent: an answer from whoever has that task couldn't come to you until every review of the candidate is in. Say what you found in your review; if you can't review without it settled, ask the person with engineering_question.");
+                asked = new OpenDecision(DecisionIdOf(run, Actor(c), c.RequestId!), c.Session, c.ToTask, c.Question, c.Kind);
+                break;
+            case AnswerPeer c:
+                if (run.Decisions.FirstOrDefault(d => d.RequestId == c.DecisionId) is { State: DecisionState.Open } open && run.Attempt(open.ToAttemptId)?.SessionId == c.Session &&
+                    run.Attempt(open.FromAttemptId)?.SessionId is { } asker && ReviewContact.Refusal(run, c.Session, asker, independent) is { } apart)
+                    return No(KeptApart, apart);
+                asked = new ResolveDecision(c.DecisionId, c.Session, c.Decision, c.Kind);
+                break;
+            case WithdrawPeer c: asked = new WithdrawDecision(c.DecisionId, c.Session); break;
+            case PeerNotified c: asked = new NoteNotified(c.DecisionId, c.What); break;
+            default: return No("unknown_command", "LlamaTree doesn't know that command.");
+        }
+        var came = TaskDecisions.Apply(run.Decisions, run, asked, now, independent);
+        if (came.Changed) run.Decisions = [.. came.Decisions];
+        return new EngineeringResult
+        {
+            Ok = came.Ok, Code = came.Code, Message = came.Message, DecisionId = came.Decision?.RequestId, DecisionState = came.Decision?.State,
+            Changed = came.Changed, Replayed = came.Ok && came.Replayed && !came.Changed,
+        };
     }
 
     // ---------------------------------------------------------------- what a run shows

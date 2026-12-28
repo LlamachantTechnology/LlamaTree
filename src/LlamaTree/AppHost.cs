@@ -788,6 +788,9 @@ internal sealed partial class AppHost
         // plugins.list, and until then are allowed nothing (PluginGrants.State).
         grants.Reconcile(PluginCatalog.Load(PluginFolder).Plugins);
         relay.Gate = grants.RelayGate;
+        // What an engineering run keeps apart stays apart whichever way a message is sent, and for one that waited
+        // for your answer too. The runs are read when a message is sent: they are opened below.
+        relay.Refusal = (from, to) => engineering?.Contact(from.Id, to.Id);
         relay.SetPeers(RelayPeers());
         // Answers about plugins change which plugins take part in messages, so the peers are read again too.
         grants.Changed += () => RunOnUi(() => { relay.SetPeers(RelayPeers()); Post(GrantsMessage()); });

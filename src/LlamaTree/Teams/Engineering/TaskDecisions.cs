@@ -375,14 +375,14 @@ internal static class TaskDecisions
             if (d.NotifyPending && d.State == DecisionState.Open && Obsolete(run, d) == null && run.Attempt(d.ToAttemptId)?.SessionId is { } to)
                 notices.Add(new DecisionNotice(d.RequestId, DecisionNotice.Request, DecisionTarget.Peer, to, askerSession, d.ToAttemptId,
                     $"Request {d.RequestId} from the task \"{d.FromAlias}\" to yours (\"{d.ToAlias}\"): {d.Question}\n" +
-                    "Answer it with the run's tool for that, giving this request's id: a message in reply does not settle it. " +
-                    "If answering would change what a task covers or who has it, or what is wanted isn't clear, say so there instead of deciding."));
+                    $"Answer it with engineering_decide (requestId {d.RequestId}, and your decision): a message in reply does not settle it. " +
+                    "If answering would change what a task covers or who has it, or what is wanted isn't clear, say so there (kind \"scope\" or \"ambiguous\", with why) instead of deciding."));
             if (d.NotifyPending && d.State == DecisionState.Escalated && askerSession != null)
             {
                 var said = d.Note == null ? "" : $"\nWhoever was asked says: {d.Note}";
                 if (d.EscalatedTo == DecisionTarget.Lead)
                     notices.Add(new DecisionNotice(d.RequestId, DecisionNotice.Request, DecisionTarget.Lead, run.LeadSessionId, askerSession, d.FromAttemptId,
-                        $"Request {d.RequestId} from the task \"{d.FromAlias}\" about \"{d.ToAlias}\" would change what a task covers or who has it, which is yours to decide through the plan: {d.Question}{said}"));
+                        $"Request {d.RequestId} from the task \"{d.FromAlias}\" about \"{d.ToAlias}\" would change what a task covers or who has it, which is yours to decide through the plan (engineering_plan; engineering_status lists it under requests): {d.Question}{said}"));
                 else
                     notices.Add(new DecisionNotice(d.RequestId, DecisionNotice.Request, DecisionTarget.Person, null, askerSession, d.FromAttemptId,
                         $"The task \"{d.FromAlias}\" needs to know something about \"{d.ToAlias}\" that the goal and the plan don't say: {d.Question}{said}"));
@@ -393,8 +393,8 @@ internal static class TaskDecisions
                     {
                         DecisionState.Resolved => $"Request {d.RequestId}, which you put to the task \"{d.ToAlias}\", was answered: {d.Decision}\nIt changes nothing about what your task may change: that stays what the plan says.",
                         DecisionState.Escalated => $"Request {d.RequestId}, which you put to the task \"{d.ToAlias}\", isn't theirs to settle and went to {(d.EscalatedTo == DecisionTarget.Lead ? "the lead" : "the person")}" + (d.Note == null ? "." : ": " + d.Note),
-                        DecisionState.Stale => $"Request {d.RequestId}, which you put to the task \"{d.ToAlias}\", wasn't answered in time" + (d.Note == null ? "." : ": " + d.Note) + " Ask again if you still need it.",
-                        _ => $"Request {d.RequestId}, which you put to the task \"{d.ToAlias}\", was withdrawn" + (d.Note == null ? "." : ": " + d.Note) + " Ask again if you still need it.",
+                        DecisionState.Stale => $"Request {d.RequestId}, which you put to the task \"{d.ToAlias}\", wasn't answered in time" + (d.Note == null ? "." : ": " + d.Note) + " Ask again (engineering_ask_peer) if you still need it.",
+                        _ => $"Request {d.RequestId}, which you put to the task \"{d.ToAlias}\", was withdrawn" + (d.Note == null ? "." : ": " + d.Note) + " Ask again (engineering_ask_peer) if you still need it.",
                     }));
         }
         return notices;

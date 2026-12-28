@@ -216,6 +216,27 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 return await Send(new AskQuestion(Needed("requestId", MaxRequestId), worker.Id, Needed("attemptId", 64), Needed("text", MaxQuestion)));
             }
 
+            case "engineering_ask_peer":
+            {
+                if (worker == null) throw No("not_worker", "A request between tasks is put by whoever has one task to whoever has another. As the lead you can message a worker (send_message), or change the plan.");
+                var kind = Text("kind")?.Trim() is { Length: > 0 } said ? said : DecisionKind.Peer;
+                // Who asks is this session and the worker it is, as LlamaTree knows them; the task asked is named as the run names it.
+                return Requested(await coordinator.SendAsync(new AskPeer(Needed("requestId", MaxRequestId), worker.Id, session, Needed("task", 200), Needed("question", TaskDecisions.MaxQuestion), kind)), coordinator.Run, tool);
+            }
+
+            case "engineering_decide":
+            {
+                if (worker == null) throw No("not_worker", "A request between tasks is answered by whoever has the task it was put to. What is passed to you as the lead you settle through the plan (engineering_plan).");
+                var kind = Text("kind")?.Trim() is { Length: > 0 } said ? said : DecisionKind.Peer;
+                return Requested(await coordinator.SendAsync(new AnswerPeer(session, Text("requestId")?.Trim() is { Length: > 0 } id ? id : Needed("request_id", 64), Needed("decision", TaskDecisions.MaxDecision), kind)), coordinator.Run, tool);
+            }
+
+            case "engineering_withdraw":
+            {
+                if (worker == null) throw No("not_worker", "A request between tasks is taken back by whoever put it.");
+                return Requested(await coordinator.SendAsync(new WithdrawPeer(session, Text("requestId")?.Trim() is { Length: > 0 } id ? id : Needed("request_id", 64))), coordinator.Run, tool);
+            }
+
             case "engineering_read":
             {
                 var id = Needed("artifactId", 64);
@@ -233,6 +254,33 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             }
         }
         throw No("unknown_tool", $"There's no tool {tool}.");
+    }
+
+    /// <summary>
+    /// What a worker is told of a request between tasks once its call was applied: the request as a peer may see it
+    /// (<see cref="TaskDecisions.View"/>: the two tasks by name, and no id of a go at either), and what happens next.
+    /// A refusal is thrown with its code, also one that left the request changed (an answer that came too late).
+    /// </summary>
+    private static string Requested(EngineeringResult r, EngineeringRun run, string tool)
+    {
+        if (!r.Ok) throw No(r.Code ?? "refused", r.Message ?? "That wasn't taken.");
+        var answer = new JsonObject { ["ok"] = true, ["version"] = r.Version };
+        if (run.Decisions.FirstOrDefault(d => d.RequestId == r.DecisionId) is not { } kept) return answer.ToJsonString();
+        var shown = TaskDecisions.View(kept);
+        (answer["requestId"], answer["request"]) = (shown.RequestId, EngineeringBoard.Requests([shown])[0]!.DeepClone());
+        var passed = shown.EscalatedTo == DecisionTarget.Lead
+            ? "the lead, who settles it through the plan: nothing about either task changes until the plan does"
+            : "the person, as a question of the task that asked: that task's time stops until they answer in LlamaTree's window, and the answer appears under questions in engineering_status";
+        answer["next"] = (tool, shown.State) switch
+        {
+            ("engineering_ask_peer", DecisionState.Open) => $"Asked, as request {shown.RequestId}. Whoever has \"{shown.To}\" is told. Their answer is sent to you as a message and appears under requests in engineering_status: wait with engineering_wait (afterVersion: this version), or carry on with what doesn't depend on it. It changes nothing about what either task may change. To take it back, call engineering_withdraw (requestId {shown.RequestId}).",
+            ("engineering_ask_peer", DecisionState.Escalated) => $"Kept as request {shown.RequestId}. It isn't one for whoever has \"{shown.To}\" to settle, so it goes to {passed}.",
+            ("engineering_decide", DecisionState.Resolved) => "Kept as your answer, once: whoever asked is told. It changes nothing about what either task may change; that stays what the plan says.",
+            ("engineering_decide", DecisionState.Escalated) => $"Not settled, as you said it isn't yours to settle: it goes to {passed}. Whoever asked is told.",
+            ("engineering_withdraw", _) => "Taken back. Whoever was asked no longer has it to answer.",
+            _ => "Kept.",
+        };
+        return answer.ToJsonString();
     }
 
     /// <summary>Waits until the folder of <paramref name="attemptId"/>'s hand-in is frozen, or the hand-in is over some other way, for at most <paramref name="seconds"/>.</summary>
@@ -400,6 +448,9 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 if (offer.Earlier.Count > 0) view["earlierLandings"] = EngineeringBoard.EarlierGoes(offer);
             }
             if (RunStatus.Over(status)) view["readOnly"] = true;
+            // Every request between tasks, as a peer may see it. One passed to the lead is the lead's to settle, through the plan.
+            if (run.Decisions.Count > 0) view["requests"] = EngineeringBoard.Requests(run.Decisions.Select(TaskDecisions.View));
+            if (run.Limits.IndependentReview) view["independentReview"] = "On: while a review of the candidate is still to come in, nothing goes from you or from anyone who wrote to a reviewer.";
             var open = run.Questions.Where(q => q.Status == EngineeringQuestion.Open).ToList();
             if (open.Count > 0) view["waitingForThePerson"] = new JsonArray([.. open.Select(q => (JsonNode)q.Text)]);
             view["next"] = status switch
@@ -470,6 +521,17 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         var asked = run.Questions.Where(q => q.AttemptId == attempt.AttemptId).ToList();
         if (asked.Count > 0)
             view["questions"] = new JsonArray([.. asked.Select(q => (JsonNode)new JsonObject { ["text"] = q.Text, ["status"] = q.Status, ["answer"] = q.Answer })]);
+        // The requests its task put to another task or was put by one, as a peer may see them: the tasks by their names
+        // in the run. And the other tasks someone has now, by those names and nothing else of them, which is who there is to ask.
+        if (TaskDecisions.For(run.Decisions, run, session) is { Count: > 0 } requests)
+        {
+            view["requests"] = EngineeringBoard.Requests(requests);
+            if (requests.Any(r => r.State == DecisionState.Open && r.To == TaskDecisions.Alias(run, task)))
+                view["requestsNext"] = "A request under requests waits for your answer: answer it with engineering_decide (requestId, decision). A message in reply doesn't settle it.";
+        }
+        var peers = run.Tasks.Where(t => t.Id != task.Id && !TaskKind.ByHost(t.Kind) && WorkStatus.Held(t.Status) && run.Attempt(t.CurrentAttemptId) is { } theirs && AttemptStatus.Active(theirs.Status)).ToList();
+        if (peers.Count > 0)
+            view["peers"] = new JsonArray([.. peers.Select(t => (JsonNode)TaskDecisions.Alias(run, t))]);
         view["next"] = attempt.Status switch
         {
             AttemptStatus.Blocked => "You're waiting for the person's answer. Wait with engineering_wait (afterVersion: this version); the answer appears under questions.",
@@ -588,6 +650,44 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 "text": { "type": "string", "description": "The question, written to make sense on its own." }
               },
               "required": ["requestId", "attemptId", "text"]
+            }
+          },
+          {
+            "name": "engineering_ask_peer",
+            "description": "For a worker in an engineering run: asks whoever has another task of the run something the two of you can settle between you, each inside what its own task may already change (\"which error code does the API return for a duplicate?\"), without the lead taking part. The other task is named as engineering_status lists it under peers. The request is kept by the run, the other worker is told, and its answer comes back to you as a message and under requests in engineering_status; your task and its time go on meanwhile. A request and its answer are words: they never change what a task covers, where it may write or who has it. If settling it would change that, say kind \"scope\" and it goes to the lead instead; if what is wanted isn't clear from the goal and the plan, say kind \"ambiguous\" and it goes to the person as a question of your task. Refused when nobody has that task now, when the two of you are kept apart while the candidate is reviewed, and when you would each be waiting on the other.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "requestId": { "type": "string", "description": "An id of your own for this call. Sent again unchanged (after a dropped connection), it is the same request and gets the same answer. The answer carries the run's id for the request, which is what engineering_decide and engineering_withdraw take." },
+                "task": { "type": "string", "description": "The task you ask the owner of, by its name under peers in engineering_status." },
+                "question": { "type": "string", "description": "What needs deciding, written to make sense on its own. Up to 4,000 characters." },
+                "kind": { "type": "string", "enum": ["peer", "scope", "ambiguous"], "description": "peer (the default): the two of you can settle it. scope: it would change what a task covers or who has it, so it is the lead's. ambiguous: what is wanted isn't clear, so it is the person's." }
+              },
+              "required": ["requestId", "task", "question"]
+            }
+          },
+          {
+            "name": "engineering_decide",
+            "description": "For a worker in an engineering run: answers a request another task's owner put to your task (you are told of it by a message, and it is under requests in engineering_status). Only this settles it: a message in reply doesn't. It is answered once, and only while you still have the task it was put to, as it was when it was asked: an answer after your task was handed in and accepted, after the plan changed or after the run was stopped is refused, and changes nothing. Decide only what your own task may already change. If answering would change what a task covers or who has it, say kind \"scope\" with why, and it goes to the lead; if what is wanted isn't clear, say kind \"ambiguous\" with why, and it goes to the person.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "requestId": { "type": "string", "description": "The request's id, as the message about it and engineering_status give it." },
+                "decision": { "type": "string", "description": "What you decided, written to make sense on its own; or, with kind scope or ambiguous, why it isn't yours to settle. Up to 4,000 characters." },
+                "kind": { "type": "string", "enum": ["peer", "scope", "ambiguous"], "description": "peer (the default): this is your answer. scope or ambiguous: it isn't yours to settle, and is passed on." }
+              },
+              "required": ["requestId", "decision"]
+            }
+          },
+          {
+            "name": "engineering_withdraw",
+            "description": "For a worker in an engineering run: takes back a request you put to another task's owner that hasn't been answered, because you no longer need it. LlamaTree withdraws a request by itself when the plan changes or either task changes hands or ends.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "requestId": { "type": "string", "description": "The request's id, as engineering_ask_peer answered it and engineering_status lists it." }
+              },
+              "required": ["requestId"]
             }
           },
           {

@@ -101,6 +101,12 @@ internal sealed class EngineeringLimits
     /// is, with its folder put at the commit that task starts from. A reviewer's never is: each review is a fresh one.
     /// </summary>
     public bool KeepSessions { get; set; } = true;
+    /// <summary>
+    /// Whether the run keeps its reviews independent: while a review of the candidate is still to come in, nothing goes
+    /// to a reviewer from anyone who wrote or from the lead (see <see cref="ReviewContact"/>), by a message or by an
+    /// answer to a request between tasks. Off unless the person asked for it: then only two reviewers are kept apart.
+    /// </summary>
+    public bool IndependentReview { get; set; }
 }
 
 /// <summary>A part someone can take in the run, which the person chose: who writes, who reviews.</summary>
@@ -683,8 +689,19 @@ internal sealed class EngineeringResult
     /// or said nothing of what it was made on (unbound_decision): the task as it is now, to be read and decided on again.
     /// </summary>
     public DecisionBinding? Current { get; set; }
+    /// <summary>For a request between tasks (<see cref="TaskDecision"/>): its id in the run, and where it stands once the command was applied.</summary>
+    public string? DecisionId { get; set; }
+    public string? DecisionState { get; set; }
     /// <summary>The run's version once the command was applied.</summary>
     public int Version { get; set; }
+
+    /// <summary>
+    /// Whether a command that was refused changed the run all the same, so that it is to be saved: an answer to a
+    /// request between tasks that came too late leaves the request marked as stale. Nothing else that is refused
+    /// changes anything. Never kept.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Changed { get; set; }
 
     /// <summary>Whether this is the answer kept from the first time the same request was sent: the run wasn't changed for it. Never kept.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
@@ -699,7 +716,10 @@ internal sealed class EngineeringRun
     // 2: a pass rests on what each step did, which a LlamaTree writing 1 doesn't know to keep.
     // 3: checks have ids of their own, a pass says which rules gave it, what is still to be done says what it was
     //    noted for, and an answer already given says who asked: a LlamaTree writing 2 would drop all of these.
-    public const int CurrentSchema = 3;
+    // 4: the requests between tasks and what was decided on them, the choice to keep reviews independent, what each
+    //    session used reading by reading, and each go at the checks with what it was for and how long it waited:
+    //    a LlamaTree writing 3 would drop all of these.
+    public const int CurrentSchema = 4;
 
     public static readonly JsonSerializerOptions Json = Workflow.Json;
 
@@ -747,6 +767,12 @@ internal sealed class EngineeringRun
     public List<EngineeringTask> Tasks { get; set; } = [];
     public List<EngineeringAttempt> Attempts { get; set; } = [];
     public List<EngineeringQuestion> Questions { get; set; } = [];
+    /// <summary>
+    /// The requests one task's owner put to another's, each with what became of it, oldest first. Changed only through
+    /// <see cref="TaskDecisions"/>, inside the run's own turn; a message between sessions carries the news of one and
+    /// never changes it. Empty in a run kept before these were.
+    /// </summary>
+    public List<TaskDecision> Decisions { get; set; } = [];
     /// <summary>
     /// What the person accepted as it was for a candidate that has since been sent back or planned anew, oldest first:
     /// history, shown in the run's record, and never what the result as it is now was accepted with (that is each

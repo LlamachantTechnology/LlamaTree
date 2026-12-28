@@ -119,6 +119,9 @@ internal sealed partial class EngineeringStore(string dataFolder)
         // The same for the checks as tried on the starting commit: what they read of the tests there was read by the
         // rules of before. It is kept as it is, and marked; a run that isn't over tries them again (EngineeringDispatch).
         if (run.SchemaVersion < 3) foreach (var p in run.Preflight?.Checks ?? []) p.PolicyVersion = 1;
+        // Format 4 adds the requests between tasks and the choice to keep reviews independent. A run kept before has
+        // none of the first and never made the second: an empty list and "no", which is how it was run.
+        if (run.SchemaVersion < 4) (run.Decisions, run.Limits.IndependentReview) = ([], false);
     }
 
     /// <summary>The format of the run kept at <paramref name="path"/>, when it's newer than this LlamaTree writes; else null (also when there's no file, or it can't be parsed).</summary>

@@ -124,6 +124,9 @@ internal static class EngineeringRecord
                 ["heldAgainst"] = new JsonArray([.. l.Compared.Select(c => (JsonNode)c)]), ["missingTests"] = new JsonArray([.. l.Missing.Select(m => (JsonNode)m)]),
                 ["take"] = offer != null && offer.Current && l == offer.Latest ? offer.Command : null,
             })]),
+            // What one task's owner asked another's and what was decided, each by the tasks' names in the run, oldest first.
+            ["requests"] = EngineeringBoard.Requests(run.Decisions.Select(TaskDecisions.View)),
+            ["independentReview"] = run.Limits.IndependentReview,
             ["numbers"] = EngineeringBoard.Summary(run, now),
         };
     }
@@ -217,6 +220,10 @@ internal static class EngineeringRecord
             foreach (var held in l["heldAgainst"]?.AsArray() ?? []) text.Append($"  - {S(held)}\n");
             if (l["take"] != null) text.Append($"  - To take it: `{S(l["take"])}`, then `git rev-parse HEAD` must print that commit{(l["tree"] != null ? " and `git rev-parse HEAD^{tree}` that tree" : "")}.\n");
         }
+        if ((record["requests"]?.AsArray().Count ?? 0) > 0) text.Append("\n## Asked between tasks\n\n");
+        foreach (var q in record["requests"]?.AsArray() ?? [])
+            text.Append($"- \"{S(q!["from"])}\" asked \"{S(q["to"])}\" ({S(q["stateText"])}): {S(q["question"])}{(q["decision"] != null ? " Decided: " + S(q["decision"]) : "")}{(q["note"] != null ? " " + S(q["note"]) : "")}\n");
+        if (record["independentReview"]?.GetValue<bool>() == true) text.Append("\nThis run kept its reviews independent: nothing went from an author or the lead to a reviewer until every review of the candidate was in.\n");
         text.Append($"\n## In numbers\n\n```json\n{record["numbers"]?.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })}\n```\n\nWritten by LlamaTree from what it saw. It isn't signed.\n");
         return text.ToString();
     }

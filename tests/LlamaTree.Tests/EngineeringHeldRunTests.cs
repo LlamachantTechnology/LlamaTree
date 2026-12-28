@@ -117,6 +117,10 @@ public class EngineeringHeldRunTests
             ("session-a", "engineering_claim", new { requestId = "c1", taskId = c.Id, expectedTaskVersion = c.TaskVersion }),
             ("session-b", "engineering_question", new { requestId = "q1", attemptId = b.AttemptId, text = "May I?" }),
             ("session-b", "engineering_submit", new { requestId = "s2", taskId = b.TaskId, attemptId = b.AttemptId, handoffId = b.HandoffId, summary = "Again." }),
+            // Asking another task's owner, answering one and taking one back are refused the same way, before anything is looked up.
+            ("session-b", "engineering_ask_peer", new { requestId = "k1", task = "c", question = "Which?" }),
+            ("session-b", "engineering_decide", new { requestId = "q0", decision = "This." }),
+            ("session-b", "engineering_withdraw", new { requestId = "q0" }),
             ("lead", "engineering_plan", new { requestId = "p2", expectedPlanRevision = 1, tasks = Array.Empty<object>() }),
         })
             Assert.StartsWith(EngineeringCoordinator.Quarantined + ":", (await CallAsync(session, tool, args)).Text);

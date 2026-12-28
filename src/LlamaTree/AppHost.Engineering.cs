@@ -59,7 +59,16 @@ internal sealed partial class AppHost
         var host = new ControlHost(this);
         EngineeringRuns? made = null;
         var runs = made = new EngineeringRuns(SessionStore.AppDataFolder, teams.Store,
-            c => new EngineeringDispatch(c, workers, workspaces, changes, checks, what => made?.Troubled(c.Run.RunId, what)).Attach())
+            c => new EngineeringDispatch(c, workers, workspaces, changes, checks, what => made?.Troubled(c.Run.RunId, what))
+            {
+                // News of a request between two tasks goes as a message between their sessions: held to the same rules
+                // and your answers as any other, and refused where the run keeps the two apart.
+                Carry = (from, to, text) =>
+                {
+                    try { return relay.Send(from, to, text).Outcome != SendOutcome.Denied; }
+                    catch (RelayException) { return false; }
+                },
+            }.Attach())
         {
             Known = () => [.. host.Sessions().Select(s => (s.Id, s.Name))],
         };

@@ -420,6 +420,8 @@ internal static partial class EngineeringBoard
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
             ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds,
             ["planChanges"] = Math.Max(0, run.PlanRevision - 1), ["planChangesAllowed"] = run.Limits.Replans, ["workersChoose"] = !run.AutoAssign,
+            // What one task's owner asked another's, each with what became of it: the tasks by their names in the run, and no id of a go at one.
+            ["requests"] = Requests(run.Decisions.Select(TaskDecisions.View)), ["independentReview"] = run.Limits.IndependentReview,
             ["summary"] = Summary(run, DateTime.UtcNow),
         };
         if (sight?.Held is not { } held) return page;
@@ -430,6 +432,28 @@ internal static partial class EngineeringBoard
         foreach (var t in page["tasks"]!.AsArray()) (t!["again"], t["canAccept"]) = (null, false);
         return page;
     }
+
+    /// <summary>
+    /// Requests between tasks as they are shown, in the window, to the lead and to the two workers one is between:
+    /// who asked whom by the tasks' names in the run, the question, where it stands (<see cref="RequestText"/>) and
+    /// what was decided. Made from <see cref="PeerDecision"/> alone, which names no go at a task and no hand-off.
+    /// </summary>
+    public static JsonArray Requests(IEnumerable<PeerDecision> requests) => new([.. requests.Select(r => (JsonNode)new JsonObject
+    {
+        ["requestId"] = r.RequestId, ["from"] = r.From, ["to"] = r.To, ["kind"] = r.Kind, ["state"] = r.State, ["stateText"] = RequestText(r),
+        ["question"] = r.Question, ["decision"] = r.Decision, ["passedTo"] = r.EscalatedTo, ["note"] = r.Note,
+    })]);
+
+    /// <summary>Where a request between tasks stands, in words.</summary>
+    public static string RequestText(PeerDecision r) => r.State switch
+    {
+        DecisionState.Open => "waiting for an answer",
+        DecisionState.Resolved => "answered",
+        DecisionState.Withdrawn => "withdrawn",
+        DecisionState.Stale => "answered too late, and the answer not taken",
+        DecisionState.Escalated => r.EscalatedTo == DecisionTarget.Lead ? "passed to the lead" : "passed to you",
+        _ => r.State,
+    };
 
     /// <summary>
     /// A run in numbers, for comparing one run with another (or with one agent doing the same task alone, from the same
@@ -513,6 +537,9 @@ internal static partial class EngineeringBoard
             details.Append("\n\n**The checks, tried before the work came in**\n\n" + string.Join("\n", Preflight(run).Select(p => $"- {(p.Tone == "danger" ? "**Look at this.** " : "")}{Clip(p.Text, 600)}")));
         foreach (var q in run.Questions.Where(q => q.Status == EngineeringQuestion.Open))
             details.Append($"\n\n**Asked of you** ({run.TaskOf(run.Attempt(q.AttemptId)?.TaskId)?.Title})\n\n{Clip(q.Text, 2000)}");
+        if (run.Decisions.Count > 0)
+            details.Append("\n\n**Asked between tasks**\n\n" + string.Join("\n", run.Decisions.Select(TaskDecisions.View).Select(r =>
+                $"- \"{r.From}\" asked \"{r.To}\" ({RequestText(r)}): {Clip(r.Question, 600)}{(r.Decision != null ? " Decided: " + Clip(r.Decision, 600) : "")}{(r.Note != null ? " " + Clip(r.Note, 300) : "")}")));
         var decision = ResultDecision.Of(run);
         if (Result(run) is { } result && Offer(run, sight) is { } offer)
             // What the result was shown to be: the one decision, with each fact for itself and what keeps it short of verified.
@@ -922,6 +949,8 @@ internal static partial class EngineeringBoard
         if (steps.Count == 0) throw new ArgumentException("Give at least one check, such as the command that runs the tests: it's what LlamaTree verifies the result with.");
         if (steps.Count > MaxChecks) throw new ArgumentException($"A run can have up to {MaxChecks} checks.");
         var limits = new EngineeringLimits { MaxActive = Number(msg, "atOnce", "At once in this run", 2, 1, MaxAtOnce), TaskMinutes = Number(msg, "taskMinutes", "Minutes a task may take", 45, MinTaskMinutes, MaxTaskMinutes) };
+        // Off unless asked for: nothing from an author or the lead to a reviewer until the reviews are in.
+        limits.IndependentReview = msg.ValueKind == JsonValueKind.Object && msg.TryGetProperty("independentReview", out var apart) && apart.ValueKind == JsonValueKind.True;
         // Said before anything starts, and nothing is cut to fit: a constraint the person wrote and the run dropped would bind nobody.
         var constraints = Text(msg, "constraints").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
         if (constraints.Count > MaxConstraints)

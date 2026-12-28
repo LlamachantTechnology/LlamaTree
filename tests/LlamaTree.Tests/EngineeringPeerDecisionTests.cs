@@ -62,7 +62,7 @@ public class EngineeringPeerDecisionTests
     /// A run led by "lead" with the tasks "api" and "ui" under way in the sessions "s-api" and "s-ui", and "docs"
     /// waiting for "api". Two may write at once, so whoever finishes "api" is given "docs" next.
     /// </summary>
-    private static (EngineeringScheduler S, EngineeringRun Run) Team(params PlannedTask[] more)
+    internal static (EngineeringScheduler S, EngineeringRun Run) Team(params PlannedTask[] more)
     {
         var s = Scheduler();
         var run = new EngineeringRun
@@ -439,7 +439,7 @@ public class EngineeringPeerDecisionTests
     // ---------------------------------------------------------------- who may write to a reviewer
 
     /// <summary>A run whose one piece is in and combined, with two reviewers at work on the candidate in "review-0" and "review-1".</summary>
-    private static (EngineeringScheduler S, EngineeringRun Run, List<EngineeringTask> Reviews) UnderReview(int started = 2)
+    internal static (EngineeringScheduler S, EngineeringRun Run, List<EngineeringTask> Reviews) UnderReview(int started = 2)
     {
         var s = Scheduler();
         var run = new EngineeringRun

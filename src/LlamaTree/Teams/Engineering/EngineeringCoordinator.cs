@@ -76,7 +76,9 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
                 var next = Run.Copy();
                 result = scheduler.Apply(next, command, time.GetUtcNow().UtcDateTime);
                 applied = true;
-                if (result.Ok && !result.Replayed)
+                // A refusal that changed the run all the same (an answer to a request between tasks that came too late
+                // leaves it marked stale) is kept as any change is.
+                if ((result.Ok || result.Changed) && !result.Replayed)
                 {
                     // Saved before anyone is told it happened: a result that isn't kept was never accepted.
                     if (save != null) await save(next);
@@ -86,7 +88,7 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
             catch (Exception ex)
             {
                 // Either way the copy is dropped, so the run is as it was.
-                result = applied
+                result = applied   // not kept, so not changed either: the refusal says so
                     ? EngineeringResult.Refused("not_saved", "LlamaTree couldn't keep that change, so it wasn't made: " + ex.Message)
                     : EngineeringResult.Refused("failed", "LlamaTree couldn't apply that, and nothing was changed: " + ex.Message);
             }
@@ -94,7 +96,7 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
             {
                 turn?.Release();
             }
-            if (result.Ok && !result.Replayed)
+            if ((result.Ok || result.Changed) && !result.Replayed)
                 try { Committed?.Invoke(Run); }
                 catch (Exception) { /* a listener's trouble isn't the command's */ }
             answer.SetResult(result);

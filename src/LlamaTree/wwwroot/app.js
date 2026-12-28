@@ -6347,6 +6347,16 @@ function showRunDialog(s) {
       ],
       h('div', { class: 'run-section' }, run.tasks.length ? 'Tasks' : 'No plan yet'),
       run.tasks.length ? run.tasks.map(taskRow) : h('div', { class: 'help' }, `“${s.name}” has been asked for the plan. Its tasks appear here once it gives one.`),
+      // What one task's owner asked another's, and what became of it: read here, and settled by the workers through the run's own tools.
+      (run.requests ?? []).length > 0 && [
+        h('div', { class: 'run-section' }, 'Asked between tasks'),
+        ...run.requests.map((r) => h('div', { class: 'run-task' },
+          h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, 'Request'), h('span', { class: 'run-title' }, `“${r.from}” asked “${r.to}”`),
+            badge(r.stateText[0].toUpperCase() + r.stateText.slice(1), r.state === 'resolved' ? 'success' : r.state === 'open' ? 'info' : 'warning')),
+          h('div', { class: 'run-summary' }, r.question),
+          r.decision && h('div', { class: 'help' }, 'Decided: ' + r.decision),
+          r.note && h('div', { class: 'help' }, r.note))),
+      ],
       run.preflight.length > 0 && [
         h('div', { class: 'run-section' }, 'The checks, tried before the work came in'),
         ...run.preflight.map((p) => h('div', { class: 'run-task' },
@@ -6418,6 +6428,7 @@ function showRunDialog(s) {
       h('div', { class: 'help' }, 'Checks: ', (run.checkRows ?? []).length === 0 ? 'none.' : run.checkRows.map((r) => h('div', { title: r.judged }, h('code', {}, r.line),
         r.tests ? ` · required tests, at least ${r.atLeast}${r.report ? `, known from the ${r.report === 'trx' ? 'TRX' : 'JUnit'} report at ${r.reportAt}` : r.namePattern ? ', known by the names it prints' : ', counted from what it prints'}` : ' · command'))),
       h('div', { class: 'help' }, `Takes part: ${run.roles.map((r) => `${r.title} (${r.command}${r.max > 1 ? ` ×${r.max}` : ''})`).join(', ')}.`),
+      run.independentReview && h('div', { class: 'help' }, 'Reviews are kept independent: until every review of the candidate is in, nothing goes to a reviewer from the lead or from anyone who wrote.'),
       // The limits as they were chosen: three numbers, kept apart.
       run.concurrency && h('div', { class: 'help' }, `Writer pool: ${run.concurrency.writerPool}. At once in this run: ${run.concurrency.atOnce} sessions with a task, so ${run.concurrency.effective} ${run.concurrency.effective === 1 ? 'writer' : 'writers'} at once. This profile’s runs share ${run.concurrency.profileCapacity} sessions, ${run.concurrency.profileBusy} with work now. A task may take ${run.taskMinutes} minutes.`),
       (run.constraints ?? []).length > 0 && h('div', { class: 'help' }, 'Constraints: ', run.constraints.map((c) => h('div', {}, c))),

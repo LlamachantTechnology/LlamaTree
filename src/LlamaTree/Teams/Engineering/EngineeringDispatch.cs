@@ -122,7 +122,7 @@ internal static class EngineeringPrompts
                     + "Then call engineering_submit again with the same taskId, attemptId and handoffId and that captureToken: only then is exactly that commit recorded as your result, and the answer says so. "
                     + "So finish writing before the first call: what you write once it has answered is not part of your result, and what you write while it is under way may or may not be (the answer says exactly what was frozen). "
                     + (run.Limits.KeepSessions ? "Your session stays: if the run has another task for you, it's given to you here. " : ""))
-            + "If you need a decision from the person first, ask with engineering_question. Only what you hand in through those tools counts: what you write here in the conversation doesn't.";
+            + "If you need a decision from the person first, ask with engineering_question. If something has to be settled with whoever has another task, ask them with engineering_ask_peer (engineering_status lists who there is under peers). Only what you hand in through those tools counts: what you write here in the conversation doesn't.";
         const string shortened = "\nThis brief is shortened to fit one message, and says above where. Before you start, read the whole of it with engineering_brief, a page at a time: what is left out here binds you as much as what is not.\n";
 
         // What shares the room that is left, in the order it is given room: what the task may change and is accepted
@@ -158,6 +158,10 @@ internal static class EngineeringPrompts
             if (checks.Count > 0) b.Append("The checks LlamaTree runs on what you hand in, which you can run here yourself: ").Append(given[2]).Append('\n');
             if (writes) b.Append(task.WriteScopes.Count == 0 ? "You may change files anywhere in the repository.\n" : "You may change files only under: " + given[0] + outside);
             if (cut) b.Append(shortened);
+            // In the whole brief only: what this go at the task asked another task or was asked by one, as a peer may see it.
+            if (max == null && run.Decisions.Where(d => d.FromAttemptId == attempt.AttemptId || d.ToAttemptId == attempt.AttemptId).Select(TaskDecisions.View).ToList() is { Count: > 0 } requests)
+                b.Append("Requests between your task and others (answer one put to yours with engineering_decide; none of them changes what a task may change):\n")
+                    .Append(string.Concat(requests.Select(r => $"- Request {r.RequestId}: \"{r.From}\" asked \"{r.To}\" ({EngineeringBoard.RequestText(r)}): {r.Question}{(r.Decision != null ? " Decided: " + r.Decision : "")}{(r.Note != null ? " " + r.Note : "")}\n")));
             b.Append(tail);
             if (max is not { } most || b.Length <= most) return b.ToString();
             // Never cut where it says which task this is and how to hand in: whatever else must go, that stays whole.
@@ -247,6 +251,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         StopUnwanted(coordinator.Run);
         Preflight(coordinator.Run);
         Offer(coordinator.Run);
+        await NotifyAsync(coordinator.Run);
         List<EngineeringOperation> todo;
         lock (gate)
         {
@@ -519,6 +524,84 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                     sessions.Prompt(w.SessionId!, $"[LlamaTree engineering run {run.RunId}] A task is ready that you may take: \"{t.Title}\". To take it, call engineering_claim with taskId {t.Id}; you're then given it here. If nobody takes it within {run.Limits.LaunchMinutes} minutes, LlamaTree gives it out itself.");
             }
     }
+
+    // ---------------------------------------------------------------- news of requests between tasks
+
+    /// <summary>
+    /// How the news of a request between tasks is carried from the session it is about to the session it is for: the
+    /// app's relay, where there is one, so it arrives as any message between sessions does and is held to the same
+    /// rules. Whether it was taken (delivered, or waiting for the person to allow it); false when it was refused or
+    /// couldn't be sent now, and is then tried again later. Null: LlamaTree types it into the session itself.
+    /// </summary>
+    public Func<string, string, string, bool>? Carry { get; set; }
+
+    /// <summary>How long news that couldn't be given is left before it is tried again.</summary>
+    internal static readonly TimeSpan TellAgainAfter = TimeSpan.FromMinutes(1);
+
+    private readonly HashSet<string> noticed = [];             // the news given since LlamaTree started: not given twice by this process
+    private readonly Dictionary<string, long> untold = [];     // news that couldn't be given, with when it was last tried
+
+    /// <summary>
+    /// Gives the news the run's requests between tasks still owe (<see cref="TaskDecisions.Notices"/>): worked out from
+    /// what is kept, after it was saved, so a request that was saved and never told of (LlamaTree closed in between)
+    /// is told of when the run is opened again. To a worker or the lead it goes as a message to their session; what
+    /// is the person's becomes a question of the asking task, in the run's own way of asking them. Each is then noted
+    /// as given (<see cref="PeerNotified"/>), and is given once. Telling settles nothing: only an answer through the
+    /// run's tool does.
+    /// </summary>
+    private async Task NotifyAsync(EngineeringRun run)
+    {
+        if (run.Decisions.Count == 0 || coordinator.Held != null) return;
+        foreach (var notice in TaskDecisions.Notices(run.Decisions, run))
+        {
+            // The same news is the same request, told to the same kind of reader, in the state it is in.
+            var key = $"{notice.Key}:{notice.Target}:{run.Decisions.FirstOrDefault(d => d.RequestId == notice.RequestId)?.State}";
+            lock (gate)
+            {
+                if (untold.TryGetValue(key, out var tried) && Environment.TickCount64 - tried < TellAgainAfter.TotalMilliseconds) continue;
+                if (!noticed.Add(key)) continue;
+                running++;
+            }
+            var given = false;
+            try
+            {
+                given = notice.Target == DecisionTarget.Person ? await AskPersonAsync(run, notice) : Tell(run, notice);
+                if (given) await Send(new PeerNotified(notice.RequestId, notice.What));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { /* left owed, and tried again */ }
+            finally
+            {
+                lock (gate)
+                {
+                    running--;
+                    if (given) untold.Remove(key);
+                    else
+                    {
+                        noticed.Remove(key);
+                        untold[key] = Environment.TickCount64;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>Tells a session of a request or of what became of one: as a message from the session it is about when that one is still at work, else as LlamaTree's own news.</summary>
+    private bool Tell(EngineeringRun run, DecisionNotice notice)
+    {
+        if (notice.ToSession is not { } to) return false;
+        var text = $"[LlamaTree engineering run {run.RunId}] {notice.Text}";
+        if (notice.FromSession is { } from && Carry is { } carry) return carry(from, to, text);
+        sessions.Prompt(to, text);
+        return true;
+    }
+
+    /// <summary>
+    /// Puts to the person what a request between tasks left to them, as a question of the task that asked: the run's
+    /// own question, which stops that task's time until they answer in the window. Under an id made from the
+    /// request's, so asking again (LlamaTree closed before it could note that it had asked) is the same question.
+    /// </summary>
+    private async Task<bool> AskPersonAsync(EngineeringRun run, DecisionNotice notice) =>
+        run.Attempt(notice.AttemptId) is { } asking && (await Send(new AskQuestion("decision:" + notice.RequestId, asking.WorkerId, asking.AttemptId, notice.Text))).Ok;
 
     /// <summary>Whether nothing is pending or under way: for tests, and for knowing a stopped run has come to rest.</summary>
     public bool Idle

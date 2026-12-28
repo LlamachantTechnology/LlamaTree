@@ -1266,7 +1266,7 @@ public class EngineeringVerificationTests
         Assert.False(EngineeringBoard.Earlier(run, new EngineeringEvidence { ProfileId = "checks", Outcome = CheckOutcome.Failed, CandidateCommit = "c" }));
         // A pass kept with what each step did, by a LlamaTree that asked less of a pass, is an earlier one too.
         Assert.True(EngineeringBoard.Earlier(run, new EngineeringEvidence { ProfileId = "checks", Outcome = CheckOutcome.Passed, CandidateCommit = "c", Steps = [], PolicyVersion = 1 }));
-        Assert.Equal(3, EngineeringRun.CurrentSchema);   // an older LlamaTree leaves a run of this one alone
+        Assert.Equal(4, EngineeringRun.CurrentSchema);   // an older LlamaTree leaves a run of this one alone
     }
 
     // ---------------------------------------------------------------- recovery
