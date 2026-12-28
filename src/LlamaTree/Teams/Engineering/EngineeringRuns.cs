@@ -193,27 +193,35 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// couldn't be read). A read that fails never leaves what was seen before standing.
     /// </summary>
     /// <param name="own">Whether this is the go itself looking, at its end; any other look gives way to a go that is under way.</param>
+    /// <summary>Reads where a folder's branch is, in place of <see cref="EngineeringLandings.WhereAsync"/>: for a test whose folder can't be read.</summary>
+    internal Func<string, CancellationToken, Task<(string? Tip, string? Branch)>> Where { get; set; } = EngineeringLandings.WhereAsync;
+
     private async Task SeeAsync(string runId, EngineeringLanding latest, string folder, bool own = false)
     {
         (string? Tip, string? Branch) where;
         string? trouble = null;
+        // A review of what this go combined that is in now, before the branch is read: the only one this look can make count.
+        var review = Of(runId)?.Run.Landings.FirstOrDefault(l => l.Id == latest.Id)?.CombinedReviews.LastOrDefault(r => r.Finished)?.AttemptId;
         try
         {
             // A folder that isn't there any more has no branch to read: said, not left to Git to say or not.
             if (!Directory.Exists(folder)) throw new DirectoryNotFoundException($"The folder {folder} isn't there.");
-            where = await EngineeringLandings.WhereAsync(folder);
+            where = await Where(folder, default);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { (where, trouble) = ((null, null), ex.Message); }
         if (!own && Landing(runId)) return;   // asked for anew meanwhile: that go decides
+        // With a review of what was combined asked for, what was seen is kept with the run, whatever it was: moved
+        // (to another commit, or to another branch at the same one) the review is of something that won't land; not
+        // readable, it isn't counted while that lasts; where it was, a review that was in before this look counts from here on.
+        var reviewed = Of(runId) is { } c && c.Run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == latest.Id) ? c : null;
         if (trouble == null && where.Tip == latest.Tip && where.Branch == latest.Branch)
         {
+            if (reviewed != null) await reviewed.SendAsync(new LandingSeen(latest.Id, where.Tip, where.Branch, null, review));
             offered[runId] = latest.Id;
             unseen.TryRemove(runId, out _);
             return;
         }
-        // Seen to have moved, with a review of what was combined asked for: that is kept with the run, since the review is then of something that won't land.
-        if (trouble == null && where.Tip is { } tip && tip != latest.Tip && Of(runId) is { } reviewed && reviewed.Run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == latest.Id))
-            await reviewed.SendAsync(new LandingMoved(latest.Id, tip));
+        if (reviewed != null) await reviewed.SendAsync(new LandingSeen(latest.Id, where.Tip, where.Branch, trouble ?? (where.Tip == null ? "no commit could be read there" : null), null));
         offered.TryRemove(runId, out _);
         unseen[runId] = trouble != null
             ? $"LlamaTree couldn't read your branch just now ({trouble}), so what was checked for it as it was at {Short(latest.Tip)} isn't offered. Check it against your branch again."
@@ -255,6 +263,14 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     {
         var coordinator = Of(runId) ?? throw new ArgumentException("That run isn't here any more.");
         await RevalidateAsync(runId);
+        return RecordOf(coordinator.Run, now);
+    }
+
+    /// <summary>As <see cref="RecordAsync(string, DateTime)"/>, for the branch in <paramref name="folder"/>: what is written down is the run as it is after that look, never as it was before it.</summary>
+    public async Task<System.Text.Json.Nodes.JsonObject> RecordAsync(string runId, string folder, DateTime now)
+    {
+        var coordinator = Of(runId) ?? throw new ArgumentException("That run isn't here any more.");
+        await RevalidateAsync(runId, folder);
         return RecordOf(coordinator.Run, now);
     }
 
@@ -402,6 +418,22 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// <summary>Whether the session has a task of a run under way.</summary>
     public bool Working(string session) => runs.Values.Any(c => c.Run.ActiveIn(session) != null);
 
+    /// <summary>
+    /// A review of what would land has come in, and the branch hasn't been read since: it is read now, by LlamaTree
+    /// itself and outside the run's turn, in the folder the result was last checked against. Until that look is kept
+    /// the review counts for nothing (<see cref="EngineeringCombined.Unconfirmed"/>). With no folder known (LlamaTree
+    /// started again since) it waits for whoever looks at the run next.
+    /// </summary>
+    private void Confirm(EngineeringRun run)
+    {
+        if (run.Landings.LastOrDefault() is not { Combined: EngineeringCombined.Unconfirmed, Unread: null }) return;
+        _ = Task.Run(async () =>
+        {
+            try { await RevalidateAsync(run.RunId); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { /* not looked at: it stays not counted, and the next look tries again */ }
+        });
+    }
+
     private EngineeringCoordinator Add(EngineeringRun run)
     {
         var id = run.RunId;
@@ -412,6 +444,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         {
             Changed?.Invoke(r);
             Freed(r);
+            Confirm(r);
         };
         runs[run.RunId] = coordinator;
         return coordinator;

@@ -297,9 +297,9 @@ internal sealed partial class AppHost
         {
             // The run written down to be checked again without LlamaTree; shown in its folder, sent nowhere.
             // The branch is looked at first: what the record says there was to take is what there is now, not what was last seen.
+            // And the record is of the run as it is after that look (a branch seen to have moved takes a review of what was combined with it).
             var run = coordinator.Run;
-            await runs.RevalidateAsync(run.RunId, LandingFolder(run));
-            var record = runs.RecordOf(run, DateTime.UtcNow);
+            var record = await runs.RecordAsync(run.RunId, LandingFolder(run), DateTime.UtcNow);
             // "shared": the copy to give to someone else, with what is this computer's and what looks like a secret taken out.
             // Written beside the full record, which stays as it is; neither is sent anywhere.
             var shared = msg.TryGetProperty("shared", out var asked) && asked.ValueKind == JsonValueKind.True;

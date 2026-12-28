@@ -496,9 +496,13 @@ public class EngineeringReliabilityTests
             {
                 var judged = CombinedReviewRules.Judge(l.Commit!, l.Tree!, l.MovedTo ?? l.Tip, l.CombinedReviews);
                 var open = run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == l.Id && t.Status is WorkStatus.Pending or WorkStatus.Ready or WorkStatus.Reserved or WorkStatus.Running or WorkStatus.Submitted);
-                var expected = judged.State is CombinedReviewState.Valid or CombinedReviewState.Pending ? judged.State : l.MovedTo == null && open ? CombinedReviewState.Pending : l.MovedTo != null ? CombinedReviewState.Invalidated : judged.State;
+                // A review that is in counts only once the branch was read after it came in and found where it was given
+                // for (the same commit on the same branch); until then, and while the branch can't be read, it is in and not counted.
+                var counts = judged.State == CombinedReviewState.Valid && l.MovedOn == null && l.Unread == null && l.Confirmed == judged.Review!.AttemptId;
+                var expected = judged.State == CombinedReviewState.Valid ? l.MovedOn != null ? CombinedReviewState.Invalidated : counts ? CombinedReviewState.Valid : EngineeringCombined.Unconfirmed
+                    : judged.State == CombinedReviewState.Pending ? judged.State : l.MovedTo == null && open ? CombinedReviewState.Pending : l.MovedTo != null ? CombinedReviewState.Invalidated : judged.State;
                 Same($"the review of what {l.Id} combined", expected, ("the run", l.Combined));
-                var clean = judged.State == CombinedReviewState.Valid && run.Attempt(judged.Review!.AttemptId)?.Verdict == EngineeringScheduler.Clean;
+                var clean = counts && run.Attempt(judged.Review!.AttemptId)?.Verdict == EngineeringScheduler.Clean;
                 // And only where its own checks, as kept for that very commit and tree, name every test and saw each step's
                 // tests load the build strictly (worked out here from the kept steps, not from what the landing says of itself).
                 var own = run.Evidence.Where(e => e.AttemptId == "landing:" + l.Id && e.CandidateCommit == l.Commit && e.TreeId == l.Tree && e.Outcome == CheckOutcome.Passed).ToList();

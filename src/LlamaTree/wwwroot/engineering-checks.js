@@ -365,7 +365,34 @@
     };
   }
 
+  /**
+   * What a go at landing is called in the run's window, and how its badge is coloured: [words, tone]. landing is
+   * run.take.landing as the host gives it (EngineeringBoard.Landing). For the result combined with a branch that
+   * moved, "reviewer found something" is said only of a review that counts and found something; one that found
+   * nothing without the guard its role requires, one that is in and not yet counted, and one that no longer counts
+   * are each said as what they are.
+   */
+  function landingBadge(landing) {
+    if (landing.historical) return ['An earlier look', 'neutral'];
+    if (landing.state === 'failed') return ['Came to nothing', 'danger'];
+    if (landing.outcome === 'passed') {
+      if (landing.label === 'verified') return ['Verified for your branch', 'success'];
+      const review = landing.combinedReview;
+      if (review === 'valid' && landing.reviews === 'guardMissing') return ['Checked for your branch, review lacked its required guard', 'warning'];
+      if (review === 'valid' && landing.combinedVerdict === 'findings') return ['Checked for your branch, reviewer found something', 'warning'];
+      if (review === 'valid') return ['Checked for your branch, reviewed, not verified', 'info'];
+      if (review === 'unconfirmed') return ['Checked for your branch, review in and not counted yet', 'info'];
+      if (review === 'pending') return ['Checked for your branch, review under way', 'info'];
+      if (review === 'invalidated') return ['Checked for your branch, its review no longer counts', 'warning'];
+      return ['Checked for your branch, not reviewed', 'info'];
+    }
+    if (landing.outcome === 'asItIs') return ['The result itself, unchanged', landing.label === 'verified' ? 'success' : landing.label === 'acceptedWithException' ? 'warning' : 'info'];
+    if (landing.outcome === 'taken') return ['Already there', 'info'];
+    return ['Not offered', 'danger'];
+  }
+
   const api = {
+    landingBadge,
     newId, newRow, rowsFromLines, rowsFromProfile, untouched, splitRow, edit, move, remove, clearSettings, takeSuggestion, sentRow, sentRows, described, requests, fillAround,
     startMessage, constraintState, defaults, limit, limitsState, startState, concurrency, modes, defaultMode, modeState, budgetLimits, budgetState, budgetFields, raiseBudgetMessage,
   };

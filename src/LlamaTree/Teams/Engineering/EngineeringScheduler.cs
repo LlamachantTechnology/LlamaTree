@@ -149,6 +149,14 @@ internal sealed record RequestLandingReview(string LandingId) : EngineeringComma
 /// </summary>
 internal sealed record LandingMoved(string LandingId, string Tip) : EngineeringCommand;
 /// <summary>
+/// The branch a go at landing was checked for was looked at again, for a go that has a review of what it combined:
+/// where it is (<paramref name="Tip"/> on <paramref name="Branch"/>), or why it couldn't be read
+/// (<paramref name="Trouble"/>). Another commit, or another branch at the same commit, is a branch that moved: as
+/// <see cref="LandingMoved"/>. Not readable: no review of that go counts until it is read. Where it was: the review
+/// <paramref name="Review"/> (its go), which was in before this look began, counts from now on.
+/// </summary>
+internal sealed record LandingSeen(string LandingId, string? Tip, string? Branch, string? Trouble, string? Review) : EngineeringCommand;
+/// <summary>
 /// What looking for the tasks a failure comes from came to: for the go at the checks <paramref name="AttemptId"/>, the
 /// failed result <paramref name="EvidenceId"/> and the plan as it stood. Kept only while a diagnosis waits for exactly
 /// that; anything else is dropped. It changes no task and no result.
@@ -371,6 +379,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             OfferLanding c => Offered(run, c, now),
             RequestLandingReview c => AskedLandingReview(run, c),
             LandingMoved c => Moved(run, c),
+            LandingSeen c => Seen(run, c),
             RecordDiagnosis c => Diagnosed(run, c, now),
             RecordLanding c => Landed(run, c),
             RecordPreflight c => Preflown(run, c),
@@ -1550,6 +1559,41 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (c.Tip.Length == 0 || c.Tip == landing.Tip || landing.MovedTo == c.Tip) return new EngineeringResult { Replayed = true };
         landing.MovedTo = c.Tip;
         TakeBackCombined(run, landing.Id, "Your branch moved again while this review was under way, so what it was given is no longer what would land.");
+        return new EngineeringResult();
+    }
+
+    /// <summary>
+    /// Keeps what a look at the branch found, for a go at landing whose combined result has a review
+    /// (<see cref="LandingSeen"/>). Nothing here calls anything reviewed: <see cref="EngineeringCombined.Sync"/> does,
+    /// from what is kept. A look that changes nothing is not kept again.
+    /// </summary>
+    private EngineeringResult Seen(EngineeringRun run, LandingSeen c)
+    {
+        if (run.Landings.FirstOrDefault(l => l.Id == c.LandingId) is not { } landing) return No(StaleLanding, "There's no such check against the branch in this run.");
+        var same = new EngineeringResult { Replayed = true };
+        if (c.Trouble != null || c.Tip is not { Length: > 0 } tip)
+        {
+            var why = c.Trouble ?? "no commit could be read there";
+            if (landing.Unread == why) return same;
+            landing.Unread = why;
+            return new EngineeringResult();
+        }
+        if (tip != landing.Tip || c.Branch != landing.Branch)
+        {
+            // Another branch at the very commit is a branch that moved as much as another commit is: what was checked was for the one it was checked against.
+            var on = tip == landing.Tip ? c.Branch ?? "no branch (a commit checked out by itself)" : null;
+            if (landing.MovedTo == tip && landing.MovedOn == on && landing.Unread == null) return same;
+            (landing.MovedTo, landing.MovedOn, landing.Unread) = (tip, on, null);
+            TakeBackCombined(run, landing.Id, on != null
+                ? "Another branch was checked out in your folder while this review was under way, so what it was given is no longer for the branch that is there."
+                : "Your branch moved again while this review was under way, so what it was given is no longer what would land.");
+            return new EngineeringResult();
+        }
+        // Where it was checked. A review that was in before this look began is now one for the branch as it is.
+        var confirms = c.Review != null && landing.Confirmed != c.Review && landing.CombinedReviews.Any(r => r.AttemptId == c.Review && r.Finished);
+        if (!confirms && landing.Unread == null) return same;
+        landing.Unread = null;
+        if (confirms) landing.Confirmed = c.Review;
         return new EngineeringResult();
     }
 

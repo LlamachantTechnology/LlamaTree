@@ -9,6 +9,13 @@ namespace LlamaTree.Teams.Engineering;
 /// </summary>
 internal static class EngineeringCombined
 {
+    /// <summary>
+    /// Beside the states of <see cref="CombinedReviewState"/>: a fresh review of exactly this result is in, and the
+    /// branch hasn't been read since and found where the review was given for (not looked at yet, or it couldn't be
+    /// read). It counts for nothing until it has: not reviewed, not verified, and said so with why.
+    /// </summary>
+    public const string Unconfirmed = "unconfirmed";
+
     /// <summary>Whether a go at landing combined the result with a branch that moved, and the combination passed: the only thing such a review is made of.</summary>
     public static bool Combination(EngineeringLanding l) => l is { Stands: EngineeringLanding.Done, Outcome: LandingOutcome.Passed, Commit: not null, Tree: not null } && l.Commit != l.Result;
 
@@ -33,6 +40,7 @@ internal static class EngineeringCombined
         if (latest.MovedTo != null) return (EngineeringScheduler.StaleLanding, $"Your branch has moved again since the result was checked against it, so what was combined won't land. Check it against your branch again, then ask.");
         if (!run.Roles.Any(r => r.Reviews)) return (EngineeringScheduler.NoReviewer, "This run has nobody who reviews, so there is no one to review the combined result. It can be taken as it is, checked and not reviewed; a run started with a reviewer can have it reviewed.");
         if (Open(run, latest) != null) return (EngineeringScheduler.AlreadyAsked, "A review of this combined result has been asked for already, and isn't in yet.");
+        if (latest.Combined == Unconfirmed) return (EngineeringScheduler.AlreadyAsked, "A review of this combined result is in already. It isn't counted until LlamaTree has read your branch and found it where the review was given for: look at the run again.");
         if (latest.Combined == CombinedReviewState.Valid) return (EngineeringScheduler.AlreadyAsked, "This combined result has been reviewed already, by a fresh session, for your branch as it is.");
         return null;
     }
@@ -69,11 +77,22 @@ internal static class EngineeringCombined
             var verdict = CombinedReviewRules.Judge(commit, tree, l.MovedTo ?? l.Tip, l.CombinedReviews);
             // Asked for, and nobody has it yet: under way, as far as the person is concerned.
             var waiting = verdict.State is CombinedReviewState.None or CombinedReviewState.Invalidated && l.MovedTo == null && Open(run, l) != null;
-            var counted = verdict.State == CombinedReviewState.Valid ? run.Attempt(verdict.Review!.AttemptId) : null;
+            // A review that is in counts only for a branch read after it came in and found where it was given for: the
+            // very commit on the very branch. Until that look is made, and while the branch can't be read, it is in and
+            // counts for nothing; and a branch seen elsewhere since leaves it a review of something that won't land.
+            const string Again = " Check the result against your branch again, then ask for a review of what that combines.";
+            var elsewhere = l.MovedOn != null ? $"Your folder has {l.MovedOn} checked out now, and the result was checked against {l.Branch ?? "a commit checked out by itself"}" : null;
+            var held = verdict.State != CombinedReviewState.Valid ? null
+                : elsewhere != null ? (State: CombinedReviewState.Invalidated, Why: elsewhere + ", so the review of the combined result is of something that won't land there." + Again)
+                : l.Unread != null ? (Unconfirmed, $"A fresh session's review of the combined result is in, and LlamaTree couldn't read your branch to see that it is still where the review was given for ({l.Unread}), so the review isn't counted yet. It is looked at again whenever the run is.")
+                : l.Confirmed != verdict.Review!.AttemptId ? (Unconfirmed, "A fresh session's review of the combined result is in. It isn't counted until LlamaTree has read your branch once more and found it where the review was given for.")
+                : ((string State, string Why)?)null;
+            var counted = verdict.State == CombinedReviewState.Valid && held == null ? run.Attempt(verdict.Review!.AttemptId) : null;
             (l.Combined, l.CombinedWhy, l.CombinedVerdict, l.CombinedSummary) = waiting
                 ? (CombinedReviewState.Pending, "A review of the combined result has been asked for, and is waiting for a session to make it.", null, null)
+                : held is var (state, why) ? (state, why, null, null)
                 : verdict.State == CombinedReviewState.None && l.MovedTo != null
-                ? (CombinedReviewState.Invalidated, $"Your branch moved again (to {l.MovedTo[..Math.Min(10, l.MovedTo.Length)]}) after a review of the combined result was asked for, so what was to be reviewed won't land. Check the result against your branch again, then ask.", null, null)
+                ? (CombinedReviewState.Invalidated, (elsewhere != null ? elsewhere + " " : $"Your branch moved again (to {l.MovedTo[..Math.Min(10, l.MovedTo.Length)]}) ") + "after a review of the combined result was asked for, so what was to be reviewed won't land." + Again, null, null)
                 : (verdict.State, verdict.Why, counted?.Verdict, counted?.Summary);
             // Nothing found, by a session without the guard its role requires: not a clean review of what would land, as it isn't one of the result.
             var unguarded = counted is { Verdict: EngineeringScheduler.Clean, Launch: { Missing: true, Required: RoleNeed.ReadOnly } };
@@ -81,7 +100,7 @@ internal static class EngineeringCombined
             l.Reviews = l.Combined switch
             {
                 CombinedReviewState.Valid => clean ? ReviewFact.Clean : unguarded ? ReviewFact.GuardMissing : ReviewFact.Findings,
-                CombinedReviewState.Pending => ReviewFact.Pending,
+                CombinedReviewState.Pending or Unconfirmed => ReviewFact.Pending,
                 CombinedReviewState.Invalidated => ReviewFact.Stale,
                 _ => run.Roles.Any(r => r.Reviews) ? ReviewFact.Pending : ReviewFact.NotRequested,
             };
@@ -123,6 +142,7 @@ internal static class EngineeringCombined
         CombinedReviewState.Valid when l.CombinedVerdict == EngineeringScheduler.Clean => "reviewed as it would land: a fresh session read the combined result itself, for your branch as it was checked, and found nothing to fix"
             + (l.NotVerifiedWhy is { Length: > 0 } not ? ". It is checked and reviewed, and not called verified: " + not.TrimEnd('.') : ""),
         CombinedReviewState.Valid => "reviewed as it would land, and the reviewer found something" + (l.CombinedSummary is { Length: > 0 } said ? $" (\"{(said.Length > 300 ? said[..299] + "…" : said)}\")" : "") + ": it is yours to take as it is or not",
+        Unconfirmed => "its review is in and not counted yet: " + l.CombinedWhy,
         CombinedReviewState.Pending => "being reviewed as it would land: a review of the combined result itself has been asked for and isn't in yet",
         CombinedReviewState.Invalidated => "its review no longer counts: " + l.CombinedWhy,
         _ => "not reviewed as it would land: " + l.CombinedWhy,

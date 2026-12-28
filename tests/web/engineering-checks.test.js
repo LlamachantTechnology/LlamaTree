@@ -11,6 +11,34 @@ const checks = require('../../src/LlamaTree/wwwroot/engineering-checks.js');
 
 const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'engineering-start.fixture.json'), 'utf8'));
 
+test('a go at landing is called what its review really came to: found something only when a review that counts did', () => {
+  const combined = (more) => ({ state: 'done', outcome: 'passed', historical: false, label: null, ...more });
+  // Verified only by the host's label; a clean review the host didn't call verified (the run's own result isn't) is not "found something".
+  assert.deepEqual(checks.landingBadge(combined({ label: 'verified', combinedReview: 'valid', combinedVerdict: 'clean', reviews: 'clean' })), ['Verified for your branch', 'success']);
+  assert.deepEqual(checks.landingBadge(combined({ combinedReview: 'valid', combinedVerdict: 'clean', reviews: 'clean' })), ['Checked for your branch, reviewed, not verified', 'info']);
+  assert.deepEqual(checks.landingBadge(combined({ combinedReview: 'valid', combinedVerdict: 'findings', reviews: 'findings' })), ['Checked for your branch, reviewer found something', 'warning']);
+  // A review that found nothing without its required guard is neither a finding nor a pass.
+  const unguarded = checks.landingBadge(combined({ combinedReview: 'valid', combinedVerdict: 'clean', reviews: 'guardMissing' }));
+  assert.deepEqual(unguarded, ['Checked for your branch, review lacked its required guard', 'warning']);
+  assert.doesNotMatch(unguarded[0], /found something|Verified/);
+  // In and not counted until the branch has been read again; under way; no longer counting; never asked for.
+  assert.deepEqual(checks.landingBadge(combined({ combinedReview: 'unconfirmed', reviews: 'pending' })), ['Checked for your branch, review in and not counted yet', 'info']);
+  assert.deepEqual(checks.landingBadge(combined({ combinedReview: 'pending', reviews: 'pending' })), ['Checked for your branch, review under way', 'info']);
+  assert.deepEqual(checks.landingBadge(combined({ combinedReview: 'invalidated', reviews: 'stale' })), ['Checked for your branch, its review no longer counts', 'warning']);
+  assert.deepEqual(checks.landingBadge(combined({ combinedReview: null, reviews: 'pending' })), ['Checked for your branch, not reviewed', 'info']);
+  for (const review of ['valid', 'unconfirmed', 'pending', 'invalidated', null])
+    for (const reviews of ['guardMissing', 'pending', 'stale', 'clean'])
+      if (!(review === 'valid' && reviews === 'clean')) assert.doesNotMatch(checks.landingBadge(combined({ combinedReview: review, reviews, combinedVerdict: 'clean' }))[0], /found something|Verified/);
+  // The rest as they were.
+  assert.deepEqual(checks.landingBadge({ historical: true, outcome: 'passed', label: 'verified' }), ['An earlier look', 'neutral']);
+  assert.deepEqual(checks.landingBadge({ state: 'failed', outcome: 'unknown' }), ['Came to nothing', 'danger']);
+  assert.deepEqual(checks.landingBadge({ state: 'done', outcome: 'asItIs', label: 'verified' }), ['The result itself, unchanged', 'success']);
+  assert.deepEqual(checks.landingBadge({ state: 'done', outcome: 'asItIs', label: 'acceptedWithException' }), ['The result itself, unchanged', 'warning']);
+  assert.deepEqual(checks.landingBadge({ state: 'done', outcome: 'asItIs', label: 'checksPassed' }), ['The result itself, unchanged', 'info']);
+  assert.deepEqual(checks.landingBadge({ state: 'done', outcome: 'taken' }), ['Already there', 'info']);
+  assert.deepEqual(checks.landingBadge({ state: 'done', outcome: 'conflict' }), ['Not offered', 'danger']);
+});
+
 test('two rows with the same command keep their own settings through editing, reordering and sending', () => {
   let rows = [checks.newRow('npm test', 'a'), checks.newRow('npm test', 'b'), checks.newRow('dotnet build', 'c')];
   rows = checks.edit(rows, 'a', { kind: 'tests', counted: 'junit', value: 'reports/a.xml', min: 3 });

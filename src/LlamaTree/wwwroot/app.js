@@ -6546,8 +6546,8 @@ function showRunDialog(s) {
         run.take.landing && run.take.landing.state !== 'pending' && h('div', { class: 'run-landing' },
           // The result itself on a branch that hasn't moved is the same commit, and no more is said of it than the run showed.
           // A go that offered something and isn't the one to take now is shown as an earlier look, with nothing to run.
-          h('div', {}, badge(run.take.landing.historical ? 'An earlier look' : run.take.landing.state === 'failed' ? 'Came to nothing' : run.take.landing.outcome === 'passed' ? (run.take.landing.label === 'verified' ? 'Verified for your branch' : run.take.landing.combinedReview === 'valid' ? 'Checked for your branch, reviewer found something' : run.take.landing.combinedReview === 'pending' ? 'Checked for your branch, review under way' : 'Checked for your branch, not reviewed') : run.take.landing.outcome === 'asItIs' ? 'The result itself, unchanged' : run.take.landing.outcome === 'taken' ? 'Already there' : 'Not offered',
-            run.take.landing.historical ? 'neutral' : run.take.landing.outcome === 'passed' ? (run.take.landing.label === 'verified' ? 'success' : run.take.landing.combinedReview === 'valid' ? 'warning' : 'info') : run.take.landing.outcome === 'asItIs' ? (run.take.landing.label === 'verified' ? 'success' : run.take.landing.label === 'acceptedWithException' ? 'warning' : 'info') : run.take.landing.outcome === 'taken' ? 'info' : 'danger'),
+          // What it is called is worked out where it can be run without a window (engineering-checks.js, landingBadge).
+          h('div', {}, badge(...EngineeringChecks.landingBadge(run.take.landing)),
             ' ', run.take.landing.note, ' ', h('span', { class: 'help' }, liveTime(run.take.landing.at))),
           run.take.landing.reviewsText && h('div', { class: 'help' }, `Reviews of what would land: ${run.take.landing.reviewsText}.`),
           (run.take.landing.compared ?? []).map((c) => h('div', { class: 'help' }, c)),

@@ -103,6 +103,21 @@ internal sealed class EngineeringLanding
     /// <summary>The commit the branch was later seen at, when it was seen to have moved on from <see cref="Tip"/>: a review given for the branch as it was is then of something that won't land.</summary>
     public string? MovedTo { get; set; }
     /// <summary>
+    /// What the folder was later seen to have checked out, when that was another branch than <see cref="Branch"/> at
+    /// the very commit of <see cref="Tip"/> (<see cref="MovedTo"/> is then that commit too): what was checked and
+    /// reviewed was for the branch it was checked against, and no other. Null: not seen so, and in a run kept before this was noted.
+    /// </summary>
+    public string? MovedOn { get; set; }
+    /// <summary>
+    /// The go (<see cref="CombinedReview.AttemptId"/>) of the review of the combined commit after whose hand-in the
+    /// branch was read again and found where this go at landing checked it: a review counts only with that
+    /// (<see cref="EngineeringCombined.Sync"/>). Null: no such look has been made, as in a run kept before this was
+    /// noted, whose review then waits for one.
+    /// </summary>
+    public string? Confirmed { get; set; }
+    /// <summary>Why the branch couldn't be read the last time it was looked at for this go, in words; null once it was read. While it is set, no review of what was combined counts.</summary>
+    public string? Unread { get; set; }
+    /// <summary>
     /// Where the review of the combined commit stands (a <see cref="CombinedReviewState"/>), why in words, and what
     /// the review that counts found (clean or findings, with what it said). Null when none was ever asked for.
     /// </summary>

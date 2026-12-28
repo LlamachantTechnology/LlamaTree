@@ -312,4 +312,101 @@ public class EngineeringCombinedReviewTests
         Assert.Equal((null, null, ReviewFact.NotRequested, false), (b.Run.Landings[^1].Combined, b.Run.Landings[^1].Label, b.Run.Landings[^1].Reviews, b.Run.Landings[^1].Reviewed));
         Assert.Equal(shown.Page["take"]!.ToJsonString(), after.Page["take"]!.ToJsonString());
     }
+
+    // ---------------------------------------------------------------- the branch as it is when the review comes in (review 2)
+
+    /// <summary>A run that is over, its result combined with a branch that moved, and a reviewer at work on exactly that; with what every change of the run made of that landing, in order.</summary>
+    private static async Task<(Bench Bench, EngineeringLanding Landed, EngineeringTask Task, EngineeringAttempt Reviewing, System.Collections.Concurrent.ConcurrentQueue<(string? Label, string? Combined, bool? Reviewed)> Shown)> UnderReviewAsync()
+    {
+        var (b, _) = await OverAsync();
+        b.Repo.Commit(("moved.txt", "1\n"));
+        var landed = await LandedAsync(b);
+        await b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root);
+        var (task, reviewing) = await ReviewingAsync(b, landed);
+        var shown = new System.Collections.Concurrent.ConcurrentQueue<(string?, string?, bool?)>();
+        b.Coordinator.Committed += r => shown.Enqueue((r.Landings[^1].Label, r.Landings[^1].Combined, r.Landings[^1].Reviewed));
+        return (b, landed, task, reviewing, shown);
+    }
+
+    [Theory]
+    [InlineData("tip")]
+    [InlineData("branch")]
+    [InlineData("unreadable")]
+    public async Task A_clean_review_handed_in_after_the_branch_moved_switched_or_stopped_being_readable_never_makes_what_would_land_verified_though_nobody_looked_in_between(string what)
+    {
+        var (b, landed, task, reviewing, shown) = await UnderReviewAsync();
+        await using var _ = b;
+        // While the reviewer reads, and with nobody looking at the run (no window, no lead's tool, no record):
+        if (what == "tip") b.Repo.Commit(("moved-again.txt", "1\n"));
+        else if (what == "branch") b.Repo.Git("checkout", "-q", "-b", "elsewhere");   // another branch, at the very same commit
+        else b.Runs.Where = (_, _) => throw new IOException("the folder is locked");
+
+        await b.OkAsync(reviewing.SessionId!, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Nothing to fix."));
+        await b.UntilAsync(() => b.Run.TaskOf(task.Id)!.Status == WorkStatus.Accepted && b.Dispatch.Idle, "the review of the combined result to be recorded");
+        // The review is in, and LlamaTree itself reads the branch before it counts for anything.
+        await b.UntilAsync(() => b.Run.Landings[^1].Combined == (what == "unreadable" ? EngineeringCombined.Unconfirmed : CombinedReviewState.Invalidated) && (what != "unreadable" || b.Run.Landings[^1].Unread != null), "the branch to be read again");
+        // At no moment was it called verified, reviewed or validly reviewed: not between the hand-in and the look either.
+        Assert.All(shown, s => Assert.NotEqual((ResultLabel.Verified, CombinedReviewState.Valid, (bool?)true), (s.Label, s.Combined, s.Reviewed)));
+        Assert.DoesNotContain(shown, s => s.Label == ResultLabel.Verified || s.Combined == CombinedReviewState.Valid || s.Reviewed == true);
+        var was = b.Run.Landings[^1];
+        Assert.Equal((null, false), (was.Label, was.Reviewed));
+        Assert.Equal(landed.Id, was.Id);
+
+        if (what == "unreadable")
+        {
+            Assert.Contains("couldn't read your branch", was.CombinedWhy);
+            Assert.Contains("the folder is locked", was.CombinedWhy);
+            var unknown = await b.AgreeAsync("the review in, the branch not readable", RunStatus.Verified, withheld: "couldn't read your branch");
+            Assert.All(unknown.All, t => Assert.Contains("its review is in and not counted yet", t));
+            Assert.All(unknown.All, t => Assert.DoesNotContain("a fresh session read the combined result itself", t));
+            Assert.StartsWith(EngineeringScheduler.AlreadyAsked + ":", (await b.CallAsync("lead", "engineering_review_landing", new { })).Text);
+            // Readable again, and where it was: seen at the next look, and only then is it what the review says.
+            b.Runs.Where = EngineeringLandings.WhereAsync;
+            var seen = await b.AgreeAsync("readable again", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
+            Assert.Equal((CombinedReviewState.Valid, ResultLabel.Verified, true, null), (seen.Run.Landings[^1].Combined, seen.Run.Landings[^1].Label, seen.Run.Landings[^1].Reviewed, seen.Run.Landings[^1].Unread));
+            return;
+        }
+        Assert.Equal((ReviewFact.Stale, b.Head()), (was.Reviews, was.MovedTo));
+        Assert.Contains(what == "tip" ? "Your branch moved again" : "elsewhere", was.CombinedWhy);
+        var moved = await b.AgreeAsync("the review in for a branch that had moved", RunStatus.Verified, withheld: "Your branch has moved");
+        Assert.All(moved.All, t => Assert.Contains("its review no longer counts", t));
+        Assert.All(moved.All, t => Assert.DoesNotContain("a fresh session read the combined result itself", t));
+        Assert.StartsWith(EngineeringScheduler.StaleLanding + ":", (await b.CallAsync("lead", "engineering_review_landing", new { })).Text);
+        // Back on the branch it was checked for does not bring the review back: it is checked against the branch again.
+        if (what == "branch")
+        {
+            b.Repo.Git("checkout", "-q", "-");
+            await b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+            Assert.Equal((CombinedReviewState.Invalidated, null), (b.Run.Landings[^1].Combined, b.Run.Landings[^1].Label));
+        }
+    }
+
+    [Fact]
+    public async Task A_clean_review_for_a_branch_that_is_still_where_it_was_counts_once_LlamaTree_has_read_the_branch_after_it_came_in_and_the_record_is_of_the_run_as_it_is_after_that_look()
+    {
+        var (b, landed, task, reviewing, shown) = await UnderReviewAsync();
+        await using var _ = b;
+        await b.OkAsync(reviewing.SessionId!, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Nothing to fix."));
+        // Nobody asks: the look is LlamaTree's own, made because the review came in.
+        await b.UntilAsync(() => b.Run.Landings[^1].Label == ResultLabel.Verified && b.Dispatch.Idle, "the review to count");
+        var now = b.Run.Landings[^1];
+        Assert.Equal((CombinedReviewState.Valid, true, reviewing.AttemptId, null, null), (now.Combined, now.Reviewed, now.Confirmed, now.MovedTo, now.Unread));
+        // In between it was in and not yet counted, and said so; it was valid only after the look.
+        Assert.Contains(shown, s => s.Combined == EngineeringCombined.Unconfirmed && s.Label == null && s.Reviewed != true);
+        Assert.Equal(CombinedReviewState.Valid, shown.Last().Combined);
+        await b.AgreeAsync("the review in and the branch seen where it was", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
+
+        // The record written when the branch has moved since: the run as it is after the look made for it, not as it was before.
+        b.Repo.Commit(("moved-again.txt", "1\n"));
+        var record = await b.Runs.RecordAsync(b.RunId, b.Repo.Root, DateTime.UtcNow);
+        var last = record["landings"]!.AsArray()[^1]!;
+        Assert.Equal((CombinedReviewState.Invalidated, null, false), (last["combinedReview"]!.GetValue<string>(), last["label"]?.GetValue<string>(), last["current"]!.GetValue<bool>()));
+
+        // A run kept before the look was noted: its review, in for a branch nobody has seen since, isn't counted until one look finds the branch where it was.
+        var older = b.Run.Copy();
+        var before = older.Landings[^1];
+        (before.MovedTo, before.Confirmed) = (null, null);
+        EngineeringCombined.Sync(older);
+        Assert.Equal((EngineeringCombined.Unconfirmed, null, false), (before.Combined, before.Label, before.Reviewed));
+    }
 }
