@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using LlamaTree.Panels;
 using LlamaTree.Teams.Engineering;
 using Bench = LlamaTree.Tests.EngineeringReliabilityTests.Bench;
 
@@ -483,5 +484,52 @@ public class EngineeringCombinedReviewTests
         (before.MovedTo, before.Confirmed) = (null, null);
         EngineeringCombined.Sync(older);
         Assert.Equal((EngineeringCombined.Unconfirmed, null, false), (before.Combined, before.Label, before.Reviewed));
+    }
+
+    // ---------------------------------------------------------------- a stopped run that has goes at landing (review 2)
+
+    [Fact]
+    public async Task A_stopped_run_that_has_goes_at_landing_and_a_review_of_what_would_land_offers_no_command_to_take_anything_anywhere_where_the_same_run_not_stopped_offers_one()
+    {
+        var (b, landed, task, reviewing, _) = await UnderReviewAsync();
+        await using var __ = b;
+        await b.OkAsync(reviewing.SessionId!, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Nothing to fix."));
+        await b.UntilAsync(() => b.Run.Landings[^1].Label == ResultLabel.Verified && b.Dispatch.Idle, "the review to count");
+        var take = EngineeringBoard.Take(landed.Commit!);
+
+        // Every place a command could be: the page, the lead's tool, the record (as data and as text) and the Run panel, each read for the run with what is known of it here.
+        (string Where, string Text)[] Places(EngineeringRun run) =>
+        [
+            ("the page", b.Runs.PageOf(run).ToJsonString()), ("the lead's tool", EngineeringTools.View(run, "lead", b.Runs.Sight(run.RunId)).ToJsonString()),
+            ("the record", b.Runs.RecordOf(run, DateTime.UtcNow).ToJsonString()), ("the record's text", EngineeringRecord.Text(b.Runs.RecordOf(run, DateTime.UtcNow))),
+            ("the Run panel", b.Runs.PanelOf(run).ToJsonString()),
+        ];
+
+        // The control: the run as it is, over with its result, the branch seen where it was. One command, the same in every place.
+        await b.AgreeAsync("live, reviewed for the branch", RunStatus.Verified, landing: take);
+        Assert.All(Places(b.Run), p => Assert.True(p.Text.Contains(take), p.Where + " should offer " + take));
+
+        // The same run with everything it has (two goes' worth of history, the review of what would land, what is known
+        // of the branch here), but stopped. No normal route leads here: stopping is refused once a run has its result.
+        var refused = await b.Coordinator.SendAsync(new Cancel());
+        Assert.Equal((false, RunPhase.Active), (refused.Ok, b.Run.Phase));
+        var stopped = b.Run.Copy();
+        stopped.Phase = RunPhase.Cancelled;
+        Assert.Equal(RunStatus.Cancelled, EngineeringScheduler.Status(stopped));
+        Assert.Equal((1, CombinedReviewState.Valid, true), (stopped.Tasks.Count(t => t.Kind == TaskKind.CombinedReview), stopped.Landings[^1].Combined, stopped.Landings[^1].Takeable));
+        Assert.Null(EngineeringBoard.Offer(stopped, b.Runs.Sight(stopped.RunId)));
+        foreach (var (where, text) in Places(stopped))
+        {
+            Assert.False(text.Contains("git merge"), where + " offers a command for a stopped run: " + text[Math.Max(0, text.IndexOf("git merge", StringComparison.Ordinal) - 200)..]);
+        }
+        var page = b.Runs.PageOf(stopped);
+        Assert.Null(page["take"]);
+        var record = b.Runs.RecordOf(stopped, DateTime.UtcNow);
+        Assert.Null(record["result"]);
+        // The record still says what was looked at, as history: each go is there, none is current and none has a command.
+        Assert.Equal(stopped.Landings.Count, record["landings"]!.AsArray().Count);
+        Assert.All(record["landings"]!.AsArray(), l => Assert.Equal((false, null), (l!["current"]!.GetValue<bool>(), l["take"]?.GetValue<string>())));
+        var view = EngineeringTools.View(stopped, "lead", b.Runs.Sight(stopped.RunId));
+        Assert.Equal((null, null), (view["take"]?.ToJsonString(), view["landing"]?.ToJsonString()));
     }
 }
