@@ -184,9 +184,20 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         ClaimTask c => "worker:" + c.WorkerId,
         AskQuestion c => "worker:" + c.WorkerId,
         SubmitResult c => "worker:" + c.WorkerId,
-        ConfirmResult c => "worker:" + c.WorkerId,
+        // Confirming is a step of its own, with answers of its own: kept apart from everything else the worker asks, so
+        // that the id it confirms under (the hand-in's own) is no id it could have used, or may yet use, for anything else.
+        ConfirmResult c => Confirming + c.WorkerId,
         _ => "app",
     };
+
+    /// <summary>Whose answers a worker's confirmations of its hand-ins are kept as (<see cref="Actor"/>): never who anything else of its is from.</summary>
+    internal const string Confirming = "worker-confirming:";
+
+    /// <summary>
+    /// What a confirmation's id was made of before confirmations were kept apart: the hand-in's id with this on its
+    /// end, among the worker's other requests. Read only to answer again a confirmation that was kept that way.
+    /// </summary>
+    internal const string ConfirmedAs = "/confirm";
 
     /// <summary>The answer given the first time, marked as given again: nothing was changed for it, so there is nothing to save or to tell anyone.</summary>
     private static EngineeringResult Replay(EngineeringResult kept)
@@ -232,6 +243,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         {
             key = EngineeringRun.ReceiptKey(actor, asked);
             if (run.Receipt(actor, asked) is { } had) return had.Body == body ? Replay(had.Result) : Reused(asked);
+            // A confirmation kept before confirmations had a place of their own: the very same one is answered as it was.
+            if (command is ConfirmResult confirming && run.Receipt("worker:" + confirming.WorkerId, asked + ConfirmedAs) is { } before && before.Body == Body(confirming with { RequestId = asked + ConfirmedAs }))
+                return Replay(before.Result);
             // Kept before who asked was noted, under the bare id (or one that happens to read like this key). What
             // such an answer was given for names its worker, so the very same request is answered again; anything
             // else under that id is refused, since whose it was can't be told and a retry must not be done twice.
@@ -821,10 +835,12 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (writers.Count == 0) return No("nobody_writes", "Nobody in this run writes, so there's nobody to mend it.");
 
         var accepted = new List<string>();
-        if (wrong.Checks != null) accepted.Add(Clip("The checks LlamaTree runs pass. Now: " + wrong.Checks.Note, 1500));
+        // Each whole, however long: whoever mends it is sent a short brief that says so, and reads the whole a page at a
+        // time (engineering_brief). What matters most in a finding may well be said last.
+        if (wrong.Checks != null) accepted.Add("The checks LlamaTree runs pass. Now: " + wrong.Checks.Note);
         foreach (var review in wrong.Findings)
-            accepted.Add(Clip($"What {run.Role(run.Attempt(review.CurrentAttemptId)?.RoleId ?? "")?.Title ?? "the reviewer"} found is dealt with: {run.Attempt(review.CurrentAttemptId)?.Summary}", 2500));
-        if (!string.IsNullOrWhiteSpace(note)) accepted.Add(Clip("The person says: " + note.Trim(), 1500));
+            accepted.Add($"What {run.Role(run.Attempt(review.CurrentAttemptId)?.RoleId ?? "")?.Title ?? "the reviewer"} found is dealt with: {run.Attempt(review.CurrentAttemptId)?.Summary}");
+        if (!string.IsNullOrWhiteSpace(note)) accepted.Add("The person says: " + note.Trim());
         run.FixRound++;
         // It may write where the plan's tasks could, and nowhere else: mending isn't leave to change what the plan kept out of reach.
         var pieces = run.Tasks.Where(t => t.Kind == TaskKind.Implementation).ToList();
@@ -857,8 +873,6 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         {
             TaskId = t.Id, What = t.Title, Reason = t.Exception!, For = t.ExceptionFor, At = t.ExceptionAt, SupersededAt = now, Why = why,
         }));
-
-    private static string Clip(string? s, int max) => s == null ? "" : s.Length <= max ? s : s[..(max - 1)] + "…";
 
     private static EngineeringResult Failed(EngineeringRun run, Fail c, DateTime now)
     {

@@ -624,6 +624,76 @@ public class EngineeringSubmissionTests
         Assert.StartsWith("already_submitted:", (await b.CallAsync(review.SessionId!, "engineering_submit", Verdict("r2"))).Text);
     }
 
+    // ---------------------------------------------------------------- what is to be mended is given whole, and a confirmation takes no id of the caller's
+
+    [Fact]
+    public async Task What_a_reviewer_found_reaches_whoever_mends_it_whole_to_its_last_word_through_the_brief_read_a_page_at_a_time()
+    {
+        await using var b = await Bench.StartAsync(reviewer: true);
+        await b.PlanAsync(("a", ["a.txt"]));
+        var a = b.Attempt("a");
+        File.WriteAllText(Path.Combine(a.Worktree!, "a.txt"), "5\n");
+        await b.OkAsync(a.SessionId!, "engineering_submit", b.Confirm("a", (await b.FrozenAsync("a"))["captureToken"]!.GetValue<string>()));
+        EngineeringTask Review() => b.Run.Tasks.Single(t => t.Kind == TaskKind.Review);
+        await b.UntilAsync(() => b.Run.Attempt(Review().CurrentAttemptId) is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the reviewer's session");
+        var review = b.Run.Attempt(Review().CurrentAttemptId)!;
+
+        // As long a finding as the tool takes, and what matters most is said last.
+        const string last = "AND-LAST-OF-ALL: a.txt must end at 6, not 5.";
+        var finding = string.Join(' ', Enumerable.Range(0, 2000).Select(i => "point" + i))[..(EngineeringTools.MaxSummary - last.Length - 1)] + " " + last;
+        Assert.Equal(EngineeringTools.MaxSummary, finding.Length);
+        await b.OkAsync(review.SessionId!, "engineering_submit", new { requestId = "r1", taskId = review.TaskId, attemptId = review.AttemptId, handoffId = review.HandoffId, summary = finding, verdict = "findings" });
+
+        // LlamaTree makes the mending task by itself, and gives it to a writer.
+        await b.UntilAsync(() => b.Run.Tasks.SingleOrDefault(t => t.Kind == TaskKind.Fix) is { } f && b.Run.Attempt(f.CurrentAttemptId) is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the mending task's session");
+        var fix = b.Run.Tasks.Single(t => t.Kind == TaskKind.Fix);
+        var mending = b.Run.Attempt(fix.CurrentAttemptId)!;
+
+        // Read as its worker reads it: page after page of the one brief.
+        var (whole, version, pages) = ("", (string?)null, 0);
+        for (int? cursor = 0; cursor != null; pages++)
+        {
+            Assert.True(pages < 20);
+            var page = await b.OkAsync(mending.SessionId!, "engineering_brief", version == null ? new { } : new { cursor, briefVersion = version });
+            Assert.InRange(page["text"]!.GetValue<string>().Length, 1, EngineeringTools.PageSize);
+            version = page["briefVersion"]!.GetValue<string>();
+            whole += page["text"]!.GetValue<string>();
+            cursor = page["nextCursor"]?.GetValue<int>();
+        }
+        Assert.True(whole.Contains(last), $"The brief of the mending task, read whole ({whole.Length} characters in {pages} pages), doesn't hold the end of what the reviewer found ({finding.Length} characters): it was cut off at \"…{whole[Math.Max(0, whole.IndexOf("point1 ", StringComparison.Ordinal))..].Split('\n')[0][^40..]}\".");
+        Assert.Contains(finding, whole);
+        Assert.True(pages > 1, $"{pages} page");
+        // The first prompt is short and says where the whole is; the short text given first still names the reviewer's finding.
+        Assert.Contains("What Reviewer found is dealt with: point0 point1", whole);
+    }
+
+    [Fact]
+    public async Task Confirming_a_hand_in_takes_no_request_id_but_its_own_whatever_other_ids_the_worker_uses()
+    {
+        await using var b = await Bench.StartAsync();
+        await b.PlanAsync(("a", ["a.txt"]));
+        var a = b.Attempt("a");
+        File.WriteAllText(Path.Combine(a.Worktree!, "a.txt"), "5\n");
+
+        // The worker asks something first, under an id of its own choosing that happens to read like its later hand-in's.
+        var asked = await b.OkAsync(a.SessionId!, "engineering_question", new { requestId = "h1/confirm", attemptId = a.AttemptId, text = "Is 5 high enough?" });
+        Assert.True((await b.Coordinator.SendAsync(new AnswerQuestion(asked["questionId"]!.GetValue<string>(), "Yes."))).Ok);
+
+        // It hands in as "h1", and confirms under the same id, as the tool says it may.
+        var receipt = await b.FrozenAsync("a", "h1");
+        var (refused, text) = await b.CallAsync(a.SessionId!, "engineering_submit", b.Confirm("a", receipt["captureToken"]!.GetValue<string>(), "h1"));
+        Assert.False(refused, "Confirming the hand-in \"h1\" was refused, because the worker had used the id \"h1/confirm\" for a question of its own: " + text);
+        var done = JsonNode.Parse(text)!;
+        Assert.Equal((true, receipt["frozenCommit"]!.GetValue<string>()), (done["recorded"]!.GetValue<bool>(), done["outputCommit"]!.GetValue<string>()));
+        Assert.Equal(AttemptStatus.Accepted, b.Attempt("a").Status);
+
+        // Each sent again is still answered as it was: the confirmation as recorded, the first call as the hand-in, the question as that question.
+        Assert.True((await b.OkAsync(a.SessionId!, "engineering_submit", Bench.Confirm(a, receipt["captureToken"]!.GetValue<string>(), "h1")))["recorded"]!.GetValue<bool>());
+        Assert.Equal(asked["questionId"]!.GetValue<string>(), (await b.OkAsync(a.SessionId!, "engineering_question", new { requestId = "h1/confirm", attemptId = a.AttemptId, text = "Is 5 high enough?" }))["questionId"]!.GetValue<string>());
+        // And an id is still one request's: the confirmation's id with another token is refused as used.
+        Assert.StartsWith("request_reused:", (await b.CallAsync(a.SessionId!, "engineering_submit", Bench.Confirm(a, "0123456789abcdef0123456789abcdef", "h1"))).Text);
+    }
+
     // ---------------------------------------------------------------- what the sessions used
 
     [Fact]

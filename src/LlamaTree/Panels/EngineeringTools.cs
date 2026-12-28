@@ -25,9 +25,6 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
     /// <summary>How long a first call to hand in waits for the folder to be frozen before it answers that it is still pending, and how many changed files an answer names.</summary>
     public const int DefaultCaptureWait = 20, MaxNamed = 50;
 
-    /// <summary>What a confirmed hand-in's request is kept under: the id the worker gave, and this, so the two calls of one hand-in can carry the same id.</summary>
-    public const string ConfirmSuffix = "/confirm";
-
     /// <summary>How long a confirming call may spend looking for what was written to the folder since it was frozen; past that it says it didn't look.</summary>
     private static readonly TimeSpan LookFor = TimeSpan.FromSeconds(20);
 
@@ -148,7 +145,10 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                             throw No("capture_uncertain", $"LlamaTree froze this hand-in as commit {mine.FrozenCommit}, and the run no longer keeps that commit for it ({(pinned == null ? "it keeps none" : "it keeps " + pinned)}). What would be recorded isn't certain, so nothing was. Tell the person: the task can be given out again.");
                         late = await WrittenSinceAsync(run.RepoIdentity, mine, cancel);
                     }
-                    var confirmed = await Taken(new ConfirmResult(request + ConfirmSuffix, worker.Id, taskId, attemptId, handoff, token));
+                    // Under the id the worker gave, as it gave it: a confirmation's answer is kept apart from the answers
+                    // to everything else the worker asks (EngineeringScheduler.Actor), so both calls of a hand-in can
+                    // carry the same id and no other id of the worker's is taken up.
+                    var confirmed = await Taken(new ConfirmResult(request, worker.Id, taskId, attemptId, handoff, token));
                     return (await HandInAsync(confirmed, coordinator.Run, attemptId, late)).ToJsonString();
                 }
 

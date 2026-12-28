@@ -439,11 +439,12 @@ public class EngineeringRequestTests : IAsyncLifetime
     public async Task A_mending_task_with_as_much_to_deal_with_as_there_can_be_still_says_how_to_hand_in()
     {
         await LongAsync();
-        // As LlamaTree makes one: what the checks came to, what each reviewer found and what the person said, at their longest.
+        // As LlamaTree makes one: what the checks came to, what each reviewer found and what the person said, each whole
+        // and at its longest (a finding is as long as a hand-in's summary may be; nothing is shortened when the task is made).
         var fix = new EngineeringTask
         {
             Id = "fix-1", Kind = TaskKind.Fix, Title = "Mend the candidate (the checks failed), time 1", WriteScopes = [.. Scopes()],
-            Acceptance = ["The checks LlamaTree runs pass. Now: ".PadRight(1500, 'x'), "What Reviewer found is dealt with: ".PadRight(2500, 'y'), "What Second reviewer found is dealt with: ".PadRight(2499, 'z') + "!", "The person says: ".PadRight(1500, 'w')],
+            Acceptance = ["The checks LlamaTree runs pass. Now: ".PadRight(1500, 'x'), "What Reviewer found is dealt with: " + new string('y', EngineeringTools.MaxSummary), "What Second reviewer found is dealt with: " + new string('z', EngineeringTools.MaxSummary - 1) + "!", "The person says: " + new string('w', EngineeringBoard.MaxReason)],
         };
         var attempt = new EngineeringAttempt { AttemptId = "attempt-9", TaskId = fix.Id, WorkerId = AttemptOf("a").WorkerId, HandoffId = "handoff-9", SessionId = "session-a" };
 
