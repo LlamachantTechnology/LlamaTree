@@ -204,6 +204,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         }, CancellationToken.None);
     }
 
+    /// <summary>Whose turn it is to add a worktree, for each repository, whichever run asks.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> Provisioning = new(StringComparer.OrdinalIgnoreCase);
+
     private bool baselined;
 
     /// <summary>
@@ -452,8 +455,13 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         if (task.Kind == TaskKind.Review && LlamaTree.Sessions.Agents.For(role.Command) is { } agent && agent.ReadOnlyCommand(role.Command) is { } readOnly)
             (command, guard) = (readOnly, agent.ReadOnlyWords);
         string folder;
+        // One at a time in a repository: Git reads the other worktrees' entries while it adds one, and an entry
+        // another "git worktree add" has only half written makes it give up ("failed to read .../commondir").
+        var turn = Provisioning.GetOrAdd(run.RepoIdentity, _ => new SemaphoreSlim(1, 1));
+        await turn.WaitAsync();
         try { folder = await workspaces.ProvisionAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, start); }
         catch (InvalidOperationException ex) { await GiveUp("Its worktree couldn't be made: " + ex.Message); return; }
+        finally { turn.Release(); }
         if (!(await Send(new Provisioned(attempt.AttemptId, folder, start, guard))).Ok)
         {
             await Send(new OperationDone(op.OperationId));   // stopped or taken back meanwhile: the folder stays, nothing starts in it
