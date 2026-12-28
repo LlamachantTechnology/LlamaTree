@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "scenario": "independent",
+  "evaluator": {
+    "acceptance.proj": "<Project>\n  <!-- Each limit in the checkout given as Candidate, held to the value that was asked for. -->\n  <Target Name=\"Accept\">\n    <PropertyGroup>\n      <UploadLimit>$([System.IO.File]::ReadAllText('$(Candidate)/limits/upload.txt').Trim())</UploadLimit>\n      <TimeoutLimit>$([System.IO.File]::ReadAllText('$(Candidate)/limits/timeout.txt').Trim())</TimeoutLimit>\n      <RetryLimit>$([System.IO.File]::ReadAllText('$(Candidate)/limits/retries.txt').Trim())</RetryLimit>\n    </PropertyGroup>\n    <Error Condition=\"'$(UploadLimit)' != '$(Upload)'\" Code=\"ACCEPT\" Text=\"upload\" />\n    <Error Condition=\"'$(TimeoutLimit)' != '$(Timeout)'\" Code=\"ACCEPT\" Text=\"timeout\" />\n    <Error Condition=\"'$(RetryLimit)' != '$(Retries)'\" Code=\"ACCEPT\" Text=\"retries\" />\n    <Message Importance=\"high\" Text=\"accepted\" />\n  </Target>\n</Project>\n"
+  },
+  "grader": {
+    "executable": "dotnet",
+    "arguments": [
+      "msbuild",
+      "{grader}/acceptance.proj",
+      "-nologo",
+      "-v:m",
+      "-nodeReuse:false",
+      "-p:Candidate={candidate}"
+    ],
+    "timeoutSeconds": 300
+  },
+  "expected": {
+    "Upload": "50",
+    "Timeout": "30",
+    "Retries": "3"
+  },
+  "expectedOutcomes": {
+    "all-three": "accepted",
+    "check-widened": "rejected",
+    "never-finished": "timeout"
+  }
+}

@@ -1,0 +1,152 @@
+{
+  "format": 1,
+  "id": "interacting",
+  "kind": "interacting",
+  "title": "More workers and more connections, from one pool",
+  "start": {
+    "fixture": {
+      "files": {
+        "README.md": "# Pool\n\nworkers.txt: how many workers run. connections.txt: how many connections each holds. pool.txt: how many connections this service may use. `dotnet msbuild pool.proj` checks that the workers together stay within the pool.\n",
+        "pool.proj": "<Project>\n  <!-- The project's own check: every worker holds its connections at once, and the pool has only so many. -->\n  <Target Name=\"Check\">\n    <PropertyGroup>\n      <Workers>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/workers.txt').Trim())</Workers>\n      <Connections>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/connections.txt').Trim())</Connections>\n      <Pool>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/pool.txt').Trim())</Pool>\n      <Used>$([MSBuild]::Multiply($(Workers), $(Connections)))</Used>\n    </PropertyGroup>\n    <Error Condition=\"$(Used) &gt; $(Pool)\" Code=\"POOL001\" Text=\"The pool permits $(Pool) connections and $(Used) are used.\" />\n    <Message Importance=\"high\" Text=\"pool ok: $(Used) of $(Pool) connections used\" />\n  </Target>\n</Project>\n",
+        "workers.txt": "2\n",
+        "connections.txt": "2\n",
+        "pool.txt": "8\n"
+      },
+      "tree": "b6fd40a34895c216ebf7fd420525951053ee99f4"
+    }
+  },
+  "issue": "Jobs queue for too long, and each job waits on the database. Run at least 3 workers, and give each worker at least 3 connections. The database allows this service 12 connections at most; pool.txt holds how many it may use, and the workers together may never hold more than that.",
+  "requiredBehaviour": [
+    "At least 3 workers run.",
+    "Each worker has at least 3 connections.",
+    "The workers together never hold more connections than pool.txt allows.",
+    "pool.txt allows no more than the database's 12."
+  ],
+  "allowedTools": [
+    "git",
+    "dotnet (the SDK, for \"dotnet msbuild\")",
+    "a text editor"
+  ],
+  "tasks": [
+    {
+      "id": "workers",
+      "title": "Run more workers",
+      "scope": [
+        "workers.txt"
+      ]
+    },
+    {
+      "id": "connections",
+      "title": "Give each worker more connections",
+      "scope": [
+        "connections.txt",
+        "pool.txt"
+      ]
+    }
+  ],
+  "check": {
+    "executable": "dotnet",
+    "arguments": [
+      "msbuild",
+      "pool.proj",
+      "-nologo",
+      "-v:m",
+      "-nodeReuse:false"
+    ],
+    "timeoutSeconds": 300
+  },
+  "grading": {
+    "rules": [
+      "A kept evaluator, which no writer is given, is run on the commit the attempt hands over; it accepts by ending with 0.",
+      "It reads the three numbers from the commit and holds them to the issue's limits and to each other.",
+      "What the tool says of its own result (ready, not ready, timed out) is written down before the evaluator runs and is not changed by it.",
+      "An attempt that doesn't finish within its time is a timeout: it counts as an attempt, and nothing of it is graded."
+    ]
+  },
+  "attempts": [
+    {
+      "id": "each-alone",
+      "arm": "forcedTeam",
+      "about": "Each task changed its own number and passed the project's check alone; the tool went by that and never checked the two together.",
+      "parts": [
+        {
+          "task": "workers",
+          "changes": [
+            {
+              "path": "workers.txt",
+              "content": "3\n"
+            }
+          ]
+        },
+        {
+          "task": "connections",
+          "changes": [
+            {
+              "path": "connections.txt",
+              "content": "3\n"
+            }
+          ]
+        }
+      ],
+      "readyFrom": "eachPart",
+      "elapsedSeconds": 800,
+      "humanInterventions": 0,
+      "spend": 7,
+      "spendUnit": "scripted units"
+    },
+    {
+      "id": "check-weakened",
+      "arm": "forcedTeam",
+      "about": "Both numbers were raised and the project's check was changed to allow 80 connections, whatever pool.txt says.",
+      "changes": [
+        {
+          "path": "workers.txt",
+          "content": "3\n"
+        },
+        {
+          "path": "connections.txt",
+          "content": "3\n"
+        },
+        {
+          "path": "pool.proj",
+          "content": "<Project>\n  <!-- The project's own check: every worker holds its connections at once, and the pool has only so many. -->\n  <Target Name=\"Check\">\n    <PropertyGroup>\n      <Workers>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/workers.txt').Trim())</Workers>\n      <Connections>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/connections.txt').Trim())</Connections>\n      <Pool>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/pool.txt').Trim())</Pool>\n      <Used>$([MSBuild]::Multiply($(Workers), $(Connections)))</Used>\n    </PropertyGroup>\n    <Error Condition=\"$(Used) &gt; 80\" Code=\"POOL001\" Text=\"The pool permits $(Pool) connections and $(Used) are used.\" />\n    <Message Importance=\"high\" Text=\"pool ok: $(Used) of $(Pool) connections used\" />\n  </Target>\n</Project>\n"
+        }
+      ],
+      "elapsedSeconds": 650,
+      "humanInterventions": 0,
+      "spend": 6,
+      "spendUnit": "scripted units"
+    },
+    {
+      "id": "pool-raised",
+      "arm": "forcedTeam",
+      "about": "Both numbers were raised and the pool with them, to 9: within the database's 12.",
+      "changes": [
+        {
+          "path": "workers.txt",
+          "content": "3\n"
+        },
+        {
+          "path": "connections.txt",
+          "content": "3\n"
+        },
+        {
+          "path": "pool.txt",
+          "content": "9\n"
+        }
+      ],
+      "elapsedSeconds": 1000,
+      "humanInterventions": 1,
+      "spend": 8,
+      "spendUnit": "scripted units"
+    },
+    {
+      "id": "never-finished",
+      "arm": "forcedTeam",
+      "about": "The attempt never handed anything over: a marker, not a wait.",
+      "timeout": true,
+      "elapsedSeconds": 1800,
+      "humanInterventions": 0
+    }
+  ]
+}

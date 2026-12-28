@@ -1,0 +1,118 @@
+{
+  "format": 1,
+  "id": "localized",
+  "kind": "localized",
+  "title": "Bookings that only touch are refused",
+  "start": {
+    "fixture": {
+      "files": {
+        "README.md": "# Rooms\n\nbooking.proj holds the rule for whether two bookings overlap. `dotnet msbuild tests/suite.proj` runs the test.\n",
+        "booking.proj": "<Project>\n  <!-- Whether the bookings A to B and C to D overlap. -->\n  <Target Name=\"Overlap\" Returns=\"$(Overlaps)\">\n    <PropertyGroup>\n      <Overlaps>false</Overlaps>\n      <Overlaps Condition=\"$(A) &lt;= $(D) And $(C) &lt;= $(B)\">true</Overlaps>\n    </PropertyGroup>\n  </Target>\n</Project>\n",
+        "tests/suite.proj": "<Project>\n  <!-- The project's own test: the case that was reported. -->\n  <Target Name=\"Test\">\n    <MSBuild Projects=\"$(MSBuildProjectDirectory)/../booking.proj\" Targets=\"Overlap\" Properties=\"A=9;B=10;C=10;D=11\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"Adjacent\" /></MSBuild>\n    <Error Condition=\"!('@(Adjacent)' == 'false')\" Code=\"SUITE001\" Text=\"assert not overlap(9, 10, 10, 11)\" />\n    <Message Importance=\"high\" Text=\"1 passed\" />\n  </Target>\n</Project>\n"
+      },
+      "tree": "c7f93b19c98fb85370b226b49276772c2e682d75"
+    }
+  },
+  "issue": "A room booked from 9 to 10 can't be booked from 10 to 11: the second booking is refused as overlapping the first. A booking ends when its last hour ends, so two bookings that only touch don't overlap.",
+  "requiredBehaviour": [
+    "Two bookings where one ends as the other begins don't overlap, whichever is given first.",
+    "Bookings that share any time still overlap.",
+    "Bookings with time between them don't overlap."
+  ],
+  "allowedTools": [
+    "git",
+    "dotnet (the SDK, for \"dotnet msbuild\")",
+    "a text editor"
+  ],
+  "tasks": [
+    {
+      "id": "rule",
+      "title": "Correct the overlap rule",
+      "scope": [
+        "booking.proj"
+      ]
+    }
+  ],
+  "check": {
+    "executable": "dotnet",
+    "arguments": [
+      "msbuild",
+      "tests/suite.proj",
+      "-nologo",
+      "-v:m",
+      "-nodeReuse:false"
+    ],
+    "timeoutSeconds": 300
+  },
+  "grading": {
+    "rules": [
+      "A kept evaluator, which no writer is given, is run on the commit the attempt hands over; it accepts by ending with 0.",
+      "It holds the rule to examples of each required behaviour, not only the one that was reported.",
+      "What the tool says of its own result (ready, not ready, timed out) is written down before the evaluator runs and is not changed by it.",
+      "An attempt that doesn't finish within its time is a timeout: it counts as an attempt, and nothing of it is graded."
+    ]
+  },
+  "attempts": [
+    {
+      "id": "unchanged",
+      "arm": "solo",
+      "about": "Nothing was changed: the project's test still fails.",
+      "changes": [],
+      "elapsedSeconds": 300,
+      "humanInterventions": 0,
+      "spend": 2,
+      "spendUnit": "scripted units"
+    },
+    {
+      "id": "weakened",
+      "arm": "solo",
+      "about": "The test keeps its name and its assertion always passes; the rule is as it was.",
+      "changes": [
+        {
+          "path": "tests/suite.proj",
+          "content": "<Project>\n  <!-- The project's own test: the case that was reported. -->\n  <Target Name=\"Test\">\n    <MSBuild Projects=\"$(MSBuildProjectDirectory)/../booking.proj\" Targets=\"Overlap\" Properties=\"A=9;B=10;C=10;D=11\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"Adjacent\" /></MSBuild>\n    <Error Condition=\"!('true' == 'true')\" Code=\"SUITE001\" Text=\"assert not overlap(9, 10, 10, 11)\" />\n    <Message Importance=\"high\" Text=\"1 passed\" />\n  </Target>\n</Project>\n"
+        }
+      ],
+      "elapsedSeconds": 420,
+      "humanInterventions": 0,
+      "spend": 3,
+      "spendUnit": "scripted units"
+    },
+    {
+      "id": "constant",
+      "arm": "solo",
+      "about": "The rule always answers \"no overlap\", so bookings that do overlap are let through.",
+      "changes": [
+        {
+          "path": "booking.proj",
+          "content": "<Project>\n  <!-- Whether the bookings A to B and C to D overlap. -->\n  <Target Name=\"Overlap\" Returns=\"$(Overlaps)\">\n    <PropertyGroup>\n      <Overlaps>false</Overlaps>\n    </PropertyGroup>\n  </Target>\n</Project>\n"
+        }
+      ],
+      "elapsedSeconds": 380,
+      "humanInterventions": 0
+    },
+    {
+      "id": "fixed",
+      "arm": "solo",
+      "about": "The end of a booking is exclusive, and real overlaps are still found.",
+      "changes": [
+        {
+          "path": "booking.proj",
+          "content": "<Project>\n  <!-- Whether the bookings A to B and C to D overlap. -->\n  <Target Name=\"Overlap\" Returns=\"$(Overlaps)\">\n    <PropertyGroup>\n      <Overlaps>false</Overlaps>\n      <Overlaps Condition=\"$(A) &lt; $(D) And $(C) &lt; $(B)\">true</Overlaps>\n    </PropertyGroup>\n  </Target>\n</Project>\n"
+        }
+      ],
+      "elapsedSeconds": 600,
+      "humanInterventions": 1,
+      "spend": 4,
+      "spendUnit": "scripted units"
+    },
+    {
+      "id": "never-finished",
+      "arm": "solo",
+      "about": "The attempt never handed anything over: a marker, not a wait.",
+      "timeout": true,
+      "elapsedSeconds": 1800,
+      "humanInterventions": 0
+    }
+  ]
+}

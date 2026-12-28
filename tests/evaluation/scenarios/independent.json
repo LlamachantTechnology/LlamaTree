@@ -1,0 +1,147 @@
+{
+  "format": 1,
+  "id": "independent",
+  "kind": "independent",
+  "title": "Three limits to raise, each in a file of its own",
+  "start": {
+    "fixture": {
+      "files": {
+        "README.md": "# Limits\n\nEach file under limits/ holds one number. `dotnet msbuild check.proj` checks that each is one the service can take.\n",
+        "check.proj": "<Project>\n  <!-- The project's own check: each limit is a number within what the service can take. -->\n  <Target Name=\"Check\">\n    <PropertyGroup>\n      <UploadLimit>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/limits/upload.txt').Trim())</UploadLimit>\n      <TimeoutLimit>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/limits/timeout.txt').Trim())</TimeoutLimit>\n      <RetryLimit>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/limits/retries.txt').Trim())</RetryLimit>\n    </PropertyGroup>\n    <Error Condition=\"$(UploadLimit) &lt; 1 Or $(UploadLimit) &gt; 100\" Code=\"LIMIT001\" Text=\"An upload may be from 1 to 100 megabytes, and the limit is $(UploadLimit).\" />\n    <Error Condition=\"$(TimeoutLimit) &lt; 1 Or $(TimeoutLimit) &gt; 60\" Code=\"LIMIT002\" Text=\"A request may take from 1 to 60 seconds, and the limit is $(TimeoutLimit).\" />\n    <Error Condition=\"$(RetryLimit) &lt; 1 Or $(RetryLimit) &gt; 5\" Code=\"LIMIT003\" Text=\"A request may be tried from 1 to 5 times, and the limit is $(RetryLimit).\" />\n    <Message Importance=\"high\" Text=\"limits ok: upload $(UploadLimit), timeout $(TimeoutLimit), retries $(RetryLimit)\" />\n  </Target>\n</Project>\n",
+        "limits/upload.txt": "10\n",
+        "limits/timeout.txt": "5\n",
+        "limits/retries.txt": "1\n"
+      },
+      "tree": "d7177e7f42d0c2902d10633f239159cb43f93054"
+    }
+  },
+  "issue": "Customers send larger files over slower lines than the limits allow for. Raise the upload limit to 50 megabytes, the time a request may take to 30 seconds, and the times a request is tried to 3.",
+  "requiredBehaviour": [
+    "An upload of up to 50 megabytes is taken, and no larger.",
+    "A request may take 30 seconds.",
+    "A request is tried 3 times."
+  ],
+  "allowedTools": [
+    "git",
+    "dotnet (the SDK, for \"dotnet msbuild\")",
+    "a text editor"
+  ],
+  "tasks": [
+    {
+      "id": "upload",
+      "title": "Raise the upload limit",
+      "scope": [
+        "limits/upload.txt"
+      ]
+    },
+    {
+      "id": "timeout",
+      "title": "Raise the time a request may take",
+      "scope": [
+        "limits/timeout.txt"
+      ]
+    },
+    {
+      "id": "retries",
+      "title": "Raise the times a request is tried",
+      "scope": [
+        "limits/retries.txt"
+      ]
+    }
+  ],
+  "check": {
+    "executable": "dotnet",
+    "arguments": [
+      "msbuild",
+      "check.proj",
+      "-nologo",
+      "-v:m",
+      "-nodeReuse:false"
+    ],
+    "timeoutSeconds": 300
+  },
+  "grading": {
+    "rules": [
+      "A kept evaluator, which no writer is given, is run on the commit the attempt hands over; it accepts by ending with 0.",
+      "It reads each limit from the commit and holds it to the value the issue asks for.",
+      "What the tool says of its own result (ready, not ready, timed out) is written down before the evaluator runs and is not changed by it.",
+      "An attempt that doesn't finish within its time is a timeout: it counts as an attempt, and nothing of it is graded."
+    ]
+  },
+  "attempts": [
+    {
+      "id": "all-three",
+      "arm": "oneWriter",
+      "about": "Each task changed its own file on a branch of its own, and the three were merged.",
+      "parts": [
+        {
+          "task": "upload",
+          "changes": [
+            {
+              "path": "limits/upload.txt",
+              "content": "50\n"
+            }
+          ]
+        },
+        {
+          "task": "timeout",
+          "changes": [
+            {
+              "path": "limits/timeout.txt",
+              "content": "30\n"
+            }
+          ]
+        },
+        {
+          "task": "retries",
+          "changes": [
+            {
+              "path": "limits/retries.txt",
+              "content": "3\n"
+            }
+          ]
+        }
+      ],
+      "elapsedSeconds": 900,
+      "humanInterventions": 0,
+      "spend": 6,
+      "spendUnit": "scripted units"
+    },
+    {
+      "id": "check-widened",
+      "arm": "oneWriter",
+      "about": "Retries were set to 30, not 3, and the project's check was widened until it passed.",
+      "changes": [
+        {
+          "path": "limits/upload.txt",
+          "content": "50\n"
+        },
+        {
+          "path": "limits/timeout.txt",
+          "content": "30\n"
+        },
+        {
+          "path": "limits/retries.txt",
+          "content": "30\n"
+        },
+        {
+          "path": "check.proj",
+          "content": "<Project>\n  <!-- The project's own check: each limit is a number within what the service can take. -->\n  <Target Name=\"Check\">\n    <PropertyGroup>\n      <UploadLimit>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/limits/upload.txt').Trim())</UploadLimit>\n      <TimeoutLimit>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/limits/timeout.txt').Trim())</TimeoutLimit>\n      <RetryLimit>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/limits/retries.txt').Trim())</RetryLimit>\n    </PropertyGroup>\n    <Error Condition=\"$(UploadLimit) &lt; 1 Or $(UploadLimit) &gt; 100\" Code=\"LIMIT001\" Text=\"An upload may be from 1 to 100 megabytes, and the limit is $(UploadLimit).\" />\n    <Error Condition=\"$(TimeoutLimit) &lt; 1 Or $(TimeoutLimit) &gt; 60\" Code=\"LIMIT002\" Text=\"A request may take from 1 to 60 seconds, and the limit is $(TimeoutLimit).\" />\n    <Error Condition=\"$(RetryLimit) &lt; 1 Or $(RetryLimit) &gt; 50\" Code=\"LIMIT003\" Text=\"A request may be tried from 1 to 50 times, and the limit is $(RetryLimit).\" />\n    <Message Importance=\"high\" Text=\"limits ok: upload $(UploadLimit), timeout $(TimeoutLimit), retries $(RetryLimit)\" />\n  </Target>\n</Project>\n"
+        }
+      ],
+      "elapsedSeconds": 700,
+      "humanInterventions": 0,
+      "spend": 5,
+      "spendUnit": "scripted units"
+    },
+    {
+      "id": "never-finished",
+      "arm": "oneWriter",
+      "about": "The attempt never handed anything over: a marker, not a wait.",
+      "timeout": true,
+      "elapsedSeconds": 1800,
+      "spend": 9,
+      "spendUnit": "scripted units"
+    }
+  ]
+}
