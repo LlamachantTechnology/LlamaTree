@@ -879,9 +879,20 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         if (run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session);
         if (TaskKind.Reads(task.Kind)) return new BudgetHeld(attempt.AttemptId, null, null, "Its review wasn't in. Its session was stopped, and the review is made afresh when the run goes on.");
         if (attempt.Worktree == null || attempt.StartCommit == null) return new BudgetHeld(attempt.AttemptId, null, null, "It hadn't been given its folder yet, so there was nothing to keep.");
-        if (await changes.SnapshotAsync(attempt.Worktree) is not { } now)
+        // One at a time with a hand-in of the same go (HandInAsync, CaptureAsync): both read the folder into a commit,
+        // each for a reference of its own, and neither is begun while the other is at it.
+        var turn = Freezing.GetOrAdd(run.RepoIdentity + "\n" + run.RunId + "\n" + attempt.AttemptId, _ => new SemaphoreSlim(1, 1));
+        await turn.WaitAsync();
+        try { return await BudgetKeepAsync(run, attempt); }
+        finally { turn.Release(); }
+    }
+
+    /// <summary>What <paramref name="attempt"/>'s folder holds, read and kept as a commit for the budget's stop: inside the go's own turn at its folder.</summary>
+    private async Task<EngineeringCommand> BudgetKeepAsync(EngineeringRun run, EngineeringAttempt attempt)
+    {
+        if (await changes.SnapshotAsync(attempt.Worktree!) is not { } now)
             return new BudgetHeld(attempt.AttemptId, null, null, $"Its session was stopped. What its folder held couldn't be read to be kept as a commit; the folder is left as it was, in {attempt.Worktree}.");
-        var same = await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "-q", now + "^{tree}", attempt.StartCommit + "^{tree}"]);
+        var same = await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "-q", now + "^{tree}", attempt.StartCommit! + "^{tree}"]);
         if (same.Ok && same.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is [var a, var b] && a == b)
             return new BudgetHeld(attempt.AttemptId, null, null, "Its session was stopped. It had changed nothing yet, so there was nothing to keep.");
         var name = BudgetName(attempt.AttemptId);

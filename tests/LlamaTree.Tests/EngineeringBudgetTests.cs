@@ -385,6 +385,92 @@ public class EngineeringBudgetTests
     }
 
     [Fact]
+    public void A_review_of_what_would_land_asked_for_within_the_budget_isnt_given_out_once_the_budget_is_reached_while_it_waited_for_a_free_session()
+    {
+        // The run is over within its budget, and its result was combined with a branch that moved. This profile's
+        // other runs have every session (review 4: asked at minute 29 of 30 with nobody free, free at minute 31).
+        var (_, run, review) = AtReview(minutes: 30);
+        var (busy, n, h) = (4, 0, 0);
+        var s = new EngineeringScheduler(() => "u" + ++n, () => "g" + ++h, _ => (busy, 4));
+        var r = run.Attempt(review.CurrentAttemptId)!;
+        Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0.AddMinutes(28)));
+        Ok(s.Apply(run, new Capture(r.AttemptId, null), T0.AddMinutes(28)));
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(run));
+        run.Landings.Add(new EngineeringLanding { Id = "l1", State = EngineeringLanding.Done, Outcome = LandingOutcome.Passed, Tip = "tip", Branch = "main", Commit = "combined", Tree = "tree", Result = "commit-a" });
+
+        // Asked for within the budget: taken, and it waits for a session.
+        Ok(s.Apply(run, new RequestLandingReview("l1"), T0.AddMinutes(29)));
+        var asked = run.Tasks.Single(t => t.Kind == TaskKind.CombinedReview);
+        Assert.Equal(WorkStatus.Ready, asked.Status);
+        Assert.Contains("Waiting for a free session", asked.Note);
+        Assert.Empty(run.BudgetStops);
+
+        // The control: a session free while the run is within its budget, and it is given out. (Of a copy: the run itself goes on untouched.)
+        busy = 0;
+        var within = run.Copy();
+        Ok(s.Apply(within, new Tick(), T0.AddMinutes(29.5)));
+        Assert.Equal(WorkStatus.Reserved, within.Tasks.Single(t => t.Kind == TaskKind.CombinedReview).Status);
+
+        // A session is free only once the budget is reached: the review is new work, and isn't given out. The stop is
+        // noted then, with nothing in hand, so that there is something for the person to raise; the run's result stands.
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(31)));
+        Assert.Equal(WorkStatus.Ready, asked.Status);
+        Assert.Null(asked.CurrentAttemptId);
+        Assert.Contains("reached its budget", asked.Note);
+        var stop = RunBudget.Stopped(run)!;
+        Assert.Equal((RunBudget.Minutes, 0, T0.AddMinutes(31)), (stop.Kind, stop.Recoverable.Count, stop.At));
+        Assert.Equal((RunStatus.Verified, "commit-a"), (EngineeringScheduler.Status(run), EngineeringBoard.Result(run)?.Commit));
+        Assert.Contains("the run's result stands as it is", RunBudget.Text(run));
+        // Looked at again, nothing more: no second stop, and still not given out.
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(32)));
+        Assert.Single(run.BudgetStops);
+        Assert.Equal(WorkStatus.Ready, asked.Status);
+        // Raised by the person for that stop, it is given out.
+        Ok(s.Apply(run, new RaiseBudget(null, 600, new BudgetBinding("run", stop.Id)), T0.AddMinutes(40)));
+        Assert.Equal(WorkStatus.Reserved, asked.Status);
+    }
+
+    [Fact]
+    public async Task What_a_go_holds_isnt_read_for_the_budgets_stop_while_its_hand_in_is_reading_the_same_folder_and_each_is_kept_in_its_turn()
+    {
+        var clock = new Clock(new DateTime(2026, 12, 28, 9, 0, 0, DateTimeKind.Utc));
+        await using var b = await Bench.StartAsync(new EngineeringStart("Change the library, and flag what was changed.",
+            [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 3 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
+            [EngineeringReliabilityTests.Checks()], new EngineeringLimits { FixRounds = 0, MaxActive = 3, Mode = RunMode.Team, BudgetMinutes = 30, TaskMinutes = 600, LaunchMinutes = 600 }), Project, clock: clock);
+        await PlanAsync(b, Piece("a", "lib.py", "a.flag"));
+        var first = b.Attempt("a");
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.flag"), "half done\n");
+
+        // The writer hands in, and the hand-in is held open at the moment it has the folder to itself and is about to read it.
+        var freezing = b.Barrier();
+        b.Dispatch.BeforeFreeze = _ => freezing.HoldAsync();
+        var handing = b.CallAsync(first.SessionId!, "engineering_submit", Bench.HandIn(first, "hand-1", wait: 50));
+        await freezing.ReachedAsync();
+
+        // The budget is reached meanwhile: the stop is noted and the session stopped, and what the folder holds is to be kept for it.
+        clock.At = clock.At.AddMinutes(31);
+        await b.Runs.TickAsync();
+        await b.UntilAsync(() => RunBudget.Stopped(b.Run) != null && b.Sessions.Stopped.Contains(first.SessionId!), "the budget's stop to be noted and the session stopped");
+        await Task.Delay(TimeSpan.FromSeconds(1.5));
+        // It waits for the hand-in: nothing is read or kept for the stop while the hand-in has the folder.
+        var name = EngineeringDispatch.BudgetName(first.AttemptId);
+        Assert.Null(RunBudget.Stopped(b.Run)!.Recoverable.Single().Commit);
+        Assert.Null(await CandidateBuilder.RetainedAsync(b.Run.RepoIdentity, b.RunId, name));
+        Assert.Null(await CandidateBuilder.RetainedAsync(b.Run.RepoIdentity, b.RunId, first.AttemptId));
+
+        // The hand-in goes on, and then the stop's own reading: each kept under its own reference, with what the folder held, and nothing lost.
+        freezing.Open();
+        await handing;
+        await b.UntilAsync(() => RunBudget.Stopped(b.Run)!.Recoverable.Single().Commit != null && b.Dispatch.Idle, "what was in hand to be kept for the stop");
+        var kept = RunBudget.Stopped(b.Run)!.Recoverable.Single();
+        Assert.Equal(kept.Commit, await CandidateBuilder.RetainedAsync(b.Run.RepoIdentity, b.RunId, name));
+        var frozen = await CandidateBuilder.RetainedAsync(b.Run.RepoIdentity, b.RunId, first.AttemptId);
+        Assert.NotNull(frozen);
+        Assert.Equal(("half done", "half done"), (b.Repo.Git("show", kept.Commit + ":a.flag").Trim(), b.Repo.Git("show", frozen + ":a.flag").Trim()));
+        Assert.Equal("half done", File.ReadAllText(Path.Combine(first.Worktree!, "a.flag")).Trim());
+    }
+
+    [Fact]
     public void No_search_for_where_a_failure_comes_from_is_begun_while_the_run_is_at_its_budget()
     {
         static EngineeringRun Run(int? minutes)

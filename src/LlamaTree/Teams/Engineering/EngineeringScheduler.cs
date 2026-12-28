@@ -631,7 +631,13 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// </summary>
     private void Dispatch(EngineeringRun run, DateTime now)
     {
-        if (run.Phase != RunPhase.Active || RunBudget.Stopped(run) != null) return;   // at its budget, no new work is given out: the checks neither
+        if (run.Phase != RunPhase.Active) return;
+        // At its budget, no new work is given out: the checks neither. What waits says why, also where the stop was noted by something else.
+        if (RunBudget.Stopped(run) != null)
+        {
+            foreach (var t in run.Tasks.Where(t => t.Status == WorkStatus.Ready && t.Kind == TaskKind.CombinedReview)) t.Note = "This run reached its budget, so this isn't given out until you raise the budget.";
+            return;
+        }
         foreach (var t in run.Tasks.Where(t => t.Status == WorkStatus.Ready && TaskKind.ByHost(t.Kind)).ToList())
         {
             var a = Attempt(run, t, Host, null, now);
@@ -678,6 +684,15 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// </summary>
     private string? Assign(EngineeringRun run, EngineeringTask t, string? workerId, DateTime now)
     {
+        // At its budget as things are at this moment, whether or not a stop was ever noted: nothing is given out.
+        // A run that is under way has its stop noted after every change (Budgeted). One that is over is not asked
+        // there, and can still have a review of what would land waiting for a session, asked for while it was within
+        // its budget: that is new work, and its stop is noted here, with nothing in hand, for the person to raise.
+        if (RunBudget.Reached(run, now) is { } reached)
+        {
+            if (RunBudget.Stopped(run) == null && RunStatus.Over(Status(run))) run.BudgetStops.Add(new BudgetStop { Id = newId(), At = now, Kind = reached.Kind, Why = reached.Why });
+            return "This run reached its budget, so this isn't given out until you raise the budget.";
+        }
         // Offered first to someone else who is there and free to take it: theirs to take before anyone else's.
         if (workerId != null && run.Worker(workerId) is { } asks && !First(run, t, asks) && run.Workers.Any(w => First(run, t, w)))
             return "It is offered first to whoever wrote the tasks the failure was found to come from, and one of them is free to take it.";
