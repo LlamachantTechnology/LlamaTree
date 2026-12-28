@@ -143,8 +143,15 @@ internal static partial class RecordRedaction
             }
             if (Named(a) is { } at)
             {
-                if (count != null) { count.Arguments++; count.Saw(a[..(at + 1)], a[(at + 1)..]); }
+                // The value given to the name, in quotes and split at its spaces as one after an option is: to where the quote closes.
+                var (value, last) = (a[(at + 1)..], i);
+                if (value.Length > 0 && (value[0] is '\'' or '"') && !(value.Length > 1 && value[^1] == value[0]))
+                    for (var j = i + 1; j < arguments.Count; j++)
+                        if (arguments[j].EndsWith(value[0])) { last = j; break; }
+                if (count != null) { count.Arguments += last - i + 1; count.Saw(a[..(at + 1)], string.Join(' ', arguments.Skip(i + 1).Take(last - i).Prepend(value))); }
                 shown.Add(a[..(at + 1)] + Mark);
+                for (var j = i + 1; j <= last; j++) shown.Add(Mark);
+                i = last;
             }
             else
             {
@@ -242,6 +249,20 @@ internal static partial class RecordRedaction
         "id", "hash", "identity", "checksTriedThere", "comparedWith", "evidence", "candidate", "reviewAttempt", "for", "origin", "reviews", "checks", "task", "before", "after",
     };
 
+    /// <summary>
+    /// Those of <see cref="FixedKeys"/> whose value is one of a fixed set of words LlamaTree itself wrote (an outcome,
+    /// a state, a label, a grade, a mode, and each of them said in words): left exactly as they are, never searched
+    /// for this computer's account or name either. The rest of the fixed ones are ids, commits, digests, dates,
+    /// folders and lines, which can't be mistaken for a word.
+    /// </summary>
+    private static readonly HashSet<string> VocabularyKeys = new(StringComparer.Ordinal)
+    {
+        "madeBy", "status", "label", "wasCalled", "coverage", "checksText", "reviewsText", "state", "stateText", "required", "requiredText", "provider", "behaviour", "behaviourText",
+        "outcome", "outputState", "knownBy", "grade", "report", "verdict", "combinedVerdict", "combinedReview", "mode", "kind", "kindText", "origin", "reviews", "checks",
+    };
+
+    private static bool Vocabulary(string? holder, string key) => (holder, key) is ("decision", "text") || (Of(holder, key) == Part.Fixed && VocabularyKeys.Contains(key));
+
     private static readonly HashSet<string> WrittenKeys = new(StringComparer.Ordinal)
     {
         "goal", "reason", "constraints", "summary", "combinedSummary", "waivedBecause", "question", "title", "name", "expected", "role", "reviewer", "acceptance", "what", "from", "to",
@@ -277,6 +298,7 @@ internal static partial class RecordRedaction
         // out of its parts; and with that every value taken out, and each option it stood after.
         var found = new Count { Values = new(StringComparer.Ordinal), Options = [] };
         var lines = new Dictionary<string, string>(StringComparer.Ordinal);
+        var commands = new List<(string Executable, List<string> Parts, List<string> Shown, string? Written)>();
         Learn(record);
         void Learn(JsonNode? node)
         {
@@ -287,19 +309,24 @@ internal static partial class RecordRedaction
             {
                 var parts = o["arguments"]!.AsArray().Select(p => p!.GetValue<string>()).ToList();
                 var shown = Arguments(parts, found, windows, exists);
+                // Its line is written once every value taken out anywhere is known: one of them may stand again in an argument of this command.
                 if (o["executable"] is JsonValue e && e.TryGetValue<string>(out var executable))
-                {
-                    var line = Machine(EngineeringBoard.Line(executable, shown), machine);
-                    lines[EngineeringBoard.Line(executable, parts)] = line;
-                    // As the record wrote it beside the parts, where that is another way of writing the same line.
-                    if (o["command"] is JsonValue c && c.TryGetValue<string>(out var written) && written.Length > 0) lines[written] = line;
-                }
+                    commands.Add((executable, parts, shown, o["command"] is JsonValue c && c.TryGetValue<string>(out var written) && written.Length > 0 ? written : null));
             }
             foreach (var (_, child) in o) Learn(child);
         }
-        var known = lines.Where(l => l.Key.Length > 0).OrderByDescending(l => l.Key.Length).ThenBy(l => l.Key, StringComparer.Ordinal).ToList();
         // What a value is looked for as, where it is looked for: as written, without quotes around it, and as a URL or JSON writes it.
         var values = found.Values.SelectMany(Forms).Where(v => v.Length >= Shortest).Distinct(StringComparer.OrdinalIgnoreCase).OrderByDescending(v => v.Length).ThenBy(v => v, StringComparer.Ordinal).ToList();
+        // Each command's line as the copy writes it: from its parts with the secrets out, and with a value taken out
+        // elsewhere gone from the parts it stands in again. The line is written after that, never before.
+        foreach (var (executable, parts, shown, written) in commands)
+        {
+            var line = Machine(EngineeringBoard.Line(executable, shown.Select(p => p == Mark ? p : Again(p, null))), machine);
+            lines[EngineeringBoard.Line(executable, parts)] = line;
+            // As the record wrote it beside the parts, where that is another way of writing the same line.
+            if (written != null) lines[written] = line;
+        }
+        var known = lines.Where(l => l.Key.Length > 0).OrderByDescending(l => l.Key.Length).ThenBy(l => l.Key, StringComparer.Ordinal).ToList();
         var options = found.Options.Select(o => o.Option).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var pairs = found.Options.Select(o => new Regex(Regex.Escape(o.Option) + (o.Option[^1] is '=' or ':' ? @"\s*" : @"(?:\s+|\s*[=:]\s*)") + @"[""']?" + "(?<value>" + Regex.Escape(o.Value.Trim('\'', '"')) + ")",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)).ToList();
@@ -313,15 +340,16 @@ internal static partial class RecordRedaction
             {
                 case JsonObject o:
                     // A command in its parts: its line is written again from them, whatever the line was.
-                    var parts = Strings(o["arguments"]) ? Arguments([.. o["arguments"]!.AsArray().Select(p => p!.GetValue<string>())], count, windows, exists) : null;
+                    // Its arguments with the secrets out, and then with a value taken out elsewhere gone where it stands again: the line is written from these.
+                    var parts = Strings(o["arguments"]) ? Arguments([.. o["arguments"]!.AsArray().Select(p => p!.GetValue<string>())], count, windows, exists).Select(p => p == Mark ? p : Again(p, count)).ToList() : null;
                     foreach (var name in o.Select(p => p.Key).ToList())
                     {
                         var at = path.Length == 0 ? name : path + "." + name;
-                        if (name == "arguments" && parts != null) o[name] = new JsonArray([.. parts.Select(p => (JsonNode)(p == Mark ? p : Machine(Again(p), machine, count)))]);
+                        if (name == "arguments" && parts != null) o[name] = new JsonArray([.. parts.Select(p => (JsonNode)(p == Mark ? p : Machine(p, machine, count)))]);
                         else if (name == "command" && parts != null && o["executable"] is JsonValue e && e.TryGetValue<string>(out var executable) && o[name] is JsonValue was && was.TryGetValue<string>(out var line))
                         {
                             var again = Machine(EngineeringBoard.Line(executable, parts), machine);
-                            if (again != line) { o[name] = again; if (parts.Contains(Mark)) count.Regenerated.Add(at); }
+                            if (again != line) { o[name] = again; if (parts.Any(p => p.Contains(Mark, StringComparison.Ordinal))) count.Regenerated.Add(at); }
                         }
                         // The computer the checks ran on, as a fingerprint of its system and where its programs are.
                         else if (name == "machine" && o[name] is JsonValue) { o[name] = Mark; count.Machine++; }
@@ -333,7 +361,7 @@ internal static partial class RecordRedaction
                     for (var i = 0; i < a.Count; i++) if (a[i] is { } item && Walk(holder, key, $"{path}[{i}]", item) is var shownItem && !ReferenceEquals(shownItem, item)) a[i] = shownItem;
                     return a;
                 case JsonValue v when v.TryGetValue<string>(out var text) && key != null:
-                    var shown = Text(Of(holder, key), text, path);
+                    var shown = Text(Of(holder, key), text, path, Vocabulary(holder, key));
                     return shown == text ? node : JsonValue.Create(shown);
                 default:
                     return node;
@@ -341,21 +369,24 @@ internal static partial class RecordRedaction
         }
 
         // A value taken out of a command, where it is written again and is long enough to be looked for.
-        string Again(string text)
+        string Again(string text, Count? counted)
         {
             foreach (var value in values)
                 for (var at = text.IndexOf(value, StringComparison.OrdinalIgnoreCase); at >= 0; at = text.IndexOf(value, at, StringComparison.OrdinalIgnoreCase))
                 {
                     text = string.Concat(text.AsSpan(0, at), Mark, text.AsSpan(at + value.Length));
                     at += Mark.Length;
-                    count.Repeated++;
+                    if (counted != null) counted.Repeated++;
                 }
             return text;
         }
 
-        string Text(Part part, string text, string path)
+        string Text(Part part, string text, string path, bool vocabulary)
         {
-            if (part == Part.Fixed) return Machine(Tokens(text, count), machine, count);
+            // One of a fixed set of words is that word, whatever this computer or its account is called: an account
+            // named "passed" doesn't make an outcome "<user>". An id, a path or a command's line kept under a fixed
+            // name isn't such a word, and still has this computer's folders and names taken out.
+            if (part == Part.Fixed) return vocabulary ? text : Machine(Tokens(text, count), machine, count);
             // Where a command the record holds in its parts is written out, it is written again from those parts;
             // what is between is what the rules below are asked of.
             var pieces = new List<(string Text, bool Command)> { (text, false) };
@@ -375,7 +406,7 @@ internal static partial class RecordRedaction
                 if (part == Part.Written)
                 {
                     // A person's words stay: the value goes where it is written again, and where it stands right after its option.
-                    rest = Again(rest);
+                    rest = Again(rest, count);
                     foreach (var pair in pairs)
                         rest = pair.Replace(rest, m => { count.Repeated++; return string.Concat(m.Value.AsSpan(0, m.Groups["value"].Index - m.Index), Mark); });
                 }

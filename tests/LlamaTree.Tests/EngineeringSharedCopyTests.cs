@@ -164,6 +164,84 @@ public class EngineeringSharedCopyTests
         Assert.Equal(["test", "--no-build", "--filter", "Category=Fast", "-c", "Release", "tests/Auth.Tests", "/d", "/c"], RecordRedaction.Arguments(["test", "--no-build", "--filter", "Category=Fast", "-c", "Release", "tests/Auth.Tests", "/d", "/c"], windows: false, exists: _ => false));
     }
 
+    /// <summary>
+    /// A check's line is split at spaces with only double quotes keeping a part together, so <c>--token='first second'</c>
+    /// is two arguments: the value given to the name runs to where its quote closes, and all of it goes. And a value
+    /// taken out after its option that stands again as another argument is gone from the command's line and from the
+    /// sentence that quotes it, as it is from the arguments.
+    /// </summary>
+    [Fact]
+    public void A_quoted_value_given_to_a_name_goes_to_where_its_quote_closes_and_a_value_written_again_as_another_argument_is_gone_from_the_line_and_what_quotes_it()
+    {
+        var m = RecordRedaction.Mark;
+        Assert.Equal(["--token='first", "second'"], EngineeringBoard.Step("tool --token='first second'", 60).Arguments);
+        Assert.Equal(["--token=" + m, m, "next"], RecordRedaction.Arguments(["--token='first", "second'", "next"], windows: true));
+        Assert.Equal(["Password:" + m, m, m, "next"], RecordRedaction.Arguments(["Password:'a", "b", "c'", "next"], windows: true));
+        // A quote closed in its own argument takes nothing with it, and one never closed only its own argument.
+        Assert.Equal(["--token=" + m, "kept"], RecordRedaction.Arguments(["--token='whole'", "kept"], windows: true));
+        Assert.Equal(["--token=" + m, "and", "the", "rest"], RecordRedaction.Arguments(["--token='open", "and", "the", "rest"], windows: true));
+
+        static JsonObject Command(params string[] arguments) => new() { ["command"] = EngineeringBoard.Line("tool", arguments), ["executable"] = "tool", ["arguments"] = new JsonArray([.. arguments.Select(a => (JsonNode)a)]) };
+        JsonObject Record(params string[] arguments)
+        {
+            var step = Command(arguments);
+            (step["outcome"], step["said"]) = ("passed", $"`{EngineeringBoard.Line("tool", arguments)}`: passed (exit code 0).");
+            return new JsonObject
+            {
+                ["format"] = 4, ["goal"] = "Do it.",
+                ["checks"] = new JsonArray(new JsonObject { ["commands"] = new JsonArray(Command(arguments)) }),
+                ["goes"] = new JsonArray(new JsonObject { ["outcome"] = "passed", ["steps"] = new JsonArray(step) }),
+            };
+        }
+
+        var quoted = RecordRedaction.Shared(Record("--token='first", "second'", "run"), Machine, windows: true);
+        Assert.DoesNotContain("second", quoted.ToJsonString());
+        Assert.DoesNotContain("first", quoted.ToJsonString());
+        Assert.Equal($"tool --token={m} {m} run", quoted["checks"]![0]!["commands"]![0]!["command"]!.GetValue<string>());
+        Assert.Equal($"`tool --token={m} {m} run`: passed (exit code 0).", quoted["goes"]![0]!["steps"]![0]!["said"]!.GetValue<string>());
+
+        var record = Record("--token", "abcDEF123", "--label", "abcDEF123", "--tag=x-abcDEF123");
+        var again = RecordRedaction.Shared(record, Machine, windows: true);
+        Assert.Contains("--label abcDEF123", record.ToJsonString());   // the control: it was there
+        Assert.DoesNotContain("abcDEF123", again.ToJsonString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(["--token", m, "--label", m, "--tag=x-" + m], again["checks"]![0]!["commands"]![0]!["arguments"]!.AsArray().Select(a => a!.GetValue<string>()));
+        Assert.Equal($"tool --token {m} --label {m} --tag=x-{m}", again["checks"]![0]!["commands"]![0]!["command"]!.GetValue<string>());
+        Assert.Equal($"tool --token {m} --label {m} --tag=x-{m}", again["goes"]![0]!["steps"]![0]!["command"]!.GetValue<string>());
+        Assert.Equal($"`tool --token {m} --label {m} --tag=x-{m}`: passed (exit code 0).", again["goes"]![0]!["steps"]![0]!["said"]!.GetValue<string>());
+        Assert.Equal(("passed", "passed"), (again["goes"]![0]!["outcome"]!.GetValue<string>(), again["goes"]![0]!["steps"]![0]!["outcome"]!.GetValue<string>()));
+        foreach (var path in new[] { "checks[0].commands[0].command", "goes[0].steps[0].command", "goes[0].steps[0].said" }) Assert.Contains(path, again["redacted"]!["regenerated"]!.AsArray().Select(p => p!.GetValue<string>()));
+    }
+
+    /// <summary>
+    /// The account is called "passed" and the computer "verified". What has a fixed set of values is never searched
+    /// for them: every outcome, state and label is as it was. Where LlamaTree or a person wrote a sentence, and in a
+    /// folder's path, the two are still taken out.
+    /// </summary>
+    [Fact]
+    public void An_account_or_a_computer_named_as_an_outcome_is_leaves_every_outcome_state_and_label_of_the_shared_copy_as_it_was()
+    {
+        var home = OperatingSystem.IsWindows() ? @"C:\Users\passed" : "/home/passed";
+        var named = new MachineDetails("passed", home, OperatingSystem.IsWindows() ? @"C:\Users\passed\AppData\Local\Temp" : "/tmp/passed-tmp", "verified");
+        var record = new JsonObject
+        {
+            ["format"] = 4, ["goal"] = "Do it.", ["status"] = "verified", ["label"] = "verified", ["wasCalled"] = "verified",
+            ["decision"] = new JsonObject { ["text"] = "Checks passed, not verified", ["checks"] = "passed", ["checksText"] = "passed: 3 tests seen to run", ["reviews"] = "clean", ["label"] = "verified" },
+            ["goes"] = new JsonArray(new JsonObject
+            {
+                ["outcome"] = "passed", ["note"] = $"Ran in {home}{Path.DirectorySeparatorChar}repo as passed on verified.",
+                ["steps"] = new JsonArray(new JsonObject { ["outcome"] = "passed", ["state"] = "passed", ["grade"] = "verified", ["identity"] = home + Path.DirectorySeparatorChar + "repo" }),
+            }),
+        };
+        var copy = RecordRedaction.Shared(record, named, windows: OperatingSystem.IsWindows());
+        Assert.Equal(("verified", "verified", "verified"), (copy["status"]!.GetValue<string>(), copy["label"]!.GetValue<string>(), copy["wasCalled"]!.GetValue<string>()));
+        Assert.Equal(record["decision"]!.ToJsonString(), copy["decision"]!.ToJsonString());
+        var (go, step) = (copy["goes"]![0]!, copy["goes"]![0]!["steps"]![0]!);
+        Assert.Equal(("passed", "passed", "passed", "verified"), (go["outcome"]!.GetValue<string>(), step["outcome"]!.GetValue<string>(), step["state"]!.GetValue<string>(), step["grade"]!.GetValue<string>()));
+        // A sentence, and a folder wherever it stands, still lose them.
+        Assert.Equal($"Ran in ~{Path.DirectorySeparatorChar}repo as <user> on <host>.", go["note"]!.GetValue<string>());
+        Assert.Equal($"~{Path.DirectorySeparatorChar}repo", step["identity"]!.GetValue<string>());
+    }
+
     [Fact]
     public void A_text_that_quotes_a_command_and_cant_be_written_again_from_its_parts_is_left_out_whole_and_listed()
     {
