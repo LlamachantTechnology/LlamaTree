@@ -109,6 +109,9 @@ public class EngineeringCombinedReviewTests
         var unread = await b.AgreeAsync("the branch moved, checked against it", RunStatus.Verified, landing: take);
         Assert.Equal((null, null, ReviewFact.Pending, false), (landed.Combined, landed.Label, landed.Reviews, landed.Reviewed));
         Assert.Equal((landed.Id, true), (unread.Page["take"]!["reviewCombined"]!["landing"]!.GetValue<string>(), unread.Page["take"]!["reviewCombined"]!["can"]!.GetValue<bool>()));
+        // Said so beside it, while it is so.
+        Assert.EndsWith("That combination is checked, not verified: the reviews were of the result alone, before the two were combined, and nobody has reviewed them together.", landed.Note);
+        Assert.All(unread.All, t => Assert.Contains("nobody has reviewed them together", t));
 
         // ---- Asked for through the lead's tool, for the person: a reviewer of the run gets exactly that commit, in a new session that can't change files.
         var before = b.Sessions.Started.Count;
@@ -155,6 +158,13 @@ public class EngineeringCombinedReviewTests
         foreach (var where in new[] { verified.Page["take"]!["landing"]!, verified.View["landing"]!, verified.Record["landings"]!.AsArray().Single(l => l!["current"]!.GetValue<bool>())! })
             Assert.Equal((ResultLabel.Verified, CombinedReviewState.Valid, EngineeringScheduler.Clean), (where["label"]!.GetValue<string>(), where["combinedReview"]!.GetValue<string>(), where["combinedVerdict"]!.GetValue<string>()));
         Assert.All(verified.All, t => Assert.Contains("reviewed as it would land: a fresh session read the combined result itself", t));
+        // And nothing beside it goes on saying what was true before the review: not the go's own note, and not the
+        // record's words on how to check a branch against it.
+        Assert.EndsWith("That combination is verified: reviewed as it would land: a fresh session read the combined result itself, for your branch as it was checked, and found nothing to fix.", b.Run.Landings[^1].Note);
+        Assert.All(verified.All, t => Assert.DoesNotContain("nobody has reviewed them together", t));
+        Assert.All(verified.All, t => Assert.DoesNotContain("That combination is checked, not verified", t));
+        Assert.DoesNotContain("reviewed by nobody", verified.Text);
+        Assert.Contains("or the tree of the check against the branch below that is marked as the one to take when this was written", verified.Text);
         Assert.StartsWith(EngineeringScheduler.AlreadyAsked + ":", (await b.CallAsync("lead", "engineering_review_landing", new { })).Text);
 
         // LlamaTree closes and starts again: all of it is read back as it was.
