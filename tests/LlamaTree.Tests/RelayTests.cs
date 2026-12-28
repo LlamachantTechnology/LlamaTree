@@ -379,6 +379,98 @@ public class RelayTests
         Assert.StartsWith("Not sent", Call(mcp, "a", "send_message", new { to = "c", text = "hi" }));
     }
 
+    // ---- what waits is judged again when it's delivered, by what a fresh message is judged by
+
+    [Fact]
+    public void AMessageThatWaitedIsNotDeliveredOnceTheGateForbidsIt()
+    {
+        var hub = Hub(out var policy);
+        var forbidden = false;
+        hub.Gate = (_, _, _) => forbidden ? RelayDecision.Deny : null;
+        var waits = hub.Send("a", "b", "one").Message!;
+        Assert.Equal(SendOutcome.Waiting, hub.Send("a", "c", "two").Outcome);
+
+        forbidden = true;   // (as when b became a reviewer of what a reviews, while the message waited)
+        var delivered = new List<RelayMessage>();
+        hub.Delivered += delivered.Add;
+        policy.Set("a", "b", RelayDecision.Allow);   // the permission, granted late
+        hub.AnswerOnce("a", "c", deliver: true);     // and your "this once", given late
+
+        Assert.Empty(delivered);
+        Assert.Empty(hub.Read("b"));
+        Assert.Empty(hub.Read("c"));
+        Assert.Empty(hub.Waiting());
+        Assert.Equal(RelayStatus.Refused, hub.Log().Single(e => e.Message.Id == waits.Id).Status);
+        Assert.Equal(SendOutcome.Denied, hub.Send("a", "b", "three").Outcome);   // as a fresh one is
+    }
+
+    [Fact]
+    public void AMessageThatWaitedIsDeliveredWhenTheGateStillLeavesItToTheRules()
+    {
+        var hub = Hub(out var policy);
+        hub.Gate = (_, _, _) => null;
+        hub.Send("a", "b", "one");
+        hub.Send("a", "c", "two");
+
+        policy.Set("a", "b", RelayDecision.Allow);
+        hub.AnswerOnce("a", "c", deliver: true);
+
+        Assert.Equal(["one"], hub.Read("b").Select(m => m.Text));
+        Assert.Equal(["two"], hub.Read("c").Select(m => m.Text));
+    }
+
+    [Fact]
+    public void WhatIsRefusedOutrightIsRefusedForAFreshMessageAWaitingOneAndAReply()
+    {
+        var hub = Hub(out var policy);
+        var apart = false;
+        hub.Refusal = (from, to) => apart && from.Id != "c" && to.Id != "c" ? "Each review is made on its own." : null;
+        policy.Set("b", "a", RelayDecision.Allow);
+        var question = hub.Send("b", "a", "what did you find?").Message!;
+        var waits = hub.Send("a", "b", "one").Message!;   // no rule from a to b: it waits
+
+        apart = true;
+        var delivered = new List<RelayMessage>();
+        hub.Delivered += delivered.Add;
+        // A fresh one is refused in the words given, and so is a reply, which the rules would let through.
+        Assert.Equal("Each review is made on its own.", Assert.Throws<RelayException>(() => hub.Send("b", "a", "and you?")).Message);
+        Assert.Equal("Each review is made on its own.", Assert.Throws<RelayException>(() => hub.Send("a", "b", "nothing", question.Id)).Message);
+        Assert.Equal(RelayDecision.Deny, hub.Others("a").Single(o => o.Peer.Id == "b").Decision);
+        // The one that waited isn't delivered by the permission it waited for.
+        policy.Set("a", "b", RelayDecision.Allow);
+        Assert.Empty(delivered);
+        Assert.Equal(["what did you find?"], hub.Read("a").Select(m => m.Text));   // what was delivered before stays
+        Assert.Empty(hub.Read("b"));
+        Assert.Equal(RelayStatus.Refused, hub.Log().Single(e => e.Message.Id == waits.Id).Status);
+        Assert.Equal(3, hub.Log().Count(e => e.Status == RelayStatus.Refused));
+
+        // Anyone else is written to as before, and once nothing is against it, so are they.
+        policy.Set("a", "c", RelayDecision.Allow);
+        Assert.Equal(SendOutcome.Delivered, hub.Send("a", "c", "hello").Outcome);
+        apart = false;
+        Assert.Equal(SendOutcome.Delivered, hub.Send("a", "b", "two").Outcome);
+        Assert.Equal(["two"], hub.Read("b").Select(m => m.Text));
+    }
+
+    [Fact]
+    public void YourAnswerThisOnceDoesNotDeliverWhatIsRefusedOutright()
+    {
+        var hub = Hub(out _);
+        string? why = null;
+        hub.Refusal = (_, _) => why;
+        var first = hub.Send("a", "b", "one").Message!;
+        why = "Not now.";
+        hub.AnswerOnce("a", "b", deliver: true);
+        Assert.Empty(hub.Read("b"));
+        Assert.Equal(RelayStatus.Refused, hub.Log().Single(e => e.Message.Id == first.Id).Status);
+
+        // Positive control: the same, with nothing against it when you answer.
+        why = null;
+        hub.Send("a", "b", "two");
+        hub.AnswerOnce("a", "b", deliver: true);
+        Assert.Equal(["two"], hub.Read("b").Select(m => m.Text));
+    }
+
     [Fact]
     public void WithoutARelayThereAreNoMessageTools()
     {
