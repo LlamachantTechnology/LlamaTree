@@ -197,16 +197,37 @@ internal sealed class Verifier(CheckRunner checks)
     /// candidate itself with a file broken (<see cref="OriginAsync"/>). <paramref name="scopes"/> chose the file broken
     /// on the starting commit, which is the first tried here when the work left it alone.
     /// </summary>
-    public async Task<EngineeringEvidence> CandidateAsync(EngineeringRun run, CheckProfile profile, string candidate, PreflightCheck? baseline, string? unavailable, IReadOnlyList<string> scopes, CancellationToken ct)
+    /// <param name="decided">
+    /// Another of the run's sets of checks that already failed on this very commit in the same go, with its output kept:
+    /// what the checks come to is "failed" whatever this set shows, so the copies with a file broken on purpose aren't
+    /// made for it (each is a whole go at the checks), and that they weren't is kept with why. Null: nothing has
+    /// decided it, and everything is tried as ever. Nothing is carried over from another run or another commit.
+    /// </param>
+    public async Task<EngineeringEvidence> CandidateAsync(EngineeringRun run, CheckProfile profile, string candidate, PreflightCheck? baseline, string? unavailable, IReadOnlyList<string> scopes, CancellationToken ct, EngineeringEvidence? decided = null)
     {
         var e = await checks.RunAsync(run.RepoIdentity, run, profile, candidate, run.BaseCommit, ct);
         // What the work changes of its own tests is listed on every go, for the person and the reviewer: a go that
         // didn't end well is the more worth reading with it. It decides nothing here but what CheckPolicy makes of it below.
         var flags = await FlagsAsync(run.RepoIdentity, run.BaseCommit, candidate, ct);
         if (e.Outcome != CheckOutcome.Passed || e.Steps is null) return Flagged(e, flags);
-        var noticed = await OriginAsync(run, profile, e, run.BaseCommit, Before(profile, baseline, run.BaseCommit), ct);
-        return Flagged(Unread(CheckPolicy.Assess(profile, e, [new Expected(Start, unavailable ?? baseline?.Unavailable ?? (baseline == null ? "the checks weren't tried there" : null), baseline?.Steps)], noticed, checks.NamesOf(run), flags: flags), flags), flags);
+        List<bool?> noticed;
+        if (Decides(decided, candidate))
+        {
+            noticed = [.. Enumerable.Repeat<bool?>(null, profile.Steps.Count)];
+            e.NoticedSteps = noticed;
+            e.ProbesSkipped = $"No copy with a file broken on purpose was made for these checks: another set had already failed on this very commit (result {decided!.EvidenceId}, with its output kept), so the checks come to \"failed\" whatever these would have shown. Whether these read the work's own files was therefore not looked into here.";
+        }
+        else noticed = await OriginAsync(run, profile, e, run.BaseCommit, Before(profile, baseline, run.BaseCommit), ct);
+        var skipped = e.ProbesSkipped;
+        var judged = Flagged(Unread(CheckPolicy.Assess(profile, e, [new Expected(Start, unavailable ?? baseline?.Unavailable ?? (baseline == null ? "the checks weren't tried there" : null), baseline?.Steps)], noticed, checks.NamesOf(run), flags: flags), flags), flags);
+        // Said with the result itself, wherever its reasons are shown (the window, the Run panel, the record).
+        if (skipped != null && (judged.ProbesSkipped = skipped) != null && judged.Reasons?.Contains(skipped) != true) (judged.Reasons ??= []).Add(skipped);
+        return judged;
     }
+
+    /// <summary>Whether <paramref name="earlier"/> is a failure that decides what the checks on <paramref name="commit"/> come to, with enough kept to show it: a failed go on that very commit, with its id and its output.</summary>
+    internal static bool Decides(EngineeringEvidence? earlier, string commit) =>
+        earlier is { Outcome: CheckOutcome.Failed or CheckOutcome.ExistingFailure or CheckOutcome.UnclassifiedFailure, EvidenceId.Length: > 0, LogRef: not null } && earlier.CandidateCommit == commit;
 
     /// <summary>
     /// The checks on <paramref name="merged"/>, the run's result combined with a branch that moved to <paramref name="tip"/>,

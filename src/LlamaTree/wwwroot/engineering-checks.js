@@ -134,8 +134,51 @@
       reviewer: form.reviewer, reviewer2: form.reviewer ? form.reviewer2 : '',
       constraints: form.constraints, checkSteps: sentRows(form.rows), shared: form.shared, checkMinutes: form.checkMinutes, workersChoose: form.workersChoose,
       ...(form.mode ? { mode: modeState(form.mode).mode } : {}),
+      ...budgetFields(form.tokenBudget, form.budgetMinutes),
       ...acceptanceFields(form.acceptance),
     };
+  }
+
+  /** The bounds of a budget, as the host has them (RunBudget). */
+  const budgetLimits = { tokensMin: 1000, tokensMax: 100000000000, minutesMin: 1, minutesMax: 10080 };
+
+  /**
+   * A run's optional budget as its two boxes hold it: { tokens, minutes } as whole numbers (null: none of that kind),
+   * a problem for each box that holds something else, and what is said beside them. Empty is no budget, never nought.
+   */
+  function budgetState(tokens, minutes) {
+    const read = (v, min, max, what) => {
+      const typed = String(v ?? '').trim().replace(/[,\s_]/g, '');
+      if (typed === '') return { value: null, problem: null };
+      const n = /^\d+$/.test(typed) ? Number(typed) : NaN;
+      return Number.isSafeInteger(n) && n >= min && n <= max ? { value: n, problem: null }
+        : { value: null, problem: `${what} is a whole number from ${min} to ${max}, or left empty for none.` };
+    };
+    const t = read(tokens, budgetLimits.tokensMin, budgetLimits.tokensMax, 'The token budget');
+    const m = read(minutes, budgetLimits.minutesMin, budgetLimits.minutesMax, 'The time budget in minutes');
+    const notes = [];
+    if (t.value !== null) notes.push('Tokens are counted from what each agent’s own transcript says it used. A session whose agent doesn’t say is outside the count, which is said beside the budget, and is never counted as nothing.');
+    if (t.value !== null || m.value !== null) notes.push('When the budget is reached no new work is given out; what is in hand is stopped and kept as a commit, and the run waits for you: raise the budget and carry on, accept what there is, or stop. That is neither a failure nor a pass.');
+    return { tokens: t.value, minutes: m.value, problems: { tokens: t.problem, minutes: m.problem }, ok: !t.problem && !m.problem, notes };
+  }
+
+  /** The budget as the host reads it at start (EngineeringBoard.Start): sent only where one was chosen, so a run without is sent what it was before. */
+  function budgetFields(tokens, minutes) {
+    const state = budgetState(tokens, minutes);
+    if (!state.ok) throw new Error(state.problems.tokens ?? state.problems.minutes);
+    return { ...(state.tokens !== null ? { tokenBudget: state.tokens } : {}), ...(state.minutes !== null ? { budgetMinutes: state.minutes } : {}) };
+  }
+
+  /**
+   * The decision that raises a reached budget, as the host reads it (AppHost.EngineeringDecision): the budget as it is
+   * to be from now, each box a whole number or empty for none, bound to the stop that was on show (budget.stop.seen).
+   * Null with a problem when a box holds something else, or nothing was on show to decide on.
+   */
+  function raiseBudgetMessage(budget, tokens, minutes) {
+    const state = budgetState(tokens, minutes);
+    if (!budget || !budget.stop || !budget.stop.seen) return { message: null, problem: 'The run isn’t stopped at its budget.' };
+    if (!state.ok) return { message: null, problem: state.problems.tokens ?? state.problems.minutes };
+    return { message: { action: 'raiseBudget', tokens: state.tokens, minutes: state.minutes, seenBudget: budget.stop.seen }, problem: null };
   }
 
   /**
@@ -299,7 +342,7 @@
 
   const api = {
     newId, newRow, rowsFromLines, edit, move, remove, clearSettings, takeSuggestion, sentRow, sentRows, described, requests, fillAround,
-    startMessage, constraintState, defaults, limit, limitsState, startState, concurrency, modes, defaultMode, modeState,
+    startMessage, constraintState, defaults, limit, limitsState, startState, concurrency, modes, defaultMode, modeState, budgetLimits, budgetState, budgetFields, raiseBudgetMessage,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.EngineeringChecks = api;

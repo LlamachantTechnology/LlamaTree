@@ -126,6 +126,13 @@ internal sealed class EngineeringLimits
     /// modes says nothing here and is a team, with the limits it has. (Format 4.)
     /// </summary>
     public string Mode { get; set; } = RunMode.Team;
+    /// <summary>
+    /// The run's budget, where the person chose one when it started (<see cref="RunBudget"/>): tokens as the usage
+    /// ledger counts them, and minutes by the clock from when the run began. Null: none of that kind. Reached, no new
+    /// work is given out and the run is the person's to decide on. (Format 4.)
+    /// </summary>
+    public long? TokenBudget { get; set; }
+    public int? BudgetMinutes { get; set; }
 }
 
 /// <summary>A part someone can take in the run, which the person chose: who writes, who reviews.</summary>
@@ -669,6 +676,12 @@ internal sealed class EngineeringEvidence
     public string? BaselineId { get; set; }
     /// <summary>Why it is what it is, a line for each thing that decided it or limits what it says.</summary>
     public List<string>? Reasons { get; set; }
+    /// <summary>
+    /// Why no copy with a file broken on purpose was made for this go, though it ended well: another of the run's sets
+    /// of checks had already failed on the same commit, with its output kept, which decides what the checks come to
+    /// whatever these would have shown. Null when they were made, or weren't called for. (Format 4.)
+    /// </summary>
+    public string? ProbesSkipped { get; set; }
     /// <summary>Tests that ran before and didn't run here, by name, as far as names are known (the first of them).</summary>
     public List<string>? Missing { get; set; }
     /// <summary>Whether the tests are known by how many only, and not which: the same number can be other tests.</summary>
@@ -705,6 +718,8 @@ internal sealed class EngineeringOperation
     public const string Launch = "launch", Capture = "capture", Integrate = "integrate", Verify = "verify", Reconcile = "reconcile", Stop = "stop";
     /// <summary>Look for the tasks a failed go at the candidate's checks comes from. Noted for that go's attempt; what it finds is a diagnosis and never a result.</summary>
     public const string Diagnose = "diagnose";
+    /// <summary>The run reached its budget with this go in hand: its session is stopped and what its folder holds is kept. (Format 4.)</summary>
+    public const string Budget = "budget";
     public const string PendingState = "pending", Done = "done";
 
     public string OperationId { get; set; } = "";
@@ -853,6 +868,8 @@ internal sealed class EngineeringRun
     /// is shown, and read by nothing that judges the result. Empty in a run nothing was asked of yet. (Format 4.)
     /// </summary>
     public List<ModeChoice> ModeChoices { get; set; } = [];
+    /// <summary>Each time the run reached its budget, oldest first; the last, while the person hasn't raised it, is in force (<see cref="RunBudget.Stopped"/>). (Format 4.)</summary>
+    public List<BudgetStop> BudgetStops { get; set; } = [];
     public const int MaxModeChoices = 30;
     /// <summary>The checks tried on the starting commit while the work is under way; null until that's done.</summary>
     public EngineeringPreflight? Preflight { get; set; }

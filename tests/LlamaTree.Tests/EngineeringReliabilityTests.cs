@@ -125,11 +125,12 @@ public class EngineeringReliabilityTests
 
         /// <summary>A run of another project than this file's own: started as <paramref name="start"/> says, from a commit of <paramref name="project"/>.</summary>
         /// <param name="holdExamples">Whether the kept examples are held at <see cref="Examples"/> before they are first applied.</param>
-        public static async Task<Bench> StartAsync(EngineeringStart start, (string, string)[] project, bool holdExamples = false)
+        /// <param name="maxSessions">How many sessions this profile's runs share, as its file says; null: the file doesn't say, and it is the default.</param>
+        public static async Task<Bench> StartAsync(EngineeringStart start, (string, string)[] project, bool holdExamples = false, int? maxSessions = null)
         {
             var b = new Bench();
             b.Repo.Commit(project);
-            File.WriteAllText(b.Data.File(EngineeringFeature.FileName), """{ "preview": true }""");
+            File.WriteAllText(b.Data.File(EngineeringFeature.FileName), maxSessions is { } shared ? $$"""{ "preview": true, "maxSessions": {{shared}} }""" : """{ "preview": true }""");
             if (holdExamples) b.Examples = b.Barrier();
             b.Open();
             b.RunId = (await b.Runs.StartAsync("lead", b.Repo.Root, start)).RunId;
@@ -319,7 +320,7 @@ public class EngineeringReliabilityTests
             var place = actual switch
             {
                 RunStatus.Planning => "waiting for the lead's plan", RunStatus.Active => "under way", RunStatus.Verifying => "being checked and reviewed",
-                RunStatus.WaitingForUser => "waiting for your answer", RunStatus.NeedsDecision => "waiting for you to decide", RunStatus.Paused => "paused",
+                RunStatus.WaitingForUser => "waiting for your answer", RunStatus.NeedsDecision when run.BudgetStops.LastOrDefault() is { RaisedAt: null } => "at its budget: waiting for you to decide", RunStatus.NeedsDecision => "waiting for you to decide", RunStatus.Paused => "paused",
                 RunStatus.Verified or RunStatus.AcceptedWithException => decision.Text switch
                 {
                     "Verified" => "verified", "Not verified: accepted as it is" => "accepted as it is", "No result yet" => "over, with no result",
@@ -586,6 +587,25 @@ public class EngineeringReliabilityTests
             Same("the mode: each time it changed", Lines(run.ModeChoices.Select(c => $"{c.Writers}: {c.Reason}")), ("the record", Lines(record["mode"]!["changes"]!.AsArray().Select(c => $"{c!["writers"]}: {S(c["reason"])}"))));
             if (!details.Contains("\n- " + S(mode["reason"]))) wrong.Add("the mode: the Run panel doesn't say: " + S(mode["reason"]));
             if (!text.Contains($"Mode: {RunMode.Name(run.Limits.Mode)}. {S(mode["reason"])}")) wrong.Add("the mode: the record's text doesn't say: " + S(mode["reason"]));
+
+            // The budget: what was chosen, what is counted against it and what can't be, whether it is reached, and what
+            // was in hand then with the commit each is kept as. From the run alone, the same in every place; in words in
+            // the Run panel and the record's text; and a run at its budget is never shown as failed or as passed for it.
+            var budget = RunBudget.Json(run);
+            Same("the budget", budget?.ToJsonString(), ("the page", page["budget"]?.ToJsonString()), ("the lead's tool", view["budget"]?.ToJsonString()), ("the record", record["budget"]?.ToJsonString()));
+            if (RunBudget.Text(run) is { } budgetSaid)
+            {
+                if (!details.Contains("**Budget**\n\n" + (budgetSaid.Length > 3000 ? budgetSaid[..2999] : budgetSaid))) wrong.Add("the budget: the Run panel doesn't say: " + budgetSaid);
+                if (!text.Contains("## Budget\n\n" + budgetSaid + "\n")) wrong.Add("the budget: the record's text doesn't say: " + budgetSaid);
+            }
+            if (RunBudget.Stopped(run) is { } atBudget)
+            {
+                Same("the budget stop: which, and what is kept", $"{atBudget.Id} {atBudget.Kind}: " + Lines(atBudget.Recoverable.Select(k => $"{k.TaskId} {k.Commit} {k.Ref}")),
+                    ("the page", $"{S(page["budget"]!["stop"]!["id"])} {S(page["budget"]!["stop"]!["kind"])}: " + Lines(page["budget"]!["stop"]!["recoverable"]!.AsArray().Select(k => $"{S(k!["task"])} {S(k["commit"])} {S(k["ref"])}"))));
+                if (!RunStatus.Over(decision.Status) && !page["needsYou"]!.GetValue<bool>()) wrong.Add("the budget stop: the page doesn't say the run waits for the person");
+                if (!RunStatus.Over(decision.Status) && decision.Label != ResultLabel.None) wrong.Add($"the budget stop: the result is called {decision.Label}");
+            }
+            Same("the reserve", $"{run.ModeChoices.LastOrDefault()?.Reserve ?? 0}", ("the page's mode", $"{page["mode"]!["reserve"]}"), ("the page's concurrency", $"{page["concurrency"]!["reserve"]}"), ("the lead's tool", $"{view["mode"]!["reserve"]}"), ("the record", $"{record["mode"]!["reserve"]}"));
 
             // What each session was started with: what its role required, what was asked and given, a guard that is
             // missing and a fallback to another AI, from the goes themselves; the same list in every place, each in words

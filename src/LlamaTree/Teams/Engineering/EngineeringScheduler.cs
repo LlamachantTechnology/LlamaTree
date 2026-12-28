@@ -184,6 +184,14 @@ internal sealed record Resume(string? RunId = null) : EngineeringCommand;
 internal sealed record Cancel(string? RunId = null) : EngineeringCommand;
 /// <summary>Time has passed: anything overdue is to be looked into.</summary>
 internal sealed record Tick : EngineeringCommand;
+/// <summary>
+/// The person raises the budget of a run that reached it, and the run goes on: the budget as it is to be from now
+/// (null: none of that kind), which must be more than what is used. <paramref name="Seen"/> is the stop as they were
+/// shown it; one raised since, or another, isn't decided on by this.
+/// </summary>
+internal sealed record RaiseBudget(long? Tokens, int? Minutes, BudgetBinding? Seen = null) : EngineeringCommand;
+/// <summary>What became of a go that was in hand when the budget was reached: its session stopped, and what its folder held kept as <paramref name="Commit"/> under <paramref name="Ref"/> (null: nothing to keep).</summary>
+internal sealed record BudgetHeld(string AttemptId, string? Commit, string? Ref, string Note) : EngineeringCommand;
 
 /// <summary>
 /// The rules of an engineering run: what each command changes, which tasks are ready, and who gets which next. It only
@@ -371,6 +379,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             RecordBehaviour c => Behaved(run, c),
             AskPeer or AnswerPeer or WithdrawPeer or PeerNotified => Decided(run, command, now),
             Tick => Overdue(run, now),
+            RaiseBudget c => Raised(run, c, now),
+            BudgetHeld c => HeldForBudget(run, c),
             _ => No("unknown_command", "LlamaTree doesn't know that command."),
         };
         // Refused, and nothing to keep. A refusal about a request between tasks can leave the request changed (an
@@ -388,13 +398,15 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             // The checks and the reviews have all come to something, and it isn't clean: mended by itself while rounds are left.
             // Not while LlamaTree is still looking for the tasks a failure comes from: whoever mends it is told what was found.
             EngineeringIsolation.Sync(run);
-            if (command is not (RequestFix or Pause or Cancel) && run.Phase == RunPhase.Active && run.FixRound < run.Limits.FixRounds && !EngineeringIsolation.Pending(run) && Unsettled(run) is { Auto: true })
+            // The budget, asked after every change: reached, nothing new is given out or mended by itself, and what is in hand is stopped and kept.
+            Budgeted(run, now);
+            if (command is not (RequestFix or Pause or Cancel) && run.Phase == RunPhase.Active && RunBudget.Stopped(run) == null && run.FixRound < run.Limits.FixRounds && !EngineeringIsolation.Pending(run) && Unsettled(run) is { Auto: true })
                 Mend(run, null, now);
             EngineeringIsolation.Sync(run);
             Ready(run, now);
             Dispatch(run, now);
             EngineeringCombined.Sync(run);
-            if (command is AnswerQuestion or AcceptException or Release or Retry or RequestFix) run.Interventions++;
+            if (command is AnswerQuestion or AcceptException or Release or Retry or RequestFix or RaiseBudget) run.Interventions++;
             foreach (var a in underWay.Where(a => !AttemptStatus.Active(a.Status))) a.EndedAt ??= now;
         }
         // Whatever this changed (the plan, who has a task, a task ending, the run stopping or opening again), the
@@ -480,6 +492,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         }
         if (tasks.Any(t => t.Status is WorkStatus.Reserved or WorkStatus.Running or WorkStatus.Submitted))
             return tasks.Where(t => t.Kind == TaskKind.Implementation).All(t => t.Status == WorkStatus.Accepted) ? RunStatus.Verifying : RunStatus.Active;
+        // At its budget with nothing in hand any more: the person's to decide. Not a failure, not a pass (RunBudget says which it is, wherever the run is shown).
+        if (RunBudget.Stopped(run) != null) return RunStatus.NeedsDecision;
         // Nothing is moving. Waiting for the person only then: a question alone doesn't stop the rest.
         if (tasks.Any(t => t.Status == WorkStatus.Blocked)) return RunStatus.WaitingForUser;
         if (tasks.Any(t => t.Status is WorkStatus.Failed or WorkStatus.Interrupted)) return RunStatus.NeedsDecision;
@@ -605,7 +619,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// </summary>
     private void Dispatch(EngineeringRun run, DateTime now)
     {
-        if (run.Phase != RunPhase.Active) return;
+        if (run.Phase != RunPhase.Active || RunBudget.Stopped(run) != null) return;   // at its budget, no new work is given out: the checks neither
         foreach (var t in run.Tasks.Where(t => t.Status == WorkStatus.Ready && TaskKind.ByHost(t.Kind)).ToList())
         {
             var a = Attempt(run, t, Host, null, now);
@@ -693,7 +707,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     {
         var may = Choice(run);
         if (run.ModeChoices.LastOrDefault() is { } said && said.Writers == may.Writers && said.Reason == may.Reason) return;
-        run.ModeChoices.Add(new ModeChoice { At = now, Writers = may.Writers, Reason = may.Reason });
+        run.ModeChoices.Add(new ModeChoice { At = now, Writers = may.Writers, Reason = may.Reason, Reserve = may.Reserve });
         if (run.ModeChoices.Count > EngineeringRun.MaxModeChoices) run.ModeChoices.RemoveRange(0, run.ModeChoices.Count - EngineeringRun.MaxModeChoices);
     }
 
@@ -716,6 +730,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     private EngineeringResult Claim(EngineeringRun run, ClaimTask c, DateTime now)
     {
         if (run.Phase != RunPhase.Active) return No("not_active", "The run isn't handing out work now.");
+        if (RunBudget.Stopped(run) is { } atBudget) return No(BudgetReached, "The run reached its budget, so no new work is given out until the person raises it: " + atBudget.Why);
         if (run.TaskOf(c.TaskId) is not { } t) return No("unknown_task", $"There's no task {c.TaskId} in this run.");
         if (run.Worker(c.WorkerId) is not { } w) return No("not_member", "Only a worker of this run can claim a task.");
         if (WorkStatus.Held(t.Status))
@@ -1281,6 +1296,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             RecordDiagnosis o => (o.AttemptId, op.Kind == EngineeringOperation.Diagnose),
             // Past its time; or a hand-in that can't be frozen with certainty, whose session is no longer there to hand in again.
             Interrupt o => (o.AttemptId, op.Kind is EngineeringOperation.Reconcile or EngineeringOperation.Capture),
+            // In hand when the run reached its budget: stopped and kept.
+            BudgetHeld o => (o.AttemptId, op.Kind == EngineeringOperation.Budget),
             Fail o => (o.AttemptId, true),
             _ => (op.AttemptId, true),
         };
@@ -1298,6 +1315,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             RecordDiagnosis o => Diagnosed(run, o, now),
             Fail o => Failed(run, o, now),
             Interrupt o => Interrupted(run, o),
+            BudgetHeld o => HeldForBudget(run, o),
             _ => No("unknown_command", "That isn't something a step comes to."),
         };
         // Refused whole, with the step still to be done: nothing was wrong with the attempt, which still waits for its folder to be frozen or its worker to confirm.
@@ -1600,6 +1618,67 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// An attempt past its time is to be looked into, once. That alone gives its task to nobody else: whoever has it may
     /// still be writing, and two at the same files is what the run exists to prevent.
     /// </summary>
+    public const string BudgetReached = "budget_reached", BudgetNotReached = "budget_not_reached", BudgetNotRaised = "budget_not_raised", StaleBudget = "stale_budget";
+
+    /// <summary>
+    /// The run has reached its budget (<see cref="RunBudget.Reached"/>): noted once, with every go a worker has in hand
+    /// to be stopped and kept (<see cref="EngineeringOperation.Budget"/>). A go that is being handed in is left to be
+    /// recorded: that is work done, not new work. Nothing here fails anything.
+    /// </summary>
+    private void Budgeted(EngineeringRun run, DateTime now)
+    {
+        if (run.Phase != RunPhase.Active || RunBudget.Stopped(run) != null || run.Tasks.Count == 0 || RunStatus.Over(Status(run)) || RunBudget.Reached(run, now) is not { } reached) return;
+        var stop = new BudgetStop { Id = newId(), At = now, Kind = reached.Kind, Why = reached.Why };
+        foreach (var a in run.Attempts.Where(a => a.WorkerId != Host && a.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked && run.TaskOf(a.TaskId)?.CurrentAttemptId == a.AttemptId).ToList())
+        {
+            var t = run.TaskOf(a.TaskId)!;
+            stop.Recoverable.Add(new BudgetKept { AttemptId = a.AttemptId, TaskId = t.Id, Title = t.Title, Role = run.Role(a.RoleId ?? "")?.Title ?? a.RoleId, Folder = a.Worktree, Note = "Its session is being stopped, and what its folder holds kept." });
+            Note(run, EngineeringOperation.Budget, a);
+        }
+        run.BudgetStops.Add(stop);
+    }
+
+    /// <summary>A go that was in hand at the budget is stopped and kept (<see cref="BudgetHeld"/>): its task is held as interrupted, and where its work is kept is noted with the stop.</summary>
+    private static EngineeringResult HeldForBudget(EngineeringRun run, BudgetHeld c)
+    {
+        if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
+        if (run.BudgetStops.LastOrDefault(s => s.Recoverable.Any(k => k.AttemptId == a.AttemptId)) is not { } stop) return No(BudgetNotReached, "That go wasn't in hand when the run reached its budget.");
+        var kept = stop.Recoverable.First(k => k.AttemptId == a.AttemptId);
+        (kept.Commit, kept.Ref, kept.Folder, kept.Note) = (c.Commit, c.Ref, a.Worktree, c.Note);
+        // Handed in or ended meanwhile: what was kept is noted all the same, and the go is left as it is.
+        if (!(a.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked) || t.CurrentAttemptId != a.AttemptId) return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+        return Interrupted(run, new Interrupt(a.AttemptId, "The run reached its budget, so this was stopped: not a failure. " + c.Note));
+    }
+
+    /// <summary>
+    /// The person raises the budget and the run goes on (<see cref="RaiseBudget"/>): only for the stop they were shown,
+    /// and only to a budget that what is used is within. What was in hand then and held for it is ready to be taken
+    /// again; what was kept of it stays kept.
+    /// </summary>
+    private static EngineeringResult Raised(EngineeringRun run, RaiseBudget c, DateTime now)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (RunBudget.Stopped(run) is not { } stop) return No(BudgetNotReached, "The run isn't stopped at its budget, so there is nothing to raise.");
+        if (c.Seen != null && (c.Seen.RunId != run.RunId || c.Seen.StopId != stop.Id)) return No(StaleBudget, "The budget isn't as it was when you decided: it was raised, or reached again, since. Nothing was changed. Look at it as it is now.");
+        if (c.Tokens is < RunBudget.MinTokens or > RunBudget.MaxTokens) return No(BudgetNotRaised, $"A token budget is from {RunBudget.MinTokens} to {RunBudget.MaxTokens} tokens, or none.");
+        if (c.Minutes is < RunBudget.MinMinutes or > RunBudget.MaxMinutes) return No(BudgetNotRaised, $"A time budget is from {RunBudget.MinMinutes} to {RunBudget.MaxMinutes} minutes, or none.");
+        var (tokens, minutes) = (run.Limits.TokenBudget, run.Limits.BudgetMinutes);
+        (run.Limits.TokenBudget, run.Limits.BudgetMinutes) = (c.Tokens, c.Minutes);
+        if (RunBudget.Reached(run, now) is { } still)
+        {
+            (run.Limits.TokenBudget, run.Limits.BudgetMinutes) = (tokens, minutes);
+            return No(BudgetNotRaised, "With that the run would be at its budget still, so nothing was changed: " + still.Why);
+        }
+        (stop.RaisedAt, stop.RaisedTo) = (now, RunBudget.Words(run.Limits) ?? "no budget");
+        foreach (var k in stop.Recoverable)
+            if (run.TaskOf(k.TaskId) is { Status: WorkStatus.Interrupted } t && t.CurrentAttemptId == k.AttemptId)
+            {
+                Set(t, WorkStatus.Ready, now);
+                t.Note = $"Stopped at the run's budget, and ready again now that it is raised.{(k.Commit != null ? $" What was written then is kept as commit {k.Commit} ({k.Ref})." : "")}";
+            }
+        return new EngineeringResult();
+    }
+
     private EngineeringResult Overdue(EngineeringRun run, DateTime now)
     {
         foreach (var a in run.Attempts.Where(a => AttemptStatus.Active(a.Status) && !a.Overdue && a.Deadline is { } due && due <= now))

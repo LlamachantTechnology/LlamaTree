@@ -191,6 +191,8 @@ public class EngineeringDiagnosisRunTests
         Assert.Contains(IsolationReport.AfterRepair, fix.Acceptance);
         string Session(string key) => b.Run.Worker(Worker(b, key))!.SessionId!;
         bool Told(string key) => b.Sessions.Prompted.Any(p => p.Session == Session(key) && p.Text.Contains(fix.Id));
+        // Told when the run's change is passed on, which can be a moment after its last step is done: waited for, not assumed.
+        await b.UntilAsync(() => Told("A") && Told("B"), "who wrote the tasks concerned to be told the repair is ready");
         Assert.Equal((true, true, false), (Told("A"), Told("B"), Told("C")));
         var open = Assert.Single((await b.OkAsync(Session("B"), "engineering_status", new { }))["ready"]!.AsArray())!;
         object Claim(string request) => new { requestId = request, taskId = fix.Id, expectedTaskVersion = open["taskVersion"]!.GetValue<int>() };

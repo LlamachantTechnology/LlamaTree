@@ -143,7 +143,7 @@ internal static class EngineeringRecord
             ["requests"] = EngineeringBoard.Requests(run.Decisions.Select(TaskDecisions.View)),
             ["independentReview"] = run.Limits.IndependentReview,
             // How many writers worked at once: the mode, what it came to when this was written and why, and each time that changed.
-            ["mode"] = EngineeringBoard.Mode(run), ["launches"] = EngineeringBoard.Launches(run),
+            ["mode"] = EngineeringBoard.Mode(run), ["launches"] = EngineeringBoard.Launches(run), ["budget"] = RunBudget.Json(run),
             ["numbers"] = EngineeringBoard.Summary(run, now),
         };
     }
@@ -267,6 +267,7 @@ internal static class EngineeringRecord
             text.Append($"\n## How many wrote at once\n\nMode: {S(mode["name"])}. {S(mode["reason"])} The checks, the reviews and what the result is called are the same in every mode.\n");
             foreach (var c in (mode["changes"]?.AsArray() ?? []).SkipLast(1)) text.Append($"- Before that, from {S(c!["at"])}: {S(c["reason"])}\n");
         }
+        if (record["budget"]?["text"] is { } budget) text.Append($"\n## Budget\n\n{S(budget)}\n");
         if (record["launches"] is JsonArray { Count: > 0 } launches)
         {
             text.Append("\n## What each session was started with\n\n");

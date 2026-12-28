@@ -344,3 +344,33 @@ test('the dialog offers Auto, One writer and Team, a line each, with Auto picked
   // Without a mode (as before), and as a team, nothing is added to what was shown.
   assert.deepEqual(checks.concurrency('3', '2', hostLimits, 'team'), checks.concurrency('3', '2', hostLimits));
 });
+
+test('a budget is optional, empty is none and never nought, and raising one is bound to the stop that was shown', () => {
+  // Nothing typed: no budget, nothing said, and nothing sent (a run without one is sent what it was before).
+  assert.deepEqual(checks.budgetState('', ''), { tokens: null, minutes: null, problems: { tokens: null, minutes: null }, ok: true, notes: [] });
+  assert.deepEqual(checks.budgetFields('', undefined), {});
+  assert.equal('tokenBudget' in checks.startMessage(fixture.form), false);
+  assert.equal('budgetMinutes' in checks.startMessage(fixture.form), false);
+  // Typed as people type numbers; each within the host's bounds.
+  assert.deepEqual(checks.budgetFields('250,000', ' 90 '), { tokenBudget: 250000, budgetMinutes: 90 });
+  assert.deepEqual(checks.startMessage({ ...fixture.form, tokenBudget: '250000', budgetMinutes: '' }).tokenBudget, 250000);
+  assert.equal('budgetMinutes' in checks.startMessage({ ...fixture.form, tokenBudget: '250000', budgetMinutes: '' }), false);
+  for (const [tokens, minutes] of [['0', ''], ['999', ''], ['', '0'], ['', '10081'], ['many', ''], ['', '1.5'], ['-5', '']]) {
+    const state = checks.budgetState(tokens, minutes);
+    assert.equal(state.ok, false, `${tokens}/${minutes}`);
+    assert.match(state.problems.tokens ?? state.problems.minutes, /or left empty for none/);
+    assert.throws(() => checks.budgetFields(tokens, minutes));
+  }
+  // What is said beside it: uncounted sessions are outside the count, and reaching it is neither a failure nor a pass.
+  assert.ok(checks.budgetState('5000', '').notes.some((n) => /outside the count/.test(n) && /never counted as nothing/.test(n)));
+  assert.ok(checks.budgetState('', '30').notes.some((n) => /neither a failure nor a pass/.test(n)));
+  assert.equal(checks.budgetState('', '30').notes.some((n) => /transcript/.test(n)), false);
+
+  // Raising: only for a stop that is on show, with what it was shown as; empty takes that kind of budget away.
+  const budget = { stop: { id: 's1', seen: { run: 'r1', stop: 's1' } } };
+  assert.deepEqual(checks.raiseBudgetMessage(budget, '500000', ''), { message: { action: 'raiseBudget', tokens: 500000, minutes: null, seenBudget: { run: 'r1', stop: 's1' } }, problem: null });
+  assert.equal(checks.raiseBudgetMessage(budget, 'lots', '').message, null);
+  assert.match(checks.raiseBudgetMessage(budget, 'lots', '').problem, /whole number/);
+  assert.equal(checks.raiseBudgetMessage({ stop: null }, '500000', '').message, null);
+  assert.equal(checks.raiseBudgetMessage(undefined, '500000', '').message, null);
+});

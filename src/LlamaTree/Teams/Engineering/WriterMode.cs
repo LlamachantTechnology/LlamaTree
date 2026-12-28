@@ -37,7 +37,8 @@ internal sealed record OpenTask(string Id, string Title, IReadOnlyList<string> W
 internal sealed record WriterCapacity(int WriterPool, int AtOnce, int OthersBusy = 0, int? ProfileMax = null, int ProfileBusy = 0, int Reserve = 0);
 
 /// <summary>How many writers may work now, and why, in a sentence for the person.</summary>
-internal sealed record WriterChoice(string Mode, int Writers, string Reason);
+/// <param name="Reserve">How many of the profile's sessions are kept from the writers for the run's reviews by this choice (Auto alone keeps any).</param>
+internal sealed record WriterChoice(string Mode, int Writers, string Reason, int Reserve = 0);
 
 /// <summary>What a run said of how many writers may work, when it last changed (<see cref="EngineeringRun.ModeChoices"/>).</summary>
 internal sealed class ModeChoice
@@ -45,6 +46,8 @@ internal sealed class ModeChoice
     public DateTime At { get; set; }
     public int Writers { get; set; }
     public string Reason { get; set; } = "";
+    /// <summary>How many of the profile's sessions were kept from the writers for the run's reviews then.</summary>
+    public int Reserve { get; set; }
 }
 
 /// <summary>
@@ -85,7 +88,6 @@ internal static class WriterMode
             : $"this profile's runs share {capacity.ProfileMax} session{(capacity.ProfileMax == 1 ? "" : "s")}"
                 + (capacity.ProfileBusy > 0 ? $", {capacity.ProfileBusy} of them {(capacity.ProfileBusy == 1 ? "has" : "have")} other work" : "")
                 + (reserve > 0 ? $", and {reserve} {(reserve == 1 ? "is" : "are")} held back for this run's reviews" : "");
-        var kept = reserve > 0 && ceiling != free ? $" {reserve} of this profile's {capacity.ProfileMax} sessions {(reserve == 1 ? "is" : "are")} held back for this run's reviews." : "";
 
         if (mode == RunMode.Team)
             return new(mode, ceiling, $"Team: up to {Writers(ceiling)} at once, as the limits allow ({held}).{(capacity.Reserve > 0 ? " Nothing is held back for the reviews in this mode." : "")}");
@@ -112,7 +114,9 @@ internal static class WriterMode
             (writers, because) = (ceiling, $"{Writers(ceiling)} now, though {apart.Count} tasks that are ready change different files, because {held}");
         else
             (writers, because) = (apart.Count, $"{Writers(apart.Count)} now, because {apart.Count} tasks that are ready change different files and none waits for another's work ({string.Join(", ", apart.Select(t => $"\"{t.Title}\""))})");
-        return new(mode, writers, $"Auto: {because}.{kept} {NotMeasured}");
+        // What is held back is said every time something is, also when another limit is the one that holds the number down.
+        var kept = reserve > 0 && !because.Contains("held back", StringComparison.Ordinal) ? $" {reserve} of this profile's {capacity.ProfileMax} sessions {(reserve == 1 ? "is" : "are")} held back for this run's reviews." : "";
+        return new(mode, writers, $"Auto: {because}.{kept} {NotMeasured}", reserve);
 
         static string Writers(int n) => n == 1 ? "one writer" : n + " writers";
     }
@@ -137,8 +141,17 @@ internal static class WriterMode
         var others = run.Phase == RunPhase.Cancelled ? [] : run.Workers.Where(w => !Writes(w)).ToList();
         return new WriterCapacity(EngineeringBoard.Concurrency(run).WriterPool, run.Limits.MaxActive,
             others.Count(w => run.Attempts.Any(a => a.WorkerId == w.Id && (AttemptStatus.Active(a.Status) || (a.Status == AttemptStatus.Interrupted && run.TaskOf(a.TaskId) is { Status: WorkStatus.Interrupted } t && t.CurrentAttemptId == a.AttemptId)))),
-            shared?.Max, (shared?.Busy ?? 0) + others.Count(w => run.Attempts.Any(a => a.WorkerId == w.Id && AttemptStatus.Active(a.Status))));
+            shared?.Max, (shared?.Busy ?? 0) + others.Count(w => run.Attempts.Any(a => a.WorkerId == w.Id && AttemptStatus.Active(a.Status))),
+            // Held back for the run's reviews and final checks where the profile's sessions are the limit: taken off in Auto, and said (not taken off) for a team.
+            ReserveFor(run.Roles.Any(r => r.Reviews), shared?.Max));
     }
+
+    /// <summary>
+    /// How many of the profile's shared sessions <paramref name="run"/> keeps from its writers for its reviews, as its
+    /// mode has it: one in Auto when the run has someone who reviews and the profile has more than one session; none
+    /// for a team (which is as it was before there were modes) and none for one writer, who leaves the rest free anyway.
+    /// </summary>
+    public static int Reserve(EngineeringRun run, int? profileMax) => RunMode.Of(run.Limits.Mode) == RunMode.Auto ? ReserveFor(run.Roles.Any(r => r.Reviews), profileMax) : 0;
 
     /// <summary>How many of <paramref name="run"/>'s writers have a task now, one interrupted and not yet looked into among them.</summary>
     public static int WritersBusy(EngineeringRun run) => run.Workers.Count(w => run.Role(w.RoleId)?.Writes == true && run.Attempts.Any(a => a.WorkerId == w.Id &&

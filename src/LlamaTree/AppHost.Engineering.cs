@@ -380,6 +380,15 @@ internal sealed partial class AppHost
     /// nothing seen: the run refuses that (unbound_decision) rather than take it for the task as it happens to be now.
     /// Throws <see cref="ArgumentException"/> in words for the person.
     /// </summary>
+    /// <summary>A whole number a decision carries under <paramref name="name"/>, typed or as a number; null when it is left out or empty.</summary>
+    private static long? Whole(JsonElement msg, string name)
+    {
+        if (!msg.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null || (v.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(v.GetString()))) return null;
+        return v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) && n is >= 0 and <= int.MaxValue * 100L ? n
+            : v.ValueKind == JsonValueKind.String && long.TryParse(v.GetString()!.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var typed) ? typed
+            : throw new ArgumentException("A budget is a whole number, or left empty for none.");
+    }
+
     internal static EngineeringCommand EngineeringDecision(JsonElement msg)
     {
         var words = (OptStr(msg, "text") ?? "").Trim();
@@ -400,6 +409,8 @@ internal sealed partial class AppHost
             "pause" => new Pause(OptStr(msg, "run")),
             "resume" => new Resume(OptStr(msg, "run")),
             "stop" => new Cancel(OptStr(msg, "run")),
+            // The budget as it is to be from now (a number, or nothing for none), for the stop that was on show when it was decided.
+            "raiseBudget" => new RaiseBudget(Whole(msg, "tokens"), Whole(msg, "minutes") is { } minutes ? (int)Math.Min(minutes, int.MaxValue) : null, BudgetBinding.Read(msg) ?? throw new ArgumentException("That doesn't say which budget stop it was decided on, so it wasn't taken.")),
             _ => throw new ArgumentException("LlamaTree doesn't know that decision."),
         };
     }

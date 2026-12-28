@@ -6064,6 +6064,10 @@ function showStartRunDialog(s) {
   const modeChoices = EC.modes.map((m) => ({ id: m.id, input: h('input', { type: 'radio', name: modeName, value: m.id, checked: m.id === EC.defaultMode }), line: m }));
   const pickedMode = () => EC.modeState(modeChoices.find((m) => m.input.checked)?.id).mode;
   const modeNote = h('div', { class: 'help', hidden: true });
+  // An optional budget: empty is none. What reaching it does is said beside the boxes as soon as one is filled.
+  const tokenBudget = h('input', { type: 'text', inputmode: 'numeric', placeholder: 'None', style: 'width:140px', title: 'Tokens the run may use, as counted from the agents’ own transcripts. Empty: no token budget.' });
+  const budgetMinutes = h('input', { type: 'text', inputmode: 'numeric', placeholder: 'None', style: 'width:80px', title: 'Minutes by the clock the run may take from when it begins. Empty: no time budget.' });
+  const budgetNote = h('div', { class: 'help', hidden: true });
   let starting = false;         // from Start being pressed until the host refuses: nothing redrawn meanwhile turns Start back on
   const choose = h('input', { type: 'checkbox' });
   const shared = h('input', { type: 'text', spellcheck: 'false', maxlength: '300', placeholder: 'for example: test database, port 5432' });
@@ -6204,10 +6208,15 @@ function showStartRunDialog(s) {
     atOnce.disabled = picked.atOnceDisabled;
     modeNote.textContent = picked.note;
     modeNote.hidden = !picked.note;
+    const budget = EC.budgetState(tokenBudget.value, budgetMinutes.value);
+    const budgetProblem = budget.problems.tokens ?? budget.problems.minutes;
+    budgetNote.className = budgetProblem ? 'form-error' : 'help';
+    budgetNote.textContent = budgetProblem ?? budget.notes.join(' ');
+    budgetNote.hidden = !budgetNote.textContent;
     const at = EC.concurrency(writers.value, atOnce.value, lim(), picked.mode);
     fill(numbers, at.lines.map((l) => h('div', { class: 'help' }, l)), at.notes.map((n) => h('div', { class: 'help run-note' }, n)));
     const can = EC.startState({ limits: set, constraints: state_, starting });
-    go.disabled = can.disabled;
+    go.disabled = can.disabled || !budget.ok;
     go.title = can.title;
   };
   const typedLimits = () => EC.limitsState(
@@ -6217,6 +6226,8 @@ function showStartRunDialog(s) {
   writers.addEventListener('change', limits);
   for (const m of modeChoices) m.input.addEventListener('change', limits);
   atOnce.addEventListener('input', limits);
+  tokenBudget.addEventListener('input', limits);
+  budgetMinutes.addEventListener('input', limits);
   taskMinutes.addEventListener('input', limits);
   minutes.addEventListener('input', limits);
   const onLimits = () => limits();   // another run took or let go of a session, or the limits arrived
@@ -6242,7 +6253,7 @@ function showStartRunDialog(s) {
       // The message is built where it can be tested without a window, and read by the host's EngineeringBoard.Start.
       // Its limits are the numbers the dialog is showing (set.values), each as typed or the one default for a box left empty.
       const done = await request('engineering.start', EC.startMessage({
-        session: s.id, goal: goal.value, writer: writer.value, ...set.values, mode: pickedMode(),
+        session: s.id, goal: goal.value, writer: writer.value, ...set.values, mode: pickedMode(), tokenBudget: tokenBudget.value, budgetMinutes: budgetMinutes.value,
         reviewer: reviewer.value, reviewer2: reviewer2.value, constraints: constraints.value, rows, shared: shared.value, workersChoose: choose.checked,
         acceptance: { kind: exampleKind.value, command: exampleCommand.value, files: exampleFiles.value, examples: examples.value },
       }));
@@ -6263,6 +6274,8 @@ function showStartRunDialog(s) {
     numbers,
     field('Minutes a task may take', taskMinutes),
     limitNotes.taskMinutes,
+    field('Budget', h('div', { class: 'inline' }, tokenBudget, h('span', { class: 'help' }, 'tokens'), budgetMinutes, h('span', { class: 'help' }, 'minutes')), 'Optional. Leave both empty for no budget.'),
+    budgetNote,
     field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on. With nobody reviewing, a result whose checks pass is shown as “Checks passed. No review requested”, and never as verified.'),
     field('Who reviews as well', reviewer2, 'Optional: a second review of the same result, made without seeing the first. The two reviewers can’t message each other until both are in.'),
     field('Constraints', constraints, 'Optional. What the run must keep to, a line each: the lead and every worker are given all of them.'),
@@ -6321,6 +6334,26 @@ function showRunDialog(s) {
     return t;
   };
   const badge = (text, tone_) => h('span', { class: `panel-badge tone-${tone(tone_)}` }, text);
+  // A run at its budget: the budget as it is to be from now, typed here, and the one button that carries the run on. What
+  // is typed is kept for the stop it was typed for, and is sent bound to that stop: one raised or reached again since refuses it.
+  const raiseBudgetRow = (run) => {
+    const key = (which) => `budget:${run.budget.stop.id}:${which}`;
+    const input = (which, now, width, label) => {
+      const i = h('input', { type: 'text', inputmode: 'numeric', placeholder: 'None', style: `width:${width}px`, 'aria-label': label, title: label });
+      i.value = drafts.get(key(which)) ?? (now ?? '');
+      i.addEventListener('input', () => drafts.set(key(which), i.value));
+      return i;
+    };
+    const tokens = input('tokens', run.budget.tokens, 140, 'Token budget from now; empty for none');
+    const minutes = input('minutes', run.budget.minutes, 80, 'Time budget in minutes from when the run began; empty for none');
+    return h('div', { class: 'inline run-actions' }, tokens, h('span', { class: 'help' }, 'tokens'), minutes, h('span', { class: 'help' }, 'minutes'),
+      h('button', { class: 'btn primary', title: 'Sets the budget to these numbers and gives work out again. They must be more than what is used. What was stopped is ready to be taken again; what was kept of it stays kept.',
+        onclick: () => {
+          const raise = EngineeringChecks.raiseBudgetMessage(run.budget, tokens.value, minutes.value);
+          if (raise.problem) toast(raise.problem, true);
+          else decide(run.runId, raise.message);
+        } }, 'Raise the budget and carry on'));
+  };
   // A task as it is shown now: its id is the same from one failure to the next (the checks of each candidate, each go at
   // them), so what is typed for one is kept under what it was shown as, and is neither shown nor sent for the next.
   const shownAs = (t) => t.seen?.key ?? t.id;
@@ -6498,6 +6531,9 @@ function showRunDialog(s) {
       run.independentReview && h('div', { class: 'help' }, 'Reviews are kept independent: until every review of the candidate is in, nothing goes to a reviewer from the lead or from anyone who wrote.'),
       // The mode, how many writers may work now under it, and why: said again here each time it changes.
       run.mode && h('div', { class: 'help', title: 'The mode bounds how many write at once. The checks, the reviews and what the result is called are the same in every mode.' }, run.mode.reason),
+      // The budget, what is counted against it and what can't be; reached, what was in hand and where it is kept, and the one thing that carries the run on.
+      run.budget && h('div', { class: 'help' }, run.budget.stop ? [badge('Budget reached', 'warning'), ' '] : null, run.budget.text),
+      run.budget?.stop && !run.quarantined && raiseBudgetRow(run),
       // The limits as they were chosen: three numbers, kept apart.
       run.concurrency && h('div', { class: 'help' }, `Writer pool: ${run.concurrency.writerPool}. At once in this run: ${run.concurrency.atOnce} sessions with a task, so ${run.concurrency.effective} ${run.concurrency.effective === 1 ? 'writer' : 'writers'} at once. This profile’s runs share ${run.concurrency.profileCapacity} sessions, ${run.concurrency.profileBusy} with work now. A task may take ${run.taskMinutes} minutes.`),
       (run.constraints ?? []).length > 0 && h('div', { class: 'help' }, 'Constraints: ', run.constraints.map((c) => h('div', {}, c))),

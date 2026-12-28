@@ -423,6 +423,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             // The mode the person chose, how many writers may work now under it and why: it bounds who is given work, and nothing about what the result is held to.
             view["mode"] = EngineeringBoard.Mode(run);
             view["launches"] = EngineeringBoard.Launches(run);
+            // The budget the person chose, what is counted against it and what can't be, and, when it is reached, what was in hand and where it is kept.
+            if (RunBudget.Json(run) is { } budget) view["budget"] = budget;
             view["checks"] = new JsonArray([.. run.Checks.Select(c => (JsonNode)c.Name)]);
             view["tasks"] = new JsonArray([.. run.Tasks.Select(t =>
             {
@@ -486,6 +488,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 RunStatus.Planning => "Give the run its plan with engineering_plan: implementation tasks only, each with what it's accepted by, who may take it and where it may write. LlamaTree adds the combining, the checks and the reviews, starts the sessions, and records the results.",
                 RunStatus.Active or RunStatus.Verifying => "The run is under way; LlamaTree hands out the tasks and checks the result. Wait with engineering_wait (afterVersion: this version), or go back to the person. If the plan turns out wrong, give the whole plan again with engineering_plan (expectedPlanRevision: this planRevision).",
                 RunStatus.WaitingForUser => "Nothing can go on until the person answers what's listed under waitingForThePerson, in LlamaTree's window. Tell them.",
+                RunStatus.NeedsDecision when RunBudget.Stopped(run) is { } atBudget => "The run reached its budget, which is neither a failure nor a pass: " + atBudget.Why + " No new work is given out. What was in hand is listed under budget.stop.recoverable, with the commit each is kept as. Tell the person: raising the budget and carrying on, accepting what there is, or stopping the run is theirs to decide in LlamaTree's window, and not yours.",
                 RunStatus.NeedsDecision => "Something failed or was found that the run can't settle: see the tasks' notes. Tell the person what and why; what happens next is theirs to decide in LlamaTree's window. A task that failed because the plan was wrong you can put right yourself: give the whole plan again with that task changed (engineering_plan, expectedPlanRevision: this planRevision).",
                 RunStatus.Paused => "The person paused the run.",
                 // Over, with a result. What it is called is the decision's label, never the run's state: a run nobody was

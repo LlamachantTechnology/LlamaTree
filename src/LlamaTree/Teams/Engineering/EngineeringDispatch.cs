@@ -130,7 +130,10 @@ internal static class EngineeringPrompts
                 : task.Kind == TaskKind.Fix
                 ? "Your task is to mend the run's combined result: this folder is a worktree of your own holding it exactly, and nobody else writes here. Change only what the mending needs.\n\n"
                 : "This folder is a worktree of your own, at the exact commit the task starts from. Nobody else writes here.\n\n");
-        var title = $"\nTask: {task.Title}\n";
+        // An earlier go at this very task was stopped at the run's budget with work in hand: where that is kept, for whoever takes it up.
+        var before = writes ? run.BudgetStops.SelectMany(s => s.Recoverable).LastOrDefault(k => k.TaskId == task.Id && k.AttemptId != attempt.AttemptId && k.Commit != null) : null;
+        var title = (before == null ? "" : $"An earlier go at this task was stopped when the run reached its budget, before it was handed in. What it had written is kept as commit {before.Commit} ({before.Ref}): nothing of it is in your folder. Look at it with git show, and take from it what is right (git cherry-pick -n, or git checkout {before.Commit} -- <file>).\n")
+            + $"\nTask: {task.Title}\n";
         var outside = !writes || task.WriteScopes.Count == 0 ? ""
             : ". A change outside is refused." + (task.Kind == TaskKind.Fix ? " That is everywhere the plan's tasks could write: if it can't be mended within that, don't reach outside, ask the person with engineering_question.\n" : "\n");
         var tail = $"\ntaskId {task.Id} · attemptId {attempt.AttemptId} · handoffId {attempt.HandoffId}\n"
@@ -802,6 +805,13 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             case EngineeringOperation.Stop:
                 if (run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session);
                 break;
+            case EngineeringOperation.Budget:
+                // The run reached its budget with this in hand. Its session is stopped, so its folder stops changing, and
+                // what the folder holds is kept as a commit under the run's own references before anything else: nothing
+                // is deleted, nothing is recorded as its result, and its task is held until the person raises the budget.
+                if (attempt.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked && attempt.WorkerId != EngineeringScheduler.Host && task.CurrentAttemptId == attempt.AttemptId)
+                    outcome = await BudgetHoldAsync(run, task, attempt);
+                break;
             case EngineeringOperation.Reconcile:
                 // Past its time. Its session is stopped, so its folder stops changing, and its task is held for the person:
                 // what it did is still there to look at, and nobody else is given the task until they say.
@@ -820,6 +830,27 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         // Put back as not handed in, and its session is there: it is told, where it works, to hand in again.
         if (outcome is HandInAgain again && coordinator.Run.Attempt(again.AttemptId) is { Status: AttemptStatus.Running } back && coordinator.Run.SessionOf(back) is { } there && sessions.Running(there))
             sessions.Prompt(there, $"[LlamaTree engineering run {run.RunId}] Your hand-in of \"{task.Title}\" wasn't taken, and nothing is recorded for it: {again.Why} Check that your folder holds what you mean to hand in, then call engineering_submit again as for a first hand-in (taskId {task.Id}, attemptId {back.AttemptId}, your handoffId, and a summary).");
+    }
+
+    /// <summary>The name a go's work is kept under when the run's budget was reached with it in hand (<see cref="CandidateBuilder.RefOf"/>).</summary>
+    internal static string BudgetName(string attemptId) => "budget-" + attemptId;
+
+    private async Task<EngineeringCommand> BudgetHoldAsync(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt)
+    {
+        if (run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session);
+        if (TaskKind.Reads(task.Kind)) return new BudgetHeld(attempt.AttemptId, null, null, "Its review wasn't in. Its session was stopped, and the review is made afresh when the run goes on.");
+        if (attempt.Worktree == null || attempt.StartCommit == null) return new BudgetHeld(attempt.AttemptId, null, null, "It hadn't been given its folder yet, so there was nothing to keep.");
+        if (await changes.SnapshotAsync(attempt.Worktree) is not { } now)
+            return new BudgetHeld(attempt.AttemptId, null, null, $"Its session was stopped. What its folder held couldn't be read to be kept as a commit; the folder is left as it was, in {attempt.Worktree}.");
+        var same = await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "-q", now + "^{tree}", attempt.StartCommit + "^{tree}"]);
+        if (same.Ok && same.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is [var a, var b] && a == b)
+            return new BudgetHeld(attempt.AttemptId, null, null, "Its session was stopped. It had changed nothing yet, so there was nothing to keep.");
+        var name = BudgetName(attempt.AttemptId);
+        var had = await CandidateBuilder.RetainedAsync(run.RepoIdentity, run.RunId, name);
+        if (had != now && await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, name, now, had) is { } notKept)
+            return new BudgetHeld(attempt.AttemptId, null, null, $"Its session was stopped. What it had written couldn't be kept as a commit ({notKept.TrimEnd('.')}); the folder is left as it was, in {attempt.Worktree}.");
+        return new BudgetHeld(attempt.AttemptId, now, CandidateBuilder.RefOf(run.RunId, name),
+            $"Its session was stopped. What it had written is kept as that commit, and its folder is left as it was, in {attempt.Worktree}. Nothing is recorded as its result: it can be taken up again once the budget is raised.");
     }
 
     /// <summary>How long after a save that failed the same result is given again: further apart each time, then at the last of these for as long as it takes.</summary>
@@ -1144,7 +1175,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             {
                 var before = tried?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id && p.ProfileVersion == profile.Version)
                     ?? now.Preflight?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id && p.ProfileVersion == profile.Version && p.Unavailable != null);
-                var e = await verifier.CandidateAsync(now, profile, attempt.InputCommits[0], before, before == null ? trouble ?? "the checks weren't tried there" : null, scopes, stop.Token);
+                // Once one set has failed on this commit, with its output kept, the copies with a file broken aren't made for the sets after it: they couldn't change what the checks come to.
+                var e = await verifier.CandidateAsync(now, profile, attempt.InputCommits[0], before, before == null ? trouble ?? "the checks weren't tried there" : null, scopes, stop.Token,
+                    decided: evidence.FirstOrDefault(d => Verifier.Decides(d, attempt.InputCommits[0])));
                 e.BaselineId = before == null ? null : now.Preflight?.Id;
                 evidence.Add(e);
             }

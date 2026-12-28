@@ -137,6 +137,7 @@ internal static partial class EngineeringBoard
         RunStatus.Active => "under way",
         RunStatus.Verifying => "being checked and reviewed",
         RunStatus.WaitingForUser => "waiting for your answer",
+        RunStatus.NeedsDecision when RunBudget.Stopped(run) != null => "at its budget: waiting for you to decide",
         RunStatus.NeedsDecision => "waiting for you to decide",
         RunStatus.Paused => "paused",
         // Over, with a result: named by what the result was shown to be (ResultDecision), which is "verified" only
@@ -259,12 +260,22 @@ internal static partial class EngineeringBoard
     /// before. What the run last said (<see cref="EngineeringRun.ModeChoices"/>); for a run nothing was asked of yet,
     /// what its limits alone come to.
     /// </summary>
+    /// <summary>A budget in a start message: a whole number within its bounds, or nothing (left out, null or an empty text) for none.</summary>
+    private static long? Budget(JsonElement msg, string name, string what, long min, long max)
+    {
+        if (msg.ValueKind != JsonValueKind.Object || !msg.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null || (v.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(v.GetString()))) return null;
+        var n = v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var number) ? number : v.ValueKind == JsonValueKind.String && long.TryParse(v.GetString()!.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var typed) ? typed : (long?)null;
+        return n is { } given && given >= min && given <= max ? given : throw new ArgumentException($"{what} is a whole number from {min} to {max}, or left empty for none.");
+    }
+
     public static JsonObject Mode(EngineeringRun run)
     {
         var (said, first) = (run.ModeChoices.LastOrDefault(), run.ModeChoices.Count == 0 ? WriterMode.Of(run) : null);
         return new JsonObject
         {
             ["mode"] = RunMode.Of(run.Limits.Mode), ["name"] = RunMode.Name(run.Limits.Mode), ["writersNow"] = said?.Writers ?? first!.Writers, ["reason"] = said?.Reason ?? first!.Reason, ["since"] = said?.At.ToString("o"),
+            // Kept from the writers for the run's reviews, of the sessions this profile's runs share (Auto alone keeps any).
+            ["reserve"] = said?.Reserve ?? first!.Reserve,
             ["changes"] = new JsonArray([.. run.ModeChoices.Select(c => (JsonNode)new JsonObject { ["at"] = c.At.ToString("o"), ["writers"] = c.Writers, ["reason"] = c.Reason })]),
         };
     }
@@ -378,7 +389,7 @@ internal static partial class EngineeringBoard
     public static bool NeedsPerson(EngineeringRun run) =>
         run.Phase != RunPhase.Cancelled &&
         // A review without its required guard that found nothing can be accepted, and nothing waits for that: the run is over, and its result says what it is.
-        (run.Questions.Any(q => q.Status == EngineeringQuestion.Open) || run.Tasks.Any(t => (CanAccept(run, t) && !ProviderChoice.Unguarded(run, t)) || Again(run, t) != null));
+        (run.Questions.Any(q => q.Status == EngineeringQuestion.Open) || (RunBudget.Stopped(run) != null && !RunStatus.Over(EngineeringScheduler.Status(run))) || run.Tasks.Any(t => (CanAccept(run, t) && !ProviderChoice.Unguarded(run, t)) || Again(run, t) != null));
 
     private static string Worker(EngineeringRun run, EngineeringTask t) =>
         run.Attempt(t.CurrentAttemptId) is not { } a ? ""
@@ -432,7 +443,8 @@ internal static partial class EngineeringBoard
                 ["namePattern"] = s.NamePattern, ["countPattern"] = s.CountPattern, ["minutes"] = Math.Round(s.TimeoutSeconds / 60.0, 1), ["judged"] = Judged(s),
             })]),
             // The limits as they were chosen, and what they come to: how many may write, how many of the run's sessions may have a task at once, and the lower of the two.
-            ["concurrency"] = new JsonObject { ["writerPool"] = at.WriterPool, ["atOnce"] = at.AtOnce, ["effective"] = at.Effective },
+            ["concurrency"] = new JsonObject { ["writerPool"] = at.WriterPool, ["atOnce"] = at.AtOnce, ["effective"] = at.Effective, ["writersNow"] = Mode(run)["writersNow"]!.GetValue<int>(), ["reserve"] = Mode(run)["reserve"]!.GetValue<int>() },
+            ["budget"] = RunBudget.Json(run),
             // The mode the run was started in, how many writers may work now under it, and why: said again each time it changes.
             ["mode"] = Mode(run), ["launches"] = Launches(run),
             ["taskMinutes"] = run.Limits.TaskMinutes,
@@ -612,7 +624,8 @@ internal static partial class EngineeringBoard
         var details = new StringBuilder((held != null ? "**This run is held**\n\n" + Clip(held, 1500) + "\n\n" : "") + "**The goal**\n\n" + Clip(run.Goal, 3000));
         details.Append("\n\n**Who takes part**\n\n" + string.Join("\n", run.Roles.Select(r => $"- {r.Title} ({r.Command}){(r.Max > 1 ? $", up to {r.Max} at once" : "")}: {(r.Reviews ? "reviews, changes no files" : "writes, in a worktree of its own")}")));
         var at = Concurrency(run);
-        details.Append($"\n\n**How many work at once**\n\n- Writer pool: {at.WriterPool}.\n- At once in this run: {at.AtOnce} session{(at.AtOnce == 1 ? "" : "s")} with a task, so {at.Effective} writer{(at.Effective == 1 ? "" : "s")} at once.\n- {Mode(run)["reason"]}\n- A task may take {run.Limits.TaskMinutes} minutes.");
+        details.Append($"\n\n**How many work at once**\n\n- Writer pool: {at.WriterPool}.\n- At once in this run: {at.AtOnce} session{(at.AtOnce == 1 ? "" : "s")} with a task, so {at.Effective} writer{(at.Effective == 1 ? "" : "s")} at once.\n- {Mode(run)["reason"]}{(Mode(run)["reserve"]!.GetValue<int>() is > 0 and var reserve ? $"\n- Held back for the reviews: {reserve} of the sessions this profile's runs share." : "")}\n- A task may take {run.Limits.TaskMinutes} minutes.");
+        if (RunBudget.Text(run) is { } budget) details.Append("\n\n**Budget**\n\n" + Clip(budget, 3000));
         if (Launches(run) is { Count: > 0 } launches) details.Append("\n\n**What each session was started with**\n\n" + string.Join("\n", launches.Select(l => "- " + Clip(l!["text"]!.GetValue<string>(), 1200))));
         if (run.Constraints.Count > 0) details.Append("\n\n**Constraints**\n\n" + string.Join("\n", run.Constraints.Select(c => "- " + Clip(c, MaxConstraint + 1))));
         details.Append("\n\n**The checks LlamaTree runs**\n\n" + (run.Checks.Sum(c => c.Steps.Count) == 0 ? "None." : string.Join("\n", run.Checks.SelectMany(c => c.Steps).Select(s => $"- `{Line(s)}`: {Judged(s)}")))
@@ -1052,6 +1065,9 @@ internal static partial class EngineeringBoard
         // Off unless asked for: nothing from an author or the lead to a reviewer until the reviews are in.
         // How many goes LlamaTree may make to look for the tasks a failure comes from; 0 turns that off.
         limits.DiagnosticGoes = Number(msg, "diagnosticGoes", "Goes to look for where a failure comes from", 8, 0, 64);
+        // A budget, where one is chosen: tokens as the ledger counts them, minutes by the clock. Left out or empty: none.
+        limits.TokenBudget = Budget(msg, "tokenBudget", "The token budget", RunBudget.MinTokens, RunBudget.MaxTokens);
+        limits.BudgetMinutes = (int?)Budget(msg, "budgetMinutes", "The time budget in minutes", RunBudget.MinMinutes, RunBudget.MaxMinutes);
         limits.IndependentReview = msg.ValueKind == JsonValueKind.Object && msg.TryGetProperty("independentReview", out var apart) && apart.ValueKind == JsonValueKind.True;
         // Said before anything starts, and nothing is cut to fit: a constraint the person wrote and the run dropped would bind nobody.
         var constraints = Text(msg, "constraints").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
