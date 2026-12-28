@@ -260,6 +260,35 @@ public class EngineeringProvenanceTests
         Assert.Contains(EngineeringBoard.EarlierNote, ResultDecision.Of(kept).Notes);
     }
 
+    [Fact]
+    public void Each_set_of_checks_needs_its_own_pass_by_the_rules_as_they_are_and_one_sets_pass_doesnt_spare_another_the_run_again()
+    {
+        // Two sets of checks, both passed on the candidate in the same go, a review still to come: the run isn't over.
+        (EngineeringScheduler S, EngineeringRun Run, EngineeringTask Checks) Kept(int more)
+        {
+            var (s, run, go) = AtChecks(two: true);
+            Ok(s.Apply(run, new RecordChecks(go.AttemptId, [.. run.Checks.Select(p => Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate", "e-" + p.Id, p.Id))]), T0));
+            // As a run kept it whose second set was last read by earlier rules (the first was run again since, the second wasn't).
+            run.Evidence.Single(e => e.ProfileId == "more").PolicyVersion = more;
+            return (s, run, Kind(run, TaskKind.Verification));
+        }
+
+        var (s, run, checks) = Kept(CheckPolicy.Version - 1);
+        Assert.Equal((WorkStatus.Accepted, false, true), (checks.Status, EngineeringBoard.Earlier(run, run.Evidence[0]), EngineeringBoard.Earlier(run, run.Evidence[1])));
+        Assert.Equal(CheckFact.EarlierRules, ResultDecision.Of(run).Checks);
+        // The first set's pass by the rules as they are says nothing of the second: the checks are to be run again.
+        Assert.True(EngineeringScheduler.OnEarlierRules(run, checks));
+        Ok(s.Apply(run, new Recheck(checks.Id), T0));
+        Assert.NotEqual(WorkStatus.Accepted, checks.Status);
+        Assert.Contains(run.Operations, o => o.State == EngineeringOperation.PendingState && o.Kind == EngineeringOperation.Verify && o.AttemptId == checks.CurrentAttemptId && o.InputCommit == "candidate");
+
+        // The control: both by the rules as they are, and nothing is run again.
+        var (s2, run2, checks2) = Kept(CheckPolicy.Version);
+        Assert.False(EngineeringScheduler.OnEarlierRules(run2, checks2));
+        Assert.Equal("not_earlier", s2.Apply(run2, new Recheck(checks2.Id), T0).Code);
+        Assert.Equal(CheckFact.Passed, ResultDecision.Of(run2).Checks);
+    }
+
     // ---------------------------------------------------------------- what would land
 
     /// <summary>The run over, checked and reviewed clean, with a check against the branch begun as "l1".</summary>

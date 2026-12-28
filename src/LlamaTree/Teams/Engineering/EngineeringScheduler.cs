@@ -1237,12 +1237,16 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         return new EngineeringResult { TaskId = t.Id };
     }
 
-    /// <summary>Whether <paramref name="t"/> is the checks of a run, accepted on a pass an earlier LlamaTree gave (see <see cref="Recheck"/>).</summary>
+    /// <summary>
+    /// Whether <paramref name="t"/> is the checks of a run, accepted on a pass an earlier LlamaTree gave (see <see cref="Recheck"/>).
+    /// Set of checks by set: a pass of one by the rules as they are says nothing of another, so each needs its own, and
+    /// one that has only a pass by earlier rules has the checks run again.
+    /// </summary>
     public static bool OnEarlierRules(EngineeringRun run, EngineeringTask t) =>
         t is { Kind: TaskKind.Verification, Status: WorkStatus.Accepted, Exception: null }
         // By the evidence of its current go; evidence from before goes were noted on it counts for the candidate it names.
-        && run.Evidence.Any(e => EngineeringBoard.Earlier(run, e) && (e.AttemptId == t.CurrentAttemptId || (e.AttemptId == null && run.Attempt(t.CurrentAttemptId)?.InputCommits.Contains(e.CandidateCommit) == true)))
-        && !run.Evidence.Any(e => e.AttemptId == t.CurrentAttemptId && e.Outcome == CheckOutcome.Passed && e.Steps != null && e.PolicyVersion >= CheckPolicy.Version);
+        && run.Evidence.Any(e => EngineeringBoard.Earlier(run, e) && (e.AttemptId == t.CurrentAttemptId || (e.AttemptId == null && run.Attempt(t.CurrentAttemptId)?.InputCommits.Contains(e.CandidateCommit) == true))
+            && !run.Evidence.Any(o => o.AttemptId == t.CurrentAttemptId && o.ProfileId == e.ProfileId && o.Outcome == CheckOutcome.Passed && !EngineeringBoard.Earlier(run, o)));
 
     private static EngineeringResult Rechecked(EngineeringRun run, string taskId, DateTime now)
     {
