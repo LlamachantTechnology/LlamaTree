@@ -30,9 +30,30 @@ internal sealed class LaunchRecord
     public string? Asked { get; set; }
     /// <summary>What the launch gave, in words: how the session is kept from changing files. Null: nothing keeps it.</summary>
     public string? Given { get; set; }
-    /// <summary>Whether what the role required wasn't had: no AI of the run could give it, or the session wasn't started with what was asked.</summary>
+    /// <summary>
+    /// Whether what the role required wasn't had: no AI of the run could give it, the session wasn't started with what
+    /// was asked, or it isn't known to have been (not seen yet, or what it was started with couldn't be read). What
+    /// isn't known to have been given is not given.
+    /// </summary>
     public bool Missing { get; set; }
     public string? MissingWhy { get; set; }
+    /// <summary>What the launch gives when the session is seen to have been started with <see cref="Asked"/>, in words: <see cref="Given"/> once it is, and not before. Null: nothing was asked, or a run kept before this was noted.</summary>
+    public string? Offers { get; set; }
+    /// <summary>
+    /// Whether the session was seen, after it was started, to have been started with <see cref="Asked"/>: false from
+    /// the moment something is asked until it is seen, and for good when it is seen otherwise or can't be read. Null:
+    /// nothing was asked, or a run kept before this was noted, whose launch counts as it did.
+    /// </summary>
+    public bool? Confirmed { get; set; }
+    /// <summary>The command the session was seen to have been started with. Null: not seen (yet, or it couldn't be read).</summary>
+    public string? Ran { get; set; }
+    /// <summary>Whether the brief the session was sent said it was started so that it can't change files: sent before the launch could be seen, so said whether or not it turned out true.</summary>
+    public bool ToldGuarded { get; set; }
+
+    /// <summary>Why a guard that was asked for isn't counted before the launch has been seen.</summary>
+    public static string NotSeenYet(string provider, string asked) => $"{provider} was to be started with `{asked}`, and LlamaTree hasn't yet seen what its session was started with: until it has, the guard isn't counted as given.";
+    /// <summary>Why it isn't counted when what the session was started with couldn't be read.</summary>
+    public static string NotRead(string provider, string asked) => $"{provider} was to be started with `{asked}`, and the command its session was started with couldn't be read afterwards, so LlamaTree doesn't know that it was: what isn't known to have been given isn't counted as given.";
     /// <summary>For a go given to another AI than its role's own: the role's own, the one used, and why.</summary>
     public string? FallbackFrom { get; set; }
     public string? FallbackTo { get; set; }
@@ -43,14 +64,16 @@ internal sealed class LaunchRecord
 
     /// <summary>That the required guard is missing, in a sentence; null when it isn't.</summary>
     public string? MissingText => !Missing ? null : Required == RoleNeed.ReadOnly
-        ? $"The guard its role requires is missing: {MissingWhy} It was told to change no files, and nothing in how it was started keeps it from doing so."
+        ? $"The guard its role requires is missing: {MissingWhy} It was told to change no files, and nothing {(Confirmed == false && Ran == null ? "LlamaTree has seen " : "")}in how it was started keeps it from doing so."
+            // What it was sent said more than that, before the launch could be seen: said here, since it can't be unsaid there.
+            + (ToldGuarded ? Ran != null ? " The brief it was sent said its session was started so that it can't change files: that was not true for this go." : " The brief it was sent said its session was started so that it can't change files: LlamaTree hasn't seen that to be true for this go." : "")
         : $"What its role requires is missing: {MissingWhy}";
 
     /// <summary>As the window, the lead's tool and the record all carry it.</summary>
     public JsonObject ToJson() => new()
     {
         ["required"] = Required, ["requiredText"] = RoleNeed.Words(Required), ["provider"] = Provider, ["command"] = Command, ["asked"] = Asked, ["given"] = Given,
-        ["missing"] = Missing, ["missingWhy"] = MissingWhy, ["missingText"] = MissingText,
+        ["missing"] = Missing, ["missingWhy"] = MissingWhy, ["missingText"] = MissingText, ["confirmed"] = Confirmed, ["startedAs"] = Ran, ["briefSaidGuarded"] = ToldGuarded,
         ["fallback"] = FallbackTo == null ? null : new JsonObject { ["from"] = FallbackFrom, ["to"] = FallbackTo, ["why"] = FallbackWhy, ["text"] = FallbackText },
     };
 }
@@ -123,4 +146,19 @@ internal static class ProviderChoice
     /// </summary>
     public static bool Unguarded(EngineeringRun run, EngineeringTask t) =>
         t is { Kind: TaskKind.Review, Status: WorkStatus.Accepted, Exception: null } && run.Attempt(t.CurrentAttemptId) is { Verdict: EngineeringScheduler.Clean, Launch: { Missing: true, Required: RoleNeed.ReadOnly } };
+
+    /// <summary>
+    /// The record of a launch as it is kept before the session is started (<paramref name="picked"/>, from
+    /// <see cref="Pick"/>): where something was asked of the command to hold the session to reading, the guard is not
+    /// credited yet. It is kept as missing, with why, until the session is seen to have been started with what was
+    /// asked (<see cref="StartedWithout"/> tells the run what was seen). The brief is sent before that, and says the
+    /// session can't change files: that it said so is kept too.
+    /// </summary>
+    public static LaunchRecord BeforeLaunch(LaunchRecord picked)
+    {
+        if (picked.Asked is not { } asked) return picked;
+        (picked.Offers, picked.Given, picked.Confirmed, picked.Missing, picked.ToldGuarded) = (picked.Given, null, false, true, picked.Given != null);
+        picked.MissingWhy = LaunchRecord.NotSeenYet(picked.Provider, asked);
+        return picked;
+    }
 }

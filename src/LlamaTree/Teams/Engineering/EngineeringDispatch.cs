@@ -886,6 +886,10 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         if (told) trouble!(null);
     }
 
+    /// <summary>How often the command a session was started with is read before it is taken as not known, and how long between.</summary>
+    private const int Looks = 3;
+    internal TimeSpan LookAgainAfter { get; set; } = TimeSpan.FromSeconds(1);
+
     private async Task LaunchAsync(EngineeringRun run, EngineeringOperation op, EngineeringTask task, EngineeringAttempt attempt)
     {
         Task GiveUp(string why) => FinishAsync(op, new Fail(attempt.AttemptId, why));
@@ -917,7 +921,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             await GiveUp($"None of the AIs chosen for this run can be started here now ({string.Join(", ", run.Roles.Select(r => r.Command).Distinct())}), so there is nobody to give it to.");
             return;
         }
+        // What the brief says of the guard is what was asked for; what the run keeps is that it isn't had until the launch has been seen.
         var (command, guard) = (pick.Launch, pick.Record.Given);
+        var launch = ProviderChoice.BeforeLaunch(pick.Record);
         string folder;
         // One at a time in a repository: Git reads the other worktrees' entries while it adds one, and an entry
         // another "git worktree add" has only half written makes it give up ("failed to read .../commondir").
@@ -926,7 +932,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         try { folder = await workspaces.ProvisionAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, start); }
         catch (InvalidOperationException ex) { await GiveUp("Its worktree couldn't be made: " + ex.Message); return; }
         finally { turn.Release(); }
-        if (!(await Send(new Provisioned(attempt.AttemptId, folder, start, guard, pick.Record))).Ok)
+        if (!(await Send(new Provisioned(attempt.AttemptId, folder, start, launch.Asked != null ? null : guard, launch))).Ok)
         {
             await Send(new OperationDone(op.OperationId));   // stopped or taken back meanwhile: the folder stays, nothing starts in it
             return;
@@ -940,9 +946,16 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                     var bound = await Send(new OperationDone(op.OperationId, session));
                     if (!bound.Ok) throw new ControlException(bound.Message ?? "The run no longer wants this session.");
                 });
-            // What the launch actually gave: where the command the session was started with is known and doesn't carry what was asked, the guard isn't had.
-            if (pick.Record.Asked is { } asked && sessions.CommandOf(started) is { } ran && !ran.Contains(asked, StringComparison.Ordinal))
+            // What the launch actually gave: the guard is had only when the command the session was started with is
+            // read and carries what was asked. Read again a few times when it can't be (the window is busy); still not
+            // read, it isn't known to have been given, and that is not given.
+            if (launch.Asked != null)
+            {
+                string? ran = null;
+                for (var look = 0; look < Looks && (ran = sessions.CommandOf(started)) == null; look++)
+                    if (look + 1 < Looks) await Task.Delay(LookAgainAfter);
                 await Send(new StartedWithout(attempt.AttemptId, ran));
+            }
         }
         catch (ControlException ex)
         {

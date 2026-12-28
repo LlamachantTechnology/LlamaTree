@@ -49,7 +49,7 @@ internal static class EngineeringRecord
             ["observations"] = Observations, ["shared"] = false,
             // A demonstration's record says it is one: scripted sessions, in a repository made for it. Null for every other run.
             ["demo"] = run.Demo,
-            ["run"] = run.RunId, ["goal"] = run.Goal, ["status"] = status,
+            ["run"] = run.RunId, ["goal"] = run.Goal, ["status"] = RunStatus.Shown(status, decision.Label),
             // The run's state says when it was over; what its result was shown to be is the decision, and only that says verified.
             ["verified"] = decision.Label == ResultLabel.Verified,
             ["decision"] = decision.ToJson(),

@@ -341,7 +341,9 @@ public class EngineeringToolTests : IAsyncLifetime
         var (kept, version) = (Run, Run.Version);
 
         var over = await OkAsync("lead", "engineering_status");
-        Assert.Equal(("lead", started.RunId, true, RunStatus.Verified), (over["you"]!.GetValue<string>(), over["runId"]!.GetValue<string>(), over["readOnly"]!.GetValue<bool>(), over["status"]!.GetValue<string>()));
+        // The run is over with a result, and its result isn't called verified (below): the state the lead is shown says so, and never "verified".
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(Run));
+        Assert.Equal(("lead", started.RunId, true, RunStatus.NotVerified), (over["you"]!.GetValue<string>(), over["runId"]!.GetValue<string>(), over["readOnly"]!.GetValue<bool>(), over["status"]!.GetValue<string>()));
         // What it came to is the run's one decision: these checks are no commands at all, so it is not "verified", and the review that was made is clean.
         Assert.Equal(ResultDecision.Of(Run).ToJson().ToJsonString(), over["decision"]!.ToJsonString());
         Assert.Equal((ResultLabel.ChecksPassed, CheckFact.None, ReviewFact.Clean, "candidate"),

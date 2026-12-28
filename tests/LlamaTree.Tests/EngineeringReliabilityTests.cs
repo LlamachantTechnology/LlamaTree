@@ -306,7 +306,13 @@ public class EngineeringReliabilityTests
 
             // The run's state, and what its result is called: the one decision, carried whole.
             var actual = EngineeringScheduler.Status(run);
-            Same("state", status, ("the run", actual), ("the page", S(page["status"])), ("the lead's tool", S(view["status"])), ("the record", S(record["status"])));
+            Same("state", status, ("the run", actual));
+            // As it is shown, in every place alike: "verified" only for a result that is called verified, and otherwise that the run finished and its result is not.
+            var shownAs = actual == RunStatus.Verified && decision.Label != ResultLabel.Verified ? RunStatus.NotVerified : actual;
+            Same("state as shown", shownAs, ("the page", S(page["status"])), ("the lead's tool", S(view["status"])), ("the record", S(record["status"])));
+            if (decision.Label != ResultLabel.Verified)
+                foreach (var (where, said) in new[] { ("the page", S(page["status"])), ("the lead's tool", S(view["status"])), ("the record", S(record["status"])), ("where the run is said to stand", S(page["place"])) })
+                    if (said == "verified") wrong.Add($"state as shown: {where} says verified of a result called {decision.Label}");
             Same("decision", decision.ToJson().ToJsonString(), ("the page", page["decision"]?.ToJsonString()), ("the lead's tool", view["decision"]?.ToJsonString()), ("the record", record["decision"]?.ToJsonString()));
             Same("version", run.Version.ToString(), ("the page", page["version"]?.ToJsonString()), ("the lead's tool", view["version"]?.ToJsonString()));
             Same("verified", decision.Label == ResultLabel.Verified ? "true" : "false", ("the record", record["verified"]?.ToJsonString()));
@@ -502,7 +508,7 @@ public class EngineeringReliabilityTests
                 var expected = judged.State == CombinedReviewState.Valid ? l.MovedOn != null ? CombinedReviewState.Invalidated : counts ? CombinedReviewState.Valid : EngineeringCombined.Unconfirmed
                     : judged.State == CombinedReviewState.Pending ? judged.State : l.MovedTo == null && open ? CombinedReviewState.Pending : l.MovedTo != null ? CombinedReviewState.Invalidated : judged.State;
                 Same($"the review of what {l.Id} combined", expected, ("the run", l.Combined));
-                var clean = counts && run.Attempt(judged.Review!.AttemptId)?.Verdict == EngineeringScheduler.Clean;
+                var clean = counts && run.Attempt(judged.Review!.AttemptId) is { Verdict: EngineeringScheduler.Clean } read && read.Launch is not { Missing: true, Required: RoleNeed.ReadOnly };
                 // And only where its own checks, as kept for that very commit and tree, name every test and saw each step's
                 // tests load the build strictly (worked out here from the kept steps, not from what the landing says of itself).
                 var own = run.Evidence.Where(e => e.AttemptId == "landing:" + l.Id && e.CandidateCommit == l.Commit && e.TreeId == l.Tree && e.Outcome == CheckOutcome.Passed).ToList();

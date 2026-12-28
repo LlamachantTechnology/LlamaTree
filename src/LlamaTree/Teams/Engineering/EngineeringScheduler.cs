@@ -101,10 +101,12 @@ internal sealed record RequestFix(string? Note = null, DecisionBinding? Seen = n
 /// <param name="Launch">What the session is started with: what its role required, which AI, what was asked and given, any fallback. Null from a caller that doesn't say.</param>
 internal sealed record Provisioned(string AttemptId, string Worktree, string StartCommit, string? Guard = null, LaunchRecord? Launch = null) : EngineeringCommand;
 /// <summary>
-/// The session of <paramref name="AttemptId"/> was started with <paramref name="Command"/>, which doesn't carry what was
-/// asked of it to keep it from changing files: the guard that was noted for the go isn't one it has.
+/// What was seen of the launch of <paramref name="AttemptId"/>'s session, after it was started: the command it was
+/// started with (<paramref name="Command"/>), or null when that couldn't be read. Only a command that carries what
+/// was asked of it to keep it from changing files gives the go its guard; one that doesn't, and one that couldn't be
+/// read, leave the guard missing, with why. Taken whenever it comes, also after the go has handed in.
 /// </summary>
-internal sealed record StartedWithout(string AttemptId, string Command) : EngineeringCommand;
+internal sealed record StartedWithout(string AttemptId, string? Command) : EngineeringCommand;
 /// <summary>An attempt's session can't be started until LlamaTree's window is open: its time stands still meanwhile, and its task says why.</summary>
 internal sealed record Hold(string AttemptId, string Note) : EngineeringCommand;
 /// <summary>What an attempt was held for is over: its time runs again.</summary>
@@ -1238,16 +1240,25 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     }
 
     /// <summary>
-    /// What was asked of a session to keep it from changing files isn't in the command it was started with
-    /// (<see cref="StartedWithout"/>): the go has no guard after all, and what its role required is kept as missing.
+    /// What was seen of a session's launch (<see cref="StartedWithout"/>). The guard a go's role requires is credited
+    /// here and nowhere else: when the command the session was started with carries what was asked. A command that
+    /// doesn't, and one that couldn't be read, leave it missing, with why. It is a fact about the launch, so it is
+    /// kept whenever it comes: a review handed in before it isn't clean until then, and is as soon as it is.
     /// </summary>
     private static EngineeringResult Unguarded(EngineeringRun run, StartedWithout c)
     {
         if (run.Attempt(c.AttemptId) is not { Launch: { Asked: { } asked } launch } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run, or nothing was asked of its session.");
-        if (t.CurrentAttemptId != a.AttemptId || !AttemptStatus.Active(a.Status)) return No("superseded", "That attempt is over.");
-        if (c.Command.Contains(asked, StringComparison.Ordinal)) return new EngineeringResult { Replayed = true };   // it is there: nothing to note
-        (a.Guard, launch.Given, launch.Missing) = (null, null, true);
-        launch.MissingWhy = $"{launch.Provider} was to be started with `{asked}`, and its session was started as `{c.Command}`, without it.";
+        var carries = c.Command?.Contains(asked, StringComparison.Ordinal) == true;
+        // A launch kept before this was noted was credited when it was made: only a command seen without what was asked takes that back.
+        if (launch.Confirmed == null && (carries || c.Command == null)) return new EngineeringResult { Replayed = true };
+        if (launch.Confirmed == true && carries) return new EngineeringResult { Replayed = true };
+        if (carries)
+            (a.Guard, launch.Given, launch.Missing, launch.MissingWhy, launch.Confirmed, launch.Ran) = (launch.Offers, launch.Offers, false, null, true, c.Command);
+        else
+        {
+            (a.Guard, launch.Given, launch.Missing, launch.Confirmed, launch.Ran) = (null, null, true, launch.Confirmed == null ? null : false, c.Command);
+            launch.MissingWhy = c.Command != null ? $"{launch.Provider} was to be started with `{asked}`, and its session was started as `{c.Command}`, without it." : LaunchRecord.NotRead(launch.Provider, asked);
+        }
         t.TaskVersion++;
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }

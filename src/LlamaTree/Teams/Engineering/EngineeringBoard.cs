@@ -436,7 +436,7 @@ internal static partial class EngineeringBoard
         var at = Concurrency(run);
         var page = new JsonObject
         {
-            ["runId"] = run.RunId, ["lead"] = run.LeadSessionId, ["status"] = status, ["place"] = Place(run), ["over"] = RunStatus.Over(status), ["paused"] = run.Phase == RunPhase.Paused,
+            ["runId"] = run.RunId, ["lead"] = run.LeadSessionId, ["status"] = RunStatus.Shown(status, ResultDecision.Of(run).Label), ["place"] = Place(run), ["over"] = RunStatus.Over(status), ["paused"] = run.Phase == RunPhase.Paused,
             ["demo"] = run.Demo, ["needsYou"] = NeedsPerson(run), ["goal"] = run.Goal, ["version"] = run.Version, ["repo"] = run.RepoIdentity, ["base"] = run.BaseCommit, ["startedAt"] = run.StartedAt?.ToString("o"),
             ["roles"] = new JsonArray([.. run.Roles.Select(r => (JsonNode)new JsonObject { ["id"] = r.Id, ["title"] = r.Title, ["command"] = r.Command, ["writes"] = r.Writes, ["reviews"] = r.Reviews, ["max"] = r.Max })]),
             ["checks"] = new JsonArray([.. run.Checks.SelectMany(c => c.Steps).Select(s => (JsonNode)Line(s))]),

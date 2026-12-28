@@ -396,7 +396,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         // what to do next. The lead still sees the board, as it was kept. A worker is shown that the run is held and
         // nothing else: no task to take, no ids or token to hand in with, since none of them would be taken.
         var view = run.LeadSessionId == session ? Seen(run, session, sight)
-            : new JsonObject { ["runId"] = run.RunId, ["version"] = run.Version, ["planRevision"] = run.PlanRevision, ["status"] = EngineeringScheduler.Status(run), ["you"] = "worker" };
+            : new JsonObject { ["runId"] = run.RunId, ["version"] = run.Version, ["planRevision"] = run.PlanRevision, ["status"] = RunStatus.Shown(EngineeringScheduler.Status(run), ResultDecision.Of(run).Label), ["you"] = "worker" };
         view["held"] = held;
         view["next"] = "This run is held: LlamaTree couldn't save it when it opened it again, so no task is given out, nothing handed in is taken and nothing about it can be changed until it can be saved. "
             + (run.LeadSessionId == session ? "Tell the person, who can have it tried again in LlamaTree's window: " : "Leave your folder as it is and wait; the person has been told: ") + held;
@@ -406,7 +406,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
     private static JsonObject Seen(EngineeringRun run, string session, RunSight? sight)
     {
         var status = EngineeringScheduler.Status(run);
-        var view = new JsonObject { ["runId"] = run.RunId, ["version"] = run.Version, ["planRevision"] = run.PlanRevision, ["status"] = status };
+        var view = new JsonObject { ["runId"] = run.RunId, ["version"] = run.Version, ["planRevision"] = run.PlanRevision, ["status"] = RunStatus.Shown(status, ResultDecision.Of(run).Label) };
         // A demonstration's run says so to everyone in it, before anything else it says.
         if (run.Demo != null) view["demo"] = run.Demo;
         if (run.LeadSessionId == session)

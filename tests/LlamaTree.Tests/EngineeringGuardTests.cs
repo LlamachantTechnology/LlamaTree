@@ -331,6 +331,109 @@ public class EngineeringGuardTests
         Assert.NotNull(ok.Attempt(ok.Kind(TaskKind.Review)).Guard);
     }
 
+    // ---------------------------------------------------------------- the guard is credited when the launch is seen, and not before (review 2)
+
+    [Theory]
+    [InlineData("never")]     // what the session was started with can't be read, however often it is looked at
+    [InlineData("second")]    // not the first time, and then it is
+    [InlineData("at once")]
+    public async Task A_reviewers_guard_is_counted_only_once_its_session_is_seen_started_with_what_was_asked_and_a_launch_that_cant_be_read_gives_none(string seen)
+    {
+        await using var b = await StartAsync("codex", "claude");
+        var looks = 0;
+        b.Sessions.Ran = command => !command.StartsWith("claude", StringComparison.Ordinal) ? command : seen == "never" ? null : seen == "second" && Interlocked.Increment(ref looks) == 1 ? null : command;
+        b.Dispatch.LookAgainAfter = TimeSpan.FromMilliseconds(1);
+        await ToReviewAsync(b);
+        var (command, brief) = Reviewer(b);
+        Assert.Equal("claude --disallowedTools Edit,Write,NotebookEdit", command);
+        Assert.Contains("started so that it can't change files", brief);   // sent before anything could be seen of the launch
+        var a = b.Attempt(b.Kind(TaskKind.Review));
+        var words = LlamaTree.Sessions.Agents.For("claude")!.ReadOnlyWords;
+        Assert.Equal(("--disallowedTools Edit,Write,NotebookEdit", words, true), (a.Launch!.Asked, a.Launch.Offers, a.Launch.ToldGuarded));
+
+        if (seen == "never")
+        {
+            // Not known is not given: no guard, kept as missing with why, and that the brief said otherwise.
+            Assert.Equal((null, null, true, false, null), (a.Guard, a.Launch.Given, a.Launch.Missing, a.Launch.Confirmed, a.Launch.Ran));
+            Assert.Contains("couldn't be read afterwards", a.Launch.MissingWhy);
+            Assert.Contains("The brief it was sent said its session was started so that it can't change files: LlamaTree hasn't seen that to be true for this go.", a.Launch.MissingText);
+            var under = await b.AgreeAsync("a review whose launch couldn't be read, under way", RunStatus.Verifying);
+            Assert.All(under.All, t => Assert.Contains("The guard its role requires is missing", t));
+            Assert.All(under.All, t => Assert.Contains("The brief it was sent said its session was started so that it can", t));
+            await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+            await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+            // Its tasks are all done, so the run is over; its result isn't called verified, and its state isn't shown as "verified" anywhere.
+            var done = await b.AgreeAsync("a review whose launch couldn't be read, clean", RunStatus.Verified);
+            Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (done.Decision.Label, done.Decision.Reviews));
+            Assert.Equal((RunStatus.NotVerified, RunStatus.NotVerified, RunStatus.NotVerified, false), (done.Page["status"]!.GetValue<string>(), done.View["status"]!.GetValue<string>(), done.Record["status"]!.GetValue<string>(), done.Record["verified"]!.GetValue<bool>()));
+            Assert.Equal("checks passed, not verified", done.Page["place"]!.GetValue<string>());
+            Assert.All(done.All, t => Assert.DoesNotContain("\"status\":\"verified\"", t));
+            return;
+        }
+        Assert.Equal((words, words, false, true, command, null), (a.Guard, a.Launch.Given, a.Launch.Missing, a.Launch.Confirmed, a.Launch.Ran, a.Launch.MissingText));
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var counted = await b.AgreeAsync("a review whose launch was seen to give the guard, clean", RunStatus.Verified);
+        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean, RunStatus.Verified), (counted.Decision.Label, counted.Decision.Reviews, counted.Page["status"]!.GetValue<string>()));
+        Assert.Equal((RunStatus.Verified, RunStatus.Verified, true), (counted.View["status"]!.GetValue<string>(), counted.Record["status"]!.GetValue<string>(), counted.Record["verified"]!.GetValue<bool>()));
+        Assert.All(counted.All, t => Assert.DoesNotContain("The brief it was sent said", t));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_review_handed_in_before_its_launch_was_seen_isnt_clean_until_the_launch_is_seen_to_have_given_the_guard_and_never_when_it_didnt(bool gave)
+    {
+        await using var b = await StartAsync("codex", "claude");
+        using var look = new ManualResetEventSlim();
+        // The window is slow to say what the reviewer's session was started with: the answer is held until the review is in.
+        b.Sessions.Ran = command =>
+        {
+            if (!command.StartsWith("claude", StringComparison.Ordinal)) return command;
+            look.Wait(TimeSpan.FromSeconds(50));
+            return gave ? command : "claude";
+        };
+        await b.OkAsync("lead", "engineering_plan", new
+        {
+            requestId = "plan-1", expectedPlanRevision = 0,
+            tasks = new[] { new { key = "a", title = "Change a", allowedRoleIds = new[] { "writer" }, dependsOn = Array.Empty<string>(), writeScopes = new[] { "lib.py", "a.flag" }, acceptance = new[] { "a is done" } } },
+        });
+        await b.UntilAsync(() => b.Run.Tasks.SingleOrDefault(t => t.Key == "a") is { Status: WorkStatus.Running } t && b.Attempt(t) is { Worktree: not null, SessionId: not null } && b.Dispatch.Idle, "the writer's session");
+        File.WriteAllText(Path.Combine(b.Attempt("a").Worktree!, "a.flag"), "2\n");
+        await b.HandInAsync(b.Task("a"), "hand-a");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running }, "the checks to pass and the reviewer to start");
+        var a = b.Attempt(b.Kind(TaskKind.Review));
+        Assert.Equal((null, true, false), (a.Guard, a.Launch!.Missing, a.Launch.Confirmed));
+        Assert.Contains("hasn't yet seen what its session was started with", a.Launch.MissingWhy);
+
+        // The review comes in first, and finds nothing.
+        await b.OkAsync(a.SessionId!, "engineering_submit", new { requestId = "review-1", taskId = a.TaskId, attemptId = a.AttemptId, handoffId = a.HandoffId, summary = "Read all of it.", verdict = EngineeringScheduler.Clean });
+        await b.UntilAsync(() => b.Kind(TaskKind.Review).Status == WorkStatus.Accepted && RunStatus.Over(EngineeringScheduler.Status(b.Run)), "the review to be recorded");
+        var before = ResultDecision.Of(b.Run);
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (before.Label, before.Reviews));
+        Assert.Equal(RunStatus.NotVerified, b.Runs.PageOf(b.Run)["status"]!.GetValue<string>());
+
+        // Then the launch is seen.
+        look.Set();
+        await b.UntilAsync(() => b.Attempt(b.Kind(TaskKind.Review)).Launch!.Ran != null && b.Dispatch.Idle, "the launch to be seen");
+        a = b.Attempt(b.Kind(TaskKind.Review));
+        if (gave)
+        {
+            Assert.Equal((a.Launch!.Offers, false, true), (a.Guard, a.Launch.Missing, a.Launch.Confirmed));
+            var done = await b.AgreeAsync("the launch seen to have given the guard, after the review", RunStatus.Verified);
+            Assert.Equal((ResultLabel.Verified, ReviewFact.Clean, RunStatus.Verified), (done.Decision.Label, done.Decision.Reviews, done.Page["status"]!.GetValue<string>()));
+        }
+        else
+        {
+            Assert.Equal((null, true, false, "claude"), (a.Guard, a.Launch!.Missing, a.Launch.Confirmed, a.Launch.Ran));
+            Assert.Contains("its session was started as `claude`, without it", a.Launch.MissingWhy);
+            Assert.Contains("The brief it was sent said its session was started so that it can't change files: that was not true for this go.", a.Launch.MissingText);
+            var done = await b.AgreeAsync("the launch seen not to have given the guard, after the review", RunStatus.Verified);
+            Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing, RunStatus.NotVerified), (done.Decision.Label, done.Decision.Reviews, done.Page["status"]!.GetValue<string>()));
+            Assert.All(done.All, t => Assert.Contains("that was not true for this go", t));
+        }
+    }
+
     [Fact]
     public void A_review_kept_before_launches_were_noted_counts_as_it_did_and_a_finding_is_a_finding_whatever_the_guard()
     {

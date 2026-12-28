@@ -381,6 +381,43 @@ public class EngineeringCombinedReviewTests
         }
     }
 
+    // ---------------------------------------------------------------- a review of what would land, made without its required guard (review 2)
+
+    [Theory]
+    [InlineData("claude")]   // its session is seen to have been started without what was asked
+    [InlineData(null)]       // what it was started with can't be read
+    public async Task A_review_of_what_would_land_that_found_nothing_without_its_required_guard_is_its_own_state_and_never_makes_it_verified(string? startedAs)
+    {
+        var (b, _) = await OverAsync();
+        await using var __ = b;
+        b.Repo.Commit(("moved.txt", "1\n"));
+        var landed = await LandedAsync(b);
+        // The run's own review had its guard, and its result is verified. The session started for this review doesn't get what was asked for it.
+        b.Sessions.Ran = _ => startedAs;
+        b.Dispatch.LookAgainAfter = TimeSpan.FromMilliseconds(1);
+        await b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root);
+        var (task, reviewing) = await ReviewingAsync(b, landed);
+        Assert.Equal((null, true, RoleNeed.ReadOnly, false, true), (reviewing.Guard, reviewing.Launch!.Missing, reviewing.Launch.Required, reviewing.Launch.Confirmed, reviewing.Launch.ToldGuarded));
+        Assert.Contains("started so that it can't change files", b.Sessions.Started.Single(s => s.Id == reviewing.SessionId).Brief);
+
+        await b.OkAsync(reviewing.SessionId!, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Nothing to fix."));
+        await b.UntilAsync(() => b.Run.TaskOf(task.Id)!.Status == WorkStatus.Accepted && b.Run.Landings[^1].Combined == CombinedReviewState.Valid && b.Dispatch.Idle, "the review of the combined result to be recorded and the branch read");
+        var take = EngineeringBoard.Take(landed.Commit!);
+        var shown = await b.AgreeAsync("what would land, read without the required guard", RunStatus.Verified, landing: take);
+        var now = b.Run.Landings[^1];
+        // In, of exactly this commit for the branch as it is, and found nothing: and not a clean review, so not verified.
+        Assert.Equal((CombinedReviewState.Valid, EngineeringScheduler.Clean, ReviewFact.GuardMissing, false, null), (now.Combined, now.CombinedVerdict, now.Reviews, now.Reviewed, now.Label));
+        Assert.Equal(ResultLabel.Verified, shown.Decision.Label);   // the run's own result is what it was
+        foreach (var where in new[] { shown.Page["take"]!["landing"]!, shown.View["landing"]!, shown.Record["landings"]!.AsArray().Single(l => l!["current"]!.GetValue<bool>())! })
+            Assert.Equal((null, CombinedReviewState.Valid, ReviewFact.GuardMissing), (where["label"]?.GetValue<string>(), where["combinedReview"]!.GetValue<string>(), where["reviews"]!.GetValue<string>()));
+        Assert.All(shown.All, t => Assert.Contains("required guard missing, so it isn", t));
+        Assert.All(shown.All, t => Assert.DoesNotContain("a fresh session read the combined result itself, for your branch as it was checked, and found nothing to fix", t));
+        Assert.All(shown.All, t => Assert.DoesNotContain("the reviewer found something", t));
+        // What its session was started with is said in every place, with what its brief had told it.
+        Assert.All(shown.All, t => Assert.Contains(startedAs == null ? "LlamaTree hasn" : "that was not true for this go", t));
+        Assert.All(shown.All, t => Assert.Contains(take, t));   // still the person's to take, as checked
+    }
+
     // ---------------------------------------------------------------- whoever reviews what would land is a reviewer, though the run is over (review 2)
 
     [Theory]

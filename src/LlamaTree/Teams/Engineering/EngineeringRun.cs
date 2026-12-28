@@ -29,8 +29,23 @@ internal static class RunStatus
     /// <summary>As verified, but for something the person accepted as it is (a failed check, a finding), kept with their reason.</summary>
     public const string AcceptedWithException = "acceptedWithException";
 
+    /// <summary>
+    /// Only ever shown, never what a run's rules go by: the run is over with a result, as <see cref="Verified"/> says
+    /// of its tasks, and the result is not called verified (no review was requested; a review found nothing without
+    /// the guard its role requires; what the checks rest on is less than verified needs). What the result is called
+    /// is the decision's to say (<see cref="ResultDecision"/>); this keeps the run's state from saying more than that.
+    /// </summary>
+    public const string NotVerified = "finishedNotVerified";
+
     /// <summary>The run is over, one way or another, and has no more claim on its sessions.</summary>
     public static bool Over(string status) => status is Verified or AcceptedWithException or Cancelled;
+
+    /// <summary>
+    /// The run's state as every place shows it (the window, the lead's tool, the record): <paramref name="status"/>,
+    /// but for a run that is over with a result that isn't called verified (<paramref name="label"/>, a
+    /// <see cref="ResultLabel"/>), which is shown as <see cref="NotVerified"/> and never as "verified".
+    /// </summary>
+    public static string Shown(string status, string label) => status == Verified && label != ResultLabel.Verified ? NotVerified : status;
 }
 
 internal static class TaskKind
