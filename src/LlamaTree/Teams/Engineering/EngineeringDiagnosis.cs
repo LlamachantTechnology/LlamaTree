@@ -104,7 +104,10 @@ internal static class EngineeringIsolation
         var kind = FailureIsolation.KindOf(about) ?? FailureKind.Inconclusive;
         var among = FailureIsolation.TasksOf(run).Count;
         var left = Left(run);
-        var why = run.Limits.DiagnosticGoes <= 0 ? "Looking for the tasks a failure comes from is turned off for this run."
+        // At its budget (noted already, or reached with this very result): the search is new work, and none is begun.
+        var why = RunBudget.Stopped(run) != null || (!RunStatus.Over(EngineeringScheduler.Status(run)) && RunBudget.Reached(run, now) != null)
+            ? "The run is at its budget, so nothing was searched: looking for the tasks a failure comes from is new work, and none is begun until the budget is raised. Whoever mends the result does so without it."
+            : run.Limits.DiagnosticGoes <= 0 ? "Looking for the tasks a failure comes from is turned off for this run."
             : kind != FailureKind.NewRegression ? kind switch
             {
                 FailureKind.ExistingFailure => "The same failure is there on the commit the run started from, so no task of the run made it: nothing was searched.",

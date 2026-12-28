@@ -19,8 +19,10 @@ internal sealed record EngineeringStart(string Goal, IReadOnlyList<EngineeringRo
 /// <param name="teams">The fixed workflows' teams, so a session leading or working in one can't lead a run. Null: none (tests).</param>
 /// <param name="attach">Called for each run as it's opened or started, to carry out what it needs done (<see cref="EngineeringDispatch"/>).</param>
 /// <param name="save">Keeps a run in place of the store, for a test to refuse a save. Null: the store's own.</param>
-internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null, Action<EngineeringCoordinator>? attach = null, Func<string>? newId = null, Func<EngineeringRun, Task>? save = null)
+/// <param name="time">The clock the runs are held to (when one began, what a command is applied at, what a tick looks at). Null: the system's.</param>
+internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null, Action<EngineeringCoordinator>? attach = null, Func<string>? newId = null, Func<EngineeringRun, Task>? save = null, TimeProvider? time = null)
 {
+    private readonly TimeProvider time = time ?? TimeProvider.System;
     private readonly ConcurrentDictionary<string, EngineeringCoordinator> runs = new(StringComparer.Ordinal);
     private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
     private readonly Lock starting = new();
@@ -376,12 +378,14 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     public void KeepTime() => clock ??= new System.Threading.Timer(_ => _ = TickAsync(), null, TickEvery, TickEvery);
 
     /// <summary>
-    /// Tells each run under way whose worker is past its time that it is (see <see cref="Tick"/>). A run with nobody past
-    /// their time is left alone: nothing is saved for it.
+    /// Tells each run under way whose worker is past its time that it is (see <see cref="Tick"/>), and each that has
+    /// reached its budget by the clock or by what is counted with nothing else happening in it: a writer that is
+    /// quietly at work sends no command, and the budget is the run's, not a command's. A run with neither is left
+    /// alone: nothing is saved for it.
     /// </summary>
     public async Task TickAsync(DateTime? now = null)
     {
-        var at = now ?? DateTime.UtcNow;
+        var at = now ?? time.GetUtcNow().UtcDateTime;
         foreach (var c in runs.Values.ToList())
         {
             var run = c.Run;
@@ -395,7 +399,9 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             var late = run.Attempts.Any(a => AttemptStatus.Active(a.Status) && !a.Overdue && a.Deadline is { } due && due <= at);
             // A task left for a free worker to take, which nobody took: given out after all.
             var untaken = !run.AutoAssign && run.Phase == RunPhase.Active && run.Tasks.Any(t => t.Status == WorkStatus.Ready && !TaskKind.ByHost(t.Kind) && !EngineeringScheduler.Claimable(run, t, at));
-            if (!late && !untaken) continue;
+            // At its budget, and not yet told so: the rule that says so is asked here as the scheduler asks it after a change.
+            var spent = run.Phase == RunPhase.Active && run.Tasks.Count > 0 && RunBudget.Stopped(run) == null && !RunStatus.Over(EngineeringScheduler.Status(run)) && RunBudget.Reached(run, at) != null;
+            if (!late && !untaken && !spent) continue;
             try { await c.SendAsync(new Tick()); }
             catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { /* the app is closing */ }
         }
@@ -438,7 +444,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     {
         var id = run.RunId;
         var scheduler = new EngineeringScheduler(elsewhere: _ => (runs.Values.Where(c => c.Run.RunId != id).Sum(c => EngineeringScheduler.AtWork(c.Run)), MaxSessions));
-        var coordinator = new EngineeringCoordinator(run, scheduler, save: save ?? Store.SaveAsync, turn: turn);
+        var coordinator = new EngineeringCoordinator(run, scheduler, time, save: save ?? Store.SaveAsync, turn: turn);
         lastBusy[id] = EngineeringScheduler.AtWork(run);
         coordinator.Committed += r =>
         {
@@ -473,7 +479,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             if (EngineeringFeature.WhyNotLead(lead, teams ?? new TeamStore(null), All) is { } why) throw new ArgumentException(why);
             var run = new EngineeringRun
             {
-                RunId = newId(), LeadSessionId = lead, RepoIdentity = Path.GetFullPath(root), BaseCommit = from.Commit, Goal = start.Goal.Trim(), StartedAt = DateTime.UtcNow,
+                RunId = newId(), LeadSessionId = lead, RepoIdentity = Path.GetFullPath(root), BaseCommit = from.Commit, Goal = start.Goal.Trim(), StartedAt = time.GetUtcNow().UtcDateTime,
                 AutoAssign = !start.WorkersChoose,
                 // Only the demonstration starts a run so (EngineeringDemo); no message from the window or an agent can.
                 Demo = start.Demo ? EngineeringDemo.Notice : null,

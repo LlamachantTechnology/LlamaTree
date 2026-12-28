@@ -183,6 +183,7 @@
     const m = read(minutes, budgetLimits.minutesMin, budgetLimits.minutesMax, 'The time budget in minutes');
     const notes = [];
     if (t.value !== null) notes.push('Tokens are counted from what each agent’s own transcript says it used. A session whose agent doesn’t say is outside the count, which is said beside the budget, and is never counted as nothing.');
+    if (m.value !== null) notes.push('The time budget is by the clock from when the run begins: the time the run waits for you (a question, a decision, a pause) counts as much as the time it works.');
     if (t.value !== null || m.value !== null) notes.push('When the budget is reached no new work is given out; what is in hand is stopped and kept as a commit, and the run waits for you: raise the budget and carry on, accept what there is, or stop. That is neither a failure nor a pass.');
     return { tokens: t.value, minutes: m.value, problems: { tokens: t.problem, minutes: m.problem }, ok: !t.problem && !m.problem, notes };
   }

@@ -92,6 +92,9 @@ internal static class RunBudget
         return null;
     }
 
+    /// <summary>What a time budget counts, said wherever one is shown: all the time since the run began, the time it waits for the person included.</summary>
+    public const string ClockCounts = "The time budget is by the clock from when the run began: the time the run waits for you (a question, a decision, a pause) counts as much as the time it works.";
+
     /// <summary>The budget as the limits have it, in words; null when the run has none.</summary>
     public static string? Words(EngineeringLimits limits) => (limits.TokenBudget, limits.BudgetMinutes) switch
     {
@@ -138,9 +141,15 @@ internal static class RunBudget
         if (run.Limits.TokenBudget == null && run.Limits.BudgetMinutes == null && run.BudgetStops.Count == 0) return null;
         var (total, counted, _) = Counted(run);
         var said = Words(run.Limits) is { } budget ? $"Budget: {budget}." : "Budget: none now.";
+        // Said wherever the budget is: the clock doesn't stop while the run waits for the person.
+        if (run.Limits.BudgetMinutes != null) said += " " + ClockCounts;
         if (run.Limits.TokenBudget != null)
             said += (total is { } used ? $" {N(used)} tokens counted in {counted} session{(counted == 1 ? "" : "s")}." : "") + (Outside(run) is { } outside ? " " + outside : "");
-        if (Stopped(run) is { } stop)
+        // Reached as the run came to its end: the run has its result, which stands, and there is nothing to raise it for.
+        if (Stopped(run) is { } atEnd && RunStatus.Over(EngineeringScheduler.Status(run)) && run.Phase != RunPhase.Cancelled)
+            said += $" Budget reached as the run was coming to its end: {atEnd.Why} What was being handed in then was recorded, and the run's result stands as it is: nothing of it was thrown away for the budget. No new work is given out for this run (a review of what would land is new work) unless you raise the budget."
+                + (atEnd.Recoverable.Any(k => k.Commit != null) ? " Kept from then: " + string.Join("; ", atEnd.Recoverable.Where(k => k.Commit != null).Select(k => $"\"{k.Title}\" as commit {k.Commit} ({k.Ref})")) + "." : "");
+        else if (Stopped(run) is { } stop)
             said += $" BUDGET REACHED: {stop.Why} That is not a failure and not a pass: no new work is given out, and it is yours to raise the budget and carry on, to accept what there is, or to stop the run."
                 + (stop.Recoverable.Count == 0 ? " Nothing was in hand."
                     : " In hand then, and kept: " + string.Join("; ", stop.Recoverable.Select(k => $"\"{k.Title}\"{(k.Commit != null ? $" as commit {k.Commit} ({k.Ref})" : "")}: {k.Note}")));

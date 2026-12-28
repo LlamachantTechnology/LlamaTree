@@ -97,6 +97,10 @@ public class EngineeringReliabilityTests
         public Barrier? Examples;
         /// <summary>Holds a search for where a failure comes from at the moment it is about to be run.</summary>
         public Barrier? Diagnosis;
+        /// <summary>Holds a go that was in hand at the run's budget at the moment it is about to be stopped and kept.</summary>
+        public Barrier? Budget;
+        /// <summary>The clock the runs are held to; null: the system's.</summary>
+        public TimeProvider? Clock;
         /// <summary>Which saves of the run fail, as a full disk fails them; null: none.</summary>
         public Func<EngineeringRun, bool>? Refuse;
         private readonly List<Barrier> barriers = [];
@@ -126,9 +130,9 @@ public class EngineeringReliabilityTests
         /// <summary>A run of another project than this file's own: started as <paramref name="start"/> says, from a commit of <paramref name="project"/>.</summary>
         /// <param name="holdExamples">Whether the kept examples are held at <see cref="Examples"/> before they are first applied.</param>
         /// <param name="maxSessions">How many sessions this profile's runs share, as its file says; null: the file doesn't say, and it is the default.</param>
-        public static async Task<Bench> StartAsync(EngineeringStart start, (string, string)[] project, bool holdExamples = false, int? maxSessions = null)
+        public static async Task<Bench> StartAsync(EngineeringStart start, (string, string)[] project, bool holdExamples = false, int? maxSessions = null, TimeProvider? clock = null)
         {
-            var b = new Bench();
+            var b = new Bench { Clock = clock };
             b.Repo.Commit(project);
             File.WriteAllText(b.Data.File(EngineeringFeature.FileName), maxSessions is { } shared ? $$"""{ "preview": true, "maxSessions": {{shared}} }""" : """{ "preview": true }""");
             if (holdExamples) b.Examples = b.Barrier();
@@ -152,8 +156,9 @@ public class EngineeringReliabilityTests
                 Dispatch.BeforeFrozenKept = (_, _) => Kept?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
                 Dispatch.BeforeExamples = _ => Examples?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
                 Dispatch.BeforeDiagnosis = _ => Diagnosis?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
+                Dispatch.BeforeBudgetKept = _ => Budget?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
                 Dispatch.Attach();
-            }, save: SaveAsync);
+            }, save: SaveAsync, time: Clock);
             Mcp = new PanelMcp(new PanelStore(Data.File("panels-" + Guid.NewGuid().ToString("N")[..8] + ".json")), engineering: Runs);
         }
 

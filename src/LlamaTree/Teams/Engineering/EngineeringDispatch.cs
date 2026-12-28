@@ -809,8 +809,15 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 // The run reached its budget with this in hand. Its session is stopped, so its folder stops changing, and
                 // what the folder holds is kept as a commit under the run's own references before anything else: nothing
                 // is deleted, nothing is recorded as its result, and its task is held until the person raises the budget.
-                if (attempt.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked && attempt.WorkerId != EngineeringScheduler.Host && task.CurrentAttemptId == attempt.AttemptId)
+                // A go LlamaTree closed on before this was done is held already (interrupted when it opened again), with
+                // its folder as it was: what it holds is kept as a commit all the same, since that is what the stop promised.
+                if (attempt.WorkerId != EngineeringScheduler.Host && task.CurrentAttemptId == attempt.AttemptId
+                    && (attempt.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked
+                        || (attempt.Status == AttemptStatus.Interrupted && RunBudget.Stopped(run)?.Recoverable.Any(k => k.AttemptId == attempt.AttemptId && k.Commit == null) == true)))
+                {
+                    if (BeforeBudgetKept is { } hold) await hold(attempt);
                     outcome = await BudgetHoldAsync(run, task, attempt);
+                }
                 break;
             case EngineeringOperation.Reconcile:
                 // Past its time. Its session is stopped, so its folder stops changing, and its task is held for the person:
@@ -831,6 +838,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         if (outcome is HandInAgain again && coordinator.Run.Attempt(again.AttemptId) is { Status: AttemptStatus.Running } back && coordinator.Run.SessionOf(back) is { } there && sessions.Running(there))
             sessions.Prompt(there, $"[LlamaTree engineering run {run.RunId}] Your hand-in of \"{task.Title}\" wasn't taken, and nothing is recorded for it: {again.Why} Check that your folder holds what you mean to hand in, then call engineering_submit again as for a first hand-in (taskId {task.Id}, attemptId {back.AttemptId}, your handoffId, and a summary).");
     }
+
+    /// <summary>For a test: awaited before a go that was in hand at the budget is stopped and kept.</summary>
+    internal Func<EngineeringAttempt, Task>? BeforeBudgetKept { get; set; }
 
     /// <summary>The name a go's work is kept under when the run's budget was reached with it in hand (<see cref="CandidateBuilder.RefOf"/>).</summary>
     internal static string BudgetName(string attemptId) => "budget-" + attemptId;

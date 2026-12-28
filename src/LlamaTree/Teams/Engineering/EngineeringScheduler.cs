@@ -1722,11 +1722,16 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// still be writing, and two at the same files is what the run exists to prevent.
     /// </summary>
     public const string BudgetReached = "budget_reached", BudgetNotReached = "budget_not_reached", BudgetNotRaised = "budget_not_raised", StaleBudget = "stale_budget";
+    /// <summary>Why the budget isn't raised yet: what was in hand when it was reached is still being stopped and kept.</summary>
+    public const string BudgetKeeping = "budget_keeping";
 
     /// <summary>
     /// The run has reached its budget (<see cref="RunBudget.Reached"/>): noted once, with every go a worker has in hand
     /// to be stopped and kept (<see cref="EngineeringOperation.Budget"/>). A go that is being handed in is left to be
     /// recorded: that is work done, not new work. Nothing here fails anything.
+    /// Asked after the command was applied, and never of a run that is over: when the last thing a run needed comes
+    /// in at the very moment its budget is reached, the run has its result and is not stopped. A finished result is
+    /// not thrown away for a budget that was there to stop more work being given out; there is none left to give.
     /// </summary>
     private void Budgeted(EngineeringRun run, DateTime now)
     {
@@ -1748,8 +1753,12 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (run.BudgetStops.LastOrDefault(s => s.Recoverable.Any(k => k.AttemptId == a.AttemptId)) is not { } stop) return No(BudgetNotReached, "That go wasn't in hand when the run reached its budget.");
         var kept = stop.Recoverable.First(k => k.AttemptId == a.AttemptId);
         (kept.Commit, kept.Ref, kept.Folder, kept.Note) = (c.Commit, c.Ref, a.Worktree, c.Note);
-        // Handed in or ended meanwhile: what was kept is noted all the same, and the go is left as it is.
-        if (!(a.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked) || t.CurrentAttemptId != a.AttemptId) return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+        // Held already because LlamaTree closed before this was kept: it is the budget's stop all the same, and its task says so.
+        if (stop.RaisedAt == null && a.Status == AttemptStatus.Interrupted && t.CurrentAttemptId == a.AttemptId && t.Status == WorkStatus.Interrupted)
+            t.Note = a.Error = "The run reached its budget, so this was stopped: not a failure. " + c.Note;
+        // Handed in or ended meanwhile: what was kept is noted all the same, and the go is left as it is. So is one
+        // of a stop that has been raised since: the run goes on, and nothing of it is interrupted for a budget it is within.
+        if (stop.RaisedAt != null || !(a.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked) || t.CurrentAttemptId != a.AttemptId) return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
         return Interrupted(run, new Interrupt(a.AttemptId, "The run reached its budget, so this was stopped: not a failure. " + c.Note));
     }
 
@@ -1762,7 +1771,12 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     {
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
         if (RunBudget.Stopped(run) is not { } stop) return No(BudgetNotReached, "The run isn't stopped at its budget, so there is nothing to raise.");
-        if (c.Seen != null && (c.Seen.RunId != run.RunId || c.Seen.StopId != stop.Id)) return No(StaleBudget, "The budget isn't as it was when you decided: it was raised, or reached again, since. Nothing was changed. Look at it as it is now.");
+        // Bound to the stop that was shown, whoever sends it: one that names no stop was decided on nothing.
+        if (c.Seen == null) return No(StaleBudget, "A decision to raise the budget says which budget stop it was made on. Nothing was changed. Look at the budget as it is now, and decide on that.");
+        if (c.Seen.RunId != run.RunId || c.Seen.StopId != stop.Id) return No(StaleBudget, "The budget isn't as it was when you decided: it was raised, or reached again, since. Nothing was changed. Look at it as it is now.");
+        // What was in hand is stopped and kept before anything goes on: raised sooner, a go could be stopped after the run was told to carry on.
+        if (run.Operations.Any(o => o.Kind == EngineeringOperation.Budget && o.State == EngineeringOperation.PendingState && stop.Recoverable.Any(k => k.AttemptId == o.AttemptId)))
+            return No(BudgetKeeping, "What was in hand when the budget was reached is still being stopped and kept. Nothing was changed: raise the budget once that is done, which takes a moment.");
         if (c.Tokens is < RunBudget.MinTokens or > RunBudget.MaxTokens) return No(BudgetNotRaised, $"A token budget is from {RunBudget.MinTokens} to {RunBudget.MaxTokens} tokens, or none.");
         if (c.Minutes is < RunBudget.MinMinutes or > RunBudget.MaxMinutes) return No(BudgetNotRaised, $"A time budget is from {RunBudget.MinMinutes} to {RunBudget.MaxMinutes} minutes, or none.");
         var (tokens, minutes) = (run.Limits.TokenBudget, run.Limits.BudgetMinutes);

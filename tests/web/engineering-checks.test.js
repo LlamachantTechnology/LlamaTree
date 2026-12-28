@@ -393,6 +393,9 @@ test('a budget is optional, empty is none and never nought, and raising one is b
   assert.ok(checks.budgetState('5000', '').notes.some((n) => /outside the count/.test(n) && /never counted as nothing/.test(n)));
   assert.ok(checks.budgetState('', '30').notes.some((n) => /neither a failure nor a pass/.test(n)));
   assert.equal(checks.budgetState('', '30').notes.some((n) => /transcript/.test(n)), false);
+  // A time budget is by the clock, and the dialog says before Start that waiting for the person counts; a token budget alone says nothing of clocks.
+  assert.ok(checks.budgetState('', '30').notes.some((n) => /by the clock from when the run begins/.test(n) && /waits for you/.test(n) && /counts as much as the time it works/.test(n)));
+  assert.equal(checks.budgetState('5000', '').notes.some((n) => /clock/.test(n)), false);
 
   // Raising: only for a stop that is on show, with what it was shown as; empty takes that kind of budget away.
   const budget = { stop: { id: 's1', seen: { run: 'r1', stop: 's1' } } };

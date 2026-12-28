@@ -238,10 +238,153 @@ public class EngineeringBudgetTests
         // Raised to more than is counted, or taken away: either carries it on. Less than is counted doesn't.
         foreach (var a in new[] { "a", "b" })
             Ok(s2.Apply(counted, new Finish(BudgetOps(counted).First().OperationId, new BudgetHeld(Now(counted, a).AttemptId, null, null, "It had changed nothing yet.")), T0));
-        Assert.Equal((false, EngineeringScheduler.BudgetNotRaised), (s2.Apply(counted, new RaiseBudget(10_100, null), T0).Ok, s2.Apply(counted, new RaiseBudget(10_100, null), T0).Code));
-        Ok(s2.Apply(counted, new RaiseBudget(null, null), T0));
+        var seen = new BudgetBinding("run", stop.Id);
+        Assert.Equal((false, EngineeringScheduler.BudgetNotRaised), (s2.Apply(counted, new RaiseBudget(10_100, null, seen), T0).Ok, s2.Apply(counted, new RaiseBudget(10_100, null, seen), T0).Code));
+        Ok(s2.Apply(counted, new RaiseBudget(null, null, seen), T0));
         Assert.Equal((null, "no budget"), (counted.Limits.TokenBudget, stop.RaisedTo));
         Assert.True(WorkStatus.Held(Of(counted, "a").Status) && WorkStatus.Held(Of(counted, "b").Status));
+    }
+
+    // ---------------------------------------------------------------- raising, a run that ends at its budget, a search at the budget (review 2)
+
+    [Fact]
+    public void Raising_the_budget_names_the_stop_it_was_decided_on_whoever_sends_it_and_waits_until_what_was_in_hand_is_stopped_and_kept()
+    {
+        var (s, run) = (Scheduler(), NewRun(minutes: 30));
+        Ok(s.Apply(run, new SubmitPlan(Id(), 0, new PlanProposal { Tasks = [Planned("a"), Planned("b")] }), T0));
+        Start(s, run, "a", T0);
+        Start(s, run, "b", T0);
+        var at = T0.AddMinutes(30);
+        Ok(s.Apply(run, new Tick(), at));
+        var stop = RunBudget.Stopped(run)!;
+        Assert.Equal(2, BudgetOps(run).Count);
+        string Kept() => JsonSerializer.Serialize(new { run.Limits, run.BudgetStops, run.Tasks, run.Attempts, run.Interventions }, EngineeringRun.Json);
+        var was = Kept();
+
+        // Naming no stop: decided on nothing, and refused, by the scheduler itself and not only by the window.
+        var unbound = s.Apply(run, new RaiseBudget(null, 600), at);
+        Assert.Equal((false, EngineeringScheduler.StaleBudget), (unbound.Ok, unbound.Code));
+        Assert.Contains("which budget stop", unbound.Message);
+        // For the stop that was shown, while both goes are still to be stopped and kept: not yet, and nothing changes.
+        var early = s.Apply(run, new RaiseBudget(null, 600, new BudgetBinding("run", stop.Id)), at);
+        Assert.Equal((false, EngineeringScheduler.BudgetKeeping), (early.Ok, early.Code));
+        Assert.Equal(was, Kept());
+        // One kept, one still to be: still not.
+        var (a, b) = (Now(run, "a"), Now(run, "b"));
+        Ok(s.Apply(run, new Finish(BudgetOps(run).Single(o => o.AttemptId == a.AttemptId).OperationId, new BudgetHeld(a.AttemptId, null, null, "It had changed nothing yet.")), at));
+        Assert.Equal(EngineeringScheduler.BudgetKeeping, s.Apply(run, new RaiseBudget(null, 600, new BudgetBinding("run", stop.Id)), at).Code);
+        Assert.Equal((WorkStatus.Interrupted, WorkStatus.Running), (Of(run, "a").Status, Of(run, "b").Status));
+        // Both kept: raised, and both are given out again. Nothing is left that could stop either afterwards.
+        Ok(s.Apply(run, new Finish(BudgetOps(run).Single().OperationId, new BudgetHeld(b.AttemptId, "0123456789abcdef0123456789abcdef01234567", "refs/llamatree/run/budget-" + b.AttemptId, "Kept.")), at));
+        Ok(s.Apply(run, new RaiseBudget(null, 600, new BudgetBinding("run", stop.Id)), at));
+        Assert.Empty(BudgetOps(run));
+        Assert.True(WorkStatus.Held(Of(run, "a").Status) && WorkStatus.Held(Of(run, "b").Status));
+        Assert.All(new[] { Now(run, "a"), Now(run, "b") }, go => Assert.True(AttemptStatus.Active(go.Status)));
+        // And a note of what was kept that comes for a stop already raised changes nothing of the work that goes on.
+        var late = s.Apply(run, new BudgetHeld(b.AttemptId, "0123456789abcdef0123456789abcdef01234567", "refs/llamatree/run/budget-" + b.AttemptId, "Kept."), at.AddMinutes(1));
+        Assert.True(late.Ok, late.Message);
+        Assert.True(WorkStatus.Held(Of(run, "b").Status) && AttemptStatus.Active(Now(run, "b").Status));
+    }
+
+    /// <summary>A run of one task, written, combined and checked, with its one review given out and not in.</summary>
+    private static (EngineeringScheduler S, EngineeringRun Run, EngineeringTask Review) AtReview(int minutes)
+    {
+        var (s, run) = (Scheduler(), NewRun(minutes: minutes));
+        Ok(s.Apply(run, new SubmitPlan(Id(), 0, new PlanProposal { Tasks = [Planned("a")] }), T0));
+        Start(s, run, "a", T0);
+        var a = Now(run, "a");
+        Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done"), T0));
+        Ok(WriterHandIn.Record(s, run, a.AttemptId, "commit-a", T0));
+        Ok(s.Apply(run, new Capture(run.Attempt(run.Tasks.Single(t => t.Kind == TaskKind.Integration).CurrentAttemptId)!.AttemptId, "commit-a"), T0));
+        var checks = run.Attempt(run.Tasks.Single(t => t.Kind == TaskKind.Verification).CurrentAttemptId)!;
+        Ok(s.Apply(run, new RecordChecks(checks.AttemptId, [new EngineeringEvidence { EvidenceId = Id(), ProfileId = "tests", ProfileVersion = 2, CandidateCommit = checks.InputCommits[0], TreeId = "tree-of-commit-a", PlanRevision = run.PlanRevision, EnvironmentId = "here", Outcome = CheckOutcome.Passed }]), T0));
+        var review = run.Tasks.Single(t => t.Kind == TaskKind.Review);
+        Assert.Equal((RunStatus.Verifying, true), (EngineeringScheduler.Status(run), AttemptStatus.Active(run.Attempt(review.CurrentAttemptId)!.Status)));
+        return (s, run, review);
+    }
+
+    [Fact]
+    public void A_run_whose_last_review_comes_in_as_its_budget_is_reached_has_its_result_and_is_not_stopped_and_nothing_new_is_given_out_for_it_until_the_budget_is_raised()
+    {
+        // The last thing the run needed is recorded at a moment past its budget, with nothing having looked at the clock
+        // in between: the run is over with its result, and no stop is noted for a run that has nothing left to give out.
+        var (s, run, review) = AtReview(minutes: 30);
+        var r = run.Attempt(review.CurrentAttemptId)!;
+        Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0.AddMinutes(29)));
+        Ok(s.Apply(run, new Capture(r.AttemptId, null), T0.AddMinutes(31)));
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(run));
+        Assert.Empty(run.BudgetStops);
+        Ok(s.Apply(run, new Tick(), T0.AddHours(5)));   // and none later: the clock is no longer asked of a run that is over
+        Assert.Empty(run.BudgetStops);
+        Assert.DoesNotContain("reached", RunBudget.Text(run), StringComparison.OrdinalIgnoreCase);
+
+        // The budget is reached while the reviewer still has the review, and its verdict comes in before its session
+        // could be stopped: the stop is noted, the review is recorded as work done, and the run is over with its result.
+        (s, run, review) = AtReview(minutes: 30);
+        r = run.Attempt(review.CurrentAttemptId)!;
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(30)));
+        var stop = RunBudget.Stopped(run)!;
+        Assert.Equal(r.AttemptId, Assert.Single(stop.Recoverable).AttemptId);
+        Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0.AddMinutes(30)));
+        Ok(s.Apply(run, new Capture(r.AttemptId, null), T0.AddMinutes(30)));
+        Ok(s.Apply(run, new Finish(BudgetOps(run).Single().OperationId, new BudgetHeld(r.AttemptId, null, null, "Its review was in by then.")), T0.AddMinutes(30)));
+        Assert.Equal((RunStatus.Verified, WorkStatus.Accepted, AttemptStatus.Accepted, EngineeringScheduler.Clean), (EngineeringScheduler.Status(run), review.Status, r.Status, r.Verdict));
+        Assert.Equal("commit-a", EngineeringBoard.Result(run)?.Commit);   // the result is there to take, as for any run that is over
+        Assert.False(EngineeringBoard.NeedsPerson(run));
+        // Said as what it is: reached as the run came to its end, the result standing; not a run waiting to be carried on.
+        var said = RunBudget.Text(run)!;
+        Assert.Contains("Budget reached as the run was coming to its end", said);
+        Assert.Contains("the run's result stands as it is", said);
+        Assert.DoesNotContain("BUDGET REACHED", said);
+        // What is new work is still not given out while the stop stands, and says so: a review of what would land waits for the budget to be raised.
+        run.Landings.Add(new EngineeringLanding { Id = "l1", State = EngineeringLanding.Done, Outcome = LandingOutcome.Passed, Tip = "tip", Branch = "main", Commit = "combined", Tree = "tree", Result = "commit-a" });
+        Assert.Equal(EngineeringScheduler.BudgetReached, EngineeringCombined.WhyNot(run)?.Code);
+        Ok(s.Apply(run, new RaiseBudget(null, 600, new BudgetBinding("run", stop.Id)), T0.AddMinutes(40)));
+        Assert.Null(EngineeringCombined.WhyNot(run));
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(run));
+    }
+
+    [Fact]
+    public void No_search_for_where_a_failure_comes_from_is_begun_while_the_run_is_at_its_budget()
+    {
+        static EngineeringRun Run(int? minutes)
+        {
+            var run = new EngineeringRun { RunId = "r", PlanRevision = 1, Phase = RunPhase.Active, StartedAt = T0, Limits = new EngineeringLimits { DiagnosticGoes = 8, BudgetMinutes = minutes } };
+            for (var i = 0; i < 3; i++) run.Tasks.Add(new EngineeringTask { Id = "t" + i, Title = "T" + i, Kind = TaskKind.Implementation, Status = WorkStatus.Accepted, OutputCommit = "c" + i });
+            run.Tasks.Add(new EngineeringTask { Id = "v", Title = "Checks", Kind = TaskKind.Verification, Status = WorkStatus.Failed, CurrentAttemptId = "v1" });
+            return run;
+        }
+        var attempt = new EngineeringAttempt { AttemptId = "v1", TaskId = "v" };
+        EngineeringEvidence[] failed = [new() { EvidenceId = "e1", ProfileId = "checks", CandidateCommit = "cand", Outcome = CheckOutcome.Failed, Steps = [new StepEvidence { Ran = true }] }];
+
+        // The control: the same failure in the same run within its budget, and in one with none. Searched for.
+        Assert.True(EngineeringIsolation.Begin(Run(30), attempt, failed, "d0", T0.AddMinutes(10)));
+        Assert.True(EngineeringIsolation.Begin(Run(null), attempt, failed, "d0", T0.AddDays(2)));
+
+        // The checks failed at a moment past the budget, before anything noted that it was reached: nothing is begun, and why is kept.
+        var past = Run(30);
+        Assert.False(EngineeringIsolation.Begin(past, attempt, failed, "d0", T0.AddMinutes(31)));
+        Assert.Equal((EngineeringDiagnosis.NotHad, 0), (past.Diagnoses[0].State, past.Diagnoses[0].Budget));
+        Assert.Contains("The run is at its budget, so nothing was searched", past.Diagnoses[0].Why);
+        // And with the stop noted and standing, whatever the clock says now.
+        var stopped = Run(600);
+        stopped.BudgetStops.Add(new BudgetStop { Id = "s1", At = T0, Kind = RunBudget.Tokens, Why = "Reached." });
+        Assert.False(EngineeringIsolation.Begin(stopped, attempt, failed, "d0", T0.AddMinutes(1)));
+        Assert.Contains("at its budget", stopped.Diagnoses[0].Why);
+        // Raised: searched for again, as ever.
+        stopped.BudgetStops[0].RaisedAt = T0.AddMinutes(2);
+        Assert.True(EngineeringIsolation.Begin(stopped, attempt, failed, "d1", T0.AddMinutes(3)));
+    }
+
+    [Fact]
+    public void A_time_budget_says_wherever_it_is_shown_that_the_time_spent_waiting_for_the_person_counts()
+    {
+        var timed = NewRun(minutes: 30);
+        Assert.Contains("the time the run waits for you (a question, a decision, a pause) counts as much as the time it works", RunBudget.Text(timed));
+        Assert.Contains(RunBudget.ClockCounts, RunBudget.Json(timed)!["text"]!.GetValue<string>());
+        // It does count: a run paused past its budget is at it when it is taken up again. (Not excluded; said.)
+        Assert.NotNull(RunBudget.Reached(timed, T0.AddMinutes(30)));
+        Assert.DoesNotContain("clock", RunBudget.Text(NewRun(tokens: 5_000)));
     }
 
     // ---------------------------------------------------------------- how a budget is chosen and raised, as the window sends it
@@ -397,6 +540,92 @@ public class EngineeringBudgetTests
         await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
         var done = await b.AgreeAsync("after a budget stop, reviewed clean", RunStatus.Verified);
         SeenStrictly.ShortByOriginOnly(done.Decision);   // the checks are a script: nothing a budget stop did keeps it from verified
+    }
+
+    // ---------------------------------------------------------------- the clock with nobody saying anything, and LlamaTree closing at the budget (review 2)
+
+    private sealed class Clock(DateTime at) : TimeProvider
+    {
+        public DateTime At = at;
+        public override DateTimeOffset GetUtcNow() => new(At, TimeSpan.Zero);
+    }
+
+    [Fact]
+    public async Task A_time_budget_stops_a_run_whose_writer_is_quietly_at_work_when_the_clock_is_next_looked_at()
+    {
+        var clock = new Clock(new DateTime(2026, 12, 28, 9, 0, 0, DateTimeKind.Utc));
+        // Nobody is anywhere near their own time: only the run's budget can stop anything here.
+        await using var b = await Bench.StartAsync(new EngineeringStart("Change the library, and flag what was changed.",
+            [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 3 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
+            [EngineeringReliabilityTests.Checks()], new EngineeringLimits { FixRounds = 0, MaxActive = 3, Mode = RunMode.Team, BudgetMinutes = 30, TaskMinutes = 600, LaunchMinutes = 600 }), Project, clock: clock);
+        Assert.Equal(clock.At, b.Run.StartedAt);
+        await PlanAsync(b, Piece("a", "lib.py", "a.flag"));
+        var first = b.Attempt("a");
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.flag"), "half done\n");
+
+        // The writer writes on and says nothing. Within the budget, the clock's look changes nothing and saves nothing.
+        clock.At = clock.At.AddMinutes(29);
+        var version = b.Run.Version;
+        await b.Runs.TickAsync();
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal((version, null), (b.Run.Version, RunBudget.Stopped(b.Run)));
+
+        // Past it, still with nothing said by anyone: the next look stops the run, and what was in hand is kept.
+        clock.At = clock.At.AddMinutes(2);
+        await b.Runs.TickAsync();
+        await b.UntilAsync(() => b.Task("a").Status == WorkStatus.Interrupted && b.Dispatch.Idle, "the go to be stopped and kept");
+        var stop = RunBudget.Stopped(b.Run)!;
+        Assert.Equal((RunBudget.Minutes, clock.At), (stop.Kind, stop.At));
+        Assert.Contains(first.SessionId!, b.Sessions.Stopped);
+        Assert.Equal("half done", b.Repo.Git("show", stop.Recoverable.Single().Commit + ":a.flag").Trim());
+        var stopped = await b.AgreeAsync("at its time budget, with nobody having said anything", RunStatus.NeedsDecision);
+        Assert.All(stopped.All, t => Assert.Contains("time budget is 30 minutes by the clock from when it began, and 31 have gone by.", t));   // (an apostrophe is escaped in the JSON of three of them)
+        Assert.All(stopped.All, t => Assert.Contains("the time the run waits for you (a question, a decision, a pause) counts as much as the time it works", t));
+    }
+
+    [Fact]
+    public async Task What_was_in_hand_at_the_budget_is_kept_as_a_commit_though_LlamaTree_closes_before_it_was_and_raising_waits_for_that()
+    {
+        await using var b = await StartAsync(RunMode.Team, tokens: 10_000);
+        await PlanAsync(b, Piece("a", "lib.py", "a.flag"), Piece("b", "b.note"));
+        var (first, second) = (b.Attempt("a"), b.Attempt("b"));
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.flag"), "half done\n");
+
+        // The budget is reached, and each go is held just before it is stopped and kept.
+        var hold = b.Budget = b.Barrier();
+        Assert.True((await b.Coordinator.SendAsync(new RecordUsage([new UsageReading(first.SessionId!, 1, DateTime.UtcNow, new TokenUse(11_000, 0, 1_000), Role: "Writer", Agent: "codex")]))).Ok);
+        await hold.ReachedAsync();
+        var stop = RunBudget.Stopped(b.Run)!;
+        Assert.All(stop.Recoverable, k => Assert.Null(k.Commit));
+        Assert.Equal(2, stop.Recoverable.Count);
+        // Raised at this moment, for this very stop: not yet. Nothing is carried on while something is still to be kept.
+        var early = await b.Coordinator.SendAsync(new RaiseBudget(1_000_000, null, new BudgetBinding(b.RunId, stop.Id)));
+        Assert.Equal((false, EngineeringScheduler.BudgetKeeping), (early.Ok, early.Code));
+        Assert.Equal((null, 10_000L), (RunBudget.Stopped(b.Run)!.RaisedAt, b.Run.Limits.TokenBudget));
+
+        // LlamaTree closes there, and starts again: both goes are held as any are after a restart, and what the stop said would be kept is kept all the same.
+        b.Budget = null;
+        await b.ReopenAsync(atRest: false);
+        await b.UntilAsync(() => RunBudget.Stopped(b.Run) is { } s && s.Recoverable.Single(k => k.AttemptId == first.AttemptId).Commit != null
+            && !b.Run.Operations.Any(o => o.Kind == EngineeringOperation.Budget && o.State == EngineeringOperation.PendingState) && b.Dispatch.Idle, "what was in hand to be kept after the restart");
+        stop = RunBudget.Stopped(b.Run)!;
+        var kept = stop.Recoverable.Single(k => k.AttemptId == first.AttemptId);
+        Assert.Equal(CandidateBuilder.RefOf(b.RunId, EngineeringDispatch.BudgetName(first.AttemptId)), kept.Ref);
+        Assert.Equal(kept.Commit, b.Repo.Git("rev-parse", "--verify", kept.Ref! + "^{commit}").Trim());
+        Assert.Equal("half done", b.Repo.Git("show", kept.Commit + ":a.flag").Trim());
+        Assert.Equal("Its session was stopped. It had changed nothing yet, so there was nothing to keep.", stop.Recoverable.Single(k => k.AttemptId == second.AttemptId).Note);
+        Assert.Equal((WorkStatus.Interrupted, WorkStatus.Interrupted), (b.Task("a").Status, b.Task("b").Status));
+        Assert.StartsWith("The run reached its budget, so this was stopped: not a failure.", b.Task("a").Note);
+        Assert.Equal("half done\n", File.ReadAllText(Path.Combine(first.Worktree!, "a.flag")));   // nothing deleted
+        var stopped = await b.AgreeAsync("at its budget, opened again", RunStatus.NeedsDecision);
+        Assert.All(stopped.All, t => Assert.Contains(kept.Commit!, t));
+
+        // Raised now, for the stop as it is shown: the work is given out again, and whoever takes a up is told where the earlier work is.
+        var raised = await b.Coordinator.SendAsync(new RaiseBudget(1_000_000, null, new BudgetBinding(b.RunId, stop.Id)));
+        Assert.True(raised.Ok, raised.Message);
+        await b.UntilAsync(() => new[] { "a", "b" }.All(k => b.Task(k).Status == WorkStatus.Running && b.Attempt(k) is { SessionId: not null, Worktree: not null }) && b.Dispatch.Idle, "the work to be given out again");
+        Assert.Contains(kept.Commit!, b.Sessions.Started.Single(x => x.Id == b.Attempt("a").SessionId).Brief);
+        await b.AgreeAsync("its budget raised after the restart", RunStatus.Active);
     }
 
     // ---------------------------------------------------------------- probes a failure makes pointless

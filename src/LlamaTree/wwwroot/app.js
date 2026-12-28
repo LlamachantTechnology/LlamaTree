@@ -6066,7 +6066,7 @@ function showStartRunDialog(s) {
   const modeNote = h('div', { class: 'help', hidden: true });
   // An optional budget: empty is none. What reaching it does is said beside the boxes as soon as one is filled.
   const tokenBudget = h('input', { type: 'text', inputmode: 'numeric', placeholder: 'None', style: 'width:140px', title: 'Tokens the run may use, as counted from the agents’ own transcripts. Empty: no token budget.' });
-  const budgetMinutes = h('input', { type: 'text', inputmode: 'numeric', placeholder: 'None', style: 'width:80px', title: 'Minutes by the clock the run may take from when it begins. Empty: no time budget.' });
+  const budgetMinutes = h('input', { type: 'text', inputmode: 'numeric', placeholder: 'None', style: 'width:80px', title: 'Minutes by the clock the run may take from when it begins, the time it waits for you included. Empty: no time budget.' });
   const budgetNote = h('div', { class: 'help', hidden: true });
   let starting = false;         // from Start being pressed until the host refuses: nothing redrawn meanwhile turns Start back on
   const choose = h('input', { type: 'checkbox' });
@@ -6574,7 +6574,8 @@ function showRunDialog(s) {
       // The mode, how many writers may work now under it, and why: said again here each time it changes.
       run.mode && h('div', { class: 'help', title: 'The mode bounds how many write at once. The checks, the reviews and what the result is called are the same in every mode.' }, run.mode.reason),
       // The budget, what is counted against it and what can't be; reached, what was in hand and where it is kept, and the one thing that carries the run on.
-      run.budget && h('div', { class: 'help' }, run.budget.stop ? [badge('Budget reached', 'warning'), ' '] : null, run.budget.text),
+      // A run that came to its end with its budget reached has its result all the same (the text says so): raising it is then only for more to be done, such as a review of what would land.
+      run.budget && h('div', { class: 'help' }, run.budget.stop ? [badge(run.over ? 'Budget reached, result stands' : 'Budget reached', run.over ? 'info' : 'warning'), ' '] : null, run.budget.text),
       run.budget?.stop && !run.quarantined && raiseBudgetRow(run),
       // The limits as they were chosen: three numbers, kept apart.
       run.concurrency && h('div', { class: 'help' }, `Writer pool: ${run.concurrency.writerPool}. At once in this run: ${run.concurrency.atOnce} sessions with a task, so ${run.concurrency.effective} ${run.concurrency.effective === 1 ? 'writer' : 'writers'} at once. This profile’s runs share ${run.concurrency.profileCapacity} sessions, ${run.concurrency.profileBusy} with work now. A task may take ${run.taskMinutes} minutes.`),
