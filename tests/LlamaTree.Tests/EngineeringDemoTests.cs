@@ -121,6 +121,21 @@ public class EngineeringDemoTests
         Assert.True(File.Exists(Path.Combine(root, "data", EngineeringFeature.FileName)));
         var closing = EngineeringDemo.Closing(told);
         Assert.Contains($"agree on what the result is called ({(dotnet ? "Verified" : "Checks passed, not verified")})", closing);
+        // What is said to be compared is what is: four ways where a replay has something to say, three where it has
+        // nothing (it runs the commands again, and reads no review, acceptance or block), and the cost from the record alone.
+        Assert.Contains("and a replay of the record agree on what the result is called", closing);
+        Assert.Contains("that it is a demonstration, and the command to take it (the replay gives that as what the record said).", closing);
+        Assert.Contains("The window's page, the lead's tool and the record agree on who reviewed it, what was accepted (nothing) and what stands in the way: three ways, since a replay runs the record's commands again and says nothing of these.", closing);
+        Assert.Contains("What it cost is the record's count alone, compared with nothing:", closing);
+        Assert.Equal(1, System.Text.RegularExpressions.Regex.Matches(closing, "a replay of the record agree").Count);
+        // A difference in what is compared three ways is found, said as that, and the closing says which of the two disagrees.
+        var blocked = lead.DeepClone().AsObject();
+        blocked["blocks"] = new JsonArray(new JsonObject { ["reason"] = "Something else." });
+        var three = EngineeringDemo.Disagreements(told with { Lead = blocked, Disagreements = [] });
+        Assert.StartsWith("What stands in the way (compared three ways: a replay says nothing of it): ", Assert.Single(three));
+        var differing3 = EngineeringDemo.Closing(told with { Lead = blocked, Disagreements = three });
+        Assert.Contains("and a replay of the record agree on what the result is called", differing3);
+        Assert.Contains("The window's page, the lead's tool and the record DISAGREE on who reviewed it", differing3);
         Assert.Contains("Kept, as asked: " + root, closing);
         Assert.EndsWith(EngineeringDemo.Notice + "\n", closing);
     }

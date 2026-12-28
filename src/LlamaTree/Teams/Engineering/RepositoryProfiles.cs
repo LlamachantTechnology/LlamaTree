@@ -18,7 +18,7 @@ internal static class RepositoryProfiles
 {
     /// <summary>The actions a block names, by the id the window and the lead's tool know them by, and as a person reads them.</summary>
     public const string GenerateReport = "generate-report", SplitBuildAndTest = "split-build-test", InspectMissingCase = "inspect-missing-case", ReviewBranchResult = "review-current-branch-result",
-        CheckAgainstBranch = "check-against-branch", SayWhatItIs = "say-what-it-is", ClearSettings = "clear-settings", CorrectCommand = "correct-command", InstallTool = "install-tool", Decide = "decide", ReadEvaluator = "read-evaluator-output";
+        CheckAgainstBranch = "check-against-branch", SayWhatItIs = "say-what-it-is", ClearSettings = "clear-settings", CorrectCommand = "correct-command", InstallTool = "install-tool", Decide = "decide", ReadEvaluator = "read-evaluator-output", NoEvaluatorOutput = "no-evaluator-output";
 
     /// <summary>The most folders looked into below the top for a project file: a repository's own layout, not its dependencies.</summary>
     private const int MaxFolders = 400;
@@ -239,8 +239,16 @@ internal static class RepositoryProfiles
             if (r.State == ReviewFact.GuardMissing) blocks.Add(Block("A review found nothing, by a session started without the guard its role requires: it isn't counted as clean, so the result isn't verified.", true, Decide, "Accept it as it is, with your reason", a => a["task"] = r.TaskId));
         }
         if (run.Acceptance.Count > 0 && decision.Behaviour != OriginState.Shown && decision.Behaviour != OriginState.NotApplicable)
-            blocks.Add(Block($"The examples you gave for this run don't show that the result does what was asked ({decision.BehaviourText}){(decision.BehaviourWhy != null ? ": " + decision.BehaviourWhy : ".")}", true, ReadEvaluator, "Read what the evaluator printed",
-                a => a["output"] = run.Behaviour.LastOrDefault(b => b.LogRef != null)?.LogRef));
+        {
+            // What there is to read is what the evaluator printed for the version and the commit this is about, and
+            // nothing else: never an earlier version's, or what it printed on another commit of the run. Where that
+            // has no log (the version isn't applied there yet, or wasn't run), no action is offered, and that is said.
+            var reason = $"The examples you gave for this run don't show that the result does what was asked ({decision.BehaviourText}){(decision.BehaviourWhy != null ? ": " + decision.BehaviourWhy : ".")}";
+            if (EngineeringBehaviour.About(run) is { LogRef: { } log } about)
+                blocks.Add(Block(reason, true, ReadEvaluator, "Read what the evaluator printed", a => (a["output"], a["version"], a["commit"], a["on"]) = (log, about.Version, about.Commit, about.Role)));
+            else
+                blocks.Add(Block(reason, true, NoEvaluatorOutput, $"Nothing the evaluator printed for version {run.Acceptance[^1].Version} of the examples is kept to read", a => a["version"] = run.Acceptance[^1].Version));
+        }
         // A result whose tests are known by number only is still a result: said, with what would make the next run's known by name.
         if (run.Evidence.LastOrDefault(e => e.CandidateCommit == result.Value.Commit && e.CountOnly == true) is { } counted
             && run.Checks.SelectMany(c => c.Steps).Where(s => s.Tests && s.Report == null && s.NamePattern == null).Select(EngineeringBoard.Suggest).FirstOrDefault(s => s != null) is { } suggest)

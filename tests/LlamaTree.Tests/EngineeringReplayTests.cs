@@ -115,6 +115,44 @@ public class EngineeringReplayTests
     }
 
     [Fact]
+    public async Task Tests_known_only_by_how_many_ran_both_then_and_now_are_not_matched_as_which_tests_ran_and_the_replay_is_partly_compared()
+    {
+        // A run whose one check prints how many tests passed and writes no report: neither the record nor a go now has a list of names.
+        var counted = EngineeringVerificationTests.Fixture.Step("counted");
+        await using var b = await Bench.StartAsync(new EngineeringStart("Change the library.",
+            [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 1 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
+            [EngineeringVerificationTests.Fixture.Profile(counted)]),
+            [("lib.py", "x = 1\n"), .. EngineeringVerificationTests.Fixture.Script("counted",
+                "findstr /c:\"@@@\" lib.py >nul && (echo Passed: 2 tests& echo test_x failed: lib.py is not code& exit /b 1)\necho Passed: 3 tests\nexit /b 0",
+                "if grep -q '@@@' lib.py; then echo 'Passed: 2 tests'; echo 'test_x failed: lib.py is not code'; exit 1; fi\necho 'Passed: 3 tests'")]);
+        await b.OkAsync("lead", "engineering_plan", new { requestId = "plan-1", expectedPlanRevision = 0,
+            tasks = new[] { new { key = "fix", title = "Change the library", allowedRoleIds = new[] { "writer" }, dependsOn = Array.Empty<string>(), writeScopes = new[] { "lib.py" }, acceptance = new[] { "x is 2" } } } });
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        File.WriteAllText(Path.Combine(b.Attempt("fix").Worktree!, "lib.py"), "x = 2\n");
+        await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        using var files = new TempFolder();
+        var record = b.Runs.RecordOf(b.Run, DateTime.UtcNow);
+        var made = S(record["result"]?["commit"]) !;
+        var then = record["goes"]!.AsArray().Last(g => S(g!["commit"]) == made && g["steps"] is JsonArray)!["steps"]![0]!;
+        Assert.Equal((3, null, null), (then["tests"]!.GetValue<int>(), then["names"], then["namesInAnyOrder"]));
+
+        var report = await EngineeringReplay.ReplayAsync(Kept(files, record), b.Repo.Root, run: true);
+        Assert.True(report["results"]!.AsArray().Count == 1, EngineeringReplay.Text(report));
+        var result = report["results"]![0]!;
+        Assert.Empty(result["differed"]!.AsArray());
+        // How many ran is compared, and matched; which ran is not, and is said as that: never as the same tests.
+        Assert.Contains(result["matched"]!.AsArray(), m => S(m)!.Contains("tests: 3 ran, 3 passed"));
+        Assert.DoesNotContain(result["matched"]!.AsArray(), m => S(m)!.Contains("which tests by name"));
+        var could = S(Assert.Single(result["couldNot"]!.AsArray()))!;
+        Assert.Contains("which tests by name: neither the record nor this go has a list of names", could);
+        Assert.Contains("a test swapped for another isn't noticed", could);
+        Assert.Equal((EngineeringReplay.Partly, 1), (S(report["state"]), report["couldNot"]!.GetValue<int>()));
+        Assert.Contains("Partly compared: 1 thing couldn't be compared with the record, so this is not a full match.", EngineeringReplay.Text(report));
+    }
+
+    [Fact]
     public async Task A_replay_that_could_not_compare_something_is_partly_compared_never_a_full_match_and_ends_with_1()
     {
         var (b, made) = await EngineeringRecordTests.VerifiedAsync();

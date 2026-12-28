@@ -474,6 +474,10 @@ internal static class EngineeringDemo
     /// </summary>
     internal static List<string> Disagreements(Told told)
     {
+        // What the reviews found, what was accepted and what stands in the way are read from the page, the lead's
+        // tool and the record. A replay runs the record's commands again and reads none of these, so it has nothing
+        // to compare there, and none is claimed: those three say so wherever they are named.
+
         var wrong = new List<string>();
         if (told.Page is not { } page || told.Lead is not { } lead || told.Record is not { } record || told.Replay is not { } replay) return ["Not all four were read."];
         static string? S(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
@@ -485,13 +489,16 @@ internal static class EngineeringDemo
         Same("What the result is called", ("the page", S(page["decision"]?["label"])), ("the lead's tool", S(lead["decision"]?["label"])), ("the record", S(record["decision"]?["label"])), ("the replay", S(replay["recordSays"]?["label"])));
         Same("The result's commit", ("the page", S(page["decision"]?["commit"])), ("the lead's tool", S(lead["decision"]?["commit"])), ("the record", S(record["result"]?["commit"])), ("the replay", S(replay["targets"]?[0]?["commit"])));
         Same("The result's tree", ("the page", S(page["decision"]?["tree"])), ("the lead's tool", S(lead["decision"]?["tree"])), ("the record", S(record["result"]?["tree"])), ("the replay", S(replay["targets"]?[0]?["tree"])));
-        Same("The reviews", ("the page", page["decision"]?["review"]?.ToJsonString()), ("the lead's tool", lead["decision"]?["review"]?.ToJsonString()), ("the record", record["decision"]?["review"]?.ToJsonString()));
-        Same("What was accepted", ("the page", page["decision"]?["exceptions"]?.ToJsonString()), ("the lead's tool", lead["decision"]?["exceptions"]?.ToJsonString()), ("the record", record["decision"]?["exceptions"]?.ToJsonString()));
-        Same("What stands in the way", ("the page", page["blocks"]?.ToJsonString()), ("the lead's tool", lead["blocks"]?.ToJsonString()), ("the record", record["blocks"]?.ToJsonString()));
+        Same("The reviews" + Three, ("the page", page["decision"]?["review"]?.ToJsonString()), ("the lead's tool", lead["decision"]?["review"]?.ToJsonString()), ("the record", record["decision"]?["review"]?.ToJsonString()));
+        Same("What was accepted" + Three, ("the page", page["decision"]?["exceptions"]?.ToJsonString()), ("the lead's tool", lead["decision"]?["exceptions"]?.ToJsonString()), ("the record", record["decision"]?["exceptions"]?.ToJsonString()));
+        Same("What stands in the way" + Three, ("the page", page["blocks"]?.ToJsonString()), ("the lead's tool", lead["blocks"]?.ToJsonString()), ("the record", record["blocks"]?.ToJsonString()));
         Same("The command to take it", ("the page", S(page["take"]?["command"])), ("the lead's tool", S(lead["take"]?["command"])), ("the record", S(record["result"]?["take"])), ("the replay, as what the record said", S(replay["take"]?["recordSaid"])));
         if (S(replay["state"]) != EngineeringReplay.Matched) wrong.Add($"The replay of the record came to \"{S(replay["state"])}\", not to everything matching: {string.Join(" ", (replay["results"] as JsonArray ?? []).SelectMany(r => r!["differed"]!.AsArray()).Select(d => S(d)))}");
         return wrong;
     }
+
+    /// <summary>Said with each thing that is compared three ways and not four (<see cref="Disagreements"/>).</summary>
+    internal const string Three = " (compared three ways: a replay says nothing of it)";
 
     /// <summary>Deletes the demonstration's folder, with the worktrees and the run in it: called only for a folder this demonstration made (see <see cref="RunAsync"/>). Git marks its own files read-only on Windows, so that is cleared first. Whether it is gone.</summary>
     private static async Task<bool> RemoveAsync(string root)
@@ -531,10 +538,13 @@ internal static class EngineeringDemo
         {
             var numbers = told.Record?["numbers"];
             text.Append("The same run, read four ways\n");
-            text.Append($"  The window's page, the lead's tool, the record and a replay of the record {(told.Disagreements.Count == 0 ? "agree" : "DISAGREE")} on what the result is called ({S(told.Record?["decision"]?["text"])}), its commit {S(told.Record?["result"]?["commit"])}, who reviewed it, what was accepted (nothing), what stands in the way and the command to take it.\n");
+            // Said as what is compared: four ways where a replay has something to say, three where it has nothing, and the two apart.
+            var (three, other) = (told.Disagreements.Any(d => d.Contains(Three)), told.Disagreements.Any(d => !d.Contains(Three)));
+            text.Append($"  The window's page, the lead's tool, the record and a replay of the record {(other ? "DISAGREE" : "agree")} on what the result is called ({S(told.Record?["decision"]?["text"])}), its commit {S(told.Record?["result"]?["commit"])} and tree, that it is a demonstration, and the command to take it (the replay gives that as what the record said).\n");
+            text.Append($"  The window's page, the lead's tool and the record {(three ? "DISAGREE" : "agree")} on who reviewed it, what was accepted (nothing) and what stands in the way: three ways, since a replay runs the record's commands again and says nothing of these.\n");
             foreach (var d in told.Disagreements) text.Append("  DISAGREE: " + d + "\n");
             if (told.Replay is { } replay) text.Append($"  The replay ran the record's command again on the record's commit in a new copy: {replay["matched"]} matched, {replay["differed"]} differed, {replay["couldNot"]} couldn't be compared.\n");
-            text.Append($"  What it cost, as the record counts it: {numbers?["sessions"]} sessions, {numbers?["attempts"]} goes at {numbers?["tasks"]} tasks, {numbers?["mendings"]} sent back to be mended, {numbers?["minutes"]} minutes by the clock; no tokens, since the sessions were scripted and none could be counted.\n");
+            text.Append($"  What it cost is the record's count alone, compared with nothing: {numbers?["sessions"]} sessions, {numbers?["attempts"]} goes at {numbers?["tasks"]} tasks, {numbers?["mendings"]} sent back to be mended, {numbers?["minutes"]} minutes by the clock; no tokens, since the sessions were scripted and none could be counted.\n");
         }
         text.Append(told.Kept ? $"\nKept, as asked: {told.Folder}\n  The repository is in its repo folder and the run, with record.md and record.json, under data. Delete the folder when you are done with it.\n"
             : told.Removed ? $"\nThe demonstration's folder was deleted: {told.Folder}\nRun it with --keep to keep the repository and the record to look at.\n"

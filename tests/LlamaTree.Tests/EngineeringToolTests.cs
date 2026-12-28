@@ -224,7 +224,7 @@ public class EngineeringToolTests : IAsyncLifetime
         var onBase = runs.Store.WriteArtifact(Run.RunId, "the evaluator on the commit the run started from\n");
         Assert.True((await Coordinator.SendAsync(new RecordBehaviour([
             new BehaviourEvidence(set.Version, set.Identity, "base", "tree-base", BehaviourRole.Base, BehaviourOutcome.FailedExpectation, 1, "adjacent", "adjacent", onBase, DateTime.UtcNow),
-            new BehaviourEvidence(set.Version, set.Identity, "candidate", "tree-candidate", BehaviourRole.Candidate, BehaviourOutcome.FailedExpectation, 1, "adjacent", "adjacent", log, DateTime.UtcNow)]))).Ok);
+            new BehaviourEvidence(set.Version, set.Identity, "candidate", EngineeringBehaviour.TreeOf(Run, "candidate")!, BehaviourRole.Candidate, BehaviourOutcome.FailedExpectation, 1, "adjacent", "adjacent", log, DateTime.UtcNow)]))).Ok);
 
         // The lead is told to read it, with the id to read it by ...
         var board = await OkAsync("lead", "engineering_status");
@@ -249,6 +249,53 @@ public class EngineeringToolTests : IAsyncLifetime
             Assert.StartsWith("not_in_run:", (await CallAsync(other, "engineering_read", new { artifactId = log, runId = Run.RunId })).Text);
         // What the checks printed on the commit the run started from is still not the lead's to read: that rule is as it was.
         Assert.False(EngineeringLogs.ForLead(new RunLog("x", EngineeringLogs.Preflight, "the checks on the starting commit")));
+    }
+
+    [Fact]
+    public async Task What_the_evaluator_printed_is_offered_to_read_only_for_the_version_and_the_commit_the_block_is_about_and_nothing_is_offered_while_that_has_no_log()
+    {
+        await FinishAsync(runs.Store.WriteArtifact(started.RunId, "Passed: 3 tests\n"));
+        static string? S(JsonNode? n) => n?.GetValue<string>();
+        var tree = EngineeringBehaviour.TreeOf(Run, "candidate")!;
+        JsonNode Block() => RepositoryProfiles.Blocks(Run).Single(x => x!["reason"]!.GetValue<string>().StartsWith("The examples you gave for this run don't show"))!;
+        AcceptanceSet Set(int version, char hash) => new(version, AcceptanceKind.Feature, "base", new EvaluatorCommand("python", ["{evaluator}/accept.py", "{checkout}"]), [new AcceptanceExample("adjacent", "touching bookings are allowed")], [],
+            new string(hash, 64), new string('x', 64), DateTime.UtcNow);
+        async Task Printed(AcceptanceSet set, string commit, string on, string role, string log) =>
+            Assert.True((await Coordinator.SendAsync(new RecordBehaviour([new BehaviourEvidence(set.Version, set.Identity, commit, on, role, BehaviourOutcome.FailedExpectation, 1, "adjacent", "adjacent", log, DateTime.UtcNow)]))).Ok);
+
+        // Version 1 doesn't hold on the result: its log there is what is offered, and said as that version's on that commit.
+        var first = Set(1, 'e');
+        Run.Acceptance.Add(first);
+        var one = runs.Store.WriteArtifact(Run.RunId, "version 1 on the result\n");
+        await Printed(first, "candidate", tree, BehaviourRole.Candidate, one);
+        var block = Block();
+        Assert.Equal((RepositoryProfiles.ReadEvaluator, one), (S(block["action"]!["id"]), S(block["action"]!["output"])));
+
+        // A new version is kept, and has been applied to nothing yet: the block is about version 2, and version 1's log isn't offered for it.
+        var second = Set(2, 'f');
+        Run.Acceptance.Add(second);
+        block = Block();
+        Assert.Contains("Version 2 of the examples hasn't been applied", S(block["reason"]));
+        Assert.Null(block["action"]!["output"]);
+        Assert.Equal(RepositoryProfiles.NoEvaluatorOutput, S(block["action"]!["id"]));
+        Assert.Contains("version 2", S(block["action"]!["label"]));
+
+        // Version 2 is applied to something else of the run (what a look at the branch combined): still not the result's, and not offered as it.
+        var elsewhere = runs.Store.WriteArtifact(Run.RunId, "version 2 on what would land\n");
+        await Printed(second, "combined", "tree-combined", BehaviourRole.Landing, elsewhere);
+        block = Block();
+        Assert.Null(block["action"]!["output"]);
+        Assert.Equal(RepositoryProfiles.NoEvaluatorOutput, S(block["action"]!["id"]));
+
+        // Applied to the result, where it doesn't hold: that log, and no other.
+        var two = runs.Store.WriteArtifact(Run.RunId, "version 2 on the result\n");
+        await Printed(second, "candidate", tree, BehaviourRole.Candidate, two);
+        block = Block();
+        Assert.Contains("doesn't hold on this tree", S(block["reason"]));
+        Assert.Equal((RepositoryProfiles.ReadEvaluator, two, 2, "candidate"), (S(block["action"]!["id"]), S(block["action"]!["output"]), block["action"]!["version"]?.GetValue<int>(), S(block["action"]!["commit"])));
+        // The lead's tool gives the same block.
+        var told = (await OkAsync("lead", "engineering_status"))["blocks"]!.AsArray().Single(x => x!["action"]?["id"]?.GetValue<string>() == RepositoryProfiles.ReadEvaluator)!;
+        Assert.Equal(two, S(told["action"]!["output"]));
     }
 
     [Fact]

@@ -54,6 +54,28 @@ internal static class EngineeringBehaviour
     public static BehaviourVerdict? Result(EngineeringRun run) =>
         run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } candidate } ? Verdict(run, TreeOf(run, candidate), RoleOf(run)) : null;
 
+    /// <summary>
+    /// The one application of the examples that what they show of the run's result rests on, as <see cref="AcceptanceRules.Judge"/>
+    /// reads it: of the newest version, on the result's own tree, or on the commit the run started from where that is
+    /// what decides. Null when the newest version hasn't been applied there: an earlier version's, or one on another
+    /// commit of the run (what a look at the branch combined), is never given in its place.
+    /// </summary>
+    public static BehaviourEvidence? About(EngineeringRun run)
+    {
+        if (Current(run) is not { } set || run.CandidateTask() is not { Status: WorkStatus.Accepted, OutputCommit: { } candidate } || TreeOf(run, candidate) is not { Length: > 0 } tree) return null;
+        bool Counts(BehaviourEvidence e) => AcceptanceRules.Counts(set, e);
+        var onBase = run.Behaviour.LastOrDefault(e => Counts(e) && e.Commit == set.BaseCommit);
+        var onTree = run.Behaviour.LastOrDefault(e => Counts(e) && e.Tree == tree && e.Commit != set.BaseCommit) ?? run.Behaviour.LastOrDefault(e => Counts(e) && e.Tree == tree);
+        if (AcceptanceRules.Judge(set, run.Behaviour, tree, RoleOf(run)).State == OriginState.Contradicted) return onTree;
+        if (set.Kind != AcceptanceKind.Feature)
+        {
+            if (onBase == null) return null;
+            // What the starting commit shows is what stands in the way: the examples hold there already, the evaluator got nowhere there, or a behaviour to keep isn't there.
+            if (onBase.Outcome == BehaviourOutcome.Broken || (set.Kind == AcceptanceKind.BugFix && onBase.Outcome == BehaviourOutcome.Passed) || (set.Kind == AcceptanceKind.Refactor && onBase.Outcome == BehaviourOutcome.FailedExpectation)) return onBase;
+        }
+        return onTree;
+    }
+
     /// <summary>Whether <paramref name="e"/> says only that the examples weren't run, because their kept files were not as recorded.</summary>
     public static bool NotRun(BehaviourEvidence e) => e is { Outcome: BehaviourOutcome.Broken, LogRef: null, ExitCode: null } && e.Message?.EndsWith(" It wasn't run.", StringComparison.Ordinal) == true;
 

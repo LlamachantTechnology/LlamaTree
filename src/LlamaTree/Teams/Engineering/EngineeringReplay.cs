@@ -210,6 +210,8 @@ internal static class EngineeringReplay
                                     could.Add($"{name}, which tests by name: the list as written differs from the record's, and this record holds a digest of the list in the order its runner wrote it, so it can't be told whether more than the order differs.");
                                 else if (namesThen != null && namesNow != null) { if (namesThen == namesNow) matched.Add($"{name}, which tests by name and what each came to: the same list as then"); else differed.Add($"{name}, which tests by name and what each came to: a different list from the record's (the record holds a digest of the names, not the names: which ones differ is in the run's own log)"); }
                                 else if (namesThen != null || namesNow != null) could.Add($"{name}, which tests by name: {(namesThen == null ? "the record holds no list of names for it" : "this go gave no list of names")}, so that isn't compared.");
+                                // Neither has one: how many ran is compared above, and the same number is not the same tests.
+                                else could.Add($"{name}, which tests by name: neither the record nor this go has a list of names, so only how many ran is compared, and a test swapped for another isn't noticed.");
                             }
                         }
                         // Another computer is not something that couldn't be compared: everything above was, and this says what a difference there may come from.
