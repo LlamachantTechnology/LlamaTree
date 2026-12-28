@@ -46,7 +46,15 @@ internal static partial class RecordRedaction
     /// <summary>How many places were redacted, by what was there.</summary>
     internal sealed class Count
     {
-        public int Arguments, Tokens, Machine;
+        public int Arguments, Tokens, Machine, Repeated;
+        /// <summary>Every value that was replaced as a secret, as it was written: what is then looked for in everything else (<see cref="Again"/>). Null: not kept.</summary>
+        public HashSet<string>? Values;
+
+        public void Saw(string value)
+        {
+            // A value that is part of the mark itself would be found in every mark.
+            if (value.Length > 0 && !Mark.Contains(value, StringComparison.Ordinal)) Values?.Add(value);
+        }
     }
 
     /// <summary>
@@ -63,14 +71,14 @@ internal static partial class RecordRedaction
             if (next && !a.StartsWith('-'))
             {
                 next = false;
-                if (count != null) count.Arguments++;
+                if (count != null) { count.Arguments++; count.Saw(a); }
                 shown.Add(Mark);
                 continue;
             }
             next = false;
             if (Named(a) is { } at)
             {
-                if (count != null) count.Arguments++;
+                if (count != null) { count.Arguments++; count.Saw(a[(at + 1)..]); }
                 shown.Add(a[..(at + 1)] + Mark);
             }
             else
@@ -113,8 +121,37 @@ internal static partial class RecordRedaction
     /// <summary>Text with URL sign-ins and anything in a token's shape replaced.</summary>
     public static string Tokens(string text, Count? count = null)
     {
-        text = UrlSignIn().Replace(text, m => { if (count != null) count.Tokens++; return m.Groups["scheme"].Value + Mark + "@"; });
+        text = UrlSignIn().Replace(text, m =>
+        {
+            if (count != null)
+            {
+                // The password of a sign-in, or a sign-in that is one secret with no name before it.
+                count.Tokens++;
+                var signIn = m.Groups["userinfo"].Value;
+                count.Saw(signIn.IndexOf(':') is var colon and >= 0 ? signIn[(colon + 1)..] : signIn);
+            }
+            return m.Groups["scheme"].Value + Mark + "@";
+        });
         return TokenShape().Replace(text, _ => { if (count != null) count.Tokens++; return Mark; });
+    }
+
+    /// <summary>
+    /// Text with every one of <paramref name="values"/> replaced wherever it is written: a value that was taken out of
+    /// a command as a secret is one in a sentence that repeats the command too. A value of six characters or more is
+    /// replaced wherever it occurs, also inside a longer word; a shorter one only where it stands by itself (no letter
+    /// or digit beside it), since two or three characters are found inside ordinary words.
+    /// </summary>
+    public static string Again(string text, IReadOnlyCollection<string> values, Count? count = null)
+    {
+        foreach (var value in values.OrderByDescending(v => v.Length).ThenBy(v => v, StringComparer.Ordinal))
+            for (var at = text.IndexOf(value, StringComparison.Ordinal); at >= 0; at = text.IndexOf(value, at, StringComparison.Ordinal))
+            {
+                if (value.Length < 6 && ((at > 0 && char.IsLetterOrDigit(text[at - 1])) || (at + value.Length < text.Length && char.IsLetterOrDigit(text[at + value.Length])))) { at += value.Length; continue; }
+                text = string.Concat(text.AsSpan(0, at), Mark, text.AsSpan(at + value.Length));
+                at += Mark.Length;
+                if (count != null) count.Repeated++;
+            }
+        return text;
     }
 
     /// <summary>Text with this computer's folders and names replaced: the home folder by ~, the temporary folder by &lt;temp&gt;, the account by &lt;user&gt; and the computer by &lt;host&gt;.</summary>
@@ -154,9 +191,16 @@ internal static partial class RecordRedaction
     public static JsonObject Shared(JsonObject record, MachineDetails? machine = null)
     {
         machine ??= MachineDetails.Here();
-        var count = new Count();
         var copy = (JsonObject)record.DeepClone();
-        JsonNode? Walk(string? key, JsonNode? node)
+        // Twice over the record. The first time only to learn every value the rules take for a secret, wherever it is
+        // first written: a sentence that repeats a command comes before the command in some places and after it in
+        // others. The second time for the copy, where each such value is then replaced in every text there is.
+        var found = new Count { Values = new(StringComparer.Ordinal) };
+        Walk(null, record.DeepClone(), found, []);
+        var count = new Count();
+        var values = found.Values.ToList();
+        Walk(null, copy, count, values);
+        JsonNode? Walk(string? key, JsonNode? node, Count tally, IReadOnlyCollection<string> known)
         {
             switch (node)
             {
@@ -165,30 +209,29 @@ internal static partial class RecordRedaction
                     {
                         // The command in its parts: redacted as parts, where a flag and its value are two of them.
                         if (name == "arguments" && o[name] is JsonArray parts && parts.All(p => p is JsonValue v && v.TryGetValue<string>(out _)))
-                            o[name] = new JsonArray([.. Arguments([.. parts.Select(p => p!.GetValue<string>())], count).Select(a => (JsonNode)Machine(a, machine, count))]);
+                            o[name] = new JsonArray([.. Arguments([.. parts.Select(p => p!.GetValue<string>())], tally).Select(a => (JsonNode)Machine(Again(a, known, tally), machine, tally))]);
                         // The computer the checks ran on, as a fingerprint of its system and where its programs are.
-                        else if (name == "machine" && o[name] is JsonValue) { o[name] = Mark; count.Machine++; }
-                        else if (o[name] is { } child && Walk(name, child) is var shownChild && !ReferenceEquals(shownChild, child)) o[name] = shownChild;
+                        else if (name == "machine" && o[name] is JsonValue) { o[name] = Mark; tally.Machine++; }
+                        else if (o[name] is { } child && Walk(name, child, tally, known) is var shownChild && !ReferenceEquals(shownChild, child)) o[name] = shownChild;
                     }
                     return o;
                 case JsonArray a:
-                    for (var i = 0; i < a.Count; i++) if (a[i] is { } item && Walk(key, item) is var shownItem && !ReferenceEquals(shownItem, item)) a[i] = shownItem;
+                    for (var i = 0; i < a.Count; i++) if (a[i] is { } item && Walk(key, item, tally, known) is var shownItem && !ReferenceEquals(shownItem, item)) a[i] = shownItem;
                     return a;
                 case JsonValue v when v.TryGetValue<string>(out var text):
-                    var shown = key != null && CommandKeys.Contains(key) ? Line(text, count) : Tokens(text, count);
-                    shown = Machine(shown, machine, count);
+                    var shown = key != null && CommandKeys.Contains(key) ? Line(text, tally) : Tokens(text, tally);
+                    shown = Machine(Again(shown, known, tally), machine, tally);
                     return shown == text ? node : JsonValue.Create(shown);
                 default:
                     return node;
             }
         }
-        Walk(null, copy);
         copy["shared"] = true;
         copy["redacted"] = new JsonObject
         {
-            ["arguments"] = count.Arguments, ["tokens"] = count.Tokens, ["machine"] = count.Machine,
-            ["text"] = $"This is a copy made to share. {Places(count.Arguments + count.Tokens)} that looked like a secret and {Places(count.Machine)} naming this computer (its account, home and temporary folders, name and fingerprint) "
-                + $"were replaced by {Mark}, ~, <temp>, <user> or <host>. That is done by rule (flags and names that say a secret follows, sign-ins in URLs, tokens in well-known shapes): a secret written any other way is not found, so read it before you send it. "
+            ["arguments"] = count.Arguments, ["tokens"] = count.Tokens, ["repeated"] = count.Repeated, ["machine"] = count.Machine,
+            ["text"] = $"This is a copy made to share. {Places(count.Arguments + count.Tokens + count.Repeated)} that looked like a secret and {Places(count.Machine)} naming this computer (its account, home and temporary folders, name and fingerprint) "
+                + $"were replaced by {Mark}, ~, <temp>, <user> or <host>. That is done by rule (flags and names that say a secret follows, sign-ins in URLs, tokens in well-known shapes, and every value those rules replaced wherever else it is written): a secret written any other way is not found, so read it before you send it. "
                 + "A command with a redacted argument can't be replayed from this copy.",
         };
         return copy;

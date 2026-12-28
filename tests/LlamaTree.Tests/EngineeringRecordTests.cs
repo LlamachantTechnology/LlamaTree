@@ -109,6 +109,51 @@ public class EngineeringRecordTests
     }
 
     [Fact]
+    public async Task A_shared_copy_of_a_real_run_holds_no_secret_of_a_steps_arguments_anywhere_and_the_record_it_was_made_from_is_unchanged()
+    {
+        // A real run whose one check is started with a secret after a flag that names one, a token in a well-known
+        // shape, and this computer's account, home folder and name: the wrapper takes no notice of any of them.
+        var home = Machine.Home!;
+        string[] secrets = ["sample-value", "ghp_0123456789abcdefghij0123456789abcdef"];
+        var plain = EngineeringReliabilityTests.Checks().Steps[0];
+        var step = new CheckStep
+        {
+            Executable = plain.Executable, TimeoutSeconds = 60, Tests = true, Report = TestReports.JUnit, ReportPath = "out/report.junit",
+            Arguments = [.. plain.Arguments, "--api-key", secrets[0], secrets[1], "--owner", Machine.User!, "--on", Machine.Host!, Path.Combine(home, "src")],
+        };
+        var start = EngineeringExamplesRunTests.Start(null) with { Checks = [EngineeringVerificationTests.Fixture.Profile(step)] };
+        await using var b = await Bench.StartAsync(start, EngineeringExamplesRunTests.Project("&lt;", EngineeringExamplesRunTests.Asserts));
+        await EngineeringExamplesRunTests.PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        EngineeringExamplesRunTests.Write(b.Attempt("fix"), "notes.txt", "2\n");
+        await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Dispatch.Idle, "the checks to pass");
+
+        var record = b.Runs.RecordOf(b.Run, DateTime.UtcNow);
+        var before = record.ToJsonString();
+        var homeInJson = home.Replace("\\", "\\\\");
+        // The control: the step really ran with them, and the full record says so, in the command's parts and in what a step is said to have done.
+        Assert.Contains(secrets[0], record["goes"]![0]!["steps"]![0]!["said"]!.GetValue<string>());
+        foreach (var held in new[] { secrets[0], secrets[1], Machine.User!, Machine.Host!, homeInJson }) Assert.Contains(held, before);
+
+        var copy = RecordRedaction.Shared(record, Machine);
+        var (json, text) = (copy.ToJsonString(), EngineeringRecord.Text(copy));
+
+        Assert.Equal(before, record.ToJsonString());   // the record it was made from is as it was
+        foreach (var (where, all) in new[] { ("the shared JSON", json), ("the shared Markdown", text) })
+        {
+            foreach (var secret in secrets) Assert.False(all.Contains(secret), $"{where} still holds {secret}: {Around(all, secret)}");
+            foreach (var mine in new[] { Machine.User!, Machine.Host!, home, homeInJson, home.Replace('\\', '/') }.Distinct())
+                Assert.False(all.Contains(mine, StringComparison.OrdinalIgnoreCase), $"{where} still holds {mine}: {Around(all, mine)}");
+        }
+        // The command can still be read for what it does: the flag stays, its value doesn't.
+        Assert.Contains("--api-key " + RecordRedaction.Mark, copy["goes"]![0]!["steps"]![0]!["said"]!.GetValue<string>());
+        Assert.Contains("--api-key " + RecordRedaction.Mark, text);
+
+        static string Around(string all, string what) => all.IndexOf(what, StringComparison.OrdinalIgnoreCase) is var at and >= 0 ? all[Math.Max(0, at - 80)..Math.Min(all.Length, at + what.Length + 40)] : "";
+    }
+
+    [Fact]
     public void A_shared_copy_takes_out_secret_looking_arguments_tokens_and_this_computers_details_and_leaves_commits_and_the_original_alone()
     {
         var home = Machine.Home!;
