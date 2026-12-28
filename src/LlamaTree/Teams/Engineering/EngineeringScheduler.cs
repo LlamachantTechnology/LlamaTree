@@ -131,6 +131,18 @@ internal sealed record RecordUsage(IReadOnlyList<UsageReading> Readings) : Engin
 /// </summary>
 internal sealed record OfferLanding(string LandingId, string Result, string? Branch = null, string Tip = "") : EngineeringCommand;
 /// <summary>
+/// The person, or the lead for them, asks for a review of exactly what the latest go at landing combined
+/// (<paramref name="LandingId"/>): a task of kind <see cref="TaskKind.CombinedReview"/> for whoever reviews in this
+/// run, given out and started as a review is. Refused, with why, when there is nothing combined to review, nobody who
+/// reviews, or one is asked for already.
+/// </summary>
+internal sealed record RequestLandingReview(string LandingId) : EngineeringCommand;
+/// <summary>
+/// The branch a go at landing was checked for was seen at another commit since (<paramref name="Tip"/>): what that go
+/// combined won't land, so a review of it that is under way is taken back and one that is in no longer counts.
+/// </summary>
+internal sealed record LandingMoved(string LandingId, string Tip) : EngineeringCommand;
+/// <summary>
 /// What the go <see cref="EngineeringLanding.Id"/> came to, with the evidence of the checks run on it: kept only for
 /// the go that is still the current one, begun by <see cref="OfferLanding"/>. With the landing's state
 /// <see cref="EngineeringLanding.Failed"/> it only ends that go, saying why.
@@ -336,6 +348,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Cancel c => NotUnderWay(run, c.RunId, "stopped", stopping: true) ?? Cancelled(run),
             Restarted => Reopened(run, now),
             OfferLanding c => Offered(run, c, now),
+            RequestLandingReview c => AskedLandingReview(run, c),
+            LandingMoved c => Moved(run, c),
             RecordLanding c => Landed(run, c),
             RecordPreflight c => Preflown(run, c),
             RecordUsage c => Used(run, c),
@@ -362,6 +376,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
                 Mend(run, null, now);
             Ready(run, now);
             Dispatch(run, now);
+            EngineeringCombined.Sync(run);
             if (command is AnswerQuestion or AcceptException or Release or Retry or RequestFix) run.Interventions++;
             foreach (var a in underWay.Where(a => !AttemptStatus.Active(a.Status))) a.EndedAt ??= now;
         }
@@ -435,17 +450,20 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     public static string Status(EngineeringRun run)
     {
         if (run.Phase != RunPhase.Active) return run.Phase;
-        if (run.Tasks.All(t => t.Status == WorkStatus.Accepted))
+        // A review of what would land on a branch that moved is asked for once the run has its result, and is about
+        // the landing: where the run stands is what its own tasks say, whatever becomes of that review.
+        var tasks = run.Tasks.Where(t => t.Kind != TaskKind.CombinedReview).ToList();
+        if (tasks.All(t => t.Status == WorkStatus.Accepted))
         {
             // A reviewer that found something isn't overruled by everything else being done: only by the person.
-            if (run.Tasks.Any(t => t.Kind == TaskKind.Review && t.Exception == null && run.Attempt(t.CurrentAttemptId)?.Verdict != Clean)) return RunStatus.NeedsDecision;
-            return run.Tasks.Any(t => t.Exception != null) ? RunStatus.AcceptedWithException : RunStatus.Verified;
+            if (tasks.Any(t => t.Kind == TaskKind.Review && t.Exception == null && run.Attempt(t.CurrentAttemptId)?.Verdict != Clean)) return RunStatus.NeedsDecision;
+            return tasks.Any(t => t.Exception != null) ? RunStatus.AcceptedWithException : RunStatus.Verified;
         }
-        if (run.Tasks.Any(t => t.Status is WorkStatus.Reserved or WorkStatus.Running or WorkStatus.Submitted))
-            return run.Tasks.Where(t => t.Kind == TaskKind.Implementation).All(t => t.Status == WorkStatus.Accepted) ? RunStatus.Verifying : RunStatus.Active;
+        if (tasks.Any(t => t.Status is WorkStatus.Reserved or WorkStatus.Running or WorkStatus.Submitted))
+            return tasks.Where(t => t.Kind == TaskKind.Implementation).All(t => t.Status == WorkStatus.Accepted) ? RunStatus.Verifying : RunStatus.Active;
         // Nothing is moving. Waiting for the person only then: a question alone doesn't stop the rest.
-        if (run.Tasks.Any(t => t.Status == WorkStatus.Blocked)) return RunStatus.WaitingForUser;
-        if (run.Tasks.Any(t => t.Status is WorkStatus.Failed or WorkStatus.Interrupted)) return RunStatus.NeedsDecision;
+        if (tasks.Any(t => t.Status == WorkStatus.Blocked)) return RunStatus.WaitingForUser;
+        if (tasks.Any(t => t.Status is WorkStatus.Failed or WorkStatus.Interrupted)) return RunStatus.NeedsDecision;
         return RunStatus.Active;
     }
 
@@ -601,7 +619,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
     /// <summary>Whether a ready task is waiting for a free worker to take it itself (see <see cref="ClaimTask"/>), rather than for the app to give it out.</summary>
     internal static bool Claimable(EngineeringRun run, EngineeringTask t, DateTime now) =>
-        t.Status == WorkStatus.Ready && t.Kind != TaskKind.Review && !TaskKind.ByHost(t.Kind) &&
+        t.Status == WorkStatus.Ready && !TaskKind.Reads(t.Kind) && !TaskKind.ByHost(t.Kind) &&
         run.Limits.KeepSessions && run.Workers.Any(w => t.AllowedRoleIds.Contains(w.RoleId) && w.SessionId != null && !Busy(run, w.Id)) &&
         (t.ReadyAt is not { } since || now < since.AddMinutes(run.Limits.LaunchMinutes));
 
@@ -638,7 +656,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     private EngineeringAttempt Attempt(EngineeringRun run, EngineeringTask t, string workerId, string? roleId, DateTime now)
     {
         // It starts from what it depends on, exactly: the accepted results, or the run's base when it depends on nothing.
-        var inputs = t.DependsOn.Select(d => run.TaskOf(d)?.OutputCommit).OfType<string>().Distinct().ToList();
+        // A review of what would land starts from exactly what that go at landing combined.
+        var inputs = t.Kind == TaskKind.CombinedReview && run.Landings.FirstOrDefault(l => l.Id == t.LandingId)?.Commit is { } combined ? [combined]
+            : t.DependsOn.Select(d => run.TaskOf(d)?.OutputCommit).OfType<string>().Distinct().ToList();
         var a = new EngineeringAttempt
         {
             AttemptId = newId(), TaskId = t.Id, Number = run.Attempts.Count(x => x.TaskId == t.Id) + 1, WorkerId = workerId, RoleId = roleId,
@@ -730,20 +750,20 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // Only whoever was given the hand-off knows its id: a result without it isn't that worker's.
         if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(c.HandoffId ?? ""), System.Text.Encoding.UTF8.GetBytes(a!.HandoffId)))
             return No("wrong_handoff", "That isn't the hand-off id this attempt was given.");
-        if (a.Status == AttemptStatus.Accepted || (a.Status == AttemptStatus.Submitted && t.Kind == TaskKind.Review)) return No("already_submitted", "This attempt's result is in already.");
+        if (a.Status == AttemptStatus.Accepted || (a.Status == AttemptStatus.Submitted && TaskKind.Reads(t.Kind))) return No("already_submitted", "This attempt's result is in already.");
         if (string.IsNullOrWhiteSpace(c.Summary)) return No("empty", "Say what you did or found (summary).");
         // Handed in already and not yet confirmed: the same hand-in, asked for again. Nothing is changed and nothing is
         // read from the folder anew; whoever answers offers what was frozen the first time, and the first summary stands.
         if (a.Status == AttemptStatus.Submitted) return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
         var verdict = c.Verdict?.Trim().ToLowerInvariant();
         // A review says clean or findings: one that doesn't say is never taken for clean.
-        if (t.Kind == TaskKind.Review && verdict is not (Clean or Findings)) return No("verdict_required", $"A review ends in a verdict: \"{Clean}\" when nothing needs fixing, \"{Findings}\" otherwise.");
+        if (TaskKind.Reads(t.Kind) && verdict is not (Clean or Findings)) return No("verdict_required", $"A review ends in a verdict: \"{Clean}\" when nothing needs fixing, \"{Findings}\" otherwise.");
         Withdraw(run, a.AttemptId);
-        (a.Status, a.Summary, a.Verdict, a.Deadline, a.Remaining) = (AttemptStatus.Submitted, c.Summary.Trim(), t.Kind == TaskKind.Review ? verdict : null, null, null);
+        (a.Status, a.Summary, a.Verdict, a.Deadline, a.Remaining) = (AttemptStatus.Submitted, c.Summary.Trim(), TaskKind.Reads(t.Kind) ? verdict : null, null, null);
         a.StartedAt ??= now;   // handed in before its brief was seen to be read: that's both
         a.SubmittedAt = now;
         Set(t, WorkStatus.Submitted);
-        if (t.Kind != TaskKind.Review) t.Note = "Handed in, and not yet recorded: LlamaTree is freezing its folder, and its worker has then to confirm what was frozen.";
+        if (!TaskKind.Reads(t.Kind)) t.Note = "Handed in, and not yet recorded: LlamaTree is freezing its folder, and its worker has then to confirm what was frozen.";
         // What it produced is the app's to read, not the worker's to state: its folder is frozen (a review's is compared with what it was given).
         Note(run, EngineeringOperation.Capture, a);
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
@@ -835,7 +855,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (t!.Id != c.TaskId) return No("wrong_task", "That attempt is at another task.");
         if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(c.HandoffId ?? ""), System.Text.Encoding.UTF8.GetBytes(a!.HandoffId)))
             return No("wrong_handoff", "That isn't the hand-off id this attempt was given.");
-        if (t.Kind == TaskKind.Review) return No("no_capture", "A review is handed in in one step, with its verdict: there's nothing frozen to confirm.");
+        if (TaskKind.Reads(t.Kind)) return No("no_capture", "A review is handed in in one step, with its verdict: there's nothing frozen to confirm.");
         var right = CaptureToken(a) is { } token && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(c.Token ?? ""), System.Text.Encoding.UTF8.GetBytes(token));
         if (a.Status == AttemptStatus.Accepted)
             return right && a.OutputCommit == a.FrozenCommit ? new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId } : No("already_submitted", "This attempt's result is recorded already, and that token isn't for it.");
@@ -855,7 +875,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 
-    private static EngineeringResult Captured(EngineeringRun run, Capture c)
+    private EngineeringResult Captured(EngineeringRun run, Capture c)
     {
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
         if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
@@ -865,7 +885,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // The work of someone who writes is recorded in one way only: its folder is frozen, and its worker confirms
         // what was frozen (ConfirmResult). Never by being said to be recorded, whether or not anything is frozen,
         // whatever commit and tree are named, and whoever says so.
-        if (a.WorkerId != Host && t.Kind is not TaskKind.Review)
+        if (a.WorkerId != Host && !TaskKind.Reads(t.Kind))
             return No(ConfirmRequired, "The work of someone who writes is recorded only when its worker confirms what was frozen for it (engineering_submit with the captureToken): nothing was recorded.");
         // A review is recorded once it has been handed in; the app's own work, while it's under way.
         if (!(a.Status == AttemptStatus.Submitted || (a.Status == AttemptStatus.Running && a.WorkerId == Host))) return No("not_submitted", "That attempt has handed nothing in to record.");
@@ -874,6 +894,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         (a.Status, a.OutputCommit, a.OutputTree, a.FolderUnchanged, a.Deadline) = (AttemptStatus.Accepted, commit, commit == null ? null : c.OutputTree, c.Unchanged, null);
         (t.OutputCommit, t.Note) = (commit, a.WorkerId == Host ? t.Note : null);
         Set(t, WorkStatus.Accepted);
+        // The run was over before this review was asked for: its session isn't kept for anything more.
+        if (t.Kind == TaskKind.CombinedReview) Note(run, EngineeringOperation.Stop, a);
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 
@@ -1286,13 +1308,15 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// Notes a go at landing as begun, for a run that has a result to take. Whatever go was still out is ended: there
     /// is one current go, the last begun.
     /// </summary>
-    private static EngineeringResult Offered(EngineeringRun run, OfferLanding c, DateTime now)
+    private EngineeringResult Offered(EngineeringRun run, OfferLanding c, DateTime now)
     {
         if (Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException) || run.CandidateTask()?.OutputCommit is not { } candidate) return No("no_result", "This run has no result to take.");
         if (c.Result != candidate) return No(StaleLanding, "The run's result isn't the commit this was to be prepared for any more.");
         if (c.LandingId.Length == 0 || run.Landings.Any(l => l.Id == c.LandingId)) return No("landing_exists", "A check against the branch was begun under that id before.");
         foreach (var open in run.Landings.Where(l => l.State == EngineeringLanding.Pending))
             open.Abandon("Another check against your branch was begun before this one had finished, so this one came to nothing.");
+        // A review of what an earlier go combined is of something that won't land now: taken back, and what it hands in later isn't kept.
+        TakeBackCombined(run, null, "The result was checked against your branch again, so what this review was given is no longer what would land.");
         run.Landings.Add(new EngineeringLanding
         {
             Id = c.LandingId, State = EngineeringLanding.Pending, PlanRevision = run.PlanRevision, Profiles = Profiles(run), Result = candidate, Tip = c.Tip, Branch = c.Branch, At = now,
@@ -1336,6 +1360,59 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         run.Landings[at] = c.Landing;
         EngineeringBehaviour.Stamp(run);
         return new EngineeringResult();
+    }
+
+    public const string NothingCombined = "nothing_combined", NoReviewer = "no_reviewer", AlreadyAsked = "already_asked";
+
+    /// <summary>
+    /// Asks for a review of what the latest go at landing combined: a task for whoever reviews in this run, started
+    /// from that commit exactly, in a session of its own that can't change files. It waits for a free reviewer under
+    /// the same limits as any task. Refused with why when it can't be asked (<see cref="EngineeringCombined.WhyNot"/>).
+    /// </summary>
+    private EngineeringResult AskedLandingReview(EngineeringRun run, RequestLandingReview c)
+    {
+        if (EngineeringCombined.WhyNot(run, c.LandingId) is var (code, why)) return No(code, why);
+        var landing = run.Landings[^1];
+        var task = new EngineeringTask
+        {
+            Id = newId(), Key = "", Kind = TaskKind.CombinedReview, LandingId = landing.Id, Order = run.Tasks.Count, Status = WorkStatus.Pending,
+            Title = $"Review of what would land on {landing.Branch ?? "your branch"}: the result combined with it ({landing.Commit![..Math.Min(10, landing.Commit.Length)]})",
+            AllowedRoleIds = [.. run.Roles.Where(r => r.Reviews).Select(r => r.Id)],
+            Acceptance = ["Read the combined result itself: the run's result together with what the branch gained since the run began.", $"Give a verdict: \"{Clean}\" when nothing needs fixing, \"{Findings}\" otherwise."],
+        };
+        run.Tasks.Add(task);
+        return new EngineeringResult { TaskId = task.Id };
+    }
+
+    /// <summary>Notes that the branch a go at landing was checked for has moved on, and takes back a review of what that go combined.</summary>
+    private EngineeringResult Moved(EngineeringRun run, LandingMoved c)
+    {
+        if (run.Landings.FirstOrDefault(l => l.Id == c.LandingId) is not { } landing) return No(StaleLanding, "There's no such check against the branch in this run.");
+        if (c.Tip.Length == 0 || c.Tip == landing.Tip || landing.MovedTo == c.Tip) return new EngineeringResult { Replayed = true };
+        landing.MovedTo = c.Tip;
+        TakeBackCombined(run, landing.Id, "Your branch moved again while this review was under way, so what it was given is no longer what would land.");
+        return new EngineeringResult();
+    }
+
+    /// <summary>
+    /// Takes back every review of a combined result that isn't in yet (of <paramref name="landingId"/>, or of every go
+    /// at landing): its go is over, its session is stopped, and a review handed in for it later is refused as any
+    /// result for a go that is over.
+    /// </summary>
+    private void TakeBackCombined(EngineeringRun run, string? landingId, string why)
+    {
+        foreach (var t in run.Tasks.Where(t => t.Kind == TaskKind.CombinedReview && (landingId == null || t.LandingId == landingId) && t.Status is not (WorkStatus.Accepted or WorkStatus.Cancelled or WorkStatus.Failed)))
+        {
+            if (run.Attempt(t.CurrentAttemptId) is { } a && AttemptStatus.Active(a.Status))
+            {
+                Withdraw(run, a.AttemptId);
+                (a.Status, a.Deadline, a.Error) = (AttemptStatus.Revoked, null, why);
+                foreach (var op in run.Operations.Where(o => o.AttemptId == a.AttemptId && o.State == EngineeringOperation.PendingState)) op.State = EngineeringOperation.Done;
+                Note(run, EngineeringOperation.Stop, a);
+            }
+            Set(t, WorkStatus.Cancelled);
+            t.Note = why;
+        }
     }
 
     /// <summary>Why a new version of the examples isn't taken: it isn't for this run's starting commit, or isn't newer than what the run holds.</summary>

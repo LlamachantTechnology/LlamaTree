@@ -160,7 +160,7 @@ internal static partial class EngineeringBoard
     /// with nothing handed in and waiting, and for a review, which is handed in in one step.
     /// </summary>
     public static string? HandIn(EngineeringRun run, EngineeringTask t) =>
-        t.Kind == TaskKind.Review || run.Attempt(t.CurrentAttemptId) is not { Status: AttemptStatus.Submitted } a || a.WorkerId == EngineeringScheduler.Host ? null
+        TaskKind.Reads(t.Kind) || run.Attempt(t.CurrentAttemptId) is not { Status: AttemptStatus.Submitted } a || a.WorkerId == EngineeringScheduler.Host ? null
         : AttemptStatus.Frozen(a) ? "frozen" : "capturePending";
 
     /// <summary>What one step of a go at the checks came to, in a line for the person: its outcome, and whatever limits what that says.</summary>
@@ -256,7 +256,7 @@ internal static partial class EngineeringBoard
     /// What the reviews say of what a landing offers, in words: from the reviews there were (<see cref="EngineeringLanding.Reviews"/>),
     /// never from the commit being the same as the result. Null when nothing is offered or nothing is known.
     /// </summary>
-    public static string? LandingReviews(EngineeringLanding l) => l.Reviews switch
+    public static string? LandingReviews(EngineeringLanding l) => EngineeringCombined.Text(l) ?? l.Reviews switch
     {
         ReviewFact.Clean => "this is the very commit the run's reviews were of, and they were clean",
         ReviewFact.Waived => "this is the very commit the run's reviews were of; a reviewer found something, which was accepted as it is",
@@ -285,6 +285,8 @@ internal static partial class EngineeringBoard
         ["contained"] = landing.Outcome == LandingOutcome.Taken,
         ["command"] = current ? Take(landing.Commit!) : null, ["confirm"] = current ? Taken(landing.Commit!, landing.Tree) : null, ["at"] = landing.At.ToString("o"),
         ["reviewed"] = landing.Reviewed, ["reviews"] = landing.Reviews, ["reviewsText"] = LandingReviews(landing), ["checks"] = landing.Checks, ["label"] = landing.Label,
+        // The review of the combined commit itself, where one was asked for: where it stands, why, and what it found.
+        ["combinedReview"] = landing.Combined, ["combinedReviewWhy"] = landing.CombinedWhy, ["combinedVerdict"] = landing.CombinedVerdict, ["combinedSummary"] = landing.CombinedSummary, ["movedTo"] = landing.MovedTo,
         // What the examples you gave show of this very tree; null for a run that keeps none.
         ["behaviour"] = landing.Behaviour, ["behaviourText"] = landing.Behaviour == null ? null : EngineeringBehaviour.StateText(landing.Behaviour), ["behaviourWhy"] = landing.BehaviourWhy,
         ["result"] = landing.Result, ["resultTree"] = landing.ResultTree, ["tipTree"] = landing.TipTree, ["movedAgain"] = landing.MovedAgain,
@@ -335,6 +337,14 @@ internal static partial class EngineeringBoard
     }
 
     private static string Short(string? commit) => commit is { Length: > 0 } ? commit[..Math.Min(10, commit.Length)] : "no commit LlamaTree could read";
+
+    /// <summary>
+    /// Whether a review of what the latest go at landing combined can be asked for, as the window's button and the
+    /// lead's tool are told: the go it would be for, and why not when it can't be. Null when the latest go combined
+    /// nothing (the branch hadn't moved, or there is no go): there is then no such review to speak of.
+    /// </summary>
+    public static JsonObject? ReviewCombined(EngineeringRun run) => run.Landings.LastOrDefault() is { } latest && EngineeringCombined.Combination(latest)
+        ? new JsonObject { ["landing"] = latest.Id, ["can"] = EngineeringCombined.WhyNot(run) == null, ["whyNot"] = EngineeringCombined.WhyNot(run)?.Why } : null;
 
     /// <summary>The latest go of <paramref name="offer"/> as it is carried (see <see cref="Landing"/>); null when there is none.</summary>
     public static JsonObject? Latest(LandingOffer offer) => offer.Latest is { } l ? Landing(l, offer.Current, l.Takeable && !offer.Current) : null;
@@ -422,6 +432,8 @@ internal static partial class EngineeringBoard
                 ["command"] = offer.Command, ["confirm"] = offer.Confirm, ["withheld"] = offer.Withheld, ["combined"] = offer.Combined,
                 ["tree"] = result.Tree, ["takes"] = offer.Commit, ["takesTree"] = offer.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
                 ["landing"] = Latest(offer), ["earlier"] = EarlierGoes(offer),
+                // "Review combined result": whether it can be asked for now, and why not when it can't. Null when what would land isn't a combination.
+                ["reviewCombined"] = ReviewCombined(run),
             } : null,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
             ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds,
@@ -596,7 +608,7 @@ internal static partial class EngineeringBoard
             var (label, tone) = t.Status switch
             {
                 WorkStatus.Accepted when t.Exception != null => ("Accepted as it is", "warning"),
-                WorkStatus.Accepted when t.Kind == TaskKind.Review && a?.Verdict == EngineeringScheduler.Findings => ("Found something", "warning"),
+                WorkStatus.Accepted when TaskKind.Reads(t.Kind) && a?.Verdict == EngineeringScheduler.Findings => ("Found something", "warning"),
                 WorkStatus.Accepted => ("Done", "success"),
                 WorkStatus.Running or WorkStatus.Reserved => ("Working", "info"),
                 // Handed in by someone who writes is not recorded: its folder is to be frozen, and its worker to confirm what was.
@@ -608,7 +620,7 @@ internal static partial class EngineeringBoard
                 WorkStatus.Cancelled => ("Stopped", "neutral"),
                 _ => ("Waiting", "neutral"),
             };
-            var kind = t.Kind switch { TaskKind.Integration => "Combine", TaskKind.Verification => "Checks", TaskKind.Review => "Review", TaskKind.Fix => "Mend", _ => "Task" };
+            var kind = t.Kind switch { TaskKind.Integration => "Combine", TaskKind.Verification => "Checks", TaskKind.Review => "Review", TaskKind.CombinedReview => "Review of what would land", TaskKind.Fix => "Mend", _ => "Task" };
             var item = new JsonObject
             {
                 ["key"] = kind,

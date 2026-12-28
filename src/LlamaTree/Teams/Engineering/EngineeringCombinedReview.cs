@@ -1,0 +1,105 @@
+namespace LlamaTree.Teams.Engineering;
+
+/// <summary>
+/// "Review combined result": what a run keeps of the reviews asked for of what would land on a branch that moved, and
+/// what that makes of the landing. Worked out in one place from the run (its tasks of kind
+/// <see cref="TaskKind.CombinedReview"/>, their goes, and the landing each is for) by <see cref="CombinedReviewRules"/>,
+/// so the rules, the window, the lead's tools and the record say the same. It gates only what the landing is called:
+/// the command to take it is offered as before, with the review shown as it stands.
+/// </summary>
+internal static class EngineeringCombined
+{
+    /// <summary>Whether a go at landing combined the result with a branch that moved, and the combination passed: the only thing such a review is made of.</summary>
+    public static bool Combination(EngineeringLanding l) => l is { Stands: EngineeringLanding.Done, Outcome: LandingOutcome.Passed, Commit: not null, Tree: not null } && l.Commit != l.Result;
+
+    /// <summary>The task that is reviewing <paramref name="landing"/> now, or waiting to: null when none is.</summary>
+    public static EngineeringTask? Open(EngineeringRun run, EngineeringLanding landing) =>
+        run.Tasks.LastOrDefault(t => t.Kind == TaskKind.CombinedReview && t.LandingId == landing.Id && (WorkStatus.Held(t.Status) || t.Status is WorkStatus.Ready or WorkStatus.Pending));
+
+    /// <summary>
+    /// Whether a review of the latest go at landing can be asked for now: null when it can, else why not in words.
+    /// Said in the same words to the person and to the lead, and what the window's button and the lead's tool go by.
+    /// </summary>
+    public static (string Code, string Why)? WhyNot(EngineeringRun run, string? landingId = null)
+    {
+        if (run.Phase == RunPhase.Cancelled) return ("cancelled", "This run was stopped.");
+        if (EngineeringScheduler.Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException)) return ("no_result", "This run has no result to take yet, so there is nothing combined with your branch to review.");
+        if (run.Landings.LastOrDefault() is not { } latest) return (EngineeringScheduler.NothingCombined, "The result hasn't been checked against your branch yet. Check it first: a review of the combined result is of what that check combines.");
+        if (landingId != null && latest.Id != landingId) return (EngineeringScheduler.StaleLanding, "That check against your branch isn't the latest one any more, so nothing is reviewed for it. Read where the run stands and ask for the latest.");
+        if (latest.Stands == EngineeringLanding.Pending) return (EngineeringScheduler.NothingCombined, "The result is still being checked against your branch. Ask once that is done.");
+        if (latest.Outcome == LandingOutcome.AsItIs) return (EngineeringScheduler.NothingCombined, "Your branch hadn't moved: what would land is the run's result itself, and the run's own reviews are of it. There is nothing combined to review.");
+        if (!Combination(latest)) return (EngineeringScheduler.NothingCombined, "The last check against your branch left nothing combined that passed the run's checks, so there is nothing to review.");
+        if (latest.Result != run.CandidateTask()?.OutputCommit) return (EngineeringScheduler.StaleLanding, "The run's result has changed since that check against your branch. Check it against your branch again.");
+        if (latest.MovedTo != null) return (EngineeringScheduler.StaleLanding, $"Your branch has moved again since the result was checked against it, so what was combined won't land. Check it against your branch again, then ask.");
+        if (!run.Roles.Any(r => r.Reviews)) return (EngineeringScheduler.NoReviewer, "This run has nobody who reviews, so there is no one to review the combined result. It can be taken as it is, checked and not reviewed; a run started with a reviewer can have it reviewed.");
+        if (Open(run, latest) != null) return (EngineeringScheduler.AlreadyAsked, "A review of this combined result has been asked for already, and isn't in yet.");
+        if (latest.Combined == CombinedReviewState.Valid) return (EngineeringScheduler.AlreadyAsked, "This combined result has been reviewed already, by a fresh session, for your branch as it is.");
+        return null;
+    }
+
+    /// <summary>
+    /// Brings what each landing keeps of its reviews in line with the run, and what the landing is called with that.
+    /// Each go at such a review is noted once it has a session (new for it or not), and as in once its review is
+    /// recorded; one that was taken back or failed stays as not in. Called after everything that changes the run.
+    /// </summary>
+    public static void Sync(EngineeringRun run)
+    {
+        foreach (var t in run.Tasks.Where(t => t.Kind == TaskKind.CombinedReview))
+        {
+            if (run.Landings.FirstOrDefault(l => l.Id == t.LandingId) is not { Commit: { } commit, Tree: { } tree } landing) continue;
+            foreach (var a in run.Attempts.Where(a => a.TaskId == t.Id))
+            {
+                var at = landing.CombinedReviews.FindIndex(r => r.AttemptId == a.AttemptId);
+                // A go that ended without a review (taken back, failed, out of time) never was one: nothing is kept of it here.
+                if (a.SessionId == null || !(AttemptStatus.Active(a.Status) || a.Status == AttemptStatus.Accepted))
+                {
+                    if (at >= 0) landing.CombinedReviews.RemoveAt(at);
+                    continue;
+                }
+                // What it was given: the combined commit, for the branch as it was when the go at landing checked it.
+                var given = at >= 0 ? landing.CombinedReviews[at] : new CombinedReview(a.AttemptId, commit, tree, landing.Tip, Fresh: !run.Attempts.Any(o => o != a && o.SessionId == a.SessionId), Finished: false);
+                var now = given with { Finished = a.Status == AttemptStatus.Accepted && a.Verdict != null };
+                if (at < 0) landing.CombinedReviews.Add(now);
+                else landing.CombinedReviews[at] = now;
+            }
+        }
+        foreach (var l in run.Landings.Where(l => l.CombinedReviews.Count > 0 || run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == l.Id)))
+        {
+            if (l is not { Commit: { } commit, Tree: { } tree }) continue;
+            var verdict = CombinedReviewRules.Judge(commit, tree, l.MovedTo ?? l.Tip, l.CombinedReviews);
+            // Asked for, and nobody has it yet: under way, as far as the person is concerned.
+            var waiting = verdict.State is CombinedReviewState.None or CombinedReviewState.Invalidated && l.MovedTo == null && Open(run, l) != null;
+            var counted = verdict.State == CombinedReviewState.Valid ? run.Attempt(verdict.Review!.AttemptId) : null;
+            (l.Combined, l.CombinedWhy, l.CombinedVerdict, l.CombinedSummary) = waiting
+                ? (CombinedReviewState.Pending, "A review of the combined result has been asked for, and is waiting for a session to make it.", null, null)
+                : verdict.State == CombinedReviewState.None && l.MovedTo != null
+                ? (CombinedReviewState.Invalidated, $"Your branch moved again (to {l.MovedTo[..Math.Min(10, l.MovedTo.Length)]}) after a review of the combined result was asked for, so what was to be reviewed won't land. Check the result against your branch again, then ask.", null, null)
+                : (verdict.State, verdict.Why, counted?.Verdict, counted?.Summary);
+            var clean = counted?.Verdict == EngineeringScheduler.Clean;
+            l.Reviews = l.Combined switch
+            {
+                CombinedReviewState.Valid => clean ? ReviewFact.Clean : ReviewFact.Findings,
+                CombinedReviewState.Pending => ReviewFact.Pending,
+                CombinedReviewState.Invalidated => ReviewFact.Stale,
+                _ => run.Roles.Any(r => r.Reviews) ? ReviewFact.Pending : ReviewFact.NotRequested,
+            };
+            l.Reviewed = clean;
+            // Verified, for what would land, only with all of it: its own checks passed, the examples (where the run
+            // keeps any) hold on it, a fresh session read this very commit for the branch as it is and found nothing,
+            // and the run's own result is verified, since the combination can't be more than what it is made of.
+            l.Label = clean && Combination(l) && l.Checks == CheckFact.Passed && l.Behaviour is null or OriginState.Shown or OriginState.NotApplicable
+                && ResultDecision.Of(run).Label == ResultLabel.Verified ? ResultLabel.Verified : null;
+        }
+    }
+
+    /// <summary>What the review of the combined commit came to, in words for the person; null when none was ever asked for.</summary>
+    public static string? Text(EngineeringLanding l) => l.Combined switch
+    {
+        null => null,
+        CombinedReviewState.Valid when l.CombinedVerdict == EngineeringScheduler.Clean => "reviewed as it would land: a fresh session read the combined result itself, for your branch as it was checked, and found nothing to fix",
+        CombinedReviewState.Valid => "reviewed as it would land, and the reviewer found something" + (l.CombinedSummary is { Length: > 0 } said ? $" (\"{(said.Length > 300 ? said[..299] + "…" : said)}\")" : "") + ": it is yours to take as it is or not",
+        CombinedReviewState.Pending => "being reviewed as it would land: a review of the combined result itself has been asked for and isn't in yet",
+        CombinedReviewState.Invalidated => "its review no longer counts: " + l.CombinedWhy,
+        _ => "not reviewed as it would land: " + l.CombinedWhy,
+    };
+}

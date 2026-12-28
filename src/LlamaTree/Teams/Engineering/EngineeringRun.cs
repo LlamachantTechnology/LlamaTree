@@ -46,8 +46,17 @@ internal static class TaskKind
     /// the candidate exactly. What it hands in is the next candidate, checked and reviewed afresh. Added by the app, never by a plan.
     /// </summary>
     public const string Fix = "fix";
+    /// <summary>
+    /// An agent reads what would land on a branch that moved (the run's result combined with it, a commit of its own)
+    /// and gives a verdict: asked for by the person once the run has a result, for one go at landing
+    /// (<see cref="EngineeringTask.LandingId"/>). It is given out, started and handed in as a review is, and settles
+    /// nothing about the run's own result: the run stays over while it is made.
+    /// </summary>
+    public const string CombinedReview = "combinedReview";
 
     public static bool ByHost(string kind) => kind is Integration or Verification;
+    /// <summary>Whether a task of this kind reads and changes nothing: a review of the candidate, or of what would land.</summary>
+    public static bool Reads(string kind) => kind is Review or CombinedReview;
 }
 
 internal static class WorkStatus
@@ -155,6 +164,8 @@ internal sealed class EngineeringTask
     public int TaskVersion { get; set; }
     public string? CurrentAttemptId { get; set; }
     public DateTime? ReadyAt { get; set; }
+    /// <summary>For a <see cref="TaskKind.CombinedReview"/>: the go at landing whose combined commit it is a review of.</summary>
+    public string? LandingId { get; set; }
     /// <summary>The commit that holds its accepted result, which the tasks that depend on it start from.</summary>
     public string? OutputCommit { get; set; }
     /// <summary>Why it's ready and not started, or failed, in words for the board.</summary>
@@ -754,7 +765,8 @@ internal sealed class EngineeringRun
     // 4: the requests between tasks and what was decided on them, the choice to keep reviews independent, what each
     //    session used reading by reading, and each go at the checks with what it was for and how long it waited:
     //    a LlamaTree writing 3 would drop all of these. Format 4 has not been released, so what came after is under
-    //    it too: the person's kept examples and what applying them came to, and what a go flagged in the work's own tests.
+    //    it too: the person's kept examples and what applying them came to, what a go flagged in the work's own tests,
+    //    and a review of what would land on a branch that moved (a kind of task, and what a landing keeps of it).
     public const int CurrentSchema = 4;
 
     public static readonly JsonSerializerOptions Json = Workflow.Json;

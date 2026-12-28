@@ -126,6 +126,13 @@ internal static class EngineeringRecord
                 // What the reviews and the checks say of this very tree, from the reviews there were: a combination is checked on its own, and reviewed by nobody.
                 ["reviewed"] = l.Reviewed, ["reviews"] = l.Reviews, ["checks"] = l.Checks, ["label"] = l.Label, ["reviewScope"] = EngineeringBoard.LandingReviews(l),
                 ["behaviour"] = l.Behaviour, ["behaviourWhy"] = l.BehaviourWhy,
+                // Each review that was asked for of the combined commit itself, as it was given, and where that leaves it.
+                ["combinedReview"] = l.Combined, ["combinedReviewWhy"] = l.CombinedWhy, ["combinedVerdict"] = l.CombinedVerdict, ["combinedSummary"] = l.CombinedSummary, ["movedTo"] = l.MovedTo,
+                ["combinedReviews"] = new JsonArray([.. l.CombinedReviews.Select(r => (JsonNode)new JsonObject
+                {
+                    ["attempt"] = r.AttemptId, ["commit"] = r.Commit, ["tree"] = r.Tree, ["targetTip"] = r.TargetTip, ["freshSession"] = r.Fresh, ["finished"] = r.Finished,
+                    ["verdict"] = run.Attempt(r.AttemptId)?.Verdict, ["summary"] = run.Attempt(r.AttemptId)?.Summary,
+                })]),
                 ["heldAgainst"] = new JsonArray([.. l.Compared.Select(c => (JsonNode)c)]), ["missingTests"] = new JsonArray([.. l.Missing.Select(m => (JsonNode)m)]),
                 ["take"] = offer != null && offer.Current && l == offer.Latest ? offer.Command : null,
             })]),

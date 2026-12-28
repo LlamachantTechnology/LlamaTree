@@ -88,7 +88,7 @@ public class EngineeringToolTests : IAsyncLifetime
         // On: the same, and the run's own after them. Every session sees them, as a run can be started for it later.
         var listed = await NamesAsync(mcp);
         Assert.Equal(plain.Concat(["engineering_status", "engineering_plan", "engineering_wait", "engineering_submit", "engineering_claim", "engineering_brief", "engineering_question",
-            "engineering_ask_peer", "engineering_decide", "engineering_withdraw", "engineering_read"]).ToArray(), listed);
+            "engineering_ask_peer", "engineering_decide", "engineering_withdraw", "engineering_review_landing", "engineering_read"]).ToArray(), listed);
 
         // Listed or not, a session that isn't in a run is told so, and nothing happens.
         var (refused, text) = await CallAsync("someone-else", "engineering_status");

@@ -54,7 +54,9 @@ internal static class EngineeringFeature
 
     /// <summary>The live run <paramref name="session"/> leads or works in, or null.</summary>
     public static EngineeringRun? RunOf(string session, IEnumerable<EngineeringRun> runs) =>
-        runs.FirstOrDefault(r => Live(r) && (r.LeadSessionId == session || r.Workers.Any(w => w.SessionId == session)));
+        runs.FirstOrDefault(r => Live(r) && (r.LeadSessionId == session || r.Workers.Any(w => w.SessionId == session)))
+        // A run that is over still has whoever is reviewing what would land for it: that session is in it until its review is in or taken back.
+        ?? runs.FirstOrDefault(r => r.Phase == RunPhase.Active && r.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && r.Attempt(t.CurrentAttemptId) is { } a && AttemptStatus.Active(a.Status) && a.SessionId == session));
 
     /// <summary>
     /// The runs <paramref name="session"/> led that are over (stopped ones too), the latest first: what it may still

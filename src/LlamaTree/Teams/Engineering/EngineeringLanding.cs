@@ -88,6 +88,22 @@ internal sealed class EngineeringLanding
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public List<BehaviourEvidence>? Applied { get; set; }
+    /// <summary>
+    /// Each review that was asked for of this go's combined commit (<see cref="TaskKind.CombinedReview"/>), as it was
+    /// given: which commit and tree, for the branch at which commit, in a session new for it or not, and whether it is
+    /// in. Which of them counts is <see cref="CombinedReviewRules.Judge"/>'s to say.
+    /// </summary>
+    public List<CombinedReview> CombinedReviews { get; set; } = [];
+    /// <summary>The commit the branch was later seen at, when it was seen to have moved on from <see cref="Tip"/>: a review given for the branch as it was is then of something that won't land.</summary>
+    public string? MovedTo { get; set; }
+    /// <summary>
+    /// Where the review of the combined commit stands (a <see cref="CombinedReviewState"/>), why in words, and what
+    /// the review that counts found (clean or findings, with what it said). Null when none was ever asked for.
+    /// </summary>
+    public string? Combined { get; set; }
+    public string? CombinedWhy { get; set; }
+    public string? CombinedVerdict { get; set; }
+    public string? CombinedSummary { get; set; }
     /// <summary>How the checks on the combination were held against the branch as it was and the run's result, a line each.</summary>
     public List<string> Compared { get; set; } = [];
     /// <summary>Tests of either that the combination no longer runs, by name where names are known.</summary>

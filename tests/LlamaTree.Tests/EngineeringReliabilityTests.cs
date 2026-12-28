@@ -54,7 +54,7 @@ public class EngineeringReliabilityTests
     /// out differently with the source broken in a copy, which is what shows that they read the copy they are given
     /// (a command that only stopped before any test would show that it builds the copy, and nothing of its tests).
     /// </summary>
-    private static (string, string)[] Project =>
+    internal static (string, string)[] Project =>
     [
         ("lib.py", "x = 1\n"), ("c.txt", "1\n"), ("report.junit.src", Junit(cFails: false)), ("bad.junit.src", Junit(cFails: true)),
         .. Fixture.Script("wrapper",
@@ -466,6 +466,29 @@ public class EngineeringReliabilityTests
             foreach (var shownLanding in new[] { ("the page", page["take"]?["landing"]), ("the lead's tool", view["landing"]) })
                 if (shownLanding.Item2 is { } one0 && run.Landings.FirstOrDefault(l => l.Id == S(one0["id"])) is { } its)
                     Same("the kept examples, on the latest check against the branch", $"{its.Behaviour}: {its.BehaviourWhy}", (shownLanding.Item1, $"{S(one0["behaviour"])}: {S(one0["behaviourWhy"])}"));
+
+            // A review of what would land on a branch that moved: where it stands is worked out here from the rules and
+            // the run's own goes at it, and is what the landing keeps and every place carries. What would land is called
+            // verified only with a fresh review of that very commit, for the branch as it is, that found nothing.
+            foreach (var l in run.Landings.Where(l => l.Commit != null && l.Tree != null && run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == l.Id)))
+            {
+                var judged = CombinedReviewRules.Judge(l.Commit!, l.Tree!, l.MovedTo ?? l.Tip, l.CombinedReviews);
+                var open = run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == l.Id && t.Status is WorkStatus.Pending or WorkStatus.Ready or WorkStatus.Reserved or WorkStatus.Running or WorkStatus.Submitted);
+                var expected = judged.State is CombinedReviewState.Valid or CombinedReviewState.Pending ? judged.State : l.MovedTo == null && open ? CombinedReviewState.Pending : l.MovedTo != null ? CombinedReviewState.Invalidated : judged.State;
+                Same($"the review of what {l.Id} combined", expected, ("the run", l.Combined));
+                var clean = judged.State == CombinedReviewState.Valid && run.Attempt(judged.Review!.AttemptId)?.Verdict == EngineeringScheduler.Clean;
+                Same($"what {l.Id} would land is called", clean && decision.Label == ResultLabel.Verified && l.Checks == CheckFact.Passed ? ResultLabel.Verified : null, ("the run", l.Label));
+                Same($"whether {l.Id} was reviewed as it would land", clean ? "true" : "false", ("the run", l.Reviewed == true ? "true" : "false"));
+                foreach (var r in l.CombinedReviews)
+                    if (run.Attempt(r.AttemptId) is not { } go || (r.Commit, r.Tree) != (l.Commit, l.Tree) || go.StartCommit != l.Commit || r.Finished != (go.Status == AttemptStatus.Accepted)) wrong.Add($"the review of what {l.Id} combined: a review is kept that isn't of that commit, or isn't as its go stands");
+            }
+            static string Combined(JsonNode? l) => $"{S(l?["id"])} {S(l?["combinedReview"])} {S(l?["combinedVerdict"])} {S(l?["label"])} {S(l?["reviews"])} {l?["reviewed"]} moved to {S(l?["movedTo"])}: {S(l?["combinedReviewWhy"])}";
+            string CombinedKept(EngineeringLanding l) => $"{l.Id} {l.Combined} {l.CombinedVerdict} {l.Label} {l.Reviews} {(l.Reviewed is { } read ? read ? "true" : "false" : "")} moved to {l.MovedTo}: {l.CombinedWhy}";
+            Same("the review of each combined result", Lines(run.Landings.Select(CombinedKept)), ("the record", Lines(record["landings"]!.AsArray().Select(Combined))));
+            foreach (var (where, one0) in new[] { ("the page", page["take"]?["landing"]), ("the lead's tool", view["landing"]) })
+                if (one0 != null && run.Landings.FirstOrDefault(l => l.Id == S(one0["id"])) is { } its) Same("the review of the latest combined result", CombinedKept(its), (where, Combined(one0)));
+            Same("whether a review of the combined result can be asked for", page["take"]?["reviewCombined"]?.ToJsonString(), ("the lead's tool", view["reviewCombined"]?.ToJsonString()));
+            Same("whether a review of the combined result can be asked for", over && page["take"] != null ? EngineeringBoard.ReviewCombined(run)?.ToJsonString() : null, ("the page", page["take"]?["reviewCombined"]?.ToJsonString()));
 
             // The same for the checks as they were tried before the work came in, which the lead isn't shown.
             foreach (var (p, i) in (run.Preflight?.Checks ?? []).Select((p, i) => (p, i)))

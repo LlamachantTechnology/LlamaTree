@@ -211,6 +211,9 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             unseen.TryRemove(runId, out _);
             return;
         }
+        // Seen to have moved, with a review of what was combined asked for: that is kept with the run, since the review is then of something that won't land.
+        if (trouble == null && where.Tip is { } tip && tip != latest.Tip && Of(runId) is { } reviewed && reviewed.Run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == latest.Id))
+            await reviewed.SendAsync(new LandingMoved(latest.Id, tip));
         offered.TryRemove(runId, out _);
         unseen[runId] = trouble != null
             ? $"LlamaTree couldn't read your branch just now ({trouble}), so what was checked for it as it was at {Short(latest.Tip)} isn't offered. Check it against your branch again."
@@ -504,6 +507,21 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         var result = await coordinator.SendAsync(new KeepAcceptance(set));
         if (!result.Ok) throw new ArgumentException(result.Message ?? "The run didn't take the new examples.");
         return set;
+    }
+
+    /// <summary>
+    /// "Review combined result", as the window's button asks for it: a review of exactly what the latest check against
+    /// the branch combined. The branch is looked at first. Throws <see cref="ArgumentException"/> with why, in words
+    /// for the person, when there is nothing combined to review, nobody who reviews, or one is asked for already.
+    /// </summary>
+    public async Task<string> ReviewLandingAsync(string runId, string folder)
+    {
+        var coordinator = Of(runId) ?? throw new ArgumentException("That run isn't here any more.");
+        if (HeldOf(runId) != null) throw new ArgumentException("This run is held until it can be saved, so nothing is asked of it.");
+        await RevalidateAsync(runId, folder);
+        if (EngineeringCombined.WhyNot(coordinator.Run) is var (_, why)) throw new ArgumentException(why);
+        var asked = await coordinator.SendAsync(new RequestLandingReview(coordinator.Run.Landings[^1].Id));
+        return asked.Ok ? asked.TaskId! : throw new ArgumentException(asked.Message ?? "The review couldn't be asked for.");
     }
 
     /// <summary>The live run <paramref name="session"/> leads or works in, or null.</summary>

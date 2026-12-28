@@ -300,6 +300,12 @@ internal sealed partial class AppHost
             return null;
         }
 
+        if (type == "engineering.reviewLanding")
+        {
+            // "Review combined result": a reviewer of the run reads exactly what the latest check against the branch combined.
+            return new { task = await runs.ReviewLandingAsync(coordinator.Run.RunId, LandingFolder(coordinator.Run)) };
+        }
+
         if (type == "engineering.acceptance")
         {
             // A new version of the examples the run's result is held to, given by the person: the earlier ones stay kept.

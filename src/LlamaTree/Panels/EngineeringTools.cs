@@ -70,7 +70,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             else throw No("not_in_run", "This session isn't in an engineering run. The person starts one from the session's menu.");
         }
         // Only what reads: anything else, and whatever is added later, is refused for a run that is over.
-        if (over && tool is not ("engineering_status" or "engineering_read"))
+        if (over && tool is not ("engineering_status" or "engineering_read" or "engineering_review_landing"))
             throw No("run_over", $"The run {found.RunId} is over: what it came to can be read (engineering_status, and engineering_read for what its checks printed), and nothing about it can be changed. The person can start another run.");
         var coordinator = runs.Of(found.RunId) ?? throw No("not_in_run", "That run isn't open.");
         var run = over ? coordinator.Run : found;
@@ -170,7 +170,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 var hand = new SubmitResult(request, worker.Id, taskId, attemptId, handoff, Needed("summary", MaxSummary), Text("verdict"));
                 var handed = await Answered(coordinator.HandIn is { } read ? read(hand) : coordinator.SendAsync(hand));
                 // A review changes no files: it is handed in with its verdict, in this one call.
-                if (coordinator.Run.TaskOf(coordinator.Run.Attempt(attemptId)?.TaskId)?.Kind == TaskKind.Review) return handed.ToJsonString();
+                if (coordinator.Run.TaskOf(coordinator.Run.Attempt(attemptId)?.TaskId)?.Kind is TaskKind.Review or TaskKind.CombinedReview) return handed.ToJsonString();
                 // What was read is then checked and frozen beside this call. Waited for a while, so that the answer
                 // can say what was frozen; the hand-in stands whether or not it is.
                 await FrozenAsync(coordinator, attemptId, Math.Clamp(Number("waitSeconds") ?? DefaultCaptureWait, 0, MaxWait), cancel);
@@ -235,6 +235,20 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             {
                 if (worker == null) throw No("not_worker", "A request between tasks is taken back by whoever put it.");
                 return Requested(await coordinator.SendAsync(new WithdrawPeer(session, Text("requestId")?.Trim() is { Length: > 0 } id ? id : Needed("request_id", 64))), coordinator.Run, tool);
+            }
+
+            case "engineering_review_landing":
+            {
+                // For the person, through the lead: a review of exactly what the latest check against the branch combined.
+                // The branch is looked at first, so one isn't asked for of something that no longer would land.
+                if (!lead) throw No("not_lead", "Only the run's lead asks for a review of what would land, and only when the person wants one.");
+                await runs.RevalidateAsync(run.RunId);
+                if (EngineeringCombined.WhyNot(coordinator.Run, Text("landingId")?.Trim() is { Length: > 0 } named0 ? named0 : null) is var (code, why)) throw No(code, why);
+                var landing = coordinator.Run.Landings[^1];
+                var asked = await Taken(new RequestLandingReview(landing.Id));
+                (asked["landingId"], asked["commit"]) = (landing.Id, landing.Commit);
+                asked["next"] = "Asked for. A reviewer of this run is given the combined result in a session of its own that changes no files. engineering_status shows where it stands under landing (combinedReview, reviewsText). The command to take the result is as it was: what the review comes to changes what the landing is called, not whether the person may take it.";
+                return asked.ToJsonString();
             }
 
             case "engineering_read":
@@ -418,7 +432,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 if (run.Attempt(t.CurrentAttemptId) is { } a)
                 {
                     // Handed in by someone who writes, and not yet the task's result: which of the two steps it waits for.
-                    if (t.Kind != TaskKind.Review && a.Status == AttemptStatus.Submitted)
+                    if (!TaskKind.Reads(t.Kind) && a.Status == AttemptStatus.Submitted)
                         o["handIn"] = AttemptStatus.Frozen(a) ? $"frozen as commit {a.FrozenCommit}, waiting for its worker to confirm it: not recorded yet" : "capture pending: LlamaTree is freezing its folder, and nothing is recorded yet";
                     if (a.Summary != null) o["summary"] = a.Summary;
                     if (a.Verdict != null) o["verdict"] = a.Verdict;
@@ -451,6 +465,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 if (EngineeringBoard.Latest(offer) is { } landing) view["landing"] = landing;
                 if (offer.Withheld != null) view["landingWithheld"] = offer.Withheld;
                 if (offer.Earlier.Count > 0) view["earlierLandings"] = EngineeringBoard.EarlierGoes(offer);
+                // Whether a review of what would land can be asked for (engineering_review_landing), and why not when it can't.
+                if (EngineeringBoard.ReviewCombined(run) is { } reviewCombined) view["reviewCombined"] = reviewCombined;
             }
             if (RunStatus.Over(status)) view["readOnly"] = true;
             // Every request between tasks, as a peer may see it. One passed to the lead is the lead's to settle, through the plan.
@@ -487,7 +503,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             // Where workers take their own: what's ready for this one's role, if its place in the run is still its own.
             var me = run.Workers.FirstOrDefault(w => w.SessionId == session);
             var ready = me == null || run.AutoAssign || run.Phase != RunPhase.Active || run.ActiveOf(me.Id) != null ? []
-                : run.Tasks.Where(t => t.Status == WorkStatus.Ready && !TaskKind.ByHost(t.Kind) && t.Kind != TaskKind.Review && t.AllowedRoleIds.Contains(me.RoleId)).ToList();
+                : run.Tasks.Where(t => t.Status == WorkStatus.Ready && !TaskKind.ByHost(t.Kind) && !TaskKind.Reads(t.Kind) && t.AllowedRoleIds.Contains(me.RoleId)).ToList();
             if (ready.Count > 0)
             {
                 view["ready"] = new JsonArray([.. ready.Select(t => (JsonNode)new JsonObject
@@ -508,7 +524,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         {
             ["taskId"] = task.Id, ["attemptId"] = attempt.AttemptId, ["handoffId"] = attempt.HandoffId, ["kind"] = task.Kind, ["title"] = task.Title, ["status"] = attempt.Status,
             ["acceptance"] = new JsonArray([.. task.Acceptance.Select(a => (JsonNode)a)]),
-            ["mayChange"] = task.Kind == TaskKind.Review ? "nothing" : task.WriteScopes.Count > 0 ? string.Join(", ", task.WriteScopes) : "anywhere in the repository",
+            ["mayChange"] = TaskKind.Reads(task.Kind) ? "nothing" : task.WriteScopes.Count > 0 ? string.Join(", ", task.WriteScopes) : "anywhere in the repository",
             ["folder"] = attempt.Worktree, ["startsFrom"] = attempt.StartCommit,
         };
         // For a review: what the work changed of its own tests, as far as its diff shows, once the checks on what it reviews are in.
@@ -518,7 +534,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         var brief = EngineeringPrompts.Whole(run, task, attempt);
         view["task"]!["brief"] = new JsonObject { ["briefVersion"] = EngineeringPrompts.VersionOf(brief), ["characters"] = brief.Length, ["pages"] = (brief.Length + PageSize - 1) / PageSize };
         // Its hand-in, while that isn't yet its result: what was frozen and the token to confirm it with, or that the folder is still to be frozen.
-        if (task.Kind != TaskKind.Review && attempt.Status == AttemptStatus.Submitted)
+        if (!TaskKind.Reads(task.Kind) && attempt.Status == AttemptStatus.Submitted)
             view["task"]!["handIn"] = AttemptStatus.Frozen(attempt)
                 ? new JsonObject { ["recorded"] = false, ["state"] = "frozen", ["frozenCommit"] = attempt.FrozenCommit, ["frozenTree"] = attempt.FrozenTree, ["captureToken"] = EngineeringScheduler.CaptureToken(attempt) }
                 : new JsonObject { ["recorded"] = false, ["state"] = "capturePending" };
@@ -545,10 +561,10 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         view["next"] = attempt.Status switch
         {
             AttemptStatus.Blocked => "You're waiting for the person's answer. Wait with engineering_wait (afterVersion: this version); the answer appears under questions.",
-            AttemptStatus.Submitted when task.Kind == TaskKind.Review => "Handed in. LlamaTree checks that your folder is as it was given to you; there's nothing more to do.",
+            AttemptStatus.Submitted when TaskKind.Reads(task.Kind) => "Handed in. LlamaTree checks that your folder is as it was given to you; there's nothing more to do.",
             AttemptStatus.Submitted when AttemptStatus.Frozen(attempt) => $"Not recorded yet. LlamaTree froze your folder as commit {attempt.FrozenCommit} (tree {attempt.FrozenTree}), as it read it during your first call to hand in; task.handIn lists the files that differ in it from where your task started. To make that your result, call engineering_submit with taskId, attemptId, handoffId and the captureToken under task.handIn. What you write to the folder now is not part of it.",
             AttemptStatus.Submitted => "Not recorded yet. LlamaTree is checking what it read of your folder during your call to hand in: what you write to it now is not part of your hand-in. Wait with engineering_wait (afterVersion: this version); task.handIn then carries the commit it was frozen as and the captureToken to confirm it with through engineering_submit.",
-            _ => task.Kind == TaskKind.Review
+            _ => TaskKind.Reads(task.Kind)
                 ? "Read the candidate in your folder, change nothing, and hand in with engineering_submit: a summary, and verdict \"clean\" or \"findings\"."
                 : "Do the task in your folder and hand in with engineering_submit, in two calls: the first (with a summary) freezes your folder and answers with a captureToken, the second (with that captureToken) records what was frozen as your result. You needn't commit. If you can't go on without a decision, ask with engineering_question. The whole brief of the task, if what you were sent was shortened, is read with engineering_brief.",
         };
@@ -698,6 +714,17 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 "requestId": { "type": "string", "description": "The request's id, as engineering_ask_peer answered it and engineering_status lists it." }
               },
               "required": ["requestId"]
+            }
+          },
+          {
+            "name": "engineering_review_landing",
+            "description": "For the lead of an engineering run, when the person asks for it: asks for a review of what would land on their branch after it moved, which is the run's result combined with the branch (the commit engineering_status shows under landing), and which the run's own reviews never read. A reviewer of this run reads exactly that commit in a new session that can't change files, and its verdict is kept with that check against the branch. It works for a run that is over. It is refused, with why, when the branch hadn't moved (the result itself would land), when the combination didn't pass the checks, when the run has nobody who reviews, when the branch has moved again, or when one is asked for already (reviewCombined in engineering_status says which). It doesn't change the command to take the result.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "landingId": { "type": "string", "description": "The id of the check against the branch, as engineering_status shows it under landing. Leave out for the latest." },
+                "runId": { "type": "string", "description": "A run of your own that is over, when it isn't your latest." }
+              }
             }
           },
           {

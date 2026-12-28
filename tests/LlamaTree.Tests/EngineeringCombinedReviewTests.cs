@@ -1,0 +1,247 @@
+using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering;
+using Bench = LlamaTree.Tests.EngineeringReliabilityTests.Bench;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// "Review combined result", through real runs (the bench of <see cref="EngineeringReliabilityTests"/>: the runs of a
+/// profile on disk, real Git, a real check, the tools as the agents call them, and the run read four ways after each
+/// step). The person's branch moves, the result is combined with it and checked, and a review of exactly that commit
+/// is asked for. What it comes to changes what the landing is called and never what may be taken. Each thing happens
+/// in the order the test makes it happen; nothing waits for time to pass.
+/// </summary>
+public class EngineeringCombinedReviewTests
+{
+    /// <summary>A run of the reliability tests' own project, one task, taken to its end: verified with a reviewer, checks passed and no review requested without one.</summary>
+    private static async Task<(Bench Bench, string Result)> OverAsync(bool reviewer = true)
+    {
+        var b = await Bench.StartAsync(new EngineeringStart("Change the library.",
+            [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 1 }, .. reviewer ? new[] { new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true } } : []],
+            [EngineeringReliabilityTests.Checks()]), EngineeringReliabilityTests.Project);
+        await b.OkAsync("lead", "engineering_plan", new
+        {
+            requestId = "plan-1", expectedPlanRevision = 0,
+            tasks = new[] { new { key = "a", title = "Change a", allowedRoleIds = new[] { "writer" }, dependsOn = Array.Empty<string>(), writeScopes = new[] { "lib.py" }, acceptance = new[] { "a is done" } } },
+        });
+        await b.UntilAsync(() => b.Attempt("a") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        File.WriteAllText(Path.Combine(b.Attempt("a").Worktree!, "lib.py"), "x = 2\n");
+        await b.HandInAsync(b.Task("a"), "hand-a");
+        if (reviewer)
+        {
+            await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the reviewer to start");
+            await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        }
+        await b.UntilAsync(() => RunStatus.Over(EngineeringScheduler.Status(b.Run)) && b.Dispatch.Idle, "the run to be over");
+        var over = await b.AgreeAsync("the run over", RunStatus.Verified);
+        Assert.Equal(reviewer ? ResultLabel.Verified : ResultLabel.ChecksPassed, over.Decision.Label);
+        return (b, b.Kind(TaskKind.Integration).OutputCommit!);
+    }
+
+    /// <summary>The review of what <paramref name="landing"/> combined, and its go, once a session has it.</summary>
+    private static async Task<(EngineeringTask Task, EngineeringAttempt Attempt)> ReviewingAsync(Bench b, EngineeringLanding landing)
+    {
+        EngineeringTask? Its() => b.Run.Tasks.LastOrDefault(t => t.Kind == TaskKind.CombinedReview && t.LandingId == landing.Id);
+        await b.UntilAsync(() => Its() is { } t && b.Run.Attempt(t.CurrentAttemptId) is { SessionId: not null, Worktree: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the review of the combined result to be under way");
+        return (Its()!, b.Run.Attempt(Its()!.CurrentAttemptId)!);
+    }
+
+    private static object Verdict(EngineeringAttempt a, string request, string verdict, string summary) =>
+        new { requestId = request, taskId = a.TaskId, attemptId = a.AttemptId, handoffId = a.HandoffId, summary, verdict };
+
+    private static async Task<EngineeringLanding> LandedAsync(Bench b)
+    {
+        await b.LandAsync();
+        var landed = b.Run.Landings[^1];
+        Assert.True(landed.Outcome == LandingOutcome.Passed, landed.Note);
+        return landed;
+    }
+
+    // ---------------------------------------------------------------- asked for, clean, and then the branch moves again
+
+    [Fact]
+    public async Task What_would_land_on_a_moved_branch_is_verified_only_once_a_fresh_session_reviewed_that_very_commit_clean_and_no_longer_when_the_branch_moves_again()
+    {
+        var (b, result) = await OverAsync();
+        await using var _ = b;
+        var first = b.Attempt(b.Kind(TaskKind.Review));
+        var own = ResultDecision.Of(b.Run).ToJson().ToJsonString();
+
+        // The branch hasn't moved: the result itself would land, the run's own reviews are of it, and there is nothing combined to review.
+        await b.LandAsync();
+        var asItIs = await b.AgreeAsync("checked against a branch that hasn't moved", RunStatus.Verified, landing: EngineeringBoard.Take(result));
+        Assert.Null(asItIs.Page["take"]!["reviewCombined"]);
+        Assert.StartsWith(EngineeringScheduler.NothingCombined + ":", (await b.CallAsync("lead", "engineering_review_landing", new { })).Text);
+        Assert.DoesNotContain(b.Run.Tasks, t => t.Kind == TaskKind.CombinedReview);
+
+        // It moves. The combination passes its checks, and nobody has read the two together: checked, not reviewed, not verified.
+        b.Repo.Commit(("moved.txt", "1\n"));
+        var landed = await LandedAsync(b);
+        var take = EngineeringBoard.Take(landed.Commit!);
+        var unread = await b.AgreeAsync("the branch moved, checked against it", RunStatus.Verified, landing: take);
+        Assert.Equal((null, null, ReviewFact.Pending, false), (landed.Combined, landed.Label, landed.Reviews, landed.Reviewed));
+        Assert.Equal((landed.Id, true), (unread.Page["take"]!["reviewCombined"]!["landing"]!.GetValue<string>(), unread.Page["take"]!["reviewCombined"]!["can"]!.GetValue<bool>()));
+
+        // ---- Asked for through the lead's tool, for the person: a reviewer of the run gets exactly that commit, in a new session that can't change files.
+        var before = b.Sessions.Started.Count;
+        var asked = await b.OkAsync("lead", "engineering_review_landing", new { });
+        Assert.Equal((landed.Id, landed.Commit), (asked["landingId"]!.GetValue<string>(), asked["commit"]!.GetValue<string>()));
+        var (task, reviewing) = await ReviewingAsync(b, landed);
+        Assert.Equal(asked["taskId"]!.GetValue<string>(), task.Id);
+        Assert.Equal((landed.Commit, landed.Commit, first.RoleId), (reviewing.StartCommit, Assert.Single(reviewing.InputCommits), reviewing.RoleId));
+        Assert.Equal(landed.Tree, b.Repo.Git("-C", reviewing.Worktree!, "rev-parse", "HEAD^{tree}").Trim());
+        Assert.Equal(before + 1, b.Sessions.Started.Count);
+        var (earlier, started) = (b.Sessions.Started.Single(s => s.Id == first.SessionId), b.Sessions.Started.Single(s => s.Id == reviewing.SessionId));
+        Assert.NotEqual(first.SessionId, reviewing.SessionId);
+        Assert.DoesNotContain(b.Run.Attempts, a => a != reviewing && a.SessionId == reviewing.SessionId);   // it has neither written nor reviewed in this run
+        Assert.Equal((earlier.Command, first.Guard), (started.Command, reviewing.Guard));   // started as the run's own review was: the same guard against writing
+        Assert.NotNull(reviewing.Guard);
+        Assert.Contains("review of what would land", started.Brief);
+        Assert.Contains("change no files", started.Brief);
+        Assert.Single(b.Run.Workers, w => w.RoleId == first.RoleId);   // within the role's own number: no second reviewer was made
+        // The run is over all the while, and its own result is called what it was; what would land is being reviewed, and can be taken meanwhile.
+        var under = await b.AgreeAsync("the review of the combined result under way", RunStatus.Verified, landing: take);
+        Assert.Equal((CombinedReviewState.Pending, null, ReviewFact.Pending), (b.Run.Landings[^1].Combined, b.Run.Landings[^1].Label, b.Run.Landings[^1].Reviews));
+        Assert.Equal(own, under.Decision.ToJson().ToJsonString());
+        Assert.Contains("being reviewed as it would land", under.Page["take"]!["landing"]!["reviewsText"]!.GetValue<string>());
+        // Asked for a second time, by either way: refused, and nothing more is given out.
+        Assert.StartsWith(EngineeringScheduler.AlreadyAsked + ":", (await b.CallAsync("lead", "engineering_review_landing", new { landingId = landed.Id })).Text);
+        Assert.Contains("asked for already", (await Assert.ThrowsAsync<ArgumentException>(() => b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root))).Message);
+        Assert.Single(b.Run.Tasks, t => t.Kind == TaskKind.CombinedReview);
+        // Only the lead asks, and only for the latest check against the branch.
+        Assert.StartsWith("not_lead:", (await b.CallAsync(reviewing.SessionId!, "engineering_review_landing", new { })).Text);
+        Assert.StartsWith(EngineeringScheduler.StaleLanding + ":", (await b.CallAsync("lead", "engineering_review_landing", new { landingId = b.Run.Landings[0].Id })).Text);
+
+        // ---- The reviewer reads its task through its tools, as in any review, and hands in clean.
+        var seen = await b.OkAsync(reviewing.SessionId!, "engineering_status", new { });
+        Assert.Equal((task.Id, TaskKind.CombinedReview, "nothing", landed.Commit), (seen["task"]!["taskId"]!.GetValue<string>(), seen["task"]!["kind"]!.GetValue<string>(), seen["task"]!["mayChange"]!.GetValue<string>(), seen["task"]!["startsFrom"]!.GetValue<string>()));
+        await b.OkAsync(reviewing.SessionId!, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Read the two together: nothing to fix."));
+        await b.UntilAsync(() => b.Run.TaskOf(task.Id)!.Status == WorkStatus.Accepted && b.Dispatch.Idle, "the review of the combined result to be recorded");
+        var kept = Assert.Single(b.Run.Landings[^1].CombinedReviews);
+        Assert.Equal(new CombinedReview(reviewing.AttemptId, landed.Commit!, landed.Tree!, landed.Tip, Fresh: true, Finished: true), kept);
+        Assert.True(b.Run.Attempt(reviewing.AttemptId)!.FolderUnchanged);   // its folder was compared with what it was given, as for any review
+        Assert.Contains(reviewing.SessionId!, b.Sessions.Stopped);
+        var verified = await b.AgreeAsync("what would land, reviewed clean", RunStatus.Verified, landing: take);
+        Assert.Equal((CombinedReviewState.Valid, ResultLabel.Verified, ReviewFact.Clean, true), (b.Run.Landings[^1].Combined, b.Run.Landings[^1].Label, b.Run.Landings[^1].Reviews, b.Run.Landings[^1].Reviewed));
+        Assert.Equal(own, verified.Decision.ToJson().ToJsonString());
+        foreach (var where in new[] { verified.Page["take"]!["landing"]!, verified.View["landing"]!, verified.Record["landings"]!.AsArray().Single(l => l!["current"]!.GetValue<bool>())! })
+            Assert.Equal((ResultLabel.Verified, CombinedReviewState.Valid, EngineeringScheduler.Clean), (where["label"]!.GetValue<string>(), where["combinedReview"]!.GetValue<string>(), where["combinedVerdict"]!.GetValue<string>()));
+        Assert.All(verified.All, t => Assert.Contains("reviewed as it would land: a fresh session read the combined result itself", t));
+        Assert.StartsWith(EngineeringScheduler.AlreadyAsked + ":", (await b.CallAsync("lead", "engineering_review_landing", new { })).Text);
+
+        // LlamaTree closes and starts again: all of it is read back as it was.
+        await b.ReopenAsync();
+        await b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        var reopened = await b.AgreeAsync("opened again", RunStatus.Verified, landing: take);
+        Assert.Equal((ResultLabel.Verified, kept), (reopened.Run.Landings[^1].Label, Assert.Single(reopened.Run.Landings[^1].CombinedReviews)));
+
+        // ---- The branch moves again. The review was of something that won't land now: stale, said so, and nothing is called verified or offered.
+        b.Repo.Commit(("moved-again.txt", "1\n"));
+        await b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        var stale = await b.AgreeAsync("the branch moved again after the review", RunStatus.Verified, withheld: "Your branch has moved");
+        var was = b.Run.Landings[^1];
+        Assert.Equal((CombinedReviewState.Invalidated, null, ReviewFact.Stale, false, b.Head()), (was.Combined, was.Label, was.Reviews, was.Reviewed, was.MovedTo));
+        Assert.Contains("Your branch moved again", was.CombinedWhy);
+        Assert.All(stale.All, t => Assert.Contains("its review no longer counts", t));
+        Assert.Equal(own, stale.Decision.ToJson().ToJsonString());
+        Assert.False(stale.Page["take"]!["reviewCombined"]!["can"]!.GetValue<bool>());
+        Assert.StartsWith(EngineeringScheduler.StaleLanding + ":", (await b.CallAsync("lead", "engineering_review_landing", new { })).Text);
+
+        // Checked against the branch again: a new combination, not reviewed, for which a review can be asked; the earlier one keeps what it was.
+        var again = await LandedAsync(b);
+        Assert.NotEqual(landed.Commit, again.Commit);
+        var anew = await b.AgreeAsync("checked against the branch again", RunStatus.Verified, landing: EngineeringBoard.Take(again.Commit!));
+        Assert.Equal((null, null, false, true), (again.Combined, again.Label, again.Reviewed, anew.Page["take"]!["reviewCombined"]!["can"]!.GetValue<bool>()));
+        Assert.Equal(CombinedReviewState.Invalidated, b.Run.Landings[^2].Combined);
+    }
+
+    // ---------------------------------------------------------------- the branch moves, or is checked again, while the review is under way
+
+    [Fact]
+    public async Task A_review_of_something_that_wont_land_any_more_is_taken_back_and_what_it_hands_in_later_isnt_kept_and_findings_are_shown_with_the_result_still_takeable()
+    {
+        var (b, _) = await OverAsync();
+        await using var __ = b;
+        b.Repo.Commit(("moved.txt", "1\n"));
+        var landed = await LandedAsync(b);
+
+        // ---- Asked for through the window; the reviewer has it, and hasn't handed in, when the branch moves again.
+        await b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root);
+        var (task, reviewing) = await ReviewingAsync(b, landed);
+        b.Repo.Commit(("moved-again.txt", "1\n"));
+        await b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);   // as the window does before the run is shown to be acted on
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal((WorkStatus.Cancelled, AttemptStatus.Revoked), (b.Run.TaskOf(task.Id)!.Status, b.Run.Attempt(reviewing.AttemptId)!.Status));
+        Assert.Contains(reviewing.SessionId!, b.Sessions.Stopped);
+        // Its review, handed in after that, isn't kept: nothing is reviewed, and nothing is called verified.
+        var late = await b.CallAsync(reviewing.SessionId!, "engineering_submit", Verdict(reviewing, "late-1", EngineeringScheduler.Clean, "Nothing to fix."));
+        Assert.True(late.Refused, late.Text);
+        var moved = await b.AgreeAsync("the branch moved while the combined result was being reviewed", RunStatus.Verified, withheld: "Your branch has moved");
+        var was = b.Run.Landings[^1];
+        Assert.Equal((CombinedReviewState.Invalidated, null, false), (was.Combined, was.Label, was.Reviewed));
+        Assert.Empty(was.CombinedReviews);
+        Assert.Null(b.Run.Attempt(reviewing.AttemptId)!.Verdict);
+        Assert.All(moved.All, t => Assert.DoesNotContain("a fresh session read the combined result itself", t));
+
+        // ---- Checked again and asked again; this time the result is checked against the branch once more while the review is under way.
+        var second = await LandedAsync(b);
+        await b.OkAsync("lead", "engineering_review_landing", new { landingId = second.Id });
+        var (task2, reviewing2) = await ReviewingAsync(b, second);
+        Assert.NotEqual(reviewing.SessionId, reviewing2.SessionId);
+        var third = await LandedAsync(b);   // a new go at landing: what the review was given is an earlier go's
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal((WorkStatus.Cancelled, AttemptStatus.Revoked), (b.Run.TaskOf(task2.Id)!.Status, b.Run.Attempt(reviewing2.AttemptId)!.Status));
+        var late2 = await b.CallAsync(reviewing2.SessionId!, "engineering_submit", Verdict(reviewing2, "late-2", EngineeringScheduler.Clean, "Nothing to fix."));
+        Assert.True(late2.Refused, late2.Text);
+        var replaced = await b.AgreeAsync("checked against the branch again while the combined result was being reviewed", RunStatus.Verified, landing: EngineeringBoard.Take(third.Commit!));
+        Assert.Equal((null, null, false), (third.Combined, third.Label, third.Reviewed));
+        Assert.All(b.Run.Landings, l => Assert.Null(l.Label is ResultLabel.Verified ? l.Label : null));
+        Assert.All(replaced.All, t => Assert.DoesNotContain("a fresh session read the combined result itself", t));
+
+        // ---- Reviewed for the branch as it is, and the reviewer finds something: shown, not verified, and still the person's to take.
+        await b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root);
+        var (task3, reviewing3) = await ReviewingAsync(b, third);
+        await b.OkAsync(reviewing3.SessionId!, "engineering_submit", Verdict(reviewing3, "combined-3", EngineeringScheduler.Findings, "moved.txt and lib.py disagree about x."));
+        await b.UntilAsync(() => b.Run.TaskOf(task3.Id)!.Status == WorkStatus.Accepted && b.Dispatch.Idle, "the review of the combined result to be recorded");
+        var take = EngineeringBoard.Take(third.Commit!);
+        var found = await b.AgreeAsync("the reviewer of the combined result found something", RunStatus.Verified, landing: take);
+        var now = b.Run.Landings[^1];
+        Assert.Equal((CombinedReviewState.Valid, EngineeringScheduler.Findings, null, ReviewFact.Findings, false), (now.Combined, now.CombinedVerdict, now.Label, now.Reviews, now.Reviewed));
+        Assert.All(found.All, t => Assert.Contains("the reviewer found something", t));
+        Assert.All(found.All, t => Assert.Contains("moved.txt and lib.py disagree about x.", t));
+        Assert.All(found.All, t => Assert.Contains(take, t));   // the command is offered as before, with what the review said beside it
+        Assert.Equal(ResultLabel.Verified, found.Decision.Label);   // the run's own result is what it was
+        // Taken with that command, the branch is at exactly what was checked and reviewed.
+        b.Repo.Git("merge", "-q", "--ff-only", third.Commit!);
+        Assert.Equal((third.Commit, third.Tree), (b.Head(), b.TreeOf("HEAD")));
+    }
+
+    // ---------------------------------------------------------------- a run with nobody who reviews
+
+    [Fact]
+    public async Task A_run_with_nobody_who_reviews_says_so_when_a_review_of_the_combined_result_is_asked_for_and_starts_nothing()
+    {
+        var (b, _) = await OverAsync(reviewer: false);
+        await using var __ = b;
+        b.Repo.Commit(("moved.txt", "1\n"));
+        var landed = await LandedAsync(b);
+        var sessions = b.Sessions.Started.Count;
+
+        var shown = await b.AgreeAsync("the branch moved, in a run with no reviewer", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
+        var can = shown.Page["take"]!["reviewCombined"]!;
+        Assert.Equal((false, landed.Id), (can["can"]!.GetValue<bool>(), can["landing"]!.GetValue<string>()));
+        Assert.Contains("This run has nobody who reviews", can["whyNot"]!.GetValue<string>());
+        // Asked for all the same, by the lead and by the window: refused with that reason, by name, and not passed over in silence.
+        var refused = await b.CallAsync("lead", "engineering_review_landing", new { });
+        Assert.True(refused.Refused);
+        Assert.StartsWith(EngineeringScheduler.NoReviewer + ": This run has nobody who reviews", refused.Text);
+        Assert.Contains("This run has nobody who reviews", (await Assert.ThrowsAsync<ArgumentException>(() => b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root))).Message);
+        Assert.Equal(EngineeringScheduler.NoReviewer, (await b.Coordinator.SendAsync(new RequestLandingReview(landed.Id))).Code);
+
+        Assert.DoesNotContain(b.Run.Tasks, t => t.Kind == TaskKind.CombinedReview);
+        Assert.Equal(sessions, b.Sessions.Started.Count);
+        var after = await b.AgreeAsync("after it was refused", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
+        Assert.Equal((null, null, ReviewFact.NotRequested, false), (b.Run.Landings[^1].Combined, b.Run.Landings[^1].Label, b.Run.Landings[^1].Reviews, b.Run.Landings[^1].Reviewed));
+        Assert.Equal(shown.Page["take"]!.ToJsonString(), after.Page["take"]!.ToJsonString());
+    }
+}

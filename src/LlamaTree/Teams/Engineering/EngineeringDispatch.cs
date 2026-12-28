@@ -119,8 +119,10 @@ internal static class EngineeringPrompts
         var head = (next
                 ? $"[LlamaTree engineering run {run.RunId}] Your next task in the same run. What you handed in before is recorded. Your folder has been put at the commit this task starts from, so nothing of the earlier task is in it unless this one builds on it: read it afresh. "
                 : $"[LlamaTree engineering run {run.RunId}] You've been given one task of a run that several AI agents are working on. LlamaTree hands out the tasks and checks the result itself. ")
-            + (task.Kind == TaskKind.Review
-                ? "Your task is a review: read the candidate in this folder, change no files, and give a verdict." +
+            + (TaskKind.Reads(task.Kind)
+                ? (task.Kind == TaskKind.CombinedReview
+                    ? "Your task is a review of what would land on the person's branch: this folder holds the run's result combined with that branch as it has moved on since the run began, a commit that passed the run's checks and that nobody has read as a whole. Read the combination itself (what the two do together, not only the run's own changes), change no files, and give a verdict."
+                    : "Your task is a review: read the candidate in this folder, change no files, and give a verdict.") +
                   (guard != null ? $" Your session was started so that it can't change files ({guard}): don't try to work round that, and if something you need can't be done without writing, say so in what you hand in." : "") + "\n\n"
                 : task.Kind == TaskKind.Fix
                 ? "Your task is to mend the run's combined result: this folder is a worktree of your own holding it exactly, and nobody else writes here. Change only what the mending needs.\n\n"
@@ -130,7 +132,7 @@ internal static class EngineeringPrompts
             : ". A change outside is refused." + (task.Kind == TaskKind.Fix ? " That is everywhere the plan's tasks could write: if it can't be mended within that, don't reach outside, ask the person with engineering_question.\n" : "\n");
         var tail = $"\ntaskId {task.Id} · attemptId {attempt.AttemptId} · handoffId {attempt.HandoffId}\n"
             + "When you're done, hand in with engineering_submit (taskId, attemptId, handoffId, a summary"
-            + (task.Kind == TaskKind.Review ? $", and verdict: \"{EngineeringScheduler.Clean}\" or \"{EngineeringScheduler.Findings}\"). "
+            + (TaskKind.Reads(task.Kind) ? $", and verdict: \"{EngineeringScheduler.Clean}\" or \"{EngineeringScheduler.Findings}\"). "
                 : "). You needn't commit. Handing in takes two calls. The first reads your folder once, during that call and before it answers, and answers with the commit and tree it was frozen as and a captureToken: that answer is a provisional receipt, and nothing is recorded yet. "
                     + "Then call engineering_submit again with the same taskId, attemptId and handoffId and that captureToken: only then is exactly that commit recorded as your result, and the answer says so. "
                     + "So finish writing before the first call: what you write once it has answered is not part of your result, and what you write while it is under way may or may not be (the answer says exactly what was frozen). "
@@ -823,11 +825,11 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             start = combined.Commit!;
         }
         // Someone who writes and has handed in a task of this run already takes this one in the session it has, where it is.
-        if (task.Kind != TaskKind.Review && run.Limits.KeepSessions && await ContinueAsync(run, op, task, attempt, worker, start)) return;
+        if (!TaskKind.Reads(task.Kind) && run.Limits.KeepSessions && await ContinueAsync(run, op, task, attempt, worker, start)) return;
 
         // A reviewer's session is started so that it can't change files, where its AI has a way LlamaTree has seen work.
         var (command, guard) = (role.Command, (string?)null);
-        if (task.Kind == TaskKind.Review && LlamaTree.Sessions.Agents.For(role.Command) is { } agent && agent.ReadOnlyCommand(role.Command) is { } readOnly)
+        if (TaskKind.Reads(task.Kind) && LlamaTree.Sessions.Agents.For(role.Command) is { } agent && agent.ReadOnlyCommand(role.Command) is { } readOnly)
             (command, guard) = (readOnly, agent.ReadOnlyWords);
         string folder;
         // One at a time in a repository: Git reads the other worktrees' entries while it adds one, and an entry
@@ -983,7 +985,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             End();   // nothing more is written to what's kept to be looked at
             return new Fail(attempt.AttemptId, why);
         }
-        if (task.Kind == TaskKind.Review)
+        if (TaskKind.Reads(task.Kind))
         {
             End();
             return await ReviewedAsync(run, attempt);
