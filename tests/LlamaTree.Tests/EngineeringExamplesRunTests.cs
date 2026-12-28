@@ -317,6 +317,109 @@ public class EngineeringExamplesRunTests
         Assert.Empty(left);
     }
 
+    // ---------------------------------------------------------------- examples that couldn't be applied are applied again, a bounded number of times (closing review)
+
+    /// <summary>
+    /// The result's files can't be read when the examples are to be applied to it (Git fails for a moment): what is
+    /// kept of that go has no tree, so it says nothing of any tree. It isn't "applied": the examples are applied
+    /// again by themselves, and then show what they show. Where Git fails every time, that is done a set number of
+    /// times and no more, and every place says that the examples couldn't be applied and why, with nothing offered.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Examples_that_couldnt_be_applied_for_want_of_the_commits_files_are_applied_again_a_set_number_of_times_and_then_said_not_to_have_been(bool forGood)
+    {
+        await using var b = await Bench.StartAsync(Start(AcceptanceKind.BugFix), Project("&lt;=", Asserts));
+        var fails = 0;
+        b.Dispatch.Behaviour.Unread = commit => commit != b.Run.BaseCommit && (forGood || Interlocked.Increment(ref fails) == 1);
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        Write(b.Attempt("fix"), "booking.proj", Booking("&lt;"));
+        var candidate = await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        int Unread() => b.Run.Behaviour.Count(e => e.Commit == candidate && e.Tree.Length == 0);
+
+        if (!forGood)
+        {
+            await b.UntilAsync(() => b.Run.Behaviour.Any(e => e.Commit == candidate && e.Tree.Length > 0) && b.Dispatch.Idle, "the examples to be applied to the result again");
+            Assert.Equal((1, BehaviourOutcome.Passed), (Unread(), b.Run.Behaviour.Last(e => e.Commit == candidate).Outcome));
+            var applied = await b.AgreeAsync("the examples applied at the second go", RunStatus.Verified);
+            Assert.Equal(OriginState.Shown, applied.Decision.Behaviour);
+            Assert.Null(EngineeringBehaviour.Unheld(b.Run, null));
+            Offers(applied, "git merge --ff-only " + candidate);
+            return;
+        }
+        await b.UntilAsync(() => Unread() == EngineeringBehaviour.Tries && b.Dispatch.Idle, "the examples to be given up");
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal(EngineeringBehaviour.Tries, Unread());   // and no more, however often the run is looked at
+        var given = await b.AgreeAsync("the examples given up", RunStatus.Verified, withheld: "LlamaTree tried 3 times");
+        Assert.Equal(OriginState.NotShown, given.Decision.Behaviour);
+        Assert.All(given.All, t => Assert.Contains("LlamaTree tried 3 times and doesn", t));
+        Assert.All(given.All, t => Assert.Contains("That commit isn", t));   // why
+        Assert.All(given.All, t => Assert.DoesNotContain("look at the run again in a moment", t));
+        Assert.All(given.All, t => Assert.DoesNotContain("git merge --ff-only", t));
+    }
+
+    /// <summary>
+    /// What applying the examples came to couldn't be kept (the disk was full at that moment). Nothing of it is in
+    /// the run, so it isn't done: the next time the run is looked at the examples are applied again.
+    /// </summary>
+    [Fact]
+    public async Task Examples_whose_result_couldnt_be_kept_are_applied_again_the_next_time_the_run_is_looked_at()
+    {
+        await using var b = await Bench.StartAsync(Start(AcceptanceKind.BugFix), Project("&lt;=", Asserts), holdExamples: true);
+        var held = b.Examples!;
+        await held.ReachedAsync();
+        var refused = 0;
+        b.Refuse = run => run.Behaviour.Count > 0 && Interlocked.Increment(ref refused) == 1;
+        b.Examples = null;
+        held.Open();
+        await b.UntilAsync(() => Volatile.Read(ref refused) >= 1 && b.Dispatch.Idle, "the save of what the examples showed to be refused");
+        Assert.Empty(b.Run.Behaviour);
+        // The run is looked at again: the lead plans.
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Run.Behaviour.Count == 1 && b.Attempt("fix") is { SessionId: not null } && b.Dispatch.Idle, "the examples to be applied again, and the writer to start");
+        Assert.Equal((BehaviourRole.Base, b.Run.BaseCommit), (b.Run.Behaviour[0].Role, b.Run.Behaviour[0].Commit));
+    }
+
+    /// <summary>
+    /// The evaluator's program isn't installed. The examples then show nothing, and nothing more is to be applied:
+    /// the result can still be taken, and in every place (the page, the lead's tool, the record and the run's panel)
+    /// it is called checks passed and not verified, with why. Behaviour as it was at the closing review, kept.
+    /// </summary>
+    [Fact]
+    public async Task With_an_evaluator_that_isnt_installed_the_result_can_be_taken_and_every_place_says_it_isnt_verified_and_why()
+    {
+        var start = Start(AcceptanceKind.Feature);
+        await using var b = await Bench.StartAsync(start with { Acceptance = start.Acceptance! with { Command = Command with { Executable = "llamatree-no-such-evaluator" } } }, Project("&lt;=", Asserts));
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        Write(b.Attempt("fix"), "booking.proj", Booking("&lt;"));
+        var candidate = await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+
+        Assert.All(b.Run.Behaviour, e => Assert.Equal(BehaviourOutcome.Broken, e.Outcome));
+        Assert.Empty(EngineeringBehaviour.Needed(b.Run));   // nothing more is to be applied, so nothing is waited for
+        Assert.Null(EngineeringBehaviour.Unheld(b.Run, null));
+        var shown = await b.AgreeAsync("an evaluator that isn't installed", RunStatus.Verified);
+        Assert.Equal((ResultLabel.ChecksPassed, OriginState.NotShown, "Checks passed, not verified"), (shown.Decision.Label, shown.Decision.Behaviour, shown.Decision.Text));
+        Assert.NotEqual(ResultLabel.Verified, SeenStrictly.IfStrict(shown.Run).Label);   // and the examples alone keep it from that
+        var panel = b.Runs.PanelOf(b.Run).ToJsonString(new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        foreach (var (where, text) in new[] { ("the page", shown.Page.ToJsonString()), ("the lead's tool", shown.View.ToJsonString()), ("the record", shown.Record.ToJsonString()), ("the record's text", shown.Text), ("the run's panel", panel) })
+        {
+            Assert.True(text.Contains("Checks passed, not verified", StringComparison.Ordinal), where + " doesn't call the result checks passed, not verified");
+            Assert.True(text.Contains("on the path", StringComparison.Ordinal), where + " doesn't say that the evaluator isn't installed: " + (where == "the run's panel" ? text : ""));
+            Assert.False(text.Contains("\"status\":\"verified\"", StringComparison.Ordinal), where + " says verified");
+        }
+        // It can be taken, as what it is.
+        Offers(shown, "git merge --ff-only " + candidate);
+    }
+
     private static string? ExamplesLog(Bench b, BehaviourEvidence e) => b.Runs.Store.ReadArtifact(b.RunId, e.LogRef!);
     private static void Offers(EngineeringReliabilityTests.Shown shown, string command) => Assert.All(shown.All, t => Assert.Contains(command, t));
 

@@ -625,6 +625,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     // ---------------------------------------------------------------- the person's kept examples
 
     private readonly BehaviourRunner behaviour = new(checks.Store);
+    /// <summary>What applies the kept examples, for a test to say which commits' files can't be read.</summary>
+    internal BehaviourRunner Behaviour => behaviour;
     private Task examples = Task.CompletedTask;   // the applying of the kept examples that is under way, or the last one
     private string? examplesFor;                  // what that was started for: not started for the same again by itself
     private CancellationTokenSource? applying;
@@ -651,7 +653,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             if (needed.Count == 0) return Task.CompletedTask;
             // By version too: the same examples kept again as a new version are applied again (nothing shown under the
             // earlier one counts for it), and are not taken for the applying that was done for that one.
-            var wanted = run.Acceptance[^1].Version + "|" + run.Acceptance[^1].Identity + "|" + (changed != null) + "|" + string.Join("|", needed.Select(n => n.Commit));
+            // And by how many results the run holds: a commit asked for again after a go that never got to its files is
+            // applied again, and is not taken for the applying that came to that.
+            var wanted = run.Acceptance[^1].Version + "|" + run.Acceptance[^1].Identity + "|" + (changed != null) + "|" + run.Behaviour.Count + "|" + string.Join("|", needed.Select(n => n.Commit));
             if (wanted == examplesFor) return examples;
             examplesFor = wanted;
             applying = new CancellationTokenSource();
@@ -664,7 +668,10 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                     if (BeforeExamples is { } hold) await hold(needed).WaitAsync(stop);
                     var applied = new List<BehaviourEvidence>();
                     foreach (var (commit, role) in needed) applied.Add(await behaviour.ApplyAsync(run, run.Acceptance[^1], commit, role, stop));
-                    await coordinator.SendAsync(new RecordBehaviour(applied));
+                    // What couldn't be kept isn't in the run, so it wasn't done: not noted as done for these, and
+                    // applied again the next time the run is looked at here.
+                    if (await coordinator.SendAsync(new RecordBehaviour(applied)) is { Ok: false, Code: "not_saved" or "failed" })
+                        lock (gate) if (examplesFor == wanted) examplesFor = null;
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {

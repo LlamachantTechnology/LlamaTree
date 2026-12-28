@@ -76,6 +76,28 @@ internal static class EngineeringBehaviour
         return onTree;
     }
 
+    /// <summary>How many times applying the examples to a commit may come to nothing for want of that commit's files before it is given up.</summary>
+    public const int Tries = 3;
+
+    /// <summary>
+    /// Whether <paramref name="e"/> is of a go that never got as far as the commit's files: Git couldn't give the
+    /// commit's tree, so the result has none. It says nothing of any tree, and isn't the examples applied: they are
+    /// applied to that commit again (<see cref="Needed"/>), <see cref="Tries"/> times in all.
+    /// </summary>
+    public static bool Unread(BehaviourEvidence e) => e.Outcome == BehaviourOutcome.Broken && string.IsNullOrEmpty(e.Tree);
+
+    /// <summary>
+    /// Why the examples as they are now couldn't be applied to <paramref name="commit"/>, once that has been tried
+    /// <see cref="Tries"/> times and the last go still didn't get to the commit's files; null while it is still to be
+    /// tried, and when it was applied.
+    /// </summary>
+    public static string? GivenUp(EngineeringRun run, string commit)
+    {
+        if (Current(run) is not { } set) return null;
+        var gone = run.Behaviour.Where(e => AcceptanceRules.Counts(set, e) && e.Commit == commit).ToList();
+        return gone.Count > 0 && Unread(gone[^1]) && gone.Count(Unread) >= Tries ? gone[^1].Message ?? "Its files couldn't be read." : null;
+    }
+
     /// <summary>Whether <paramref name="e"/> says only that the examples weren't run, because their kept files were not as recorded.</summary>
     public static bool NotRun(BehaviourEvidence e) => e is { Outcome: BehaviourOutcome.Broken, LogRef: null, ExitCode: null } && e.Message?.EndsWith(" It wasn't run.", StringComparison.Ordinal) == true;
 
@@ -93,7 +115,9 @@ internal static class EngineeringBehaviour
         void Want(string commit, string role)
         {
             var last = run.Behaviour.LastOrDefault(e => e.Identity == set.Identity && e.Version == set.Version && e.Commit == commit);
-            if ((last == null || (changed != null) != NotRun(last)) && needed.All(n => n.Commit != commit)) needed.Add((commit, role));
+            // A go that never got to the commit's files isn't the examples applied to it: it is tried again, a set number of times.
+            var again = last != null && Unread(last) && GivenUp(run, commit) == null;
+            if ((last == null || again || (changed != null) != NotRun(last)) && needed.All(n => n.Commit != commit)) needed.Add((commit, role));
         }
         Want(set.BaseCommit, BehaviourRole.Base);
         if (also != null) Want(also, RoleOf(run));
@@ -173,6 +197,10 @@ internal static class EngineeringBehaviour
         var shown = combined != null ? Verdict(run, combined.Tree, BehaviourRole.Landing) : Result(run);
         if (shown is not { State: OriginState.NotShown, Needed.Count: > 0 }) return null;
         var what = combined != null ? $"what would land on your branch ({combined.Commit![..Math.Min(10, combined.Commit.Length)]})" : "the result";
+        // Tried as often as it is, and the commit's files were never got to: not waited for any longer, and said as what it is.
+        if ((combined?.Commit ?? run.CandidateTask()?.OutputCommit) is { } commit && GivenUp(run, commit) is { } why)
+            return $"Version {set.Version} of the examples you gave for this run couldn't be applied to {what}: {why} LlamaTree tried {Tries} times and doesn't try again by itself, so nothing is offered to take. "
+                + "Check that the repository can be read, then give the examples a new version to have them applied again.";
         return $"Version {set.Version} of the examples you gave for this run hasn't been applied to {what} yet, so nothing is offered to take until it has: what is offered is held to the examples as they are now. "
             + "LlamaTree applies it by itself: look at the run again in a moment.";
     }
@@ -331,6 +359,9 @@ internal sealed class BehaviourRunner(EngineeringStore store)
 {
     public AcceptanceStore Sets { get; } = new(store);
 
+    /// <summary>For a test: whether a commit's files can't be read this time, as when Git fails for a moment.</summary>
+    internal Func<string, bool>? Unread { get; set; }
+
     /// <summary>Why the files kept for <paramref name="run"/>'s current examples are no longer what was recorded; null when they are, or the run keeps none.</summary>
     public string? Changed(EngineeringRun run) => EngineeringBehaviour.Current(run) is { } set ? Sets.Changed(run.RunId, set) : null;
 
@@ -340,7 +371,7 @@ internal sealed class BehaviourRunner(EngineeringStore store)
         BehaviourEvidence Not(string why, string tree = "") => new(set.Version, set.Identity, commit, tree, role, BehaviourOutcome.Broken, null, null, why, null, DateTime.UtcNow);
         var repo = run.RepoIdentity;
         var treeOf = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct);
-        if (!treeOf.Ok || treeOf.Text.Trim() is not { Length: >= 40 } tree) return Not("That commit isn't in the repository, so the examples couldn't be applied to it.");
+        if (Unread?.Invoke(commit) == true || !treeOf.Ok || treeOf.Text.Trim() is not { Length: >= 40 } tree) return Not("That commit isn't in the repository, or Git couldn't read it just then, so the examples couldn't be applied to it.");
         if (AcceptanceStore.Misplaced(Sets.FolderOf(run.RunId), [repo, .. run.Attempts.Select(a => a.Worktree).OfType<string>()]) is { } misplaced) return Not(misplaced + " It wasn't run.", tree);
 
         var folder = Path.Combine(Path.GetTempPath(), "llamatree-examples-" + Guid.NewGuid().ToString("N")[..12]);
