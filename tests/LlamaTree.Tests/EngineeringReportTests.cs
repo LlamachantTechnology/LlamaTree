@@ -570,16 +570,16 @@ public class EngineeringReportTests
         }
 
         // Exactly what an artifact holds: kept whole, and read back whole.
-        var fits = Long(EngineeringStore.MaxArtifact);
-        Assert.Equal(EngineeringStore.MaxArtifact, fits.NamesText!.Length);
+        var fits = Long(EngineeringStore.MaxNames);
+        Assert.Equal(EngineeringStore.MaxNames, fits.NamesText!.Length);
         var whole = Keep(runner, fits);
         Assert.Equal((Counting.Report, null), (whole.Counted, whole.CountOnlyWhy));
         Assert.Equal(fits.NamesText, store.ReadArtifact("run1", whole.NamesRef!));
 
         // One character more: not kept cut short. Known by number, with the reason and the total as it was.
-        var cut = Keep(runner, Long(EngineeringStore.MaxArtifact + 1));
+        var cut = Keep(runner, Long(EngineeringStore.MaxNames + 1));
         Assert.Equal((Counting.Count, null, 1), (cut.Counted, cut.NamesRef, cut.Executed));
-        Assert.Contains($"come to {EngineeringStore.MaxArtifact + 1:N0} characters, more than the {EngineeringStore.MaxArtifact:N0} that are kept", cut.CountOnlyWhy);
+        Assert.Contains($"come to {EngineeringStore.MaxNames + 1:N0} characters, more than the {EngineeringStore.MaxNames:N0} that are kept", cut.CountOnlyWhy);
 
         // The disk refuses (a file stands where the run's folder would be): the same, with what the disk said.
         using var nowhere = new TempFolder();
@@ -595,7 +595,7 @@ public class EngineeringReportTests
         (whole.Ran, whole.ExitCode) = (true, 0);
         CheckPolicy.Assess(profile, e, [new Expected(Verifier.Start, null, [whole])], [true], reference => TestCount.Parse(store.ReadArtifact("run1", reference)));
         Assert.Equal((CheckOutcome.Passed, true), (e.Outcome, e.CountOnly));
-        Assert.Contains(e.Reasons!, r => r.Contains("Only how many is known, not which") && r.Contains($"more than the {EngineeringStore.MaxArtifact:N0} that are kept"));
+        Assert.Contains(e.Reasons!, r => r.Contains("Only how many is known, not which") && r.Contains($"more than the {EngineeringStore.MaxNames:N0} that are kept"));
     }
 
     [Fact]

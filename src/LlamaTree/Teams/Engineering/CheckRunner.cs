@@ -164,12 +164,12 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             return;
         }
         var names = count.NamesText!;
-        if (names.Length > EngineeringStore.MaxArtifact)
+        if (names.Length > EngineeringStore.MaxNames)
         {
-            ByNumber($"The names of its {count.Names.Count:N0} tests come to {names.Length:N0} characters, more than the {EngineeringStore.MaxArtifact:N0} that are kept: they are known by number only.");
+            ByNumber($"The names of its {count.Names.Count:N0} tests come to {names.Length:N0} characters, more than the {EngineeringStore.MaxNames:N0} that are kept: they are known by number only.");
             return;
         }
-        try { kept.NamesRef = store.WriteArtifact(runId, names); }
+        try { kept.NamesRef = store.WriteArtifact(runId, names, EngineeringStore.MaxNames); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ByNumber($"The names of its tests couldn't be kept ({ex.Message.TrimEnd('.')}): they are known by number only."); }
     }
 

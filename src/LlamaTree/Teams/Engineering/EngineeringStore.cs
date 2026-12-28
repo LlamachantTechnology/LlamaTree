@@ -23,6 +23,9 @@ internal sealed partial class EngineeringStore(string dataFolder)
     /// <summary>The most one artifact holds; more is cut, and says so.</summary>
     public const int MaxArtifact = 1 << 20;
 
+    /// <summary>The most a list of tests by name holds: far more than a log, since one cut short is no list at all, and a large suite must still be known by name.</summary>
+    public const int MaxNames = 32 << 20;
+
     private readonly string root = Path.Combine(dataFolder, FolderName);
 
     // The app's own ids only: a name from anywhere else could lead out of the folder.
@@ -149,12 +152,12 @@ internal sealed partial class EngineeringStore(string dataFolder)
     /// Keeps <paramref name="text"/> (a check's output, a diff) for a run and gives the id to read it by. It's written
     /// whole before it has a name anyone could know: put the id in the run only after this returns.
     /// </summary>
-    public string WriteArtifact(string runId, string text)
+    public string WriteArtifact(string runId, string text, int max = MaxArtifact)
     {
         var folder = Path.Combine(Folder(runId), ArtifactFolder);
         MakeFolder(folder);
         var id = Guid.NewGuid().ToString("N");
-        if (text.Length > MaxArtifact) text = text[..MaxArtifact] + $"\n[cut here: the first {MaxArtifact:N0} characters of {text.Length:N0}]\n";
+        if (text.Length > max) text = text[..max] + $"\n[cut here: the first {max:N0} characters of {text.Length:N0}]\n";
         var temp = Path.Combine(folder, id + ".tmp");
         using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {

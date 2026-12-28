@@ -289,7 +289,7 @@ internal sealed class StepEvidence
     public int? Skipped { get; set; }
     /// <summary>How that is known (a <see cref="Counting"/>); null when it isn't.</summary>
     public string? Counted { get; set; }
-    /// <summary>The artifact naming each test: a line each, "+ name" passed, "- name" failed, "~ name" skipped. Null when only a count is known.</summary>
+    /// <summary>The artifact naming each test (see <see cref="TestCount.NamesText"/>): a line each, "+" passed, "-" failed, "~" skipped, then all of its name. Null when only a count is known.</summary>
     public string? NamesRef { get; set; }
     /// <summary>Why its report or count can't be relied on (none written, one from before the step, one that can't be read or isn't whole).</summary>
     public string? Problem { get; set; }
