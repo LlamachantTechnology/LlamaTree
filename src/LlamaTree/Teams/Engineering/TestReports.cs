@@ -353,9 +353,12 @@ internal static class TestReports
             var fresh = now.Files.Where(f => before == null || !before.TryGetValue(f.Key, out var was) || was != f.Value).Select(f => f.Key).OrderBy(f => f, StringComparer.Ordinal).ToList();
             // The step's shards, where the person said how many report files it writes each go: fewer is a go some of
             // whose tests are in no report that was read, and more is files nobody said were its own.
+            // A failure listed in a file that was written is one all the same: what isn't known is the rest, and a
+            // known failure is never left as "couldn't say".
             if (step.ReportFiles is { } shards && fresh.Count > 0 && fresh.Count != shards)
                 return Not($"The step is to write {shards} report file{(shards == 1 ? "" : "s")} at {step.ReportPath} each go, and wrote {fresh.Count}: "
-                    + (fresh.Count < shards ? $"the tests of the missing {(shards - fresh.Count == 1 ? "one" : "ones")} aren't known, so this isn't all of them." : "which of them are this go's isn't known."));
+                    + (fresh.Count < shards ? $"the tests of the missing {(shards - fresh.Count == 1 ? "one" : "ones")} aren't known, so this isn't all of them." : "which of them are this go's isn't known."),
+                    fresh.Sum(file => (step.Report == Trx ? TrxOf(file, folder) : JUnitOf(file, folder)).Failed));
             if (fresh.Count == 0)
                 return Not(now.Files.Count > 0
                     ? $"The report {step.ReportPath} was there before the step ran, and the step didn't write it again: it says nothing about this go."
@@ -547,8 +550,12 @@ internal static class TestReports
                     return saidPassed != null && saidFailed != null ? $"its totals say {saidPassed} passed and {saidFailed} failed, and it lists {passed} passed and {failed} failed."
                         : saidFailed != null ? $"its totals say {saidFailed} failed, and it lists {failed} that did." : $"its totals say {saidPassed} passed, and it lists {passed} that did.";
                 if (Said("executed") is { } ran && ran != passed + failed && ran != counted.Count) return $"its totals say {ran} tests ran to a result, and it lists {passed + failed} that did.";
+                // Each kind for itself. A total of tests that failed, came to an error, timed out or were aborted is
+                // exactly the rows with that very result: one counted under another kind than its row says is a
+                // file whose totals and rows are of different runs, though the sum of them is the same.
                 foreach (var a in counters.Attributes().Where(a => !a.IsNamespaceDeclaration))
-                    if (a.Name.LocalName.ToLowerInvariant() is var kind && kind is not ("total" or "executed") && !PassedKinds.Contains(kind) && !FailedKinds.Contains(kind) && said[kind] > by.GetValueOrDefault(kind))
+                    if (a.Name.LocalName.ToLowerInvariant() is var kind && kind is not ("total" or "executed") && !PassedKinds.Contains(kind) && said[kind] >= 0
+                        && (FailedKinds.Contains(kind) ? said[kind] != by.GetValueOrDefault(kind) : said[kind] > by.GetValueOrDefault(kind)))
                         return $"its totals say {said[kind]} under \"{a.Name.LocalName}\", and it lists {by.GetValueOrDefault(kind)} with that result.";
                 return null;
             }
@@ -565,6 +572,11 @@ internal static class TestReports
             case "failed" or "error":
                 // A run that failed with no test that did: something outside the tests went wrong, and that is a failure too.
                 if (known == 0) (known, problem) = (1, problem ?? "it says the run failed, and lists no test that did.");
+                // "Error" is said of the run, not of a test that failed ("Failed" is): it stands only with what the
+                // error was, an entry of the run's own (looked at below) or a test whose result is an error.
+                else if (((string?)summary!.Attribute("outcome"))!.Equals("error", StringComparison.OrdinalIgnoreCase) && !every.Any(r => Outcome(r) == "error")
+                    && !root.Descendants(ns + "RunInfo").Any(i => ((string?)i.Attribute("outcome") ?? "").Equals("Error", StringComparison.OrdinalIgnoreCase)))
+                    problem ??= "it says the run came to an error, and nothing in it says what the error was.";
                 break;
             case "aborted" or "passedbutrunaborted": problem ??= "it says the run was aborted."; break;
             case var other when summary != null: problem ??= $"it says the run came to \"{other}\", which isn't a run that finished."; break;

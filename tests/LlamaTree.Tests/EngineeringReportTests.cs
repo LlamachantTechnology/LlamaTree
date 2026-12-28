@@ -555,6 +555,73 @@ public class EngineeringReportTests
         Assert.Null(Read(Trx(CFails).Replace("<ResultSummary outcome=\"Failed\">", "<ResultSummary outcome=\"Failed\"><RunInfos><RunInfo outcome=\"Error\"><Text>[xUnit.net 00:00:00.14]     suite.C [FAIL]</Text></RunInfo></RunInfos>")).Problem);
     }
 
+    [Fact]
+    public void An_error_summary_or_totals_of_another_kind_than_the_rows_beside_xUnits_line_leave_the_report_not_relied_on()
+    {
+        using var folder = new TempFolder();
+        TestCount Read(string text) => TestReports.ReadTrx(Write(folder, Guid.NewGuid().ToString("N") + ".trx", text.Replace("ROOT", folder.Path)), folder.Path);
+        const string Counters = "failed=\"1\" error=\"0\"", Summary = "<ResultSummary outcome=\"Failed\">", Error = "<ResultSummary outcome=\"Error\">";
+        Assert.Contains(Counters, XunitOneFailed);
+        Assert.Contains(Summary, XunitOneFailed);
+
+        // The control, as the runner wrote it: the run failed, one test failed, and the totals say one failed and no error.
+        Assert.Null(Read(XunitOneFailed).Problem);
+
+        // The summary says the run came to an error and the totals count an error and no failure, while the one row
+        // that didn't pass says "Failed" and xUnit's line names it: the totals aren't those of the rows, kind by kind.
+        var pooled = Read(XunitOneFailed.Replace(Summary, Error).Replace(Counters, "failed=\"0\" error=\"1\""));
+        Assert.Contains("its totals say 0 under \"failed\", and it lists 1 with that result", pooled.Problem);
+        Assert.True(pooled.Failed >= 1);
+        Assert.Null(pooled.Names);
+        // The same with the summary as the runner wrote it: the totals alone are enough, whichever way they are off.
+        Assert.Contains("its totals say 0 under \"failed\", and it lists 1 with that result", Read(XunitOneFailed.Replace(Counters, "failed=\"0\" error=\"1\"")).Problem);
+        Assert.Contains("its totals say 0 under \"failed\", and it lists 1 with that result", Read(XunitOneFailed.Replace("failed=\"1\" error=\"0\" timeout=\"0\"", "failed=\"0\" error=\"0\" timeout=\"1\"")).Problem);
+        // A starting commit read so has a problem, which is what keeps a candidate from being held against it (CheckPolicy.Assess).
+        var step = new CheckStep { Executable = "dotnet", Tests = true, Report = TestReports.Trx, ReportPath = "r.trx" };
+        Assert.Equal(StepOutcome.Failed, CheckPolicy.Step(step, new StepEvidence { Ran = true, ExitCode = 1, Executed = pooled.Executed, Failed = pooled.Failed, Counted = pooled.Counted, Problem = pooled.Problem }).Outcome);
+
+        // The summary says the run came to an error, with totals that are the rows': an error is something the run
+        // said of itself, and the only one accounted for is xUnit's line of a test listed as failed. With no such line
+        // the error is of nothing the file lists.
+        var unsaid = Read(XunitOneFailed.Replace(Summary, Error).Replace("<RunInfo outcome=\"Error\"", "<RunInfo outcome=\"Warning\""));
+        Assert.Contains("it says the run came to an error, and nothing in it says what the error was", unsaid.Problem);
+        Assert.True(unsaid.Failed >= 1);
+        // With the line (a runner that wrote it after the test's result leaves the summary as an error): that test's failure, as the control.
+        var after = Read(XunitOneFailed.Replace(Summary, Error));
+        Assert.Equal((null, 2, 1, 1), (after.Problem, after.Executed, after.Passed, after.Failed));
+    }
+
+    [Fact]
+    public void A_failure_in_a_shard_that_was_written_is_a_failure_though_another_shard_is_missing()
+    {
+        using var folder = new TempFolder();
+        static string Suite(string test, bool fails = false) => $"<testsuite name=\"s\" tests=\"1\" failures=\"{(fails ? 1 : 0)}\"><testcase name=\"{test}\">{(fails ? "<failure message=\"no\"/>" : "")}</testcase></testsuite>";
+        var step = new CheckStep { Executable = "x", Tests = true, Report = TestReports.JUnit, ReportPath = "out/*.xml", ReportFiles = 2 };
+        var before = TestReports.Search(folder.Path, step.ReportPath);
+        string Came(TestCount read) => CheckPolicy.Step(step, new StepEvidence { Ran = true, ExitCode = 0, Executed = read.Executed, Passed = read.Passed, Failed = read.Failed, Skipped = read.Skipped, Counted = read.Counted, Problem = read.Problem }).Outcome;
+
+        // One of its two shards wrote a report, which lists a test that failed, and the command ended with 0: the
+        // missing shard leaves the rest unknown, and the failure that was read is still a failure.
+        Write(folder, "out/shard-1.xml", Suite("one", fails: true));
+        var one = TestReports.Read(step, "", folder.Path, before.Files);
+        Assert.Contains("is to write 2 report files at out/*.xml each go, and wrote 1", one.Problem);
+        Assert.Equal((1, null, null), (one.Failed, one.Executed, one.Names));
+        Assert.Equal(StepOutcome.Failed, Came(one));
+
+        // The control: the shard that was written lists only passes. Nothing is known to have failed, and it isn't a pass.
+        Write(folder, "out/shard-1.xml", Suite("one"));
+        var none = TestReports.Read(step, "", folder.Path, before.Files);
+        Assert.Contains("and wrote 1", none.Problem);
+        Assert.Equal((null, StepOutcome.Inconclusive), (none.Failed, Came(none)));
+
+        // One file more than was said, one of them with a failure: a failure too.
+        Write(folder, "out/shard-2.xml", Suite("two"));
+        Write(folder, "out/shard-3.xml", Suite("three", fails: true));
+        var more = TestReports.Read(step, "", folder.Path, before.Files);
+        Assert.Contains("and wrote 3: which of them are this go's isn't known", more.Problem);
+        Assert.Equal((1, StepOutcome.Failed), (more.Failed, Came(more)));
+    }
+
     /// <summary>
     /// The common repair, for real: an xUnit project one of whose tests fails on the commit the run starts from, and a
     /// candidate that mends the code. The starting commit's report is read (a failure, by name, and nothing wrong with
