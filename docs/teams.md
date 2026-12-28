@@ -117,6 +117,27 @@ An **engineering run** is another way for a team of AIs to work, for a task that
 - **Which tools the AIs are shown is fixed when LlamaTree starts**, since an AI reads its list of tools once. A LlamaTree that started with the preview on goes on listing the `engineering_` tools after you turn it off; one that started with it off doesn't list them. Listed or not, a call to one is answered as usual: for a session in a run, with that run; for any other, that it isn't in one.
 - **`"maxSessions"`** is also read when LlamaTree starts.
 
+**Seeing one without an AI: the demonstration.** With the preview on, this plays a whole run in about a minute, and needs only Git and the system's own shell:
+
+```
+LlamaTree --engineering-demo
+LlamaTree --engineering-demo --keep
+```
+
+It makes a small project in a new Git repository in a folder of its own under the temporary folder (`llamatree-demo-…`), with a data folder of its own, and starts a run on it in which the lead, the writer and the reviewer are a script: no AI is started, no account is used, nothing is paid for, and no repository or run of yours is read or changed. The checks, the commits, the worktrees and the record are real, and everything LlamaTree says in it is said by the same code as for any run. It prints, step by step, what the script did and what LlamaTree said:
+
+1. **The issue.** The project's rule counts two bookings that only touch as overlapping. Your examples, kept outside the repository, don't hold on the starting commit, and the project's own test fails there.
+2. **A weakened assertion.** The scripted writer changes the test instead of the rule. The project's own test now passes, every test of it; the examples still don't hold, so the checks come to failed and nothing is called verified.
+3. **Sent back.** The scripted reviewer finds nothing in it, which doesn't outvote the examples: the result goes back to be mended.
+4. **The correct repair.** The test is put back and the rule mended. The checks pass, the examples hold, and a copy with the rule's file broken on purpose shows the tests read the copy they are given. Not reviewed yet, so not verified yet.
+5. **Reviewed.** The reviewer reads that commit, and the result is called verified, with the command to take it.
+6. **The branch moved.** A commit is added to the repository's branch. What would land is now another commit: checked, and read by nobody as a whole, which is listed as standing in the way with **Review current branch result**.
+7. **The combined result, reviewed.** That review is made of exactly what would land, and the command to take it is the combined commit's.
+
+It then reads the run four ways (the window's page, what the lead's tool answers, the record, and a replay of the record with `--run`) and says whether they agree on what the result is called, its commit and tree, who reviewed it, what was accepted, what stands in the way and the command to take it, and what the run cost as the record counts it. It ends with 0 when they agree, 1 when they don't, 2 when it couldn't be played, 3 when the preview is off.
+
+Afterwards the folder is deleted, and it says so; `--keep` leaves it, with the repository under `repo` and the run with its `record.md` and `record.json` under `data`, for you to look at and delete. The run is marked as a demonstration: its page, the lead's tool, the Run panel, the record and a replay of the record each say first that its sessions were scripted. Nothing in it counts for any other run. The project is a toy, a rule in one file that a script reads, so that the demonstration needs no compiler; it shows how a run is judged, not that any tool of yours works here. On Windows, send its output through a pipe (`LlamaTree --engineering-demo | more`), as for the other commands below.
+
 **Starting one.** In an AI session on this computer, open its menu › **Engineering run** › **Start a run…** and give:
 
 - the **goal**, and anything the run must not touch;

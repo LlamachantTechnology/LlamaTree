@@ -8,7 +8,7 @@ internal delegate Task<(EngineeringLanding Landing, List<EngineeringEvidence> Ev
 /// <summary>What the person chose for a new run: its goal, who takes part, its limits and its checks. None of it comes from an agent.</summary>
 /// <param name="WorkersChoose">Whether someone who writes and is free takes their next task themselves, rather than being given it.</param>
 internal sealed record EngineeringStart(string Goal, IReadOnlyList<EngineeringRole> Roles, IReadOnlyList<CheckProfile> Checks, EngineeringLimits? Limits = null,
-    IReadOnlyList<string>? Constraints = null, bool WorkersChoose = false, AcceptanceStart? Acceptance = null);
+    IReadOnlyList<string>? Constraints = null, bool WorkersChoose = false, AcceptanceStart? Acceptance = null, bool Demo = false);
 
 /// <summary>
 /// The engineering runs of one profile: read from disk when LlamaTree starts (and what was under way then held, see
@@ -442,6 +442,8 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             {
                 RunId = newId(), LeadSessionId = lead, RepoIdentity = Path.GetFullPath(root), BaseCommit = from.Commit, Goal = start.Goal.Trim(), StartedAt = DateTime.UtcNow,
                 AutoAssign = !start.WorkersChoose,
+                // Only the demonstration starts a run so (EngineeringDemo); no message from the window or an agent can.
+                Demo = start.Demo ? EngineeringDemo.Notice : null,
                 Constraints = [.. start.Constraints ?? []], Limits = start.Limits ?? new EngineeringLimits(), Roles = [.. start.Roles], Checks = [.. start.Checks],
             };
             // The person's examples are kept before anyone can act: outside the repository and every worktree, or the run isn't started.

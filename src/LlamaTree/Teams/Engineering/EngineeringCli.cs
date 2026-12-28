@@ -4,22 +4,25 @@ using System.Text.Json.Nodes;
 namespace LlamaTree.Teams.Engineering;
 
 /// <summary>
-/// What of engineering runs can be asked for from a command line, without a window and without a session: a record
-/// replayed, and a copy of a record made to share. Each prints what it did in words, and ends with a number a script
+/// What of engineering runs can be asked for from a command line, without a window and without a session: a demonstration
+/// played, a record replayed, and a copy of a record made to share. Each prints what it did in words, and ends with a number a script
 /// can read. All of it is part of the preview: with that off for the profile, each says so and does nothing.
 /// </summary>
 internal static class EngineeringCli
 {
-    public const string Replay = "--engineering-replay", Share = "--engineering-share";
+    public const string Replay = "--engineering-replay", Share = "--engineering-share", Demo = "--engineering-demo";
 
     /// <summary>How each ends: as asked; with a difference or less than a full comparison; unable to (what was asked for is missing or wrong); or refused because the preview is off.</summary>
     public const int Done = 0, Differs = 1, Cannot = 2, Off = 3;
 
     public const string OffText = "Engineering runs are a preview that's off for this profile. To turn it on, put a file named engineering.json holding { \"preview\": true } in LlamaTree's data folder";
 
-    public static bool Is(string[] args) => args.Length > 0 && args[0] is Replay or Share;
+    public static bool Is(string[] args) => args.Length > 0 && args[0] is Replay or Share or Demo;
 
     public const string Usage = """
+        LlamaTree --engineering-demo [--keep]
+            Plays a demonstration of an engineering run with scripted sessions and real Git, in a repository made for
+            it under the temporary folder, and deletes it afterwards (--keep: leaves it to look at). No AI is started.
         LlamaTree --engineering-replay <record.json> --repo <folder> [--run]
             Says what replaying a run's record needs and would run; with --run, runs the record's commands on the
             record's commit in a new copy and compares what they come to with the record. Lands nothing.
@@ -44,6 +47,13 @@ internal static class EngineeringCli
                 var report = await EngineeringReplay.ReplayAsync(record, repo, args.Contains("--run"), ct);
                 output.Write(EngineeringReplay.Text(report));
                 return report["state"]!.GetValue<string>() switch { EngineeringReplay.Preview or EngineeringReplay.Matched => Done, EngineeringReplay.Blocked => Cannot, _ => Differs };
+            }
+            case [Demo] or [Demo, "--keep"]:
+            {
+                output.Write(EngineeringDemo.Opening);
+                var told = await EngineeringDemo.RunAsync(keep: args.Length > 1, say: output.Write, ct);
+                output.Write(EngineeringDemo.Closing(told));
+                return told.Ok ? Done : told.Problem != null ? Cannot : Differs;
             }
             case [Share, { Length: > 0 } record]:
                 return Shared(record, output);

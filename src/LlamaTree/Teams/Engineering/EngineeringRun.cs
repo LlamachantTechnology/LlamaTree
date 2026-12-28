@@ -821,6 +821,11 @@ internal sealed class EngineeringRun
     public string RepoIdentity { get; set; } = "";
     public string BaseCommit { get; set; } = "";
     public string Goal { get; set; } = "";
+    /// <summary>
+    /// Set only for the run of a demonstration (<see cref="EngineeringDemo"/>): what every place that shows the run says of
+    /// it first, that its sessions were scripted and its repository made for the occasion. Null for every other run.
+    /// </summary>
+    public string? Demo { get; set; }
     /// <summary>When the person started it. Null for a run kept before this was recorded.</summary>
     public DateTime? StartedAt { get; set; }
     public List<string> Constraints { get; set; } = [];

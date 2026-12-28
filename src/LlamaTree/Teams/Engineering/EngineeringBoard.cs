@@ -433,7 +433,7 @@ internal static partial class EngineeringBoard
         var page = new JsonObject
         {
             ["runId"] = run.RunId, ["lead"] = run.LeadSessionId, ["status"] = status, ["place"] = Place(run), ["over"] = RunStatus.Over(status), ["paused"] = run.Phase == RunPhase.Paused,
-            ["needsYou"] = NeedsPerson(run), ["goal"] = run.Goal, ["version"] = run.Version, ["repo"] = run.RepoIdentity, ["base"] = run.BaseCommit, ["startedAt"] = run.StartedAt?.ToString("o"),
+            ["demo"] = run.Demo, ["needsYou"] = NeedsPerson(run), ["goal"] = run.Goal, ["version"] = run.Version, ["repo"] = run.RepoIdentity, ["base"] = run.BaseCommit, ["startedAt"] = run.StartedAt?.ToString("o"),
             ["roles"] = new JsonArray([.. run.Roles.Select(r => (JsonNode)new JsonObject { ["id"] = r.Id, ["title"] = r.Title, ["command"] = r.Command, ["writes"] = r.Writes, ["reviews"] = r.Reviews, ["max"] = r.Max })]),
             ["checks"] = new JsonArray([.. run.Checks.SelectMany(c => c.Steps).Select(s => (JsonNode)Line(s))]),
             // Each check as it was set, by its own id: two rows with one command are two entries here.
@@ -623,7 +623,7 @@ internal static partial class EngineeringBoard
         var place = Place(run);
         var held = sight?.Held;
         var needs = held == null && NeedsPerson(run);
-        var details = new StringBuilder((held != null ? "**This run is held**\n\n" + Clip(held, 1500) + "\n\n" : "") + "**The goal**\n\n" + Clip(run.Goal, 3000));
+        var details = new StringBuilder((run.Demo != null ? "**A demonstration**\n\n" + run.Demo + "\n\n" : "") + (held != null ? "**This run is held**\n\n" + Clip(held, 1500) + "\n\n" : "") + "**The goal**\n\n" + Clip(run.Goal, 3000));
         details.Append("\n\n**Who takes part**\n\n" + string.Join("\n", run.Roles.Select(r => $"- {r.Title} ({r.Command}){(r.Max > 1 ? $", up to {r.Max} at once" : "")}: {(r.Reviews ? "reviews, changes no files" : "writes, in a worktree of its own")}")));
         var at = Concurrency(run);
         details.Append($"\n\n**How many work at once**\n\n- Writer pool: {at.WriterPool}.\n- At once in this run: {at.AtOnce} session{(at.AtOnce == 1 ? "" : "s")} with a task, so {at.Effective} writer{(at.Effective == 1 ? "" : "s")} at once.\n- {Mode(run)["reason"]}{(Mode(run)["reserve"]!.GetValue<int>() is > 0 and var reserve ? $"\n- Held back for the reviews: {reserve} of the sessions this profile's runs share." : "")}\n- A task may take {run.Limits.TaskMinutes} minutes.");

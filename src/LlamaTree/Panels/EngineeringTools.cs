@@ -407,6 +407,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
     {
         var status = EngineeringScheduler.Status(run);
         var view = new JsonObject { ["runId"] = run.RunId, ["version"] = run.Version, ["planRevision"] = run.PlanRevision, ["status"] = status };
+        // A demonstration's run says so to everyone in it, before anything else it says.
+        if (run.Demo != null) view["demo"] = run.Demo;
         if (run.LeadSessionId == session)
         {
             view["you"] = "lead";

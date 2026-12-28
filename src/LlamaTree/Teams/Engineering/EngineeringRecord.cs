@@ -47,6 +47,8 @@ internal static class EngineeringRecord
             ["format"] = Format, ["madeBy"] = "LlamaTree engineering run", ["madeAt"] = now.ToString("o"),
             // Kept on this computer unless the person asks for a copy to share (RecordRedaction.Shared), which says so here.
             ["observations"] = Observations, ["shared"] = false,
+            // A demonstration's record says it is one: scripted sessions, in a repository made for it. Null for every other run.
+            ["demo"] = run.Demo,
             ["run"] = run.RunId, ["goal"] = run.Goal, ["status"] = status,
             // The run's state says when it was over; what its result was shown to be is the decision, and only that says verified.
             ["verified"] = decision.Label == ResultLabel.Verified,
@@ -199,6 +201,7 @@ internal static class EngineeringRecord
         }
         var text = new StringBuilder($"# Engineering run {S(record["run"])}\n\n{S(record["goal"])}\n\n");
         // What it is and isn't, before anything it says; and for a copy made to share, what was taken out of it.
+        if (S(record["demo"]) is { } demo) text.Append($"> **A demonstration.** {demo}\n\n");
         if (record["observations"] != null) text.Append($"> {S(record["observations"])}\n\n");
         if (record["shared"]?.GetValue<bool>() == true) text.Append($"> {S(record["redacted"]?["text"])}\n\n");
         // What it came to is the decision, in its own words: the run's state says only when it was over.
