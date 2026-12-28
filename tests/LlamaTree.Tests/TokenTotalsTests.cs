@@ -103,4 +103,45 @@ public class TokenTotalsTests
         // And it's in the record someone else can read.
         Assert.Contains("\"total\": 13600", EngineeringRecord.Text(EngineeringRecord.Build(run, _ => null, T0.AddMinutes(10))));
     }
+
+    [Fact]
+    public void Cached_input_is_part_of_what_was_sent_and_a_conversations_totals_only_go_up()
+    {
+        var use = new TokenUse(Sent: 1_500, Cached: 900, Written: 80);
+        Assert.Equal((600L, 1_580L), (use.Fresh, use.Total));   // read from cache is in Sent, not on top of it
+        Assert.Equal(0, new TokenUse(100, 250, 0).Fresh);        // a transcript that says more was cached than sent: never less than nothing
+
+        Assert.True(new TokenUse(120, 0, 10).AtLeast(new TokenUse(100, 50, 10)));    // further on; what was cached isn't asked about
+        Assert.True(use.AtLeast(use));
+        Assert.False(new TokenUse(100, 0, 10).AtLeast(new TokenUse(120, 0, 10)));    // 120 then 100: not a later reading of the same conversation
+        Assert.False(new TokenUse(130, 0, 9).AtLeast(new TokenUse(120, 0, 10)));     // nor is one that wrote less
+    }
+
+    [Fact]
+    public void The_same_readings_through_the_ledger_agree_where_todays_rule_is_right_and_not_where_it_guesses()
+    {
+        static UsageReading Lead(long n, long sent, long cached, long written) => new("lead", n, T0.AddMinutes(n), new TokenUse(sent, cached, written), "L1", Lead: true, Role: "Lead");
+        static UsageReading Writer(long n, long sent, long cached, long written, string? conversation = null) => new("s1", n, T0.AddMinutes(n), new TokenUse(sent, cached, written), conversation, Role: "Writer", Agent: "Codex");
+
+        // The readings of the test above, in the order they were taken.
+        IReadOnlyList<SessionUsage> kept = [];
+        foreach (var r in new[] { Lead(1, 50_000, 40_000, 2_000), Writer(2, 1_000, 600, 100), Lead(3, 58_000, 46_000, 2_500), Writer(4, 4_000, 3_000, 350) }) kept = UsageLedger.Record(kept, r);
+        Assert.Equal((new TokenUse(8_000, 6_000, 500), new TokenUse(4_000, 3_000, 350)), (kept[0].Used, kept[1].Used));   // as today
+        Assert.Equal(new TokenUse(50_000, 40_000, 2_000), kept[0].Offset);
+
+        // The total that went down. Today it is billed as a new conversation whatever it is. With nothing to say which
+        // conversation it is of, the ledger bills nothing and keeps it apart as an estimate.
+        var unnamed = UsageLedger.Record(kept, Writer(5, 700, 0, 50));
+        Assert.Equal((new TokenUse(4_000, 3_000, 350), new TokenUse(700, 0, 50)), (unnamed[1].Used, unnamed[1].Suspected));
+        var report = UsageLedger.Report(unnamed, ["s1", "s2"]);
+        Assert.Equal((new TokenUse(12_000, 9_000, 850), new TokenUse(700, 0, 50)), (report.Actual, report.Estimated));
+        Assert.Equal(["s2"], report.Missing);   // the session that worked and whose agent doesn't say
+
+        // Where the provider names the conversations, the new one is proven, and the count is what today's rule says: 4,700.
+        IReadOnlyList<SessionUsage> named = [];
+        foreach (var r in new[] { Writer(2, 1_000, 600, 100, "c1"), Writer(4, 4_000, 3_000, 350, "c1"), Writer(5, 700, 0, 50, "c2") }) named = UsageLedger.Record(named, r);
+        Assert.Equal((new TokenUse(4_700, 3_000, 400), 2), (named[0].Used, named[0].Conversations));
+        // And where it names the same one, the lower reading is a stale one: 4,000, where today's rule says 4,700.
+        Assert.Equal(new TokenUse(4_000, 3_000, 350), UsageLedger.Record(UsageLedger.Record(UsageLedger.Record([], Writer(2, 1_000, 600, 100, "c1")), Writer(4, 4_000, 3_000, 350, "c1")), Writer(5, 700, 0, 50, "c1"))[0].Used);
+    }
 }

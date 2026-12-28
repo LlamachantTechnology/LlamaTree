@@ -13,6 +13,14 @@ internal sealed record TokenUse(long Sent, long Cached, long Written)
 {
     public static readonly TokenUse None = new(0, 0, 0);
     public long Total => Sent + Written;
+    /// <summary>The part of <see cref="Sent"/> that was not read from the model's cache: input sent afresh. Never less than nothing.</summary>
+    public long Fresh => Math.Max(0, Sent - Cached);
+    /// <summary>
+    /// Whether this could be a later reading of the conversation <paramref name="earlier"/> was read from: a
+    /// conversation's totals only go up, so neither what was sent nor what was written is less. (What was read from
+    /// cache is part of what was sent, and is not asked about.)
+    /// </summary>
+    public bool AtLeast(TokenUse earlier) => Sent >= earlier.Sent && Written >= earlier.Written;
     public static TokenUse operator +(TokenUse a, TokenUse b) => new(a.Sent + b.Sent, a.Cached + b.Cached, a.Written + b.Written);
     /// <summary>What <paramref name="a"/> has over <paramref name="b"/>, never less than nothing.</summary>
     public static TokenUse operator -(TokenUse a, TokenUse b) => new(Math.Max(0, a.Sent - b.Sent), Math.Max(0, a.Cached - b.Cached), Math.Max(0, a.Written - b.Written));
