@@ -433,7 +433,12 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 ["steps"] = EngineeringBoard.Steps(e),
                 // Each time a file was broken on purpose for this go, with the id its own output is read by (engineering_read).
                 ["probes"] = EngineeringBoard.Probes(EngineeringLogs.Probes(e)),
+                // What the work changed of its own tests, as far as its diff shows: for the person and the reviewer to look at.
+                ["flags"] = EngineeringBehaviour.Flags(e),
             })]);
+            // The examples the person gave for the run, as they are kept, and what they show of the result: the result is
+            // held to them besides its own tests, and you can't change them.
+            if (EngineeringBehaviour.Json(run) is { } acceptance) view["acceptance"] = acceptance;
             // What the result is said to be, worked out in one place: report it in these terms and no others.
             var decision = ResultDecision.Of(run);
             view["decision"] = decision.ToJson();
@@ -506,6 +511,9 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             ["mayChange"] = task.Kind == TaskKind.Review ? "nothing" : task.WriteScopes.Count > 0 ? string.Join(", ", task.WriteScopes) : "anywhere in the repository",
             ["folder"] = attempt.Worktree, ["startsFrom"] = attempt.StartCommit,
         };
+        // For a review: what the work changed of its own tests, as far as its diff shows, once the checks on what it reviews are in.
+        if (task.Kind == TaskKind.Review && attempt.InputCommits.Count == 1 && EngineeringBehaviour.FlagsOn(run, attempt.InputCommits[0]) is { Count: > 0 } flagged)
+            view["task"]!["flags"] = new JsonArray([.. flagged.Take(MaxNamed).Select(f => (JsonNode)EngineeringBehaviour.FlagText(f))]);
         // The whole of what it was given, by the name of its exact text: read a page at a time with engineering_brief.
         var brief = EngineeringPrompts.Whole(run, task, attempt);
         view["task"]!["brief"] = new JsonObject { ["briefVersion"] = EngineeringPrompts.VersionOf(brief), ["characters"] = brief.Length, ["pages"] = (brief.Length + PageSize - 1) / PageSize };

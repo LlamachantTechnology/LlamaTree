@@ -655,6 +655,12 @@ internal sealed class EngineeringEvidence
     /// then <see cref="Broke"/> and <see cref="BrokenLogRef"/> are all that is known (see <see cref="EngineeringLogs.Probes(EngineeringEvidence)"/>).
     /// </summary>
     public List<EngineeringProbe>? Probes { get; set; }
+    /// <summary>
+    /// What the work changes of the things that judge it (its own assertions, skipped tests, filters, snapshots and
+    /// runner settings), from its diff (<see cref="PatchFlags"/>): for the person and the reviewer to look at, and
+    /// never by itself why a go isn't a pass. Empty: nothing was flagged. Null: the diff wasn't read, or couldn't be.
+    /// </summary>
+    public List<PatchFlag>? Flags { get; set; }
 
     /// <summary>Whether this is about exactly <paramref name="tree"/>, under this plan, this version of the profile and this environment. Anything else is stale.</summary>
     public bool Covers(string tree, int planRevision, CheckProfile profile, string environmentId) =>
@@ -747,7 +753,8 @@ internal sealed class EngineeringRun
     //    noted for, and an answer already given says who asked: a LlamaTree writing 2 would drop all of these.
     // 4: the requests between tasks and what was decided on them, the choice to keep reviews independent, what each
     //    session used reading by reading, and each go at the checks with what it was for and how long it waited:
-    //    a LlamaTree writing 3 would drop all of these.
+    //    a LlamaTree writing 3 would drop all of these. Format 4 has not been released, so what came after is under
+    //    it too: the person's kept examples and what applying them came to, and what a go flagged in the work's own tests.
     public const int CurrentSchema = 4;
 
     public static readonly JsonSerializerOptions Json = Workflow.Json;
@@ -788,6 +795,18 @@ internal sealed class EngineeringRun
     public List<EngineeringEvidence> Evidence { get; set; } = [];
     /// <summary>What was prepared to land on the person's branch, each time they asked; the last is the one that counts.</summary>
     public List<EngineeringLanding> Landings { get; set; } = [];
+    /// <summary>
+    /// The person's acceptance examples as they were kept for this run (<see cref="AcceptanceStore"/>), each version
+    /// with its identity, oldest first: the last is the one the result is held to. The files themselves are outside
+    /// the run and every worktree; this is what was recorded of them. Empty: the run has none, and nothing about
+    /// behaviour is asked of it.
+    /// </summary>
+    public List<AcceptanceSet> Acceptance { get; set; } = [];
+    /// <summary>
+    /// Each time a version of the examples was applied to a commit (the starting commit, a candidate, a mended result,
+    /// what would land), every one kept: which of them count is <see cref="AcceptanceRules.Judge"/>'s to say.
+    /// </summary>
+    public List<BehaviourEvidence> Behaviour { get; set; } = [];
     /// <summary>The checks tried on the starting commit while the work is under way; null until that's done.</summary>
     public EngineeringPreflight? Preflight { get; set; }
     /// <summary>

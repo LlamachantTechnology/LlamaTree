@@ -21,7 +21,7 @@ public class EngineeringReliabilityTests
     private static readonly TimeSpan Patience = TimeSpan.FromMinutes(1);
 
     /// <summary>A place where something is held until the test lets it go: never a wait for time to pass.</summary>
-    private sealed class Barrier
+    internal sealed class Barrier
     {
         private readonly TaskCompletionSource reached = new(TaskCreationOptions.RunContinuationsAsynchronously), open = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -40,7 +40,7 @@ public class EngineeringReliabilityTests
     // ---------------------------------------------------------------- the project the run works on
 
     /// <summary>A JUnit report of three tests, the third failed or not.</summary>
-    private static string Junit(bool cFails)
+    internal static string Junit(bool cFails)
     {
         static string Case(string name, bool failed) => $"<testcase name=\"{name}\" classname=\"suite\">{(failed ? "<failure/>" : "")}</testcase>";
         return $"<testsuites><testsuite name=\"suite\" tests=\"3\">{Case("A", false)}{Case("B", false)}{Case("C", cFails)}</testsuite></testsuites>\n";
@@ -63,7 +63,7 @@ public class EngineeringReliabilityTests
     ];
 
     /// <summary>The run's checks: one required step, judged by the report it writes.</summary>
-    private static CheckProfile Checks()
+    internal static CheckProfile Checks()
     {
         var plain = Fixture.Step("wrapper", tests: false);
         return Fixture.Profile(new CheckStep { Executable = plain.Executable, Arguments = [.. plain.Arguments], TimeoutSeconds = 60, Tests = true, Report = TestReports.JUnit, ReportPath = "out/report.junit" });
@@ -72,7 +72,7 @@ public class EngineeringReliabilityTests
     // ---------------------------------------------------------------- the run, read four ways
 
     /// <summary>A run as it was read at one moment, every way it is shown: the run itself, the window's page, what the lead's tool answered, and the record as data and as text.</summary>
-    private sealed record Shown(EngineeringRun Run, ResultDecision Decision, JsonObject Page, JsonNode View, JsonObject Record, string Text)
+    internal sealed record Shown(EngineeringRun Run, ResultDecision Decision, JsonObject Page, JsonNode View, JsonObject Record, string Text)
     {
         /// <summary>Everything that is shown, as text: for what must be, or must not be, anywhere in it.</summary>
         public string[] All => [Page.ToJsonString(), View.ToJsonString(), Record.ToJsonString(), Text];
@@ -82,7 +82,7 @@ public class EngineeringReliabilityTests
     }
 
     /// <summary>A run of one profile, kept on disk, with its tools called as its agents call them and only the agents played.</summary>
-    private sealed class Bench : IAsyncDisposable
+    internal sealed class Bench : IAsyncDisposable
     {
         public readonly TempRepo Repo = new();
         public readonly TempFolder Data = new();
@@ -93,6 +93,8 @@ public class EngineeringReliabilityTests
         public string RunId = "";
         /// <summary>Where a hand-in's commit is held once it is made and before the run is told it is frozen; null holds nothing.</summary>
         public Barrier? Kept;
+        /// <summary>Where the person's kept examples are held just before they are applied outside a go at the checks; null holds nothing.</summary>
+        public Barrier? Examples;
         /// <summary>Which saves of the run fail, as a full disk fails them; null: none.</summary>
         public Func<EngineeringRun, bool>? Refuse;
         private readonly List<Barrier> barriers = [];
@@ -119,6 +121,19 @@ public class EngineeringReliabilityTests
             return b;
         }
 
+        /// <summary>A run of another project than this file's own: started as <paramref name="start"/> says, from a commit of <paramref name="project"/>.</summary>
+        /// <param name="holdExamples">Whether the kept examples are held at <see cref="Examples"/> before they are first applied.</param>
+        public static async Task<Bench> StartAsync(EngineeringStart start, (string, string)[] project, bool holdExamples = false)
+        {
+            var b = new Bench();
+            b.Repo.Commit(project);
+            File.WriteAllText(b.Data.File(EngineeringFeature.FileName), """{ "preview": true }""");
+            if (holdExamples) b.Examples = b.Barrier();
+            b.Open();
+            b.RunId = (await b.Runs.StartAsync("lead", b.Repo.Root, start)).RunId;
+            return b;
+        }
+
         private async Task SaveAsync(EngineeringRun run)
         {
             if (Refuse?.Invoke(run) == true) throw new IOException("There is not enough space on the disk.");
@@ -132,6 +147,7 @@ public class EngineeringReliabilityTests
                 Sessions.Coordinator = c;
                 Dispatch = new EngineeringDispatch(c, Sessions, new GitWorkspaces(), new TeamSnapshots(), new CheckRunner(Runs.Store));
                 Dispatch.BeforeFrozenKept = (_, _) => Kept?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
+                Dispatch.BeforeExamples = _ => Examples?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
                 Dispatch.Attach();
             }, save: SaveAsync);
             Mcp = new PanelMcp(new PanelStore(Data.File("panels-" + Guid.NewGuid().ToString("N")[..8] + ".json")), engineering: Runs);
@@ -401,6 +417,56 @@ public class EngineeringReliabilityTests
                     if (i >= run.Evidence.Count - 10 && S(results[i - Math.Max(0, run.Evidence.Count - 10)]!["details"])?.Contains("- " + EngineeringLogs.ProbeText(p, tries.Count)) != true) wrong.Add($"{what}: the Run panel doesn't tell try {p.Number}");
                 }
             }
+            // What each go flagged in the work's own tests, the same in every place; and the person's kept examples: every
+            // version, what they show of the result, and each time one was applied, with the log it is read by (in the
+            // record, that log's digest). What they show is worked out here from the rules, and is the decision's.
+            foreach (var (e, i) in run.Evidence.Select((e, i) => (e, i)))
+            {
+                var flagged = e.Flags == null ? null : Lines(e.Flags.Select(f => $"{f.Kind} {f.Path}: {f.What}"));
+                static string? Flagged(JsonNode? of) => of?["flags"] is JsonArray flags ? Lines(flags.Select(f => $"{S(f!["kind"])} {S(f["path"])}: {S(f["what"])}")) : null;
+                Same($"flagged by the checks' go {e.EvidenceId}", flagged, ("the page", Flagged(page["evidence"]![i])), ("the lead's tool", Flagged(view["evidence"]![i])), ("the record", Flagged(record["goes"]![i])));
+                foreach (var f in e.Flags ?? [])
+                    if (!text.Contains("  - Flagged, to look at: " + EngineeringBehaviour.FlagText(f))) wrong.Add($"flagged by the checks' go {e.EvidenceId}: the record's text doesn't say: {EngineeringBehaviour.FlagText(f)}");
+            }
+            var examples = run.Acceptance.LastOrDefault();
+            var resultTree = run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } made } ? TreeOf(made) : null;
+            var behaves = examples == null ? null : resultTree == null ? null : AcceptanceRules.Judge(examples, run.Behaviour, resultTree, run.FixRound > 0 ? BehaviourRole.Repaired : BehaviourRole.Candidate);
+            Same("what the kept examples show of the result", examples == null ? OriginState.NotApplicable : behaves?.State ?? OriginState.NotShown,
+                ("the decision", decision.Behaviour), ("the page", S(page["decision"]!["behaviour"])), ("the lead's tool", S(view["decision"]!["behaviour"])), ("the record", S(record["decision"]!["behaviour"])));
+            Same("the kept examples", EngineeringBehaviour.Json(run)?.ToJsonString(), ("the page", page["acceptance"]?.ToJsonString()), ("the lead's tool", view["acceptance"]?.ToJsonString()));
+            Same("the kept examples", EngineeringBehaviour.Json(run, Digest)?.ToJsonString(), ("the record", record["acceptance"]?.ToJsonString()));
+            if (examples != null)
+            {
+                var kept0 = page["acceptance"]!;
+                Same("the kept examples: version, identity and kind", $"{examples.Version} {examples.Identity} {examples.Kind}", ("the page", $"{kept0["version"]} {S(kept0["identity"])} {S(kept0["kind"])}"));
+                Same("the kept examples: earlier versions", Lines(run.Acceptance.SkipLast(1).Select(s => $"{s.Version} {s.Identity}")), ("the page", Lines(kept0["earlier"]!.AsArray().Select(s => $"{s!["version"]} {S(s["identity"])}"))));
+                Same("the kept examples: what they show of the result", behaves?.State, ("the page", S(kept0["state"])));
+                Same("the kept examples: each time they were applied", Lines(run.Behaviour.Select(a => $"{a.Version} {a.Identity} {a.Commit} {a.Tree} {a.Role} {a.Outcome} {a.Example} log {a.LogRef} counts {(a.Identity == examples.Identity ? "true" : "false")}")),
+                    ("the page", Lines(kept0["applied"]!.AsArray().Select(a => $"{a!["version"]} {S(a["identity"])} {S(a["commit"])} {S(a["tree"])} {S(a["on"])} {S(a["outcome"])} {S(a["example"])} log {S(a["output"])} counts {a["counts"]}"))));
+                Same("the kept examples: the digest of what each printed", Lines(run.Behaviour.Select(a => Digest(a.LogRef) ?? "")), ("the record", Lines(record["acceptance"]!["applied"]!.AsArray().Select(a => S(a!["outputDigest"]) ?? ""))));
+                foreach (var a in run.Behaviour)
+                {
+                    if (a.LogRef != null && !logs.Contains(a.LogRef)) wrong.Add("the kept examples: what the evaluator printed isn't among the logs the page says can be read");
+                    if (!text.Contains("- " + EngineeringBehaviour.Line(run, a))) wrong.Add("the kept examples: the record's text doesn't say: " + EngineeringBehaviour.Line(run, a));
+                    if (!details.Contains("- " + EngineeringBehaviour.Line(run, a))) wrong.Add("the kept examples: the Run panel doesn't say: " + EngineeringBehaviour.Line(run, a));
+                }
+                if (!text.Contains($"Version {examples.Version} ({examples.Identity})")) wrong.Add("the kept examples: the record's text doesn't name the version the result is held to");
+                if (behaves != null && !(text.Contains(behaves.Why) && details.Contains(behaves.Why))) wrong.Add("the kept examples: the record's text or the Run panel doesn't say why: " + behaves.Why);
+                // Every step of every go carries what the examples show of the tree that go was of, as its fourth fact.
+                foreach (var (e, i) in run.Evidence.Select((e, i) => (e, i)).Where(x => x.e.Steps != null && x.e.TreeId.Length > 0))
+                {
+                    var fact = AcceptanceRules.Judge(examples, run.Behaviour, e.TreeId, e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? BehaviourRole.Landing : run.FixRound > 0 ? BehaviourRole.Repaired : BehaviourRole.Candidate).Fact;
+                    foreach (var s in e.Steps!.Where(s => s.Origin != null))
+                        if (s.Origin!.Behaviour != fact) wrong.Add($"the kept examples: a step of the go {e.EvidenceId} says \"{s.Origin.Behaviour.State}: {s.Origin.Behaviour.Why}\", and the examples show \"{fact.State}: {fact.Why}\"");
+                }
+            }
+            else if (record.ToJsonString().Contains("\"acceptance\":{") || details.Contains("The examples you gave")) wrong.Add("the kept examples: something is said of examples in a run that keeps none");
+            // What the examples show of each check against the branch, the same in the run, the record, the page and for the lead.
+            Same("the kept examples, on each check against the branch", Lines(run.Landings.Select(l => $"{l.Id} {l.Behaviour}: {l.BehaviourWhy}")), ("the record", Lines(record["landings"]!.AsArray().Select(l => $"{S(l!["id"])} {S(l["behaviour"])}: {S(l["behaviourWhy"])}"))));
+            foreach (var shownLanding in new[] { ("the page", page["take"]?["landing"]), ("the lead's tool", view["landing"]) })
+                if (shownLanding.Item2 is { } one0 && run.Landings.FirstOrDefault(l => l.Id == S(one0["id"])) is { } its)
+                    Same("the kept examples, on the latest check against the branch", $"{its.Behaviour}: {its.BehaviourWhy}", (shownLanding.Item1, $"{S(one0["behaviour"])}: {S(one0["behaviourWhy"])}"));
+
             // The same for the checks as they were tried before the work came in, which the lead isn't shown.
             foreach (var (p, i) in (run.Preflight?.Checks ?? []).Select((p, i) => (p, i)))
             {
@@ -473,7 +539,7 @@ public class EngineeringReliabilityTests
 
         public async ValueTask DisposeAsync()
         {
-            Kept = null;
+            (Kept, Examples) = (null, null);
             foreach (var barrier in barriers) barrier.Open();
             await UntilAsync(() => Dispatch.Idle, "the run to come to rest");
             await Coordinator.DisposeAsync();

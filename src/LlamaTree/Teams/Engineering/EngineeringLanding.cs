@@ -76,6 +76,18 @@ internal sealed class EngineeringLanding
     public string? Checks { get; set; }
     /// <summary>For the result itself: the label the run gave it (a <see cref="ResultLabel"/>), which landing it unchanged doesn't raise. Null for a combination.</summary>
     public string? Label { get; set; }
+    /// <summary>
+    /// What the person's kept examples show of what is offered (an <see cref="OriginState"/>), and why in words: the
+    /// same examples the result was held to, applied to this very tree. Null when the run keeps none, or nothing is offered.
+    /// </summary>
+    public string? Behaviour { get; set; }
+    public string? BehaviourWhy { get; set; }
+    /// <summary>
+    /// The examples as they were applied while this was prepared, on their way into the run
+    /// (<see cref="EngineeringRun.Behaviour"/>) with what the go came to. Never kept here.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public List<BehaviourEvidence>? Applied { get; set; }
     /// <summary>How the checks on the combination were held against the branch as it was and the run's result, a line each.</summary>
     public List<string> Compared { get; set; } = [];
     /// <summary>Tests of either that the combination no longer runs, by name where names are known.</summary>
@@ -94,7 +106,7 @@ internal sealed class EngineeringLanding
     public string Stands => State ?? (Outcome == LandingOutcome.Unknown ? Failed : Done);
 
     /// <summary>Ends a go that came to nothing: it offers no commit, and says why.</summary>
-    public void Abandon(string why) => (State, Outcome, Commit, Tree, Reviewed, Reviews, Checks, Label, Note) = (Failed, LandingOutcome.Unknown, null, null, null, null, null, null, why);
+    public void Abandon(string why) => (State, Outcome, Commit, Tree, Reviewed, Reviews, Checks, Label, Note, Behaviour, BehaviourWhy) = (Failed, LandingOutcome.Unknown, null, null, null, null, null, null, why, null, null);
 }
 
 /// <summary>Prepares an <see cref="EngineeringLanding"/>: all in Git's object store, so nobody's folder, index or branch is touched.</summary>
@@ -135,7 +147,7 @@ internal static class EngineeringLandings
         evidence.Clear();
         landing.Compared.Clear();
         landing.Missing.Clear();
-        (landing.Commit, landing.Tree, landing.Reviewed, landing.Reviews, landing.Checks, landing.Label) = (null, null, null, null, null, null);
+        (landing.Commit, landing.Tree, landing.Reviewed, landing.Reviews, landing.Checks, landing.Label, landing.Behaviour, landing.BehaviourWhy, landing.Applied) = (null, null, null, null, null, null, null, null, null);
         var (at, branch) = await WhereAsync();
         if (at is not { } tip) return As(LandingOutcome.Unknown, "LlamaTree couldn't read which commit your folder is at.");
         (landing.Tip, landing.Branch, landing.TipTree) = (tip, branch, await TreeAsync(tip));
@@ -187,6 +199,17 @@ internal static class EngineeringLandings
             landing.Compared.AddRange(merged.Reasons ?? []);
             landing.Missing.AddRange(merged.Missing ?? []);
         }
+        // The person's examples, applied to the combination itself in a copy of its own: the same ones the result was
+        // held to. A combination they don't hold on is a failed check, as it is for the result.
+        landing.Applied = null;
+        if (EngineeringBehaviour.Current(run) is { } examples && evidence.Count > 0 && evidence.All(e => e.Outcome == CheckOutcome.Passed))
+        {
+            var applied = await new BehaviourRunner(checks.Store).ApplyAsync(run, examples, commit, BehaviourRole.Landing, ct);
+            landing.Applied = [applied];
+            var shown = AcceptanceRules.Judge(examples, [.. run.Behaviour, applied], applied.Tree, BehaviourRole.Landing);
+            (landing.Behaviour, landing.BehaviourWhy) = (shown.State, shown.Why);
+            foreach (var e in evidence) EngineeringBehaviour.Fail(run, e, shown);
+        }
         if (checkedOnce != null) await checkedOnce();   // for a test to move the branch at this very moment
         // What was checked is offered only for the branch it was checked against: if that moved meanwhile, begin again.
         var (still, on) = await WhereAsync();
@@ -196,7 +219,7 @@ internal static class EngineeringLandings
             evidence.Clear();
             landing.Compared.Clear();
             landing.Missing.Clear();
-            (landing.Commit, landing.Tree, landing.Reviewed, landing.Reviews, landing.Checks, landing.Label) = (null, null, null, null, null, null);
+            (landing.Commit, landing.Tree, landing.Reviewed, landing.Reviews, landing.Checks, landing.Label, landing.Behaviour, landing.BehaviourWhy, landing.Applied) = (null, null, null, null, null, null, null, null, null);
             return As(LandingOutcome.Unknown, "Your branch kept moving while this was being checked, three times over, so nothing was checked against the branch as it is now. Try again when it rests.");
         }
         var bad = evidence.FirstOrDefault(e => e.Outcome != CheckOutcome.Passed);

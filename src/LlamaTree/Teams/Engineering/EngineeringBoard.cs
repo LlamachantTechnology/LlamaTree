@@ -285,6 +285,8 @@ internal static partial class EngineeringBoard
         ["contained"] = landing.Outcome == LandingOutcome.Taken,
         ["command"] = current ? Take(landing.Commit!) : null, ["confirm"] = current ? Taken(landing.Commit!, landing.Tree) : null, ["at"] = landing.At.ToString("o"),
         ["reviewed"] = landing.Reviewed, ["reviews"] = landing.Reviews, ["reviewsText"] = LandingReviews(landing), ["checks"] = landing.Checks, ["label"] = landing.Label,
+        // What the examples you gave show of this very tree; null for a run that keeps none.
+        ["behaviour"] = landing.Behaviour, ["behaviourText"] = landing.Behaviour == null ? null : EngineeringBehaviour.StateText(landing.Behaviour), ["behaviourWhy"] = landing.BehaviourWhy,
         ["result"] = landing.Result, ["resultTree"] = landing.ResultTree, ["tipTree"] = landing.TipTree, ["movedAgain"] = landing.MovedAgain,
         ["compared"] = new JsonArray([.. landing.Compared.Select(c => (JsonNode)Clip(c, 600))]), ["missing"] = new JsonArray([.. landing.Missing.Select(m => (JsonNode)m)]),
     };
@@ -403,7 +405,11 @@ internal static partial class EngineeringBoard
                 ["countOnly"] = e.CountOnly, ["broke"] = e.Broke, ["brokeOutput"] = e.BrokenLogRef,
                 // Every time a file was broken on purpose for this go, each with its own output.
                 ["probes"] = Probes(EngineeringLogs.Probes(e)),
+                // What the work changed of its own tests, as far as its diff shows: to be looked at, and not by itself why a go isn't a pass.
+                ["flags"] = EngineeringBehaviour.Flags(e),
             })]),
+            // The examples you gave, as they are kept, and what they show of the result. Null for a run that keeps none.
+            ["acceptance"] = EngineeringBehaviour.Json(run),
             // Every log the run has, by the reference it is read with: nothing else of the run's can be read as one.
             ["logs"] = new JsonArray([.. EngineeringLogs.Of(run).Select(l => (JsonNode)new JsonObject { ["ref"] = l.Ref, ["kind"] = l.Kind, ["what"] = l.What })]),
             ["preflight"] = new JsonArray([.. Preflight(run).Select(p => (JsonNode)new JsonObject { ["text"] = p.Text, ["tone"] = p.Tone, ["checks"] = p.Checks, ["output"] = p.LogRef })]),
@@ -552,6 +558,7 @@ internal static partial class EngineeringBoard
         if (run.Decisions.Count > 0)
             details.Append("\n\n**Asked between tasks**\n\n" + string.Join("\n", run.Decisions.Select(TaskDecisions.View).Select(r =>
                 $"- \"{r.From}\" asked \"{r.To}\" ({RequestText(r)}): {Clip(r.Question, 600)}{(r.Decision != null ? " Decided: " + Clip(r.Decision, 600) : "")}{(r.Note != null ? " " + Clip(r.Note, 300) : "")}")));
+        if (EngineeringBehaviour.Text(run) is { Length: > 0 } kept) details.Append("\n\n**The examples you gave**\n\n" + Clip(kept, 8000));
         var decision = ResultDecision.Of(run);
         if (Result(run) is { } result && Offer(run, sight) is { } offer)
             // What the result was shown to be: the one decision, with each fact for itself and what keeps it short of verified.
@@ -567,6 +574,7 @@ internal static partial class EngineeringBoard
                     + (result.Tree != null ? $" Afterwards `git rev-parse HEAD^{{tree}}` prints `{result.Tree}`, the files the checks ran on." : ""))
                 + (offer.Latest is { Stands: not EngineeringLanding.Pending } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
                     + (LandingReviews(landing) is { } reviews ? $"\n\nReviews of what would land: {reviews}." : "")
+                    + (landing.Behaviour != null ? $"\n\nThe examples you gave, on what would land: {EngineeringBehaviour.StateText(landing.Behaviour)}. {Clip(landing.BehaviourWhy, 600)}" : "")
                     + (landing.Compared.Count > 0 ? "\n\n" + string.Join("\n", landing.Compared.Select(c => "- " + Clip(c, 400))) : "")
                     : "")
                 + (offer.Earlier.Count > 0 ? $"\n\nEarlier checks against your branch ({offer.Earlier.Count}) are kept with the run and in its record. None of them is what to take now." : ""));
@@ -617,11 +625,12 @@ internal static partial class EngineeringBoard
                 ["key"] = "Result",
                 ["title"] = Clip(run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, 150),
                 ["subtitle"] = Clip($"{e.Note ?? e.Outcome} · on {e.CandidateCommit[..Math.Min(10, e.CandidateCommit.Length)]}", 300),
-                ["details"] = e.Reasons is { Count: > 0 } || e.Steps is { Count: > 0 } || EngineeringLogs.Probes(e).Count > 0
+                ["details"] = e.Reasons is { Count: > 0 } || e.Steps is { Count: > 0 } || EngineeringLogs.Probes(e).Count > 0 || e.Flags is { Count: > 0 }
                     ? Clip($"Tree `{e.TreeId}`\n\n" + string.Join("\n", (e.Reasons ?? []).Select(r => "- " + r))
                         + (e.Steps is { Count: > 0 } ? "\n\n**Each step**\n\n" + string.Join("\n", e.Steps.Select(s => "- " + StepText(s))) : "")
                         // Each try for itself: which file, what the checks came to, which steps noticed.
-                        + (EngineeringLogs.Probes(e) is { Count: > 0 } tries ? "\n\n**With a file broken on purpose**\n\n" + string.Join("\n", tries.Select(p => "- " + EngineeringLogs.ProbeText(p, tries.Count))) : ""), PanelSpec.MaxDetails)
+                        + (EngineeringLogs.Probes(e) is { Count: > 0 } tries ? "\n\n**With a file broken on purpose**\n\n" + string.Join("\n", tries.Select(p => "- " + EngineeringLogs.ProbeText(p, tries.Count))) : "")
+                        + (e.Flags is { Count: > 0 } flags ? "\n\n**Flagged in the work's own tests, to look at**\n\n" + string.Join("\n", flags.Select(f => "- " + EngineeringBehaviour.FlagText(f))) : ""), PanelSpec.MaxDetails)
                     : null,
                 ["time"] = e.At.ToString("o"),
                 ["badges"] = new JsonArray(new JsonObject { ["text"] = e.Outcome == CheckOutcome.Passed ? "Passed" : e.Outcome == CheckOutcome.Failed ? "Failed" : "Not a pass", ["tone"] = e.Outcome == CheckOutcome.Passed ? "success" : "danger" }),
@@ -973,6 +982,6 @@ internal static partial class EngineeringBoard
         // What the checks use that two goes can't use at once, each by a name of the person's.
         var shared = Text(msg, "shared").Split([',', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(n => n.Trim()).Where(n => n.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         if (shared.Count > 8 || shared.Any(n => n.Length > 80)) throw new ArgumentException("Name up to 8 things the checks can't share, each in up to 80 characters.");
-        return new EngineeringStart(goal, roles, [new CheckProfile { Id = "checks", Name = "Checks", Steps = steps, Resources = shared }], limits, constraints, choose);
+        return new EngineeringStart(goal, roles, [new CheckProfile { Id = "checks", Name = "Checks", Steps = steps, Resources = shared }], limits, constraints, choose, EngineeringBehaviour.Read(msg));
     }
 }

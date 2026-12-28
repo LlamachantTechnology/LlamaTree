@@ -78,8 +78,15 @@ internal sealed record AcceptedException(string TaskId, string Title, string Kin
 /// <param name="Evidence">The ids of the checks' results this rests on (<see cref="EngineeringEvidence.EvidenceId"/>), and <paramref name="PolicyVersion"/> the rules they were judged by.</param>
 /// <param name="Notes">What keeps it short of verified, or limits what it says, a line each, in words for the person.</param>
 internal sealed record ResultDecision(string Status, string Label, string? Commit, string? Tree, string Checks, string Coverage, string Reviews,
-    IReadOnlyList<ReviewDecision> Review, IReadOnlyList<AcceptedException> Exceptions, IReadOnlyList<string> Evidence, int? PolicyVersion, IReadOnlyList<string> Notes)
+    IReadOnlyList<ReviewDecision> Review, IReadOnlyList<AcceptedException> Exceptions, IReadOnlyList<string> Evidence, int? PolicyVersion, IReadOnlyList<string> Notes,
+    string Behaviour = OriginState.NotApplicable, string? BehaviourWhy = null)
 {
+    /// <summary>
+    /// What the person's kept examples show of the result (<see cref="Behaviour"/>, an <see cref="OriginState"/>), in
+    /// words: "not applicable" for a run that keeps none, which is asked nothing and called nothing less for it.
+    /// </summary>
+    public string BehaviourText => EngineeringBehaviour.StateText(Behaviour);
+
     /// <summary>The label in words, the same wherever it is shown.</summary>
     public string Text => Label switch
     {
@@ -174,9 +181,13 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
 
         var exceptions = run.Tasks.Where(t => t.Exception != null).Select(t => new AcceptedException(t.Id, t.Title, t.Kind, t.Exception!, t.ExceptionFor, t.ExceptionAt)).ToList();
         var has = status is RunStatus.Verified or RunStatus.AcceptedWithException && candidate != null;
+        // The person's examples, where the run keeps any: a result they aren't shown to hold on isn't verified, whatever
+        // its own tests say. A run that keeps none is asked nothing here.
+        var examples = EngineeringBehaviour.Current(run) == null ? null : EngineeringBehaviour.Result(run);
+        var behaviour = EngineeringBehaviour.Current(run) == null ? OriginState.NotApplicable : examples?.State ?? OriginState.NotShown;
         var label = !has ? ResultLabel.None
             : exceptions.Count > 0 ? ResultLabel.Accepted
-            : checks == CheckFact.Passed && coverage == TestCoverage.Identities && reviews == ReviewFact.Clean ? ResultLabel.Verified
+            : checks == CheckFact.Passed && coverage == TestCoverage.Identities && reviews == ReviewFact.Clean && behaviour is OriginState.Shown or OriginState.NotApplicable ? ResultLabel.Verified
             : ResultLabel.ChecksPassed;
 
         if (has)
@@ -185,6 +196,8 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
             if (checks == CheckFact.None) notes.Add("No checks were agreed for this run, so nothing LlamaTree ran says the result works.");
             if (coverage == TestCoverage.Counts) notes.Add("The tests are known by how many ran, not which: the same number could be other tests. A report file (TRX or JUnit) would name them.");
             if (coverage == TestCoverage.Commands) notes.Add("The checks are commands that ended well. None is there to run tests, so nothing says any test ran.");
+            if (behaviour == OriginState.Contradicted) notes.Add("The examples you gave for this run don't hold on the result: " + examples!.Why);
+            if (behaviour == OriginState.NotShown) notes.Add("The examples you gave for this run don't show that the result does what was asked: " + (examples?.Why ?? "they haven't been applied to it."));
             if (reviews == ReviewFact.NotRequested) notes.Add("No review requested: nobody but its writers has read the result.");
             if (reviews == ReviewFact.Stale) notes.Add("A review was of an earlier commit than the result as it now is, and says nothing about this one.");
             foreach (var r in review.Where(r => r.State == ReviewFact.Clean && r.Guard == null && !r.FolderUnchanged))
@@ -195,7 +208,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
 
         var used = results.OfType<EngineeringEvidence>().ToList();
         return new ResultDecision(status, label, has ? candidate : null, has ? used.LastOrDefault(e => e.TreeId.Length > 0)?.TreeId : null, checks, coverage, reviews, review, exceptions,
-            [.. used.Select(e => e.EvidenceId)], used.Count > 0 ? used.Min(e => e.PolicyVersion) : null, notes);
+            [.. used.Select(e => e.EvidenceId)], used.Count > 0 ? used.Min(e => e.PolicyVersion) : null, notes, behaviour, examples?.Why);
     }
 
     /// <summary>As the window, the lead's tools and the record all carry it.</summary>
@@ -212,6 +225,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
             ["task"] = x.TaskId, ["title"] = x.Title, ["kind"] = x.Kind, ["reason"] = x.Reason, ["for"] = x.For?.ToJson(), ["at"] = x.At?.ToString("o"),
         })]),
         ["evidence"] = new JsonArray([.. Evidence.Select(e => (JsonNode)e)]),
+        ["behaviour"] = Behaviour, ["behaviourText"] = BehaviourText, ["behaviourWhy"] = BehaviourWhy,
         ["policyVersion"] = PolicyVersion,
         ["notes"] = new JsonArray([.. Notes.Select(n => (JsonNode)n)]),
     };

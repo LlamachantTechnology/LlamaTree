@@ -82,6 +82,8 @@ internal static class EngineeringRecord
                 ["missingTests"] = e.Missing == null ? null : new JsonArray([.. e.Missing.Select(m => (JsonNode)m)]), ["countOnly"] = e.CountOnly,
                 ["brokenOnPurpose"] = e.Broke, ["stoppedBeforeAnyTest"] = e.NoticedBeforeTests, ["brokenOutput"] = Digest(e.BrokenLogRef),
                 ["probes"] = Tries(EngineeringLogs.Probes(e)),
+                // What the work changed of its own tests, as far as its diff shows. Null: the diff wasn't read.
+                ["flags"] = EngineeringBehaviour.Flags(e),
                 ["steps"] = e.Steps == null ? null : new JsonArray([.. e.Steps.Select((s, i) => (JsonNode)new JsonObject
                 {
                     ["command"] = s.Command, ["mustRunTests"] = s.Tests, ["ran"] = s.Ran, ["exitCode"] = s.ExitCode, ["tests"] = s.Executed, ["passed"] = s.Passed, ["failed"] = s.Failed, ["skipped"] = s.Skipped,
@@ -93,6 +95,8 @@ internal static class EngineeringRecord
                     ["origin"] = EngineeringBoard.Origin(s.Origin),
                 })]),
             })]),
+            // The person's examples as they were kept, each version, and every time one was applied, with a digest of what the evaluator printed. Null for a run that kept none.
+            ["acceptance"] = EngineeringBehaviour.Json(run, Digest),
             ["beforeTheWork"] = new JsonArray([.. EngineeringBoard.Preflight(run).Select(p => (JsonNode)new JsonObject { ["checks"] = p.Checks, ["found"] = p.Text, ["asItShouldBe"] = p.Tone != "danger" })]),
             // The checks as they were tried before the work came in, each with its own output and every try with a file broken.
             ["beforeTheWorkGoes"] = new JsonArray([.. (run.Preflight?.Checks ?? []).Select(p => (JsonNode)new JsonObject
@@ -121,6 +125,7 @@ internal static class EngineeringRecord
                 ["result"] = l.Result, ["resultTree"] = l.ResultTree,
                 // What the reviews and the checks say of this very tree, from the reviews there were: a combination is checked on its own, and reviewed by nobody.
                 ["reviewed"] = l.Reviewed, ["reviews"] = l.Reviews, ["checks"] = l.Checks, ["label"] = l.Label, ["reviewScope"] = EngineeringBoard.LandingReviews(l),
+                ["behaviour"] = l.Behaviour, ["behaviourWhy"] = l.BehaviourWhy,
                 ["heldAgainst"] = new JsonArray([.. l.Compared.Select(c => (JsonNode)c)]), ["missingTests"] = new JsonArray([.. l.Missing.Select(m => (JsonNode)m)]),
                 ["take"] = offer != null && offer.Current && l == offer.Latest ? offer.Command : null,
             })]),
@@ -198,6 +203,16 @@ internal static class EngineeringRecord
             if (g["earlierRules"] != null) text.Append($"  - {S(g["earlierRules"])}\n");
             else if (g["steps"] == null) text.Append("  - What each step did wasn't recorded for this go: not known.\n");
             foreach (var step in g["steps"]?.AsArray() ?? []) if (step!["said"] != null) text.Append($"  - Step: {S(step["said"])}\n");
+            foreach (var flag in g["flags"]?.AsArray() ?? []) text.Append($"  - Flagged, to look at: {S(flag!["text"])}\n");
+        }
+        if (record["acceptance"] is { } kept)
+        {
+            text.Append($"\n## The examples given for the run\n\nVersion {S(kept["version"])} ({S(kept["identity"])}), for {S(kept["kindText"])}, run with `{S(kept["command"])}`.{(kept["said"] != null ? $" Of the result: {S(kept["stateText"])}. {S(kept["said"])}" : "")}\n\n");
+            foreach (var x in kept["examples"]!.AsArray()) text.Append($"- \"{S(x!["name"])}\"{(S(x["expected"]).Length > 0 ? ": " + S(x["expected"]) : "")}\n");
+            foreach (var f in kept["files"]!.AsArray()) text.Append($"- Kept file {S(f!["name"])}, sha256 {S(f["hash"])}\n");
+            foreach (var earlier in kept["earlier"]!.AsArray()) text.Append($"- Earlier version {S(earlier!["version"])} ({S(earlier["identity"])}) stays kept, and nothing shown under it is counted.\n");
+            foreach (var a in kept["applied"]!.AsArray()) text.Append($"- {S(a!["text"])}{(a["outputDigest"] != null ? $" Output {S(a["outputDigest"])}." : "")}\n");
+            text.Append($"\n{S(kept["enforced"])}\n");
         }
         if (record["beforeTheWork"]!.AsArray().Count > 0) text.Append("\n## The checks, tried before the work came in\n\n");
         foreach (var p in record["beforeTheWork"]!.AsArray()) text.Append($"- {(p!["asItShouldBe"]!.GetValue<bool>() ? "" : "**Look at this.** ")}{S(p["found"])}\n");
@@ -217,6 +232,7 @@ internal static class EngineeringRecord
                 : S(l["state"]) == EngineeringLanding.Pending ? " (begun, and not finished)" : S(l["state"]) == EngineeringLanding.Failed ? " (came to nothing)" : " (an earlier look, not what to take)";
             text.Append($"- {S(l["at"])}: branch at `{S(l["branchWasAt"])}`: **{S(l["outcome"])}**{stood}{(l["commit"] != null ? $", commit `{S(l["commit"])}` (tree `{S(l["tree"])}`)" : "")}. {S(l["note"])}\n");
             if (l["reviewScope"] != null) text.Append($"  - Reviews: {S(l["reviewScope"])}.\n");
+            if (l["behaviour"] != null) text.Append($"  - The examples given for the run: {EngineeringBehaviour.StateText(S(l["behaviour"]))}. {S(l["behaviourWhy"])}\n");
             foreach (var held in l["heldAgainst"]?.AsArray() ?? []) text.Append($"  - {S(held)}\n");
             if (l["take"] != null) text.Append($"  - To take it: `{S(l["take"])}`, then `git rev-parse HEAD` must print that commit{(l["tree"] != null ? " and `git rev-parse HEAD^{tree}` that tree" : "")}.\n");
         }

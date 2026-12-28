@@ -8,7 +8,7 @@ internal delegate Task<(EngineeringLanding Landing, List<EngineeringEvidence> Ev
 /// <summary>What the person chose for a new run: its goal, who takes part, its limits and its checks. None of it comes from an agent.</summary>
 /// <param name="WorkersChoose">Whether someone who writes and is free takes their next task themselves, rather than being given it.</param>
 internal sealed record EngineeringStart(string Goal, IReadOnlyList<EngineeringRole> Roles, IReadOnlyList<CheckProfile> Checks, EngineeringLimits? Limits = null,
-    IReadOnlyList<string>? Constraints = null, bool WorkersChoose = false);
+    IReadOnlyList<string>? Constraints = null, bool WorkersChoose = false, AcceptanceStart? Acceptance = null);
 
 /// <summary>
 /// The engineering runs of one profile: read from disk when LlamaTree starts (and what was under way then held, see
@@ -441,6 +441,8 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
                 AutoAssign = !start.WorkersChoose,
                 Constraints = [.. start.Constraints ?? []], Limits = start.Limits ?? new EngineeringLimits(), Roles = [.. start.Roles], Checks = [.. start.Checks],
             };
+            // The person's examples are kept before anyone can act: outside the repository and every worktree, or the run isn't started.
+            if (start.Acceptance is { } given) run.Acceptance.Add(KeepExamples(run, directory, given, null));
             try { Store.Save(run); }   // on disk before anyone can act on it
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new ArgumentException("The run couldn't be saved, so it wasn't started: " + ex.Message); }
             coordinator = Add(run);
@@ -448,6 +450,60 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         attach?.Invoke(coordinator);
         Changed?.Invoke(coordinator.Run);
         return coordinator.Run;
+    }
+
+    /// <summary>
+    /// Keeps <paramref name="given"/> as the next version of <paramref name="run"/>'s examples
+    /// (<see cref="AcceptanceStore.Keep"/>). The files are those given in full; or those named, read from
+    /// <paramref name="directory"/> as they are now; or, for a version after the first that names none, the files of
+    /// <paramref name="current"/> as they were kept, unless those have changed since. Throws
+    /// <see cref="ArgumentException"/> in words for the person, and keeps nothing then.
+    /// </summary>
+    private AcceptanceSet KeepExamples(EngineeringRun run, string directory, AcceptanceStart given, AcceptanceSet? current)
+    {
+        var sets = new AcceptanceStore(Store);
+        try
+        {
+            var (evaluator, examples) = (given.Evaluator?.ToList() ?? [], given.ExampleFiles?.ToList() ?? []);
+            foreach (var path in given.Paths ?? [])
+            {
+                var full = Path.GetFullPath(path, directory);
+                if (!File.Exists(full)) throw new ArgumentException($"There is no file {path} to keep with the examples (looked for {full}).");
+                if (new FileInfo(full).Length > EngineeringBehaviour.MaxFile) throw new ArgumentException($"{path} is larger than a file kept with the examples can be ({EngineeringBehaviour.MaxFile / 1024} KB).");
+                evaluator.Add((Path.GetFileName(full), File.ReadAllText(full)));
+            }
+            if (current != null && given.Evaluator == null && given.ExampleFiles == null && given.Paths is not { Count: > 0 })
+            {
+                if (sets.Changed(run.RunId, current) is { } changed) throw new ArgumentException(changed + " Name the files to keep again, so that what is kept is what you mean.");
+                foreach (var f in current.Files) (f.Evaluator ? evaluator : examples).Add((f.Name, File.ReadAllText(Path.Combine(sets.FolderOf(run.RunId, current.Version), f.Name))));
+            }
+            return sets.Keep(run.RunId, given.Kind, run.BaseCommit, given.Command, given.Examples, evaluator, examples, [run.RepoIdentity, .. run.Attempts.Select(a => a.Worktree).OfType<string>()], given.Why);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            throw new ArgumentException("The examples couldn't be kept: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Keeps a new version of a run's examples, given by the person, and holds the result to it from now on. The
+    /// earlier versions stay where they are; what was shown under them no longer counts, and the new version is applied
+    /// to whatever it is needed on (the dispatcher does that as soon as the run says so). Throws
+    /// <see cref="ArgumentException"/> in words for the person when it can't be kept or the run won't take it.
+    /// </summary>
+    /// <param name="read">Reads what the person sent, given the version the run holds now (null: it holds none).</param>
+    public async Task<AcceptanceSet> KeepExamplesAsync(string runId, string directory, Func<AcceptanceSet?, AcceptanceStart?> read)
+    {
+        var coordinator = Of(runId) ?? throw new ArgumentException("That run isn't here any more.");
+        if (HeldOf(runId) != null) throw new ArgumentException("This run is held until it can be saved, so nothing is changed in it.");
+        var run = coordinator.Run;
+        if (run.Phase == RunPhase.Cancelled) throw new ArgumentException("This run was stopped.");
+        var current = EngineeringBehaviour.Current(run);
+        var given = read(current) ?? throw new ArgumentException("Say what the examples are: the kind of work, the evaluator's command, and each example.");
+        var set = KeepExamples(run, directory, given, current);
+        var result = await coordinator.SendAsync(new KeepAcceptance(set));
+        if (!result.Ok) throw new ArgumentException(result.Message ?? "The run didn't take the new examples.");
+        return set;
     }
 
     /// <summary>The live run <paramref name="session"/> leads or works in, or null.</summary>

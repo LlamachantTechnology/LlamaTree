@@ -33,6 +33,8 @@ internal static partial class EngineeringLogs
     public const string Result = "result", ResultProbe = "resultProbe";
     /// <summary>A go at the checks on what would land on a branch that moved, and those with a file broken on purpose in a copy of it.</summary>
     public const string Landing = "landing", LandingProbe = "landingProbe";
+    /// <summary>What the evaluator of the person's kept examples printed when they were applied to a commit.</summary>
+    public const string Examples = "examples";
 
     public const string Kept = "kept", Expired = "expired", Missing = "missing", CutShort = "cut";
 
@@ -110,6 +112,8 @@ internal static partial class EngineeringLogs
             foreach (var probe in tries.Where(t => t.LogRef != null))
                 yield return new RunLog(probe.LogRef!, landing ? LandingProbe : ResultProbe, $"{Name(e.ProfileId)} with {probe.File} broken on purpose in a copy of {on}, try {probe.Number}{(tries.Count > 1 ? " of " + tries.Count : "")} of the go {e.EvidenceId}");
         }
+        foreach (var b in run.Behaviour.Where(b => b.LogRef != null))
+            yield return new RunLog(b.LogRef!, Examples, $"The examples you gave, version {b.Version}, applied to {(b.Role == BehaviourRole.Base ? "the commit the run started from" : b.Role == BehaviourRole.Landing ? "what would land on your branch" : "the result")} ({Short(b.Commit)})");
     }
 
     /// <summary>

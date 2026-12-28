@@ -132,7 +132,21 @@
       id: form.session, goal: form.goal, writer: form.writer, writers: form.writers, atOnce: form.atOnce, taskMinutes: form.taskMinutes,
       reviewer: form.reviewer, reviewer2: form.reviewer ? form.reviewer2 : '',
       constraints: form.constraints, checkSteps: sentRows(form.rows), shared: form.shared, checkMinutes: form.checkMinutes, workersChoose: form.workersChoose,
+      ...acceptanceFields(form.acceptance),
     };
+  }
+
+  /**
+   * The examples the result is to be held to, as the host reads them (EngineeringBehaviour.Read): sent only when a
+   * command or an example was typed, so a run started without them is sent exactly what it was before. acceptance:
+   * { kind, command, files, examples, why }, each as its box holds it.
+   */
+  function acceptanceFields(acceptance) {
+    const text = (v) => String(v ?? '').trim();
+    if (!acceptance || (text(acceptance.command) === '' && text(acceptance.examples) === '' && text(acceptance.files) === '')) return {};
+    const sent = { acceptanceKind: text(acceptance.kind), acceptanceCommand: text(acceptance.command), acceptanceFiles: text(acceptance.files), acceptanceExamples: text(acceptance.examples) };
+    if (text(acceptance.why) !== '') sent.acceptanceWhy = text(acceptance.why);
+    return sent;
   }
 
   const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);

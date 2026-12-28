@@ -169,6 +169,13 @@ internal sealed class Verifier(CheckRunner checks)
         return diff.Ok && !diff.Truncated ? PatchFlags.Classify(PatchFlags.Parse(diff.Text)) : null;
     }
 
+    /// <summary>Notes on a go what the work's diff was flagged for (<see cref="EngineeringEvidence.Flags"/>); null when the diff couldn't be read.</summary>
+    private static EngineeringEvidence Flagged(EngineeringEvidence e, IReadOnlyList<PatchFlag>? flags)
+    {
+        e.Flags = flags == null ? null : [.. flags];
+        return e;
+    }
+
     /// <summary>
     /// A pass whose tests are known by number only stands while the work left its tests alone. When what the work
     /// changed couldn't be read (<paramref name="flags"/> is null), that isn't known, and the pass isn't one.
@@ -193,10 +200,12 @@ internal sealed class Verifier(CheckRunner checks)
     public async Task<EngineeringEvidence> CandidateAsync(EngineeringRun run, CheckProfile profile, string candidate, PreflightCheck? baseline, string? unavailable, IReadOnlyList<string> scopes, CancellationToken ct)
     {
         var e = await checks.RunAsync(run.RepoIdentity, run, profile, candidate, run.BaseCommit, ct);
-        if (e.Outcome != CheckOutcome.Passed || e.Steps is null) return e;
-        var noticed = await OriginAsync(run, profile, e, run.BaseCommit, Before(profile, baseline, run.BaseCommit), ct);
+        // What the work changes of its own tests is listed on every go, for the person and the reviewer: a go that
+        // didn't end well is the more worth reading with it. It decides nothing here but what CheckPolicy makes of it below.
         var flags = await FlagsAsync(run.RepoIdentity, run.BaseCommit, candidate, ct);
-        return Unread(CheckPolicy.Assess(profile, e, [new Expected(Start, unavailable ?? baseline?.Unavailable ?? (baseline == null ? "the checks weren't tried there" : null), baseline?.Steps)], noticed, checks.NamesOf(run), flags: flags), flags);
+        if (e.Outcome != CheckOutcome.Passed || e.Steps is null) return Flagged(e, flags);
+        var noticed = await OriginAsync(run, profile, e, run.BaseCommit, Before(profile, baseline, run.BaseCommit), ct);
+        return Flagged(Unread(CheckPolicy.Assess(profile, e, [new Expected(Start, unavailable ?? baseline?.Unavailable ?? (baseline == null ? "the checks weren't tried there" : null), baseline?.Steps)], noticed, checks.NamesOf(run), flags: flags), flags), flags);
     }
 
     /// <summary>
@@ -217,10 +226,10 @@ internal sealed class Verifier(CheckRunner checks)
         var flags = await FlagsAsync(run.RepoIdentity, tip, merged, ct);
         if (flags != null && result is { CandidateCommit.Length: > 0 } && result.CandidateCommit != merged)
             flags = await FlagsAsync(run.RepoIdentity, result.CandidateCommit, merged, ct) is { } other ? [.. flags, .. other.Where(o => !flags.Contains(o))] : null;
-        return (Unread(CheckPolicy.Assess(profile, e,
+        return (Flagged(Unread(CheckPolicy.Assess(profile, e,
         [
             new Expected(where, branch.Steps is { Count: > 0 } ? null : "the checks couldn't be run there (" + (branch.Note ?? "").TrimEnd('.') + ")", branch.Steps),
             new Expected("the run's result", result?.Steps == null ? "what each step did when it was checked wasn't kept" : null, result?.Steps),
-        ], noticed, checks.NamesOf(run), start?.Steps, flags), flags), branch);
+        ], noticed, checks.NamesOf(run), start?.Steps, flags), flags), flags), branch);
     }
 }

@@ -1,0 +1,296 @@
+using System.Text.Json.Nodes;
+using LlamaTree.Git;
+
+namespace LlamaTree.Teams.Engineering;
+
+/// <summary>
+/// The acceptance examples the person gives for a run, when it starts or as a new version later: the kind of work, how
+/// the evaluator is started, each example by the name the evaluator reports and what is expected, and the evaluator's
+/// files. None of it comes from an agent.
+/// </summary>
+/// <param name="Evaluator">The evaluator's files by name and contents, where whoever asks has them in hand.</param>
+/// <param name="ExampleFiles">Files that hold what is expected, by name and contents.</param>
+/// <param name="Paths">Files to read and keep as the evaluator's, each by its own name: from the folder the run was started in when they aren't given in full.</param>
+/// <param name="Why">For a version after the first: why the requirement changed, in the person's words.</param>
+internal sealed record AcceptanceStart(string Kind, EvaluatorCommand Command, IReadOnlyList<AcceptanceExample> Examples,
+    IReadOnlyList<(string Name, string Text)>? Evaluator = null, IReadOnlyList<(string Name, string Text)>? ExampleFiles = null, IReadOnlyList<string>? Paths = null, string? Why = null);
+
+/// <summary>
+/// What a run's kept examples say of its commits, worked out in one place from what the run holds
+/// (<see cref="EngineeringRun.Acceptance"/>, <see cref="EngineeringRun.Behaviour"/>) by <see cref="AcceptanceRules"/>,
+/// so that the rules, the window, the lead's tools and the record never say different things. Nothing here runs
+/// anything (<see cref="BehaviourRunner"/> does). A run with no examples is asked nothing: every answer is "not
+/// applicable", and nothing about it is called less than it would be without this.
+/// </summary>
+internal static class EngineeringBehaviour
+{
+    public const int MaxExamples = 20, MaxExample = 300, MaxFiles = 16, MaxFile = 1 << 20;
+
+    /// <summary>
+    /// What is enforced, and what is not, said wherever the examples are shown: a writer's worktree is not where they
+    /// are kept and their contents are compared with what was recorded before each use, and that is all.
+    /// </summary>
+    public const string Protection = "The examples and their evaluator are kept in LlamaTree's own folder, outside the repository and every worktree, and their contents are compared with what was recorded each time before they are run: "
+        + "changed, they aren't run, and results under other examples or another evaluator aren't counted. Every session and every check runs as your own account, so this keeps work from rewriting what judges it by mistake or by weakening its own tests; it doesn't isolate a hostile process.";
+
+    /// <summary>The set the run's result is held to now: the newest kept. Null when the run keeps none.</summary>
+    public static AcceptanceSet? Current(EngineeringRun run) => run.Acceptance.LastOrDefault();
+
+    /// <summary>Which commit of the run a candidate is: the first combined, or one that was mended.</summary>
+    public static string RoleOf(EngineeringRun run) => run.FixRound > 0 ? BehaviourRole.Repaired : BehaviourRole.Candidate;
+
+    /// <summary>The tree of <paramref name="commit"/>, as far as the run noted it anywhere.</summary>
+    public static string? TreeOf(EngineeringRun run, string commit) =>
+        run.Attempts.LastOrDefault(a => a.OutputCommit == commit && a.OutputTree is { Length: > 0 })?.OutputTree
+        ?? run.Evidence.LastOrDefault(e => e.CandidateCommit == commit && e.TreeId.Length > 0)?.TreeId
+        ?? run.Behaviour.LastOrDefault(e => e.Commit == commit && e.Tree.Length > 0)?.Tree;
+
+    /// <summary>What the kept examples show of <paramref name="tree"/>; null when the run keeps none.</summary>
+    public static BehaviourVerdict? Verdict(EngineeringRun run, string? tree, string role) => Current(run) is not { } set ? null
+        : tree is { Length: > 0 } ? AcceptanceRules.Judge(set, run.Behaviour, tree, role)
+        : new BehaviourVerdict(OriginState.NotShown, $"Version {set.Version} of the examples hasn't been applied to this tree.", [role], []);
+
+    /// <summary>What they show of the run's candidate as it is; null when the run keeps none, or has no candidate yet.</summary>
+    public static BehaviourVerdict? Result(EngineeringRun run) =>
+        run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } candidate } ? Verdict(run, TreeOf(run, candidate), RoleOf(run)) : null;
+
+    /// <summary>Whether <paramref name="e"/> says only that the examples weren't run, because their kept files were not as recorded.</summary>
+    public static bool NotRun(BehaviourEvidence e) => e is { Outcome: BehaviourOutcome.Broken, LogRef: null, ExitCode: null } && e.Message?.EndsWith(" It wasn't run.", StringComparison.Ordinal) == true;
+
+    /// <summary>
+    /// Which commits the current examples are still to be applied to, each with what it is of the run: the starting
+    /// commit, the candidate once its checks have come to something (<paramref name="also"/>: a candidate whose checks
+    /// are being run now), and what the latest go at landing combined. A commit they were applied to is asked for
+    /// again when the kept files have changed since (<paramref name="changed"/> says how: that is then what is
+    /// recorded for it, and what was shown before no longer counts), or were changed then and are as kept again.
+    /// </summary>
+    public static List<(string Commit, string Role)> Needed(EngineeringRun run, string? changed = null, string? also = null)
+    {
+        var needed = new List<(string Commit, string Role)>();
+        if (Current(run) is not { } set || run.Phase == RunPhase.Cancelled) return needed;
+        void Want(string commit, string role)
+        {
+            var last = run.Behaviour.LastOrDefault(e => e.Identity == set.Identity && e.Version == set.Version && e.Commit == commit);
+            if ((last == null || (changed != null) != NotRun(last)) && needed.All(n => n.Commit != commit)) needed.Add((commit, role));
+        }
+        Want(set.BaseCommit, BehaviourRole.Base);
+        if (also != null) Want(also, RoleOf(run));
+        else if (run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } candidate } && run.Tasks.FirstOrDefault(t => t.Kind == TaskKind.Verification) is { Status: WorkStatus.Accepted or WorkStatus.Failed })
+            Want(candidate, RoleOf(run));
+        if (run.Landings.LastOrDefault() is { Stands: EngineeringLanding.Done, Takeable: true, Commit: { } landed } landing && landed != landing.Result) Want(landed, BehaviourRole.Landing);
+        return needed;
+    }
+
+    /// <summary>
+    /// Writes what the examples show now into everything of the run that carries it: the fourth fact of each step's
+    /// origin (<see cref="StepOrigin.Behaviour"/>), for the tree that step's go was of, and each landing's own. Called
+    /// whenever the examples or what applying them came to changes. With no examples nothing is touched.
+    /// </summary>
+    public static void Stamp(EngineeringRun run)
+    {
+        if (Current(run) == null) return;
+        foreach (var e in run.Evidence.Where(e => e.Steps != null && e.TreeId.Length > 0))
+        {
+            var fact = Verdict(run, e.TreeId, e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? BehaviourRole.Landing : RoleOf(run))!.Fact;
+            foreach (var s in e.Steps!.Where(s => s.Origin != null)) s.Origin = s.Origin! with { Behaviour = fact };
+        }
+        foreach (var l in run.Landings.Where(l => l is { Commit: not null, Tree: not null }))
+            if (Verdict(run, l.Tree, l.Commit == l.Result ? RoleOf(run) : BehaviourRole.Landing) is { } v) (l.Behaviour, l.BehaviourWhy) = (v.State, v.Why);
+    }
+
+    /// <summary>
+    /// A go at the checks that ended well on a tree the kept examples don't hold on is a failed check: its commands
+    /// passed, and the behaviour asked for isn't there. Said on the go itself, so that it goes to be mended like any
+    /// other failed check and is shown as one.
+    /// </summary>
+    public static void Fail(EngineeringRun run, EngineeringEvidence e, BehaviourVerdict verdict)
+    {
+        if (e.Outcome != CheckOutcome.Passed || verdict.State != OriginState.Contradicted) return;
+        var expects = Current(run)?.Examples.FirstOrDefault(x => verdict.Why.Contains($"\"{x.Name}\"", StringComparison.Ordinal)) is { Expected.Length: > 0 } example ? $" It expects: {example.Expected}." : "";
+        (e.Outcome, e.Note) = (CheckOutcome.Failed, $"The checks' own commands ended well, and the examples you gave for this run don't hold: {verdict.Why}{expects}");
+        (e.Reasons ??= []).Add(e.Note);
+    }
+
+    // ---------------------------------------------------------------- as it is shown
+
+    public static string StateText(string state) => state switch
+    {
+        OriginState.Shown => "shown", OriginState.Contradicted => "contradicted", OriginState.NotApplicable => "not applicable", _ => "not shown",
+    };
+
+    public static string KindText(string kind) => kind switch { AcceptanceKind.BugFix => "a bug fix", AcceptanceKind.Refactor => "a refactor", AcceptanceKind.Feature => "a new feature", _ => kind };
+
+    private static string RoleText(string role) => role switch
+    {
+        BehaviourRole.Base => "the commit the run started from", BehaviourRole.Repaired => "the mended result", BehaviourRole.Landing => "what would land on your branch", _ => "the result",
+    };
+
+    private static string OutcomeText(BehaviourEvidence e) => e.Outcome switch
+    {
+        BehaviourOutcome.Passed => "every example held",
+        BehaviourOutcome.FailedExpectation => $"the example \"{e.Example}\" didn't hold",
+        _ => "the evaluator didn't get as far as an example" + (e.Message is { Length: > 0 } m ? $" ({m.TrimEnd('.')})" : ""),
+    };
+
+    /// <summary>One application in a line, for the person.</summary>
+    public static string Line(EngineeringRun run, BehaviourEvidence e) =>
+        $"Version {e.Version} on {RoleText(e.Role)} ({e.Commit[..Math.Min(10, e.Commit.Length)]}): {OutcomeText(e)}." + (Current(run) is { } set && e.Identity != set.Identity ? " Made with other examples or another evaluator: not counted." : "");
+
+    /// <summary>What a go flagged in the work's own tests, as the window, the lead's tools and the record list it. Null when the diff wasn't read.</summary>
+    public static JsonArray? Flags(EngineeringEvidence e) => e.Flags == null ? null : new JsonArray([.. e.Flags.Select(f => (JsonNode)new JsonObject
+    {
+        ["kind"] = f.Kind, ["path"] = f.Path, ["what"] = f.What, ["line"] = f.Line, ["text"] = FlagText(f),
+    })]);
+
+    public static string FlagText(PatchFlag f) => $"In {f.Path} the work {f.What}" + (f.Line is { Length: > 0 } line ? $": {(line.Length > 160 ? line[..159] + "…" : line)}" : ".");
+
+    /// <summary>What every go at the run's candidate flagged, each thing once: what a reviewer of it is shown.</summary>
+    public static List<PatchFlag> FlagsOn(EngineeringRun run, string commit) => [.. run.Evidence.Where(e => e.CandidateCommit == commit && e.Flags != null).SelectMany(e => e.Flags!).Distinct()];
+
+    /// <summary>
+    /// The run's kept examples as the window, the lead's tools and the record all carry them: the version the result
+    /// is held to with its identity, kind, command, examples and files; the earlier versions, which stay; what they
+    /// show of the result now and what is still to be run; and each time one was applied, with whether it counts.
+    /// Null for a run that keeps none.
+    /// </summary>
+    /// <param name="digest">For the record: gives a digest of what was printed, by its reference.</param>
+    public static JsonObject? Json(EngineeringRun run, Func<string?, string?>? digest = null)
+    {
+        if (Current(run) is not { } set) return null;
+        var result = Result(run);
+        return new JsonObject
+        {
+            ["version"] = set.Version, ["identity"] = set.Identity, ["kind"] = set.Kind, ["kindText"] = KindText(set.Kind), ["keptAt"] = set.At.ToString("o"), ["why"] = set.Why, ["startedFrom"] = set.BaseCommit,
+            ["command"] = string.Join(' ', new[] { set.Command.Executable }.Concat(set.Command.Arguments)), ["seconds"] = set.Command.TimeoutSeconds,
+            ["examples"] = new JsonArray([.. set.Examples.Select(x => (JsonNode)new JsonObject { ["name"] = x.Name, ["expected"] = x.Expected })]),
+            ["files"] = new JsonArray([.. set.Files.Select(f => (JsonNode)new JsonObject { ["name"] = f.Name, ["hash"] = f.Hash, ["evaluator"] = f.Evaluator })]),
+            ["earlier"] = new JsonArray([.. run.Acceptance.Where(s => s != set).Select(s => (JsonNode)new JsonObject { ["version"] = s.Version, ["identity"] = s.Identity, ["kind"] = s.Kind, ["keptAt"] = s.At.ToString("o"), ["why"] = s.Why })]),
+            // What they show of the result as it is: null while there is no result to ask it of.
+            ["state"] = result?.State, ["stateText"] = result == null ? null : StateText(result.State), ["said"] = result?.Why,
+            ["stillToRun"] = new JsonArray([.. Needed(run).Select(n => (JsonNode)new JsonObject { ["commit"] = n.Commit, ["on"] = n.Role })]),
+            ["applied"] = new JsonArray([.. run.Behaviour.Select(e =>
+            {
+                var o = new JsonObject
+                {
+                    ["version"] = e.Version, ["identity"] = e.Identity, ["counts"] = e.Identity == set.Identity, ["commit"] = e.Commit, ["tree"] = e.Tree, ["on"] = e.Role, ["outcome"] = e.Outcome, ["exitCode"] = e.ExitCode,
+                    ["example"] = e.Example, ["message"] = e.Message, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"), ["text"] = Line(run, e),
+                };
+                if (digest != null) o["outputDigest"] = digest(e.LogRef);
+                return (JsonNode)o;
+            })]),
+            ["enforced"] = Protection,
+        };
+    }
+
+    /// <summary>The same for a person to read: a few lines for the Run panel and the record's text. Empty for a run that keeps none.</summary>
+    public static string Text(EngineeringRun run)
+    {
+        if (Current(run) is not { } set) return "";
+        var result = Result(run);
+        return $"Version {set.Version} ({set.Identity}), for {KindText(set.Kind)}: {string.Join("; ", set.Examples.Select(x => x.Expected.Length > 0 ? $"\"{x.Name}\" ({x.Expected})" : $"\"{x.Name}\""))}."
+            + (run.Acceptance.Count > 1 ? $" Earlier versions kept: {string.Join(", ", run.Acceptance.Where(s => s != set).Select(s => s.Version))}." : "")
+            + (result != null ? $"\n\nOf the result: {StateText(result.State)}. {result.Why}" : "")
+            + string.Concat(run.Behaviour.Select(e => "\n- " + Line(run, e)))
+            + "\n\n" + Protection;
+    }
+
+    // ---------------------------------------------------------------- as the window sends it
+
+    /// <summary>
+    /// The examples as the window sends them, with a new run or as a new version: the kind (<c>acceptanceKind</c>),
+    /// the evaluator's command as one line (<c>acceptanceCommand</c>; "{checkout}" stands for the folder judged and
+    /// "{evaluator}" for the folder the kept files are in), the files to keep a line each (<c>acceptanceFiles</c>),
+    /// the examples a line each as "name: what is expected" (<c>acceptanceExamples</c>), how long the evaluator may
+    /// take (<c>acceptanceSeconds</c>) and, for a new version, why (<c>acceptanceWhy</c>). What isn't sent is taken
+    /// from <paramref name="current"/> when there is one. Null when nothing of it is sent: the run then has no
+    /// examples, or keeps those it has. Throws <see cref="ArgumentException"/> in words for the person.
+    /// </summary>
+    public static AcceptanceStart? Read(System.Text.Json.JsonElement msg, AcceptanceSet? current = null)
+    {
+        string Text(string name) => msg.ValueKind == System.Text.Json.JsonValueKind.Object && msg.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
+        var (kind, line, files, listed, why) = (Text("acceptanceKind"), Text("acceptanceCommand"), Text("acceptanceFiles"), Text("acceptanceExamples"), Text("acceptanceWhy"));
+        if (kind.Length + line.Length + files.Length + listed.Length == 0) return null;
+        if (kind.Length == 0) kind = current?.Kind ?? "";
+        if (kind is not (AcceptanceKind.BugFix or AcceptanceKind.Refactor or AcceptanceKind.Feature))
+            throw new ArgumentException($"Say what kind of work the examples are for: {AcceptanceKind.BugFix}, {AcceptanceKind.Refactor} or {AcceptanceKind.Feature}.");
+        var seconds = msg.TryGetProperty("acceptanceSeconds", out var s) && s.ValueKind == System.Text.Json.JsonValueKind.Number && s.TryGetInt32(out var n) ? n : current?.Command.TimeoutSeconds ?? 300;
+        if (seconds is < 1 or > 3600) throw new ArgumentException("The evaluator may take from 1 to 3600 seconds.");
+        EvaluatorCommand command;
+        if (line.Length > 0)
+        {
+            var step = EngineeringBoard.Step(line, seconds);
+            command = new EvaluatorCommand(step.Executable, step.Arguments, seconds);
+        }
+        else command = current != null ? current.Command with { TimeoutSeconds = seconds } : throw new ArgumentException("Give the command that runs the evaluator: it is what says whether an example holds.");
+        var examples = listed.Length == 0 ? [.. current?.Examples ?? []] : listed.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).Select(l =>
+        {
+            var at = l.IndexOf(':');
+            return at < 0 ? new AcceptanceExample(l, "") : new AcceptanceExample(l[..at].Trim(), l[(at + 1)..].Trim());
+        }).ToList();
+        if (examples.Count == 0) throw new ArgumentException("Give at least one example, a line each: the name the evaluator reports when it doesn't hold, a colon, and what is expected.");
+        if (examples.Count > MaxExamples || examples.Any(x => x.Name.Length == 0 || x.Name.Length + x.Expected.Length > MaxExample))
+            throw new ArgumentException($"A run takes up to {MaxExamples} examples, each with a name and up to {MaxExample} characters.");
+        if (examples.Select(x => x.Name).Distinct(StringComparer.Ordinal).Count() != examples.Count) throw new ArgumentException("Two of the examples have the same name: the evaluator's message couldn't say which of them failed.");
+        var paths = files.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
+        if (paths.Count > MaxFiles) throw new ArgumentException($"Up to {MaxFiles} files can be kept with the examples.");
+        if (current != null && why.Length == 0) throw new ArgumentException("Say why the examples or the evaluator change: the earlier version stays, and the reason is kept with the new one.");
+        if (why.Length > EngineeringBoard.MaxReason) throw new ArgumentException($"The reason can be up to {EngineeringBoard.MaxReason} characters.");
+        return new AcceptanceStart(kind, command, examples, Paths: paths, Why: why.Length > 0 ? why : null);
+    }
+}
+
+/// <summary>
+/// Applies a run's kept examples to one commit: in a fresh copy of that commit's files, made as a go at the checks
+/// makes its copy and removed afterwards, never in anybody's folder. The kept files are compared with what was
+/// recorded before each use (<see cref="EvaluatorRunner"/> does that, and doesn't run them when they differ), and a
+/// place that has come to lie inside a folder the work is done in is refused the same way.
+/// </summary>
+internal sealed class BehaviourRunner(EngineeringStore store)
+{
+    public AcceptanceStore Sets { get; } = new(store);
+
+    /// <summary>Why the files kept for <paramref name="run"/>'s current examples are no longer what was recorded; null when they are, or the run keeps none.</summary>
+    public string? Changed(EngineeringRun run) => EngineeringBehaviour.Current(run) is { } set ? Sets.Changed(run.RunId, set) : null;
+
+    /// <summary>What applying <paramref name="set"/> to <paramref name="commit"/> came to. Never throws for what Git or the evaluator do.</summary>
+    public async Task<BehaviourEvidence> ApplyAsync(EngineeringRun run, AcceptanceSet set, string commit, string role, CancellationToken ct = default)
+    {
+        BehaviourEvidence Not(string why, string tree = "") => new(set.Version, set.Identity, commit, tree, role, BehaviourOutcome.Broken, null, null, why, null, DateTime.UtcNow);
+        var repo = run.RepoIdentity;
+        var treeOf = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct);
+        if (!treeOf.Ok || treeOf.Text.Trim() is not { Length: >= 40 } tree) return Not("That commit isn't in the repository, so the examples couldn't be applied to it.");
+        if (AcceptanceStore.Misplaced(Sets.FolderOf(run.RunId), [repo, .. run.Attempts.Select(a => a.Worktree).OfType<string>()]) is { } misplaced) return Not(misplaced + " It wasn't run.", tree);
+
+        var folder = Path.Combine(Path.GetTempPath(), "llamatree-examples-" + Guid.NewGuid().ToString("N")[..12]);
+        var index = folder + ".index";
+        var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
+        try
+        {
+            Directory.CreateDirectory(folder);
+            // The commit's files, written out through an index of this go's own, as a go at the checks writes its copy.
+            var read = await GitService.RunAsync(repo, ["read-tree", tree], environment: env, ct: ct);
+            var written = read.Ok ? await GitService.RunAsync(repo, ["checkout-index", "-a", "-u"], environment: env, timeout: TimeSpan.FromMinutes(10), ct: ct) : read;
+            if (!written.Ok) return Not("The commit's files couldn't be written out to apply the examples to: " + written.Error.Trim(), tree);
+            return await new EvaluatorRunner(store, Sets).RunAsync(run.RunId, set, folder, commit, tree, role, ct);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Not("The examples couldn't be applied: " + ex.Message, tree);
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(folder))
+                {
+                    foreach (var f in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+                        try { File.SetAttributes(f, FileAttributes.Normal); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    Directory.Delete(folder, recursive: true);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            foreach (var f in new[] { index, index + ".lock" })
+                try { File.Delete(f); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+}

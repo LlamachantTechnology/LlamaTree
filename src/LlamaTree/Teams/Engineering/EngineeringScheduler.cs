@@ -63,7 +63,19 @@ internal sealed record ConfirmResult(string RequestId, string WorkerId, string T
 /// What the agreed checks came to on the candidate: one piece of evidence for each profile. Only all of them passing, on
 /// exactly the commit the checks were given, accepts the task.
 /// </summary>
-internal sealed record RecordChecks(string AttemptId, IReadOnlyList<EngineeringEvidence> Evidence, IReadOnlyList<CheckInvocation>? Goes = null) : EngineeringCommand;
+/// <param name="Behaviour">What applying the person's kept examples came to, where the run keeps any: on the candidate, and on the starting commit when that was still to be done.</param>
+internal sealed record RecordChecks(string AttemptId, IReadOnlyList<EngineeringEvidence> Evidence, IReadOnlyList<CheckInvocation>? Goes = null, IReadOnlyList<BehaviourEvidence>? Behaviour = null) : EngineeringCommand;
+/// <summary>
+/// The person's acceptance examples were kept as a new version (<see cref="AcceptanceStore.Keep"/>): from now it is the
+/// one the result is held to. Earlier versions stay, and what was shown under them no longer counts. Theirs alone: no
+/// agent can send it.
+/// </summary>
+internal sealed record KeepAcceptance(AcceptanceSet Set) : EngineeringCommand;
+/// <summary>
+/// What applying the kept examples to commits of the run came to (<see cref="BehaviourRunner"/>), outside a go at the
+/// checks: on the starting commit before the work, and again wherever a new version or changed files left something to be run.
+/// </summary>
+internal sealed record RecordBehaviour(IReadOnlyList<BehaviourEvidence> Evidence) : EngineeringCommand;
 /// <summary>The person accepts a failed check or a reviewer's finding as it is, and says why. Theirs alone: no agent can send it.</summary>
 /// <param name="Seen">What the person was shown when they decided (see <see cref="DecisionBinding"/>): taken only while the task is still exactly that.</param>
 internal sealed record AcceptException(string TaskId, string Reason, DecisionBinding? Seen = null) : EngineeringCommand;
@@ -327,6 +339,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             RecordLanding c => Landed(run, c),
             RecordPreflight c => Preflown(run, c),
             RecordUsage c => Used(run, c),
+            KeepAcceptance c => KeptExamples(run, c),
+            RecordBehaviour c => Behaved(run, c),
             AskPeer or AnswerPeer or WithdrawPeer or PeerNotified => Decided(run, command, now),
             Tick => Overdue(run, now),
             _ => No("unknown_command", "LlamaTree doesn't know that command."),
@@ -885,6 +899,15 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         run.Evidence.AddRange(c.Evidence);
         // And each go that was made for them, with what it was for: kept where the results are, and not where they are refused.
         if (c.Goes != null) run.CheckGoes.AddRange(c.Goes);
+        // The person's examples, where the run keeps any: what applying them came to is kept with the go, and a go that
+        // ended well on a tree they don't hold on is a failed check. With none kept, nothing here is touched.
+        if (EngineeringBehaviour.Current(run) != null)
+        {
+            run.Behaviour.AddRange((c.Behaviour ?? []).Where(b => run.Acceptance.Any(s => s.Version == b.Version && s.Identity == b.Identity)));
+            EngineeringBehaviour.Stamp(run);
+            foreach (var e in c.Evidence)
+                if (EngineeringBehaviour.Verdict(run, e.TreeId, EngineeringBehaviour.RoleOf(run)) is { } shown) EngineeringBehaviour.Fail(run, e, shown);
+        }
         var missing = run.Checks.Where(p => c.Evidence.All(e => e.ProfileId != p.Id)).Select(p => p.Name).ToList();
         var bad = c.Evidence.Where(e => e.Outcome != CheckOutcome.Passed).ToList();
         a.Deadline = null;
@@ -1303,12 +1326,65 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         foreach (var e in c.Evidence) e.AttemptId = "landing:" + c.Landing.Id;
         run.Evidence.AddRange(c.Evidence);
         if (c.Goes != null) run.CheckGoes.AddRange(c.Goes);
+        // The kept examples as they were applied to what would land: kept with the run's other applications.
+        run.Behaviour.AddRange((c.Landing.Applied ?? []).Where(b => run.Acceptance.Any(s => s.Version == b.Version && s.Identity == b.Identity)));
+        c.Landing.Applied = null;
         (c.Landing.PlanRevision, c.Landing.Profiles) = (begun.PlanRevision, begun.Profiles);
         // Over, with something to say; one that couldn't be prepared at all failed, and offers nothing.
         if (c.Landing.Outcome == LandingOutcome.Unknown) c.Landing.Abandon(c.Landing.Note);
         else c.Landing.State = EngineeringLanding.Done;
         run.Landings[at] = c.Landing;
+        EngineeringBehaviour.Stamp(run);
         return new EngineeringResult();
+    }
+
+    /// <summary>Why a new version of the examples isn't taken: it isn't for this run's starting commit, or isn't newer than what the run holds.</summary>
+    public const string WrongExamples = "wrong_examples";
+
+    /// <summary>
+    /// Takes a new version of the person's examples as the one the result is held to. What was shown under an earlier
+    /// version stays kept and no longer counts (<see cref="AcceptanceRules.Judge"/>): until the new one has been
+    /// applied, nothing is shown of the result's behaviour, and it is said so everywhere.
+    /// </summary>
+    private static EngineeringResult KeptExamples(EngineeringRun run, KeepAcceptance c)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (c.Set.BaseCommit != run.BaseCommit) return No(WrongExamples, "Those examples were kept for another starting commit than this run's.");
+        if (run.Acceptance.Any(s => s.Version >= c.Set.Version)) return No(WrongExamples, $"This run already holds version {run.Acceptance[^1].Version} of its examples: a new one has a number after it.");
+        run.Acceptance.Add(c.Set);
+        HoldToExamples(run);
+        return new EngineeringResult();
+    }
+
+    /// <summary>Keeps what applying the examples came to, for the versions this run holds: results under anything else say nothing here.</summary>
+    private static EngineeringResult Behaved(EngineeringRun run, RecordBehaviour c)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        var known = c.Evidence.Where(b => run.Acceptance.Any(s => s.Version == b.Version && s.Identity == b.Identity)).ToList();
+        if (known.Count == 0) return No(WrongExamples, "Those results are for examples this run doesn't hold, so they say nothing about it.");
+        run.Behaviour.AddRange(known);
+        HoldToExamples(run);
+        return new EngineeringResult();
+    }
+
+    /// <summary>
+    /// Brings the run in line with what the examples show now. Every place that carries it is written afresh
+    /// (<see cref="EngineeringBehaviour.Stamp"/>). And while the run is still under way, checks that were taken as
+    /// passed on a candidate the examples turn out not to hold on are failed checks after all: they go to be mended as
+    /// any failed check does. A run that is over stays as it ended; what its result is called says what the examples show.
+    /// </summary>
+    private static void HoldToExamples(EngineeringRun run)
+    {
+        EngineeringBehaviour.Stamp(run);
+        if (RunStatus.Over(Status(run)) || run.Phase == RunPhase.Planning) return;
+        if (run.Tasks.FirstOrDefault(t => t.Kind == TaskKind.Verification) is not { Status: WorkStatus.Accepted, Exception: null } checks || run.Attempt(checks.CurrentAttemptId) is not { } a) return;
+        if (EngineeringBehaviour.Result(run) is not { State: OriginState.Contradicted } shown || run.CandidateTask()?.OutputCommit is not { } candidate) return;
+        var passed = run.Evidence.Where(e => e.AttemptId == a.AttemptId && e.CandidateCommit == candidate && e.Outcome == CheckOutcome.Passed).ToList();
+        if (passed.Count == 0) return;
+        foreach (var e in passed) EngineeringBehaviour.Fail(run, e, shown);
+        a.Status = AttemptStatus.Failed;
+        Set(checks, WorkStatus.Failed);
+        a.Error = checks.Note = string.Join(" ", passed.Select(e => $"{run.Checks.FirstOrDefault(p => p.Id == e.ProfileId)?.Name ?? e.ProfileId}: {e.Note}"));
     }
 
     private static EngineeringResult Reopened(EngineeringRun run, DateTime now)

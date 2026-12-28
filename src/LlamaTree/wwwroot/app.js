@@ -6062,6 +6062,12 @@ function showStartRunDialog(s) {
   let starting = false;         // from Start being pressed until the host refuses: nothing redrawn meanwhile turns Start back on
   const choose = h('input', { type: 'checkbox' });
   const shared = h('input', { type: 'text', spellcheck: 'false', maxlength: '300', placeholder: 'for example: test database, port 5432' });
+  // Optional: examples of your own that the result is held to besides its own tests. Kept by LlamaTree outside the repository.
+  const exampleKind = h('select', { title: 'A bug fix: the examples must fail on the commit the run starts from and hold on the result. A refactor: they must hold on both. A new feature: they must hold on the result.' },
+    h('option', { value: 'bug-fix' }, 'a bug fix'), h('option', { value: 'refactor' }, 'a refactor'), h('option', { value: 'feature' }, 'a new feature'));
+  const exampleCommand = h('input', { type: 'text', spellcheck: 'false', maxlength: '1000', placeholder: 'for example: node {evaluator}/accept.js {checkout}' });
+  const exampleFiles = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'accept.js' });
+  const examples = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'adjacent: a booking that ends when another starts is allowed' });
   const error = h('div', { class: 'form-error', hidden: true });
   const go = h('button', { class: 'btn primary' }, 'Start run');
   const rowsEl = h('div', { class: 'run-check-rows' });
@@ -6228,6 +6234,7 @@ function showStartRunDialog(s) {
       const done = await request('engineering.start', EC.startMessage({
         session: s.id, goal: goal.value, writer: writer.value, ...set.values,
         reviewer: reviewer.value, reviewer2: reviewer2.value, constraints: constraints.value, rows, shared: shared.value, workersChoose: choose.checked,
+        acceptance: { kind: exampleKind.value, command: exampleCommand.value, files: exampleFiles.value, examples: examples.value },
       }));
       closeModal();
       expand(s.id);
@@ -6252,6 +6259,11 @@ function showStartRunDialog(s) {
     field('Minutes each check may take', minutes),
     limitNotes.checkMinutes,
     field('What the checks can’t share', shared, 'Optional. If two goes at these checks at once would get in each other’s way (one database, one port), name each such thing, with commas between. A go waits its turn for each, whichever run it is for. Leave empty and goes may overlap.'),
+    h('div', { class: 'help' }, 'Examples of your own (optional). The result is held to them besides its own tests: LlamaTree keeps them and the program that judges them in its own folder, outside the repository and every worktree, and runs that program itself on the commit the run starts from and on each result. Leave the three boxes empty for a run without them.'),
+    field('The examples are for', exampleKind),
+    field('Command that judges them', exampleCommand, 'One command, run by LlamaTree in a clean copy. {checkout} stands for the folder of the commit being judged, {evaluator} for the folder the kept files are in. It ends well when every example holds; when one doesn’t, it prints which.'),
+    field('Files to keep with them', exampleFiles, 'A line each, from this session’s folder or by full path: the program that judges, and anything it reads. They are copied as they are now.'),
+    field('Examples', examples, 'A line each: the name the command prints when the example doesn’t hold, a colon, and what is expected.'),
     h('label', { class: 'help run-left', title: 'A writer that has handed a task in keeps its session. With this ticked, it is told when another task is ready and takes it itself; one nobody takes in ten minutes is given out as usual.' }, choose, ' Writers take their next task themselves'),
     h('div', { class: 'help' }, 'Other limits: up to 12 tasks (time waiting for you is not counted against a task), two tries at mending a result that fails, and three changes of plan.'),
     error,

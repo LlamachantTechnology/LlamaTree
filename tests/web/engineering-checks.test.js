@@ -97,6 +97,18 @@ test('the message the dialog sends is the one the host is tested with', () => {
   for (const key of ['constraints', 'atOnce', 'taskMinutes']) assert.ok(key in checks.startMessage(fixture.form), key);
 });
 
+test('examples of the person’s own are sent only when something of them was typed', () => {
+  // Left empty, the message is exactly what it was before there were any (the fixture's own).
+  const empty = { kind: 'bug-fix', command: '  ', files: '', examples: '\n' };
+  assert.deepEqual(checks.startMessage({ ...fixture.form, acceptance: empty }), fixture.message);
+  const sent = checks.startMessage({ ...fixture.form, acceptance: { kind: 'refactor', command: ' node {evaluator}/accept.js {checkout} ', files: 'accept.js\n', examples: 'adjacent: touching bookings are allowed\n' } });
+  assert.deepEqual([sent.acceptanceKind, sent.acceptanceCommand, sent.acceptanceFiles, sent.acceptanceExamples],
+    ['refactor', 'node {evaluator}/accept.js {checkout}', 'accept.js', 'adjacent: touching bookings are allowed']);
+  assert.equal('acceptanceWhy' in sent, false);
+  // Everything else in the message is as it was.
+  for (const key of Object.keys(fixture.message)) assert.deepEqual(sent[key], fixture.message[key], key);
+});
+
 test('the constraint limits are said before they are passed, as the host counts them', () => {
   const limits = { constraints: 20, constraint: 500 };
   const lines = (n) => Array.from({ length: n }, (_, i) => 'Rule ' + (i + 1)).join('\n');

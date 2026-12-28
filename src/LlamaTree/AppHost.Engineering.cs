@@ -300,6 +300,13 @@ internal sealed partial class AppHost
             return null;
         }
 
+        if (type == "engineering.acceptance")
+        {
+            // A new version of the examples the run's result is held to, given by the person: the earlier ones stay kept.
+            var kept = await runs.KeepExamplesAsync(coordinator.Run.RunId, LandingFolder(coordinator.Run), current => EngineeringBehaviour.Read(msg, current));
+            return new { version = kept.Version, identity = kept.Identity };
+        }
+
         if (type == "engineering.target")
         {
             // The run is about to be shown to be acted on: its branch is looked at again, and what was checked for it

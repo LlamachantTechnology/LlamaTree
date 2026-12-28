@@ -263,6 +263,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         Baseline(coordinator.Run);
         StopUnwanted(coordinator.Run);
         Preflight(coordinator.Run);
+        _ = EnsureExamples(coordinator.Run);
         Offer(coordinator.Run);
         await NotifyAsync(coordinator.Run);
         List<EngineeringOperation> todo;
@@ -537,6 +538,73 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         }
     }
 
+    // ---------------------------------------------------------------- the person's kept examples
+
+    private readonly BehaviourRunner behaviour = new(checks.Store);
+    private Task examples = Task.CompletedTask;   // the applying of the kept examples that is under way, or the last one
+    private string? examplesFor;                  // what that was started for: not started for the same again by itself
+    private CancellationTokenSource? applying;
+
+    /// <summary>For a test to hold the kept examples back at the moment they are about to be applied outside a go at the checks, and let them go when it chooses.</summary>
+    internal Func<IReadOnlyList<(string Commit, string Role)>, Task>? BeforeExamples { get; set; }
+
+    /// <summary>
+    /// Applies the run's kept examples wherever they are still to be applied (<see cref="EngineeringBehaviour.Needed"/>):
+    /// to the commit the run started from as soon as the run is this dispatcher's, before any work is handed out
+    /// (<see cref="LaunchAsync"/> waits for it); and again to the starting commit, the result and what would land
+    /// when the person kept a new version, or when the kept files are found changed, which is looked at here each
+    /// time. Each in a fresh copy of its commit. What whoever asks can wait for; done at once for a run with no examples.
+    /// </summary>
+    private Task EnsureExamples(EngineeringRun run)
+    {
+        lock (gate)
+        {
+            if (run.Phase == RunPhase.Cancelled) { applying?.Cancel(); return examples; }
+            if (run.Acceptance.Count == 0) return Task.CompletedTask;
+            if (!examples.IsCompleted) return examples;
+            var changed = behaviour.Changed(run);
+            var needed = EngineeringBehaviour.Needed(run, changed);
+            if (needed.Count == 0) return Task.CompletedTask;
+            var wanted = run.Acceptance[^1].Identity + "|" + (changed != null) + "|" + string.Join("|", needed.Select(n => n.Commit));
+            if (wanted == examplesFor) return examples;
+            examplesFor = wanted;
+            applying = new CancellationTokenSource();
+            running++;   // under way like any step, so a run isn't taken to be at rest in the middle of it
+            var stop = applying.Token;
+            return examples = Task.Run(async () =>
+            {
+                try
+                {
+                    if (BeforeExamples is { } hold) await hold(needed).WaitAsync(stop);
+                    var applied = new List<BehaviourEvidence>();
+                    foreach (var (commit, role) in needed) applied.Add(await behaviour.ApplyAsync(run, run.Acceptance[^1], commit, role, stop));
+                    await coordinator.SendAsync(new RecordBehaviour(applied));
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { /* left to be applied: the result says nothing is shown of it meanwhile */ }
+                finally
+                {
+                    lock (gate) running--;
+                }
+            }, CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    /// The kept examples applied for a go at the checks on <paramref name="candidate"/>: to the starting commit when
+    /// that is still to be done under the examples as they are now, and to the candidate itself, each time unless the
+    /// very same examples were already applied to that very commit. None for a run with no examples.
+    /// </summary>
+    private async Task<List<BehaviourEvidence>> AppliedAsync(string candidate, CancellationToken ct)
+    {
+        var applied = new List<BehaviourEvidence>();
+        if (coordinator.Run.Acceptance.Count == 0) return applied;
+        await EnsureExamples(coordinator.Run).WaitAsync(ct);   // what is under way already isn't done twice
+        var run = coordinator.Run;
+        foreach (var (commit, role) in EngineeringBehaviour.Needed(run, behaviour.Changed(run), also: candidate).Where(n => n.Role != BehaviourRole.Landing))
+            applied.Add(await behaviour.ApplyAsync(run, run.Acceptance[^1], commit, role, ct));
+        return applied;
+    }
+
     private static bool Wanted(EngineeringRun run, string attemptId) =>
         run.Phase != RunPhase.Cancelled && run.Attempt(attemptId) is { } a && AttemptStatus.Active(a.Status) && run.TaskOf(a.TaskId)?.CurrentAttemptId == a.AttemptId;
 
@@ -743,6 +811,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             await Send(new OperationDone(op.OperationId));
             return;
         }
+        // The person's examples are applied to the commit the run started from before any work is handed out.
+        await EnsureExamples(coordinator.Run);
         // One commit to start from: what it depends on, combined when that's several.
         var start = attempt.InputCommits.Count == 1 ? attempt.InputCommits[0] : null;
         if (start == null)
@@ -1013,7 +1083,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 e.BaselineId = before == null ? null : now.Preflight?.Id;
                 evidence.Add(e);
             }
-            return new RecordChecks(attempt.AttemptId, evidence, asked.Goes);
+            // The person's examples, applied to this very candidate in a copy of its own: what the checks are held to besides.
+            var applied = await AppliedAsync(attempt.InputCommits[0], stop.Token);
+            return new RecordChecks(attempt.AttemptId, evidence, asked.Goes, applied);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
