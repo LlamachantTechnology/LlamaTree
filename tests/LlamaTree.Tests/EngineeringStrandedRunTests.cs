@@ -342,8 +342,14 @@ public class EngineeringStrandedRunTests
         Assert.NotNull(EngineeringRecord.Holds(read, "tree-bad"));
         Assert.NotNull(EngineeringRecord.Holds(read, "some-other-tree"));
 
+        // The last check against the branch found the combination doesn't pass: the record gives no command, the result's
+        // own included (that is what the check ruled out), and says why.
         var text = EngineeringRecord.Text(record);
-        Assert.Contains("git merge --ff-only candidate", text);
+        Assert.DoesNotContain("git merge --ff-only", text);
+        Assert.DoesNotContain("git merge --ff-only", record.ToJsonString());
+        Assert.Null(record["result"]!["take"]);
+        Assert.Contains("Fails.", record["result"]!["takeWithheld"]!.GetValue<string>());
+        Assert.Contains("Fails.", text);
         Assert.Contains("git rev-parse <branch>^{tree}", text);
         Assert.Contains("tree-of-candidate", text);
     }

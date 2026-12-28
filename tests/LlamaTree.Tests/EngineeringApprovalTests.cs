@@ -469,10 +469,21 @@ public class EngineeringApprovalTests
         // It is the go that counts, the same on each: its command is there exactly where something is offered.
         Assert.All(new[] { shown, told, kept }, n => Assert.Equal(("l1", EngineeringLanding.Done, landing.Takeable), (n["id"]!.GetValue<string>(), n["state"]!.GetValue<string>(), n["current"]!.GetValue<bool>())));
         Assert.Equal(landing.Takeable ? "git merge --ff-only " + landing.Commit : null, kept["take"]?.GetValue<string>());
-        Assert.Null(page["take"]!["withheld"]);
-        // Taking the result itself is still offered as before, with what must be true afterwards.
-        Assert.Equal("git merge --ff-only " + candidate, page["take"]!["command"]!.GetValue<string>());
-        Assert.Contains("git rev-parse HEAD", page["take"]!["confirm"]!.GetValue<string>());
+        // What there is to take is what this go came to: its command and no other where it offers something (the result's
+        // own is not shown beside it once the branch has moved), with what must be true afterwards; and none, with why, where it doesn't.
+        if (landing.Takeable)
+        {
+            Assert.Null(page["take"]!["withheld"]);
+            Assert.Equal("git merge --ff-only " + landing.Commit, page["take"]!["command"]!.GetValue<string>());
+            Assert.Contains("git rev-parse HEAD", page["take"]!["confirm"]!.GetValue<string>());
+            Assert.Equal(moved, page.ToJsonString().Contains("git merge --ff-only " + landing.Commit) && !page.ToJsonString().Contains("git merge --ff-only " + candidate));
+        }
+        else
+        {
+            Assert.Null(page["take"]!["command"]);
+            Assert.Contains("doesn't pass the run's checks", page["take"]!["withheld"]!.GetValue<string>());
+            Assert.DoesNotContain("git merge --ff-only", page.ToJsonString());
+        }
     }
 
     // ---------------------------------------------------------------- handed in is not recorded
