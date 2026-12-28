@@ -868,14 +868,35 @@ internal sealed partial class AppHost
             throw new InvalidOperationException($"“{s.Info.Name}” is moving to another folder. Start it again once the move has finished.");
         var i = s.Info;
         var before = (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation);
-        try { s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)); }
+        StartAndTell(
+            () => s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)),
+            // Every process of a session is started here. A run whose reviewer this is counts on what it is started
+            // with, each time: told now, so a start without its guard is known of even if the next one has it again.
+            // Whatever session it is: the runs know which sessions have a go of theirs under way.
+            () => { if (engineering is { } runs) _ = runs.StartedAsync(s.Id, WorkerSessions.Of(s)); },
+            () => { if (before != (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation) && sessions.ContainsKey(s.Id)) SaveSessions(); });
+    }
+
+    /// <summary>
+    /// The order a session's process is started in: <paramref name="start"/>; then, only when that didn't throw (the
+    /// process is running), <paramref name="started"/>, which tells whoever counts on what the session was started
+    /// with; then <paramref name="keep"/>, which saves what the start noted and is done whether or not it started.
+    /// Telling comes first and nothing stands between it and the start, so a save that throws (a full disk) can't leave
+    /// a process running that nobody was told of; and keeping is done though telling throws.
+    /// </summary>
+    internal static void StartAndTell(Action start, Action started, Action keep)
+    {
+        var running = false;
+        try
+        {
+            start();
+            running = true;
+        }
         finally
         {
-            if (before != (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation) && sessions.ContainsKey(s.Id)) SaveSessions();
+            try { if (running) started(); }
+            finally { keep(); }
         }
-        // Every process of a session is started here. A run whose reviewer this is counts on what it is started with,
-        // each time: told now, so a start without its guard is known of even if the next one has it again.
-        if (s.Info.Run != null && engineering is { } runs) _ = runs.StartedAsync(s.Id, WorkerSessions.Of(s));
     }
 
     private async Task<bool> PanelsReady(TerminalSession s)

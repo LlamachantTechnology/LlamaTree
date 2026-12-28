@@ -567,6 +567,53 @@ public class EngineeringGuardTests
         Assert.Equal((false, true), (b.Attempt(b.Kind(TaskKind.Review)).Launch!.Seen, b.Attempt(b.Kind(TaskKind.Review)).Launch!.Missing));
     }
 
+    /// <summary>
+    /// The app's own step from a session's process starting to its run being told (AppHost.StartAndTell, which
+    /// AppHost.StartProcess is made of): the run is told as soon as the process has started, before the session's
+    /// names are kept, so a disk that refuses those leaves no start unseen. The reviewer's session is started again
+    /// as plain claude while the sessions can't be saved, and then with its guard once they can: the guard is lost.
+    /// </summary>
+    [Fact]
+    public async Task A_session_process_that_started_is_told_to_its_run_though_keeping_the_sessions_names_then_fails_and_one_that_didnt_start_is_not_told()
+    {
+        await using var b = await StartAsync("codex", "claude");
+        b.Dispatch.LookAgainAfter = TimeSpan.FromMilliseconds(1);
+        await ToReviewAsync(b);
+        var a = b.Attempt(b.Kind(TaskKind.Review));
+        const string Guarded = "claude --disallowedTools Edit,Write,NotebookEdit";
+        Assert.True(a.Launch!.Seen);
+        Task told = Task.CompletedTask;
+        void Tell() => told = b.Runs.StartedAsync(a.SessionId!, b.Sessions.StartOf(a.SessionId!)!);
+
+        // Started again as plain claude, in a new conversation whose name is then to be kept: the disk refuses that.
+        var full = Assert.Throws<IOException>(() => AppHost.StartAndTell(() => b.Sessions.Restart(a.SessionId!, "claude"), Tell, () => throw new IOException("There is not enough space on the disk.")));
+        Assert.Equal("There is not enough space on the disk.", full.Message);   // and the person is still told the names weren't kept
+        await told;
+        var lost = b.Run.Attempt(a.AttemptId)!;
+        Assert.Equal((false, true, "claude", true), (lost.Launch!.Seen, lost.Launch.Missing, lost.Launch.Ran, lost.Launch.LostAtRestart));
+
+        // The disk is put right and the session started with its guard again before it hands in: nothing is given back.
+        AppHost.StartAndTell(() => b.Sessions.Restart(a.SessionId!, Guarded), Tell, () => { });
+        await told;
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var done = await b.AgreeAsync("a review by a session started without its guard while its names couldn't be kept", RunStatus.Verified);
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (done.Decision.Label, done.Decision.Reviews));
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (SeenStrictly.IfStrict(done.Run).Label, SeenStrictly.IfStrict(done.Run).Reviews));
+
+        // The order itself. Started: told, then kept. Not started: kept (a name may have been noted before it failed), and nobody told.
+        var steps = new List<string>();
+        AppHost.StartAndTell(() => steps.Add("start"), () => steps.Add("told"), () => steps.Add("kept"));
+        Assert.Equal(["start", "told", "kept"], steps);
+        steps.Clear();
+        Assert.Throws<InvalidOperationException>(() => AppHost.StartAndTell(() => throw new InvalidOperationException("It couldn't be started."), () => steps.Add("told"), () => steps.Add("kept")));
+        Assert.Equal(["kept"], steps);
+        // Telling that fails doesn't keep the names from being kept, nor the other way about.
+        steps.Clear();
+        Assert.Throws<InvalidOperationException>(() => AppHost.StartAndTell(() => steps.Add("start"), () => throw new InvalidOperationException("told"), () => steps.Add("kept")));
+        Assert.Equal(["start", "kept"], steps);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
