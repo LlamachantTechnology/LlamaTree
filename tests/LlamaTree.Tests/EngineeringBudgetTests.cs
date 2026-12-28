@@ -430,6 +430,70 @@ public class EngineeringBudgetTests
         Assert.Equal(WorkStatus.Reserved, asked.Status);
     }
 
+    // ---------------------------------------------------------------- a review of what would land that a session has when the budget is reached (closing review)
+
+    [Fact]
+    public void A_review_of_what_would_land_that_a_session_has_when_the_budget_is_reached_is_stopped_and_kept_as_any_work_in_hand_is_and_the_runs_result_stands()
+    {
+        // The run is over within its budget, its result was combined with a branch that moved, and a review of that is
+        // asked for and given out within the budget too. The reviewer is still reading when the time runs out.
+        var (s, run, review) = AtReview(minutes: 30);
+        var r = run.Attempt(review.CurrentAttemptId)!;
+        Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0.AddMinutes(28)));
+        Ok(s.Apply(run, new Capture(r.AttemptId, null), T0.AddMinutes(28)));
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(run));
+        run.Landings.Add(new EngineeringLanding { Id = "l1", State = EngineeringLanding.Done, Outcome = LandingOutcome.Passed, Tip = "tip", Branch = "main", Commit = "combined", Tree = "tree", Result = "commit-a" });
+        Ok(s.Apply(run, new RequestLandingReview("l1"), T0.AddMinutes(29)));
+        var asked = run.Tasks.Single(t => t.Kind == TaskKind.CombinedReview);
+        var go = run.Attempt(asked.CurrentAttemptId)!;
+        Ok(s.Apply(run, new Provisioned(go.AttemptId, "C:/work/combined", "combined"), T0.AddMinutes(29)));
+        Ok(s.Apply(run, new OperationDone(run.Operations.Single(o => o.Kind == EngineeringOperation.Launch && o.AttemptId == go.AttemptId).OperationId, "session-combined"), T0.AddMinutes(29)));
+        Ok(s.Apply(run, new Acknowledge(go.AttemptId), T0.AddMinutes(29)));
+        Assert.Equal((WorkStatus.Running, AttemptStatus.Running, RunStatus.Verified), (asked.Status, go.Status, EngineeringScheduler.Status(run)));
+        Assert.Empty(run.BudgetStops);
+
+        // The control: a review that is handed in and recorded as the budget is reached is work done. No stop is noted
+        // for it, as none is for a run whose last result comes in then. (Of a copy: the run itself goes on untouched.)
+        var handed = run.Copy();
+        var theirs = handed.Attempt(go.AttemptId)!;
+        Ok(s.Apply(handed, new SubmitResult(Id(), theirs.WorkerId, theirs.TaskId, theirs.AttemptId, theirs.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0.AddMinutes(29.5)));
+        Ok(s.Apply(handed, new Capture(theirs.AttemptId, null), T0.AddMinutes(31)));
+        Assert.Equal((AttemptStatus.Accepted, 0), (theirs.Status, handed.BudgetStops.Count));
+
+        // Within the budget the clock's look stops nothing.
+        Ok(s.Apply(run, new Tick(), T0.AddMinutes(29.5)));
+        Assert.Empty(run.BudgetStops);
+        // Reached, with the reviewer still at it: noted once, as for any work in hand, with that go to be stopped and kept.
+        var at = T0.AddMinutes(31);
+        Ok(s.Apply(run, new Tick(), at));
+        var stop = Assert.Single(run.BudgetStops);
+        Assert.Equal((RunBudget.Minutes, at, null), (stop.Kind, stop.At, stop.RaisedAt));
+        Assert.Equal(go.AttemptId, Assert.Single(stop.Recoverable).AttemptId);
+        Assert.Equal(go.AttemptId, Assert.Single(BudgetOps(run)).AttemptId);
+        Ok(s.Apply(run, new Tick(), at.AddMinutes(1)));
+        Assert.Single(run.BudgetStops);   // not noted again while it stands
+
+        // Its session is stopped: held as interrupted, which is not a failure. The run keeps its result, and is not waiting to be carried on.
+        Ok(s.Apply(run, new Finish(BudgetOps(run).Single().OperationId, new BudgetHeld(go.AttemptId, null, null, "Its review wasn't in. Its session was stopped, and the review is made afresh when the run goes on.")), at.AddMinutes(1)));
+        Assert.Equal((WorkStatus.Interrupted, AttemptStatus.Interrupted), (asked.Status, go.Status));
+        Assert.StartsWith("The run reached its budget, so this was stopped: not a failure.", asked.Note);
+        Assert.DoesNotContain(run.Tasks, t => t.Status == WorkStatus.Failed);
+        Assert.Equal((RunStatus.Verified, "commit-a"), (EngineeringScheduler.Status(run), EngineeringBoard.Result(run)?.Commit));
+        Assert.NotEqual(ResultLabel.None, ResultDecision.Of(run).Label);
+        var said = RunBudget.Text(run)!;
+        Assert.Contains("the run's result stands as it is", said);
+        Assert.Contains("Its review wasn't in. Its session was stopped", said);
+        Assert.DoesNotContain("BUDGET REACHED", said);
+        // No other review of it is given out meanwhile, and nothing of the landing is called reviewed.
+        Assert.Equal(EngineeringScheduler.BudgetReached, EngineeringCombined.WhyNot(run)?.Code);
+        Assert.NotEqual(true, run.Landings[^1].Reviewed);
+
+        // Raised by the person for that stop, the review is given out again, to be made afresh.
+        Ok(s.Apply(run, new RaiseBudget(null, 600, new BudgetBinding("run", stop.Id)), at.AddMinutes(5)));
+        Assert.True(WorkStatus.Held(asked.Status));
+        Assert.NotEqual(go.AttemptId, asked.CurrentAttemptId);
+    }
+
     [Fact]
     public async Task What_a_go_holds_isnt_read_for_the_budgets_stop_while_its_hand_in_is_reading_the_same_folder_and_each_is_kept_in_its_turn()
     {
@@ -672,7 +736,7 @@ public class EngineeringBudgetTests
 
     // ---------------------------------------------------------------- the clock with nobody saying anything, and LlamaTree closing at the budget (review 2)
 
-    private sealed class Clock(DateTime at) : TimeProvider
+    internal sealed class Clock(DateTime at) : TimeProvider
     {
         public DateTime At = at;
         public override DateTimeOffset GetUtcNow() => new(At, TimeSpan.Zero);

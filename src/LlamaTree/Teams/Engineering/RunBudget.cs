@@ -151,7 +151,8 @@ internal static class RunBudget
         // Reached as the run came to its end: the run has its result, which stands, and there is nothing to raise it for.
         if (Stopped(run) is { } atEnd && RunStatus.Over(EngineeringScheduler.Status(run)) && run.Phase != RunPhase.Cancelled)
             said += $" Budget reached as the run was coming to its end: {atEnd.Why} What was being handed in then was recorded, and the run's result stands as it is: nothing of it was thrown away for the budget. No new work is given out for this run (a review of what would land is new work) unless you raise the budget."
-                + (atEnd.Recoverable.Any(k => k.Commit != null) ? " Kept from then: " + string.Join("; ", atEnd.Recoverable.Where(k => k.Commit != null).Select(k => $"\"{k.Title}\" as commit {k.Commit} ({k.Ref})")) + "." : "");
+                // What was in hand then, a review of what would land that was being made after the run had its result included: stopped, and said with what became of it.
+                + (atEnd.Recoverable.Count > 0 ? " In hand then: " + string.Join("; ", atEnd.Recoverable.Select(k => $"\"{k.Title}\"{(k.Commit != null ? $" as commit {k.Commit} ({k.Ref})" : "")}: {k.Note}")) : "");
         else if (Stopped(run) is { } stop)
             said += $" BUDGET REACHED: {stop.Why} That is not a failure and not a pass: no new work is given out, and it is yours to raise the budget and carry on, to accept what there is, or to stop the run."
                 + (stop.Recoverable.Count == 0 ? " Nothing was in hand."

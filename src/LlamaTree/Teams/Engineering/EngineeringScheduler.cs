@@ -1853,10 +1853,13 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// Asked after the command was applied, and never of a run that is over: when the last thing a run needed comes
     /// in at the very moment its budget is reached, the run has its result and is not stopped. A finished result is
     /// not thrown away for a budget that was there to stop more work being given out; there is none left to give.
+    /// Unless someone has a review of what would land for it (<see cref="BudgetAsked"/>): that is work in hand, asked
+    /// for after the run had its result, and it is stopped and kept at the budget as any other is. The run's result
+    /// stands all the same.
     /// </summary>
     private void Budgeted(EngineeringRun run, DateTime now)
     {
-        if (run.Phase != RunPhase.Active || RunBudget.Stopped(run) != null || run.Tasks.Count == 0 || RunStatus.Over(Status(run)) || RunBudget.Reached(run, now) is not { } reached) return;
+        if (!BudgetAsked(run) || RunBudget.Reached(run, now) is not { } reached) return;
         var stop = new BudgetStop { Id = newId(), At = now, Kind = reached.Kind, Why = reached.Why };
         foreach (var a in run.Attempts.Where(a => a.WorkerId != Host && a.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked && run.TaskOf(a.TaskId)?.CurrentAttemptId == a.AttemptId).ToList())
         {
@@ -1866,6 +1869,16 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         }
         run.BudgetStops.Add(stop);
     }
+
+    /// <summary>
+    /// Whether the run's budget is asked of it as it stands: it is under way with no stop in force, and has work that
+    /// can still be given out or is in hand. That is every run that isn't over; and one that is over while someone has
+    /// a review of what would land for it, which was asked for after the run had its result and is being made now.
+    /// What the scheduler asks after every change, and what the clock asks between changes (<see cref="EngineeringRuns.TickAsync"/>).
+    /// </summary>
+    internal static bool BudgetAsked(EngineeringRun run) =>
+        run.Phase == RunPhase.Active && run.Tasks.Count > 0 && RunBudget.Stopped(run) == null
+        && (!RunStatus.Over(Status(run)) || run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && WorkStatus.Held(t.Status)));
 
     /// <summary>A go that was in hand at the budget is stopped and kept (<see cref="BudgetHeld"/>): its task is held as interrupted, and where its work is kept is noted with the stop.</summary>
     private static EngineeringResult HeldForBudget(EngineeringRun run, BudgetHeld c)

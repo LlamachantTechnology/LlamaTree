@@ -27,11 +27,11 @@ public class EngineeringCombinedReviewTests
     /// nothing watched which code its tests loaded. With <paramref name="strict"/>, of a real .NET application whose
     /// tests are run by "dotnet test" and seen to load the candidate's own build: verified with a reviewer.
     /// </summary>
-    private static async Task<(Bench Bench, string Result)> OverAsync(bool reviewer = true, bool strict = false, bool independent = false)
+    private static async Task<(Bench Bench, string Result)> OverAsync(bool reviewer = true, bool strict = false, bool independent = false, EngineeringLimits? limits = null, TimeProvider? clock = null)
     {
         var b = await Bench.StartAsync(new EngineeringStart(strict ? "Change the rule." : "Change the library.",
             [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 1 }, .. reviewer ? new[] { new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true } } : []],
-            [strict ? DotNetChecks() : EngineeringReliabilityTests.Checks()], independent ? new EngineeringLimits { IndependentReview = true } : null), strict ? DotNetProject.Files("<") : EngineeringReliabilityTests.Project);
+            [strict ? DotNetChecks() : EngineeringReliabilityTests.Checks()], limits ?? (independent ? new EngineeringLimits { IndependentReview = true } : null)), strict ? DotNetProject.Files("<") : EngineeringReliabilityTests.Project, clock: clock);
         var file = strict ? "src/App/Booking.cs" : "lib.py";
         await b.OkAsync("lead", "engineering_plan", new
         {
@@ -327,9 +327,9 @@ public class EngineeringCombinedReviewTests
     // ---------------------------------------------------------------- the branch as it is when the review comes in (review 2)
 
     /// <summary>A run that is over, its result combined with a branch that moved, and a reviewer at work on exactly that; with what every change of the run made of that landing, in order.</summary>
-    private static async Task<(Bench Bench, EngineeringLanding Landed, EngineeringTask Task, EngineeringAttempt Reviewing, System.Collections.Concurrent.ConcurrentQueue<(string? Label, string? Combined, bool? Reviewed)> Shown)> UnderReviewAsync(bool independent = false, bool strict = false)
+    private static async Task<(Bench Bench, EngineeringLanding Landed, EngineeringTask Task, EngineeringAttempt Reviewing, System.Collections.Concurrent.ConcurrentQueue<(string? Label, string? Combined, bool? Reviewed)> Shown)> UnderReviewAsync(bool independent = false, bool strict = false, EngineeringLimits? limits = null, TimeProvider? clock = null)
     {
-        var (b, _) = await OverAsync(strict: strict, independent: independent);
+        var (b, _) = await OverAsync(strict: strict, independent: independent, limits: limits, clock: clock);
         b.Repo.Commit(("moved.txt", "1\n"));
         var landed = await LandedAsync(b);
         await b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root);
@@ -807,6 +807,47 @@ public class EngineeringCombinedReviewTests
         await earlier;
         await later;
         Assert.Equal((2, landed.Id), (looks, b.Runs.Sight(b.RunId).Current));
+    }
+
+    // ---------------------------------------------------------------- the budget while a review of what would land is under way (closing review)
+
+    [Fact]
+    public async Task A_time_budget_reached_while_a_review_of_what_would_land_is_under_way_stops_that_review_when_the_clock_is_next_looked_at_and_the_runs_result_stands()
+    {
+        var clock = new EngineeringBudgetTests.Clock(new DateTime(2026, 12, 28, 9, 0, 0, DateTimeKind.Utc));
+        // Nobody is anywhere near their own time: only the run's budget can stop anything here. The run is over within
+        // it, and a reviewer has what would land.
+        var (b, landed, task, reviewing, _) = await UnderReviewAsync(limits: new EngineeringLimits { BudgetMinutes = 30, TaskMinutes = 600, LaunchMinutes = 600 }, clock: clock);
+        await using var __ = b;
+        Assert.Equal((RunStatus.Verified, null), (EngineeringScheduler.Status(b.Run), RunBudget.Stopped(b.Run)));
+
+        // The reviewer reads on and says nothing. Within the budget, the clock's look changes nothing and saves nothing.
+        clock.At = clock.At.AddMinutes(29);
+        var version = b.Run.Version;
+        await b.Runs.TickAsync();
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal((version, null), (b.Run.Version, RunBudget.Stopped(b.Run)));
+
+        // Past it, still with nothing said by anyone: the next look notes the stop, and the review in hand is stopped as any work in hand is.
+        clock.At = clock.At.AddMinutes(2);
+        await b.Runs.TickAsync();
+        await b.UntilAsync(() => b.Run.TaskOf(task.Id)!.Status == WorkStatus.Interrupted && b.Dispatch.Idle, "the review of what would land to be stopped");
+        var stop = RunBudget.Stopped(b.Run)!;
+        Assert.Equal((RunBudget.Minutes, clock.At), (stop.Kind, stop.At));
+        Assert.Equal(reviewing.AttemptId, Assert.Single(stop.Recoverable).AttemptId);
+        Assert.Contains(reviewing.SessionId!, b.Sessions.Stopped);
+        Assert.StartsWith("The run reached its budget, so this was stopped: not a failure.", b.Run.TaskOf(task.Id)!.Note);
+        // The run has its result, which is there to take as before; only the review of what would land waits for the budget.
+        var stopped = await b.AgreeAsync("at its time budget with a review of what would land stopped", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
+        Assert.All(stopped.All, t => Assert.Contains("time budget is 30 minutes by the clock from when it began, and 31 have gone by.", t));
+        Assert.All(stopped.All, t => Assert.Contains("Its session was stopped, and the review is made afresh when the run goes on.", t));   // (an apostrophe before it is escaped in the JSON of three of them)
+        Assert.NotEqual(true, b.Run.Landings[^1].Reviewed);
+
+        // Raised by the person for that stop, the review is given out again and made afresh.
+        var raised = await b.Coordinator.SendAsync(new RaiseBudget(null, 600, new BudgetBinding(b.RunId, stop.Id)));
+        Assert.True(raised.Ok, raised.Message);
+        var (_, again) = await ReviewingAsync(b, landed);
+        Assert.NotEqual(reviewing.AttemptId, again.AttemptId);
     }
 
     // ---------------------------------------------------------------- the branch moves before any review of what was combined was asked for (review 4)
