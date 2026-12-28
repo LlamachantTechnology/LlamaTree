@@ -45,6 +45,7 @@ internal sealed partial class EngineeringStore(string dataFolder)
         if (Newer(path) is { } theirs)
             throw new InvalidOperationException($"This run was saved by a newer LlamaTree (format {theirs}; this one writes {EngineeringRun.CurrentSchema}), so it's left as it is.");
         MakeFolder(Path.GetDirectoryName(path)!);
+        run.SchemaVersion = EngineeringRun.CurrentSchema;
         JsonFile.Write(path, JsonSerializer.Serialize(run, EngineeringRun.Json));
     }
 

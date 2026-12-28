@@ -36,6 +36,22 @@ internal sealed class EngineeringLanding
     public string Outcome { get; set; } = LandingOutcome.Unknown;
     public string Note { get; set; } = "";
     public DateTime At { get; set; }
+    /// <summary>The run's result this was prepared for, and its tree: what the reviews were of.</summary>
+    public string? Result { get; set; }
+    public string? ResultTree { get; set; }
+    /// <summary>The tree of the branch as it was: what a failure of the combination is compared with.</summary>
+    public string? TipTree { get; set; }
+    /// <summary>
+    /// Whether what is offered is the very tree the run's reviews were of. False for a combination with a branch that
+    /// moved: its checks are its own, and nobody has reviewed the two together. Null in a run kept before this was noted.
+    /// </summary>
+    public bool? Reviewed { get; set; }
+    /// <summary>How the checks on the combination were held against the branch as it was and the run's result, a line each.</summary>
+    public List<string> Compared { get; set; } = [];
+    /// <summary>Tests of either that the combination no longer runs, by name where names are known.</summary>
+    public List<string> Missing { get; set; } = [];
+    /// <summary>How often the branch moved again while this was being checked, and it was begun again.</summary>
+    public int MovedAgain { get; set; }
 
     /// <summary>Whether <see cref="Commit"/> can be taken as checked.</summary>
     public bool Takeable => Commit != null && Outcome is LandingOutcome.AsItIs or LandingOutcome.Passed;
@@ -50,7 +66,7 @@ internal static class EngineeringLandings
     /// branch hasn't moved: the result was checked as it is). Never throws for what Git or the checks do.
     /// </summary>
     public static async Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> PrepareAsync(
-        EngineeringRun run, string candidate, string folder, CheckRunner checks, string id, DateTime now, CancellationToken ct = default)
+        EngineeringRun run, string candidate, string folder, CheckRunner checks, string id, DateTime now, CancellationToken ct = default, Func<Task>? checkedOnce = null)
     {
         var landing = new EngineeringLanding { Id = id, At = now };
         var evidence = new List<EngineeringEvidence>();
@@ -60,11 +76,26 @@ internal static class EngineeringLandings
             return (landing, evidence);
         }
 
-        var head = await GitService.RunAsync(folder, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], ct: ct);
-        if (!head.Ok || head.Text.Trim() is not { Length: >= 40 } tip) return As(LandingOutcome.Unknown, "LlamaTree couldn't read which commit your folder is at.");
-        landing.Tip = tip;
-        var branch = await GitService.RunAsync(folder, ["symbolic-ref", "-q", "--short", "HEAD"], ct: ct);
-        landing.Branch = branch.Ok && branch.Text.Trim().Length > 0 ? branch.Text.Trim() : null;
+        var verifier = new Verifier(checks);
+        async Task<(string? Tip, string? Branch)> WhereAsync()
+        {
+            var head = await GitService.RunAsync(folder, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], ct: ct);
+            var on = await GitService.RunAsync(folder, ["symbolic-ref", "-q", "--short", "HEAD"], ct: ct);
+            return (head.Ok && head.Text.Trim() is { Length: >= 40 } at ? at : null, on.Ok && on.Text.Trim().Length > 0 ? on.Text.Trim() : null);
+        }
+        async Task<string?> TreeAsync(string commit) =>
+            await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct) is { Ok: true } t && t.Text.Trim().Length >= 40 ? t.Text.Trim() : null;
+
+        (landing.Result, landing.ResultTree) = (candidate, await TreeAsync(candidate));
+    again:
+        // Nothing of an earlier round, made against the branch as it was then, is left to be taken for this one's.
+        evidence.Clear();
+        landing.Compared.Clear();
+        landing.Missing.Clear();
+        (landing.Commit, landing.Tree, landing.Reviewed) = (null, null, null);
+        var (at, branch) = await WhereAsync();
+        if (at is not { } tip) return As(LandingOutcome.Unknown, "LlamaTree couldn't read which commit your folder is at.");
+        (landing.Tip, landing.Branch, landing.TipTree) = (tip, branch, await TreeAsync(tip));
 
         var combined = await CandidateBuilder.CombineAsync(run.RepoIdentity, [tip, candidate]);
         if (combined.Status == CombineStatus.Conflict)
@@ -73,21 +104,48 @@ internal static class EngineeringLandings
             return As(LandingOutcome.Unknown, "The result couldn't be combined with your branch: " + combined.Error);
         (landing.Commit, landing.Tree) = (commit, combined.Tree);
 
-        if (commit == candidate) return As(LandingOutcome.AsItIs, "Your branch hasn't moved from what the result builds on, so the result itself is what lands: the very files the checks ran on.");
+        if (commit == candidate)
+        {
+            landing.Reviewed = true;
+            return As(LandingOutcome.AsItIs, "Your branch hasn't moved from what the result builds on, so the result itself is what lands: the very files the checks ran on and the reviews were of.");
+        }
         if (commit == tip)
         {
             landing.Commit = null;
             return As(LandingOutcome.Taken, "Your branch already holds the result. If it holds more besides, that as a whole is yours to check.");
         }
 
-        // The branch moved. What would land is the two together, which nobody has checked yet: kept, then checked.
-        if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, "landing-" + id, commit) is { } notKept) return As(LandingOutcome.Unknown, notKept);
+        // The branch moved. What would land is the two together, which nobody has checked yet: kept, then checked by
+        // the rules the result itself was checked by, and held against the tests of both the branch and the result.
+        landing.Reviewed = false;
+        if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, "landing-" + id + (landing.MovedAgain > 0 ? "-" + landing.MovedAgain : ""), commit) is { } notKept) return As(LandingOutcome.Unknown, notKept);
+        evidence.Clear();
+        landing.Compared.Clear();
         foreach (var profile in run.Checks)
-            evidence.Add(await checks.RunAsync(run.RepoIdentity, run, profile, commit, baseline: tip, ct));
+        {
+            var result = run.Evidence.LastOrDefault(e => e.ProfileId == profile.Id && e.ProfileVersion == profile.Version && e.CandidateCommit == candidate && e.Steps != null && e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) != true);
+            var (merged, _) = await verifier.LandingAsync(run, profile, commit, tip, result, EngineeringDispatch.Scopes(run), ct);
+            evidence.Add(merged);
+            landing.Compared.AddRange(merged.Reasons ?? []);
+            landing.Missing.AddRange(merged.Missing ?? []);
+        }
+        if (checkedOnce != null) await checkedOnce();   // for a test to move the branch at this very moment
+        // What was checked is offered only for the branch it was checked against: if that moved meanwhile, begin again.
+        var (still, on) = await WhereAsync();
+        if (still != tip || on != branch)
+        {
+            if (++landing.MovedAgain <= 2) goto again;
+            evidence.Clear();
+            landing.Compared.Clear();
+            landing.Missing.Clear();
+            (landing.Commit, landing.Tree, landing.Reviewed) = (null, null, null);
+            return As(LandingOutcome.Unknown, "Your branch kept moving while this was being checked, three times over, so nothing was checked against the branch as it is now. Try again when it rests.");
+        }
         var bad = evidence.FirstOrDefault(e => e.Outcome != CheckOutcome.Passed);
         var where = $"your branch as it was ({tip[..10]})";
         return evidence.Count == 0 ? As(LandingOutcome.NotPassed, "The run has no checks to run on the result combined with your branch.")
-            : bad == null ? As(LandingOutcome.Passed, $"Your branch has moved since the run began. The result combined with {where} passes the run's checks. The reviews were made before they were combined.")
-            : As(LandingOutcome.NotPassed, $"Your branch has moved since the run began, and the result combined with {where} doesn't pass the run's checks: {bad.Note} Nothing is offered to take.");
+            : bad == null ? As(LandingOutcome.Passed, $"Your branch has moved since the run began. The result combined with {where} passes the run's checks, held against the tests of both. "
+                + "That combination is checked, not verified: the reviews were of the result alone, before the two were combined, and nobody has reviewed them together.")
+            : As(LandingOutcome.NotPassed, $"Your branch has moved since the run began, and the result combined with {where} doesn't pass the run's checks: {bad.Note} Nothing is offered to take. The run's own result stands as it was.");
     }
 }

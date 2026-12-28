@@ -244,6 +244,61 @@ internal sealed class PreflightCheck
     /// <summary>Whether the checks stopped passing with that file broken. Null when it wasn't tried, or couldn't be told.</summary>
     public bool? Noticed { get; set; }
     public string? BrokenLogRef { get; set; }
+    /// <summary>
+    /// For each step, whether it itself stopped ending well with that file broken (the later ones were run all the
+    /// same): null for one that wasn't seen either way. Null in a run kept before this was noted.
+    /// </summary>
+    public List<bool?>? NoticedSteps { get; set; }
+    /// <summary>What each step did on the starting commit as it is, every step run whether or not an earlier one failed. Null when not known.</summary>
+    public List<StepEvidence>? Steps { get; set; }
+    /// <summary>The tree and the machine it was run on: it stands for no other.</summary>
+    public string? Tree { get; set; }
+    public string? EnvironmentId { get; set; }
+    /// <summary>Why there is nothing here to compare with, when the checks couldn't be tried at all (LlamaTree's own trouble, not the checks').</summary>
+    public string? Unavailable { get; set; }
+}
+
+/// <summary>How a step's tests are known.</summary>
+internal static class Counting
+{
+    /// <summary>From a report file the step wrote: each test by name, with what became of it.</summary>
+    public const string Report = "report";
+    /// <summary>From names the step printed.</summary>
+    public const string Names = "names";
+    /// <summary>From a number the step printed: how many, and not which.</summary>
+    public const string Count = "count";
+}
+
+/// <summary>What one step of a go at the checks did, and what it showed about the tests it ran.</summary>
+internal sealed class StepEvidence
+{
+    public int Step { get; set; }
+    public string Command { get; set; } = "";
+    /// <summary>Whether the step is there to run tests.</summary>
+    public bool Tests { get; set; }
+    /// <summary>Whether it ran to its end. False: an earlier step stopped the go, it isn't installed, or its time ran out.</summary>
+    public bool Ran { get; set; }
+    public int? ExitCode { get; set; }
+    public long DurationMs { get; set; }
+    /// <summary>Tests that ran to a result (passed or failed); null when nothing says.</summary>
+    public int? Executed { get; set; }
+    public int? Passed { get; set; }
+    public int? Failed { get; set; }
+    public int? Skipped { get; set; }
+    /// <summary>How that is known (a <see cref="Counting"/>); null when it isn't.</summary>
+    public string? Counted { get; set; }
+    /// <summary>The artifact naming each test: a line each, "+ name" passed, "- name" failed, "~ name" skipped. Null when only a count is known.</summary>
+    public string? NamesRef { get; set; }
+    /// <summary>Why its report or count can't be relied on (none written, one from before the step, one that can't be read or isn't whole).</summary>
+    public string? Problem { get; set; }
+    /// <summary>Whether part of what it printed was dropped for length.</summary>
+    public bool Truncated { get; set; }
+    /// <summary>A file outside the copy that the runner said it tested, when it says: the step tested something else.</summary>
+    public string? Elsewhere { get; set; }
+    /// <summary>Whether the runner named what it tested, all of it inside the copy.</summary>
+    public bool InCopy { get; set; }
+    /// <summary>The folder the run was started in, when what the step printed names it; else null.</summary>
+    public string? Mentioned { get; set; }
 }
 
 /// <summary>
@@ -271,6 +326,10 @@ internal sealed class EngineeringUsage
 
 internal sealed class EngineeringPreflight
 {
+    /// <summary>Its own id: a result judged against it says which. Null in a run kept before this was noted.</summary>
+    public string? Id { get; set; }
+    /// <summary>Where the plan's tasks may write, which the file broken on purpose was picked from: other scopes, another file.</summary>
+    public string? Scopes { get; set; }
     public int PlanRevision { get; set; }
     public DateTime At { get; set; }
     public List<PreflightCheck> Checks { get; set; } = [];
@@ -292,6 +351,31 @@ internal sealed class CheckStep
     /// a test command that finds no tests ends as if all was well, and a count from another step doesn't stand in for it.
     /// </summary>
     public bool Tests { get; set; }
+    /// <summary>The fewest tests a step that is there to run tests must be seen to run.</summary>
+    public int MinTests { get; set; } = 1;
+    /// <summary>A pattern whose first group is the name of a test that ran: each match is one test, known by name.</summary>
+    public string? NamePattern { get; set; }
+    /// <summary>The kind of report file the step writes (<see cref="TestReports.Trx"/>, <see cref="TestReports.JUnit"/>); null: none.</summary>
+    public string? Report { get; set; }
+    /// <summary>Where it writes it, from the top of the copy; * stands for any part of a file's name. The step must write it itself, each go.</summary>
+    public string? ReportPath { get; set; }
+
+    /// <summary>Whether anything says how this step's tests are to be known.</summary>
+    public bool Countable => CountPattern != null || NamePattern != null || Report != null;
+
+    /// <summary>
+    /// Whether the command looks like one that runs tests through something LlamaTree can't read the result of by
+    /// itself (<c>npm test</c>, <c>go test</c>, <c>mvn test</c>, <c>make test</c>): the person is asked which it is.
+    /// </summary>
+    public bool LooksLikeTests()
+    {
+        var program = Path.GetFileNameWithoutExtension(Executable).ToLowerInvariant();
+        var words = Arguments.Select(a => a.ToLowerInvariant()).ToList();
+        // Wide on purpose: being asked once too often costs a click, and not being asked lets a command that ran no test pass.
+        static bool Hints(string w) => w.Contains("test") || w.Contains("spec") || w is "t" or "check" or "verify" or "ci"
+            || w is "mocha" or "jest" or "vitest" or "ava" or "tap" or "karma" or "cypress" or "playwright" or "phpunit" or "ctest" or "behave" or "cucumber" or "nose2" or "tox" or "nox";
+        return Hints(program) || words.Any(Hints);
+    }
 
     /// <summary>
     /// Marks the step as one that runs tests when its command is a test runner LlamaTree knows how to read
@@ -308,6 +392,9 @@ internal sealed class CheckStep
             "dotnet" when Arg(0) is "test" or "vstest" => @"(?i)\b(?:passed|succeeded):\s*(\d+)",
             "pytest" or "py.test" => @"\b(\d+) passed\b",
             "python" or "python3" or "py" when Arg(0) == "-m" && Arg(1) == "pytest" => @"\b(\d+) passed\b",
+            "uv" or "poetry" or "pipenv" or "hatch" when Arg(0) == "run" && (Arg(1) is "pytest" or "py.test" || (Arg(1) is "python" or "python3" && Arg(2) == "-m" && Arg(3) == "pytest")) => @"\b(\d+) passed\b",
+            // Node's own runner: "# pass 3" (TAP) or "ℹ pass 3" (spec).
+            "node" when Arguments.Any(a => a == "--test") => @"(?m)^(?:# |ℹ )pass (\d+)",
             "cargo" when Arg(0) is "test" or "nextest" => @"(?:test result: \w+\. |\b)(\d+) (?:tests run: \d+ )?passed\b",
             "jest" or "vitest" => @"(?m)^\s*Tests:?\s+.*?(\d+) passed",
             "npx" or "pnpm" or "yarn" when Arg(0) is "jest" or "vitest" => @"(?m)^\s*Tests:?\s+.*?(\d+) passed",
@@ -326,6 +413,11 @@ internal sealed class CheckProfile
     /// <summary>Goes up when its steps change: a result under an older one says nothing about this one.</summary>
     public int Version { get; set; } = 1;
     public List<CheckStep> Steps { get; set; } = [];
+    /// <summary>
+    /// What these checks use that can't be used twice at once (a database, a port), each by a name the person gives
+    /// it: a go waits its turn for each, whichever run it belongs to. None: goes may overlap.
+    /// </summary>
+    public List<string> Resources { get; set; } = [];
     /// <summary>Whether a go in which no test was seen to run counts as nothing (incomplete) rather than a pass. Needs a step with a <see cref="CheckStep.CountPattern"/>.</summary>
     public bool RequireTests { get; set; }
 }
@@ -354,6 +446,25 @@ internal sealed class EngineeringEvidence
     /// <summary>What it came to, in words for the board.</summary>
     public string? Note { get; set; }
     public DateTime At { get; set; }
+    /// <summary>What each step did. Null in a run kept before this was noted: not known.</summary>
+    public List<StepEvidence>? Steps { get; set; }
+    /// <summary>The commit a failure was compared with, when one was.</summary>
+    public string? BaselineCommit { get; set; }
+    /// <summary>The trying of the checks on the starting commit this was judged against (<see cref="EngineeringPreflight.Id"/>).</summary>
+    public string? BaselineId { get; set; }
+    /// <summary>Why it is what it is, a line for each thing that decided it or limits what it says.</summary>
+    public List<string>? Reasons { get; set; }
+    /// <summary>Tests that ran before and didn't run here, by name, as far as names are known (the first of them).</summary>
+    public List<string>? Missing { get; set; }
+    /// <summary>Whether the tests are known by how many only, and not which: the same number can be other tests.</summary>
+    public bool? CountOnly { get; set; }
+    /// <summary>For each step, whether it was seen to stop ending well with a source file broken (see <see cref="PreflightCheck.NoticedSteps"/>), as this was judged.</summary>
+    public List<bool?>? NoticedSteps { get; set; }
+    /// <summary>Whether, with the file broken, a step that runs tests stopped before any test ran: it read the copy, and its tests were never reached.</summary>
+    public bool? NoticedBeforeTests { get; set; }
+    /// <summary>The source file broken in a copy of this candidate to see which steps notice, when that was tried.</summary>
+    public string? Broke { get; set; }
+    public string? BrokenLogRef { get; set; }
 
     /// <summary>Whether this is about exactly <paramref name="tree"/>, under this plan, this version of the profile and this environment. Anything else is stale.</summary>
     public bool Covers(string tree, int planRevision, CheckProfile profile, string environmentId) =>
@@ -404,7 +515,7 @@ internal sealed class EngineeringResult
 /// <summary>A run: the goal, who may take part, the plan as a graph of tasks, every attempt at them, and what's left for the app to do.</summary>
 internal sealed class EngineeringRun
 {
-    public const int CurrentSchema = 1;
+    public const int CurrentSchema = 2;   // 2: a pass rests on what each step did, which a LlamaTree writing 1 doesn't know to keep
 
     public static readonly JsonSerializerOptions Json = Workflow.Json;
 

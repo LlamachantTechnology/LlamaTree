@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using LlamaTree.Git;
 
 namespace LlamaTree.Teams.Engineering;
@@ -37,6 +36,27 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     private static readonly HashSet<string> Names = new(StringComparer.OrdinalIgnoreCase) { "GOOGLE_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN" };
 
     /// <summary>A short fingerprint of this machine as a place to run <paramref name="profile"/>: its system, and where each of the profile's programs is found.</summary>
+    /// <summary>
+    /// The folder <paramref name="repo"/> as <paramref name="output"/> names it (itself or something inside it), or null:
+    /// the checks run in a copy elsewhere, which has no way to that folder of its own.
+    /// </summary>
+    internal static string? Mentions(string output, string repo)
+    {
+        string full;
+        try { full = Path.GetFullPath(repo).TrimEnd('\\', '/'); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+        if (full.Length < 4) return null;
+        var how = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var form in new[] { full, full.Replace('\\', '/') }.Distinct())
+            for (var at = output.IndexOf(form, how); at >= 0; at = output.IndexOf(form, at + 1, how))
+            {
+                // That very folder, not a neighbour whose name begins the same way.
+                var next = at + form.Length < output.Length ? output[at + form.Length] : '\n';
+                if (next is '\\' or '/' or '\n' or '\r' or ' ' or '"' or '\'' or ')' or ':' or ',') return full;
+            }
+        return null;
+    }
+
     public static string EnvironmentOf(CheckProfile profile)
     {
         var parts = new List<string> { RuntimeInformation.OSDescription, RuntimeInformation.ProcessArchitecture.ToString() };
@@ -59,15 +79,25 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         return null;
     }
 
+    /// <summary>The store the goes' output and tests' names are kept in.</summary>
+    internal EngineeringStore Store => store;
+
+    /// <summary>The tests kept under a step's <see cref="StepEvidence.NamesRef"/> for <paramref name="run"/>; null when they're no longer there.</summary>
+    public Func<string, (HashSet<string> Executed, HashSet<string> Skipped)?> NamesOf(EngineeringRun run) =>
+        reference => store.ReadArtifact(run.RunId, reference) is { } text ? TestCount.Parse(text) : null;
+
     /// <summary>
     /// Runs <paramref name="profile"/> on <paramref name="candidate"/> (a full commit id in <paramref name="repo"/>) and
-    /// gives the evidence, its log already kept. When it fails and <paramref name="baseline"/> is given (the commit the
-    /// run started from), the same checks are run there too, to tell a failure the run made from one that was there
-    /// before, by the step that failed: new when that step passes there, there before when it fails there saying the
-    /// same, and otherwise not known (<see cref="CheckOutcome.UnclassifiedFailure"/>). Never throws for what the checks
-    /// do; cancelling stops them.
+    /// gives the evidence, its log already kept, with what each step did. When it fails and <paramref name="baseline"/>
+    /// is given, the same checks are run there too, every step of them, and the step that failed is compared with the
+    /// same step there (<see cref="FailureComparison"/>): new, there before, or not known. A go that ends well is
+    /// <see cref="CheckOutcome.Passed"/> here; whether that is enough is <see cref="CheckPolicy"/>'s to say. Never
+    /// throws for what the checks do; cancelling stops them.
     /// </summary>
-    public async Task<EngineeringEvidence> RunAsync(string repo, EngineeringRun run, CheckProfile profile, string candidate, string? baseline = null, CancellationToken ct = default)
+    /// <param name="everyStep">Run each step whether or not an earlier one failed: for a commit whose tests are to be known, not judged.</param>
+    /// <param name="there">The baseline in words.</param>
+    public async Task<EngineeringEvidence> RunAsync(string repo, EngineeringRun run, CheckProfile profile, string candidate, string? baseline = null, CancellationToken ct = default,
+        bool everyStep = false, string there = "the commit the run started from")
     {
         var started = Stopwatch.GetTimestamp();
         var log = new StringBuilder();
@@ -76,39 +106,34 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             EvidenceId = Guid.NewGuid().ToString("N")[..12], ProfileId = profile.Id, ProfileVersion = profile.Version, CandidateCommit = candidate,
             PlanRevision = run.PlanRevision, EnvironmentId = EnvironmentOf(profile), At = time.GetUtcNow().UtcDateTime,
         };
-        var once = await OnceAsync(repo, profile, candidate, log, ct);
+        var once = await OnceAsync(repo, profile, candidate, log, everyStep, ct);
         (evidence.TreeId, evidence.Outcome, evidence.ExitCode, evidence.Tests, evidence.Note) = (once.Tree ?? "", once.Outcome, once.ExitCode, once.Tests, once.Note);
 
-        if (once.Outcome == CheckOutcome.Failed && baseline != null && baseline != candidate)
+        if (once.Outcome == CheckOutcome.Failed && baseline != null && baseline != candidate && once.Step >= 0)
         {
-            log.Append("\n==== The same checks on the commit the run started from ====\n");
-            var was = await OnceAsync(repo, profile, baseline, log, ct);
-            // What's compared is the step that fails now: whether the starting commit got past it, and what it said there.
-            // Failing there too isn't enough to call it the same failure: an old failing test would hide a new build error.
-            if (was.Outcome == CheckOutcome.Passed)
-                evidence.Note = once.Note + " It passes on the commit the run started from, so the change broke it.";
-            else if (was.Outcome == CheckOutcome.Failed && was.Step > once.Step)
-                evidence.Note = once.Note + " That step passes on the commit the run started from, where a later one fails: the change broke this one.";
-            else if (was.Outcome == CheckOutcome.Failed && was.Step == once.Step && was.ExitCode == once.ExitCode && was.Said == once.Said)
-                (evidence.Outcome, evidence.Note) = (CheckOutcome.ExistingFailure, once.Note + " It fails the same way on the commit the run started from, so it was there before; it still isn't passing.");
-            else if (was.Outcome == CheckOutcome.Failed && was.Step == once.Step && Failures(once.Said) is { Count: > 0 } now)
-            {
-                // The same step fails on both, saying something else: told apart by what each names as failing.
-                var before = Failures(was.Said);
-                var fresh = now.Where(f => !before.Contains(f)).ToList();
-                if (fresh.Count == 0)
-                    (evidence.Outcome, evidence.Note) = (CheckOutcome.ExistingFailure, once.Note + $" What fails ({Counted(now.Count)}) fails on the commit the run started from too, so it was there before; it still isn't passing.");
-                else
-                    evidence.Note = once.Note + $" New in this run: {fresh[0]}{(fresh.Count > 1 ? $", and {fresh.Count - 1} more" : "")}."
-                        + (now.Count > fresh.Count ? $" {Counted(now.Count - fresh.Count)} besides {(now.Count - fresh.Count == 1 ? "was" : "were")} there before the run." : "");
-                log.Append($"\n==== Told apart by what each names as failing ====\nOn the candidate:\n{string.Join("\n", now.Select(f => "  " + f))}\nOn the commit the run started from:\n{string.Join("\n", before.Select(f => "  " + f))}\n");
-            }
-            else
-                (evidence.Outcome, evidence.Note) = (CheckOutcome.UnclassifiedFailure, once.Note + (
-                    was.Outcome != CheckOutcome.Failed ? $" Whether it was there before the run isn't known: on the commit the run started from the checks couldn't be finished ({was.Note.TrimEnd('.')})."
-                    : was.Step < once.Step ? " Whether it was there before the run isn't known: on the commit the run started from the checks stop at an earlier step."
-                    : " The same step fails on the commit the run started from too, though not saying the same, so whether it's the same failure isn't known."));
+            evidence.BaselineCommit = baseline;
+            log.Append($"\n==== The same checks on {there}, every step of them ====\n");
+            var was = await OnceAsync(repo, profile, baseline, log, everyStep: true, ct);
+            var (now, step) = (once.Did[once.Step], once.Step < was.Did.Count ? was.Did[once.Step] : null);
+            static FailedStep Of(int i, Did d) => new(i, d.Evidence.ExitCode, d.Said, d.Evidence.Truncated, d.Count.Executed, d.Count.Names?.Where(n => n.Result != TestResult.Skipped).Select(n => n.Name).ToHashSet(StringComparer.Ordinal),
+                d.Count.Names?.Where(n => n.Result == TestResult.Failed).Select(n => n.Name).ToHashSet(StringComparer.Ordinal), d.Count.Failed);
+            var ended = step is { Evidence: { Ran: true, ExitCode: 0 } };
+            var (outcome, note, told) = FailureComparison.Classify(Of(once.Step, now), step is { Evidence.Ran: true } && !ended ? Of(once.Step, step) : null, ended,
+                step is { Evidence.Ran: true } ? null : was.Steps.Count == 0 ? was.Note : "it isn't installed, or ran out of time", there);
+            (evidence.Outcome, evidence.Note) = (outcome, once.Note + note);
+            if (told != null) log.Append(told);
         }
+
+        // Which tests ran, by name, kept beside the output: a later go is held against them.
+        evidence.Steps = once.Steps;
+        foreach (var d in once.Did)
+            if (d.Count.NamesText is { } names)
+                try
+                {
+                    if (names.Length < EngineeringStore.MaxArtifact) d.Evidence.NamesRef = store.WriteArtifact(run.RunId, names);
+                    else (d.Evidence.Counted, d.Evidence.Problem) = (Counting.Count, null);   // too many to keep by name: known by number
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { d.Evidence.Counted = Counting.Count; }
 
         evidence.DurationMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         try
@@ -124,14 +149,25 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         return evidence;
     }
 
-    /// <param name="Step">For a failure: which of the profile's steps failed, counted from 0.</param>
-    /// <param name="Said">For a failure: what that step printed, with the folder of this go's own left out of it.</param>
-    private sealed record Once(string Outcome, string? Tree, int? ExitCode, int? Tests, string Note, int Step = -1, string? Said = null);
+    /// <summary>One step as it went: what is kept of it, what it printed (the folder of its own go left out), and the tests it showed.</summary>
+    private sealed record Did(StepEvidence Evidence, string Said, TestCount Count);
 
-    /// <summary>One go at the profile on one commit, in a fresh copy of its files that's removed afterwards.</summary>
-    private async Task<Once> OnceAsync(string repo, CheckProfile profile, string commit, StringBuilder log, CancellationToken ct)
+    /// <param name="Step">For a go that didn't pass: the first step that kept it from passing, counted from 0; -1 when it never got to a step.</param>
+    /// <param name="Did">Each step that was started, in order.</param>
+    private sealed record Once(string Outcome, string? Tree, int? ExitCode, int? Tests, string Note, int Step, List<Did> Did)
     {
-        static Once Incomplete(string why, string? tree = null, int? code = null) => new(CheckOutcome.Incomplete, tree, code, null, why);
+        public List<StepEvidence> Steps => [.. Did.Select(d => d.Evidence)];
+    }
+
+    /// <summary>
+    /// One go at the profile on one commit, in a fresh copy of its files that's removed afterwards. It stops at the
+    /// first step that doesn't end well, unless <paramref name="everyStep"/>: then the rest are run all the same, and
+    /// the go is still what its first trouble made it.
+    /// </summary>
+    private async Task<Once> OnceAsync(string repo, CheckProfile profile, string commit, StringBuilder log, bool everyStep, CancellationToken ct)
+    {
+        var did = new List<Did>();
+        Once Incomplete(string why, string? tree = null, int? code = null, int step = -1) => new(CheckOutcome.Incomplete, tree, code, null, why, step, did);
         if (profile.Steps.Count == 0) return Incomplete("This set of checks has no steps.");
         var treeOf = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct);
         if (!treeOf.Ok || treeOf.Text.Trim() is not { Length: >= 40 } tree) return Incomplete("That commit isn't in the repository.");
@@ -139,8 +175,15 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         var folder = Path.Combine(Path.GetTempPath(), "llamatree-check-" + Guid.NewGuid().ToString("N")[..12]);
         var index = folder + ".index";
         var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
+        IDisposable? lease = null;
         try
         {
+            // What these checks can't share with another go is held from before the first step to after the last.
+            var waited = Stopwatch.GetTimestamp();
+            string? waitedFor = null;
+            lease = await CheckLeases.AcquireAsync(profile.Resources, ct, name => waitedFor ??= name);
+            if (waitedFor != null) log.Append($"[waited {Stopwatch.GetElapsedTime(waited).TotalSeconds:N0} s for \"{waitedFor}\", which another go at some checks was using]\n");
+
             Directory.CreateDirectory(folder);
             // The commit's files, written out through an index of this go's own: the repository's index, folder and
             // branches aren't involved.
@@ -150,31 +193,69 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             log.Append($"Commit {commit}\nTree {tree}\n");
 
             var (tests, counted) = (0, false);
+            Once? first = null;   // what the go came to, at the first step that kept it from passing
             for (var i = 0; i < profile.Steps.Count; i++)
             {
                 var step = profile.Steps[i];
-                log.Append($"\n$ {step.Executable} {string.Join(' ', step.Arguments)}\n");
+                var line = $"{step.Executable} {string.Join(' ', step.Arguments)}";
+                var kept = new StepEvidence { Step = i, Command = EngineeringBoard.Line(step), Tests = step.Tests };
+                log.Append($"\n$ {line}\n");
+                var before = step.Report != null && TestReports.PathProblem(step.ReportPath) == null ? TestReports.Find(folder, step.ReportPath!) : null;
+                var from = Stopwatch.GetTimestamp();
                 var ran = await StepAsync(step, folder, ct);
+                kept.DurationMs = (long)Stopwatch.GetElapsedTime(from).TotalMilliseconds;
                 log.Append(ran.Output);
-                if (ran.Missing) return Incomplete($"\"{step.Executable}\" isn't installed here, or isn't on the path.", tree);
-                if (ran.TimedOut)
+                var said = ran.Output.Replace(folder, ".", OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+                if (ran.Missing || ran.TimedOut)
                 {
-                    log.Append($"\n[stopped after {step.TimeoutSeconds} s without finishing]\n");
-                    return Incomplete($"\"{step.Executable}\" was stopped after {step.TimeoutSeconds} s without finishing.", tree);
+                    if (ran.TimedOut) log.Append($"\n[stopped after {step.TimeoutSeconds} s without finishing]\n");
+                    did.Add(new Did(kept, said, new TestCount(null, null, null, null, null)));
+                    first ??= Incomplete(ran.Missing ? $"\"{step.Executable}\" isn't installed here, or isn't on the path." : $"\"{step.Executable}\" was stopped after {step.TimeoutSeconds} s without finishing.", tree, step: i);
+                    if (everyStep) continue;
+                    return first;
                 }
                 log.Append($"\n[exit code {ran.ExitCode}]\n");
-                var seen = Count(step, ran.Output);
-                if (seen is { } n) (tests, counted) = (tests + n, true);
-                // A step that is there to run tests proves nothing by ending well: it must say it ran some, itself.
-                if (ran.ExitCode == 0 && step.Tests && seen is null or 0)
+                (kept.Ran, kept.ExitCode, kept.Truncated) = (true, ran.ExitCode, ran.Truncated);
+
+                var count = TestReports.Read(step, ran.Output, folder, before);
+                (kept.Executed, kept.Passed, kept.Failed, kept.Skipped, kept.Counted, kept.Problem) = (count.Executed, count.Passed, count.Failed, count.Skipped, count.Counted, count.Problem);
+                if (step.Tests && !step.Countable) kept.Problem = "LlamaTree has no way to read how many tests this command ran: it needs a report file or a pattern for what it prints.";
+                // What a runner says it tested: inside this copy, or somewhere else.
+                if (TestReports.Tested(ran.Output) is { Count: > 0 } loaded)
                 {
-                    log.Append("\n[no test was seen to run in this step]\n");
-                    return Incomplete($"\"{step.Executable} {string.Join(' ', step.Arguments)}\" ended well, and {(seen == null ? "nothing it printed says any test ran" : "no test ran in it")}. That isn't a pass.", tree, 0);
+                    var top = Path.GetFullPath(folder) + Path.DirectorySeparatorChar;
+                    var inside = (string p) => new[] { Path.GetFullPath(p), Path.GetFullPath(p).StartsWith("/private/", StringComparison.Ordinal) ? Path.GetFullPath(p)["/private".Length..] : "/private" + Path.GetFullPath(p) }
+                        .Any(full => full.StartsWith(top, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
+                    (kept.Elsewhere, kept.InCopy) = (loaded.FirstOrDefault(p => !inside(p)), loaded.All(inside));
                 }
+                // Or what it printed names the folder the run was started in: a copy has no reason to know of it, so
+                // something the command used (a path it was set up with, a package installed from there) led it back.
+                // Not proof by itself (a tool may print where it was started from): it counts against a step that
+                // also fails to notice a file broken in the copy.
+                if (step.Tests && !Path.GetFullPath(folder).StartsWith(Path.GetFullPath(repo), StringComparison.OrdinalIgnoreCase)) kept.Mentioned = Mentions(ran.Output, repo);
+                did.Add(new Did(kept, said, count));
+                if (count.Executed is { } n) (tests, counted) = (tests + (count.Passed ?? n), true);
+
                 if (ran.ExitCode != 0)
-                    return new Once(CheckOutcome.Failed, tree, ran.ExitCode, counted ? tests : null, $"\"{step.Executable} {string.Join(' ', step.Arguments)}\" failed (exit code {ran.ExitCode}).",
-                        i, ran.Output.Replace(folder, ".", OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
+                {
+                    first ??= new Once(CheckOutcome.Failed, tree, ran.ExitCode, counted ? tests : null, $"\"{line}\" failed (exit code {ran.ExitCode}).", i, did);
+                    if (everyStep) continue;
+                    return first with { Tests = counted ? tests : null };
+                }
+                // A step that is there to run tests proves nothing by ending well: it must say it ran some, itself.
+                if (step.Tests && (kept.Problem != null || count.Executed is null || count.Executed < Math.Max(1, step.MinTests)))
+                {
+                    log.Append("\n[this step is there to run tests, and wasn't seen to run enough of them]\n");
+                    first ??= Incomplete($"\"{line}\" ended well, and "
+                        + (kept.Problem != null ? char.ToLowerInvariant(kept.Problem[0]) + kept.Problem[1..]
+                            : count.Executed is null ? "nothing it printed says any test ran."
+                            : count.Executed == 0 ? "no test ran in it."
+                            : $"{count.Executed} test{(count.Executed == 1 ? "" : "s")} ran in it where at least {step.MinTests} must.") + " That isn't a pass.", tree, 0, i);
+                    if (everyStep) continue;
+                    return first;
+                }
             }
+            if (first != null) return first with { Tests = counted ? tests : null };
 
             // What was checked must still be what the commit holds: a check that rewrites the source checked something else.
             var changed = await GitService.RunAsync(repo, ["diff-files", "--name-only", "-z"], environment: env, maxOutputBytes: 1 << 20, ct: ct);
@@ -186,7 +267,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             }
             if (profile.RequireTests && tests == 0)
                 return Incomplete(counted ? "The checks ran, and no tests ran in them." : "The checks ran, and nothing in their output says any test ran.", tree, 0);
-            return new Once(CheckOutcome.Passed, tree, 0, counted ? tests : null, counted ? $"Passed: {tests} test{(tests == 1 ? "" : "s")}." : "Passed.");
+            return new Once(CheckOutcome.Passed, tree, 0, counted ? tests : null, counted ? $"Passed: {tests} test{(tests == 1 ? "" : "s")}." : "Passed.", -1, did);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -194,62 +275,17 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         }
         finally
         {
+            lease?.Dispose();
             Remove(folder);
             foreach (var f in new[] { index, index + ".lock" })
                 try { File.Delete(f); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }
 
-    /// <summary>How many tests <paramref name="output"/> says ran, by the step's pattern; null when it has none, or it's no pattern, or nothing matches.</summary>
-    private static int? Count(CheckStep step, string output)
-    {
-        if (string.IsNullOrEmpty(step.CountPattern)) return null;
-        try
-        {
-            var matches = Regex.Matches(output, step.CountPattern, RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
-            if (matches.Count == 0) return null;
-            return matches.Sum(m => m.Groups.Count > 1 && int.TryParse(m.Groups[1].Value, out var n) ? n : 0);
-        }
-        catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException)
-        {
-            return null;
-        }
-    }
+    /// <summary>What a failed step's output names as failing (see <see cref="FailureComparison.Failures"/>).</summary>
+    internal static IReadOnlyList<string> Failures(string? output) => FailureComparison.Failures(output);
 
-    private static string Counted(int n) => n == 1 ? "1 failure" : n + " failures";
-
-    private static readonly (Regex Pattern, string Named)[] Naming =
-    [
-        // A compiler's diagnostic with the line left out, so code moving down a file isn't a new failure: file(1,2): error CS0103: ...
-        (new Regex(@"^\s*(?:\d+>)?(?<file>[^\s(][^(\r\n]*?)\(\d+(?:,\d+)*\):\s*error\s+(?<code>\w+)\s*:\s*(?<text>[^\r\n\[]+)", RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "${file}: error ${code}: ${text}"),
-        // file:12:3: error: ...
-        (new Regex(@"^(?<file>[^\s:][^:\r\n]*):\d+(?::\d+)?:\s*(?:fatal\s+)?error(?:\[(?<code>\w+)\])?:\s*(?<text>[^\r\n]+)", RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "${file}: error ${code}: ${text}"),
-        // Test runners: "  Failed Name [12 ms]", "Name [FAIL]", "FAILED path::name", "test name ... FAILED".
-        (new Regex(@"^\s*Failed\s+(?<name>\S+)\s+\[", RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "test ${name}"),
-        (new Regex(@"(?<name>\S+)\s+\[FAIL\]", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "test ${name}"),
-        (new Regex(@"^FAILED\s+(?<name>\S+)", RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "test ${name}"),
-        (new Regex(@"^test\s+(?<name>\S+)\s+\.\.\.\s+FAILED", RegexOptions.Multiline | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2)), "test ${name}"),
-    ];
-
-    /// <summary>
-    /// What a failed step's output names as failing: each test a runner reports failed, and each error a compiler
-    /// reports, without its line number. In the order first seen, each once. Empty when nothing it printed is of a
-    /// kind known here, and then nothing is concluded from it.
-    /// </summary>
-    internal static IReadOnlyList<string> Failures(string? output)
-    {
-        var found = new List<string>();
-        if (string.IsNullOrEmpty(output)) return found;
-        try
-        {
-            foreach (var m in Naming.SelectMany(n => n.Pattern.Matches(output).Select(m => (m.Index, Text: m.Result(n.Named).Trim()))).OrderBy(m => m.Index))
-                if (!found.Contains(m.Text) && found.Count < 500) found.Add(m.Text);
-        }
-        catch (RegexMatchTimeoutException) { found.Clear(); }
-        return found;
-    }
-
-    private sealed record Ran(int ExitCode, string Output, bool TimedOut = false, bool Missing = false);
+    private sealed record Ran(int ExitCode, string Output, bool TimedOut = false, bool Missing = false, bool Truncated = false);
 
     /// <summary>One step in <paramref name="folder"/>: the program started directly with its arguments, both of its outputs read together, stopped with everything it started when its time is up.</summary>
     private static async Task<Ran> StepAsync(CheckStep step, string folder, CancellationToken ct)
@@ -285,7 +321,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         try
         {
             await process.WaitForExitAsync(limit.Token);
-            return new Ran(process.ExitCode, output.ToString());
+            return new Ran(process.ExitCode, output.ToString(), Truncated: output.Dropped);
         }
         catch (OperationCanceledException)
         {
@@ -303,6 +339,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         private readonly Queue<string> tail = new();
         private int tailSize;
         private long dropped;
+
+        /// <summary>Whether anything was left out for length.</summary>
+        public bool Dropped { get { lock (head) return dropped > 0; } }
 
         public void Add(string? line)
         {

@@ -216,6 +216,8 @@ internal sealed partial class AppHost
             return new { runId = run.RunId, leftOut = from.LocalEdits };
         }
 
+        if (type == "engineering.checks") return EngineeringBoard.Describe(msg);
+
         if (type == "engineering.cleanup")
         {
             // What the finished runs a session led left behind; with "remove", those of them the person picked are removed first.

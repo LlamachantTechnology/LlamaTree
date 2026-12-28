@@ -160,6 +160,19 @@ internal static partial class CandidateBuilder
 
     // ---------------------------------------------------------------- a copy with one file broken
 
+    /// <summary>
+    /// Files that say how a project is built or run. Breaking one stops most commands before a test is reached, which
+    /// shows that the command read the copy and nothing about where its tests found their code: never broken as a probe.
+    /// </summary>
+    private static bool Settings(string path)
+    {
+        var name = Path.GetFileName(path);
+        return name.StartsWith('.') || name.Contains("config", StringComparison.OrdinalIgnoreCase) || name.Contains("lock", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Makefile", StringComparison.OrdinalIgnoreCase) || name.Equals("justfile", StringComparison.OrdinalIgnoreCase) || name.StartsWith("Dockerfile", StringComparison.OrdinalIgnoreCase)
+            || Path.GetExtension(name).ToLowerInvariant() is ".json" or ".toml" or ".ini" or ".cfg" or ".yml" or ".yaml" or ".xml" or ".props" or ".targets" or ".sln" or ".slnx" or ".gradle" or ".mk" or ".cmake" or ".lock" or ".mod" or ".sum"
+                or ".csproj" or ".fsproj" or ".vbproj" or ".cmd" or ".bat" or ".sh" or ".ps1";
+    }
+
     private static readonly HashSet<string> Source = new(StringComparer.OrdinalIgnoreCase)
     {
         ".cs", ".fs", ".vb", ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".go", ".rs", ".java", ".kt", ".scala", ".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".swift", ".rb", ".php", ".dart", ".ex", ".exs",
@@ -180,6 +193,20 @@ internal static partial class CandidateBuilder
             .Where(f => Source.Contains(Path.GetExtension(f.Path)) && !f.Path.Contains("test", StringComparison.OrdinalIgnoreCase) && !f.Path.Contains("spec", StringComparison.OrdinalIgnoreCase)
                 && (scopes.Count == 0 || Within(f.Path, scopes)))
             .OrderByDescending(f => f.Size).ThenBy(f => f.Path, StringComparer.Ordinal).Select(f => f.Path).FirstOrDefault();
+    }
+
+    /// <summary>
+    /// A source file that differs between <paramref name="from"/> and <paramref name="to"/>, is still there in the
+    /// latter and isn't itself a test: what the work changed, to break in a copy. Not <paramref name="not"/>. With
+    /// <paramref name="anyKind"/>, a file of any kind will do (the checks may read data as well as code). Null when there's none.
+    /// </summary>
+    public static async Task<string?> ChangedSourceAsync(string repo, string from, string to, string? not = null, bool anyKind = false)
+    {
+        var changed = await GitService.RunAsync(repo, ["diff", "--name-only", "-z", "--diff-filter=AM", "--no-renames", from, to, "--"], maxOutputBytes: 4 << 20);
+        if (!changed.Ok || changed.Truncated) return null;
+        return changed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries)
+            .Where(p => p != not && (anyKind ? !Settings(p) : Source.Contains(Path.GetExtension(p))) && !p.Contains("test", StringComparison.OrdinalIgnoreCase) && !p.Contains("spec", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(p => p, StringComparer.Ordinal).FirstOrDefault();
     }
 
     /// <summary>

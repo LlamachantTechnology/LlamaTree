@@ -156,6 +156,10 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     public async Task PumpAsync()
     {
         Release(coordinator.Run);
+        // A run an earlier LlamaTree left under way with its checks passed: run again, by the rules as they are.
+        if (!RunStatus.Over(EngineeringScheduler.Status(coordinator.Run)))
+            foreach (var old in coordinator.Run.Tasks.Where(t => EngineeringScheduler.OnEarlierRules(coordinator.Run, t)).Select(t => t.Id).ToList())
+                await coordinator.SendAsync(new Recheck(old));
         Baseline(coordinator.Run);
         StopUnwanted(coordinator.Run);
         Preflight(coordinator.Run);
@@ -270,50 +274,123 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 if (!Wanted(run, attemptId)) stop.Cancel();
     }
 
+    private readonly Verifier verifier = new(checks);
+
+    /// <summary>For a test to hold the starting commit's results back at the moment they are ready, and let them go when it chooses.</summary>
+    internal Func<EngineeringPreflight, Task>? BeforeBaselineKept { get; set; }
+
     private CancellationTokenSource? preflight;
+    private Task baseline = Task.CompletedTask;   // the trying of the checks on the starting commit that is under way, or the last one
+    private string? baselineFor;                  // what that trying was started for: it isn't started for the same again by itself
+    private string? baselineTrouble;              // why the last one left nothing in the run, when it didn't
+    private readonly Dictionary<string, string> environments = [];
+
+    /// <summary>The tools were looked at afresh when the checks were tried on the starting commit: that is what they are now.</summary>
+    private void Saw(PreflightCheck tried)
+    {
+        if (tried.EnvironmentId != null) lock (environments) environments[tried.ProfileId + "/" + tried.ProfileVersion] = tried.EnvironmentId;
+    }
+
+    private string EnvironmentOf(CheckProfile profile)
+    {
+        lock (environments)
+            return environments.TryGetValue(profile.Id + "/" + profile.Version, out var known) ? known : environments[profile.Id + "/" + profile.Version] = CheckRunner.EnvironmentOf(profile);
+    }
+
+    /// <summary>Where the plan's tasks may write, as one text: the file broken on purpose is picked from there.</summary>
+    internal static List<string> Scopes(EngineeringRun run) =>
+        [.. run.Tasks.Where(t => t.Kind == TaskKind.Implementation).SelectMany(t => t.WriteScopes).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(s => s, StringComparer.OrdinalIgnoreCase)];
+
+    /// <summary>
+    /// Whether the run holds a trying of its checks on its starting commit that stands for the checks, the plan and
+    /// this machine as they are now. One from another version of the checks, other write scopes or another machine's
+    /// tools doesn't; nor does one that couldn't be made.
+    /// </summary>
+    internal bool Usable(EngineeringRun run) => run.Preflight is { } p && p.Scopes == string.Join("\n", Scopes(run))
+        && run.Checks.All(c => p.Checks.Any(x => x.ProfileId == c.Id && x.ProfileVersion == c.Version && x.Unavailable == null && x.Steps != null && x.EnvironmentId == EnvironmentOf(c)));
 
     /// <summary>
     /// Once a run has its plan, its checks are tried on the commit it started from, beside the writers and not in their
     /// way: so that checks that can't be run here, that already fail, or that don't notice broken code are known while
-    /// the work is under way and not after it. Once for a run; stopped with the run.
+    /// the work is under way and not after it; and so that the candidate's own checks have something to be held
+    /// against. They wait for it (<see cref="VerifyAsync"/>). Tried again when the checks, the plan's write scopes or
+    /// this machine's tools change, and after LlamaTree was closed in the middle of it; stopped with the run.
     /// </summary>
-    private void Preflight(EngineeringRun run)
+    private void Preflight(EngineeringRun run) => _ = EnsureBaseline(run, null);
+
+    /// <summary>
+    /// The trying of the checks on the starting commit that whoever asks can wait for: the one under way, a new one
+    /// when the run holds none that stands, or nothing to wait for. <paramref name="asker"/>: the go at the candidate's
+    /// checks that needs it, for which it is tried once more when an earlier trying failed; null when nobody waits, and
+    /// then it isn't tried twice for the same plan and checks.
+    /// </summary>
+    private Task EnsureBaseline(EngineeringRun run, string? asker)
     {
         lock (gate)
         {
-            if (run.Phase == RunPhase.Cancelled) { preflight?.Cancel(); return; }
-            if (preflight != null || run.Preflight != null || run.Checks.Count == 0 || RunStatus.Over(EngineeringScheduler.Status(run))
-                || !run.Tasks.Any(t => t.Kind == TaskKind.Implementation)) return;
+            if (run.Phase == RunPhase.Cancelled) { preflight?.Cancel(); return baseline; }
+            if (!baseline.IsCompleted) return baseline;
+            // What couldn't be run to its end there (out of time, a tool missing) is tried again each time a candidate is to be held against it, and not in between.
+            var unfinished = asker != null && run.Preflight?.Checks.Any(c => c.Outcome == CheckOutcome.Incomplete && c.Steps?.Any(s => !s.Ran) == true) == true;
+            if (run.Checks.Count == 0 || (Usable(run) && !unfinished)) return Task.CompletedTask;
+            if (asker == null && (RunStatus.Over(EngineeringScheduler.Status(run)) || !run.Tasks.Any(t => t.Kind == TaskKind.Implementation))) return Task.CompletedTask;
+            var wanted = string.Join("|", [.. run.Checks.Select(c => c.Id + "/" + c.Version + "/" + EnvironmentOf(c)), string.Join("\n", Scopes(run)), asker ?? ""]);
+            if (wanted == baselineFor) return baseline;
+            (baselineFor, baselineTrouble) = (wanted, null);
             preflight = new CancellationTokenSource();
             running++;   // under way like any step, so a run isn't taken to be at rest in the middle of it
+            var stop = preflight.Token;
+            return baseline = Task.Run(() => BaselineAsync(run, stop), CancellationToken.None);
         }
-        var stop = preflight.Token;
-        _ = Task.Run(async () =>
+    }
+
+    private async Task BaselineAsync(EngineeringRun run, CancellationToken stop)
+    {
+        try
         {
-            try
+            var scopes = Scopes(run);
+            var result = new EngineeringPreflight { Id = Guid.NewGuid().ToString("N")[..12], Scopes = string.Join("\n", scopes), PlanRevision = run.PlanRevision, At = DateTime.UtcNow };
+            foreach (var profile in run.Checks)
             {
-                var scopes = run.Tasks.Where(t => t.Kind == TaskKind.Implementation).SelectMany(t => t.WriteScopes).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                var result = new EngineeringPreflight { PlanRevision = run.PlanRevision, At = DateTime.UtcNow };
-                foreach (var profile in run.Checks)
+                var earlier = run.Preflight?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id);
+                try
                 {
-                    var plain = await checks.RunAsync(run.RepoIdentity, run, profile, run.BaseCommit, ct: stop);
-                    var one = new PreflightCheck { ProfileId = profile.Id, ProfileVersion = profile.Version, Outcome = plain.Outcome, Note = plain.Note, Tests = plain.Tests, LogRef = plain.LogRef };
-                    result.Checks.Add(one);
-                    // Only checks that pass can be seen to stop passing.
-                    if (plain.Outcome != CheckOutcome.Passed || await CandidateBuilder.SourceToBreakAsync(run.RepoIdentity, run.BaseCommit, scopes) is not { } file
-                        || await CandidateBuilder.BrokenAsync(run.RepoIdentity, run.BaseCommit, file) is not { } broken) continue;
-                    var with = await checks.RunAsync(run.RepoIdentity, run, profile, broken, ct: stop);
-                    (one.Broke, one.BrokenLogRef) = (file, with.LogRef);
-                    one.Noticed = with.Outcome switch { CheckOutcome.Passed => false, CheckOutcome.Failed => true, _ => null };
+                    result.Checks.Add(await verifier.BaselineAsync(run, profile, scopes, earlier, stop));
                 }
-                await coordinator.SendAsync(new RecordPreflight(result));
+                catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+                {
+                    // LlamaTree's own trouble, not the checks': said as such, so the candidate's checks don't wait for ever.
+                    var why = "LlamaTree couldn't try the checks there: " + ex.Message;
+                    result.Checks.Add(new PreflightCheck { ProfileId = profile.Id, ProfileVersion = profile.Version, Outcome = CheckOutcome.Incomplete, Note = why, Unavailable = why, EnvironmentId = EnvironmentOf(profile) });
+                }
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException) { /* nothing rests on it: the run's own checks still decide */ }
-            finally
+            foreach (var tried in result.Checks) Saw(tried);
+            if (BeforeBaselineKept is { } hold) await hold(result).WaitAsync(stop);
+            // Kept in the run before anything is held against it. A save that fails is tried a few times, then said.
+            for (var again = 0; ; again++)
             {
-                lock (gate) running--;
+                var kept = await coordinator.SendAsync(new RecordPreflight(result));
+                if (kept.Ok) break;
+                if (kept.Code != "not_saved" || again >= 2)
+                {
+                    lock (gate) baselineTrouble = "what they came to couldn't be kept (" + kept.Message.TrimEnd('.') + ")";
+                    break;
+                }
+                await Task.Delay(SaveAgainAfter[again], stop);
             }
-        }, CancellationToken.None);
+        }
+        catch (OperationCanceledException)
+        {
+            lock (gate) baselineTrouble = "trying them was stopped";
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            lock (gate) baselineTrouble = "LlamaTree couldn't try them (" + ex.Message.TrimEnd('.') + ")";
+        }
+        finally
+        {
+            lock (gate) running--;
+        }
     }
 
     private static bool Wanted(EngineeringRun run, string attemptId) =>
@@ -591,9 +668,27 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         try
         {
             if (!Wanted(coordinator.Run, attempt.AttemptId)) return null;   // over between being noted and being carried out
+            // The candidate's checks are held against the same checks on the starting commit, so those come first:
+            // tried while the writers worked, and waited for here until they are in the run, however early the work
+            // came in. What they are held against is read only now, after the wait.
+            await EnsureBaseline(coordinator.Run, attempt.AttemptId).WaitAsync(stop.Token);
+            // What was under way may have been for the plan as it was before: then once more, for the plan as it is.
+            if (!Usable(coordinator.Run)) await EnsureBaseline(coordinator.Run, attempt.AttemptId + "/again").WaitAsync(stop.Token);
+            var now = coordinator.Run;
+            if (!Wanted(now, attempt.AttemptId)) return null;
+            string? trouble;
+            lock (gate) trouble = baselineTrouble;
+            var tried = Usable(now) ? now.Preflight : null;
+            var scopes = Scopes(now);
             var evidence = new List<EngineeringEvidence>();
-            foreach (var profile in run.Checks)
-                evidence.Add(Counted(coordinator.Run, profile, await checks.RunAsync(run.RepoIdentity, run, profile, attempt.InputCommits[0], run.BaseCommit, stop.Token)));
+            foreach (var profile in now.Checks)
+            {
+                var before = tried?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id && p.ProfileVersion == profile.Version)
+                    ?? now.Preflight?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id && p.ProfileVersion == profile.Version && p.Unavailable != null);
+                var e = await verifier.CandidateAsync(now, profile, attempt.InputCommits[0], before, before == null ? trouble ?? "the checks weren't tried there" : null, scopes, stop.Token);
+                e.BaselineId = before == null ? null : now.Preflight?.Id;
+                evidence.Add(e);
+            }
             return new RecordChecks(attempt.AttemptId, evidence);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -604,19 +699,6 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         {
             lock (gate) checking.Remove(attempt.AttemptId);
         }
-    }
-
-    /// <summary>
-    /// A pass that ran fewer tests than the same checks ran on the commit the run started from isn't taken as one:
-    /// deleting or skipping the tests that fail is the cheapest way to make them pass. The person decides.
-    /// </summary>
-    internal static EngineeringEvidence Counted(EngineeringRun run, CheckProfile profile, EngineeringEvidence evidence)
-    {
-        if (evidence.Outcome == CheckOutcome.Passed && evidence.Tests is { } now
-            && run.Preflight?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id && p.ProfileVersion == profile.Version) is { Outcome: CheckOutcome.Passed, Tests: { } before } && now < before)
-            (evidence.Outcome, evidence.Note) = (CheckOutcome.FewerTests,
-                $"The checks ended well, having run {now} test{(now == 1 ? "" : "s")} where {before} ran on the commit the run started from. If tests were meant to go, accept it as it is with the reason; else have it mended.");
-        return evidence;
     }
 
     private static string Why(Candidate c, string what) => c.Status == CombineStatus.Conflict

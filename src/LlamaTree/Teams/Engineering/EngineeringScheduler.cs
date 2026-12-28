@@ -35,6 +35,11 @@ internal sealed record Interrupt(string AttemptId, string Reason) : EngineeringC
 internal sealed record Release(string TaskId) : EngineeringCommand;
 /// <summary>The person lets a failed task be tried again.</summary>
 internal sealed record Retry(string TaskId) : EngineeringCommand;
+/// <summary>
+/// The checks of a run still under way passed by the rules of an earlier LlamaTree, which kept nothing of what each
+/// step did: what that pass rests on isn't known, so they are run again. LlamaTree's own, on opening such a run.
+/// </summary>
+internal sealed record Recheck(string TaskId) : EngineeringCommand;
 /// <summary>The person has the candidate mended: what failed or was found goes to someone who writes, and the result is checked and reviewed again.</summary>
 internal sealed record RequestFix(string? Note = null) : EngineeringCommand;
 /// <summary>The app has made the folder an attempt works in, checked out at exactly <paramref name="StartCommit"/>.</summary>
@@ -121,6 +126,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Interrupt c => Interrupted(run, c),
             Release c => Again(run, c.TaskId, WorkStatus.Interrupted, now),
             Retry c => Again(run, c.TaskId, WorkStatus.Failed, now),
+            Recheck c => Rechecked(run, c.TaskId, now),
             RequestFix c => Mend(run, c.Note),
             OperationDone c => Done(run, c, now),
             Finish c => Finished(run, c, now),
@@ -494,7 +500,14 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         foreach (var e in c.Evidence)
             if (e.CandidateCommit != candidate || e.PlanRevision != run.PlanRevision || run.Checks.FirstOrDefault(p => p.Id == e.ProfileId) is not { } profile || profile.Version != e.ProfileVersion)
                 return No("stale_evidence", "Those results are for another candidate, plan or version of the checks, so they say nothing about this one.");
-        foreach (var e in c.Evidence) e.AttemptId = a.AttemptId;
+        foreach (var e in c.Evidence)
+        {
+            e.AttemptId = a.AttemptId;
+            // A pass was judged against one trying of the checks on the starting commit. If that isn't the one the run
+            // holds now, the judgment is about something else: decided here, where nothing else can change in between.
+            if (e.Outcome == CheckOutcome.Passed && run.Checks.First(p => p.Id == e.ProfileId).Steps.Any(s => s.Tests) && (e.BaselineId == null || e.BaselineId != run.Preflight?.Id))
+                (e.Outcome, e.Note) = (CheckOutcome.Incomplete, "The checks ended well, and what they were to be held against (the same checks on the commit the run started from) isn't what the run holds now. Run them again.");
+        }
         run.Evidence.AddRange(c.Evidence);
         var missing = run.Checks.Where(p => c.Evidence.All(e => e.ProfileId != p.Id)).Select(p => p.Name).ToList();
         var bad = c.Evidence.Where(e => e.Outcome != CheckOutcome.Passed).ToList();
@@ -634,6 +647,21 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
         if (run.TaskOf(taskId) is not { } t) return No("unknown_task", $"There's no task {taskId} in this run.");
         if (t.Status != from) return No("not_" + from, $"\"{t.Title}\" isn't {from}, so there's nothing to give out again.");
+        Set(t, WorkStatus.Ready, now);
+        return new EngineeringResult { TaskId = t.Id };
+    }
+
+    /// <summary>Whether <paramref name="t"/> is the checks of a run, accepted on a pass an earlier LlamaTree gave (see <see cref="Recheck"/>).</summary>
+    public static bool OnEarlierRules(EngineeringRun run, EngineeringTask t) =>
+        t is { Kind: TaskKind.Verification, Status: WorkStatus.Accepted, Exception: null }
+        // By the evidence of its current go; evidence from before goes were noted on it counts for the candidate it names.
+        && run.Evidence.Any(e => EngineeringBoard.Earlier(run, e) && (e.AttemptId == t.CurrentAttemptId || (e.AttemptId == null && run.Attempt(t.CurrentAttemptId)?.InputCommits.Contains(e.CandidateCommit) == true)))
+        && !run.Evidence.Any(e => e.AttemptId == t.CurrentAttemptId && e.Outcome == CheckOutcome.Passed && e.Steps != null);
+
+    private static EngineeringResult Rechecked(EngineeringRun run, string taskId, DateTime now)
+    {
+        if (run.Phase != RunPhase.Active || RunStatus.Over(Status(run))) return No("over", "This run is over: its result stands as it was given.");
+        if (run.TaskOf(taskId) is not { } t || !OnEarlierRules(run, t)) return No("not_earlier", "Those checks didn't pass by the rules of an earlier LlamaTree, so they stand.");
         Set(t, WorkStatus.Ready, now);
         return new EngineeringResult { TaskId = t.Id };
     }

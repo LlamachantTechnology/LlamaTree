@@ -13,7 +13,7 @@ namespace LlamaTree.Tests;
 public class EngineeringDispatchTests
 {
     /// <summary>The workers' sessions: nothing runs, the test does what an agent would.</summary>
-    private sealed class Sessions : IWorkerSessions
+    internal sealed class Sessions : IWorkerSessions
     {
         public EngineeringCoordinator Coordinator = null!;
         public readonly ConcurrentQueue<(string Id, string Name, string Command, string Brief, string Directory, SessionWork Work, bool BoundFirst)> Started = new();
@@ -43,7 +43,7 @@ public class EngineeringDispatchTests
         public void Prompt(string session, string text) => Prompted.Enqueue((session, text));
     }
 
-    private sealed class Fixture : IAsyncDisposable
+    internal sealed class Fixture : IAsyncDisposable
     {
         public readonly TempRepo Repo = new();
         public readonly TempFolder Data = new();
@@ -52,29 +52,35 @@ public class EngineeringDispatchTests
         public readonly EngineeringDispatch Dispatch;
         public readonly string Base;
 
-        public Fixture(IWorkspaces? workspaces = null, EngineeringLimits? limits = null, bool choose = false)
+        public readonly EngineeringStore Store;
+
+        /// <param name="files">More files for the starting commit.</param>
+        /// <param name="checks">The run's checks, in place of the rule that a + b is 10 or less.</param>
+        /// <param name="save">How the run is saved, in place of the store's own way: for a save that fails.</param>
+        public Fixture(IWorkspaces? workspaces = null, EngineeringLimits? limits = null, bool choose = false, (string, string)[]? files = null, CheckProfile? checks = null,
+            Func<EngineeringStore, EngineeringRun, Task>? save = null, bool attach = true)
         {
-            Repo.Commit(("a.txt", "4\n"), ("b.txt", "4\n"), ("lib.py", "def total(a, b):\n    return a + b\n"),
+            Repo.Commit([("a.txt", "4\n"), ("b.txt", "4\n"), ("lib.py", "def total(a, b):\n    return a + b\n"),
                 ("rule.cmd", "@echo off\r\nset /p A=<a.txt\r\nset /p B=<b.txt\r\nset /a S=A+B\r\necho sum %S%\r\nif %S% GTR 10 exit /b 1\r\n"),
-                ("rule.sh", "S=$(( $(cat a.txt) + $(cat b.txt) ))\necho \"sum $S\"\n[ \"$S\" -le 10 ] || exit 1\n"));
+                ("rule.sh", "S=$(( $(cat a.txt) + $(cat b.txt) ))\necho \"sum $S\"\n[ \"$S\" -le 10 ] || exit 1\n"), .. files ?? []]);
             Base = Repo.Git("rev-parse", "HEAD").Trim();
-            var store = new EngineeringStore(Data.Path);
+            var store = Store = new EngineeringStore(Data.Path);
             var run = new EngineeringRun
             {
                 RunId = "run1", LeadSessionId = "lead", RepoIdentity = Repo.Root, BaseCommit = Base, Goal = "Raise a and b, keeping a + b at 10 or less.",
                 AutoAssign = !choose,
                 Limits = limits ?? new EngineeringLimits { FixRounds = 0 },   // nothing is sent back to be mended unless a test is about that
                 Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 2 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
-                Checks = [new CheckProfile
+                Checks = [checks ?? new CheckProfile
                 {
                     Id = "rule", Name = "Rule",
                     Steps = [OperatingSystem.IsWindows() ? new CheckStep { Executable = "cmd", Arguments = ["/d", "/c", ".\\rule.cmd"] } : new CheckStep { Executable = "sh", Arguments = ["rule.sh"] }],
                 }],
             };
-            Coordinator = new EngineeringCoordinator(run, new EngineeringScheduler(), save: store.SaveAsync);
+            Coordinator = new EngineeringCoordinator(run, new EngineeringScheduler(), save: save == null ? store.SaveAsync : r => save(store, r));
             Sessions.Coordinator = Coordinator;
             Dispatch = new EngineeringDispatch(Coordinator, Sessions, workspaces ?? new GitWorkspaces(), new TeamSnapshots(), new CheckRunner(store));
-            Dispatch.Attach();
+            if (attach) Dispatch.Attach();
         }
 
         public EngineeringRun Run => Coordinator.Run;
@@ -238,24 +244,6 @@ public class EngineeringDispatchTests
         // All of it in copies: the lead's folder and branch are as they were, and the work goes on meanwhile.
         Assert.Equal((f.Base, ""), (f.Repo.Git("rev-parse", "HEAD").Trim(), f.Repo.Git("status", "--porcelain").Trim()));
         await f.UntilAsync(() => f.Sessions.Started.Count == 2, "both writers' sessions");
-    }
-
-    [Fact]
-    public void A_pass_that_ran_fewer_tests_than_the_starting_commit_did_is_the_persons_to_settle()
-    {
-        var profile = new CheckProfile { Id = "tests", Name = "Tests", Version = 2 };
-        var run = new EngineeringRun { Checks = [profile], Preflight = new EngineeringPreflight { Checks = [new PreflightCheck { ProfileId = "tests", ProfileVersion = 2, Outcome = CheckOutcome.Passed, Tests = 30 }] } };
-        EngineeringEvidence Ran(int? tests, string outcome = CheckOutcome.Passed) => EngineeringDispatch.Counted(run, profile, new EngineeringEvidence { Outcome = outcome, Tests = tests, Note = "Passed." });
-
-        Assert.Equal(CheckOutcome.Passed, Ran(30).Outcome);
-        Assert.Equal(CheckOutcome.Passed, Ran(34).Outcome);
-        var fewer = Ran(29);
-        Assert.Equal(CheckOutcome.FewerTests, fewer.Outcome);
-        Assert.Contains("29 tests where 30 ran", fewer.Note);
-        Assert.Equal(CheckOutcome.Passed, Ran(null).Outcome);                         // nothing counted: nothing to compare
-        Assert.Equal(CheckOutcome.Failed, Ran(3, CheckOutcome.Failed).Outcome);       // a failure stays what it is
-        run.Preflight = null;
-        Assert.Equal(CheckOutcome.Passed, Ran(1).Outcome);                            // and with nothing known of the start, nothing is said
     }
 
     [Fact]

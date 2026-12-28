@@ -683,6 +683,17 @@ public class EngineeringSchedulerTests
         Assert.True(a.Overdue);
     }
 
+    /// <summary>A run whose candidate was reviewed clean and whose checks came to <paramref name="outcome"/>, with rounds of mending to spare.</summary>
+    internal static EngineeringRun Checked(string outcome)
+    {
+        var (s, run, _, _) = AtCandidate(fixes: 2);
+        Review(s, run, "clean");
+        // Looked at before anything is sent back: what the scheduler would do unasked.
+        run.Limits.FixRounds = 0;
+        Checks(s, run, outcome, "As the checks left it.");
+        return run;
+    }
+
     private static void Checks(EngineeringScheduler s, EngineeringRun run, string outcome, string? note = null) =>
         Ok(s.Apply(run, new RecordChecks(Now(run, Kind(run, TaskKind.Verification)).AttemptId, [Evidence(run, Now(run, Kind(run, TaskKind.Verification)), outcome, note)]), T0));
 

@@ -6019,8 +6019,51 @@ function showStartRunDialog(s) {
   const checks = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'dotnet test' });
   const minutes = h('input', { type: 'number', min: '1', max: '120', value: '10', style: 'width:80px' });
   const choose = h('input', { type: 'checkbox' });
+  const shared = h('input', { type: 'text', spellcheck: 'false', maxlength: '300', placeholder: 'for example: test database, port 5432' });
   const error = h('div', { class: 'form-error', hidden: true });
   const go = h('button', { class: 'btn primary' }, 'Start run');
+  // Each check as the person set it, by its command: whether it is a command or there to run tests, and how those are known.
+  const set = new Map();
+  const rows = h('div', { class: 'run-check-rows' });
+  const lines = () => checks.value.split('\n').map((l) => l.trim()).filter(Boolean);
+  const sent = () => lines().map((line) => ({ line, ...(set.get(line) ?? { kind: '', counted: '', value: '', min: 1 }) }));
+  let asked = 0;
+  const describe = async () => {
+    const mine = ++asked;
+    if (lines().length === 0) { fill(rows); return; }
+    let found;
+    try { found = await request('engineering.checks', { checkSteps: sent() }); } catch { return; }
+    if (mine !== asked) return;
+    fill(rows, found.map((c) => {
+      const mineIs = set.get(c.line) ?? { kind: '', counted: '', value: '', min: 1 };
+      const change = (patch) => { set.set(c.line, { ...mineIs, ...patch }); describe(); };
+      const choice = mineIs.kind || (c.tests ? 'tests' : c.looksLikeTests && c.error ? '' : 'command');
+      const kind = h('select', { title: 'What this check is', onchange: (e) => change({ kind: e.target.value }) },
+        choice === '' && h('option', { value: '', selected: true }, 'Choose…'),
+        h('option', { value: 'command', selected: choice === 'command' }, 'Command'),
+        h('option', { value: 'tests', selected: choice === 'tests' }, 'Required tests'));
+      const how = choice === 'tests' && h('select', { title: 'How LlamaTree knows which tests ran', onchange: (e) => change({ kind: 'tests', counted: e.target.value, value: '' }) },
+        c.reads && h('option', { value: '', selected: !mineIs.counted }, 'As this runner prints it (a number)'),
+        !c.reads && !mineIs.counted && h('option', { value: '', selected: true }, 'Choose how they are known…'),
+        h('option', { value: 'trx', selected: mineIs.counted === 'trx' }, 'A TRX report it writes (names)'),
+        h('option', { value: 'junit', selected: mineIs.counted === 'junit' }, 'A JUnit XML report it writes (names)'),
+        h('option', { value: 'names', selected: mineIs.counted === 'names' }, 'Names it prints (a pattern)'),
+        h('option', { value: 'count', selected: mineIs.counted === 'count' }, 'A number it prints (a pattern)'));
+      const value = choice === 'tests' && mineIs.counted && h('input', {
+        type: 'text', spellcheck: 'false', maxlength: '300', value: mineIs.value,
+        placeholder: mineIs.counted === 'trx' ? 'TestResults/*.trx' : mineIs.counted === 'junit' ? 'reports/junit.xml' : mineIs.counted === 'names' ? '^ok \\d+ - (.+)$' : '(\\d+) passed',
+        title: mineIs.counted === 'trx' || mineIs.counted === 'junit' ? 'Where the command writes its report, from the top of the repository. * stands for part of a file’s name.' : 'A pattern for what the command prints. The part in brackets is ' + (mineIs.counted === 'names' ? 'a test’s name: each match is one test.' : 'how many tests ran.'),
+        onchange: (e) => change({ value: e.target.value.trim() }),
+      });
+      const least = choice === 'tests' && h('input', { type: 'number', min: '1', max: '1000000', value: String(mineIs.min || 1), style: 'width:70px', title: 'The fewest tests it must be seen to run', onchange: (e) => change({ min: Math.max(1, Number(e.target.value) || 1) }) });
+      return h('div', { class: 'run-check-row' + (c.error ? ' warn' : '') },
+        h('code', {}, c.line),
+        h('div', { class: 'inline' }, kind, how, value, least && h('span', { class: 'help' }, 'at least'), least),
+        h('div', { class: c.error ? 'form-error' : 'help' }, c.error ?? c.text));
+    }));
+  };
+  let later = 0;
+  checks.addEventListener('input', () => { clearTimeout(later); later = setTimeout(describe, 300); });
   const agents = (installed) => {
     const have = state.agents.filter((a) => !installed || installed.includes(a.id));
     fill(writer, have.map((a) => h('option', { value: a.id, selected: a.id === own?.id }, a.name)));
@@ -6036,7 +6079,7 @@ function showStartRunDialog(s) {
     try {
       const done = await request('engineering.start', {
         id: s.id, goal: goal.value, writer: writer.value, writers: Number(writers.value), reviewer: reviewer.value, reviewer2: reviewer.value ? reviewer2.value : '',
-        checks: checks.value, checkMinutes: Number(minutes.value) || 10, workersChoose: choose.checked,
+        checks: checks.value, checkSteps: sent(), shared: shared.value, checkMinutes: Number(minutes.value) || 10, workersChoose: choose.checked,
       });
       closeModal();
       expand(s.id);
@@ -6049,8 +6092,10 @@ function showStartRunDialog(s) {
     field('Who writes', h('div', { class: 'inline' }, writer, writers)),
     field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on.'),
     field('Who reviews as well', reviewer2, 'Optional: a second review of the same result, made without seeing the first. The two reviewers can’t message each other until both are in.'),
-    field('Checks', checks, 'A command a line, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass.'),
+    field('Checks', checks, 'A command a line, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass. Below, say for each whether it is there to run tests: one that is must be seen to run them, all those it ran before.'),
+    rows,
     field('Minutes each check may take', minutes),
+    field('What the checks can’t share', shared, 'Optional. If two goes at these checks at once would get in each other’s way (one database, one port), name each such thing, with commas between. A go waits its turn for each, whichever run it is for. Leave empty and goes may overlap.'),
     h('label', { class: 'help run-left', title: 'A writer that has handed a task in keeps its session. With this ticked, it is told when another task is ready and takes it itself; one nobody takes in ten minutes is given out as usual.' }, choose, ' Writers take their next task themselves'),
     h('div', { class: 'help' }, 'Limits: up to 12 tasks, 45 minutes a task (time waiting for you not counted), two tries at mending a result that fails, and three changes of plan. All the runs of this profile together use up to ' + (state.runLimits?.sessions ?? 4) + ' sessions at once.'),
     error,
@@ -6143,21 +6188,27 @@ function showRunDialog(s) {
         h('div', { class: 'run-section' }, 'What the checks came to'),
         ...run.evidence.map((e) => h('div', { class: 'run-task' },
           h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, 'Result'), h('span', { class: 'run-title' }, e.note || e.outcome),
-            badge(e.outcome === 'passed' ? 'Passed' : e.outcome === 'failed' ? 'Failed' : 'Not a pass', e.outcome === 'passed' ? 'success' : 'danger')),
-          h('div', { class: 'inline run-actions' }, h('span', { class: 'help' }, `on ${e.candidate.slice(0, 10)} · `, liveTime(e.at)),
-            e.output && h('button', { class: 'btn', onclick: () => showOutput(e, false) }, 'Show what they printed')))),
+            badge(e.earlier ? 'Passed, by earlier rules' : e.outcome === 'passed' ? 'Passed' : e.outcome === 'failed' ? 'Failed' : 'Not a pass', e.earlier ? 'warning' : e.outcome === 'passed' ? 'success' : 'danger')),
+          e.earlier && h('div', { class: 'help' }, 'An earlier LlamaTree gave this pass and kept nothing of what each check did, so whether tests were seen to run, held against the starting commit, and seen to read the copy isn’t known.'),
+          (e.reasons ?? []).filter((r) => r !== e.note).map((r) => h('div', { class: 'help' }, r)),
+          h('div', { class: 'inline run-actions' }, h('span', { class: 'help' }, `${e.for === 'landing' ? 'for your branch, ' : ''}on ${e.candidate.slice(0, 10)} · `, liveTime(e.at)),
+            e.output && h('button', { class: 'btn', onclick: () => showOutput(e, false) }, 'Show what they printed'),
+            e.brokeOutput && h('button', { class: 'btn', title: 'The same checks with ' + e.broke + ' broken on purpose in a copy, to see which of them notice', onclick: () => showOutput({ checks: e.checks, note: 'With ' + e.broke + ' broken on purpose', outcome: '', output: e.brokeOutput }, false) }, 'With a file broken')))),
       ],
       run.take && h('div', { class: 'run-result' + (run.take.accepted.length ? ' accepted' : '') },
         run.take.accepted.length ? ['Not verified: accepted as it is. ', ...run.take.accepted.map((a) => h('div', { class: 'help' }, a))] : 'Verified. ',
         'The result is commit ', h('code', {}, run.candidate.slice(0, 12)), ', kept in this repository and on no branch of yours. To take it, on the branch the run started from: ',
         h('code', {}, run.take.command),
         h('div', { class: 'help' }, 'If Git refuses, the branch has moved since the run began, and what a merge would make was never checked.',
-          run.take.tree && [' Afterwards ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' prints ', h('code', {}, run.take.tree), ', the files the checks ran on.']),
+          run.take.tree && [' Afterwards ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' prints ', h('code', {}, run.take.tree), ', the files the checks ran on.'],
+          ' And ', h('code', {}, 'git rev-parse HEAD'), ' must print the result’s commit: Git also reports success when your branch is already ahead of it, and then nothing was taken.'),
         run.take.landing && h('div', { class: 'run-landing' },
-          h('div', {}, badge(run.take.landing.outcome === 'passed' || run.take.landing.outcome === 'asItIs' ? 'Checked for your branch' : run.take.landing.outcome === 'taken' ? 'Already there' : 'Not offered',
+          h('div', {}, badge(run.take.landing.outcome === 'passed' ? 'Checked for your branch, not reviewed' : run.take.landing.outcome === 'asItIs' ? 'Checked for your branch' : run.take.landing.outcome === 'taken' ? 'Already there' : 'Not offered',
             run.take.landing.outcome === 'passed' || run.take.landing.outcome === 'asItIs' ? 'success' : run.take.landing.outcome === 'taken' ? 'info' : 'danger'),
             ' ', run.take.landing.note, ' ', h('span', { class: 'help' }, liveTime(run.take.landing.at))),
-          run.take.landing.outcome === 'passed' && h('div', {}, 'To take that: ', h('code', {}, run.take.landing.command))),
+          (run.take.landing.compared ?? []).map((c) => h('div', { class: 'help' }, c)),
+          run.take.landing.outcome === 'passed' && h('div', {}, 'To take that: ', h('code', {}, run.take.landing.command),
+            h('div', { class: 'help' }, 'Then ', h('code', {}, 'git rev-parse HEAD'), ' must print that commit: Git also reports success when your branch is already ahead of it, and then nothing was taken.'))),
         h('div', { class: 'inline run-actions' },
           h('button', { class: 'btn', disabled: !!run.landing, title: 'Looks at your branch as it is now. If it has moved since the run began, the result is combined with it in Git’s own store, the run’s checks are run on exactly that, and you are offered it only if they pass. Nothing in your folder is touched.',
             onclick: () => request('engineering.land', { run: run.runId }).catch((e) => toast(e.message, true)) }, run.landing ? 'Checking it against your branch…' : 'Check it against my branch as it is now'))),

@@ -54,7 +54,13 @@ internal static class EngineeringBoard
     {
         foreach (var p in run.Preflight?.Checks ?? [])
         {
-            var name = run.Checks.FirstOrDefault(c => c.Id == p.ProfileId)?.Name ?? p.ProfileId;
+            var profile = run.Checks.FirstOrDefault(c => c.Id == p.ProfileId);
+            var name = profile?.Name ?? p.ProfileId;
+            if (p.Unavailable != null)
+            {
+                yield return (name, $"{p.Unavailable.TrimEnd('.')}. Until they have been, the result's own checks have nothing to be held against, and can't end as a pass: have them run again.", "danger", p.LogRef);
+                continue;
+            }
             if (p.Outcome != CheckOutcome.Passed)
             {
                 yield return (name, (p.Outcome == CheckOutcome.Failed ? "The checks already fail on the commit the run started from, before any of its work: " : "The checks couldn't be run on the commit the run started from: ")
@@ -65,12 +71,25 @@ internal static class EngineeringBoard
             if (p.Broke != null && p.Noticed == false)
                 yield return (name, $"With {p.Broke} broken on purpose in a copy, the checks still passed. Either they don't cover that file, or they don't read the copy LlamaTree gives them and test some other folder. A pass from them says less than it seems to.", "danger", p.BrokenLogRef);
             else if (p.Broke != null && p.Noticed == true)
-                yield return (name, $"With {p.Broke} broken on purpose in a copy, the checks failed, as they should: they read what they're given.", "success", p.BrokenLogRef);
+            {
+                // Each step for itself: a build that notices says nothing about the tests run after it.
+                var deaf = profile == null || p.NoticedSteps == null ? [] : profile.Steps.Where((s, i) => s.Tests && i < p.NoticedSteps.Count && p.NoticedSteps[i] == false).Select(Line).ToList();
+                if (deaf.Count > 0)
+                    yield return (name, $"With {p.Broke} broken on purpose in a copy, the checks as a whole failed, and \"{string.Join("\", \"", deaf)}\" itself went on passing (it was run all the same). Either it doesn't cover that file, or it tests some other folder than the copy it's given. The same is tried on the result itself, and a pass from that step isn't taken as one unless it notices there.", "danger", p.BrokenLogRef);
+                else
+                    yield return (name, $"With {p.Broke} broken on purpose in a copy, the checks failed, as they should: they read what they're given.", "success", p.BrokenLogRef);
+            }
         }
     }
 
     /// <summary>The one command that takes a result: it moves the branch to the candidate itself or does nothing, and never makes a combination nobody checked.</summary>
     public static string Take(string commit) => "git merge --ff-only " + commit;
+
+    /// <summary>
+    /// How to see that taking a result did take it: Git also says all is well when the branch is already ahead of the
+    /// commit, having moved nothing.
+    /// </summary>
+    public static string Taken(string commit) => $"Then `git rev-parse HEAD` must print `{commit}`. Git also reports success when your branch is already ahead of that commit, and then nothing was taken.";
 
     public static string Place(EngineeringRun run) => EngineeringScheduler.Status(run) switch
     {
@@ -123,17 +142,23 @@ internal static class EngineeringBoard
             ["evidence"] = new JsonArray([.. run.Evidence.Select(e => (JsonNode)new JsonObject
             {
                 ["checks"] = run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, ["outcome"] = e.Outcome, ["note"] = e.Note, ["tests"] = e.Tests,
-                ["candidate"] = e.CandidateCommit, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"),
+                ["candidate"] = e.CandidateCommit, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"), ["tree"] = e.TreeId, ["earlier"] = Earlier(run, e),
+                ["for"] = e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? "landing" : "result",
+                ["reasons"] = new JsonArray([.. (e.Reasons ?? []).Select(r => (JsonNode)Clip(r, 600))]),
+                ["missing"] = new JsonArray([.. (e.Missing ?? []).Select(m => (JsonNode)m)]),
+                ["countOnly"] = e.CountOnly, ["broke"] = e.Broke, ["brokeOutput"] = e.BrokenLogRef,
             })]),
             ["preflight"] = new JsonArray([.. Preflight(run).Select(p => (JsonNode)new JsonObject { ["text"] = p.Text, ["tone"] = p.Tone, ["checks"] = p.Checks, ["output"] = p.LogRef })]),
             ["candidate"] = run.CandidateTask()?.OutputCommit,
             ["take"] = Result(run) is { } result ? new JsonObject
             {
-                ["command"] = Take(result.Commit), ["tree"] = result.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
-                ["landing"] = run.Landings.LastOrDefault() is { } landing ? new JsonObject
+                ["command"] = Take(result.Commit), ["confirm"] = Taken(result.Commit), ["tree"] = result.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
+                ["landing"] = run.Landings.LastOrDefault(l => l.Result == result.Commit) is { } landing ? new JsonObject
                 {
                     ["outcome"] = landing.Outcome, ["note"] = landing.Note, ["tip"] = landing.Tip, ["branch"] = landing.Branch, ["tree"] = landing.Tree,
-                    ["command"] = landing.Takeable ? Take(landing.Commit!) : null, ["at"] = landing.At.ToString("o"),
+                    ["command"] = landing.Takeable ? Take(landing.Commit!) : null, ["confirm"] = landing.Takeable ? Taken(landing.Commit!) : null, ["at"] = landing.At.ToString("o"),
+                    ["reviewed"] = landing.Reviewed, ["result"] = landing.Result, ["resultTree"] = landing.ResultTree, ["tipTree"] = landing.TipTree, ["movedAgain"] = landing.MovedAgain,
+                    ["compared"] = new JsonArray([.. landing.Compared.Select(c => (JsonNode)Clip(c, 600))]), ["missing"] = new JsonArray([.. landing.Missing.Select(m => (JsonNode)m)]),
                 } : null,
             } : null,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
@@ -214,19 +239,21 @@ internal static class EngineeringBoard
         var needs = NeedsPerson(run);
         var details = new StringBuilder("**The goal**\n\n" + Clip(run.Goal, 3000));
         details.Append("\n\n**Who takes part**\n\n" + string.Join("\n", run.Roles.Select(r => $"- {r.Title} ({r.Command}){(r.Max > 1 ? $", up to {r.Max} at once" : "")}: {(r.Reviews ? "reviews, changes no files" : "writes, in a worktree of its own")}")));
-        details.Append("\n\n**The checks LlamaTree runs**\n\n" + (run.Checks.Sum(c => c.Steps.Count) == 0 ? "None." : string.Join("\n", run.Checks.SelectMany(c => c.Steps).Select(s => $"- `{Line(s)}`"))));
+        details.Append("\n\n**The checks LlamaTree runs**\n\n" + (run.Checks.Sum(c => c.Steps.Count) == 0 ? "None." : string.Join("\n", run.Checks.SelectMany(c => c.Steps).Select(s => $"- `{Line(s)}`: {Judged(s)}")))
+            + (run.Checks.SelectMany(c => c.Resources).ToList() is { Count: > 0 } shared ? $"\n\nA go at them waits its turn for: {string.Join(", ", shared)}." : ""));
         if (run.Preflight != null)
             details.Append("\n\n**The checks, tried before the work came in**\n\n" + string.Join("\n", Preflight(run).Select(p => $"- {(p.Tone == "danger" ? "**Look at this.** " : "")}{Clip(p.Text, 600)}")));
         foreach (var q in run.Questions.Where(q => q.Status == EngineeringQuestion.Open))
             details.Append($"\n\n**Asked of you** ({run.TaskOf(run.Attempt(q.AttemptId)?.TaskId)?.Title})\n\n{Clip(q.Text, 2000)}");
         if (Result(run) is { } result)
             details.Append($"\n\n**The result**\n\n"
-                + (result.Accepted.Count == 0 ? "Verified." : "Not verified: accepted as it is.\n\n" + string.Join("\n", result.Accepted.Select(a => "- " + Clip(a, 400))) + "\n\n")
+                + (result.Accepted.Count == 0 ? "Verified." + (run.Tasks.Any(t => EngineeringScheduler.OnEarlierRules(run, t)) ? " " + EarlierNote : "") : "Not verified: accepted as it is.\n\n" + string.Join("\n", result.Accepted.Select(a => "- " + Clip(a, 400))) + "\n\n")
                 + $" Commit `{result.Commit}`, kept in this repository and on no branch of yours. To take it, on the branch the run started from: `{Take(result.Commit)}`."
-                + " If Git refuses, the branch has moved since the run began, and what a merge would make was never checked."
+                + " " + Taken(result.Commit) + " If Git refuses, the branch has moved since the run began, and what a merge would make was never checked."
                 + (result.Tree != null ? $" Afterwards `git rev-parse HEAD^{{tree}}` prints `{result.Tree}`, the files the checks ran on." : "")
-                + (run.Landings.LastOrDefault() is { } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
-                    + (landing is { Takeable: true, Outcome: LandingOutcome.Passed } ? $" To take that: `{Take(landing.Commit!)}`." : "") : ""));
+                + (run.Landings.LastOrDefault(l => l.Result == result.Commit) is { } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
+                    + (landing.Compared.Count > 0 ? "\n\n" + string.Join("\n", landing.Compared.Select(c => "- " + Clip(c, 400))) : "")
+                    + (landing is { Takeable: true, Outcome: LandingOutcome.Passed } ? $"\n\nTo take that: `{Take(landing.Commit!)}`. {Taken(landing.Commit!)}" : "") : ""));
 
         var first = new JsonObject
         {
@@ -270,6 +297,7 @@ internal static class EngineeringBoard
                 ["key"] = "Result",
                 ["title"] = Clip(run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, 150),
                 ["subtitle"] = Clip($"{e.Note ?? e.Outcome} · on {e.CandidateCommit[..Math.Min(10, e.CandidateCommit.Length)]}", 300),
+                ["details"] = e.Reasons is { Count: > 0 } ? Clip($"Tree `{e.TreeId}`\n\n" + string.Join("\n", e.Reasons.Select(r => "- " + r)), PanelSpec.MaxDetails) : null,
                 ["time"] = e.At.ToString("o"),
                 ["badges"] = new JsonArray(new JsonObject { ["text"] = e.Outcome == CheckOutcome.Passed ? "Passed" : e.Outcome == CheckOutcome.Failed ? "Failed" : "Not a pass", ["tone"] = e.Outcome == CheckOutcome.Passed ? "success" : "danger" }),
             });
@@ -317,6 +345,123 @@ internal static class EngineeringBoard
     }
 
     /// <summary>
+    /// Whether a pass was given by an earlier LlamaTree, which kept nothing of what each step did: it stands as it was
+    /// given, and what it rests on (tests seen to run, held against the starting commit, the copy seen to be read) isn't known.
+    /// </summary>
+    public static bool Earlier(EngineeringRun run, EngineeringEvidence e) =>
+        e is { Outcome: CheckOutcome.Passed, Steps: null } && run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Steps.Any(s => s.Tests) == true;
+
+    public const string EarlierNote = "Passed by the rules of an earlier LlamaTree: what each step did wasn't kept, so whether tests were seen to run, held against the starting commit, and seen to read the copy isn't known.";
+
+    /// <summary>How a step is judged, in a sentence for the person: shown before they start a run, and in its record.</summary>
+    public static string Judged(CheckStep s) => !s.Tests
+        ? "Command: passes when it ends well (exit code 0). It isn't taken to have run any tests."
+        : $"Required tests: must end well and be seen to run at least {Math.Max(1, s.MinTests)} test{(Math.Max(1, s.MinTests) == 1 ? "" : "s")}, "
+            + (s.Report != null ? $"each known by name from the {(s.Report == TestReports.Trx ? "TRX" : "JUnit")} report it writes at {s.ReportPath} (it must write it in that go)"
+                : s.NamePattern != null ? "each known by name from what it prints"
+                : s.CountPattern != null ? "counted from what it prints: how many, not which, so a test swapped for another isn't noticed"
+                : "and LlamaTree has no way to read that from it, so it can't pass")
+            + ". It must also run every test the same command ran on the commit the run starts from, and be seen to test the copy it is given.";
+
+    /// <summary>How a check's tests are to be known, as the window names it.</summary>
+    public const string ByCount = "count", ByNames = "names";
+
+    /// <summary>
+    /// One check as the person set it: its command, whether it is a plain command or there to run tests
+    /// (<paramref name="kind"/> "command" or "tests"; empty: as LlamaTree takes the command), and for tests how they
+    /// are known (<paramref name="counted"/>: empty for a runner LlamaTree reads itself, <see cref="ByCount"/> or
+    /// <see cref="ByNames"/> with a pattern in <paramref name="value"/>, or a report's kind with where it is written).
+    /// Throws <see cref="ArgumentException"/> in words for the person.
+    /// </summary>
+    public static CheckStep Typed(string line, int timeoutSeconds, string kind, string counted, string value, int min)
+    {
+        var step = Step(line, timeoutSeconds);
+        var shown = line.Trim();
+        if (kind == "command")
+        {
+            (step.Tests, step.CountPattern) = (false, null);
+            return step;
+        }
+        if (kind != "tests")
+        {
+            // Left to LlamaTree: a runner it reads is there to run tests; anything else is a command, unless it looks like a way of running tests.
+            if (!step.Tests && step.LooksLikeTests())
+                throw new ArgumentException($"Say what \"{shown}\" is: it looks like it runs tests, and LlamaTree can't read from it how many ran. Choose Required tests and say how they are counted, or Command if ending well is all that's asked of it.");
+            return step;
+        }
+        static string Pattern(string value, string shown)
+        {
+            if (value.Length == 0) throw new ArgumentException($"Give the pattern for \"{shown}\".");
+            if (value.Length > 300) throw new ArgumentException("A pattern can be up to 300 characters.");
+            try
+            {
+                if (new System.Text.RegularExpressions.Regex(value, System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)).GetGroupNumbers().Length < 2)
+                    throw new ArgumentException($"The pattern for \"{shown}\" needs a part in brackets: the number, or the test's name.");
+            }
+            catch (ArgumentException ex) when (ex is not null && ex.GetType() != typeof(ArgumentException))
+            {
+                throw new ArgumentException($"The pattern for \"{shown}\" isn't one LlamaTree can use: {ex.Message}");
+            }
+            return value;
+        }
+        (step.Tests, step.MinTests) = (true, Math.Clamp(min, 1, 1_000_000));
+        switch (counted)
+        {
+            case ByCount: step.CountPattern = Pattern(value, shown); break;
+            case ByNames: (step.NamePattern, step.CountPattern) = (Pattern(value, shown), null); break;
+            case TestReports.Trx or TestReports.JUnit:
+                if (TestReports.PathProblem(value) is { } bad) throw new ArgumentException($"\"{shown}\": {bad}");
+                (step.Report, step.ReportPath, step.CountPattern) = (counted, value.Replace('\\', '/'), null);
+                break;
+            default:
+                if (step.CountPattern == null)
+                    throw new ArgumentException($"\"{shown}\" is to run tests, and LlamaTree can't read from it how many ran. Say how they are known: a report file it writes (TRX or JUnit), or a pattern for what it prints.");
+                break;
+        }
+        return step;
+    }
+
+    /// <summary>The checks as the window sent them: each with what the person set for it (<c>checkSteps</c>), or else a command a line (<c>checks</c>).</summary>
+    private static IEnumerable<(string Line, string Kind, string Counted, string Value, int Min)> Sent(JsonElement msg)
+    {
+        static string Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
+        if (msg.ValueKind == JsonValueKind.Object && msg.TryGetProperty("checkSteps", out var steps) && steps.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var s in steps.EnumerateArray().Take(MaxChecks + 1))
+                if (Text(s, "line") is { Length: > 0 } line)
+                    yield return (line, Text(s, "kind"), Text(s, "counted"), Text(s, "value"), s.TryGetProperty("min", out var m) && m.ValueKind == JsonValueKind.Number && m.TryGetInt32(out var n) ? n : 1);
+            yield break;
+        }
+        foreach (var line in Text(msg, "checks").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0)) yield return (line, "", "", "", 1);
+    }
+
+    /// <summary>
+    /// How each check the window is showing would be taken, before the person starts the run: whether it is a command
+    /// or there to run tests, how it would be judged, whether they must say which it is, and what is wrong with it.
+    /// </summary>
+    public static JsonArray Describe(JsonElement msg)
+    {
+        var found = new JsonArray();
+        foreach (var (line, kind, counted, value, min) in Sent(msg).Take(MaxChecks))
+        {
+            var one = new JsonObject { ["line"] = line };
+            try
+            {
+                var plain = Step(line, 60);
+                (one["reads"], one["looksLikeTests"]) = (plain.Tests, plain.LooksLikeTests());
+                var step = Typed(line, 60, kind, counted, value, min);
+                (one["tests"], one["text"]) = (step.Tests, Judged(step));
+            }
+            catch (ArgumentException ex)
+            {
+                one["error"] = ex.Message;
+            }
+            found.Add(one);
+        }
+        return found;
+    }
+
+    /// <summary>
     /// What the window sent for a new run, as the run's start: the goal, one role that writes (one to three sessions of
     /// one agent) and optionally one that reviews, and the checks, a command a line. <paramref name="installed"/>: the ids
     /// of the agents that can be started here. Throws <see cref="ArgumentException"/> in words for the person.
@@ -348,12 +493,15 @@ internal static class EngineeringBoard
         }
 
         var timeout = Number(msg, "checkMinutes", 10, 1, 120) * 60;
-        var steps = Text(msg, "checks").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).Select(l => Step(l, timeout)).ToList();
+        var steps = Sent(msg).Select(s => Typed(s.Line, timeout, s.Kind, s.Counted, s.Value, s.Min)).ToList();
         if (steps.Count == 0) throw new ArgumentException("Give at least one check, such as the command that runs the tests: it's what LlamaTree verifies the result with.");
         if (steps.Count > MaxChecks) throw new ArgumentException($"A run can have up to {MaxChecks} checks.");
         var limits = new EngineeringLimits { MaxActive = Number(msg, "atOnce", 2, 1, 4), TaskMinutes = Number(msg, "taskMinutes", 45, 5, 240) };
         var constraints = Text(msg, "constraints").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).Take(20).Select(l => Clip(l, 500)).ToList();
         var choose = msg.ValueKind == JsonValueKind.Object && msg.TryGetProperty("workersChoose", out var wc) && wc.ValueKind == JsonValueKind.True;
-        return new EngineeringStart(goal, roles, [new CheckProfile { Id = "checks", Name = "Checks", Steps = steps }], limits, constraints, choose);
+        // What the checks use that two goes can't use at once, each by a name of the person's.
+        var shared = Text(msg, "shared").Split([',', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(n => n.Trim()).Where(n => n.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (shared.Count > 8 || shared.Any(n => n.Length > 80)) throw new ArgumentException("Name up to 8 things the checks can't share, each in up to 80 characters.");
+        return new EngineeringStart(goal, roles, [new CheckProfile { Id = "checks", Name = "Checks", Steps = steps, Resources = shared }], limits, constraints, choose);
     }
 }
