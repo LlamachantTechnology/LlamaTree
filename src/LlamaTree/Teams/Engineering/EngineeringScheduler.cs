@@ -241,7 +241,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
         var result = command switch
         {
-            SubmitPlan c => Plan(run, c),
+            SubmitPlan c => Plan(run, c, now),
             ClaimTask c => Claim(run, c, now),
             Acknowledge c => Started(run, c, now),
             AskQuestion c => Ask(run, c, now),
@@ -257,7 +257,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Release c => Again(run, c.TaskId, WorkStatus.Interrupted, now, c.Seen),
             Retry c => Again(run, c.TaskId, WorkStatus.Failed, now, c.Seen),
             Recheck c => Rechecked(run, c.TaskId, now),
-            RequestFix c => Mend(run, c.Note, c.Seen, asked: true),
+            RequestFix c => Mend(run, c.Note, now, c.Seen, asked: true),
             OperationDone c => Done(run, c, now),
             Finish c => Finished(run, c, now),
             Provisioned c => Placed(run, c),
@@ -279,7 +279,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
         // The checks and the reviews have all come to something, and it isn't clean: mended by itself while rounds are left.
         if (command is not (RequestFix or Pause or Cancel) && run.Phase == RunPhase.Active && run.FixRound < run.Limits.FixRounds && Unsettled(run) is { Auto: true })
-            Mend(run, null);
+            Mend(run, null, now);
         Ready(run, now);
         Dispatch(run, now);
         if (command is AnswerQuestion or AcceptException or Release or Retry or RequestFix) run.Interventions++;
@@ -311,7 +311,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
     // ---------------------------------------------------------------- the plan
 
-    private EngineeringResult Plan(EngineeringRun run, SubmitPlan c)
+    private EngineeringResult Plan(EngineeringRun run, SubmitPlan c, DateTime now)
     {
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
         if (c.ExpectedPlanRevision != run.PlanRevision)
@@ -321,7 +321,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             return No("replan_limit", $"The plan has been changed {run.Limits.Replans} time{(run.Limits.Replans == 1 ? "" : "s")}, which is as often as this run allows. Tell the person what you'd change and why.");
         var (tasks, ids, errors) = PlanValidator.Validate(run, c.Plan, newId);
         if (errors.Count > 0) return new EngineeringResult { Ok = false, Code = "invalid_plan", Message = "The plan can't run as it is: " + string.Join(" ", errors), Errors = errors };
-        if (run.PlanRevision > 0) return Replan(run, tasks, ids);
+        if (run.PlanRevision > 0) return Replan(run, tasks, ids, now);
         run.Tasks = tasks;
         run.PlanRevision++;
         run.Phase = RunPhase.Active;
@@ -335,7 +335,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// is stopped first, with its folder kept, and can hand nothing more in. Once any piece differs, the combining, the
     /// checks and the reviews are all done afresh: nothing said about the old candidate counts for the new one.
     /// </summary>
-    private EngineeringResult Replan(EngineeringRun run, List<EngineeringTask> proposed, Dictionary<string, string> ids)
+    private EngineeringResult Replan(EngineeringRun run, List<EngineeringTask> proposed, Dictionary<string, string> ids, DateTime now)
     {
         var before = run.Tasks.Where(t => t.Kind == TaskKind.Implementation).ToDictionary(t => t.Key, StringComparer.OrdinalIgnoreCase);
         var keptAs = new Dictionary<string, string>();   // a proposed task's id -> the id of the task it's the same as
@@ -366,6 +366,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         var gates = changed
             ? proposed.Where(t => t.Kind != TaskKind.Implementation).Select(t => { t.DependsOn = [.. t.DependsOn.Select(d => keptAs.GetValueOrDefault(d, d))]; return t; }).ToList()
             : run.Tasks.Where(t => t.Kind != TaskKind.Implementation).ToList();
+        // The checks and the reviews are made anew: what was accepted of the old ones is kept as what was decided then.
+        if (changed) Supersede(run, run.Tasks.Where(t => t.Kind != TaskKind.Implementation), now, "The plan was changed, so the result it was accepted for is no longer the one being made.");
         run.Tasks = [.. pieces, .. gates];
         for (var i = 0; i < run.Tasks.Count; i++) run.Tasks[i].Order = i;
 
@@ -797,7 +799,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// done afresh on it: nothing said about the old candidate counts for the new one.
     /// </summary>
     /// <param name="seen">For the person's asking (<paramref name="asked"/>): the failed checks or the finding they were looking at, which must still be what is wrong. LlamaTree's own mending, decided on the run as it is in the same step, has none.</param>
-    private EngineeringResult Mend(EngineeringRun run, string? note, DecisionBinding? seen = null, bool asked = false)
+    private EngineeringResult Mend(EngineeringRun run, string? note, DateTime now, DecisionBinding? seen = null, bool asked = false)
     {
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
         // What they were looking at is no task of this run (or of another run altogether): nothing here is what they decided on.
@@ -833,7 +835,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             DependsOn = [basis.Id], AllowedRoleIds = writers, Acceptance = accepted, WriteScopes = scopes, Priority = int.MaxValue, Order = run.Tasks.Count,
         };
         run.Tasks.Add(fix);
-        // What its result is checked and reviewed as: the new candidate, from nothing.
+        // What its result is checked and reviewed as: the new candidate, from nothing. What the person accepted of the
+        // old one is kept as history, and is not carried over: it was given for that candidate, as they were shown it.
+        Supersede(run, run.Tasks.Where(t => t.Kind is TaskKind.Verification or TaskKind.Review), now, "The result it was accepted for was sent back to be mended, and what was mended is checked and reviewed anew.");
         foreach (var t in run.Tasks.Where(t => t.Kind is TaskKind.Verification or TaskKind.Review))
         {
             t.DependsOn = [.. t.DependsOn.Select(d => d == basis.Id ? fix.Id : d)];
@@ -842,6 +846,17 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         }
         return new EngineeringResult { TaskId = fix.Id };
     }
+
+    /// <summary>
+    /// Keeps what the person accepted as it was for <paramref name="tasks"/>, which is about to stop standing, as
+    /// history on the run (<see cref="EngineeringRun.SupersededDecisions"/>): the reason, what exactly it was given
+    /// for, when, and when and why it stopped standing. Nothing reads it back into a task.
+    /// </summary>
+    private static void Supersede(EngineeringRun run, IEnumerable<EngineeringTask> tasks, DateTime now, string why) =>
+        run.SupersededDecisions.AddRange(tasks.Where(t => t.Exception != null).Select(t => new SupersededDecision
+        {
+            TaskId = t.Id, What = t.Title, Reason = t.Exception!, For = t.ExceptionFor, At = t.ExceptionAt, SupersededAt = now, Why = why,
+        }));
 
     private static string Clip(string? s, int max) => s == null ? "" : s.Length <= max ? s : s[..(max - 1)] + "…";
 

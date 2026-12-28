@@ -51,6 +51,12 @@ internal static class EngineeringRecord
                 // What exactly the reason was given for, as the person was shown it. Null where a run was kept before this was noted.
                 ["what"] = t.Title, ["reason"] = t.Exception, ["for"] = t.ExceptionFor?.ToJson(), ["at"] = t.ExceptionAt?.ToString("o"),
             })]),
+            // What the person accepted for a candidate that was then sent back or planned anew: what was decided then,
+            // with what it was given for and when it stopped standing. None of it is what the result above was accepted with.
+            ["acceptedEarlier"] = new JsonArray([.. run.SupersededDecisions.Select(d => (JsonNode)new JsonObject
+            {
+                ["what"] = d.What, ["reason"] = d.Reason, ["for"] = d.For?.ToJson(), ["at"] = d.At?.ToString("o"), ["supersededAt"] = d.SupersededAt.ToString("o"), ["why"] = d.Why,
+            })]),
             ["checks"] = new JsonArray([.. run.Checks.Select(c => (JsonNode)new JsonObject
             {
                 ["id"] = c.Id, ["name"] = c.Name, ["version"] = c.Version,
@@ -167,6 +173,10 @@ internal static class EngineeringRecord
         foreach (var a in record["accepted"]!.AsArray())
             text.Append($"- **Accepted as it is:** {S(a!["what"])}: {S(a["reason"])}"
                 + (a["for"] is { } seen ? $" (accepted for commit `{S(seen["candidate"])}`{(seen["evidence"] != null ? $", the checks' results {S(seen["evidence"])}" : "")}{(seen["reviewAttempt"] != null ? $", the review {S(seen["reviewAttempt"])}" : "")}{(a["at"] != null ? ", at " + S(a["at"]) : "")})" : "") + "\n");
+        foreach (var a in record["acceptedEarlier"]?.AsArray() ?? [])
+            text.Append($"- **Accepted earlier, and no longer stands:** {S(a!["what"])}: {S(a["reason"])}"
+                + (a["for"] is { } seen ? $" (accepted for commit `{S(seen["candidate"])}`{(seen["evidence"] != null ? $", the checks' results {S(seen["evidence"])}" : "")}{(seen["reviewAttempt"] != null ? $", the review {S(seen["reviewAttempt"])}" : "")}{(a["at"] != null ? ", at " + S(a["at"]) : "")})" : "")
+                + $" Since {S(a["supersededAt"])} it is history, and nothing of the result above rests on it: {S(a["why"])}\n");
         text.Append("\n## To check a branch against this record\n\n1. `git rev-parse <branch>^{tree}` prints the branch's tree. It holds what was checked only if that is the tree above, or the tree of a landing below that passed (a landing's tree was checked, and reviewed by nobody as a whole).\n2. Run the commands below in a clean copy of that commit. They are what LlamaTree ran.\n\n## The checks\n\n");
         foreach (var c in record["checks"]!.AsArray())
             foreach (var s in c!["commands"]!.AsArray()) text.Append($"- `{S(s!["command"])}`{(s["mustRunTests"]?.GetValue<bool>() == true ? " (must show that tests ran)" : "")}{(s["judged"] != null ? ": " + S(s["judged"]) : "")}\n");

@@ -165,6 +165,27 @@ internal sealed class EngineeringTask
     public DateTime? ExceptionAt { get; set; }
 }
 
+/// <summary>
+/// Something the person accepted as it was (a failed check, a reviewer's finding) that no longer stands, because the
+/// candidate it was accepted for was sent back to be mended or the plan was changed: kept as what was decided then,
+/// with what it was decided on, and never applied to the candidate that came after.
+/// </summary>
+internal sealed class SupersededDecision
+{
+    /// <summary>The task it was about, by id and by its title as it was.</summary>
+    public string TaskId { get; set; } = "";
+    public string What { get; set; } = "";
+    /// <summary>The person's reason, as they wrote it.</summary>
+    public string Reason { get; set; } = "";
+    /// <summary>What exactly it was given for, as the person was shown it (see <see cref="EngineeringTask.ExceptionFor"/>). Null where that wasn't noted.</summary>
+    public DecisionBinding? For { get; set; }
+    /// <summary>When it was accepted. Null where that wasn't noted.</summary>
+    public DateTime? At { get; set; }
+    /// <summary>When it stopped standing, and why, in words for the person.</summary>
+    public DateTime SupersededAt { get; set; }
+    public string Why { get; set; } = "";
+}
+
 /// <summary>One go at a task by one worker, from one exact starting point.</summary>
 internal sealed class EngineeringAttempt
 {
@@ -716,6 +737,12 @@ internal sealed class EngineeringRun
     public List<EngineeringTask> Tasks { get; set; } = [];
     public List<EngineeringAttempt> Attempts { get; set; } = [];
     public List<EngineeringQuestion> Questions { get; set; } = [];
+    /// <summary>
+    /// What the person accepted as it was for a candidate that has since been sent back or planned anew, oldest first:
+    /// history, shown in the run's record, and never what the result as it is now was accepted with (that is each
+    /// task's own <see cref="EngineeringTask.Exception"/>).
+    /// </summary>
+    public List<SupersededDecision> SupersededDecisions { get; set; } = [];
     public List<EngineeringOperation> Operations { get; set; } = [];
     /// <summary>
     /// The answers already given, each under who asked and the id they gave (<see cref="ReceiptKey"/>): two workers that
