@@ -105,8 +105,11 @@ internal sealed record Provisioned(string AttemptId, string Worktree, string Sta
 /// started with (<paramref name="Command"/>), or null when that couldn't be read. Only a command that carries what
 /// was asked of it to keep it from changing files gives the go its guard; one that doesn't, and one that couldn't be
 /// read, leave the guard missing, with why. Taken whenever it comes, also after the go has handed in.
+/// <paramref name="Stamp"/> says which start of the session that was (<see cref="SessionStart"/>).
+/// With <paramref name="HandIn"/>, it is what was read of the session as it handed its work in: a guard that was
+/// counted stays counted only if the process that hands in was started with it, and one lost then stays lost.
 /// </summary>
-internal sealed record StartedWithout(string AttemptId, string? Command) : EngineeringCommand;
+internal sealed record StartedWithout(string AttemptId, string? Command, string? Stamp = null, bool HandIn = false) : EngineeringCommand;
 /// <summary>An attempt's session can't be started until LlamaTree's window is open: its time stands still meanwhile, and its task says why.</summary>
 internal sealed record Hold(string AttemptId, string Note) : EngineeringCommand;
 /// <summary>What an attempt was held for is over: its time runs again.</summary>
@@ -1275,11 +1278,36 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     {
         if (run.Attempt(c.AttemptId) is not { Launch: { Asked: { } asked } launch } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run, or nothing was asked of its session.");
         var carries = LaunchRecord.Carries(c.Command, asked, launch.Command);
+        if (c.HandIn)
+        {
+            // The session as it hands its work in. The person can edit a session's command and start it again in the
+            // window: the same session, another process. A guard that is counted is the guard of the process that was
+            // seen; it stays counted only if the process handing in was started with it too (seen again, here), and
+            // one that wasn't, or can't be read now, loses it, with why. A guard that isn't counted gains nothing here.
+            if (!launch.Seen) return new EngineeringResult { Replayed = true };
+            if (carries)
+            {
+                if (launch.Ran == c.Command && (c.Stamp == null || launch.Started == c.Stamp)) return new EngineeringResult { Replayed = true };
+                (launch.Ran, launch.Started) = (c.Command, c.Stamp ?? launch.Started);
+            }
+            else
+            {
+                var again = c.Stamp != null && launch.Started != null && c.Stamp != launch.Started;
+                launch.Offers ??= launch.Given;
+                launch.MissingWhy = c.Command == null ? LaunchRecord.NotReadAtHandIn(launch.Provider, asked)
+                    : LaunchRecord.NotCarriedAtHandIn(launch.Provider, asked, c.Command, again, LaunchRecord.WhyNotCarried(c.Command, asked, launch.Command)!);
+                (a.Guard, launch.Given, launch.Missing, launch.Confirmed, launch.Ran, launch.Started, launch.LostAtHandIn) = (null, null, true, false, c.Command, c.Stamp, true);
+            }
+            t.TaskVersion++;
+            return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+        }
+        // What handed the review in was seen not to have the guard: what an earlier process of the session was started with doesn't give it back.
+        if (launch.LostAtHandIn) return new EngineeringResult { Replayed = true };
         // A launch kept before this was noted, and still not seen: it stays as it is, which is not counted (LaunchRecord.NeverSeen).
         if (launch.Confirmed == null && c.Command == null) return new EngineeringResult { Replayed = true };
         if (launch.Confirmed == true && carries) return new EngineeringResult { Replayed = true };
         if (carries)
-            (a.Guard, launch.Given, launch.Missing, launch.MissingWhy, launch.Confirmed, launch.Ran) = (launch.Offers ?? launch.Given, launch.Offers ?? launch.Given, false, null, true, c.Command);
+            (a.Guard, launch.Given, launch.Missing, launch.MissingWhy, launch.Confirmed, launch.Ran, launch.Started) = (launch.Offers ?? launch.Given, launch.Offers ?? launch.Given, false, null, true, c.Command, c.Stamp);
         else
         {
             launch.Offers ??= launch.Given;   // what it would give, were it seen: kept, for a launch from before that was noted apart

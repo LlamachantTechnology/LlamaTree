@@ -35,7 +35,19 @@ internal interface IWorkerSessions
 
     /// <summary>The command line the session was started with, as it was started; null when that isn't known.</summary>
     string? CommandOf(string session) => null;
+
+    /// <summary>
+    /// The process the session has now: the command it was started with, and a stamp that is another one each time
+    /// the session is started. Null when it can't be read now. A session layer that can't tell one start from the
+    /// next gives no stamp, and the command alone is gone by.
+    /// </summary>
+    SessionStart? StartOf(string session) => CommandOf(session) is { } command ? new SessionStart(command, null) : null;
 }
+
+/// <summary>A session's process (<see cref="IWorkerSessions.StartOf"/>).</summary>
+/// <param name="Command">The command it was started with, whatever the session's command has been edited to since.</param>
+/// <param name="Stamp">Different for each start of the session. Null: its layer doesn't say.</param>
+internal sealed record SessionStart(string Command, string? Stamp);
 
 /// <summary>What a session's agent says its conversation has used (<see cref="IWorkerSessions.Read"/>).</summary>
 /// <param name="Totals">The conversation's totals so far. Null: the session is gone, or its agent doesn't say.</param>
@@ -940,6 +952,29 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     private const int Looks = 3;
     internal TimeSpan LookAgainAfter { get; set; } = TimeSpan.FromSeconds(1);
 
+    /// <summary>What <paramref name="session"/>'s process was started with, looked at again a few times when it can't be read (the window is busy); null when it still can't.</summary>
+    private async Task<SessionStart?> StartOfAsync(string session)
+    {
+        SessionStart? ran = null;
+        for (var look = 0; look < Looks && (ran = sessions.StartOf(session)) == null; look++)
+            if (look + 1 < Looks) await Task.Delay(LookAgainAfter);
+        return ran;
+    }
+
+    /// <summary>
+    /// Before a hand-in is taken: where the go's guard is counted, what its session's process was started with is read
+    /// again and told to the run (<see cref="StartedWithout.HandIn"/>). The session that calls is the one handing in,
+    /// so what is read is of the process that hands in: a session the person started again with another command in
+    /// the window since its guard was seen doesn't hand in under the guard of the process before it.
+    /// </summary>
+    private async Task SeenAtHandInAsync(SubmitResult hand)
+    {
+        var run = coordinator.Run;
+        if (run.Attempt(hand.AttemptId) is not { Launch.Seen: true } a || a.WorkerId != hand.WorkerId || a.HandoffId != hand.HandoffId || !AttemptStatus.Active(a.Status) || run.SessionOf(a) is not { } session) return;
+        var now = await StartOfAsync(session);
+        await Send(new StartedWithout(a.AttemptId, now?.Command, now?.Stamp, HandIn: true));
+    }
+
     private async Task LaunchAsync(EngineeringRun run, EngineeringOperation op, EngineeringTask task, EngineeringAttempt attempt)
     {
         Task GiveUp(string why) => FinishAsync(op, new Fail(attempt.AttemptId, why));
@@ -1001,10 +1036,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             // read, it isn't known to have been given, and that is not given.
             if (launch.Asked != null)
             {
-                string? ran = null;
-                for (var look = 0; look < Looks && (ran = sessions.CommandOf(started)) == null; look++)
-                    if (look + 1 < Looks) await Task.Delay(LookAgainAfter);
-                await Send(new StartedWithout(attempt.AttemptId, ran));
+                var ran = await StartOfAsync(started);
+                await Send(new StartedWithout(attempt.AttemptId, ran?.Command, ran?.Stamp));
             }
         }
         catch (ControlException ex)
@@ -1087,6 +1120,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 && r.TaskOf(attempt.TaskId) is { Kind: TaskKind.Implementation or TaskKind.Fix } task && task.CurrentAttemptId == attempt.AttemptId
                 && !string.IsNullOrWhiteSpace(hand.Summary) && r.Receipt(EngineeringScheduler.Actor(hand), hand.RequestId) == null;
         }
+        await SeenAtHandInAsync(hand);
         var run = coordinator.Run;
         if (!First(run, out _)) return await Send(hand);
         var turn = Freezing.GetOrAdd(run.RepoIdentity + "\n" + run.RunId + "\n" + hand.AttemptId, _ => new SemaphoreSlim(1, 1));

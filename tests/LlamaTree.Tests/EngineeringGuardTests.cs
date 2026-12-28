@@ -391,6 +391,68 @@ public class EngineeringGuardTests
         Assert.All(counted.All, t => Assert.DoesNotContain("The brief it was sent said", t));
     }
 
+    // ---------------------------------------------------------------- the guard is the guard of the process that hands the review in (closing review)
+
+    /// <summary>
+    /// The reviewer's session was seen started with its guard. The person then edits its command in the window and
+    /// starts it again: the same session, another process. What hands the review in is that process, so the guard
+    /// counts only if the command that process was started with still carries it. Started again as plain claude, the
+    /// clean review reads as required guard missing, and says what it was started again as; started again with the
+    /// guard, it is seen again at the hand-in and counts; not started again, it counts as before.
+    /// </summary>
+    [Theory]
+    [InlineData("plain", true)]
+    [InlineData("plain", false)]     // a session layer that can't tell one start from the next: the command as read then decides
+    [InlineData("guarded", true)]
+    [InlineData("unreadable", true)]
+    [InlineData("none", true)]
+    public async Task A_reviewers_guard_counts_only_if_the_process_that_hands_the_review_in_was_started_with_it(string restarted, bool stamps)
+    {
+        await using var b = await StartAsync("codex", "claude");
+        b.Sessions.Stamps = stamps;
+        b.Dispatch.LookAgainAfter = TimeSpan.FromMilliseconds(1);
+        await ToReviewAsync(b);
+        var a = b.Attempt(b.Kind(TaskKind.Review));
+        const string Guarded = "claude --disallowedTools Edit,Write,NotebookEdit";
+        Assert.Equal((true, Guarded), (a.Launch!.Seen, a.Launch.Ran));
+
+        if (restarted == "plain") b.Sessions.Restart(a.SessionId!, "claude");
+        if (restarted == "guarded") b.Sessions.Restart(a.SessionId!, Guarded);
+        if (restarted == "unreadable") { b.Sessions.Restart(a.SessionId!, Guarded); b.Sessions.Ran = command => command.StartsWith("claude", StringComparison.Ordinal) ? null : command; }
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var done = await b.AgreeAsync("a review handed in by a session started again as " + restarted, RunStatus.Verified);
+        a = b.Attempt(b.Kind(TaskKind.Review));
+        Assert.True(a.FolderUnchanged);
+
+        if (restarted is "none" or "guarded")
+        {
+            Assert.Equal((true, false, Guarded, null), (a.Launch!.Seen, a.Launch.Missing, a.Launch.Ran, a.Launch.MissingText));
+            Assert.NotNull(a.Guard);
+            Assert.Equal(ReviewFact.Clean, SeenStrictly.IfStrict(done.Run).Reviews);
+            Assert.Equal(ResultLabel.Verified, SeenStrictly.IfStrict(done.Run).Label);
+            return;
+        }
+        Assert.Equal((false, true, null, null), (a.Launch!.Seen, a.Launch.Missing, a.Guard, a.Launch.Given));
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (done.Decision.Label, done.Decision.Reviews));
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (SeenStrictly.IfStrict(done.Run).Label, SeenStrictly.IfStrict(done.Run).Reviews));
+        Assert.All(done.All, t => Assert.Contains("The guard its role requires is missing", t));
+        if (restarted == "plain")
+        {
+            Assert.Equal("claude", a.Launch.Ran);
+            Assert.Contains(stamps ? "its session was restarted as `claude`" : "its session's command read `claude`", a.Launch.MissingWhy);
+            // In every place (the quotes round the command are written otherwise in JSON, so the words before them are looked for).
+            Assert.All(done.All, t => Assert.Contains(stamps ? "its session was restarted as " : "command read ", t));
+        }
+        else Assert.Contains("couldn't be read when its review was handed in", a.Launch.MissingWhy);
+        Assert.All(done.All, t => Assert.DoesNotContain("\"status\":\"verified\"", t));
+
+        // And it stays so: what the launch was first seen as, told again, doesn't give the guard back to the review.
+        var again = await b.Coordinator.SendAsync(new StartedWithout(a.AttemptId, Guarded));
+        Assert.True(again.Ok, again.Message);
+        Assert.Equal((false, true), (b.Attempt(b.Kind(TaskKind.Review)).Launch!.Seen, b.Attempt(b.Kind(TaskKind.Review)).Launch!.Missing));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

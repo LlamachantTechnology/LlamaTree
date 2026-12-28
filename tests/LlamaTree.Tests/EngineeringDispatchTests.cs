@@ -39,7 +39,16 @@ public class EngineeringDispatchTests
         /// as a real session answers, unless a test says otherwise (another command, or null for one that can't be read).
         /// </summary>
         public Func<string, string?> Ran = command => command;
-        public string? CommandOf(string session) => Started.FirstOrDefault(s => s.Id == session) is { Id: not null } s ? Ran(s.Command) : null;
+        public string? CommandOf(string session) => Started.FirstOrDefault(s => s.Id == session) is { Id: not null } s ? Ran(Restarts.TryGetValue(session, out var again) ? again.Command : s.Command) : null;
+
+        /// <summary>
+        /// A session started again in the window, with whatever command it has by then (the person can edit it): the
+        /// same session, another process. A test that has no way of telling one start from the next sets <see cref="Stamps"/> false.
+        /// </summary>
+        public readonly ConcurrentDictionary<string, (string Command, int Start)> Restarts = new();
+        public bool Stamps = true;
+        public void Restart(string session, string command) => Restarts.AddOrUpdate(session, _ => (command, 2), (_, was) => (command, was.Start + 1));
+        public SessionStart? StartOf(string session) => CommandOf(session) is { } command ? new SessionStart(command, Stamps ? "start " + (Restarts.TryGetValue(session, out var again) ? again.Start : 1) : null) : null;
 
         /// <summary>What a session's agent says its conversation has used, when a test gives it one.</summary>
         public Func<string, LlamaTree.Sessions.TokenUse?> UsedBy = _ => null;

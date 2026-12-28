@@ -47,8 +47,23 @@ internal sealed class LaunchRecord
     public bool? Confirmed { get; set; }
     /// <summary>The command the session was seen to have been started with. Null: not seen (yet, or it couldn't be read).</summary>
     public string? Ran { get; set; }
+    /// <summary>Which start of the session <see cref="Ran"/> was read of (<see cref="SessionStart.Stamp"/>). Null: its layer doesn't say, or a run kept before this was noted.</summary>
+    public string? Started { get; set; }
+    /// <summary>
+    /// Whether the guard was counted and then lost when the work was handed in: the process that handed it in wasn't
+    /// started with it (the session had been started again with another command), or what it was started with
+    /// couldn't be read then. For good: nothing seen of an earlier process of the session gives it back.
+    /// </summary>
+    public bool LostAtHandIn { get; set; }
     /// <summary>Whether the brief the session was sent said it was started so that it can't change files: sent before the launch could be seen, so said whether or not it turned out true.</summary>
     public bool ToldGuarded { get; set; }
+
+    /// <summary>Why a guard that was counted isn't any more: the session that handed the work in had been started again without it (<paramref name="again"/>: its layer says it is another start), or its command read otherwise then.</summary>
+    public static string NotCarriedAtHandIn(string provider, string asked, string command, bool again, string why) =>
+        $"{provider} was to be started with `{asked}`, and its session was first seen to have been. When its review was handed in, {(again ? $"its session was restarted as `{command}`" : $"its session's command read `{command}`")}, which LlamaTree doesn't count as started with it: {why}. The guard is counted only for the process that hands the review in.";
+    /// <summary>The same, where what the session was started with couldn't be read at the hand-in.</summary>
+    public static string NotReadAtHandIn(string provider, string asked) =>
+        $"{provider} was to be started with `{asked}`, and its session was first seen to have been. The command its session was started with couldn't be read when its review was handed in, so LlamaTree doesn't know that the process that handed it in was: what isn't known to have been given isn't counted as given.";
 
     /// <summary>Why a guard that was asked for isn't counted before the launch has been seen.</summary>
     public static string NotSeenYet(string provider, string asked) => $"{provider} was to be started with `{asked}`, and LlamaTree hasn't yet seen what its session was started with: until it has, the guard isn't counted as given.";

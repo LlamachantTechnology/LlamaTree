@@ -49,9 +49,16 @@ internal sealed partial class AppHost
         }
 
         /// <summary>The command the session has, as it was started: what a run compares with what it asked for. Null when it can't be read now.</summary>
-        public string? CommandOf(string session)
+        public string? CommandOf(string session) => StartOf(session)?.Command;
+
+        /// <summary>
+        /// The session's process: the command it was started with (the session's command can be edited in the window
+        /// afterwards, which changes nothing of a process that is running), and which start of the session it is, by
+        /// the count of its starts and when this one was. A session not started yet has its command as it stands.
+        /// </summary>
+        public SessionStart? StartOf(string session)
         {
-            try { return Found(session)?.Info.Command; }
+            try { return Found(session) is { } s ? new SessionStart(s.StartedCommand ?? s.Info.Command, $"{s.Generation} {s.StartedUtc.Ticks}") : null; }
             catch (TimeoutException) { return null; }
         }
 
