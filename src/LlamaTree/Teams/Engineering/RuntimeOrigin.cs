@@ -114,8 +114,14 @@ internal sealed record OriginVerdict(string Outcome, string Grade, string Note);
 /// </summary>
 internal static class OriginRules
 {
-    /// <summary>The version <see cref="CheckPolicy.Version"/> becomes when these rules decide a pass.</summary>
-    public const int PolicyVersion = 3;
+    /// <summary>
+    /// The version <see cref="CheckPolicy.Version"/> becomes when these rules decide a pass. 3: the four facts and
+    /// the grade. 4: a file the runner says it tested is the tests' own and never the application under test, and a
+    /// copy whose every project is a test project is tests only (<see cref="OriginGrade.TestsOnly"/>), not strict.
+    /// A step graded strict under 3 may be either of those, with nothing kept that tells: it is read as every pass
+    /// by earlier rules is, and retaken before it can stand behind "verified".
+    /// </summary>
+    public const int PolicyVersion = 4;
 
     public static string Grade(StepOrigin o)
     {

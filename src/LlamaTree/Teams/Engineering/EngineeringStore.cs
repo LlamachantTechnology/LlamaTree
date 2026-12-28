@@ -95,6 +95,8 @@ internal sealed partial class EngineeringStore(string dataFolder)
                 }
                 Upgrade(run);
                 Unnoted(run, path);
+                // What each go at landing is called is said by the rules as they are now, not as it was kept (in memory, as the rest).
+                EngineeringCombined.Sync(run);
                 runs.Add(run);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)

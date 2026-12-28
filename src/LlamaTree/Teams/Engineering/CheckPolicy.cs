@@ -46,7 +46,10 @@ internal static class CheckPolicy
     /// Which rules these are, kept with every result they judge (<see cref="EngineeringEvidence.PolicyVersion"/>).
     /// 1: before results said which rules gave them. 2: the first that do. 3: where a step's tests took their code
     /// from is asked as <see cref="OriginRules"/> asks it (a build that stops before any test, or a test file inside
-    /// the copy, no longer settles it), and a count alone doesn't stand once the work touched its own tests. It goes
+    /// the copy, no longer settles it), and a count alone doesn't stand once the work touched its own tests. 4: the
+    /// tests' own assembly is never taken for the application they test (a strict grade given under 3 could rest on
+    /// that alone), a failure read from one report file of several stays a failure, and a TRX report whose totals
+    /// and rows disagree by kind isn't relied on. It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.

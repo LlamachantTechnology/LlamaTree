@@ -149,6 +149,30 @@ internal sealed class EngineeringLanding
 /// <summary>Prepares an <see cref="EngineeringLanding"/>: all in Git's object store, so nobody's folder, index or branch is touched.</summary>
 internal static class EngineeringLandings
 {
+    /// <summary>What begins the note of a go that found the branch where the result builds on it, and of one that combined the two and passed: what follows is said from the run as it is (<see cref="EngineeringCombined.Relabel"/>).</summary>
+    public const string UnchangedBegins = "Your branch hasn't moved from what the result builds on, so the result itself is what lands, unchanged. That it is the same commit says only that: ",
+        CombinedBegins = "Your branch has moved since the run began. The result combined with ";
+
+    /// <summary>
+    /// The note of a go whose branch hadn't moved: that the commit is the result's own, and what the run shows of the
+    /// result (<paramref name="decision"/>; null when that isn't known for this commit). Written again whenever what
+    /// the result is called changes, so it never says what was true only when the go was made.
+    /// </summary>
+    public static string Unchanged(ResultDecision? decision) => UnchangedBegins
+        + (decision != null ? $"what the run showed of it stands as it was. {decision.Text}. Checks: {decision.ChecksText}. Reviews: {decision.ReviewsText}." : "what the run showed of it isn't known here.");
+
+    /// <summary>
+    /// The note of a go that combined the result with a branch that moved, and passed: what was checked, and where
+    /// its review stands now. Nobody has reviewed a combination until a review of it was asked for; once one was,
+    /// the note says what that came to (<see cref="EngineeringCombined.Text"/>), and no longer that nobody did.
+    /// </summary>
+    public static string Combined(EngineeringLanding l) =>
+        $"{CombinedBegins}your branch as it was ({l.Tip[..Math.Min(10, l.Tip.Length)]}) passes the run's checks, held against the tests of both. "
+        + (EngineeringCombined.Text(l) is { } review ? $"That combination is {(l.Label == ResultLabel.Verified ? "verified" : "checked, not verified")}: {review.TrimEnd('.')}."
+            : "That combination is checked, not verified: " + (l.Reviews == ReviewFact.NotRequested
+                ? "no review was requested for this run, and nobody has reviewed the combination either."
+                : "the reviews were of the result alone, before the two were combined, and nobody has reviewed them together."));
+
     /// <summary>Where the person's branch is now: the commit <paramref name="folder"/> is at and the branch checked out there. Null for what can't be read (no commit yet, no branch checked out).</summary>
     public static async Task<(string? Tip, string? Branch)> WhereAsync(string folder, CancellationToken ct = default)
     {
@@ -217,8 +241,7 @@ internal static class EngineeringLandings
                 (landing.Reviews, landing.Checks, landing.Label) = (decision.Reviews, decision.Checks, decision.Label);
                 landing.Reviewed = decision.Reviews is ReviewFact.Clean or ReviewFact.Waived;
             }
-            return As(LandingOutcome.AsItIs, "Your branch hasn't moved from what the result builds on, so the result itself is what lands, unchanged. That it is the same commit says only that: "
-                + (decision.Commit == candidate ? $"what the run showed of it stands as it was. {decision.Text}. Checks: {decision.ChecksText}. Reviews: {decision.ReviewsText}." : "what the run showed of it isn't known here."));
+            return As(LandingOutcome.AsItIs, Unchanged(decision.Commit == candidate ? decision : null));
         }
 
         // The branch moved. What would land is the two together, which nobody has checked yet: kept, then checked by
@@ -263,13 +286,9 @@ internal static class EngineeringLandings
         landing.Checks = evidence.Count == 0 ? CheckFact.None
             : evidence.Any(e => e.Outcome is CheckOutcome.Failed or CheckOutcome.ExistingFailure or CheckOutcome.UnclassifiedFailure) ? CheckFact.Failed
             : bad != null ? CheckFact.Inconclusive : CheckFact.Passed;
-        var unread = landing.Reviews == ReviewFact.NotRequested
-            ? "no review was requested for this run, and nobody has reviewed the combination either."
-            : "the reviews were of the result alone, before the two were combined, and nobody has reviewed them together.";
         var where = $"your branch as it was ({tip[..10]})";
         return evidence.Count == 0 ? As(LandingOutcome.NotPassed, "The run has no checks to run on the result combined with your branch.")
-            : bad == null ? As(LandingOutcome.Passed, $"Your branch has moved since the run began. The result combined with {where} passes the run's checks, held against the tests of both. "
-                + "That combination is checked, not verified: " + unread)
+            : bad == null ? As(LandingOutcome.Passed, Combined(landing))
             : As(LandingOutcome.NotPassed, $"Your branch has moved since the run began, and the result combined with {where} doesn't pass the run's checks: {bad.Note} Nothing is offered to take. The run's own result stands as it was.");
     }
 }

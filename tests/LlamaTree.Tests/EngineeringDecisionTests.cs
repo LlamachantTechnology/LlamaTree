@@ -330,6 +330,92 @@ public class EngineeringDecisionTests
         Assert.False(EngineeringScheduler.OnEarlierRules(today, today.Tasks.Single(t => t.Kind == TaskKind.Verification)));
     }
 
+    /// <summary>The run's result offered unchanged, as a go at landing kept it when the result was called verified.</summary>
+    private static EngineeringLanding KeptAsVerified(EngineeringRun run)
+    {
+        var tree = EngineeringBehaviour.TreeOf(run, "candidate1") ?? "tree-candidate1";
+        return new EngineeringLanding
+        {
+            Id = "land1", State = EngineeringLanding.Done, PlanRevision = run.PlanRevision, Tip = "base", Branch = "main", Commit = "candidate1", Tree = tree, Result = "candidate1", ResultTree = tree,
+            Outcome = LandingOutcome.AsItIs, Reviewed = true, Reviews = ReviewFact.Clean, Checks = CheckFact.Passed, Label = ResultLabel.Verified, At = T0,
+            Note = "Your branch hasn't moved from what the result builds on, so the result itself is what lands, unchanged. That it is the same commit says only that: what the run showed of it stands as it was. Verified. Checks: passed, with every test known by name. Reviews: clean.",
+        };
+    }
+
+    /// <summary>Nothing that names the result or what would land calls it verified, in any place it is shown; and the go at landing is still the one to take.</summary>
+    private static void NowhereVerified(EngineeringRun run)
+    {
+        var page = EngineeringBoard.Page(run);
+        var view = LlamaTree.Panels.EngineeringTools.View(run, "lead");
+        var record = EngineeringRecord.Build(run, _ => null, T0);
+        var panel = EngineeringBoard.Panel(run);
+        var landing = record["landings"]![0]!;
+        Assert.Equal((true, ResultLabel.ChecksPassed, null), (landing["current"]!.GetValue<bool>(), landing["label"]?.GetValue<string>(), landing["wasCalled"]?.GetValue<string>()));
+        Assert.Equal(ResultLabel.ChecksPassed, Assert.Single(run.Landings).Label);
+        Assert.All(new[] { page.ToJsonString(), view.ToJsonString(), record.ToJsonString(), panel.ToJsonString() }, t => Assert.DoesNotContain("\"label\":\"verified\"", t));
+        Assert.All(new[] { page.ToJsonString(), view.ToJsonString(), record.ToJsonString(), EngineeringRecord.Text(record), panel.ToJsonString() },
+            t => Assert.DoesNotMatch(@"\bVerified\b|(?<!not |[Nn]ot |short of |be |called |isn't |asks?\W+)\bverified\b", t.Replace("\\u0027", "'").Replace("\\u0022", "\"").Replace("\"verified\":false", "")));
+        Assert.Contains("Called " + ResultLabel.ChecksPassed, EngineeringRecord.Text(record));
+    }
+
+    [Fact]
+    public void A_result_kept_by_the_rules_of_version_3_whose_tests_were_called_strict_then_is_a_pass_by_earlier_rules_and_not_verified_when_opened_again()
+    {
+        using var temp = new TempFolder();
+        // As 4d2ed83 kept it where every project in the copy was a test project: build, tests and load all shown, and
+        // nothing that limits it (the limit wasn't noted yet). Reviewed clean and called verified, the landing too.
+        var kept = Finished(reviewers: 1, (r, c) => { var e = Passed(r, c); e.Steps![0].Origin = SeenStrictly.Origin() with { Build = OriginFact.Shown("Suite.Tests.dll (bbbbbbbbbbbb) was built in the copy."), Loaded = OriginFact.Shown("The test process loaded Suite.Tests.dll (bbbbbbbbbbbb), the same contents as the build in the copy.") }; return e; });
+        (kept.Evidence.Single().PolicyVersion, kept.Preflight!.Checks.Single().PolicyVersion) = (3, 3);
+        Assert.Null(kept.Evidence.Single().Steps![0].Origin!.Limit);
+        kept.Landings.Add(KeptAsVerified(kept));
+        var store = new EngineeringStore(temp.Path);
+        store.Save(kept);
+        var run = Assert.Single(store.Load().Runs);
+
+        // Kept as it was, number and all; and read as every pass by earlier rules is.
+        Assert.Equal((EngineeringRun.CurrentSchema, null, 3, 3), (run.SchemaVersion, run.UpgradedFrom, run.Evidence.Single().PolicyVersion, run.Preflight!.Checks.Single().PolicyVersion));
+        Assert.True(EngineeringBoard.Earlier(run, run.Evidence.Single()));
+        var d = ResultDecision.Of(run);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.EarlierRules, 3), (d.Label, d.Checks, d.PolicyVersion));
+        Assert.Contains(EngineeringBoard.EarlierNote, d.Notes);
+        // What would land unchanged is called what the result is called now, wherever it is shown.
+        NowhereVerified(run);
+        // While a review is still to come its checks are to be run again, as for any earlier rules.
+        var review = run.Tasks.Single(t => t.Kind == TaskKind.Review);
+        (review.Status, run.Attempt(review.CurrentAttemptId)!.Status) = (WorkStatus.Running, AttemptStatus.Running);
+        Assert.True(EngineeringScheduler.OnEarlierRules(run, run.Tasks.Single(t => t.Kind == TaskKind.Verification)));
+    }
+
+    [Fact]
+    public void A_result_offered_unchanged_that_was_kept_as_verified_on_a_script_is_called_what_the_result_is_called_now_when_opened_again()
+    {
+        using var temp = new TempFolder();
+        // A run whose check is a script, kept when a file broken in a copy was enough to call it verified: its checks
+        // are read by the rules as they are (the number says so), the run keeps no examples, and the go at landing
+        // kept "verified" for the result offered unchanged.
+        var kept = Finished(reviewers: 1, (r, c) => { var e = Passed(r, c); e.Steps![0].Origin = Kept(OriginGrade.Noticed); return e; });
+        kept.Landings.Add(KeptAsVerified(kept));
+        Assert.Empty(kept.Acceptance);
+        var store = new EngineeringStore(temp.Path);
+        store.Save(kept);
+        var run = Assert.Single(store.Load().Runs);
+
+        var d = ResultDecision.Of(run);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.Passed, OriginGrade.Noticed), (d.Label, d.Checks, d.Origin));
+        NowhereVerified(run);
+        Assert.Contains("Checks passed, not verified", Assert.Single(run.Landings).Note);
+        Assert.DoesNotContain("Verified. Checks", Assert.Single(run.Landings).Note);
+
+        // The control: the same kept run with tests seen strictly is verified, and so is what lands unchanged.
+        var strict = Finished(reviewers: 1);
+        strict.Landings.Add(KeptAsVerified(strict));
+        new EngineeringStore(Path.Combine(temp.Path, "strict")).Save(strict);
+        var again = Assert.Single(new EngineeringStore(Path.Combine(temp.Path, "strict")).Load().Runs);
+        Assert.Equal((ResultLabel.Verified, ResultLabel.Verified), (ResultDecision.Of(again).Label, Assert.Single(again.Landings).Label));
+        Assert.Equal(ResultLabel.Verified, EngineeringRecord.Build(again, _ => null, T0)["landings"]![0]!["label"]!.GetValue<string>());
+        Assert.Contains("Verified. Checks", Assert.Single(again.Landings).Note);
+    }
+
     [Fact]
     public void A_pass_given_by_the_rules_of_version_2_is_kept_as_it_was_and_treated_as_every_earlier_one_is()
     {

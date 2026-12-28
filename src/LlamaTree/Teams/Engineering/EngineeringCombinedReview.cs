@@ -117,6 +117,30 @@ internal static class EngineeringCombined
             l.NotVerifiedWhy = clean && Combination(l) ? Unverified(run, l) : null;
             l.Label = clean && Combination(l) && l.NotVerifiedWhy == null ? ResultLabel.Verified : null;
         }
+        Relabel(run);
+    }
+
+    /// <summary>
+    /// Brings what each go at landing says of what it offers in line with the run as it is and the rules as they are
+    /// now, so that nothing kept when the go was made is shown as if it still held. The result offered unchanged is
+    /// called what the run's result is called now, with the checks and reviews it has now (a pass read by earlier
+    /// rules, a grade that no longer stands behind "verified", a review that came in since): never what it was called
+    /// when the go was made. And the note of a go that combined the result with a branch that moved says where the
+    /// review of that combination stands now. Called after everything that changes the run, and when a kept run is
+    /// opened. A go for another result than the run's, or one that kept nothing of this, stays as it was: history.
+    /// </summary>
+    public static void Relabel(EngineeringRun run)
+    {
+        if (run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } candidate }
+            && run.Landings.Where(l => l is { Outcome: LandingOutcome.AsItIs, Commit: not null } && l.Commit == l.Result && l.Result == candidate && (l.Label != null || l.Reviews != null || l.Checks != null)).ToList() is { Count: > 0 } unchanged
+            && ResultDecision.Of(run) is { Label: not ResultLabel.None } now && now.Commit == candidate)
+            foreach (var l in unchanged)
+            {
+                (l.Reviews, l.Checks, l.Label, l.Reviewed) = (now.Reviews, now.Checks, now.Label, now.Reviews is ReviewFact.Clean or ReviewFact.Waived);
+                if (l.Note.StartsWith(EngineeringLandings.UnchangedBegins, StringComparison.Ordinal)) l.Note = EngineeringLandings.Unchanged(now);
+            }
+        foreach (var l in run.Landings.Where(l => Combination(l) && l.Note.StartsWith(EngineeringLandings.CombinedBegins, StringComparison.Ordinal)))
+            l.Note = EngineeringLandings.Combined(l);
     }
 
     /// <summary>
