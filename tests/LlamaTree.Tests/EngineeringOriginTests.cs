@@ -472,6 +472,93 @@ public class EngineeringOriginTests
     }
 
     /// <summary>
+    /// A test project that says nothing of tests in its own file: its test SDK and packages come from a
+    /// Directory.Build.props above it, as many repositories have it. For real, built and tested by the SDK: where it is
+    /// the copy's only project, the file the runner says it tested is the only thing matched to the copy's build, and
+    /// that is the tests themselves, never the application; with an application project beside it whose build the test
+    /// process loaded, the step is strict as before.
+    /// </summary>
+    [Fact]
+    public async Task A_real_test_project_whose_test_packages_come_from_a_props_file_above_it_is_not_taken_for_the_application_it_tests()
+    {
+        using var root = new TempFolder();
+        const string Bare = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
+              REFERENCE
+            </Project>
+            """;
+        // The packages, for every project whose name ends as a test project's does: nothing in the project's own file.
+        const string Props = """
+            <Project>
+              <ItemGroup Condition="$(MSBuildProjectName.EndsWith('.Tests'))">
+                <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+                <PackageReference Include="xunit" Version="2.9.3" />
+                <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+              </ItemGroup>
+            </Project>
+            """;
+        static void Write(string folder, params (string Path, string Text)[] files)
+        {
+            foreach (var (path, text) in files)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(folder, path))!);
+                File.WriteAllText(Path.Combine(folder, path), text);
+            }
+        }
+        static CheckStep Step(params string[] arguments) => new CheckStep { Executable = "dotnet", Arguments = [.. arguments], TimeoutSeconds = 600 }.Recognised();
+        async Task<StepOrigin> ObserveAsync(string copy, string project)
+        {
+            var (ran, origin) = await DotNetOrigin.ObserveAsync(Step("test", project, "-nologo"), 0, copy, Path.Combine(root.Path, "traces"));
+            Assert.True(ran.ExitCode == 0, ran.Output);
+            // The runner itself says which file it tested, and that file is the project's.
+            Assert.Contains(TestReports.Tested(ran.Output), t => OriginPaths.NameOf(t).Equals(Path.GetFileName(project) + ".dll", StringComparison.OrdinalIgnoreCase));
+            return origin;
+        }
+
+        // Every project of the copy is a test project, and its file doesn't say so.
+        var alone = Path.Combine(root.Path, "alone");
+        Write(alone, ("Directory.Build.props", Props), ("Suite.Tests/Suite.Tests.csproj", Bare.Replace("REFERENCE", "")),
+            ("Suite.Tests/SuiteTests.cs", "public class SuiteTests { [Xunit.Fact] public void Holds() => Xunit.Assert.True(System.Math.Max(1, 2) == 2); }\n"));
+        var manifest = DotNetOrigin.Manifest(alone);
+        Assert.Equal([("Suite.Tests.dll", false)], manifest.Assemblies.Select(a => (a.Name, a.Test)));   // nothing in the file marks it
+        var only = await ObserveAsync(alone, "Suite.Tests");
+        Assert.True((only.Tests.State, only.Loaded.State) == (OriginState.Shown, OriginState.Shown), $"{only.Build.Why} | {only.Tests.Why} | {only.Loaded.Why}");
+        Assert.Equal(OriginGrade.TestsOnly, OriginRules.Grade(only));
+        Assert.Contains("Every project in the copy is a test project (Suite.Tests.dll)", only.Limit);
+        Assert.Equal((CheckOutcome.Passed, OriginGrade.TestsOnly), (OriginRules.Assess("dotnet test", only).Outcome, OriginRules.Assess("dotnet test", only).Grade));
+
+        // The control, laid out the same way: an application beside it, whose build the test process loaded.
+        var both = Path.Combine(root.Path, "both");
+        Write(both, ("Directory.Build.props", Props), ("src/App/App.csproj", Bare.Replace("REFERENCE", "")), ("src/App/Booking.cs", DotNetProject.Booking("<")),
+            ("tests/App.Tests/App.Tests.csproj", Bare.Replace("REFERENCE", "<ItemGroup><ProjectReference Include=\"../../src/App/App.csproj\" /></ItemGroup>")),
+            ("tests/App.Tests/BookingTests.cs", "public class BookingTests { [Xunit.Fact] public void Contained() => Xunit.Assert.True(App.Booking.Overlap(9, 12, 10, 11)); }\n"));
+        var strict = await ObserveAsync(both, "tests/App.Tests");
+        Assert.True(OriginRules.Grade(strict) == OriginGrade.Strict, $"{strict.Build.Why} | {strict.Tests.Why} | {strict.Loaded.Why} | {strict.Limit}");
+        Assert.Null(strict.Limit);
+        Assert.Contains(strict.Modules!, m => m is { Name: "App.dll", InCopy: true, Matches: true });
+        Assert.Contains("App.dll", strict.Loaded.Why);
+        Assert.DoesNotContain("App.Tests.dll (", strict.Loaded.Why);   // the tests' own assembly isn't what shows it
+
+        // The same two decided from recorded inputs, as Windows and as Unix name the paths: a file the runner named is the tests', whatever its project's file says.
+        foreach (var p in new[] { new Place(true), new Place(false) })
+        {
+            var unmarked = new BuildManifest(p.Copy, [new BuiltAssembly("Suite.Tests.dll", false, [NewTests])]);
+            var named = DotNetOrigin.Decide(0, unmarked, [Host((p.In(p.Copy, "bin/Suite.Tests.dll"), NewTests))], [p.In(p.Copy, "bin/Suite.Tests.dll")], 4, p.Windows);
+            Assert.Equal((OriginGrade.TestsOnly, OriginState.Shown), (Grade(named), named.Loaded.State));
+            // With an application beside it that the test process didn't load: nothing shown, as for a marked test project.
+            var beside = new BuildManifest(p.Copy, [new BuiltAssembly("App.dll", false, [New]), new BuiltAssembly("App.Tests.dll", false, [NewTests])]);
+            var unloaded = DotNetOrigin.Decide(0, beside, [Host((p.TestBin(p.Copy, "App.Tests.dll"), NewTests))], [p.TestBin(p.Copy, "App.Tests.dll")], 4, p.Windows);
+            Assert.Equal((OriginGrade.Unproven, OriginState.NotShown), (Grade(unloaded), unloaded.Loaded.State));
+            Assert.Contains("loaded none of App.dll", unloaded.Loaded.Why);
+            // And loaded: strict, on the application's build alone.
+            var loaded = DotNetOrigin.Decide(0, beside, [Host((p.TestBin(p.Copy, "App.Tests.dll"), NewTests), (p.TestBin(p.Copy, "App.dll"), New))], [p.TestBin(p.Copy, "App.Tests.dll")], 4, p.Windows);
+            Assert.Equal((OriginGrade.Strict, null), (Grade(loaded), loaded.Limit));
+            Assert.DoesNotContain("App.Tests.dll (", loaded.Loaded.Why);
+        }
+    }
+
+    /// <summary>
     /// The same small application as a repository, through the runner and the verifier as a run goes: a candidate
     /// whose one command builds and tests the copy is seen to have tested itself (strict), with no file broken to find
     /// out; and a candidate whose checks build the copy and then test the folder the run was started in isn't verified,

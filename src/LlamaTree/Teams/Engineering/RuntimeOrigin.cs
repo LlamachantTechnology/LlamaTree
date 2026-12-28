@@ -486,15 +486,20 @@ internal static partial class DotNetOrigin
     /// copy by content: the same contents are the candidate's wherever the file lies (a runner may copy what it tests
     /// to a folder of its own first); other contents are not, inside the copy (a build left over, or one brought in
     /// from elsewhere) or outside it (another checkout). The code under test is the projects that aren't test
-    /// projects; where there are none, the test projects themselves.
+    /// projects and whose assembly the runner didn't name as a file it tested; where there are none, the test
+    /// projects themselves, which is then said (<see cref="StepOrigin.Limit"/>) and never strict.
     /// </remarks>
     public static StepOrigin Decide(int step, BuildManifest build, IReadOnlyList<ProcessLoads> processes, IReadOnlyList<string> tested, int? executed, bool? windows = null)
     {
         var how = StringComparer.OrdinalIgnoreCase;
         var byName = build.Assemblies.ToDictionary(a => a.Name, how);
-        var app = build.Assemblies.Where(a => !a.Test).ToList();
-        var under = (app.Count > 0 ? app : [.. build.Assemblies]).Select(a => a.Name).ToHashSet(how);
+        // The tests themselves: a test project's assembly, and every file the runner said it tested, whatever its
+        // project's own file says (a test project whose test packages come from a Directory.Build.props above it has
+        // nothing in its file that marks it). None of them is the code under test: the tests' own assembly matching
+        // the copy's build says nothing of which application they loaded.
         var testNames = build.Assemblies.Where(a => a.Test).Select(a => a.Name).Concat(tested.Select(OriginPaths.NameOf)).ToHashSet(how);
+        var app = build.Assemblies.Where(a => !testNames.Contains(a.Name)).ToList();
+        var under = (app.Count > 0 ? app : [.. build.Assemblies]).Select(a => a.Name).ToHashSet(how);
         string Short(string? hash) => hash is { Length: >= 12 } ? hash[..12] : hash ?? "unreadable";
 
         var tests = executed > 0 ? OriginFact.Shown($"{executed} test{(executed == 1 ? "" : "s")} ran.") : OriginFact.NotShown(executed == 0 ? "No test ran." : "Nothing says any test ran.");
