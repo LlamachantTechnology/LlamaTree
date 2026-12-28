@@ -59,11 +59,19 @@ internal static class EngineeringCombined
     /// Each go at such a review is noted once it has a session (new for it or not), and as in once its review is
     /// recorded; one that was taken back or failed stays as not in. Called after everything that changes the run.
     /// </summary>
-    public static void Sync(EngineeringRun run)
+    /// <param name="opened">
+    /// Whether this is a kept run being opened, and not a run that has just changed. Opening is no event of the run, so
+    /// it writes no history: a go at landing that another has taken the place of stays exactly as it was kept, and what
+    /// a review was given (<see cref="CombinedReview"/>) is only ever what was noted when it was given out. One that
+    /// the file doesn't have is not made up from the go at landing as it is now: a review with none counts for nothing.
+    /// </param>
+    public static void Sync(EngineeringRun run, bool opened = false)
     {
+        var latest = run.Landings.LastOrDefault();
         foreach (var t in run.Tasks.Where(t => t.Kind == TaskKind.CombinedReview))
         {
             if (run.Landings.FirstOrDefault(l => l.Id == t.LandingId) is not { Commit: { } commit, Tree: { } tree } landing) continue;
+            if (opened && landing != latest) continue;
             foreach (var a in run.Attempts.Where(a => a.TaskId == t.Id))
             {
                 var at = landing.CombinedReviews.FindIndex(r => r.AttemptId == a.AttemptId);
@@ -73,6 +81,7 @@ internal static class EngineeringCombined
                     if (at >= 0) landing.CombinedReviews.RemoveAt(at);
                     continue;
                 }
+                if (at < 0 && opened) continue;
                 // What it was given: the combined commit, for the branch as it was when the go at landing checked it.
                 var given = at >= 0 ? landing.CombinedReviews[at] : new CombinedReview(a.AttemptId, commit, tree, landing.Tip, Fresh: !run.Attempts.Any(o => o != a && o.SessionId == a.SessionId), Finished: false);
                 var now = given with { Finished = a.Status == AttemptStatus.Accepted && a.Verdict != null };
@@ -82,6 +91,7 @@ internal static class EngineeringCombined
         }
         foreach (var l in run.Landings.Where(l => l.CombinedReviews.Count > 0 || run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == l.Id)))
         {
+            if (opened && l != latest) continue;
             if (l is not { Commit: { } commit, Tree: { } tree }) continue;
             var verdict = CombinedReviewRules.Judge(commit, tree, l.MovedTo ?? l.Tip, l.CombinedReviews);
             // Asked for, and nobody has it yet: under way, as far as the person is concerned.
@@ -132,19 +142,23 @@ internal static class EngineeringCombined
     /// rules, a grade that no longer stands behind "verified", a review that came in since): never what it was called
     /// when the go was made. And the note of a go that combined the result with a branch that moved says where the
     /// review of that combination stands now. Called after everything that changes the run, and when a kept run is
-    /// opened. A go for another result than the run's, or one that kept nothing of this, stays as it was: history.
+    /// opened. Only the latest go is brought in line, since only that one can be the one to take: a go that another
+    /// has taken the place of keeps what it was called, its checks, its reviews and its note as they were when it was
+    /// the latest, which the record gives as what it was called at the time. A go for another result than the run's,
+    /// or one that kept nothing of this, stays as it was too: history.
     /// </summary>
     public static void Relabel(EngineeringRun run)
     {
+        var latest = run.Landings.LastOrDefault();
         if (run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } candidate }
-            && run.Landings.Where(l => l is { Outcome: LandingOutcome.AsItIs, Commit: not null } && l.Commit == l.Result && l.Result == candidate && (l.Label != null || l.Reviews != null || l.Checks != null)).ToList() is { Count: > 0 } unchanged
+            && run.Landings.Where(l => l == latest && l is { Outcome: LandingOutcome.AsItIs, Commit: not null } && l.Commit == l.Result && l.Result == candidate && (l.Label != null || l.Reviews != null || l.Checks != null)).ToList() is { Count: > 0 } unchanged
             && ResultDecision.Of(run) is { Label: not ResultLabel.None } now && now.Commit == candidate)
             foreach (var l in unchanged)
             {
                 (l.Reviews, l.Checks, l.Label, l.Reviewed) = (now.Reviews, now.Checks, now.Label, now.Reviews is ReviewFact.Clean or ReviewFact.Waived);
                 if (l.Note.StartsWith(EngineeringLandings.UnchangedBegins, StringComparison.Ordinal)) l.Note = EngineeringLandings.Unchanged(now);
             }
-        foreach (var l in run.Landings.Where(l => Combination(l) && l.Note.StartsWith(EngineeringLandings.CombinedBegins, StringComparison.Ordinal)))
+        foreach (var l in run.Landings.Where(l => l == latest && Combination(l) && l.Note.StartsWith(EngineeringLandings.CombinedBegins, StringComparison.Ordinal)))
             l.Note = EngineeringLandings.Combined(l);
     }
 

@@ -417,6 +417,43 @@ public class EngineeringDecisionTests
     }
 
     [Fact]
+    public void Opening_a_kept_run_says_what_the_go_to_take_is_called_now_and_leaves_an_earlier_go_as_it_was_kept()
+    {
+        using var temp = new TempFolder();
+        // A run finished under rules version 3, its result checked against the branch twice and offered unchanged both
+        // times: each go kept "verified", as the result was called then.
+        var kept = Finished(reviewers: 1);
+        Assert.Single(kept.Evidence).PolicyVersion = 3;
+        var (first, second) = (KeptAsVerified(kept), KeptAsVerified(kept));
+        (second.Id, second.At) = ("land2", T0.AddMinutes(5));
+        kept.Landings.AddRange([first, second]);
+        var was = first.Note;
+        var store = new EngineeringStore(temp.Path);
+        store.Save(kept);
+        var run = Assert.Single(store.Load().Runs);
+
+        // By the rules as they are the result is a pass by earlier rules, and the go to take is called that.
+        var d = ResultDecision.Of(run);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.EarlierRules), (d.Label, d.Checks));
+        var (earlier, current) = (run.Landings[0], run.Landings[1]);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.EarlierRules, ReviewFact.Clean), (current.Label, current.Checks, current.Reviews));
+        Assert.Contains("Checks passed, not verified", current.Note);
+        // The go before it is history: what it was called, its checks, its reviews and its note are as they were kept.
+        Assert.Equal((ResultLabel.Verified, CheckFact.Passed, ReviewFact.Clean, true, was), (earlier.Label, earlier.Checks, earlier.Reviews, earlier.Reviewed, earlier.Note));
+        var record = EngineeringRecord.Build(run, _ => null, T0);
+        var (then, now) = (record["landings"]![0]!, record["landings"]![1]!);
+        Assert.Equal((false, null, ResultLabel.Verified, CheckFact.Passed, was), (then["current"]!.GetValue<bool>(), then["label"]?.GetValue<string>(), then["wasCalled"]?.GetValue<string>(), then["checks"]?.GetValue<string>(), then["note"]!.GetValue<string>()));
+        Assert.Equal((true, ResultLabel.ChecksPassed, null), (now["current"]!.GetValue<bool>(), now["label"]?.GetValue<string>(), now["wasCalled"]?.GetValue<string>()));
+        Assert.Contains("It was called verified at the time, which says nothing of what to take now.", EngineeringRecord.Text(record));
+        // Nothing that is offered is called verified, and the command is the current go's.
+        Assert.Equal(current, EngineeringBoard.Offer(run)!.Latest);
+        // Kept again and opened again, both are as they were.
+        store.Save(run);
+        var again = Assert.Single(store.Load().Runs);
+        Assert.Equal((ResultLabel.Verified, was, ResultLabel.ChecksPassed), (again.Landings[0].Label, again.Landings[0].Note, again.Landings[1].Label));
+    }
+
+    [Fact]
     public void A_clean_review_whose_guard_was_kept_as_given_and_never_seen_isnt_counted_as_clean_when_the_run_is_opened_again()
     {
         using var temp = new TempFolder();

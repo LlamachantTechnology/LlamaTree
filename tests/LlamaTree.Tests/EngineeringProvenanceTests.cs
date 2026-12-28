@@ -653,6 +653,41 @@ public class EngineeringProvenanceTests
     }
 
     [Fact]
+    public void Opening_a_kept_run_makes_up_no_record_of_what_a_review_of_what_would_land_was_given()
+    {
+        using var temp = new TempFolder();
+        // What would land, reviewed clean by a fresh session and called verified. What that review was given (the commit,
+        // its tree, where the branch was) is kept on the go at landing when the review is given out, and counts from there.
+        EngineeringLanding Opened(bool bound)
+        {
+            var (s, run) = AtLanding();
+            Ok(s.Apply(run, new RecordLanding(Combined(), [Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-landed")]), T0));
+            var landing = run.Landings[^1];
+            run.Tasks.Add(new EngineeringTask { Id = "cr", Kind = TaskKind.CombinedReview, Title = "Review combined result", Status = WorkStatus.Accepted, CurrentAttemptId = "cr1", LandingId = landing.Id });
+            run.Attempts.Add(new EngineeringAttempt { AttemptId = "cr1", TaskId = "cr", Status = AttemptStatus.Accepted, Verdict = EngineeringScheduler.Clean, SessionId = "fresh", InputCommits = ["landed"], FolderUnchanged = true, Launch = SeenStrictly.Launch() });
+            landing.Confirmed = "cr1";
+            EngineeringCombined.Sync(run);
+            Assert.Equal((true, ResultLabel.Verified, 1), (landing.Reviewed, landing.Label, landing.CombinedReviews.Count));
+            // A file that has the review and not what it was given: nothing in it says which commit, for which branch.
+            if (!bound) landing.CombinedReviews.Clear();
+            var store = new EngineeringStore(Path.Combine(temp.Path, bound ? "bound" : "unbound"));
+            store.Save(run);
+            return Assert.Single(store.Load().Runs).Landings[^1];
+        }
+
+        // The control: kept with it, it counts when the run is opened.
+        var whole = Opened(bound: true);
+        Assert.Equal((CombinedReviewState.Valid, ReviewFact.Clean, true, ResultLabel.Verified), (whole.Combined, whole.Reviews, whole.Reviewed, whole.Label));
+        // Kept without it: the go's own commit and branch are not written in as what the review was given, and the
+        // review counts for nothing. What would land is not called reviewed or verified.
+        var bare = Opened(bound: false);
+        Assert.Empty(bare.CombinedReviews);
+        Assert.Equal((false, null), (bare.Reviewed, bare.Label));
+        Assert.NotEqual(CombinedReviewState.Valid, bare.Combined);
+        Assert.NotEqual(ReviewFact.Clean, bare.Reviews);
+    }
+
+    [Fact]
     public void What_would_land_isnt_verified_on_a_kept_pass_with_no_steps_in_it_or_beside_a_failure_of_the_same_checks_on_that_commit()
     {
         EngineeringLanding Reviewed(Action<EngineeringRun> kept)

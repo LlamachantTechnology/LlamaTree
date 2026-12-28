@@ -96,8 +96,9 @@ internal sealed partial class EngineeringStore(string dataFolder)
                 foreach (var e in run.Evidence) CheckPolicy.Blank(e);
                 Upgrade(run);
                 Unnoted(run, path);
-                // What each go at landing is called is said by the rules as they are now, not as it was kept (in memory, as the rest).
-                EngineeringCombined.Sync(run);
+                // What the latest go at landing is called is said by the rules as they are now, not as it was kept (in memory, as
+                // the rest). The goes before it are history, and stay as they were kept; nothing is made up for any of them.
+                EngineeringCombined.Sync(run, opened: true);
                 runs.Add(run);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
