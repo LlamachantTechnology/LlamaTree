@@ -127,6 +127,9 @@ internal static partial class EngineeringBoard
         {
             { Label: ResultLabel.Verified } => "verified",
             { Label: ResultLabel.Accepted } => "accepted as it is",
+            // No checks were agreed, so nothing passed: it is called that, as the decision calls it.
+            { Label: ResultLabel.ChecksPassed, Checks: CheckFact.None, Reviews: ReviewFact.NotRequested } => "no checks were agreed, no review requested",
+            { Label: ResultLabel.ChecksPassed, Checks: CheckFact.None } => "no checks were agreed, not verified",
             { Label: ResultLabel.ChecksPassed, Reviews: ReviewFact.NotRequested } => "checks passed, no review requested",
             { Label: ResultLabel.ChecksPassed } => "checks passed, not verified",
             _ => "over, with no result",
@@ -526,7 +529,7 @@ internal static partial class EngineeringBoard
                 : needs ? new JsonObject { ["text"] = "Your decision", ["tone"] = "warning" }
                 // "Verified" only for a result that was: checks by name and clean reviews of that very commit.
                 : decision.Label == ResultLabel.Verified ? new JsonObject { ["text"] = "Verified", ["tone"] = "success" }
-                : decision.Label == ResultLabel.ChecksPassed ? new JsonObject { ["text"] = "Checks passed", ["tone"] = "info" }
+                : decision.Label == ResultLabel.ChecksPassed ? new JsonObject { ["text"] = decision.Checks == CheckFact.None ? "No checks agreed" : "Checks passed", ["tone"] = "info" }
                 : decision.Label == ResultLabel.Accepted ? new JsonObject { ["text"] = "Accepted as it is", ["tone"] = "warning" }
                 : working > 0 ? new JsonObject { ["text"] = $"{working} working", ["tone"] = "info" } : null,
             ["items"] = items,

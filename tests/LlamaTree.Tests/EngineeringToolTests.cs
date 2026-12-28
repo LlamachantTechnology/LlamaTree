@@ -345,7 +345,7 @@ public class EngineeringToolTests : IAsyncLifetime
         Assert.Equal(ResultDecision.Of(Run).ToJson().ToJsonString(), over["decision"]!.ToJsonString());
         Assert.Equal((ResultLabel.ChecksPassed, CheckFact.None, ReviewFact.Clean, "candidate"),
             (over["decision"]!["label"]!.GetValue<string>(), over["decision"]!["checks"]!.GetValue<string>(), over["decision"]!["reviews"]!.GetValue<string>(), over["decision"]!["commit"]!.GetValue<string>()));
-        Assert.StartsWith("Checks passed, not verified", over["next"]!.GetValue<string>());
+        Assert.StartsWith("No checks were agreed, not verified", over["next"]!.GetValue<string>());
         Assert.Contains("This run is over", over["next"]!.GetValue<string>());
         // By its id as well, and what its checks printed is still its to read.
         Assert.Equal(over.ToJsonString(), (await OkAsync("lead", "engineering_status", new { runId = started.RunId })).ToJsonString());
