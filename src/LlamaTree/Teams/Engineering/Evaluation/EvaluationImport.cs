@@ -126,8 +126,10 @@ internal static class EvaluationImport
 
     /// <summary>
     /// What a run's record (record.json, <see cref="EngineeringRecord.Build"/>) says for a row. Ready is what
-    /// LlamaTree itself said of the result: "verified" and "checks passed" are ready; a result the person accepted
-    /// as it is, and a run with no result, are not. The time is the run's minutes, the person's part is the
+    /// LlamaTree itself said of the result: "verified" is ready, and "checks passed" where the record says its
+    /// checks did pass by the rules as they are and the examples the person gave aren't contradicted on it. The same
+    /// label over a pass by earlier rules, over no checks at all, or over contradicted examples is not ready, and the
+    /// row says which. A result the person accepted as it is, and a run with no result, are not. The time is the run's minutes, the person's part is the
     /// decisions they made, and the spend is the tokens its sessions used, only when every session is counted.
     /// </summary>
     public static RecordFacts FromRecord(JsonNode record)
@@ -141,10 +143,20 @@ internal static class EvaluationImport
         if (record["decision"] is JsonObject decision)
         {
             var label = Str(decision["label"]);
-            ready = label is ResultLabel.Verified or ResultLabel.ChecksPassed ? ReadyDecision.Ready : ReadyDecision.NotReady;
+            // "Checks passed" is the label of several things. Only a pass by the rules as they are, with nothing the
+            // person gave as an example contradicted, counts as ready; what the record doesn't say isn't taken for it.
+            var (checks, behaviour) = (Str(decision["checks"]), Str(decision["behaviour"]));
+            var notPassed = label != ResultLabel.ChecksPassed ? null
+                : behaviour == OriginState.Contradicted ? "the examples given for the run are contradicted on the result"
+                : checks == CheckFact.Passed ? null
+                : checks == CheckFact.EarlierRules ? "its checks passed by the rules of an earlier LlamaTree, and what that pass rests on isn't known"
+                : checks == CheckFact.None ? "no checks were agreed, so nothing passed"
+                : $"its record doesn't say its checks passed ({checks ?? "nothing said"})";
+            ready = label == ResultLabel.Verified || (label == ResultLabel.ChecksPassed && notPassed == null) ? ReadyDecision.Ready : ReadyDecision.NotReady;
             notes.Add(label switch
             {
                 ResultLabel.Verified => "LlamaTree said: verified.",
+                ResultLabel.ChecksPassed when notPassed != null => $"Not counted as ready: {notPassed}. LlamaTree called it: {Str(decision["text"])}",
                 ResultLabel.ChecksPassed => $"LlamaTree said the checks passed, short of verified: {Str(decision["text"])}",
                 ResultLabel.Accepted => "The person accepted the result as it is; LlamaTree didn't say it was ready.",
                 _ => $"The run had no result to speak of when its record was written ({Str(record["status"]) ?? "status unknown"}).",

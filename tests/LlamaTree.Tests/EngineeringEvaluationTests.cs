@@ -239,9 +239,29 @@ public class EngineeringEvaluationTests(ITestOutputHelper output)
         Assert.Contains(bare.Notes, n => n.StartsWith("The run had no result to speak of", StringComparison.Ordinal));
         Assert.Contains("No session's use was counted: spend unknown.", bare.Notes);
 
-        // What LlamaTree said, by the decision's label.
-        string Ready(string label) => EvaluationImport.FromRecord(Record(r => r["decision"]!["label"] = label)).Ready;
+        // What LlamaTree said, by the decision's label. "Checks passed" is ready where the record says the checks did pass (the control).
+        string Ready(string label) => EvaluationImport.FromRecord(Record(r => (r["decision"]!["label"], r["decision"]!["checks"]) = (label, CheckFact.Passed))).Ready;
         Assert.Equal((ReadyDecision.Ready, ReadyDecision.Ready, ReadyDecision.NotReady, ReadyDecision.NotReady), (Ready(ResultLabel.Verified), Ready(ResultLabel.ChecksPassed), Ready(ResultLabel.Accepted), Ready(ResultLabel.None)));
+        // The same label over something else than a pass by the rules as they are isn't ready, and the row says which.
+        RecordFacts Called(string checks, string? behaviour = null) => EvaluationImport.FromRecord(Record(r =>
+        {
+            (r["decision"]!["label"], r["decision"]!["checks"], r["decision"]!["text"]) = (ResultLabel.ChecksPassed, checks, "Checks passed, not verified");
+            if (behaviour != null) r["decision"]!["behaviour"] = behaviour;
+        }));
+        Assert.Equal(ReadyDecision.Ready, Called(CheckFact.Passed, OriginState.Shown).Ready);
+        Assert.Equal(ReadyDecision.Ready, Called(CheckFact.Passed, OriginState.NotApplicable).Ready);
+        foreach (var (facts, why) in new[]
+        {
+            (Called(CheckFact.EarlierRules), "passed by the rules of an earlier LlamaTree"),
+            (Called(CheckFact.None), "no checks were agreed"),
+            (Called(CheckFact.Passed, OriginState.Contradicted), "the examples given for the run are contradicted"),
+            (Called(CheckFact.EarlierRules, OriginState.Contradicted), "the examples given for the run are contradicted"),
+            (Called(CheckFact.Failed), "doesn't say its checks passed (failed)"),
+        })
+        {
+            Assert.Equal(ReadyDecision.NotReady, facts.Ready);
+            Assert.Contains(facts.Notes, n => n.StartsWith("Not counted as ready: ", StringComparison.Ordinal) && n.Contains(why) && n.EndsWith("LlamaTree called it: Checks passed, not verified", StringComparison.Ordinal));
+        }
         Assert.Contains("The person accepted the result as it is; LlamaTree didn't say it was ready.", EvaluationImport.FromRecord(Record(r => r["decision"]!["label"] = ResultLabel.Accepted)).Notes);
 
         // Its numbers: minutes as seconds, the person's decisions, and the tokens only when every session is counted.
@@ -264,7 +284,7 @@ public class EngineeringEvaluationTests(ITestOutputHelper output)
     {
         using var folder = new TempFolder();
         File.WriteAllText(folder.File("record.json"), Record(r => { r["decision"]!["label"] = ResultLabel.Verified; r["numbers"]!["minutes"] = 10; r["numbers"]!["yourDecisions"] = 1; r["numbers"]!["tokens"] = Tokens(0); }).ToJsonString());
-        File.WriteAllText(folder.File("uncounted.json"), Record(r => r["decision"]!["label"] = ResultLabel.ChecksPassed).ToJsonString());
+        File.WriteAllText(folder.File("uncounted.json"), Record(r => (r["decision"]!["label"], r["decision"]!["checks"]) = (ResultLabel.ChecksPassed, CheckFact.Passed)).ToJsonString());
         File.WriteAllText(folder.File("rows.json"), """
             [
               { "scenario": "interacting", "arm": "auto", "kind": "live", "tool": "LlamaTree", "graded": "accepted", "record": "record.json" },
