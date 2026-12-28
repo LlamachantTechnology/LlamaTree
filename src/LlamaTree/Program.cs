@@ -17,6 +17,16 @@ static class Program
         // --data: a separate profile's, from a starter that can't pass LLAMATREE_DATA (see WindowsHostStart).
         if (args is ["--host", "--data", { Length: > 0 } data, ..]) Environment.SetEnvironmentVariable("LLAMATREE_DATA", data);
         if (args is ["--host", ..]) return Hosting.SessionHost.Run();
+        // Engineering runs from a command line (a preview): a record replayed, a copy of one to share. No window, no session.
+        if (Teams.Engineering.EngineeringCli.Is(args))
+        {
+            // A window program has no console of its own on Windows: its parent's is used when there is one and nothing was redirected.
+            if (OperatingSystem.IsWindows() && !Console.IsOutputRedirected && AttachConsole(-1))
+                Console.SetOut(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true });
+            var code = Teams.Engineering.EngineeringCli.RunAsync(args, Sessions.SessionStore.AppDataFolder, Console.Out).GetAwaiter().GetResult();
+            Console.Out.Flush();
+            return code;
+        }
         // On a server, over SSH: the connection between a window elsewhere and this machine's session host (see HostBridge).
         if (args is ["--attach", ..]) return Hosting.HostBridge.Run();
         // A window showing a server's sessions: --remote user@server.
@@ -68,6 +78,9 @@ static class Program
         if (IsIconic(other.MainWindowHandle)) ShowWindow(other.MainWindowHandle, 9 /* SW_RESTORE */);
         SetForegroundWindow(other.MainWindowHandle);
     }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool AttachConsole(int processId);
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);

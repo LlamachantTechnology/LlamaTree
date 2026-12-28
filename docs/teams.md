@@ -201,6 +201,23 @@ Everything in it is an observation LlamaTree made on this computer, and the reco
 
 **A copy to share.** The record stays on this computer. **Write a copy to share…** writes `record.shared.md` and `record.shared.json` beside it, and leaves the full record as it is. In the copy, an argument after a flag that names a secret (`--token`, `--api-key`, `--password`, …), a value given to such a name (`-p:Password=…`, `DB_PASSWORD=…`), the sign-in part of a URL, and tokens in the shapes GitHub, OpenAI, Anthropic, Slack, AWS, Google and npm issue them are replaced by `<redacted>`; your home folder becomes `~`, the temporary folder `<temp>`, your account's name `<user>`, the computer's name `<host>`, and the fingerprint of the computer the checks ran on is left out. Commits, trees and digests stay, since they are what the record is checked by. This is done by rule: a secret written any other way is not found, so read the copy before you send it. LlamaTree sends it nowhere. A command with a redacted argument can't be replayed from the copy.
 
+The same copy can be made from a command line, from a record already written: `LlamaTree --engineering-share <path to record.json>` writes `record.shared.json` and `record.shared.md` beside it, prints where and how much was taken out, and sends nothing anywhere.
+
+**Replaying a record.** Someone with the repository and a run's `record.json` can run the record's commands again on the record's commit and see whether they come to the same:
+
+```
+LlamaTree --engineering-replay <path to record.json> --repo <folder of the repository>
+LlamaTree --engineering-replay <path to record.json> --repo <folder of the repository> --run
+```
+
+Without `--run` nothing is run. It prints what the replay needs, each marked `ok` or `MISSING` (the record can be read and isn't from a later LlamaTree; the folder is a Git repository; the record's commit is in it, and its files are the tree the record names; each command's program is found on this computer), and each command in its parts as it would be started, with where its program is and what access it has. Nothing is fetched and nothing installed for you.
+
+With `--run` it runs each set of checks in a new copy of the commit's files in a temporary folder, as a run does, and prints for each command what **matched** the record, what **DIFFERED** and what **couldn't be compared**: whether it ran, its exit code, how many tests ran, passed, failed and were skipped, which tests by name, and the tree. It then says what a replay doesn't show: what the checks printed isn't compared (it holds times and folders), and the reviews, your examples, the copies with a file broken on purpose and the comparison with the starting commit are not made again. A copy made to share whose commands had something taken out can't be replayed, and says so.
+
+A replay is a look and nothing more. It uses the commit, not your folder: your branches and uncommitted work are not touched, and it checks that afterwards. What it ran is deleted when it is done and is never a run's evidence, no result becomes verified by it or stops being, and it lands nothing. Taking the result stays the separate step the record gives, which the replay prints again at the end: `git merge --ff-only <commit>`, and then `git rev-parse HEAD` must print that commit and `git rev-parse HEAD^{tree}` the tree that was checked.
+
+Both commands are part of the preview, and say so and do nothing while it is off. They end with 0 when done (a replay: everything compared matched), 1 when a replay differed or could compare only part, 2 when something needed is missing, 3 when the preview is off. On Windows LlamaTree is a window program, so a command prompt doesn't wait for it: send its output through a pipe (`LlamaTree --engineering-replay … | more`) or to a file to read it in order. A separate profile is chosen as ever, with `LLAMATREE_DATA`.
+
 **When something isn't right.**
 
 - **A check fails, or a reviewer finds something.** LlamaTree gives the candidate to someone who writes, to be mended, and then checks and reviews the result again from nothing. Whoever mends it may change only the files the plan's tasks could; if that isn't enough, it asks you. It does this by itself up to twice: for what a reviewer found, and for a check that ran and failed where it passed before the run began. After that, or for a check that failed the same way before the run began, one that couldn't be run (a tool that isn't installed, a check that ran out of time), or one LlamaTree can't tell from a failure that was there before, it's yours: **Have it mended**, or **Accept as it is…** with a reason that is kept with the run. Nothing an AI says turns a failed check into a pass.
