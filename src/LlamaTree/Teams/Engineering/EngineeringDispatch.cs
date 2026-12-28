@@ -118,8 +118,10 @@ internal static class EngineeringPrompts
         var tail = $"\ntaskId {task.Id} · attemptId {attempt.AttemptId} · handoffId {attempt.HandoffId}\n"
             + "When you're done, hand in with engineering_submit (taskId, attemptId, handoffId, a summary"
             + (task.Kind == TaskKind.Review ? $", and verdict: \"{EngineeringScheduler.Clean}\" or \"{EngineeringScheduler.Findings}\"). "
-                : run.Limits.KeepSessions ? "). You needn't commit: LlamaTree records the folder as it is the moment you hand in, so finish writing first, and change nothing in it afterwards. Your session stays: if the run has another task for you, it's given to you here. "
-                : "). You needn't commit: LlamaTree records the folder as it is. ")
+                : "). You needn't commit. Handing in takes two calls. The first freezes your folder as it is at that moment and answers with the commit and tree it was frozen as and a captureToken: that answer is a provisional receipt, and nothing is recorded yet. "
+                    + "Then call engineering_submit again with the same taskId, attemptId and handoffId and that captureToken: only then is exactly that commit recorded as your result, and the answer says so. "
+                    + "So finish writing before the first call: what you write afterwards is not part of your result. "
+                    + (run.Limits.KeepSessions ? "Your session stays: if the run has another task for you, it's given to you here. " : ""))
             + "If you need a decision from the person first, ask with engineering_question. Only what you hand in through those tools counts: what you write here in the conversation doesn't.";
         const string shortened = "\nThis brief is shortened to fit one message, and says above where. Before you start, read the whole of it with engineering_brief, a page at a time: what is left out here binds you as much as what is not.\n";
 
@@ -208,7 +210,7 @@ internal static class EngineeringPrompts
 
 /// <summary>
 /// Carries out what a run's scheduler has decided and noted (<see cref="EngineeringRun.Operations"/>): making a worker's
-/// folder and starting its session, recording what it produced once it has handed in, combining the pieces, running the
+/// folder and starting its session, freezing what it produced once it has handed in, combining the pieces, running the
 /// checks, stopping sessions. Each is done once, after the intent is saved, outside the run's own queue, and its outcome
 /// goes back as a command, saved together with the step's being done (<see cref="Finish"/>); nothing here changes the
 /// run directly. A step that fails fails its attempt with the reason, and the work is left where it is.
@@ -316,9 +318,28 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     }
 
     /// <summary>
+    /// Reads what the sessions have used, beside whatever else is going on and in nobody's way: after a hand-in has
+    /// been frozen, never before it or between its steps, since reading transcripts takes time in which the folder
+    /// could still be written to. Counted as under way meanwhile, so a run isn't taken to be at rest.
+    /// </summary>
+    private void TallySoon()
+    {
+        lock (gate) running++;
+        _ = Task.Run(async () =>
+        {
+            try { await TallyAsync(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { /* numbers, not the run's result */ }
+            finally
+            {
+                lock (gate) running--;
+            }
+        }, CancellationToken.None);
+    }
+
+    /// <summary>
     /// Reads what each of the run's sessions has used so far from its agent's own transcript, and records what's new:
-    /// when work is handed in, and once more when the run is over. A session whose agent doesn't write that down is
-    /// left out, and the run's numbers say so.
+    /// once work that was handed in is frozen, and once more when the run is over. A session whose agent doesn't write
+    /// that down is left out, and the run's numbers say so.
     /// </summary>
     private async Task TallyAsync()
     {
@@ -378,7 +399,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
 
     /// <summary>Where the plan's tasks may write, as one text: the file broken on purpose is picked from there.</summary>
     internal static List<string> Scopes(EngineeringRun run) =>
-        [.. run.Tasks.Where(t => t.Kind == TaskKind.Implementation).SelectMany(t => t.WriteScopes).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(s => s, StringComparer.OrdinalIgnoreCase)];
+        [.. run.Tasks.Where(t => t.Kind == TaskKind.Implementation).SelectMany(t => t.WriteScopes).Distinct(StringComparer.Ordinal).OrderBy(s => s, StringComparer.Ordinal)];
 
     /// <summary>
     /// Whether the run holds a trying of its checks on its starting commit that stands for the checks, the plan and
@@ -527,8 +548,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 await LaunchAsync(run, op, task, attempt);
                 return;   // done by the session being bound, or by failing
             case EngineeringOperation.Capture:
-                try { await TallyAsync(); } catch (Exception ex) when (ex is not OutOfMemoryException) { }
-                outcome = await CaptureAsync(run, task, attempt);
+                // Nothing comes between the hand-in and the folder being read: what the sessions used is counted after.
+                try { outcome = await CaptureAsync(run, task, attempt); }
+                finally { TallySoon(); }
                 break;
             case EngineeringOperation.Integrate:
                 outcome = await IntegrateAsync(run, attempt);
@@ -545,7 +567,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 if (attempt is { Overdue: true } && AttemptStatus.Active(attempt.Status) && attempt.WorkerId != EngineeringScheduler.Host && task.CurrentAttemptId == attempt.AttemptId)
                 {
                     if (run.SessionOf(attempt) is { } late) sessions.Stop(run.LeadSessionId, late);
-                    outcome = new Interrupt(attempt.AttemptId, attempt.StartedAt == null
+                    outcome = new Interrupt(attempt.AttemptId, AttemptStatus.Frozen(attempt)
+                        ? $"Its folder was frozen as commit {attempt.FrozenCommit![..Math.Min(12, attempt.FrozenCommit.Length)]} when it handed in, and it didn't confirm that within {run.Limits.LaunchMinutes} minutes, so nothing was recorded as its result and its session was stopped. That commit is kept, and what it did is in {attempt.Worktree}."
+                        : attempt.StartedAt == null
                         ? $"It didn't start within {run.Limits.LaunchMinutes} minutes."
                         : $"It wasn't handed in within {run.Limits.TaskMinutes} minutes, so its session was stopped. What it did is in {attempt.Worktree}.");
                 }
@@ -675,11 +699,31 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         }
     }
 
+    /// <summary>For a test to hold a hand-in at the moment before its folder is read, and let it go when it chooses.</summary>
+    internal Func<EngineeringAttempt, Task>? BeforeFreeze { get; set; }
+
+    /// <summary>For a test to hold a hand-in once its folder is frozen and the commit kept, before the run is told of it.</summary>
+    internal Func<EngineeringAttempt, string, Task>? BeforeFrozenKept { get; set; }
+
+    /// <summary>Whose turn it is to freeze a hand-in, for each attempt, whichever dispatcher asks: one folder is never read by two at once.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> Freezing = new(StringComparer.Ordinal);
+
     /// <summary>
-    /// What a worker produced, recorded by the app once it has handed in: its folder as it is. A reviewer's session is
-    /// stopped first, and so is anyone's whose session isn't kept for a next task, or whose result is refused. Gives the
-    /// command that records it (or fails the attempt with why not); null when there's nothing of this attempt's to record.
+    /// What a worker produced, once it has handed in. A reviewer's session is stopped first and its folder compared
+    /// with what it was given (<see cref="ReviewedAsync"/>). The folder of someone who writes is frozen: read once, as
+    /// it is, into a commit that is kept under the run's ref for the attempt before anything else is done with it,
+    /// and checked there (it builds on what the task started from, and changes only what the task may). That commit
+    /// is not yet the result: the worker is told which commit and tree it is, and confirms them
+    /// (<see cref="ConfirmResult"/>), so its session stays until then. Gives the command that notes what was frozen,
+    /// or fails the attempt with why not; null when there's nothing of this attempt's to do.
     /// </summary>
+    /// <remarks>
+    /// The ref is made only if it isn't there, and one that is there is what was frozen: a first go at this step may
+    /// have got as far as keeping the folder (LlamaTree closed, or the note of it couldn't be saved), and then that
+    /// commit is offered again, never the folder as it has become since. When the folder can't be read, the commit
+    /// can't be kept or its tree can't be read, nothing is frozen and the attempt fails saying so: a capture that
+    /// isn't certain is never taken for one that is.
+    /// </remarks>
     private async Task<EngineeringCommand?> CaptureAsync(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt)
     {
         if (attempt.Status != AttemptStatus.Submitted || task.CurrentAttemptId != attempt.AttemptId) return null;
@@ -689,22 +733,34 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             End();   // nothing more is written to what's kept to be looked at
             return new Fail(attempt.AttemptId, why);
         }
-        if (task.Kind == TaskKind.Review || !run.Limits.KeepSessions) End();
-        if (task.Kind == TaskKind.Review) return await ReviewedAsync(run, attempt);
-        if (attempt.Worktree == null || attempt.StartCommit == null) return Refuse("LlamaTree has no record of the folder this was worked on in.");
-        // A first go at this step may have got as far as keeping the folder (LlamaTree closed, or its record couldn't
-        // be saved): that's the folder as it was handed in, and what's recorded.
-        var output = await CandidateBuilder.RetainedAsync(run.RepoIdentity, run.RunId, attempt.AttemptId);
-        if (output == null)
+        if (task.Kind == TaskKind.Review)
         {
-            output = await changes.SnapshotAsync(attempt.Worktree);
-            if (output == null) return Refuse($"What's in {attempt.Worktree} couldn't be recorded. The folder is left as it is.");
-            // Kept first: a refused result is still worth looking at.
-            if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, output) is { } notKept) return Refuse(notKept);
+            End();
+            return await ReviewedAsync(run, attempt);
         }
-        if (await CandidateBuilder.CheckOutputAsync(run.RepoIdentity, attempt.StartCommit, output, task.WriteScopes) is { } refused)
-            return Refuse(refused + $" The work is kept in {attempt.Worktree}.");
-        return new Capture(attempt.AttemptId, output);
+        if (attempt.Worktree == null || attempt.StartCommit == null) return Refuse("LlamaTree has no record of the folder this was worked on in.");
+        var turn = Freezing.GetOrAdd(run.RepoIdentity + "\n" + run.RunId + "\n" + attempt.AttemptId, _ => new SemaphoreSlim(1, 1));
+        await turn.WaitAsync();
+        try
+        {
+            var output = await CandidateBuilder.RetainedAsync(run.RepoIdentity, run.RunId, attempt.AttemptId);
+            if (output == null)
+            {
+                if (BeforeFreeze is { } hold) await hold(attempt);
+                output = await changes.SnapshotAsync(attempt.Worktree);
+                if (output == null) return Refuse($"What's in {attempt.Worktree} couldn't be read, so nothing was frozen and nothing is recorded as this task's result. The folder is left as it is.");
+                // Kept first, and only if nothing is kept for this attempt yet: a refused result is still worth looking at.
+                if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, output) is { } notKept)
+                    return Refuse($"The folder was read as commit {output}, and that couldn't be kept for the run, so nothing was frozen and nothing is recorded as this task's result. {notKept} The folder is left as it is in {attempt.Worktree}.");
+            }
+            if (await CandidateBuilder.TreeOfAsync(run.RepoIdentity, output) is not { } tree)
+                return Refuse($"What was frozen for this hand-in (commit {output}) couldn't be read back, so nothing is recorded as this task's result. The work is kept in {attempt.Worktree}.");
+            if (await CandidateBuilder.CheckOutputAsync(run.RepoIdentity, attempt.StartCommit, output, task.WriteScopes) is { } refused)
+                return Refuse(refused + $" The work is kept in {attempt.Worktree}.");
+            if (BeforeFrozenKept is { } kept) await kept(attempt, output);
+            return new Freeze(attempt.AttemptId, output, tree);
+        }
+        finally { turn.Release(); }
     }
 
     /// <summary>
@@ -733,11 +789,11 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     {
         if (attempt.Status != AttemptStatus.Running) return null;
         // A first go at this step may have got as far as keeping the candidate (LlamaTree closed, or its record couldn't be saved): that's the one.
-        if (await CandidateBuilder.RetainedAsync(run.RepoIdentity, run.RunId, attempt.AttemptId) is { } kept) return new Capture(attempt.AttemptId, kept);
+        if (await CandidateBuilder.RetainedAsync(run.RepoIdentity, run.RunId, attempt.AttemptId) is { } kept) return new Capture(attempt.AttemptId, kept, OutputTree: await CandidateBuilder.TreeOfAsync(run.RepoIdentity, kept));
         var candidate = await CandidateBuilder.CombineAsync(run.RepoIdentity, attempt.InputCommits);
         if (candidate.Status != CombineStatus.Clean) return new Fail(attempt.AttemptId, Why(candidate, "The pieces"));
         if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, candidate.Commit!) is { } notKept) return new Fail(attempt.AttemptId, notKept);
-        return new Capture(attempt.AttemptId, candidate.Commit);
+        return new Capture(attempt.AttemptId, candidate.Commit, OutputTree: candidate.Tree);
     }
 
     private async Task<EngineeringCommand?> VerifyAsync(EngineeringRun run, EngineeringAttempt attempt)

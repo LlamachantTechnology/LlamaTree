@@ -76,7 +76,8 @@ internal static partial class PlanValidator
                 if (Scope(raw, out var why) is { } scope) own.Add(scope);
                 else errors.Add($"{name}: the write scope \"{Shown(raw)}\" {why}.");
             if (own.Count > MaxScopes) errors.Add($"{name} has {own.Count} write scopes; a task has up to {MaxScopes}.");
-            scopes.Add(own.Distinct(StringComparer.OrdinalIgnoreCase).ToList());
+            // Kept as written, each once: what a task may change is said by exact Git paths, and src/ is not Src/.
+            scopes.Add(own.Distinct(StringComparer.Ordinal).ToList());
         }
 
         // What each depends on, by place in the plan; then an order with every task after what it needs.
@@ -193,7 +194,9 @@ internal static partial class PlanValidator
 
     /// <summary>
     /// Whether two tasks could change the same file. No scopes means anywhere, which overlaps everything. Names are
-    /// compared without case, whatever the file system: two that differ only in case are treated as one, the safe way round.
+    /// compared without case, whatever the file system: two that differ only in case are treated as one, the safe way
+    /// round. This settles only which tasks run at the same time. What a task may change is another question, answered
+    /// by exact paths (<see cref="CandidateBuilder.CheckOutputAsync"/>): never read this as leave to write.
     /// </summary>
     public static bool Overlap(IReadOnlyList<string> a, IReadOnlyList<string> b)
     {

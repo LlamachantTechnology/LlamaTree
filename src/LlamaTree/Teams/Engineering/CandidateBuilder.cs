@@ -150,13 +150,30 @@ internal static partial class CandidateBuilder
         var diff = await GitService.RunAsync(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", input, output, "--"], maxOutputBytes: 4 << 20);
         if (!diff.Ok || diff.Truncated) return "Git couldn't list what the result changed" + (diff.Truncated ? ": it's too much to check." : ": " + diff.Error.Trim());
         var outside = diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries).Where(p => !Within(p, scopes)).ToList();
-        return outside.Count == 0 ? null
-            : $"The result changes {outside.Count} file{(outside.Count == 1 ? "" : "s")} outside what the task may change ({string.Join(", ", scopes)}): {string.Join(", ", outside.Take(10))}{(outside.Count > 10 ? "…" : "")}";
+        if (outside.Count == 0) return null;
+        // One that is outside only by how its name is cased is said to be: on Windows or macOS the two look like one file.
+        var cased = outside.FirstOrDefault(p => Within(p, scopes, StringComparison.OrdinalIgnoreCase));
+        return $"The result changes {outside.Count} file{(outside.Count == 1 ? "" : "s")} outside what the task may change ({string.Join(", ", scopes)}): {string.Join(", ", outside.Take(10))}{(outside.Count > 10 ? "…" : "")}"
+            + (cased == null ? "" : $" Paths are compared exactly as Git names them, capitals included: {cased} is not under a scope that is written in another case.");
     }
 
-    /// <summary>Whether the file <paramref name="path"/> is one of <paramref name="scopes"/> or inside one (a folder ends in "/"; without it, it's that file or that folder).</summary>
-    private static bool Within(string path, IReadOnlyList<string> scopes) =>
-        scopes.Any(s => path.Equals(s.TrimEnd('/'), StringComparison.OrdinalIgnoreCase) || path.StartsWith(s.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase));
+    /// <summary>
+    /// Whether the file <paramref name="path"/> is one of <paramref name="scopes"/> or inside one (a folder ends in "/";
+    /// without it, it's that file or that folder). By the exact characters of the path as Git tracks it: Git keeps
+    /// src/Rule.cs and Src/Rule.cs as two files, so leave to change one is not leave to change the other, whatever
+    /// the disk under the checkout makes of case. (Which tasks may run at once is decided apart from this, and without
+    /// case: <see cref="PlanValidator.Overlap"/>.)
+    /// </summary>
+    internal static bool Within(string path, IReadOnlyList<string> scopes, StringComparison how = StringComparison.Ordinal) =>
+        scopes.Any(s => path.Equals(s.TrimEnd('/'), how) || path.StartsWith(s.TrimEnd('/') + "/", how));
+
+    /// <summary>The tree of <paramref name="commit"/>: the files themselves, whatever commit holds them. Null when Git can't say.</summary>
+    public static async Task<string?> TreeOfAsync(string repo, string commit)
+    {
+        if (!IsSha(commit)) return null;
+        var r = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", commit + "^{tree}"]);
+        return r.Ok && IsSha(r.Text.Trim()) ? r.Text.Trim() : null;
+    }
 
     // ---------------------------------------------------------------- a copy with one file broken
 

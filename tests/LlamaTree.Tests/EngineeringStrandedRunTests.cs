@@ -341,7 +341,8 @@ public class EngineeringStrandedRunTests
         {
             var run = Run;
             return run.Tasks.FirstOrDefault(t => run.Attempt(t.CurrentAttemptId) is { } a
-                && (a.Status == AttemptStatus.Submitted || (a.Status == AttemptStatus.Running && a.WorkerId == EngineeringScheduler.Host))
+                // A hand-in that is frozen waits for its worker to confirm it, not for LlamaTree.
+                && ((a.Status == AttemptStatus.Submitted && !AttemptStatus.Frozen(a)) || (a.Status == AttemptStatus.Running && a.WorkerId == EngineeringScheduler.Host))
                 && !run.Operations.Any(o => o.AttemptId == a.AttemptId && o.State == EngineeringOperation.PendingState));
         }
 
@@ -358,12 +359,38 @@ public class EngineeringStrandedRunTests
                 File.WriteAllText(Path.Combine(Run.Attempt(Task(key).CurrentAttemptId)!.Worktree!, key + ".txt"), "5\n");
         }
 
-        /// <summary>The writer with the task hands in, as its agent would through the run's tool.</summary>
+        /// <summary>The writer with the task hands in, as its agent would through the run's tool: both steps, one after the other.</summary>
         public async Task HandInAsync(string key)
+        {
+            await OfferAsync(key);
+            await ConfirmAsync(key);
+        }
+
+        /// <summary>The first step of handing in: LlamaTree is then to freeze the writer's folder.</summary>
+        public async Task OfferAsync(string key)
         {
             var a = Run.Attempt(Task(key).CurrentAttemptId)!;
             var r = await Coordinator.SendAsync(new SubmitResult(Guid.NewGuid().ToString("N"), a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Done."));
             Assert.True(r.Ok, r.Message);
+        }
+
+        /// <summary>
+        /// The second step, once the folder is frozen: the writer confirms exactly what was frozen, and that is
+        /// recorded. Told that it couldn't be saved, it sends the same confirmation again, as an agent would.
+        /// </summary>
+        public async Task ConfirmAsync(string key)
+        {
+            var id = Task(key).CurrentAttemptId!;
+            await UntilAsync(() => !AttemptStatus.CapturePending(Run.Attempt(id)!), "the folder that was handed in to be frozen");
+            if (Run.Attempt(id) is not { } a || !AttemptStatus.Frozen(a)) return;
+            var confirm = new ConfirmResult(Guid.NewGuid().ToString("N"), a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, EngineeringScheduler.CaptureToken(a)!);
+            for (var again = 0; ; again++)
+            {
+                var r = await Coordinator.SendAsync(confirm);
+                if (r.Code == "not_saved" && again < 5) continue;
+                Assert.True(r.Ok, r.Message);
+                return;
+            }
         }
 
         public async Task WritersHandInAsync()
@@ -401,7 +428,8 @@ public class EngineeringStrandedRunTests
     public async Task A_handed_in_task_whose_record_couldnt_be_saved_once_isnt_left_handed_in_for_good()
     {
         await using var f = new Fixture();
-        f.FailTheSaveWhere(run => run.Tasks.Any(t => t.Key == "a" && t.Status == WorkStatus.Accepted));
+        // What LlamaTree itself keeps of a hand-in is that its folder is frozen: that is the save that fails once here.
+        f.FailTheSaveWhere(run => run.Tasks.Any(t => t.Key == "a" && run.Attempt(t.CurrentAttemptId)?.FrozenCommit != null));
         await f.WritersHandInAsync();
 
         await f.AtRestAsync(() => f.Task("a").Status is WorkStatus.Accepted or WorkStatus.Failed or WorkStatus.Interrupted, "the first piece to be recorded, or held for the person");
@@ -441,15 +469,16 @@ public class EngineeringStrandedRunTests
     {
         await using var f = new Fixture();
         var failing = true;
-        f.FailSavesWhile(run => Volatile.Read(ref failing) && run.Tasks.Any(t => t.Key == "a" && t.Status == WorkStatus.Accepted));
+        f.FailSavesWhile(run => Volatile.Read(ref failing) && run.Tasks.Any(t => t.Key == "a" && run.Attempt(t.CurrentAttemptId)?.FrozenCommit != null));
         await f.WritersStartAsync();
-        await f.HandInAsync("a");
+        await f.OfferAsync("a");
 
         await f.UntilAsync(() => f.Told.Any(t => t != null), "the person to be told the run can't be saved");
         Assert.Contains("can't save this run", f.Told.First(t => t != null));
         Assert.Equal(WorkStatus.Submitted, f.Task("a").Status);   // nothing was lost, and nothing pretended
 
         Volatile.Write(ref failing, false);   // the disk is writable again
+        await f.ConfirmAsync("a");
         await f.UntilAsync(() => f.Task("a").Status == WorkStatus.Accepted && f.Told.Last() == null, "the piece to be recorded and the notice withdrawn");
     }
 
@@ -476,15 +505,17 @@ public class EngineeringStrandedRunTests
     public async Task What_was_handed_in_is_recorded_when_LlamaTree_reopens_though_it_closed_half_way_through_recording_it()
     {
         await using var f = new Fixture();
-        // From the moment the first piece's record is to be saved, nothing can be, and LlamaTree is then closed: its
-        // folder has been kept as a commit by then, and the run's file still says it's handed in and to be recorded.
-        f.FailSavesFrom(run => run.Tasks.Any(t => t.Key == "a" && t.Status == WorkStatus.Accepted));
+        // From the moment the first piece's folder is noted as frozen, nothing can be saved, and LlamaTree is then
+        // closed: its folder has been kept as a commit by then, and the run's file still says it's handed in and to be frozen.
+        f.FailSavesFrom(run => run.Tasks.Any(t => t.Key == "a" && run.Attempt(t.CurrentAttemptId)?.FrozenCommit != null));
         await f.WritersStartAsync();
-        await f.HandInAsync("a");
+        await f.OfferAsync("a");
         await f.UntilAsync(() => f.SavesFailed > 0, "the first piece's record to fail to save");
         Assert.Equal(WorkStatus.Submitted, f.Task("a").Status);
 
         await f.ReopenAsync();
+        // The commit kept before it closed is offered again, and the writer confirms it.
+        await f.ConfirmAsync("a");
 
         await f.UntilAsync(() => f.Dispatch.Idle && f.Task("a").Status != WorkStatus.Submitted, "the first piece to be recorded, or held for the person");
         var a = f.Task("a");

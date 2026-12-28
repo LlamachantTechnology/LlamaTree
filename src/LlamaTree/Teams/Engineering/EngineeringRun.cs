@@ -65,6 +65,18 @@ internal static class AttemptStatus
         Interrupted = "interrupted", Failed = "failed", Revoked = "revoked";
 
     public static bool Active(string status) => status is Reserved or Running or Blocked or Submitted;
+
+    /// <summary>
+    /// Whether a worker's hand-in is still to be frozen: it has handed in work that changes files, and LlamaTree has
+    /// not yet kept its folder as a commit. Its folder is its own meanwhile, and nothing is its result.
+    /// </summary>
+    public static bool CapturePending(EngineeringAttempt a) => a is { Status: Submitted, FrozenCommit: null };
+
+    /// <summary>
+    /// Whether a worker's hand-in is frozen and waits for the worker to confirm it: the commit is kept, and becomes the
+    /// task's result only when the worker sends back the token it was given for exactly that commit and tree.
+    /// </summary>
+    public static bool Frozen(EngineeringAttempt a) => a is { Status: Submitted, FrozenCommit: not null, FrozenTree: not null };
 }
 
 /// <summary>The limits the person agreed to before the run started.</summary>
@@ -187,6 +199,17 @@ internal sealed class EngineeringAttempt
     public string? OutputCommit { get; set; }
     /// <summary>The tree of <see cref="OutputCommit"/>: the files themselves, whatever commit holds them. Null when not noted (a run kept before it was, or a review).</summary>
     public string? OutputTree { get; set; }
+    /// <summary>
+    /// For a worker that changes files and has handed in: the commit LlamaTree froze its folder as, kept under the
+    /// run's ref for this attempt, and that commit's tree. Set once and never changed: a hand-in sent again is offered
+    /// this very commit, never the folder as it has become since. It is not the result until the worker has confirmed
+    /// it (<see cref="ConfirmResult"/>); then <see cref="OutputCommit"/> and <see cref="OutputTree"/> are these.
+    /// Null while the folder is still to be frozen (<see cref="AttemptStatus.CapturePending"/>), and for a review.
+    /// </summary>
+    public string? FrozenCommit { get; set; }
+    public string? FrozenTree { get; set; }
+    /// <summary>When the folder was frozen.</summary>
+    public DateTime? FrozenAt { get; set; }
     public string Status { get; set; } = AttemptStatus.Reserved;
     public string? Error { get; set; }
 }

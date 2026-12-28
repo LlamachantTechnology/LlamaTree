@@ -7,7 +7,8 @@ namespace LlamaTree.Panels;
 
 /// <summary>
 /// The tools of an engineering run, for the sessions in one: the lead reads where the run stands and gives it its plan;
-/// a worker reads its task and the whole of its brief, asks the person a question, and hands in. Who is calling is the session the call came in
+/// a worker reads its task and the whole of its brief, asks the person a question, and hands in (in two calls, when it
+/// changed files: the first has its folder frozen as a commit, the second confirms that commit as its result). Who is calling is the session the call came in
 /// on, never anything the call says: a worker is the session the app started for an attempt and noted before it
 /// existed. Every answer is a small JSON text with the run's version, so a caller can wait for what comes after it.
 /// </summary>
@@ -18,6 +19,17 @@ namespace LlamaTree.Panels;
 internal sealed class EngineeringTools(EngineeringRuns runs)
 {
     public const int DefaultWait = 25, MaxWait = 50, PageSize = 6000, MaxSummary = 8000, MaxQuestion = 2000, MaxRequestId = 100;
+
+    /// <summary>How long a first call to hand in waits for the folder to be frozen before it answers that it is still pending, and how many changed files an answer names.</summary>
+    public const int DefaultCaptureWait = 20, MaxNamed = 50;
+
+    /// <summary>What a confirmed hand-in's request is kept under: the id the worker gave, and this, so the two calls of one hand-in can carry the same id.</summary>
+    public const string ConfirmSuffix = "/confirm";
+
+    /// <summary>How long a confirming call may spend looking for what was written to the folder since it was frozen; past that it says it didn't look.</summary>
+    private static readonly TimeSpan LookFor = TimeSpan.FromSeconds(20);
+
+    private readonly Teams.ITeamChanges changes = new Teams.TeamSnapshots();
 
     /// <summary>
     /// Whether the tools are listed: fixed when LlamaTree starts, since an agent reads its tools once. With the preview
@@ -47,7 +59,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         var lead = run.LeadSessionId == session;
         var worker = lead ? null : run.Workers.FirstOrDefault(w => w.SessionId == session);
 
-        async Task<string> Send(EngineeringCommand command)
+        async Task<JsonObject> Taken(EngineeringCommand command)
         {
             var r = await coordinator.SendAsync(command);
             if (!r.Ok) throw No(r.Code ?? "refused", r.Message ?? "That wasn't taken.");
@@ -56,8 +68,9 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             if (r.AttemptId != null) answer["attemptId"] = r.AttemptId;
             if (r.QuestionId != null) answer["questionId"] = r.QuestionId;
             if (r.TaskIds != null) answer["taskIds"] = new JsonObject(r.TaskIds.Select(p => KeyValuePair.Create(p.Key, (JsonNode?)p.Value)));
-            return answer.ToJsonString();
+            return answer;
         }
+        async Task<string> Send(EngineeringCommand command) => (await Taken(command)).ToJsonString();
 
         switch (tool)
         {
@@ -97,8 +110,37 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             case "engineering_submit":
             {
                 if (worker == null) throw No("not_worker", "Only a worker hands in a task. As the lead you plan, and LlamaTree records the results.");
-                return await Send(new SubmitResult(Needed("requestId", MaxRequestId), worker.Id, Needed("taskId", 64), Needed("attemptId", 64), Needed("handoffId", 64),
-                    Needed("summary", MaxSummary), Text("verdict")));
+                var (request, taskId, attemptId, handoff) = (Needed("requestId", MaxRequestId), Needed("taskId", 64), Needed("attemptId", 64), Needed("handoffId", 64));
+
+                // The second step: the worker sends back the token it was given for what was frozen, and that commit
+                // and tree, and nothing else, become its result.
+                if (Text("captureToken")?.Trim() is { Length: > 0 } token)
+                {
+                    if (token.Length > 128) throw No("wrong_token", "That isn't a captureToken LlamaTree gave: send it exactly as it was given to you.");
+                    string[]? late = null;
+                    // Outside the run's own queue, and only for the caller's own frozen hand-in with the right token:
+                    // the commit must still be the one the run keeps for the attempt, and what the folder holds beyond
+                    // it by now is looked for, so the worker is told that it is not part of the result.
+                    if (coordinator.Run.Attempt(attemptId) is { } mine && mine.WorkerId == worker.Id && AttemptStatus.Frozen(mine) && EngineeringScheduler.CaptureToken(mine) == token)
+                    {
+                        string? pinned;
+                        try { pinned = await CandidateBuilder.RetainedAsync(run.RepoIdentity, run.RunId, mine.AttemptId); }
+                        catch (ArgumentException) { pinned = null; }
+                        if (pinned != mine.FrozenCommit)
+                            throw No("capture_uncertain", $"LlamaTree froze this hand-in as commit {mine.FrozenCommit}, and the run no longer keeps that commit for it ({(pinned == null ? "it keeps none" : "it keeps " + pinned)}). What would be recorded isn't certain, so nothing was. Tell the person: the task can be given out again.");
+                        late = await WrittenSinceAsync(run.RepoIdentity, mine, cancel);
+                    }
+                    var confirmed = await Taken(new ConfirmResult(request + ConfirmSuffix, worker.Id, taskId, attemptId, handoff, token));
+                    return (await HandInAsync(confirmed, coordinator.Run, attemptId, late)).ToJsonString();
+                }
+
+                var handed = await Taken(new SubmitResult(request, worker.Id, taskId, attemptId, handoff, Needed("summary", MaxSummary), Text("verdict")));
+                // A review changes no files: it is handed in with its verdict, in this one call.
+                if (coordinator.Run.TaskOf(coordinator.Run.Attempt(attemptId)?.TaskId)?.Kind == TaskKind.Review) return handed.ToJsonString();
+                // The first step: the hand-in is noted, and LlamaTree freezes the folder beside this call. Waited for
+                // a while, so that the answer can say what was frozen; the hand-in stands whether or not it is.
+                await FrozenAsync(coordinator, attemptId, Math.Clamp(Number("waitSeconds") ?? DefaultCaptureWait, 0, MaxWait), cancel);
+                return (await HandInAsync(handed, coordinator.Run, attemptId)).ToJsonString();
             }
 
             case "engineering_claim":
@@ -156,6 +198,85 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         throw No("unknown_tool", $"There's no tool {tool}.");
     }
 
+    /// <summary>Waits until the folder of <paramref name="attemptId"/>'s hand-in is frozen, or the hand-in is over some other way, for at most <paramref name="seconds"/>.</summary>
+    private async Task FrozenAsync(EngineeringCoordinator coordinator, string attemptId, int seconds, CancellationToken cancel)
+    {
+        static bool Pending(EngineeringRun r, string id) => r.Attempt(id) is { } a && AttemptStatus.CapturePending(a);
+        var runId = coordinator.Run.RunId;
+        if (seconds <= 0 || !Pending(coordinator.Run, attemptId)) return;
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void On(EngineeringRun r) { if (r.RunId == runId && !Pending(r, attemptId)) settled.TrySetResult(); }
+        runs.Changed += On;
+        try
+        {
+            if (Pending(coordinator.Run, attemptId)) await Task.WhenAny(settled.Task, Task.Delay(TimeSpan.FromSeconds(seconds), cancel));
+            cancel.ThrowIfCancellationRequested();   // the wait was given up: the hand-in stands, and is asked about again
+        }
+        finally { runs.Changed -= On; }
+    }
+
+    /// <summary>
+    /// The files in the folder of <paramref name="attempt"/> that differ now from what was frozen for it: written
+    /// since, and so no part of what is about to be confirmed. Looked for before the confirmation is sent, while the
+    /// folder is still the attempt's own. Null when that couldn't be told in time.
+    /// </summary>
+    private async Task<string[]?> WrittenSinceAsync(string repo, EngineeringAttempt attempt, CancellationToken cancel)
+    {
+        if (attempt.Worktree == null || !Directory.Exists(attempt.Worktree)) return null;
+        try
+        {
+            if (await changes.SnapshotAsync(attempt.Worktree).WaitAsync(LookFor, cancel) is not { } now) return null;
+            var differ = await Git.GitService.RunAsync(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", attempt.FrozenCommit!, now, "--"], ct: cancel, maxOutputBytes: 1 << 20, timeout: LookFor);
+            return differ.Ok && !differ.Truncated ? differ.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries) : null;
+        }
+        catch (TimeoutException) { return null; }
+    }
+
+    /// <summary>
+    /// What a worker is told of its hand-in as it stands in <paramref name="run"/>, added to <paramref name="answer"/>:
+    /// still to be frozen; frozen, with the commit, the tree and the token to confirm them with, said plainly not to
+    /// be a recorded result; or recorded, with the commit and tree that are the result. Always read from the run, so
+    /// the same call sent again is told of the very commit that was frozen the first time. Throws when the hand-in was
+    /// refused or is over, with why.
+    /// </summary>
+    /// <param name="late">For a confirmation: the files that differ in the folder from what was frozen, when that was looked for.</param>
+    private static async Task<JsonObject> HandInAsync(JsonObject answer, EngineeringRun run, string attemptId, string[]? late = null)
+    {
+        if (run.Attempt(attemptId) is not { } a) throw No("unknown_attempt", "There's no such attempt in this run.");
+        if (a.Status == AttemptStatus.Accepted && a.OutputCommit != null)
+        {
+            (answer["recorded"], answer["state"], answer["outputCommit"], answer["outputTree"]) = (true, "recorded", a.OutputCommit, a.OutputTree);
+            var beyond = late is { Length: > 0 } ? $" Your folder has changed since it was frozen ({Named(late)}): that is not part of your result. It is left in your folder, and kept as a commit of its own before the folder is used again or removed." : "";
+            if (late != null) answer["writtenSinceFrozen"] = new JsonArray([.. late.Take(MaxNamed).Select(p => (JsonNode)p)]);
+            answer["next"] = $"Recorded. Your task's result is commit {a.OutputCommit} (tree {a.OutputTree ?? "not noted"}), exactly as your folder was frozen, and nothing else.{beyond}";
+            return answer;
+        }
+        if (AttemptStatus.Frozen(a))
+        {
+            (answer["recorded"], answer["state"], answer["frozenCommit"], answer["frozenTree"], answer["captureToken"]) = (false, "frozen", a.FrozenCommit, a.FrozenTree, EngineeringScheduler.CaptureToken(a));
+            if (a.StartCommit != null && await Git.GitService.RunAsync(run.RepoIdentity, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", a.StartCommit, a.FrozenCommit!, "--"], maxOutputBytes: 1 << 20) is { Ok: true, Truncated: false } diff)
+            {
+                var files = diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+                (answer["changed"], answer["changedCount"]) = (new JsonArray([.. files.Take(MaxNamed).Select(p => (JsonNode)p)]), files.Length);
+            }
+            answer["next"] = $"PROVISIONAL: this is a receipt for what was frozen, not a recorded result. LlamaTree froze your folder as commit {a.FrozenCommit} (tree {a.FrozenTree}); changed lists the files that differ in it from where your task started. "
+                + $"If that is what you mean to hand in, call engineering_submit again with the same taskId, attemptId and handoffId and captureToken set to the one given here: only then is that commit recorded as your result. You have {run.Limits.LaunchMinutes} minutes to do so; after that the task is held for the person, with nothing recorded. "
+                + "Anything written to your folder after it was frozen is not in that commit and will not be part of your result. Handing in again without the token offers this same commit again; it never reads the folder anew.";
+            return answer;
+        }
+        if (AttemptStatus.CapturePending(a))
+        {
+            (answer["recorded"], answer["state"]) = (false, "capturePending");
+            answer["next"] = "PROVISIONAL: your hand-in is noted and nothing is recorded yet. LlamaTree is still freezing your folder; write nothing to it. Call engineering_submit again exactly as you just did (or engineering_status) for the commit it was frozen as and the captureToken, then confirm with that token.";
+            return answer;
+        }
+        throw a.Status == AttemptStatus.Failed
+            ? No("capture_refused", $"Your hand-in wasn't taken, and nothing is recorded as this task's result: {a.Error ?? "LlamaTree couldn't freeze your folder."}")
+            : No("superseded", "That attempt is over: the task was taken back or given out again. Nothing was recorded for it. Stop work on it.");
+    }
+
+    private static string Named(string[] files) => string.Join(", ", files.Take(5)) + (files.Length > 5 ? $", and {files.Length - 5} more" : "");
+
     /// <summary>What <paramref name="session"/> may see of <paramref name="run"/>: the lead the whole board; a worker its own task and nothing of anyone else's.</summary>
     internal static JsonObject View(EngineeringRun run, string session)
     {
@@ -182,6 +303,9 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 if (t.Exception != null) o["acceptedAsItIsBecause"] = t.Exception;
                 if (run.Attempt(t.CurrentAttemptId) is { } a)
                 {
+                    // Handed in by someone who writes, and not yet the task's result: which of the two steps it waits for.
+                    if (t.Kind != TaskKind.Review && a.Status == AttemptStatus.Submitted)
+                        o["handIn"] = AttemptStatus.Frozen(a) ? $"frozen as commit {a.FrozenCommit}, waiting for its worker to confirm it: not recorded yet" : "capture pending: LlamaTree is freezing its folder, and nothing is recorded yet";
                     if (a.Summary != null) o["summary"] = a.Summary;
                     if (a.Verdict != null) o["verdict"] = a.Verdict;
                 }
@@ -241,6 +365,11 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         // The whole of what it was given, by the name of its exact text: read a page at a time with engineering_brief.
         var brief = EngineeringPrompts.Whole(run, task, attempt);
         view["task"]!["brief"] = new JsonObject { ["briefVersion"] = EngineeringPrompts.VersionOf(brief), ["characters"] = brief.Length, ["pages"] = (brief.Length + PageSize - 1) / PageSize };
+        // Its hand-in, while that isn't yet its result: what was frozen and the token to confirm it with, or that the folder is still to be frozen.
+        if (task.Kind != TaskKind.Review && attempt.Status == AttemptStatus.Submitted)
+            view["task"]!["handIn"] = AttemptStatus.Frozen(attempt)
+                ? new JsonObject { ["recorded"] = false, ["state"] = "frozen", ["frozenCommit"] = attempt.FrozenCommit, ["frozenTree"] = attempt.FrozenTree, ["captureToken"] = EngineeringScheduler.CaptureToken(attempt) }
+                : new JsonObject { ["recorded"] = false, ["state"] = "capturePending" };
         view["goal"] = run.Goal;
         // What the person ruled in or out for the whole run binds whoever does a part of it: all of it, as the lead sees it.
         if (run.Constraints.Count > 0) view["constraints"] = new JsonArray([.. run.Constraints.Select(c => (JsonNode)c)]);
@@ -250,10 +379,12 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         view["next"] = attempt.Status switch
         {
             AttemptStatus.Blocked => "You're waiting for the person's answer. Wait with engineering_wait (afterVersion: this version); the answer appears under questions.",
-            AttemptStatus.Submitted => "Handed in. LlamaTree records what's in your folder; there's nothing more to do.",
+            AttemptStatus.Submitted when task.Kind == TaskKind.Review => "Handed in. LlamaTree checks that your folder is as it was given to you; there's nothing more to do.",
+            AttemptStatus.Submitted when AttemptStatus.Frozen(attempt) => $"Not recorded yet. LlamaTree froze your folder as commit {attempt.FrozenCommit} (tree {attempt.FrozenTree}). To make that your result, call engineering_submit with taskId, attemptId, handoffId and the captureToken under task.handIn. What you write to the folder now is not part of it.",
+            AttemptStatus.Submitted => "Not recorded yet. LlamaTree is freezing your folder: write nothing to it. Wait with engineering_wait (afterVersion: this version); task.handIn then carries the commit it was frozen as and the captureToken to confirm it with through engineering_submit.",
             _ => task.Kind == TaskKind.Review
                 ? "Read the candidate in your folder, change nothing, and hand in with engineering_submit: a summary, and verdict \"clean\" or \"findings\"."
-                : "Do the task in your folder and hand in with engineering_submit. You needn't commit. If you can't go on without a decision, ask with engineering_question. The whole brief of the task, if what you were sent was shortened, is read with engineering_brief.",
+                : "Do the task in your folder and hand in with engineering_submit, in two calls: the first (with a summary) freezes your folder and answers with a captureToken, the second (with that captureToken) records what was frozen as your result. You needn't commit. If you can't go on without a decision, ask with engineering_question. The whole brief of the task, if what you were sent was shortened, is read with engineering_brief.",
         };
         return view;
     }
@@ -306,18 +437,20 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
           },
           {
             "name": "engineering_submit",
-            "description": "For a worker in an engineering run: hands in your task. LlamaTree then stops this session and records your folder as it is (you needn't commit), so finish writing first. Only this counts as done: what you say in the conversation doesn't.",
+            "description": "For a worker in an engineering run: hands in your task. A review is handed in with one call (summary and verdict). Work that changes files takes two calls, and only the second records anything. First call (summary, no captureToken): LlamaTree freezes your folder as it is at that moment (you needn't commit) into a commit it keeps, and answers with recorded false, the frozenCommit and frozenTree, the files changed, and a captureToken. That answer is a provisional receipt, not a recorded result. Second call (same taskId, attemptId and handoffId, and that captureToken): exactly that commit and tree are recorded as your result, and the answer says recorded true with outputCommit and outputTree. Finish writing before the first call: what is written to the folder after it was frozen is never part of the result, and a first call sent again offers the same frozen commit, it never reads the folder again. Only a recorded result counts as done: what you say in the conversation doesn't.",
             "inputSchema": {
               "type": "object",
               "properties": {
-                "requestId": { "type": "string", "description": "An id of your own for this request. Sent again unchanged, it gets the same answer." },
+                "requestId": { "type": "string", "description": "An id of your own for this hand-in; both of its calls may carry the same one. A call sent again unchanged gets the same answer." },
                 "taskId": { "type": "string" },
                 "attemptId": { "type": "string" },
                 "handoffId": { "type": "string", "description": "The id your task was handed to you with." },
-                "summary": { "type": "string", "description": "What you did, or for a review what you found and where, written for whoever acts next." },
-                "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "For a review only, and required there: clean when nothing needs fixing." }
+                "summary": { "type": "string", "description": "What you did, or for a review what you found and where, written for whoever acts next. Required in the first call; the second needs none." },
+                "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "For a review only, and required there: clean when nothing needs fixing." },
+                "captureToken": { "type": "string", "description": "For the second call only: the captureToken the first call answered with, exactly as given. It stands for one frozen commit and tree; with it, that commit is recorded as your result." },
+                "waitSeconds": { "type": "integer", "description": "For the first call: how long to wait for the folder to be frozen before answering that it is still pending, up to 50 seconds. Default 20." }
               },
-              "required": ["requestId", "taskId", "attemptId", "handoffId", "summary"]
+              "required": ["requestId", "taskId", "attemptId", "handoffId"]
             }
           },
           {

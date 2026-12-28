@@ -177,7 +177,8 @@ public class EngineeringGitTests
         Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, f.Base, a, []));               // no scopes: anywhere
         Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, f.Base, a, ["a.txt"]));
         Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, a, deep, ["src/Leave/"]));
-        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, a, deep, ["SRC"]));            // a folder named without its "/"
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, a, deep, ["src"]));            // a folder named without its "/"
+        Assert.Contains("outside", await CandidateBuilder.CheckOutputAsync(f.Repo.Root, a, deep, ["SRC"]));   // and never one that only reads alike: Git has no path SRC/Leave/Rule.cs
         Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, a, a, ["docs/"]));             // nothing changed
 
         // Outside what it may change: named.
@@ -233,5 +234,129 @@ public class EngineeringGitTests
         var half = await CandidateBuilder.BaseAsync(f.Repo.Root);
         Assert.Null(half.Commit);
         Assert.Contains("half done", half.Problem);
+    }
+
+    // ---------------------------------------------------------------- paths, exactly as Git names them
+
+    /// <summary>
+    /// A commit on <paramref name="parent"/> whose tree is its parent's with <paramref name="changes"/> made (null
+    /// content: the path removed), built in an index of its own and never on disk: Windows and macOS can't hold two
+    /// files whose names differ only by case, and Git tracks them all the same.
+    /// </summary>
+    private static async Task<string> PlumbedAsync(TempRepo repo, string parent, params (string Path, string? Content)[] changes)
+    {
+        var index = Path.Combine(Path.GetTempPath(), "lt-test-index-" + Guid.NewGuid().ToString("N"));
+        var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index };
+        async Task<string> Git(string? stdin, params string[] args)
+        {
+            var r = await LlamaTree.Git.GitService.RunAsync(repo.Root, ["-c", "core.ignorecase=false", .. args], stdin: stdin, environment: env);
+            Assert.True(r.Ok, $"git {string.Join(' ', args)}: {r.Error}");
+            return r.Text.Trim();
+        }
+        try
+        {
+            await Git(null, "read-tree", parent);
+            foreach (var (path, content) in changes)
+                if (content == null) await Git(null, "update-index", "--force-remove", "--", path);
+                else await Git(null, "update-index", "--add", "--cacheinfo", $"100644,{await Git(content, "hash-object", "-w", "--stdin")},{path}");
+            return await Git(null, "commit-tree", await Git(null, "write-tree"), "-p", parent, "-m", "made in the index");
+        }
+        finally
+        {
+            foreach (var file in new[] { index, index + ".lock" })
+                try { File.Delete(file); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private static string[] Tracked(TempRepo repo, string commit) => repo.Git("ls-tree", "-r", "--name-only", commit).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    [Fact]
+    public async Task A_path_is_inside_a_scope_only_by_its_exact_name_so_Src_is_not_src()
+    {
+        using var f = new Fixture();
+        f.Repo.Commit(("src/Rule.cs", "rule\n"));
+        var start = f.Head();
+        // Git tracks both names at once, whatever the disk under the checkout could hold.
+        var upper = await PlumbedAsync(f.Repo, start, ("Src/Rule.cs", "another rule\n"));
+        Assert.Equal(["Src/Rule.cs", "src/Rule.cs"], Tracked(f.Repo, upper).Where(p => p.EndsWith("Rule.cs")).Order(StringComparer.Ordinal));
+        var lower = await PlumbedAsync(f.Repo, start, ("src/Rule.cs", "rule, changed\n"));
+        var both = await PlumbedAsync(f.Repo, upper, ("src/Rule.cs", "rule, changed\n"));
+
+        // Allowed under the scope that names it, as a folder or as the file itself, and where anything is allowed.
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, upper, ["Src/"]));
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, upper, ["Src/Rule.cs"]));
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, upper, ["Src"]));
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, upper, []));
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, lower, ["src/"]));
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, both, ["src/", "Src/"]));
+
+        // Refused under one that differs by case, in the folder's name or the file's: it is another tracked path.
+        foreach (var scope in new[] { "src/", "src/Rule.cs", "SRC", "Src/rule.cs" })
+        {
+            var refused = await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, upper, [scope]);
+            Assert.True(refused != null, $"A change to Src/Rule.cs was accepted under the scope {scope}.");
+            Assert.Contains("1 file outside", refused);
+            Assert.Contains("Src/Rule.cs", refused);
+        }
+        Assert.Contains("src/Rule.cs", await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, lower, ["Src/"]));
+        // With both changed and one scope, only the other is outside.
+        var one = await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, both, ["src/"]);
+        Assert.Contains("1 file outside", one);
+        Assert.Contains(": Src/Rule.cs", one);
+        // The file broken on purpose is picked the same way: from what the scopes name exactly.
+        Assert.Equal("Src/Rule.cs", await CandidateBuilder.SourceToBreakAsync(f.Repo.Root, both, ["Src/"]));
+        Assert.Equal("src/Rule.cs", await CandidateBuilder.SourceToBreakAsync(f.Repo.Root, both, ["src/"]));
+    }
+
+    [Fact]
+    public async Task A_rename_that_changes_only_case_changes_both_names_and_each_must_be_allowed()
+    {
+        using var f = new Fixture();
+        f.Repo.Commit(("src/Rule.cs", "rule\n"), ("src/Other.cs", "other\n"));
+        var start = f.Head();
+
+        // The file's name: src/Rule.cs becomes src/rule.cs.
+        var file = await PlumbedAsync(f.Repo, start, ("src/Rule.cs", null), ("src/rule.cs", "rule\n"));
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, file, ["src/"]));
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, file, ["src/Rule.cs", "src/rule.cs"]));
+        Assert.Contains(": src/rule.cs", await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, file, ["src/Rule.cs"]));   // the new name isn't its to make
+        Assert.Contains(": src/Rule.cs", await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, file, ["src/rule.cs"]));   // nor the old one its to remove
+
+        // The folder's name: src/ becomes Src/, with everything in it.
+        var folder = await PlumbedAsync(f.Repo, start, ("src/Rule.cs", null), ("src/Other.cs", null), ("Src/Rule.cs", "rule\n"), ("Src/Other.cs", "other\n"));
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, folder, ["src/", "Src/"]));
+        var half = await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, folder, ["src/"]);
+        Assert.Contains("2 files outside", half);
+        Assert.Contains("Src/Other.cs, Src/Rule.cs", half);
+        Assert.Contains("2 files outside", await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, folder, ["Src/"]));
+    }
+
+    [Fact]
+    public async Task Nested_folders_and_names_that_only_begin_alike_are_told_apart_exactly()
+    {
+        using var f = new Fixture();
+        f.Repo.Commit(("src/Core/Rule.cs", "rule\n"));
+        var start = f.Head();
+        var deep = await PlumbedAsync(f.Repo, start, ("src/Core/Rule.cs", "rule, changed\n"));
+        var cased = await PlumbedAsync(f.Repo, start, ("src/core/Rule.cs", "another\n"));   // a folder further down that differs by case
+        var beside = await PlumbedAsync(f.Repo, start, ("src/Core/Rule.cs.bak", "kept\n"), ("src/Corelib/Rule.cs", "lib\n"), ("srcs/Rule.cs", "elsewhere\n"));
+
+        // Inside: by the folder above, by the nested folder, by the file.
+        foreach (var scope in new[] { "src/", "src", "src/Core/", "src/Core", "src/Core/Rule.cs" })
+            Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, deep, [scope]));
+        // The folder above holds the nested one however that is written; the nested scope holds only its exact name.
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, cased, ["src/"]));
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, cased, ["src/core/"]));
+        Assert.Contains(": src/core/Rule.cs", await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, cased, ["src/Core/"]));
+        Assert.Contains(": src/core/Rule.cs", await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, cased, ["src/Core/Rule.cs"]));
+        Assert.Contains(": src/core/Rule.cs", await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, cased, ["Src/core/"]));
+
+        // Beside: a name that only begins like the scope is not inside it.
+        Assert.Null(await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, beside, ["src/Core/Rule.cs.bak", "src/Corelib/", "srcs/"]));
+        var outside = await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, beside, ["src/Core/Rule.cs", "src/Core", "src/Cor/", "src"]);
+        Assert.Contains("1 file outside", outside);
+        Assert.Contains(": srcs/Rule.cs", outside);
+        var all = await CandidateBuilder.CheckOutputAsync(f.Repo.Root, start, beside, ["src/Core/Rule.cs", "src/Cor/"]);
+        Assert.Contains("3 files outside", all);
     }
 }

@@ -101,12 +101,21 @@ public class EngineeringDispatchTests
                     throw new TimeoutException($"Waited a minute for: {what}. Tasks: {string.Join(", ", Run.Tasks.Select(t => $"{t.Kind}/{t.Key}={t.Status} {t.Note}"))}");
         }
 
-        /// <summary>The worker with a task hands in, as its agent would through the run's tool.</summary>
+        /// <summary>
+        /// The worker with a task hands in, as its agent would through the run's tool. A review is one step. Work that
+        /// changes files is two: handed in, and then, once LlamaTree has frozen the folder, confirmed with the token
+        /// for exactly what was frozen. A hand-in that is refused when it is frozen is left refused, with why on its task.
+        /// </summary>
         public async Task HandInAsync(EngineeringTask task, string? verdict = null)
         {
             var a = Attempt(task);
             var r = await Coordinator.SendAsync(new SubmitResult(Guid.NewGuid().ToString("N"), a.WorkerId, task.Id, a.AttemptId, a.HandoffId, "Done.", verdict));
             Assert.True(r.Ok, r.Message);
+            if (task.Kind == TaskKind.Review) return;
+            await UntilAsync(() => !AttemptStatus.CapturePending(Run.Attempt(a.AttemptId)!), "the folder that was handed in to be frozen");
+            if (Run.Attempt(a.AttemptId) is not { } frozen || !AttemptStatus.Frozen(frozen)) return;
+            var confirmed = await Coordinator.SendAsync(new ConfirmResult(Guid.NewGuid().ToString("N"), a.WorkerId, task.Id, a.AttemptId, a.HandoffId, EngineeringScheduler.CaptureToken(frozen)!));
+            Assert.True(confirmed.Ok, confirmed.Message);
         }
 
         public async ValueTask DisposeAsync()

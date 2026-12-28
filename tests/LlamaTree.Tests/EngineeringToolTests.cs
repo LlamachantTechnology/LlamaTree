@@ -160,7 +160,7 @@ public class EngineeringToolTests : IAsyncLifetime
         Assert.Equal("Yes.", (await OkAsync("session-a", "engineering_status"))["questions"]![0]!["answer"]!.GetValue<string>());
 
         // It can't hand in another's task, with its own ids or the other's, nor without the id it was handed.
-        object Submit(EngineeringAttempt a, string handoff, string request = "s1") => new { requestId = request, taskId = a.TaskId, attemptId = a.AttemptId, handoffId = handoff, summary = "Raised it to 5." };
+        object Submit(EngineeringAttempt a, string handoff, string request = "s1") => new { requestId = request, taskId = a.TaskId, attemptId = a.AttemptId, handoffId = handoff, summary = "Raised it to 5.", waitSeconds = 0 };
         Assert.StartsWith("not_owner:", (await CallAsync("session-a", "engineering_submit", Submit(other, other.HandoffId, "steal"))).Text);
         Assert.StartsWith("wrong_handoff:", (await CallAsync("session-a", "engineering_submit", Submit(mine, other.HandoffId, "guess"))).Text);
         Assert.StartsWith("missing:", (await CallAsync("session-a", "engineering_submit", new { requestId = "empty", taskId = mine.TaskId, attemptId = mine.AttemptId, handoffId = mine.HandoffId, summary = " " })).Text);
@@ -169,8 +169,14 @@ public class EngineeringToolTests : IAsyncLifetime
         var handed = await OkAsync("session-a", "engineering_submit", Submit(mine, mine.HandoffId));
         Assert.Equal((AttemptStatus.Submitted, "Raised it to 5."), (AttemptOf("a").Status, AttemptOf("a").Summary));
         Assert.Equal(handed.ToJsonString(), (await OkAsync("session-a", "engineering_submit", Submit(mine, mine.HandoffId))).ToJsonString());
-        Assert.StartsWith("already_submitted:", (await CallAsync("session-a", "engineering_submit", Submit(mine, mine.HandoffId, "again"))).Text);
-        Assert.Contains("Handed in", (await OkAsync("session-a", "engineering_status"))["next"]!.GetValue<string>());
+        // Handing in is the first of two steps: nothing is recorded by it, and it says so. (Nothing carries the run's
+        // steps out here, so the folder stays to be frozen; EngineeringSubmissionTests has the whole of it.)
+        Assert.Equal((false, "capturePending"), (handed["recorded"]!.GetValue<bool>(), handed["state"]!.GetValue<string>()));
+        // Sent again under another id it is the same hand-in, offered again and not refused: still one, still not recorded.
+        var again = await OkAsync("session-a", "engineering_submit", Submit(mine, mine.HandoffId, "again"));
+        Assert.Equal((false, "capturePending", 1), (again["recorded"]!.GetValue<bool>(), again["state"]!.GetValue<string>(), Run.Operations.Count(o => o.Kind == EngineeringOperation.Capture)));
+        Assert.StartsWith("capture_pending:", (await CallAsync("session-a", "engineering_submit", new { requestId = "s1", taskId = mine.TaskId, attemptId = mine.AttemptId, handoffId = mine.HandoffId, captureToken = "0123456789abcdef0123456789abcdef" })).Text);
+        Assert.Contains("Not recorded yet", (await OkAsync("session-a", "engineering_status"))["next"]!.GetValue<string>());
         // The lead sees what it said, though not yet as accepted: that's the app's to record.
         Assert.Equal("submitted", (await OkAsync("lead", "engineering_status"))["tasks"]![0]!["status"]!.GetValue<string>());
     }

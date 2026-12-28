@@ -324,7 +324,10 @@ public class EngineeringSchedulerTests
         // Handed in before the brief was seen to be read: that counts as both. Handing in isn't being accepted.
         Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done"), T0));
         Assert.Equal(WorkStatus.Submitted, t.Status);
-        Assert.Equal("already_submitted", s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "more"), T0).Code);
+        // Sent again under another id while its folder is still to be frozen: the same hand-in, offered again and not
+        // refused. Nothing is handed in twice, and what was said first stands.
+        Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "more"), T0));
+        Assert.Equal((WorkStatus.Submitted, "done", 1), (t.Status, a.Summary, run.Operations.Count(o => o.Kind == EngineeringOperation.Capture)));
         // Nothing can start from a result with no commit.
         Assert.Equal("no_output", s.Apply(run, new Capture(a.AttemptId, null), T0).Code);
         Assert.Equal("not_submitted", s.Apply(run, new Capture(other.AttemptId, "x"), T0).Code);

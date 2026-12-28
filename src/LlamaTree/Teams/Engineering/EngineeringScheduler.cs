@@ -19,11 +19,28 @@ internal sealed record Acknowledge(string AttemptId) : EngineeringCommand;
 internal sealed record AskQuestion(string RequestId, string WorkerId, string AttemptId, string Text) : EngineeringCommand(RequestId);
 /// <summary>The person's answer, given in the app.</summary>
 internal sealed record AnswerQuestion(string QuestionId, string Text) : EngineeringCommand;
-/// <summary>A worker hands its result in: for a review, with its verdict.</summary>
+/// <summary>
+/// A worker hands its result in: for a review, with its verdict, and that is the whole of it. For work that changes
+/// files this is the first of two steps: LlamaTree freezes the folder as a commit it keeps (<see cref="Freeze"/>), and
+/// nothing is the task's result until the worker has confirmed that commit (<see cref="ConfirmResult"/>).
+/// </summary>
 internal sealed record SubmitResult(string RequestId, string WorkerId, string TaskId, string AttemptId, string HandoffId, string Summary, string? Verdict = null) : EngineeringCommand(RequestId);
 /// <summary>The app has recorded what an attempt produced (its commit, for one that changes files), so what depends on it can start.</summary>
 /// <param name="Unchanged">For a review: its folder was compared with what it was given once it had handed in, and was the same.</param>
-internal sealed record Capture(string AttemptId, string? OutputCommit, bool Unchanged = false) : EngineeringCommand;
+/// <param name="OutputTree">The tree of <paramref name="OutputCommit"/>, when whoever recorded it read it.</param>
+internal sealed record Capture(string AttemptId, string? OutputCommit, bool Unchanged = false, string? OutputTree = null) : EngineeringCommand;
+/// <summary>
+/// The app has frozen the folder of a worker that handed in: <paramref name="Commit"/> holds it exactly as it was read,
+/// is kept under the run's ref for the attempt, builds on what the task started from and changes only what the task
+/// may. Not yet the task's result: the worker is told which commit and tree, and confirms them.
+/// </summary>
+internal sealed record Freeze(string AttemptId, string Commit, string Tree) : EngineeringCommand;
+/// <summary>
+/// The second step of handing in work that changes files: the worker sends back the token it was given for what was
+/// frozen (<see cref="EngineeringScheduler.CaptureToken"/>). Only then, and only if the attempt is still its task's
+/// own, is that commit and tree recorded as the result.
+/// </summary>
+internal sealed record ConfirmResult(string RequestId, string WorkerId, string TaskId, string AttemptId, string HandoffId, string Token) : EngineeringCommand(RequestId);
 /// <summary>
 /// What the agreed checks came to on the candidate: one piece of evidence for each profile. Only all of them passing, on
 /// exactly the commit the checks were given, accepts the task.
@@ -59,7 +76,7 @@ internal sealed record OperationDone(string OperationId, string? SessionId = nul
 /// <summary>
 /// What a step the app carried out came to, and the step done, as one change: so a result is never kept with its step
 /// still to be done, nor a step marked done whose result was never kept. <paramref name="Outcome"/> is the command that
-/// records the result (<see cref="Capture"/>, <see cref="RecordChecks"/>, <see cref="Fail"/>, <see cref="Interrupt"/>);
+/// records the result (<see cref="Capture"/>, <see cref="Freeze"/>, <see cref="RecordChecks"/>, <see cref="Fail"/>, <see cref="Interrupt"/>);
 /// null when the step has nothing to record.
 /// </summary>
 internal sealed record Finish(string OperationId, EngineeringCommand? Outcome = null) : EngineeringCommand;
@@ -119,6 +136,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         ClaimTask c => "worker:" + c.WorkerId,
         AskQuestion c => "worker:" + c.WorkerId,
         SubmitResult c => "worker:" + c.WorkerId,
+        ConfirmResult c => "worker:" + c.WorkerId,
         _ => "app",
     };
 
@@ -181,6 +199,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             AskQuestion c => Ask(run, c, now),
             AnswerQuestion c => Answer(run, c, now),
             SubmitResult c => Submit(run, c, now),
+            ConfirmResult c => Confirm(run, c),
+            Freeze c => Frozen(run, c, now),
             Capture c => Captured(run, c),
             RecordChecks c => Checked(run, c),
             AcceptException c => Excepted(run, c),
@@ -314,7 +334,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         static bool Same(EngineeringTask old, EngineeringTask now) =>
             old.Title == now.Title && old.Acceptance.SequenceEqual(now.Acceptance) &&
             old.AllowedRoleIds.ToHashSet().SetEquals(now.AllowedRoleIds) &&
-            old.WriteScopes.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(now.WriteScopes) &&
+            old.WriteScopes.ToHashSet(StringComparer.Ordinal).SetEquals(now.WriteScopes) &&
             old.DependsOn.ToHashSet().SetEquals(now.DependsOn);   // which holds only when all it builds on was kept too
     }
 
@@ -519,8 +539,11 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // Only whoever was given the hand-off knows its id: a result without it isn't that worker's.
         if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(c.HandoffId ?? ""), System.Text.Encoding.UTF8.GetBytes(a!.HandoffId)))
             return No("wrong_handoff", "That isn't the hand-off id this attempt was given.");
-        if (a.Status is AttemptStatus.Submitted or AttemptStatus.Accepted) return No("already_submitted", "This attempt's result is in already.");
+        if (a.Status == AttemptStatus.Accepted || (a.Status == AttemptStatus.Submitted && t.Kind == TaskKind.Review)) return No("already_submitted", "This attempt's result is in already.");
         if (string.IsNullOrWhiteSpace(c.Summary)) return No("empty", "Say what you did or found (summary).");
+        // Handed in already and not yet confirmed: the same hand-in, asked for again. Nothing is changed and nothing is
+        // read from the folder anew; whoever answers offers what was frozen the first time, and the first summary stands.
+        if (a.Status == AttemptStatus.Submitted) return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
         var verdict = c.Verdict?.Trim().ToLowerInvariant();
         // A review says clean or findings: one that doesn't say is never taken for clean.
         if (t.Kind == TaskKind.Review && verdict is not (Clean or Findings)) return No("verdict_required", $"A review ends in a verdict: \"{Clean}\" when nothing needs fixing, \"{Findings}\" otherwise.");
@@ -529,8 +552,68 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         a.StartedAt ??= now;   // handed in before its brief was seen to be read: that's both
         a.SubmittedAt = now;
         Set(t, WorkStatus.Submitted);
+        if (t.Kind != TaskKind.Review) t.Note = "Handed in, and not yet recorded: LlamaTree is freezing its folder, and its worker has then to confirm what was frozen.";
         // What it produced is the app's to record, not the worker's to state.
         Note(run, EngineeringOperation.Capture, a);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    /// <summary>
+    /// What a worker sends back to confirm what was frozen for <paramref name="a"/>: a short name for the attempt, the
+    /// frozen commit and its tree together, which only the worker the attempt was handed to can be given. Another
+    /// commit or another tree has another token. Null while nothing is frozen.
+    /// </summary>
+    public static string? CaptureToken(EngineeringAttempt a) => a.FrozenCommit == null || a.FrozenTree == null ? null
+        : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{a.AttemptId}\n{a.HandoffId}\n{a.FrozenCommit}\n{a.FrozenTree}")))[..32].ToLowerInvariant();
+
+    /// <summary>
+    /// The folder of a worker that handed in is frozen: noted with the attempt, which now waits for its worker to
+    /// confirm it, for as long as a worker is given to pick a task up. Frozen once: a second commit for the same
+    /// attempt is refused, so what was offered first is never replaced by the folder as it has become.
+    /// </summary>
+    private static EngineeringResult Frozen(EngineeringRun run, Freeze c, DateTime now)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
+        if (t.CurrentAttemptId != a.AttemptId) return No("superseded", "That attempt is over.");
+        if (a.Status != AttemptStatus.Submitted || a.WorkerId == Host || t.Kind is not (TaskKind.Implementation or TaskKind.Fix)) return No("not_submitted", "That attempt has handed in nothing to freeze.");
+        if (string.IsNullOrWhiteSpace(c.Commit) || string.IsNullOrWhiteSpace(c.Tree)) return No("no_output", "There's no commit and tree holding what was handed in.");
+        if (a.FrozenCommit != null)
+            return (a.FrozenCommit, a.FrozenTree) == (c.Commit, c.Tree) ? new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId }
+                : No("already_frozen", $"This hand-in was frozen before, as commit {a.FrozenCommit}: it isn't frozen again as another.");
+        (a.FrozenCommit, a.FrozenTree, a.FrozenAt, a.Deadline, a.Overdue) = (c.Commit, c.Tree, now, now.AddMinutes(run.Limits.LaunchMinutes), false);
+        t.Note = $"Its folder is frozen as commit {Short(c.Commit)}, which isn't its result yet: its worker has to confirm it.";
+        t.TaskVersion++;
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    private static string Short(string commit) => commit.Length > 12 ? commit[..12] : commit;
+
+    /// <summary>
+    /// A worker confirms what was frozen for its hand-in, and that commit and tree become its task's result: nothing
+    /// else can. Whether the attempt is still the task's own is looked at again here, where nothing can change in
+    /// between. A token for anything but what was frozen is refused and changes nothing. Confirmed again with the same
+    /// token, it is answered as done.
+    /// </summary>
+    private EngineeringResult Confirm(EngineeringRun run, ConfirmResult c)
+    {
+        var (a, t, refused) = Own(run, c.WorkerId, c.AttemptId);
+        if (refused != null) return refused;
+        if (t!.Id != c.TaskId) return No("wrong_task", "That attempt is at another task.");
+        if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(c.HandoffId ?? ""), System.Text.Encoding.UTF8.GetBytes(a!.HandoffId)))
+            return No("wrong_handoff", "That isn't the hand-off id this attempt was given.");
+        if (t.Kind == TaskKind.Review) return No("no_capture", "A review is handed in in one step, with its verdict: there's nothing frozen to confirm.");
+        var right = CaptureToken(a) is { } token && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(c.Token ?? ""), System.Text.Encoding.UTF8.GetBytes(token));
+        if (a.Status == AttemptStatus.Accepted)
+            return right && a.OutputCommit == a.FrozenCommit ? new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId } : No("already_submitted", "This attempt's result is recorded already, and that token isn't for it.");
+        if (a.Status != AttemptStatus.Submitted) return No("not_submitted", "Nothing is handed in for this attempt yet: call engineering_submit with a summary first. Its answer carries the token to confirm with.");
+        if (a.FrozenCommit == null) return No("capture_pending", "LlamaTree hasn't frozen your folder yet, so there's nothing to confirm. Ask again in a moment (engineering_submit as you first sent it, or engineering_status): the answer then carries the token.");
+        if (!right) return No("wrong_token", $"That token isn't for what was frozen for this attempt (commit {a.FrozenCommit}, tree {a.FrozenTree}). Nothing was recorded. Send the captureToken exactly as it was given to you.");
+        (a.Status, a.OutputCommit, a.OutputTree, a.Deadline, a.Overdue) = (AttemptStatus.Accepted, a.FrozenCommit, a.FrozenTree, null, false);
+        (t.OutputCommit, t.Note) = (a.FrozenCommit, null);
+        Set(t, WorkStatus.Accepted);
+        // A session that isn't kept for a next task ends once its result is recorded, and not before: it had still to confirm.
+        if (!run.Limits.KeepSessions) Note(run, EngineeringOperation.Stop, a);
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 
@@ -545,8 +628,10 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (!(a.Status == AttemptStatus.Submitted || (a.Status == AttemptStatus.Running && a.WorkerId == Host))) return No("not_submitted", "That attempt has handed nothing in to record.");
         var commit = string.IsNullOrWhiteSpace(c.OutputCommit) ? null : c.OutputCommit.Trim();
         if (commit == null && t.Kind is TaskKind.Implementation or TaskKind.Integration or TaskKind.Fix) return No("no_output", "There's no commit holding its result, so nothing could start from it.");
-        (a.Status, a.OutputCommit, a.FolderUnchanged) = (AttemptStatus.Accepted, commit, c.Unchanged);
-        t.OutputCommit = commit;
+        // What was frozen for a worker's hand-in is the only commit that can be its result.
+        if (a.FrozenCommit != null && commit != a.FrozenCommit) return No("not_frozen", $"What was frozen for this hand-in is commit {a.FrozenCommit}: nothing else is recorded as its result.");
+        (a.Status, a.OutputCommit, a.OutputTree, a.FolderUnchanged, a.Deadline) = (AttemptStatus.Accepted, commit, commit == null ? null : c.OutputTree ?? (commit == a.FrozenCommit ? a.FrozenTree : null), c.Unchanged, null);
+        (t.OutputCommit, t.Note) = (commit, a.WorkerId == Host ? t.Note : null);
         Set(t, WorkStatus.Accepted);
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
@@ -653,7 +738,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         run.FixRound++;
         // It may write where the plan's tasks could, and nowhere else: mending isn't leave to change what the plan kept out of reach.
         var pieces = run.Tasks.Where(t => t.Kind == TaskKind.Implementation).ToList();
-        var scopes = pieces.Any(t => t.WriteScopes.Count == 0) ? [] : pieces.SelectMany(t => t.WriteScopes).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var scopes = pieces.Any(t => t.WriteScopes.Count == 0) ? [] : pieces.SelectMany(t => t.WriteScopes).Distinct(StringComparer.Ordinal).ToList();
         var fix = new EngineeringTask
         {
             Id = newId(), Kind = TaskKind.Fix, Title = $"Mend the candidate ({(wrong.Checks != null ? "the checks failed" : "a reviewer found something")}), time {run.FixRound}",
@@ -789,6 +874,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         {
             null => new EngineeringResult(),
             Capture o => Captured(run, o),
+            Freeze o => Frozen(run, o, now),
             RecordChecks o => Checked(run, o),
             Fail o => Failed(run, o, now),
             Interrupt o => Interrupted(run, o),
@@ -888,11 +974,15 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             foreach (var op in run.Operations.Where(o => o.AttemptId == a.AttemptId && o.Kind == EngineeringOperation.Launch && o.State == EngineeringOperation.PendingState))
                 op.State = EngineeringOperation.Done;
         }
-        // A task that waits on LlamaTree itself (handed in and to be recorded, or the app's own combining or checking)
-        // with nothing noted to be done for it would wait for good: a run kept by an earlier build could be left so.
-        // It fails with the reason, which is what offers the person a way on.
+        // A hand-in that was frozen and waits for its worker to confirm it stays as it is: the commit is kept, and
+        // the same token still confirms it. Its worker has its time to do so from now, as it had when it was frozen.
+        foreach (var a in run.Attempts.Where(a => a.WorkerId != Host && AttemptStatus.Frozen(a) && run.TaskOf(a.TaskId)?.CurrentAttemptId == a.AttemptId))
+            (a.Deadline, a.Overdue) = (now.AddMinutes(run.Limits.LaunchMinutes), false);
+        // A task that waits on LlamaTree itself (handed in and to be frozen or recorded, or the app's own combining or
+        // checking) with nothing noted to be done for it would wait for good: a run kept by an earlier build could be
+        // left so. It fails with the reason, which is what offers the person a way on.
         foreach (var t in run.Tasks.ToList())
-            if (run.Attempt(t.CurrentAttemptId) is { } a && (a.Status == AttemptStatus.Submitted || (a.Status == AttemptStatus.Running && a.WorkerId == Host))
+            if (run.Attempt(t.CurrentAttemptId) is { } a && ((a.Status == AttemptStatus.Submitted && !AttemptStatus.Frozen(a)) || (a.Status == AttemptStatus.Running && a.WorkerId == Host))
                 && !run.Operations.Any(o => o.AttemptId == a.AttemptId && o.State == EngineeringOperation.PendingState))
                 Failed(run, new Fail(a.AttemptId, "LlamaTree couldn't record what this came to before it closed. Nothing was found wrong with the work itself: have it done again."), now);
         return new EngineeringResult();
