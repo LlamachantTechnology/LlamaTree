@@ -160,6 +160,8 @@ internal static class EngineeringRecord
             // acceptance by number, every go at every task, and the branch with the tree the reviews read.
             ["cases"] = RecordParts.Cases(run, output), ["policy"] = RecordParts.Policy(run), ["missingEvidence"] = RecordParts.Missing(run, decision, output),
             ["approvals"] = RecordParts.Approvals(run), ["attempts"] = RecordParts.Attempts(run), ["target"] = RecordParts.Target(run, decision, offer),
+            // What stood between the result and its being verified and offered when this was written, each with why and what there was to do about it.
+            ["blocks"] = RepositoryProfiles.Blocks(run, sight),
         };
     }
 

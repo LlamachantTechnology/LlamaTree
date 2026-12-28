@@ -506,6 +506,8 @@ internal static partial class EngineeringBoard
             // What one task's owner asked another's, each with what became of it: the tasks by their names in the run, and no id of a go at one.
             ["requests"] = Requests(run.Decisions.Select(TaskDecisions.View)), ["independentReview"] = run.Limits.IndependentReview,
             ["summary"] = Summary(run, DateTime.UtcNow),
+            // Everything that stands between the result and its being verified and offered, each with why and the one thing to do about it.
+            ["blocks"] = RepositoryProfiles.Blocks(run, sight),
         };
         if (sight?.Held is not { } held) return page;
         // Held: it is shown as it was kept, which LlamaTree couldn't bring up to date, so nothing about it is offered

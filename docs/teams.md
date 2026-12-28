@@ -140,6 +140,16 @@ Each of those numbers has to be a whole number in its range. One that isn't (30.
 
 The run starts from the session's current commit. Work you haven't committed is left alone and left out, and the dialog's answer lists it.
 
+**What kind of repository, and what a check would run.** When the dialog opens, LlamaTree looks at the names of the files at the top of the session's folder (and up to two folders down, never in `node_modules`, `bin`, `obj` and the like) and says what it takes the repository for: .NET (a solution or project file), Node (`package.json`), Python (`pyproject.toml`, `setup.py`, `setup.cfg`, `pytest.ini`, `tox.ini` or `requirements.txt`) or Rust (`Cargo.toml`). For each it suggests checks, for example `dotnet build` then `dotnet test --no-build --logger trx --results-directory TestResults/llamatree`, or `npm ci` then the test script of `package.json`. **Use these checks** puts them in, only while you have typed no check yourself; every row stays yours to change. It runs nothing to find this out, and reads one file, `package.json`.
+
+Under each check the dialog shows, before anything is started:
+
+- **Would run**: the command in its parts exactly as LlamaTree would start it, and where its program is found on this computer.
+- **The access it has**, said once for all checks: each command runs as you, directly and not through a shell, in a fresh copy of the commit's files in a temporary folder with no `.git` folder; it can read and write whatever your account can and reach the network (this is no sandbox); it is given LlamaTree's environment without the variables agents' sign-ins live in, and is stopped when its time is up.
+- **What would stand in the way**, each with why and one thing to do about it: **Generate TRX** (or **Generate JUnit report**) where a check's tests would be known only by how many ran; **Split build and test** where `dotnet test` builds as it goes, which makes it `dotnet build …` and `dotnet test … --no-build` with your own arguments kept; and that a program isn't installed here, which would leave the result incomplete. Nothing about a command changes unless you press the button.
+
+Once a run has a result, its dialog, the lead's AI and the record list the same way everything between the result and its being verified and offered to take: **Inspect missing case** shows what a go printed when it ended well without a test that ran before; **Review current branch result** asks a reviewer to read exactly what would land when your branch has moved (the same as **Review combined result**); **Check it against my branch as it is now** when nothing is offered to take. Each says whether it stops the result from being called verified, or only limits what is known.
+
 **What happens.**
 
 1. The lead's AI is asked for a plan: tasks that change files, each with what it's accepted by, where it may write, and what it builds on. The lead changes no files itself.

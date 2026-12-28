@@ -221,6 +221,11 @@ internal static class RecordParts
             if (missing.Count == 0) text.Append("- Nothing was found missing. That is not the same as everything being shown: what was shown is said above.\n");
             foreach (var m in missing) text.Append($"- Of {S(m!["about"])}: {S(m["what"])}\n");
         }
+        if (record["blocks"] is JsonArray { Count: > 0 } blocks)
+        {
+            text.Append("\n## What stood in the way, and what there was to do\n\n");
+            foreach (var line in RepositoryProfiles.Lines(blocks)) text.Append($"- {line}\n");
+        }
         if (record["approvals"] is JsonArray { Count: > 0 } approvals)
         {
             text.Append("\n## What you accepted, by number\n\n");

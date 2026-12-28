@@ -15,7 +15,7 @@ public class EngineeringRecordTests
     private static readonly MachineDetails Machine = new("deborah", OperatingSystem.IsWindows() ? @"C:\Users\deborah" : "/home/deborah", OperatingSystem.IsWindows() ? @"C:\Users\deborah\AppData\Local\Temp" : "/tmp/deborah-tmp", "DEB-LAPTOP");
 
     /// <summary>A small change to a project whose rule is right already, checked and reviewed: a run that ends verified.</summary>
-    private static async Task<(Bench Bench, string Result)> VerifiedAsync()
+    internal static async Task<(Bench Bench, string Result)> VerifiedAsync()
     {
         var b = await Bench.StartAsync(EngineeringExamplesRunTests.Start(null), EngineeringExamplesRunTests.Project("&lt;", EngineeringExamplesRunTests.Asserts));
         await EngineeringExamplesRunTests.PlanAsync(b);

@@ -6105,6 +6105,26 @@ function showStartRunDialog(s) {
     if (!EC.described([c], rows).has(id)) { describe(); return; }
     replace(rows.map((r) => (r.id === id ? EC.takeSuggestion(r, c.suggest) : r)));
   };
+  // "Split build and test": the row becomes two, only for the command it was offered for, and only while there is room for one more.
+  const split = (id, c, lines) => {
+    if (!EC.described([c], rows).has(id)) { describe(); return; }
+    if (rows.length >= (lim().checks ?? 8)) { toast(`A run can have up to ${lim().checks ?? 8} checks: remove one first.`, true); return; }
+    replace(EC.splitRow(rows, id, lines));
+  };
+  // What kind of repository this is and the checks suggested for it, from the names of its files: shown above the rows,
+  // and put in only when asked for and only while nothing was typed. With it, the access every check's commands have.
+  const profileEl = h('div', { class: 'run-profile' });
+  let profile = null;
+  const renderProfile = () => fill(profileEl, !profile ? [] : [
+    h('div', { class: 'help' }, profile.text),
+    ...(profile.kinds ?? []).map((k) => h('div', { class: 'run-suggest' },
+      h('div', { class: 'help' }, `${k.name}: `, ...k.checks.flatMap((c, i) => [i > 0 ? ' then ' : '', h('code', { title: c.why }, c.line)])),
+      ...(k.notes ?? []).map((n) => h('div', { class: 'help' }, n)),
+      h('div', { class: 'inline run-actions' }, h('button', { class: 'btn', disabled: !EC.untouched(rows),
+        title: EC.untouched(rows) ? 'Puts these in as the checks. You can change every one of them before starting.' : 'Suggestions are put in only while no check has been typed: they never replace what you wrote.',
+        onclick: () => { if (EC.untouched(rows)) replace(EC.rowsFromProfile(k.checks)); } }, 'Use these checks')))),
+    h('div', { class: 'help' }, profile.access)]);
+  request('engineering.profile', { id: s.id }).then((p) => { profile = p; renderProfile(); }).catch(() => { /* nothing is suggested; the checks are typed as before */ });
 
   // The redraw that goes round a box being typed in: the box stays in the page where it is, with the cursor and whatever
   // is being composed in it (an input method's text is lost when its box is taken out), and everything about it is
@@ -6174,8 +6194,19 @@ function showStartRunDialog(s) {
         has && c?.conflict && h('div', { class: 'inline run-actions' },
           h('button', { class: 'btn', title: 'Clears how its tests are known, where its report is and the fewest it must run. Its command and what it is stay.', onclick: () => replace(rows.map((r) => (r.id === row.id ? EC.clearSettings(r) : r))) }, 'Clear what doesn’t fit'),
           row.kind !== 'tests' && h('button', { class: 'btn', onclick: () => change(row.id, { kind: 'tests' }) }, 'Make it Required tests')),
-        // A preview: nothing about the command changes unless this is pressed.
-        has && c?.suggest && h('div', { class: 'run-suggest' },
+        // The command exactly as it would be started, in its parts, and where its program is found here.
+        has && c?.executable && h('div', { class: 'help' }, 'Would run: ', h('code', {}, [c.executable, ...(c.arguments ?? [])].map((p) => (p === '' || /\s/.test(p) ? `"${p}"` : p)).join(' ')), c.foundAt ? ` (${c.foundAt})` : ''),
+        // Everything that would stand in the way of a result from this check, each with why and the one thing to do about it.
+        // What is wrong with the row itself is said above, with its own buttons.
+        has && (c?.blocks ?? []).filter((b) => ['generate-report', 'split-build-test', 'install-tool'].includes(b.action?.id)).map((b) => h('div', { class: 'run-suggest' },
+          h('div', { class: b.stops ? 'form-error' : 'help' }, b.reason),
+          b.action.id === 'generate-report' && b.action.suggest.add.length > 0 && h('div', { class: 'help' }, 'It would read: ', h('code', {}, b.action.suggest.line)),
+          b.action.id === 'split-build-test' && h('div', { class: 'help' }, 'It would become two checks: ', h('code', {}, b.action.lines[0]), ' then ', h('code', {}, b.action.lines[1])),
+          b.action.id === 'install-tool' ? h('div', { class: 'help' }, b.action.label + '.')
+            : h('div', { class: 'inline run-actions' }, h('button', { class: 'btn', title: 'Nothing about the command changes unless this is pressed.',
+              onclick: () => (b.action.id === 'generate-report' ? take(row.id, c) : split(row.id, c, b.action.lines)) }, b.action.label)))),
+        // A preview: nothing about the command changes unless this is pressed. (Shown this way only by a host that sends no blocks.)
+        has && c?.suggest && !(c.blocks ?? []).some((b) => b.action?.id === 'generate-report') && h('div', { class: 'run-suggest' },
           h('div', { class: 'help' }, c.suggest.text),
           c.suggest.add.length > 0 && h('div', { class: 'help' }, 'It would read: ', h('code', {}, c.suggest.line)),
           h('div', { class: 'inline run-actions' }, h('button', { class: 'btn', onclick: () => take(row.id, c) }, c.suggest.add.length > 0 ? 'Add these and read the report' : 'Read that report'))));
@@ -6183,6 +6214,7 @@ function showStartRunDialog(s) {
     h('div', { class: 'inline run-actions' },
       h('button', { class: 'btn', disabled: rows.length >= most, onclick: () => { const row = EC.newRow(''); rows = [...rows, row]; renderRows(); rowsEl.querySelector(`[data-row="${row.id}"][data-field="line"]`)?.focus(); } }, 'Add a check'),
       h('span', { class: 'help' }, `${EC.sentRows(rows).length} of up to ${most} checks.`))];
+    renderProfile();
     if (kept && at.tagName === 'INPUT' && around(at, next)) return;
     fill(rowsEl, next);
     if (kept) {
@@ -6280,7 +6312,7 @@ function showStartRunDialog(s) {
     field('Who reviews as well', reviewer2, 'Optional: a second review of the same result, made without seeing the first. The two reviewers can’t message each other until both are in.'),
     field('Constraints', constraints, 'Optional. What the run must keep to, a line each: the lead and every worker are given all of them.'),
     constraintNote,
-    field('Checks', rowsEl, 'Each is one command, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass. Say for each whether it is there to run tests: one that is must be seen to run them, all those it ran before. The same command can be two checks, each with its own settings.'),
+    field('Checks', h('div', {}, profileEl, rowsEl), 'Each is one command, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass. Say for each whether it is there to run tests: one that is must be seen to run them, all those it ran before. The same command can be two checks, each with its own settings.'),
     field('Minutes each check may take', minutes),
     limitNotes.checkMinutes,
     field('What the checks can’t share', shared, 'Optional. If two goes at these checks at once would get in each other’s way (one database, one port), name each such thing, with commas between. A go waits its turn for each, whichever run it is for. Leave empty and goes may overlap.'),
@@ -6504,6 +6536,13 @@ function showRunDialog(s) {
             run.take.tree && [' Afterwards ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' prints ', h('code', {}, run.take.tree), ', the files the checks ran on.'],
             ' And ', h('code', {}, 'git rev-parse HEAD'), ' must print the result’s commit: Git also reports success when your branch is already ahead of it, and then nothing was taken.')]
           : h('div', { class: 'run-landing' }, badge('Nothing is offered to take now', 'danger'), ' ', run.take.withheld),
+        // Everything that stands between the result and its being verified and offered, each with why and the one thing to do about it.
+        (run.blocks ?? []).map((b) => h('div', { class: 'run-landing' }, badge(b.stops ? 'In the way' : 'You can', b.stops ? 'warning' : 'info'), ' ', b.reason, ' ',
+          b.action.id === 'review-current-branch-result' ? h('button', { class: 'btn', disabled: !b.action.can || !!run.landing, onclick: () => request('engineering.reviewLanding', { run: run.runId }).catch((e) => toast(e.message, true)) }, b.action.label)
+          : b.action.id === 'check-against-branch' ? h('button', { class: 'btn', disabled: !!run.landing, onclick: () => request('engineering.land', { run: run.runId }).catch((e) => toast(e.message, true)) }, b.action.label)
+          : (b.action.id === 'inspect-missing-case' || b.action.id === 'read-evaluator-output') && b.action.output
+            ? h('button', { class: 'btn', onclick: () => showOutput({ checks: b.action.label, note: (b.action.tests ?? []).length > 0 ? 'Missing: ' + b.action.tests.join(', ') : b.reason, outcome: '', output: b.action.output }, false) }, b.action.label)
+          : h('span', { class: 'help' }, b.action.label + '.'))),
         run.take.landing && run.take.landing.state !== 'pending' && h('div', { class: 'run-landing' },
           // The result itself on a branch that hasn't moved is the same commit, and no more is said of it than the run showed.
           // A go that offered something and isn't the one to take now is shown as an earlier look, with nothing to run.

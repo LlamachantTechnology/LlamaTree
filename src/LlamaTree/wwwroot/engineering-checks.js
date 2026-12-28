@@ -71,6 +71,31 @@
     return { ...row, line: suggest.line, kind: 'tests', counted: suggest.report, values: { ...row.values, [suggest.report]: suggest.path } };
   }
 
+  /**
+   * The rows a repository's suggested checks make (engineering.profile: a kind's checks, each { line, kind, counted,
+   * value }): each a row of its own with a new id, set as the suggestion says and nothing more.
+   */
+  function rowsFromProfile(checks) {
+    return (checks ?? []).filter((c) => String(c?.line ?? '').trim().length > 0).map((c) => ({
+      ...newRow(String(c.line).trim()), kind: c.kind ?? '', counted: c.counted ?? '', values: c.counted ? { [c.counted]: c.value ?? '' } : {},
+    }));
+  }
+
+  /** Whether nothing has been typed for the checks yet: suggested checks are put in only then, never over what the person wrote. */
+  function untouched(rows) {
+    return rows.every((r) => r.line.trim() === '' && r.kind === '' && r.counted === '');
+  }
+
+  /**
+   * The rows with one made into two (the host's "Split build and test": lines [build, tests]): the build before it, a
+   * plain command with an id of its own, and the row itself with the tests' command, keeping its id and everything
+   * set for how its tests are known. Unchanged when there is no such row, or not exactly two lines.
+   */
+  function splitRow(rows, id, lines) {
+    if (!Array.isArray(lines) || lines.length !== 2 || !rows.some((r) => r.id === id)) return rows;
+    return rows.flatMap((r) => (r.id !== id ? [r] : [{ ...newRow(lines[0]), kind: 'command' }, { ...r, line: lines[1], kind: 'tests' }]));
+  }
+
   /** A row as it is sent: everything set for it, so the host can say what doesn't fit rather than the dialog leaving it out. */
   function sentRow(row) {
     return { id: row.id, line: row.line.trim(), kind: row.kind, counted: row.counted, value: row.values[row.counted] ?? '', min: row.min };
@@ -341,7 +366,7 @@
   }
 
   const api = {
-    newId, newRow, rowsFromLines, edit, move, remove, clearSettings, takeSuggestion, sentRow, sentRows, described, requests, fillAround,
+    newId, newRow, rowsFromLines, rowsFromProfile, untouched, splitRow, edit, move, remove, clearSettings, takeSuggestion, sentRow, sentRows, described, requests, fillAround,
     startMessage, constraintState, defaults, limit, limitsState, startState, concurrency, modes, defaultMode, modeState, budgetLimits, budgetState, budgetFields, raiseBudgetMessage,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

@@ -256,7 +256,16 @@ internal sealed partial class AppHost
             return new { runId = run.RunId, leftOut = from.LocalEdits };
         }
 
-        if (type == "engineering.checks") return EngineeringBoard.Describe(msg);
+        // Each check as it would be taken, with the command in its parts as it would be started and everything that would stand in the way.
+        if (type == "engineering.checks") return RepositoryProfiles.Preview(msg);
+
+        if (type == "engineering.profile")
+        {
+            // What kind of repository the session is in, and the checks suggested for it: read from the names of its files, and nothing is run.
+            var id = Str(msg, "id");
+            if (!sessions.TryGetValue(id, out var s)) throw new ArgumentException("That session isn't here any more.");
+            return EngineeringProfile(runs, s.Info.Directory);
+        }
 
         if (type == "engineering.cleanup")
         {
@@ -353,6 +362,10 @@ internal sealed partial class AppHost
         }
         return null;
     }
+
+    /// <summary>The kind of repository in <paramref name="directory"/> and the checks suggested for it (<see cref="RepositoryProfiles.Detect"/>). Part of the preview: refused, in words for the person, while that is off.</summary>
+    internal static object EngineeringProfile(EngineeringRuns runs, string directory) =>
+        runs.Enabled ? RepositoryProfiles.Detect(directory) : throw new ArgumentException("Engineering runs are a preview that's off for this profile.");
 
     /// <summary>
     /// What a check of a run printed, a piece at a time, for the window (an "engineering.read" message: the run, the

@@ -511,6 +511,15 @@ public class EngineeringReliabilityTests
                 if (one0 != null && run.Landings.FirstOrDefault(l => l.Id == S(one0["id"])) is { } its) Same("the review of the latest combined result", CombinedKept(its), (where, Combined(one0)));
             Same("whether a review of the combined result can be asked for", page["take"]?["reviewCombined"]?.ToJsonString(), ("the lead's tool", view["reviewCombined"]?.ToJsonString()));
             Same("whether a review of the combined result can be asked for", over && page["take"] != null ? EngineeringBoard.ReviewCombined(run)?.ToJsonString() : null, ("the page", page["take"]?["reviewCombined"]?.ToJsonString()));
+            // What stands between the result and its being verified and offered, each with why and the one thing to do: the same list
+            // everywhere, each in words in the record's text, and none that names an action for something that isn't so.
+            var blocks = RepositoryProfiles.Blocks(run, Runs.Sight(run.RunId));
+            Same("what stands in the way", blocks.ToJsonString(), ("the page", page["blocks"]?.ToJsonString()), ("the lead's tool", view["blocks"]?.ToJsonString()), ("the record", record["blocks"]?.ToJsonString()));
+            foreach (var line in RepositoryProfiles.Lines(blocks)) if (!text.Contains("- " + line + "\n")) wrong.Add("what stands in the way: the record's text doesn't say: " + line);
+            if (blocks.Any(b => S(b!["action"]!["id"]) == RepositoryProfiles.ReviewBranchResult) != (over && page["take"]?["reviewCombined"] != null && page["take"]!["withheld"] == null && run.Landings[^1].Reviewed != true))
+                wrong.Add("what stands in the way: a review of what would land is offered where there is none to ask for, or isn't where there is");
+            if (decision.Label == ResultLabel.Verified && blocks.Any(b => b!["stops"]!.GetValue<bool>() && S(b["action"]!["id"]) is not (RepositoryProfiles.CheckAgainstBranch or RepositoryProfiles.InspectMissingCase)))
+                wrong.Add("what stands in the way: something is said to stop a result that is verified");
 
             // The same for the checks as they were tried before the work came in, which the lead isn't shown.
             foreach (var (p, i) in (run.Preflight?.Checks ?? []).Select((p, i) => (p, i)))

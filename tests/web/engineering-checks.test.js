@@ -374,3 +374,36 @@ test('a budget is optional, empty is none and never nought, and raising one is b
   assert.equal(checks.raiseBudgetMessage({ stop: null }, '500000', '').message, null);
   assert.equal(checks.raiseBudgetMessage(undefined, '500000', '').message, null);
 });
+
+test('suggested checks become rows only as the host gave them, and a row is split into a build and the tests of that build', () => {
+  // A kind's checks from engineering.profile: each a row with an id of its own, set as suggested.
+  const suggested = checks.rowsFromProfile([
+    { line: 'dotnet build', kind: 'command', counted: '', value: '' },
+    { line: 'dotnet test --no-build --logger trx --results-directory TestResults/llamatree', kind: 'tests', counted: 'trx', value: 'TestResults/llamatree/*.trx' },
+    { line: '   ', kind: 'command' },
+  ]);
+  assert.equal(suggested.length, 2);
+  assert.notEqual(suggested[0].id, suggested[1].id);
+  assert.deepEqual(checks.sentRows(suggested).map(({ id, ...rest }) => rest), [
+    { line: 'dotnet build', kind: 'command', counted: '', value: '', min: 1 },
+    { line: 'dotnet test --no-build --logger trx --results-directory TestResults/llamatree', kind: 'tests', counted: 'trx', value: 'TestResults/llamatree/*.trx', min: 1 },
+  ]);
+  assert.deepEqual(checks.rowsFromProfile(undefined), []);
+
+  // Put in only while nothing was typed: never over what the person wrote.
+  assert.equal(checks.untouched([checks.newRow('')]), true);
+  assert.equal(checks.untouched([checks.newRow('npm test')]), false);
+  assert.equal(checks.untouched([{ ...checks.newRow(''), kind: 'tests' }]), false);
+
+  // "Split build and test": the build goes before as a plain command; the row keeps its id and how its tests are known.
+  const before = checks.newRow('echo first');
+  const row = { ...checks.newRow('dotnet test tests/App.Tests -c Release'), kind: 'tests', counted: 'trx', values: { trx: 'out/*.trx' }, min: 5 };
+  const split = checks.splitRow([before, row], row.id, ['dotnet build tests/App.Tests -c Release', 'dotnet test tests/App.Tests --no-build -c Release']);
+  assert.deepEqual(split.map((r) => r.line), ['echo first', 'dotnet build tests/App.Tests -c Release', 'dotnet test tests/App.Tests --no-build -c Release']);
+  assert.equal(split[1].kind, 'command');
+  assert.notEqual(split[1].id, row.id);
+  assert.deepEqual({ id: split[2].id, kind: split[2].kind, counted: split[2].counted, values: split[2].values, min: split[2].min }, { id: row.id, kind: 'tests', counted: 'trx', values: { trx: 'out/*.trx' }, min: 5 });
+  // Nothing is changed for a row that isn't there, or for anything but a build and a test line.
+  assert.deepEqual(checks.splitRow([before, row], 'nobody', ['a', 'b']), [before, row]);
+  assert.deepEqual(checks.splitRow([before, row], row.id, ['only one']), [before, row]);
+});

@@ -475,6 +475,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 // Whether a review of what would land can be asked for (engineering_review_landing), and why not when it can't.
                 if (EngineeringBoard.ReviewCombined(run) is { } reviewCombined) view["reviewCombined"] = reviewCombined;
             }
+            // What stands between the result and its being verified and offered, each with why and what the person can do about it: tell them in these words.
+            view["blocks"] = RepositoryProfiles.Blocks(run, sight);
             if (RunStatus.Over(status)) view["readOnly"] = true;
             // Every request between tasks, as a peer may see it. One passed to the lead is the lead's to settle, through the plan.
             if (run.Decisions.Count > 0) view["requests"] = EngineeringBoard.Requests(run.Decisions.Select(TaskDecisions.View));
