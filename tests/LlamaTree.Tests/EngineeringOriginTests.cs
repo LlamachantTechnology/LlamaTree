@@ -796,6 +796,79 @@ public class EngineeringOriginTests
     }
 
     /// <summary>
+    /// The same three projects, with the application's source file named as a document is: LicenseValidator.cs. A
+    /// name that starts with LICENSE doesn't make C# source documentation, so the work that changed only it changed
+    /// the application, and the helper the tests loaded doesn't make the step strict.
+    /// </summary>
+    [Fact]
+    public async Task A_source_file_named_like_a_document_is_still_the_application_the_work_changed()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        const string Plain = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework></PropertyGroup>
+            </Project>
+            """;
+        f.Start(("src/App/App.csproj", Plain), ("src/App/LicenseValidator.cs", DotNetProject.Booking("<")),
+            ("src/FixtureSupport/FixtureSupport.csproj", Plain), ("src/FixtureSupport/Numbers.cs", "namespace FixtureSupport;\npublic static class Numbers { public static int Two() => 2; }\n"),
+            ("tests/Suite.Tests/Suite.Tests.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+                    <PackageReference Include="xunit" Version="2.9.3" />
+                    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+                    <ProjectReference Include="../../src/App/App.csproj" />
+                    <ProjectReference Include="../../src/FixtureSupport/FixtureSupport.csproj" />
+                  </ItemGroup>
+                </Project>
+                """),
+            ("tests/Suite.Tests/SuiteTests.cs", "public class SuiteTests { [Xunit.Fact] public void Holds() => Xunit.Assert.Equal(2, FixtureSupport.Numbers.Two()); }\n"));
+        static CheckStep Step(params string[] arguments) => new CheckStep { Executable = "dotnet", Arguments = [.. arguments], TimeoutSeconds = 600 }.Recognised();
+        var verifier = new Verifier(f.Runner);
+        var profile = EngineeringVerificationTests.Fixture.Profile(Step("test", "tests/Suite.Tests", "-nologo", "--logger", "trx;LogFileName=r.trx", "--results-directory", "TestResults"));
+        (profile.Steps[0].Report, profile.Steps[0].ReportPath, profile.Steps[0].CountPattern) = (TestReports.Trx, "TestResults/*.trx", null);
+        var plain = await f.Runner.RunAsync(f.Repo.Root, f.Run, profile, f.Base, everyStep: true, origin: false);
+        Assert.True(plain.Outcome == CheckOutcome.Passed, plain.Note + "\n" + f.Log(plain));
+        var start = new PreflightCheck { ProfileId = profile.Id, ProfileVersion = profile.Version, Outcome = CheckOutcome.Passed, Steps = [plain.Steps!.Single()], Tree = plain.TreeId, EnvironmentId = CheckRunner.EnvironmentOf(profile) };
+
+        var application = f.Branch("app", ("src/App/LicenseValidator.cs", DotNetProject.Booking("<=")));
+        var not = await verifier.CandidateAsync(f.Run, profile, application, start, null, [], default);
+        var seen = not.Steps!.Single();
+        Assert.True(OriginRules.Grade(seen.Origin!) != OriginGrade.Strict, "strict: " + seen.Origin!.Loaded.Why);
+        Assert.Contains(not.Reasons!, r => r.Contains("The work changed src/App (App.dll)") && r.Contains("the test process loaded FixtureSupport.dll") && r.Contains("and not App.dll"));
+        Assert.True(not.Outcome == CheckOutcome.Incomplete, not.Outcome + ": " + not.Note + "\n" + f.Log(not));
+    }
+
+    /// <summary>
+    /// What counts as written for people only: a documentation ending, or a file named exactly README, LICENSE,
+    /// CHANGELOG or NOTICE with no ending or a documentation one. Nothing with a source, project or settings ending
+    /// is documentation, whatever it is called and wherever it is.
+    /// </summary>
+    [Theory]
+    [InlineData("README", true)]
+    [InlineData("LICENSE", true)]
+    [InlineData("src/App/README.md", true)]
+    [InlineData("NOTICE.txt", true)]
+    [InlineData("changelog.rst", true)]
+    [InlineData("docs/guide.html", true)]
+    [InlineData("docs/teams.md", true)]
+    [InlineData("notes.txt", true)]
+    [InlineData("src/App/LicenseValidator.cs", false)]
+    [InlineData("src/App/License.cs", false)]
+    [InlineData("src/App/ReadmeWriter.fs", false)]
+    [InlineData("NoticeBoard.py", false)]
+    [InlineData("src/App/Changelog.resx", false)]
+    [InlineData("src/Licensing/Licensing.csproj", false)]
+    [InlineData("README.props", false)]
+    [InlineData("LicenseValidator", false)]
+    [InlineData("docs/samples/Program.cs", false)]
+    [InlineData("docs/samples/Sample.csproj", false)]
+    [InlineData("doc/conf.json", false)]
+    public void A_file_is_documentation_by_its_ending_or_its_exact_name_and_never_with_a_source_or_project_ending(string path, bool documentation) =>
+        Assert.Equal(documentation, ProbeChoice.IsDocumentation(path));
+
+    /// <summary>
     /// A step that is "dotnet test" by its command and whose processes say nothing of what they load (as one on .NET
     /// Framework does; here, a script of that name that runs the suite). Looking into it changes nothing of what the
     /// step came to: it ran once and passed as it would have, its origin says nothing was shown and why, and a file

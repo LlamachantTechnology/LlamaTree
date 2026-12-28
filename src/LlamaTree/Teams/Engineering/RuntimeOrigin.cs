@@ -818,13 +818,31 @@ internal static class ProbeChoice
 
     public static bool IsSource(string path) => SourceEndings.Contains(Ending(path));
 
-    /// <summary>Whether <paramref name="path"/> is something written for people to read: breaking it shows nothing of any test.</summary>
+    private static readonly string[] DocumentNames = ["README", "LICENSE", "CHANGELOG", "NOTICE"];
+
+    private static bool IsDocumentEnding(string ending) => ending is ".md" or ".markdown" or ".rst" or ".adoc" or ".txt" or ".pdf" or ".png" or ".jpg" or ".jpeg" or ".gif" or ".svg";
+
+    /// <summary>
+    /// Whether <paramref name="path"/>'s ending is one a program or its build is written in: the source endings, the
+    /// endings <see cref="IsSettings"/> goes by, and the other files a .NET project builds from. A file with one is
+    /// never documentation, whatever it is called and wherever it is.
+    /// </summary>
+    private static bool BuiltFrom(string path) => IsSource(path) || IsSettingsEnding(Ending(path))
+        || Ending(path) is ".proj" or ".resx" or ".xaml" or ".axaml" or ".razor" or ".cshtml" or ".vbhtml" or ".config" or ".snk" or ".ruleset" or ".sql" or ".proto";
+
+    /// <summary>
+    /// Whether <paramref name="path"/> is something written for people to read: breaking it shows nothing of any test,
+    /// and it is no code of any project. By a documentation ending; by being named exactly README, LICENSE, CHANGELOG
+    /// or NOTICE, with no ending or a documentation one; or by being under docs/ or doc/. Never a file a program or
+    /// its build is written in (<see cref="BuiltFrom"/>): LicenseValidator.cs is source, and so is docs/samples/Program.cs.
+    /// </summary>
     public static bool IsDocumentation(string path)
     {
-        var name = Name(path);
-        return Ending(path) is ".md" or ".markdown" or ".rst" or ".adoc" or ".txt" or ".pdf" or ".png" or ".jpg" or ".jpeg" or ".gif" or ".svg"
-            || name.StartsWith("README", StringComparison.OrdinalIgnoreCase) || name.StartsWith("LICENSE", StringComparison.OrdinalIgnoreCase) || name.StartsWith("CHANGELOG", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("NOTICE", StringComparison.OrdinalIgnoreCase) || path.StartsWith("docs/", StringComparison.OrdinalIgnoreCase) || path.StartsWith("doc/", StringComparison.OrdinalIgnoreCase);
+        if (BuiltFrom(path)) return false;
+        var (name, ending) = (Name(path), Ending(path));
+        if (IsDocumentEnding(ending)) return true;
+        return (ending.Length == 0 && DocumentNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+            || path.StartsWith("docs/", StringComparison.OrdinalIgnoreCase) || path.StartsWith("doc/", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -837,9 +855,11 @@ internal static class ProbeChoice
         var name = Name(path);
         return name.StartsWith('.') || name.Contains("config", StringComparison.OrdinalIgnoreCase) || name.Contains("lock", StringComparison.OrdinalIgnoreCase)
             || name.Equals("Makefile", StringComparison.OrdinalIgnoreCase) || name.Equals("justfile", StringComparison.OrdinalIgnoreCase) || name.StartsWith("Dockerfile", StringComparison.OrdinalIgnoreCase)
-            || Ending(path) is ".json" or ".toml" or ".ini" or ".cfg" or ".yml" or ".yaml" or ".xml" or ".props" or ".targets" or ".sln" or ".slnx" or ".gradle" or ".mk" or ".cmake" or ".lock" or ".mod" or ".sum"
-                or ".csproj" or ".fsproj" or ".vbproj" or ".cmd" or ".bat" or ".sh" or ".ps1";
+            || IsSettingsEnding(Ending(path));
     }
+
+    private static bool IsSettingsEnding(string ending) => ending is ".json" or ".toml" or ".ini" or ".cfg" or ".yml" or ".yaml" or ".xml" or ".props" or ".targets" or ".sln" or ".slnx" or ".gradle" or ".mk" or ".cmake" or ".lock" or ".mod" or ".sum"
+        or ".csproj" or ".fsproj" or ".vbproj" or ".cmd" or ".bat" or ".sh" or ".ps1";
 
     /// <summary>The name a test file and the file it tests would share: "BookingTests.cs", "test_booking.py" and "booking.spec.ts" all give "booking".</summary>
     private static string Stem(string path)
