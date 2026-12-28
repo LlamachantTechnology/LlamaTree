@@ -624,4 +624,59 @@ public class EngineeringReliabilityTests
         Assert.True(after.Page["take"]!["landing"]!["contained"]!.GetValue<bool>());
         Assert.Null(after.Page["take"]!["landing"]!["command"]);
     }
+
+    // ---------------------------------------------------------------- what a result with no checks agreed is called
+
+    /// <summary>A decision with these three facts, which are all its headline is made from.</summary>
+    private static ResultDecision Decided(string label, string checks, string reviews) =>
+        new(label == ResultLabel.None ? RunStatus.Active : RunStatus.Verified, label, null, null, checks, TestCoverage.Unknown, reviews, [], [], [], null, []);
+
+    [Fact]
+    public void A_result_no_checks_were_agreed_for_isnt_said_to_have_passed_any()
+    {
+        // No checks at all: the label is still the one short of verified, and its words say what is true of it.
+        Assert.Equal("No checks were agreed, not verified", Decided(ResultLabel.ChecksPassed, CheckFact.None, ReviewFact.Clean).Text);
+        Assert.Equal("No checks were agreed. No review requested", Decided(ResultLabel.ChecksPassed, CheckFact.None, ReviewFact.NotRequested).Text);
+        foreach (var reviews in new[] { ReviewFact.Clean, ReviewFact.NotRequested, ReviewFact.Pending, ReviewFact.Stale })
+            Assert.DoesNotContain("passed", Decided(ResultLabel.ChecksPassed, CheckFact.None, reviews).Text, StringComparison.OrdinalIgnoreCase);
+
+        // From a run itself: one piece, a set of checks with no command in it, reviewed clean.
+        var (n, h) = (0, 0);
+        var s = new EngineeringScheduler(() => "t" + ++n, () => "h" + ++h);
+        var at = new DateTime(2026, 12, 28, 9, 0, 0, DateTimeKind.Utc);
+        var run = new EngineeringRun
+        {
+            RunId = "run1", LeadSessionId = "lead", BaseCommit = "base", Checks = [new CheckProfile { Id = "rule", Name = "Rule" }],
+            Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Writes = true }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Reviews = true }],
+        };
+        void Do(EngineeringCommand c) { var r = s.Apply(run, c, at); Assert.True(r.Ok, r.Code + ": " + r.Message); }
+        EngineeringAttempt Of(string kind) => run.Attempt(run.Tasks.Single(t => t.Kind == kind).CurrentAttemptId)!;
+        Do(new SubmitPlan("p1", 0, new PlanProposal { Tasks = [new PlannedTask { Key = "a", Title = "Do a", AllowedRoleIds = ["writer"], Acceptance = ["a works"] }] }));
+        var a = Of(TaskKind.Implementation);
+        Do(new SubmitResult("s-a", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Done."));
+        Do(new Capture(a.AttemptId, "commit-a"));
+        Do(new Capture(Of(TaskKind.Integration).AttemptId, "candidate"));
+        Do(new RecordChecks(Of(TaskKind.Verification).AttemptId, [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree1", PlanRevision = 1, Outcome = CheckOutcome.Passed }]));
+        var r1 = Of(TaskKind.Review);
+        Do(new SubmitResult("s-r", r1.WorkerId, r1.TaskId, r1.AttemptId, r1.HandoffId, "Read all of it.", EngineeringScheduler.Clean));
+        Do(new Capture(r1.AttemptId, null, Unchanged: true));
+        var d = ResultDecision.Of(run);
+        Assert.Equal((RunStatus.Verified, ResultLabel.ChecksPassed, CheckFact.None, ReviewFact.Clean), (d.Status, d.Label, d.Checks, d.Reviews));
+        Assert.Equal(("No checks were agreed, not verified", "none were agreed"), (d.Text, d.ChecksText));
+        Assert.Equal(d.Text, d.ToJson()["text"]!.GetValue<string>());
+        Assert.Contains(d.Notes, note => note.StartsWith("No checks were agreed for this run"));
+    }
+
+    [Theory]
+    [InlineData(ResultLabel.Verified, CheckFact.Passed, ReviewFact.Clean, "Verified")]
+    [InlineData(ResultLabel.ChecksPassed, CheckFact.Passed, ReviewFact.NotRequested, "Checks passed. No review requested")]
+    [InlineData(ResultLabel.ChecksPassed, CheckFact.Passed, ReviewFact.Clean, "Checks passed, not verified")]
+    [InlineData(ResultLabel.ChecksPassed, CheckFact.EarlierRules, ReviewFact.Clean, "Checks passed, not verified")]
+    [InlineData(ResultLabel.ChecksPassed, CheckFact.EarlierRules, ReviewFact.NotRequested, "Checks passed. No review requested")]
+    [InlineData(ResultLabel.Accepted, CheckFact.Failed, ReviewFact.Clean, "Not verified: accepted as it is")]
+    [InlineData(ResultLabel.Accepted, CheckFact.None, ReviewFact.Waived, "Not verified: accepted as it is")]
+    [InlineData(ResultLabel.None, CheckFact.Pending, ReviewFact.Pending, "No result yet")]
+    [InlineData(ResultLabel.None, CheckFact.None, ReviewFact.NotRequested, "No result yet")]
+    public void Every_other_result_is_called_what_it_was_called(string label, string checks, string reviews, string text) =>
+        Assert.Equal(text, Decided(label, checks, reviews).Text);
 }

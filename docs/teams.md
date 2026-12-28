@@ -142,6 +142,7 @@ The run starts from the session's current commit. Work you haven't committed is 
    - **Verified**: the checks passed with every test known by name, and every review you asked for is clean, each of them of this very commit.
    - **Checks passed. No review requested**: the checks passed, and you named nobody to review. Nobody but its writers has read the result.
    - **Checks passed, not verified**: the checks passed and the reviews are clean, and something still keeps it short of verified, which is said beside it: the tests are known only by how many ran, or the checks are commands of which none is there to run tests, or the pass was given by an earlier LlamaTree.
+   - **No checks were agreed, not verified** (or **No checks were agreed. No review requested**): the run has no check with a command in it, so nothing LlamaTree ran says the result works. The dialog doesn't start a run without a check; this is what a run without one is called, rather than "checks passed".
    - **Not verified: accepted as it is**: you accepted a failed check or a reviewer's finding. Your reason is kept beside it, with the commit and the failure or finding you accepted it for.
 
    This is worked out in one place, so the run's dialog, the Run panel, what the lead's AI is told and the run's record all say the same thing, with the same lines beside it: what the checks came to, where each review stands, and what was accepted. "Verified" appears only for the first.

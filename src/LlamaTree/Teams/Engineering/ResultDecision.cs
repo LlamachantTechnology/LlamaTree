@@ -84,7 +84,9 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
     public string Text => Label switch
     {
         ResultLabel.Verified => "Verified",
-        ResultLabel.ChecksPassed => Reviews == ReviewFact.NotRequested ? "Checks passed. No review requested" : "Checks passed, not verified",
+        // The same label, with no checks behind it: nothing passed, so it isn't said that anything did.
+        ResultLabel.ChecksPassed when Checks == CheckFact.None => Reviews == ReviewFact.NotRequested ? "No checks were agreed. No review requested" : "No checks were agreed, not verified",
+        ResultLabel.ChecksPassed =>Reviews == ReviewFact.NotRequested ? "Checks passed. No review requested" : "Checks passed, not verified",
         ResultLabel.Accepted => "Not verified: accepted as it is",
         _ => "No result yet",
     };
