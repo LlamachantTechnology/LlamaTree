@@ -7,7 +7,7 @@ namespace LlamaTree.Teams.Engineering;
 /// </summary>
 internal static class RunMode
 {
-    /// <summary>One writer to begin with; more only where the plan's ready tasks change different files and sessions are free.</summary>
+    /// <summary>One writer to begin with; more only where the plan's ready tasks change different files, sessions are free and a saving was measured. This LlamaTree measures none, so it is one writer.</summary>
     public const string Auto = "auto";
     /// <summary>One writer at a time, whatever the plan.</summary>
     public const string One = "one";
@@ -36,6 +36,13 @@ internal sealed record OpenTask(string Id, string Title, IReadOnlyList<string> W
 /// <param name="Reserve">How many of the profile's sessions writers leave free for the run's reviews.</param>
 internal sealed record WriterCapacity(int WriterPool, int AtOnce, int OthersBusy = 0, int? ProfileMax = null, int ProfileBusy = 0, int Reserve = 0);
 
+/// <summary>
+/// What was measured of earlier work that shows a further writer saves more than it costs to start, to keep in step
+/// and to check, in a sentence for the person. Auto adds a writer only with one (<see cref="WriterMode.Choose"/>).
+/// Nothing in this LlamaTree makes one yet: it keeps no history of earlier runs, so a run's Auto never has it.
+/// </summary>
+internal sealed record MeasuredSaving(string Said);
+
 /// <summary>How many writers may work now, and why, in a sentence for the person.</summary>
 /// <param name="Reserve">How many of the profile's sessions are kept from the writers for the run's reviews by this choice (Auto alone keeps any).</param>
 internal sealed record WriterChoice(string Mode, int Writers, string Reason, int Reserve = 0);
@@ -53,13 +60,18 @@ internal sealed class ModeChoice
 /// <summary>
 /// The one rule for how many writers a run has at work at once. It reads only what it is given and decides nothing
 /// else: <see cref="EngineeringScheduler"/> asks it before it gives a writing task out, and the same limits, claims and
-/// kept sessions apply as ever. This LlamaTree keeps no history of earlier runs, so nothing here is a measured saving:
-/// Auto goes by the shape of the plan and the sessions that are free, and says so.
+/// kept sessions apply as ever. Auto adds a writer only where three things hold together: tasks that are ready change
+/// different files, sessions are free, and a saving was measured (<see cref="MeasuredSaving"/>). This LlamaTree keeps
+/// no history of earlier runs, so no run has a measured saving: its Auto stays at one writer, says which of the three
+/// is missing, and leaves Team as the way to ask for more.
 /// </summary>
 internal static class WriterMode
 {
-    /// <summary>Said with every choice Auto makes, so it is never read as a measurement.</summary>
+    /// <summary>Said with every choice Auto makes without a measured saving, so it is never read as a measurement.</summary>
     public const string NotMeasured = "Chosen from the plan's shape and the sessions that are free, not from measurements: LlamaTree has no earlier runs to measure a saving from.";
+
+    /// <summary>Why Auto keeps to one writer though more could work at once, and what to choose to have more.</summary>
+    public const string NoSaving = "nothing was measured that shows another writer saves more than it costs to start, to keep in step and to check. Auto adds a writer only with such a measurement. To have them written at once, start the run as a Team";
 
     /// <summary>How many sessions of the profile writers leave free for a run's reviews: one when someone reviews and the profile has more than one, else none.</summary>
     public static int ReserveFor(bool reviews, int? profileMax) => reviews && profileMax is > 1 ? 1 : 0;
@@ -68,10 +80,12 @@ internal static class WriterMode
     /// How many writers may work now under <paramref name="mode"/>. One: one. Team: as many as the writer pool, the
     /// run's own limit and the profile's free sessions allow. Auto: one, and more only for tasks that are ready (they
     /// wait for nobody's unfinished work), change different files from each other, and number at least two, up to the
-    /// same limits less what is held back for the reviews. Never fewer than one: whether a session is free this
-    /// moment is the scheduler's to say.
+    /// same limits less what is held back for the reviews, and only where <paramref name="measured"/> says a further
+    /// writer was measured to save more than it costs. Without one it is one writer, with what could have worked at
+    /// once and why it doesn't. Never fewer than one: whether a session is free this moment is the scheduler's to say.
     /// </summary>
-    public static WriterChoice Choose(string? mode, IReadOnlyList<OpenTask> tasks, WriterCapacity capacity)
+    /// <param name="measured">The measured saving more writers rest on in Auto; null when there is none, as for every run of this LlamaTree.</param>
+    public static WriterChoice Choose(string? mode, IReadOnlyList<OpenTask> tasks, WriterCapacity capacity, MeasuredSaving? measured = null)
     {
         mode = RunMode.Of(mode);
         if (mode == RunMode.One) return new(mode, 1, "One writer: one writes at a time, whatever the plan, as you chose when the run started.");
@@ -114,15 +128,20 @@ internal static class WriterMode
             (writers, because) = (ceiling, $"{Writers(ceiling)} now, though {apart.Count} tasks that are ready change different files, because {held}");
         else
             (writers, because) = (apart.Count, $"{Writers(apart.Count)} now, because {apart.Count} tasks that are ready change different files and none waits for another's work ({string.Join(", ", apart.Select(t => $"\"{t.Title}\""))})");
+        // Different files and free sessions are two of the three things a further writer needs. The third is a
+        // measured saving, and without one it is one writer: said with what could have worked at once.
+        if (writers > 1 && measured == null)
+            (writers, because) = (1, $"one writer now, though {apart.Count} tasks that are ready change different files ({string.Join(", ", apart.Select(t => $"\"{t.Title}\""))}) and sessions are free for {Writers(writers)}, because {NoSaving}");
         // What is held back is said every time something is, also when another limit is the one that holds the number down.
         var kept = reserve > 0 && !because.Contains("held back", StringComparison.Ordinal) ? $" {reserve} of this profile's {capacity.ProfileMax} sessions {(reserve == 1 ? "is" : "are")} held back for this run's reviews." : "";
-        return new(mode, writers, $"Auto: {because}.{kept} {NotMeasured}", reserve);
+        return new(mode, writers, $"Auto: {because}.{kept} {measured?.Said ?? NotMeasured}", reserve);
 
         static string Writers(int n) => n == 1 ? "one writer" : n + " writers";
     }
 
     /// <summary>
     /// The same for <paramref name="run"/> as it stands: its tasks that change files and aren't done, and its limits.
+    /// No measured saving is given: there is none to give, so a run's Auto is one writer.
     /// </summary>
     /// <param name="shared">How many sessions the profile's other runs have at work, and how many all of them share; null when the run's own limit is the only one.</param>
     public static WriterChoice Of(EngineeringRun run, (int Busy, int Max)? shared = null) => Choose(run.Limits.Mode, Open(run), Capacity(run, shared));

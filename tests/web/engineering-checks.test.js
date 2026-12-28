@@ -353,7 +353,7 @@ test('the dialog offers Auto, One writer and Team, a line each, with Auto picked
   assert.deepEqual([undefined, '', 'fast', 'auto'].map((m) => checks.modeState(m).mode), ['auto', 'auto', 'auto', 'auto']);
   assert.deepEqual(['auto', 'one', 'team'].map((m) => checks.modeState(m).atOnceDisabled), [false, true, false]);
   assert.match(checks.modeState('one').note, /isn’t used for writers/);
-  assert.match(checks.modeState('auto').note, /The most writers Auto will have at work at once/);
+  assert.match(checks.modeState('auto').note, /Auto has one writer at work at once until a saving from more is measured, and none is yet/);
   assert.equal(checks.modeState('team').note, '');
   // Sent as picked; a form that holds none (a window from before there were modes) sends none, and the host starts a team.
   assert.equal(fixture.form.mode, 'auto');
@@ -362,13 +362,18 @@ test('the dialog offers Auto, One writer and Team, a line each, with Auto picked
   assert.equal('mode' in checks.startMessage(before), false);
   // One writer keeps the at-once number it had: it is sent as it stands, and bounds nothing for writers.
   assert.equal(checks.startMessage({ ...fixture.form, mode: 'one' }).atOnce, fixture.form.atOnce);
-  // The numbers shown say what the mode comes to: one writer whatever the two numbers, and for Auto its upper bound.
+  // The numbers shown say what the mode comes to: one writer whatever the two numbers, and for Auto one as well, with
+  // why (no saving from more was measured) and what to pick to have several.
   const one = checks.concurrency('3', '3', hostLimits, 'one');
   assert.equal(one.effective, 1);
   assert.ok(one.notes.some((n) => /One writer: one writes at a time/.test(n)));
   const auto = checks.concurrency('3', '2', hostLimits, 'auto');
-  assert.equal(auto.effective, 2);
-  assert.ok(auto.notes.some((n) => /Auto: one writer to begin with, and up to 2/.test(n)));
+  assert.equal(auto.effective, 1);
+  assert.ok(auto.notes.some((n) => /Auto: one writer at a time\..*a saving was measured, and LlamaTree has no measurements yet\. Pick Team/.test(n)));
+  assert.equal(auto.notes.some((n) => /up to 2/.test(n)), false);
+  assert.match(checks.modes.find((m) => m.id === 'auto').line, /a saving was measured; LlamaTree has no measurements yet, so Auto keeps to one/);
+  // The team beside it: the lower of the two numbers at once, as ever.
+  assert.equal(checks.concurrency('3', '2', hostLimits, 'team').effective, 2);
   // Without a mode (as before), and as a team, nothing is added to what was shown.
   assert.deepEqual(checks.concurrency('3', '2', hostLimits, 'team'), checks.concurrency('3', '2', hostLimits));
 });

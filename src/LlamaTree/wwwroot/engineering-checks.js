@@ -227,7 +227,7 @@
    * at once and nothing else: the checks, the reviews and what the result is called are the same in all three.
    */
   const modes = Object.freeze([
-    Object.freeze({ id: 'auto', name: 'Auto', line: 'Starts with one writer. Another is added only for tasks that are ready, change different files and wait for nobody’s unfinished work, while sessions are free; up to the number below.' }),
+    Object.freeze({ id: 'auto', name: 'Auto', line: 'One writer. Another is added only where tasks that are ready change different files, sessions are free, and a saving was measured; LlamaTree has no measurements yet, so Auto keeps to one and says why. Pick Team to have several write at once.' }),
     Object.freeze({ id: 'one', name: 'One writer', line: 'One writes at a time, whatever the plan.' }),
     Object.freeze({ id: 'team', name: 'Team', line: 'As many writers at once as the numbers below allow.' }),
   ]);
@@ -237,14 +237,14 @@
 
   /**
    * What picking a mode does to the dialog: the mode itself (the default for anything that isn’t one of the three),
-   * and whether the at-once number can be changed. It is the upper bound for Auto and Team; with one writer it bounds
+   * and whether the at-once number can be changed. It bounds the run's sessions for Auto and Team; with one writer it bounds
    * nothing, so its box is off, and note says why.
    */
   function modeState(mode) {
     const picked = modes.some((m) => m.id === mode) ? mode : defaultMode;
     return {
       mode: picked, atOnceDisabled: picked === 'one',
-      note: picked === 'one' ? 'One writer at a time: the number at once isn’t used for writers.' : picked === 'auto' ? 'The most writers Auto will have at work at once is the lower of the writer pool and this number.' : '',
+      note: picked === 'one' ? 'One writer at a time: the number at once isn’t used for writers.' : picked === 'auto' ? 'Auto has one writer at work at once until a saving from more is measured, and none is yet: this number bounds the run’s sessions all the same, reviewers included.' : '',
     };
   }
 
@@ -347,11 +347,12 @@
     const pool = limit('writers', writers, limits).value;
     const cap = limit('atOnce', atOnce, limits).value;
     if (pool === null || cap === null) return { invalid: true, pool, atOnce: cap, effective: null, capacity, busy, available, warn: true, lines: [profile], notes: [] };
-    // With one writer the two numbers bound nothing for writers; in Auto and Team the lower of them is the most at once.
-    const effective = mode === 'one' ? 1 : Math.min(pool, cap);
+    // With one writer the two numbers bound nothing for writers, and Auto is one writer while no saving from more is
+    // measured (none is); for a team the lower of them is the most at once.
+    const effective = mode === 'one' || mode === 'auto' ? 1 : Math.min(pool, cap);
     const notes = [];
     if (mode === 'one') notes.push('One writer: one writes at a time, whatever the two numbers above say.');
-    if (mode === 'auto') notes.push(`Auto: one writer to begin with, and up to ${effective} where tasks that are ready change different files.`);
+    if (mode === 'auto') notes.push('Auto: one writer at a time. It adds one only where tasks that are ready change different files, sessions are free and a saving was measured, and LlamaTree has no measurements yet. Pick Team to have several write at once.');
     if (effective < pool) notes.push(`Only ${effective} of the ${pool} writers work at the same time: the others wait for a turn.`);
     if (cap > pool) notes.push('The rest of that is room for reviewers, who count towards it while they review.');
     if (available < effective) notes.push(available === 0 ? 'No session of this profile is free now, so this run’s tasks wait until one is.' : `Only ${available} of this profile’s sessions ${available === 1 ? 'is' : 'are'} free now, so this run starts with ${available} at work.`);

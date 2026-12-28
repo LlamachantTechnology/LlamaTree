@@ -490,7 +490,8 @@ public class EngineeringBudgetTests
             Assert.Contains("Held back for the reviews: 1 of the sessions this profile", b.Runs.PanelOf(b.Run).ToJsonString());
             Assert.StartsWith("Waiting for a writer to be free. Auto: one writer now, though 3 tasks", b.Run.Tasks.First(t => t.Kind == TaskKind.Implementation && t.Status == WorkStatus.Ready).Note);
         }
-        // Beside it: the same two sessions as a team (both write, nothing held back, and it says so), and Auto with four (three write, one held back).
+        // Beside it: the same two sessions as a team (both write, nothing held back, and it says so), and Auto with four
+        // (one held back, and one writer still: the sessions are there, and no saving from a second writer was measured).
         await using (var b = await StartAsync(RunMode.Team, maxSessions: 2))
         {
             await PlanAsync(b, Apart());
@@ -502,10 +503,11 @@ public class EngineeringBudgetTests
         await using (var b = await StartAsync(RunMode.Auto, maxSessions: 4))
         {
             await PlanAsync(b, Apart());
-            Assert.Equal(3, b.Sessions.Started.Count);
+            Assert.Single(b.Sessions.Started);
             var shown = await b.AgreeAsync("Auto where the profile has four sessions", RunStatus.Active);
-            Assert.Equal((3, 1), (shown.Page["mode"]!["writersNow"]!.GetValue<int>(), shown.Page["mode"]!["reserve"]!.GetValue<int>()));
+            Assert.Equal((1, 1), (shown.Page["mode"]!["writersNow"]!.GetValue<int>(), shown.Page["mode"]!["reserve"]!.GetValue<int>()));
             Assert.Contains("1 of this profile's 4 sessions is held back for this run's reviews.", shown.Page["mode"]!["reason"]!.GetValue<string>());
+            Assert.Contains("sessions are free for 3 writers, because nothing was measured", shown.Page["mode"]!["reason"]!.GetValue<string>());
         }
     }
 

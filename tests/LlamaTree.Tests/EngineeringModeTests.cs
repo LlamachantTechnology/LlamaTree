@@ -78,37 +78,65 @@ public class EngineeringModeTests
         foreach (var choice in new[] { nothing, waiting, local, meeting, anywhere, chained }) Assert.EndsWith(WriterMode.NotMeasured, choice.Reason);
     }
 
+    /// <summary>A measured saving, as nothing in LlamaTree makes one yet: what the rule for adding a writer needs beside different files and free sessions.</summary>
+    private static readonly MeasuredSaving Measured = new("Measured over this profile's earlier runs: a second writer saved more than it cost.");
+
     [Fact]
-    public void Auto_adds_a_writer_only_for_ready_tasks_that_change_different_files_within_the_sessions_there_are()
+    public void Auto_without_a_measured_saving_stays_at_one_writer_though_tasks_are_apart_and_sessions_are_free_and_says_so()
     {
+        // The plan (B5): a writer is added only where independent scopes, available capacity and measured savings
+        // justify it. Two of the three are here; the third is not, and no run of this LlamaTree has it.
         var two = WriterMode.Choose(RunMode.Auto, [Task("a"), Task("b")], Roomy);
+        Assert.Equal(1, two.Writers);
+        Assert.Contains("one writer now, though 2 tasks that are ready change different files (\"Do a\", \"Do b\") and sessions are free for 2 writers, because nothing was measured that shows another writer saves more than it costs to start, to keep in step and to check.", two.Reason);
+        Assert.Contains("To have them written at once, start the run as a Team.", two.Reason);
+        Assert.EndsWith(WriterMode.NotMeasured, two.Reason);
+        var three = WriterMode.Choose(RunMode.Auto, [Task("a"), Task("b"), Task("c")], new WriterCapacity(2, 4));
+        Assert.Equal(1, three.Writers);
+        Assert.Contains("though 3 tasks that are ready change different files (\"Do a\", \"Do b\", \"Do c\") and sessions are free for 2 writers", three.Reason);
+        // Where a limit leaves one writer anyway, the limit is the reason, as before.
+        var reserved = WriterMode.Choose(RunMode.Auto, [Task("a"), Task("b"), Task("c")], new WriterCapacity(3, 4, ProfileMax: 2, Reserve: 1));
+        Assert.Equal(1, reserved.Writers);
+        Assert.Contains("because this profile's runs share 2 sessions, and 1 is held back for this run's reviews", reserved.Reason);
+        Assert.DoesNotContain("nothing was measured", reserved.Reason);
+        // The controls: the same plan and sessions as a team write at once, and Auto with a measured saving does too.
+        Assert.Equal(2, WriterMode.Choose(RunMode.Team, [Task("a"), Task("b")], Roomy with { WriterPool = 2 }).Writers);
+        Assert.Equal(2, WriterMode.Choose(RunMode.Auto, [Task("a"), Task("b")], Roomy, Measured).Writers);
+    }
+
+    [Fact]
+    public void Auto_with_a_measured_saving_adds_a_writer_only_for_ready_tasks_that_change_different_files_within_the_sessions_there_are()
+    {
+        var two = WriterMode.Choose(RunMode.Auto, [Task("a"), Task("b")], Roomy, Measured);
         Assert.Equal(2, two.Writers);
         Assert.Contains("2 writers now, because 2 tasks that are ready change different files and none waits for another's work (\"Do a\", \"Do b\")", two.Reason);
-        Assert.EndsWith(WriterMode.NotMeasured, two.Reason);
-        Assert.Equal(3, WriterMode.Choose(RunMode.Auto, [Task("a"), Task("b"), Task("c")], Roomy).Writers);
+        // What it rests on is said in place of "not from measurements".
+        Assert.EndsWith(Measured.Said, two.Reason);
+        Assert.DoesNotContain("not from measurements", two.Reason);
+        Assert.Equal(3, WriterMode.Choose(RunMode.Auto, [Task("a"), Task("b"), Task("c")], Roomy, Measured).Writers);
         // What is under way is counted first: a second writer for what is apart from it, none for what may meet it.
-        Assert.Equal(2, WriterMode.Choose(RunMode.Auto, [Task("b", ["x/"]), Task("c", ["y/"]), Task("a", ["x/"], underWay: true)], Roomy).Writers);
-        Assert.Equal(1, WriterMode.Choose(RunMode.Auto, [Task("b", ["x/y"]), Task("a", ["x/"], underWay: true)], Roomy).Writers);
+        Assert.Equal(2, WriterMode.Choose(RunMode.Auto, [Task("b", ["x/"]), Task("c", ["y/"]), Task("a", ["x/"], underWay: true)], Roomy, Measured).Writers);
+        Assert.Equal(1, WriterMode.Choose(RunMode.Auto, [Task("b", ["x/y"]), Task("a", ["x/"], underWay: true)], Roomy, Measured).Writers);
 
         // Each limit holds it down, and is named: the writer pool, the run's own number, a reviewer at work, the profile's sessions.
         var three = new[] { Task("a"), Task("b"), Task("c") };
-        var pool = WriterMode.Choose(RunMode.Auto, three, new WriterCapacity(2, 4));
+        var pool = WriterMode.Choose(RunMode.Auto, three, new WriterCapacity(2, 4), Measured);
         Assert.Equal(2, pool.Writers);
         Assert.Contains("2 writers now, though 3 tasks that are ready change different files, because the writer pool is 2", pool.Reason);
-        var atOnce = WriterMode.Choose(RunMode.Auto, three, new WriterCapacity(3, 2));
+        var atOnce = WriterMode.Choose(RunMode.Auto, three, new WriterCapacity(3, 2), Measured);
         Assert.Equal(2, atOnce.Writers);
         Assert.Contains("because the run may have 2 sessions with a task at once", atOnce.Reason);
-        var reviewing = WriterMode.Choose(RunMode.Auto, three, new WriterCapacity(3, 3, OthersBusy: 1));
+        var reviewing = WriterMode.Choose(RunMode.Auto, three, new WriterCapacity(3, 3, OthersBusy: 1), Measured);
         Assert.Equal(2, reviewing.Writers);
         Assert.Contains("and 1 that doesn't write has one", reviewing.Reason);
-        var others = WriterMode.Choose(RunMode.Auto, three, new WriterCapacity(3, 4, ProfileMax: 4, ProfileBusy: 2));
+        var others = WriterMode.Choose(RunMode.Auto, three, new WriterCapacity(3, 4, ProfileMax: 4, ProfileBusy: 2), Measured);
         Assert.Equal(2, others.Writers);
         Assert.Contains("this profile's runs share 4 sessions, 2 of them have other work", others.Reason);
         // Held back for the reviews: one of two leaves one writer, and it is said; with room to spare it is still said.
-        var reserved = WriterMode.Choose(RunMode.Auto, three, new WriterCapacity(3, 4, ProfileMax: 2, Reserve: 1));
+        var reserved = WriterMode.Choose(RunMode.Auto, three, new WriterCapacity(3, 4, ProfileMax: 2, Reserve: 1), Measured);
         Assert.Equal(1, reserved.Writers);
         Assert.Contains("one writer now, though 3 tasks that are ready change different files, because this profile's runs share 2 sessions, and 1 is held back for this run's reviews", reserved.Reason);
-        var spare = WriterMode.Choose(RunMode.Auto, [Task("a"), Task("b")], new WriterCapacity(3, 4, ProfileMax: 8, Reserve: 1));
+        var spare = WriterMode.Choose(RunMode.Auto, [Task("a"), Task("b")], new WriterCapacity(3, 4, ProfileMax: 8, Reserve: 1), Measured);
         Assert.Equal(2, spare.Writers);
         Assert.Contains("1 of this profile's 8 sessions is held back for this run's reviews.", spare.Reason);
         Assert.Equal((0, 0, 1, 1), (WriterMode.ReserveFor(false, 4), WriterMode.ReserveFor(true, 1), WriterMode.ReserveFor(true, 2), WriterMode.ReserveFor(true, 16)));
@@ -134,7 +162,11 @@ public class EngineeringModeTests
                             for (var reserve = 0; reserve <= 1; reserve++)
                             {
                                 var capacity = new WriterCapacity(pool, atOnce, othersBusy, max, busy, reserve);
-                                var (auto, one, team) = (WriterMode.Choose(RunMode.Auto, plan, capacity), WriterMode.Choose(RunMode.One, plan, capacity), WriterMode.Choose(RunMode.Team, plan, capacity));
+                                // Auto as every run has it (no measured saving: one writer, said not to be measured), and Auto as the rule has it with one, which is what the bounds below are of.
+                                var unmeasured = WriterMode.Choose(RunMode.Auto, plan, capacity);
+                                Assert.Equal(1, unmeasured.Writers);
+                                Assert.EndsWith(WriterMode.NotMeasured, unmeasured.Reason);
+                                var (auto, one, team) = (WriterMode.Choose(RunMode.Auto, plan, capacity, Measured), WriterMode.Choose(RunMode.One, plan, capacity), WriterMode.Choose(RunMode.Team, plan, capacity));
                                 tried++;
                                 Assert.Equal(1, one.Writers);
                                 foreach (var choice in new[] { auto, team })
@@ -150,7 +182,7 @@ public class EngineeringModeTests
                                 Assert.True(auto.Writers <= Math.Max(1, ready.Count));
                                 if (ready.Count < 2 || apart == 0) Assert.Equal(1, auto.Writers);
                                 if (max is { } all && reserve > 0 && all > 1 && auto.Writers > 1) Assert.True(auto.Writers <= all - busy - reserve, "Auto wrote into what was held back for the reviews");
-                                Assert.EndsWith(WriterMode.NotMeasured, auto.Reason);
+                                Assert.EndsWith(Measured.Said, auto.Reason);
                             }
         Assert.Equal(plans.Length * 3 * 4 * 2 * 7 * 2, tried);
     }
@@ -211,7 +243,7 @@ public class EngineeringModeTests
     }
 
     [Fact]
-    public void Auto_gives_a_local_fix_to_one_writer_and_independent_changes_to_several_and_says_so_again_when_it_changes()
+    public void Auto_gives_a_local_fix_to_one_writer_and_independent_changes_to_one_at_a_time_while_no_saving_is_measured_and_says_so_again_when_it_changes()
     {
         // One task: one writer, with why.
         var (s, local) = (Scheduler(), NewRun(RunMode.Auto));
@@ -226,18 +258,29 @@ public class EngineeringModeTests
         Assert.Contains("may change the same files", meeting.ModeChoices[^1].Reason);
         Assert.Equal(WorkStatus.Ready, Of(meeting, "b").Status);
 
-        // Three apart, and one that builds on the first: three writers at once. As they are done, it is said again.
+        // Three apart, and one that builds on the first. Nothing was measured that a second writer saves anything, so
+        // it is one writer, with what could have been written at once and how to have that (the plan, B5: a writer is
+        // added only where independent scopes, available capacity and measured savings justify it). As they are
+        // done, it is said again.
         var (s3, apart) = (Scheduler(), NewRun(RunMode.Auto));
         Plan(s3, apart, Planned("a"), Planned("b"), Planned("c"), Planned("d", after: ["a"]));
-        Assert.Equal((3, 3, 3), (Writing(apart), apart.Workers.Count, apart.ModeChoices[^1].Writers));
-        Assert.Contains("3 writers now, because 3 tasks that are ready change different files", apart.ModeChoices[^1].Reason);
+        Assert.Equal((1, 1, 1), (Writing(apart), apart.Workers.Count, apart.ModeChoices[^1].Writers));
+        Assert.Contains("one writer now, though 3 tasks that are ready change different files", apart.ModeChoices[^1].Reason);
+        Assert.Contains("nothing was measured that shows another writer saves more than it costs", apart.ModeChoices[^1].Reason);
+        Assert.Contains("start the run as a Team", apart.ModeChoices[^1].Reason);
+        Assert.StartsWith("Waiting for a writer to be free. Auto: one writer now, though 3 tasks", Of(apart, "b").Note);
         var said = apart.ModeChoices.Count;
-        foreach (var key in new[] { "a", "b", "c" }) Start(s3, apart, key);
+        Start(s3, apart, "a");
         Assert.Equal(said, apart.ModeChoices.Count);   // nothing changed, so nothing is said again
+        Finish(s3, apart, "a", "commit-a");
+        Start(s3, apart, "b");
         Finish(s3, apart, "b", "commit-b");
-        Finish(s3, apart, "c", "commit-c");
         Assert.True(apart.ModeChoices.Count > said);
-        Assert.Contains("only \"Do a\" is ready", apart.ModeChoices[^1].Reason);
+        Assert.Equal(1, Writing(apart));   // never two, to the end
+        // The same plan as a team, beside it: three at once, as the test below has it.
+        var (s4, team) = (Scheduler(), NewRun(RunMode.Team));
+        Plan(s4, team, Planned("a"), Planned("b"), Planned("c"), Planned("d", after: ["a"]));
+        Assert.Equal(3, Writing(team));
         Assert.Equal(apart.ModeChoices.Select(c => c.At).Order(), apart.ModeChoices.Select(c => c.At));
         Assert.All(apart.ModeChoices, c => Assert.EndsWith(WriterMode.NotMeasured, c.Reason));
     }
@@ -293,9 +336,10 @@ public class EngineeringModeTests
         // Beside it, a team: c is given to a second writer at once, as ever.
         var (_, team) = Taken(RunMode.Team);
         Assert.Equal((2, 2, WorkStatus.Reserved), (Writing(team), team.Workers.Count, Of(team, "c").Status));
-        // And Auto: b and c are apart and wait for nobody now, so it comes to two as well, and says why.
+        // And Auto: b and c are apart and wait for nobody now, which without a measured saving is still one writer, and it says why.
         var (_, auto) = Taken(RunMode.Auto);
-        Assert.Equal((2, 2), (Writing(auto), auto.ModeChoices[^1].Writers));
+        Assert.Equal((1, 1, WorkStatus.Ready), (Writing(auto), auto.ModeChoices[^1].Writers, Of(auto, "c").Status));
+        Assert.Contains("nothing was measured", auto.ModeChoices[^1].Reason);
     }
 
     [Fact]
@@ -448,18 +492,22 @@ public class EngineeringModeTests
     }
 
     [Fact]
-    public async Task In_Auto_independent_changes_have_a_writer_each_and_the_same_plan_has_one_under_One_and_all_under_Team()
+    public async Task In_Auto_independent_changes_have_one_writer_while_no_saving_is_measured_and_the_same_plan_has_one_under_One_and_all_under_Team()
     {
         object[] Apart() => [Piece("a", "lib.py", "a.flag"), Piece("b", "b.note"), Piece("c", "c.txt")];
 
+        // The plan (B5) adds a writer only where a saving was measured as well, and nothing is: one session, and every
+        // place the run is shown says what could have been written at once, why it isn't, and to pick Team for that.
         await using (var b = await StartAsync(RunMode.Auto))
         {
             await PlanAsync(b, Apart());
-            Assert.Equal(3, b.Sessions.Started.Count);
+            Assert.Single(b.Sessions.Started);
             var shown = await b.AgreeAsync("independent changes in Auto", RunStatus.Active);
-            Assert.Equal(3, shown.Page["mode"]!["writersNow"]!.GetValue<int>());
-            Assert.Contains("3 writers now, because 3 tasks that are ready change different files", shown.View["mode"]!["reason"]!.GetValue<string>());
-            Assert.Contains("3 writers now, because 3 tasks that are ready change different files", shown.Text);
+            Assert.Equal(1, shown.Page["mode"]!["writersNow"]!.GetValue<int>());
+            Assert.Contains("one writer now, though 3 tasks that are ready change different files", shown.View["mode"]!["reason"]!.GetValue<string>());
+            Assert.All(shown.All, t => Assert.Contains("nothing was measured that shows another writer saves more than it costs to start, to keep in step and to check", t));
+            Assert.All(shown.All, t => Assert.Contains("start the run as a Team", t));
+            Assert.Equal(2, b.Run.Tasks.Count(t => t.Kind == TaskKind.Implementation && t.Status == WorkStatus.Ready));
         }
         await using (var b = await StartAsync(RunMode.Team))
         {
