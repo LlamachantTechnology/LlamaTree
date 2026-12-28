@@ -215,7 +215,7 @@ public class EngineeringToolTests : IAsyncLifetime
         await PlanAsync("a");
         var a = AttemptOf("a");
         Assert.True((await Coordinator.SendAsync(new SubmitResult("s1", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done"))).Ok);
-        Assert.True((await Coordinator.SendAsync(new Capture(a.AttemptId, "commit-a"))).Ok);
+        Assert.True((await WriterHandIn.RecordAsync(Coordinator, a.AttemptId, "commit-a")).Ok);
         Assert.True((await Coordinator.SendAsync(new Capture(Run.Attempts.Single(x => x.WorkerId == EngineeringScheduler.Host && Run.TaskOf(x.TaskId)!.Kind == TaskKind.Integration).AttemptId, "candidate"))).Ok);
         var output = string.Concat(Enumerable.Range(0, 900).Select(i => $"line {i:0000} of the checks\n"));
         var log = runs.Store.WriteArtifact(Run.RunId, output);
@@ -318,7 +318,7 @@ public class EngineeringToolTests : IAsyncLifetime
         await PlanAsync("a");
         var a = AttemptOf("a");
         await Do(new SubmitResult("s-a", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Raised."));
-        await Do(new Capture(a.AttemptId, "commit-a"));
+        Assert.True((await WriterHandIn.RecordAsync(Coordinator, a.AttemptId, "commit-a")).Ok);
         await Do(new Capture(Of(TaskKind.Integration).AttemptId, "candidate"));
         await Do(new RecordChecks(Of(TaskKind.Verification).AttemptId, [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree1", PlanRevision = 1, Outcome = CheckOutcome.Passed, LogRef = log }]));
         var r = Of(TaskKind.Review);

@@ -68,7 +68,7 @@ public class EngineeringSchedulerTests
         var (t, a) = (Of(run, key), Now(run, Of(run, key)));
         Ok(s.Apply(run, new Acknowledge(a.AttemptId), T0));
         Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done"), T0));
-        Ok(s.Apply(run, new Capture(a.AttemptId, commit), T0));
+        Ok(WriterHandIn.Record(s, run, a.AttemptId, commit, T0));
     }
 
     // ---------------------------------------------------------------- the plan
@@ -229,7 +229,7 @@ public class EngineeringSchedulerTests
         var mine = Ok(await coordinator.SendAsync(new ClaimTask("c0", "w1", a.Id, a.TaskVersion)));
         var attempt = coordinator.Run.Attempt(mine.AttemptId)!;
         Ok(await coordinator.SendAsync(new SubmitResult("s0", "w1", a.Id, attempt.AttemptId, attempt.HandoffId, "done")));
-        Ok(await coordinator.SendAsync(new Capture(attempt.AttemptId, "commit-a")));
+        Ok(await WriterHandIn.RecordAsync(coordinator, attempt.AttemptId, "commit-a"));
         var c = Of(coordinator.Run, "c");
         Assert.Equal(WorkStatus.Ready, c.Status);
         var before = saved;
@@ -329,8 +329,8 @@ public class EngineeringSchedulerTests
         Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "more"), T0));
         Assert.Equal((WorkStatus.Submitted, "done", 1), (t.Status, a.Summary, run.Operations.Count(o => o.Kind == EngineeringOperation.Capture)));
         // Nothing can start from a result with no commit.
-        Assert.Equal("no_output", s.Apply(run, new Capture(a.AttemptId, null), T0).Code);
-        Assert.Equal("not_submitted", s.Apply(run, new Capture(other.AttemptId, "x"), T0).Code);
+        Assert.Equal("no_output", WriterHandIn.Record(s, run, a.AttemptId, null, T0).Code);
+        Assert.Equal("not_submitted", WriterHandIn.Record(s, run, other.AttemptId, "x", T0).Code);
     }
 
     // ---------------------------------------------------------------- when things go wrong
@@ -728,7 +728,7 @@ public class EngineeringSchedulerTests
 
         var a = Now(run, fix);
         Assert.Equal("no_output", Fresh(s, run, a, fix, null).Code);
-        Ok(s.Apply(run, new Capture(a.AttemptId, "commit-fix"), T0));
+        Ok(WriterHandIn.Record(s, run, a.AttemptId, "commit-fix", T0));
         Assert.Equal(["commit-fix"], Now(run, checks).InputCommits);
         Assert.Equal(["commit-fix"], Now(run, review).InputCommits);
         // A result for the old candidate says nothing about the new one.
@@ -745,7 +745,7 @@ public class EngineeringSchedulerTests
         static EngineeringResult Fresh(EngineeringScheduler s, EngineeringRun run, EngineeringAttempt a, EngineeringTask fix, string? commit)
         {
             Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, fix.Id, a.AttemptId, a.HandoffId, "Mended."), T0));
-            return s.Apply(run, new Capture(a.AttemptId, commit), T0);
+            return WriterHandIn.Record(s, run, a.AttemptId, commit, T0);
         }
     }
 
@@ -757,7 +757,7 @@ public class EngineeringSchedulerTests
             var fix = run.Tasks.Last(t => t.Kind == TaskKind.Fix);
             var a = Now(run, fix);
             Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, fix.Id, a.AttemptId, a.HandoffId, "Mended."), T0));
-            Ok(s.Apply(run, new Capture(a.AttemptId, commit), T0));
+            Ok(WriterHandIn.Record(s, run, a.AttemptId, commit, T0));
         }
 
         // A reviewer's finding alone is sent back too. One round allowed: the second time it's the person's.

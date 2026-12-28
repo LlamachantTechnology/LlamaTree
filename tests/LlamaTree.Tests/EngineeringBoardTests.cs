@@ -116,7 +116,7 @@ public class EngineeringBoardTests
         a = Now().Attempt(Now().Tasks[0].CurrentAttemptId)!;
         await Ok(new OperationDone(Now().Operations.Last(o => o.Kind == EngineeringOperation.Launch).OperationId, "w1"));
         await Ok(new SubmitResult("s", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Raised."));
-        await Ok(new Capture(a.AttemptId, "commit-a"));
+        Assert.True((await WriterHandIn.RecordAsync(coordinator, a.AttemptId, "commit-a")).Ok);
         await Ok(new Capture(Now().Attempts.Single(x => Now().TaskOf(x.TaskId)!.Kind == TaskKind.Integration).AttemptId, "candidate"));
         await Ok(new RecordChecks(Now().Attempts.Single(x => Now().TaskOf(x.TaskId)!.Kind == TaskKind.Verification).AttemptId,
             [new EngineeringEvidence { EvidenceId = "e", ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed.", LogRef = "log1", At = DateTime.UtcNow }]));

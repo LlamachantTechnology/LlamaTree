@@ -55,7 +55,7 @@ public class EngineeringPeerDecisionTests
         var (t, a) = (Of(run, key), Now(run, key));
         Ok(s.Apply(run, new Acknowledge(a.AttemptId), T0));
         Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done"), T0));
-        Ok(s.Apply(run, new Capture(a.AttemptId, commit), T0));
+        Ok(WriterHandIn.Record(s, run, a.AttemptId, commit, T0));
     }
 
     /// <summary>

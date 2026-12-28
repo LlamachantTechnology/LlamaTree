@@ -122,7 +122,7 @@ public class EngineeringRequestTests : IAsyncLifetime
         foreach (var key in new[] { "a", "b" })
         {
             await OkAsync("session-" + key, "engineering_submit", Submit(key, request));
-            Ok(await Coordinator.SendAsync(new Capture(AttemptOf(key).AttemptId, "commit-" + key)));
+            Ok(await WriterHandIn.RecordAsync(Coordinator, AttemptOf(key).AttemptId, "commit-" + key));
         }
     }
 
@@ -152,7 +152,7 @@ public class EngineeringRequestTests : IAsyncLifetime
         Assert.Equal("Raised a.", AttemptOf("a").Summary);
 
         // And so with claims: both take a task as "c1".
-        foreach (var key in new[] { "a", "b" }) Ok(await Coordinator.SendAsync(new Capture(AttemptOf(key).AttemptId, "commit-" + key)));
+        foreach (var key in new[] { "a", "b" }) Ok(await WriterHandIn.RecordAsync(Coordinator, AttemptOf(key).AttemptId, "commit-" + key));
         var ready = await ReadyAsync("session-a");
         var mine = await OkAsync("session-a", "engineering_claim", new { requestId = "c1", taskId = ready["c"].Id, expectedTaskVersion = ready["c"].Version });
         var theirs = await OkAsync("session-b", "engineering_claim", new { requestId = "c1", taskId = ready["d"].Id, expectedTaskVersion = ready["d"].Version });
@@ -480,7 +480,7 @@ public class EngineeringRequestTests : IAsyncLifetime
 
         // b is handed in, a's session is lost, and the worker that did b takes a: the task is its now.
         await OkAsync("session-b", "engineering_submit", Submit("b", "s1"));
-        Ok(await Coordinator.SendAsync(new Capture(theirs.AttemptId, "commit-b")));
+        Ok(await WriterHandIn.RecordAsync(Coordinator, theirs.AttemptId, "commit-b"));
         Ok(await Coordinator.SendAsync(new Fail(first.AttemptId, "Its session was lost.", Transient: true)));
         var ready = await ReadyAsync("session-b");
         await OkAsync("session-b", "engineering_claim", new { requestId = "take-a", taskId = ready["a"].Id, expectedTaskVersion = ready["a"].Version });

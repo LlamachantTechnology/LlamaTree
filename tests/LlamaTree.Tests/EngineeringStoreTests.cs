@@ -128,7 +128,7 @@ public class EngineeringStoreTests
         Assert.Equal((answered.Version, answered.AttemptId), (again.Version, again.AttemptId));
         Assert.Equal(2, coordinator.Run.Attempts.Count);
         // The app can now record what it produced.
-        Ok(await coordinator.SendAsync(new Capture(sent.AttemptId, "commit-a")));
+        Ok(await WriterHandIn.RecordAsync(coordinator, sent.AttemptId, "commit-a"));
         Assert.Equal(WorkStatus.Accepted, Of(coordinator.Run, "a").Status);
     }
 

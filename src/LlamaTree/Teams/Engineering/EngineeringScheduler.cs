@@ -25,7 +25,11 @@ internal sealed record AnswerQuestion(string QuestionId, string Text) : Engineer
 /// nothing is the task's result until the worker has confirmed that commit (<see cref="ConfirmResult"/>).
 /// </summary>
 internal sealed record SubmitResult(string RequestId, string WorkerId, string TaskId, string AttemptId, string HandoffId, string Summary, string? Verdict = null) : EngineeringCommand(RequestId);
-/// <summary>The app has recorded what an attempt produced (its commit, for one that changes files), so what depends on it can start.</summary>
+/// <summary>
+/// The app has recorded what an attempt came to, so what depends on it can start: its own combining, with the commit
+/// it made, or a review once it was handed in. Never the work of someone who writes: that is recorded only by its
+/// worker's confirmation of what was frozen (<see cref="ConfirmResult"/>), and a capture for it is refused.
+/// </summary>
 /// <param name="Unchanged">For a review: its folder was compared with what it was given once it had handed in, and was the same.</param>
 /// <param name="OutputTree">The tree of <paramref name="OutputCommit"/>, when whoever recorded it read it.</param>
 internal sealed record Capture(string AttemptId, string? OutputCommit, bool Unchanged = false, string? OutputTree = null) : EngineeringCommand;
@@ -142,6 +146,13 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// was ended when LlamaTree started again), or the run's result, plan or checks aren't what it was begun for.
     /// </summary>
     public const string LateLanding = "late_landing", StaleLanding = "stale_landing";
+
+    /// <summary>
+    /// Why a writer's work isn't recorded by being said to be (<see cref="Capture"/>): only its worker's confirmation of
+    /// what was frozen records it. And why what a step came to isn't taken: it names another attempt or isn't what
+    /// that kind of step comes to, or the step was done before.
+    /// </summary>
+    public const string ConfirmRequired = "confirm_required", WrongOperation = "wrong_operation", OperationOver = "operation_over";
 
     private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
     private readonly Func<string> newSecret = newSecret ?? (() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)).ToLowerInvariant());
@@ -581,7 +592,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         a.SubmittedAt = now;
         Set(t, WorkStatus.Submitted);
         if (t.Kind != TaskKind.Review) t.Note = "Handed in, and not yet recorded: LlamaTree is freezing its folder, and its worker has then to confirm what was frozen.";
-        // What it produced is the app's to record, not the worker's to state.
+        // What it produced is the app's to read, not the worker's to state: its folder is frozen (a review's is compared with what it was given).
         Note(run, EngineeringOperation.Capture, a);
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
@@ -652,13 +663,16 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (t.CurrentAttemptId != a.AttemptId) return No("superseded", "That attempt is over.");
         // Checks are accepted by what they came to, never by being said to be done.
         if (t.Kind == TaskKind.Verification) return No("evidence_required", "Checks are recorded with their evidence, not as done.");
-        // A worker's result is recorded once it has handed it in; the app's own work, while it's under way.
+        // The work of someone who writes is recorded in one way only: its folder is frozen, and its worker confirms
+        // what was frozen (ConfirmResult). Never by being said to be recorded, whether or not anything is frozen,
+        // whatever commit and tree are named, and whoever says so.
+        if (a.WorkerId != Host && t.Kind is not TaskKind.Review)
+            return No(ConfirmRequired, "The work of someone who writes is recorded only when its worker confirms what was frozen for it (engineering_submit with the captureToken): nothing was recorded.");
+        // A review is recorded once it has been handed in; the app's own work, while it's under way.
         if (!(a.Status == AttemptStatus.Submitted || (a.Status == AttemptStatus.Running && a.WorkerId == Host))) return No("not_submitted", "That attempt has handed nothing in to record.");
         var commit = string.IsNullOrWhiteSpace(c.OutputCommit) ? null : c.OutputCommit.Trim();
-        if (commit == null && t.Kind is TaskKind.Implementation or TaskKind.Integration or TaskKind.Fix) return No("no_output", "There's no commit holding its result, so nothing could start from it.");
-        // What was frozen for a worker's hand-in is the only commit that can be its result.
-        if (a.FrozenCommit != null && commit != a.FrozenCommit) return No("not_frozen", $"What was frozen for this hand-in is commit {a.FrozenCommit}: nothing else is recorded as its result.");
-        (a.Status, a.OutputCommit, a.OutputTree, a.FolderUnchanged, a.Deadline) = (AttemptStatus.Accepted, commit, commit == null ? null : c.OutputTree ?? (commit == a.FrozenCommit ? a.FrozenTree : null), c.Unchanged, null);
+        if (commit == null && t.Kind == TaskKind.Integration) return No("no_output", "There's no commit holding its result, so nothing could start from it.");
+        (a.Status, a.OutputCommit, a.OutputTree, a.FolderUnchanged, a.Deadline) = (AttemptStatus.Accepted, commit, commit == null ? null : c.OutputTree, c.Unchanged, null);
         (t.OutputCommit, t.Note) = (commit, a.WorkerId == Host ? t.Note : null);
         Set(t, WorkStatus.Accepted);
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
@@ -937,6 +951,21 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     private EngineeringResult Finished(EngineeringRun run, Finish c, DateTime now)
     {
         if (run.Operations.FirstOrDefault(o => o.OperationId == c.OperationId) is not { } op) return No("unknown_operation", "There's no such operation in this run.");
+        // What a step came to is taken for that step only: for the attempt it was noted for, and of the kind such a
+        // step comes to. That it failed can be said of any step.
+        var (about, fits) = c.Outcome switch
+        {
+            Capture o => (o.AttemptId, op.Kind is EngineeringOperation.Capture or EngineeringOperation.Integrate),
+            Freeze o => (o.AttemptId, op.Kind == EngineeringOperation.Capture),
+            RecordChecks o => (o.AttemptId, op.Kind == EngineeringOperation.Verify),
+            Interrupt o => (o.AttemptId, op.Kind == EngineeringOperation.Reconcile),
+            Fail o => (o.AttemptId, true),
+            _ => (op.AttemptId, true),
+        };
+        if (about != op.AttemptId || !fits) return No(WrongOperation, "That isn't what this step comes to, or it is about another attempt than the step was noted for: nothing was changed.");
+        // And once: a step that is done records nothing more. Only that it failed is still taken (a session that was
+        // bound, which marks its start done, and then couldn't be started), by the rule for any failure.
+        if (op.State != EngineeringOperation.PendingState && c.Outcome is not (null or Fail)) return No(OperationOver, "That step was done before, so what it is said to have come to now isn't taken: nothing was changed.");
         var result = c.Outcome switch
         {
             null => new EngineeringResult(),
@@ -947,6 +976,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Interrupt o => Interrupted(run, o),
             _ => No("unknown_command", "That isn't something a step comes to."),
         };
+        // Refused whole, with the step still to be done: nothing was wrong with the attempt, which still waits for its folder to be frozen or its worker to confirm.
+        if (result.Code == ConfirmRequired) return result;
         if (!result.Ok && run.Phase != RunPhase.Cancelled && run.Attempt(op.AttemptId) is { } a && AttemptStatus.Active(a.Status) && run.TaskOf(a.TaskId) is { } t && t.CurrentAttemptId == a.AttemptId)
             Failed(run, new Fail(a.AttemptId, $"LlamaTree couldn't record what this came to ({result.Code}): {result.Message} Nothing was found wrong with the work itself: have it done again."), now);
         op.State = EngineeringOperation.Done;

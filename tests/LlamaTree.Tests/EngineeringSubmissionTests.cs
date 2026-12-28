@@ -699,7 +699,7 @@ public class EngineeringSubmissionTests
         // Frozen once: the same again changes nothing, and another commit is never put in its place or recorded for it.
         Assert.True(Do(new Freeze(a.AttemptId, "commit-1", "tree-1")).Ok);
         Assert.Equal("already_frozen", Do(new Freeze(a.AttemptId, "commit-2", "tree-2")).Code);
-        Assert.Equal("not_frozen", Do(new Capture(a.AttemptId, "commit-2")).Code);
+        Assert.Equal(EngineeringScheduler.ConfirmRequired, Do(new Capture(a.AttemptId, "commit-2")).Code);
         Assert.Equal(("commit-1", "tree-1", AttemptStatus.Submitted), (a.FrozenCommit, a.FrozenTree, a.Status));
 
         // The token stands for this attempt, this commit and this tree, and for nothing else.
@@ -839,7 +839,7 @@ public class EngineeringSubmissionTests
             foreach (var a in run.Attempts.Where(a => a.Status == AttemptStatus.Reserved && a.WorkerId != EngineeringScheduler.Host).ToList())
             {
                 Assert.True(s.Apply(run, new SubmitResult("s-" + a.AttemptId, a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done"), T0).Ok);
-                Assert.True(s.Apply(run, new Capture(a.AttemptId, "commit-" + a.AttemptId), T0).Ok);
+                Assert.True(WriterHandIn.Record(s, run, a.AttemptId, "commit-" + a.AttemptId, T0).Ok);
             }
         }
         var combining = run.Attempts.Single(a => run.TaskOf(a.TaskId)!.Kind == TaskKind.Integration);

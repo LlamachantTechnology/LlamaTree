@@ -56,7 +56,7 @@ public class EngineeringDecisionTests
         {
             var a = run.Attempts.FirstOrDefault(x => AttemptStatus.Active(x.Status) && x.Status != AttemptStatus.Submitted);
             var handedIn = run.Attempts.FirstOrDefault(x => x.Status == AttemptStatus.Submitted);
-            if (handedIn != null) { Ok(s.Apply(run, new Capture(handedIn.AttemptId, run.TaskOf(handedIn.TaskId)!.Kind == TaskKind.Review ? null : "commit-" + handedIn.AttemptId, Unchanged: true), T0)); continue; }
+            if (handedIn != null) { Ok(run.TaskOf(handedIn.TaskId)!.Kind == TaskKind.Review ? s.Apply(run, new Capture(handedIn.AttemptId, null, Unchanged: true), T0) : WriterHandIn.Record(s, run, handedIn.AttemptId, "commit-" + handedIn.AttemptId, T0)); continue; }
             if (a == null) break;
             var t = run.TaskOf(a.TaskId)!;
             if (t.Kind == TaskKind.Integration) Ok(s.Apply(run, new Capture(a.AttemptId, "candidate1"), T0));

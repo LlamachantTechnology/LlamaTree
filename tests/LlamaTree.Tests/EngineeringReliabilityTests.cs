@@ -656,7 +656,7 @@ public class EngineeringReliabilityTests
         Do(new SubmitPlan("p1", 0, new PlanProposal { Tasks = [new PlannedTask { Key = "a", Title = "Do a", AllowedRoleIds = ["writer"], Acceptance = ["a works"] }] }));
         var a = Of(TaskKind.Implementation);
         Do(new SubmitResult("s-a", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Done."));
-        Do(new Capture(a.AttemptId, "commit-a"));
+        { var recorded = WriterHandIn.Record(s, run, a.AttemptId, "commit-a", at); Assert.True(recorded.Ok, recorded.Code + ": " + recorded.Message); }
         Do(new Capture(Of(TaskKind.Integration).AttemptId, "candidate"));
         Do(new RecordChecks(Of(TaskKind.Verification).AttemptId, [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree1", PlanRevision = 1, Outcome = CheckOutcome.Passed }]));
         var r1 = Of(TaskKind.Review);
