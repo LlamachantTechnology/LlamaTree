@@ -98,7 +98,13 @@ internal sealed record Recheck(string TaskId) : EngineeringCommand;
 /// <param name="Seen">The failed checks or the finding the person was looking at when they asked: taken only while that is still what is wrong.</param>
 internal sealed record RequestFix(string? Note = null, DecisionBinding? Seen = null) : EngineeringCommand;
 /// <summary>The app has made the folder an attempt works in, checked out at exactly <paramref name="StartCommit"/>.</summary>
-internal sealed record Provisioned(string AttemptId, string Worktree, string StartCommit, string? Guard = null) : EngineeringCommand;
+/// <param name="Launch">What the session is started with: what its role required, which AI, what was asked and given, any fallback. Null from a caller that doesn't say.</param>
+internal sealed record Provisioned(string AttemptId, string Worktree, string StartCommit, string? Guard = null, LaunchRecord? Launch = null) : EngineeringCommand;
+/// <summary>
+/// The session of <paramref name="AttemptId"/> was started with <paramref name="Command"/>, which doesn't carry what was
+/// asked of it to keep it from changing files: the guard that was noted for the go isn't one it has.
+/// </summary>
+internal sealed record StartedWithout(string AttemptId, string Command) : EngineeringCommand;
 /// <summary>An attempt's session can't be started until LlamaTree's window is open: its time stands still meanwhile, and its task says why.</summary>
 internal sealed record Hold(string AttemptId, string Note) : EngineeringCommand;
 /// <summary>What an attempt was held for is over: its time runs again.</summary>
@@ -346,6 +352,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             OperationDone c => Done(run, c, now),
             Finish c => Finished(run, c, now),
             Provisioned c => Placed(run, c),
+            StartedWithout c => Unguarded(run, c),
             Hold c => Held(run, c, now),
             Unhold c => Unheld(run, c, now),
             SessionGone c => Gone(run, c),
@@ -1016,7 +1023,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (string.IsNullOrWhiteSpace(c.Reason)) return No("empty", "Say why it's accepted as it is: the reason is kept with the run.");
         var failedChecks = t.Kind == TaskKind.Verification && t.Status == WorkStatus.Failed;
         var finding = t.Kind == TaskKind.Review && t.Status == WorkStatus.Accepted && t.Exception == null && run.Attempt(t.CurrentAttemptId)?.Verdict == Findings;
-        if (!failedChecks && !finding) return No("nothing_to_accept", $"\"{t.Title}\" has no failed check or finding to accept as it is.");
+        // A review that found nothing, by a session without the guard its role requires: not a pass, and theirs to accept with a reason.
+        if (!failedChecks && !finding && !ProviderChoice.Unguarded(run, t)) return No("nothing_to_accept", $"\"{t.Title}\" has no failed check or finding to accept as it is.");
         // Nothing is accepted unseen: a decision that doesn't say what it was made on is not taken for whatever is there now.
         if (NotAsShown(run, t, c.Seen) is { } unbound) return unbound;
         // Kept with the reason: what exactly was accepted, as it was shown.
@@ -1194,7 +1202,22 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     {
         if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
         if (t.CurrentAttemptId != a.AttemptId || a.Status != AttemptStatus.Reserved) return No("superseded", "That attempt is over, or already under way.");
-        (a.Worktree, a.StartCommit, a.Guard) = (c.Worktree, c.StartCommit, c.Guard);
+        (a.Worktree, a.StartCommit, a.Guard, a.Launch) = (c.Worktree, c.StartCommit, c.Guard, c.Launch);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    /// <summary>
+    /// What was asked of a session to keep it from changing files isn't in the command it was started with
+    /// (<see cref="StartedWithout"/>): the go has no guard after all, and what its role required is kept as missing.
+    /// </summary>
+    private static EngineeringResult Unguarded(EngineeringRun run, StartedWithout c)
+    {
+        if (run.Attempt(c.AttemptId) is not { Launch: { Asked: { } asked } launch } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run, or nothing was asked of its session.");
+        if (t.CurrentAttemptId != a.AttemptId || !AttemptStatus.Active(a.Status)) return No("superseded", "That attempt is over.");
+        if (c.Command.Contains(asked, StringComparison.Ordinal)) return new EngineeringResult { Replayed = true };   // it is there: nothing to note
+        (a.Guard, launch.Given, launch.Missing) = (null, null, true);
+        launch.MissingWhy = $"{launch.Provider} was to be started with `{asked}`, and its session was started as `{c.Command}`, without it.";
+        t.TaskVersion++;
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 

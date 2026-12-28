@@ -34,6 +34,10 @@ public class EngineeringDispatchTests
 
         public void Stop(string lead, string session) => Stopped.Enqueue(session);
 
+        /// <summary>What a session is found to have been started with, when a test says it differs from what was asked (the command it was given goes in); not known otherwise.</summary>
+        public Func<string, string?>? Ran;
+        public string? CommandOf(string session) => Ran is { } ran && Started.FirstOrDefault(s => s.Id == session) is { Id: not null } s ? ran(s.Command) : null;
+
         /// <summary>What a session's agent says its conversation has used, when a test gives it one.</summary>
         public Func<string, LlamaTree.Sessions.TokenUse?> UsedBy = _ => null;
         public LlamaTree.Sessions.TokenUse? Used(string session) => UsedBy(session);

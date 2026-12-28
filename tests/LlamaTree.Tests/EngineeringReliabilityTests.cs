@@ -363,9 +363,12 @@ public class EngineeringReliabilityTests
             var reviewTasks = run.Tasks.Where(t => t.Kind == TaskKind.Review).ToList();
             string Stands(EngineeringTask t) => run.Attempt(t.CurrentAttemptId) is not { } a || t.Status != WorkStatus.Accepted ? ReviewFact.Pending
                 : result0 != null && a.StartCommit != result0 ? ReviewFact.Stale
+                // Nothing found, by a session without the guard its role requires: its own state, accepted or not, and never clean.
+                : a.Verdict == EngineeringScheduler.Clean && a.Launch is { Missing: true, Required: RoleNeed.ReadOnly } ? (t.Exception != null ? ReviewFact.GuardWaived : ReviewFact.GuardMissing)
                 : a.Verdict == EngineeringScheduler.Clean ? ReviewFact.Clean : t.Exception != null ? ReviewFact.Waived : a.Verdict == EngineeringScheduler.Findings ? ReviewFact.Findings : ReviewFact.Pending;
             string? Of(EngineeringTask t) => run.Attempt(t.CurrentAttemptId)?.StartCommit;
-            string? Waived(EngineeringTask t) => Stands(t) == ReviewFact.Waived ? t.Exception : null;
+            string? Waived(EngineeringTask t) => Stands(t) is ReviewFact.Waived or ReviewFact.GuardWaived ? t.Exception : null;
+            if (reviewTasks.Any(t => Stands(t) is ReviewFact.GuardMissing or ReviewFact.GuardWaived) && decision.Label == ResultLabel.Verified) wrong.Add("a review without its required guard: the result is called verified");
             Same("each review", Lines(reviewTasks.Select(t => $"{t.Id} {Stands(t)} of {Of(t)} because {Waived(t)}")),
                 ("the decision", Lines(decision.Review.Select(r => $"{r.TaskId} {r.State} of {r.Reviewed} because {r.Reason}"))),
                 ("the page", Lines(page["decision"]!["review"]!.AsArray().Select(r => $"{S(r!["task"])} {S(r["state"])} of {S(r["reviewed"])} because {S(r["reason"])}"))),
@@ -379,11 +382,11 @@ public class EngineeringReliabilityTests
                 // By name once someone has it. Before that the record's text has no name for it, which
                 // The_record_names_the_reviewer_of_a_review_nobody_has_been_given_yet holds it to; here, the words alone.
                 var given = run.Attempt(t.CurrentAttemptId) is { } a && run.Workers.Any(w => w.Id == a.WorkerId);
-                if (!text.Contains($"{(given ? "- Reviewer (claude)" : "")}: {said}. ")) wrong.Add($"each review: the record's text doesn't say the review is \"{said}\"");
+                if (!text.Contains($"{(given ? $"- Reviewer ({run.Roles.First(r => r.Reviews).Command})" : "")}: {said}. ")) wrong.Add($"each review: the record's text doesn't say the review is \"{said}\"");
                 if (page["take"] != null && !details.Contains($"\n- Reviewer: {said}.")) wrong.Add($"each review: the Run panel doesn't say the review is \"{said}\"");
                 // Its row in the panel, once it is in: done only when clean, and never done for what was found.
                 var row = panel["items"]!.AsArray().Single(item => S(item!["key"]) == "Review")!["badges"]![0]!;
-                var rowSays = Stands(t) switch { ReviewFact.Clean => "Done (success)", ReviewFact.Findings => "Found something (warning)", ReviewFact.Waived => "Accepted as it is (warning)", _ => null };
+                var rowSays = Stands(t) switch { ReviewFact.Clean => "Done (success)", ReviewFact.Findings => "Found something (warning)", ReviewFact.Waived or ReviewFact.GuardWaived => "Accepted as it is (warning)", ReviewFact.GuardMissing => "Required guard missing (warning)", _ => null };
                 if (rowSays != null) Same("each review, its row", rowSays, ("the Run panel", $"{S(row["text"])} ({S(row["tone"])})"));
             }
             if (reviewTasks.Count == 0 && !text.Contains("- No review was requested: nobody but its writers has read the result.\n")) wrong.Add("each review: the record's text doesn't say that no review was requested");
@@ -583,6 +586,30 @@ public class EngineeringReliabilityTests
             Same("the mode: each time it changed", Lines(run.ModeChoices.Select(c => $"{c.Writers}: {c.Reason}")), ("the record", Lines(record["mode"]!["changes"]!.AsArray().Select(c => $"{c!["writers"]}: {S(c["reason"])}"))));
             if (!details.Contains("\n- " + S(mode["reason"]))) wrong.Add("the mode: the Run panel doesn't say: " + S(mode["reason"]));
             if (!text.Contains($"Mode: {RunMode.Name(run.Limits.Mode)}. {S(mode["reason"])}")) wrong.Add("the mode: the record's text doesn't say: " + S(mode["reason"]));
+
+            // What each session was started with: what its role required, what was asked and given, a guard that is
+            // missing and a fallback to another AI, from the goes themselves; the same list in every place, each in words
+            // in the Run panel and the record's text, and on the review it concerns.
+            var launched = run.Attempts.Where(a => a.Launch is { } l && (l.Required == RoleNeed.ReadOnly || l.Missing || l.FallbackTo != null)).ToList();
+            Same("what each session was started with", Lines(launched.Select(a => $"{a.AttemptId} required {a.Launch!.Required} {a.Launch.Provider} asked {a.Launch.Asked} given {a.Launch.Given} missing {a.Launch.Missing} fallback {a.Launch.FallbackFrom}>{a.Launch.FallbackTo}: {a.Launch.FallbackWhy}")),
+                [.. new (string, JsonNode?)[] { ("the page", page["launches"]), ("the lead's tool", view["launches"]), ("the record", record["launches"]) }.Select(x => (x.Item1, Lines((x.Item2?.AsArray() ?? []).Select(l =>
+                    $"{S(l!["attempt"])} required {S(l["required"])} {S(l["provider"])} asked {S(l["asked"])} given {S(l["given"])} missing {l["missing"]!.GetValue<bool>()} fallback {S(l["fallback"]?["from"])}>{S(l["fallback"]?["to"])}: {S(l["fallback"]?["why"])}"))))]);
+            foreach (var a in launched)
+            {
+                var said = EngineeringBoard.LaunchText(run, a);
+                if (!details.Contains("\n- " + (said.Length > 1200 ? said[..1199] : said))) wrong.Add("what each session was started with: the Run panel doesn't say: " + said);
+                if (!text.Contains("\n- " + said + "\n")) wrong.Add("what each session was started with: the record's text doesn't say: " + said);
+            }
+            foreach (var t in reviewTasks.Where(t => run.Attempt(t.CurrentAttemptId)?.Launch != null))
+            {
+                var l = run.Attempt(t.CurrentAttemptId)!.Launch!;
+                string? In(JsonNode? d) => d!["review"]!.AsArray().Single(x => S(x!["task"]) == t.Id) is { } r ? $"{r["guardMissing"]!.GetValue<bool>()} {S(r["launch"]?["fallback"]?["text"])}" : null;
+                var taskRow = page["tasks"]!.AsArray().Single(x => S(x!["id"]) == t.Id)!;
+                var keptReview = record["reviews"]!.AsArray()[reviewTasks.IndexOf(t)]!;
+                Same($"the review {t.Id}: guard missing, and any fallback", $"{l.Missing} {l.FallbackText}",
+                    ("the page's task", $"{taskRow["guardMissing"]!.GetValue<bool>()} {S(taskRow["fallback"])}"), ("the page's decision", In(page["decision"])), ("the lead's tool", In(view["decision"])),
+                    ("the record", $"{keptReview["requiredGuardMissing"]!.GetValue<bool>()} {S(keptReview["fallback"])}"));
+            }
 
             Assert.True(wrong.Count == 0, $"After {step}, what the run is and what is shown of it disagree:\n- " + string.Join("\n- ", wrong));
             return shown;

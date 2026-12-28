@@ -42,6 +42,13 @@ internal static class ReviewFact
     public const string Stale = "stale";
     /// <summary>For the run as a whole: nobody was asked to review.</summary>
     public const string NotRequested = "notRequested";
+    /// <summary>
+    /// It found nothing, and its session didn't have the guard its role requires (<see cref="LaunchRecord.Missing"/>):
+    /// not a pass and not a finding. The result isn't verified on it; the person can accept it as it is, with a reason.
+    /// </summary>
+    public const string GuardMissing = "guardMissing";
+    /// <summary>As <see cref="GuardMissing"/>, and the person accepted it as it is, with a reason.</summary>
+    public const string GuardWaived = "guardMissingAccepted";
 }
 
 /// <summary>The one label a run's result is given, wherever it is shown.</summary>
@@ -61,7 +68,8 @@ internal static class ResultLabel
 /// <param name="Reviewed">The commit the reviewer was given.</param>
 /// <param name="Guard">How its session was kept from changing files; null when it was only told not to.</param>
 /// <param name="FolderUnchanged">Whether its folder was compared with what it was given afterwards, and found the same.</param>
-internal sealed record ReviewDecision(string TaskId, string? AttemptId, string Role, string State, string? Reviewed, string? Guard, bool FolderUnchanged, string? Reason);
+/// <param name="Launch">What its session was started with: what the role required, what was asked and given, any fallback. Null where that wasn't noted.</param>
+internal sealed record ReviewDecision(string TaskId, string? AttemptId, string Role, string State, string? Reviewed, string? Guard, bool FolderUnchanged, string? Reason, LaunchRecord? Launch = null);
 
 /// <summary>Something the person accepted as it is.</summary>
 /// <param name="For">What exactly they accepted: the task as they were shown it (see <see cref="DecisionBinding"/>). Null in a run kept before this was noted.</param>
@@ -127,6 +135,8 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
         ReviewFact.Findings => "findings",
         ReviewFact.Waived => "findings, waived by you",
         ReviewFact.Stale => "stale: of an earlier commit than this result",
+        ReviewFact.GuardMissing => "required guard missing: it found nothing, without the guard its role requires, so it isn't counted as clean",
+        ReviewFact.GuardWaived => "required guard missing, accepted by you as it is",
         _ => state,
     };
 
@@ -166,17 +176,21 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
             var given = a?.InputCommits.Count == 1 ? a.InputCommits[0] : null;
             var state = t.Status != WorkStatus.Accepted || a == null ? ReviewFact.Pending
                 : candidate != null && given != candidate ? ReviewFact.Stale
+                // Nothing found, by a session without the guard its role requires: its own state, never clean.
+                : a.Verdict == EngineeringScheduler.Clean && a.Launch is { Missing: true, Required: RoleNeed.ReadOnly } ? (t.Exception != null ? ReviewFact.GuardWaived : ReviewFact.GuardMissing)
                 : a.Verdict == EngineeringScheduler.Clean ? ReviewFact.Clean
                 : t.Exception != null ? ReviewFact.Waived
                 : a.Verdict == EngineeringScheduler.Findings ? ReviewFact.Findings
                 : ReviewFact.Pending;   // handed in without a verdict can't be: it is never taken for clean
-            review.Add(new ReviewDecision(t.Id, a?.AttemptId, run.Role(a?.RoleId ?? t.AllowedRoleIds.FirstOrDefault() ?? "")?.Title ?? "Reviewer", state, given, a?.Guard, a?.FolderUnchanged ?? false, state == ReviewFact.Waived ? t.Exception : null));
+            review.Add(new ReviewDecision(t.Id, a?.AttemptId, run.Role(a?.RoleId ?? t.AllowedRoleIds.FirstOrDefault() ?? "")?.Title ?? "Reviewer", state, given, a?.Guard, a?.FolderUnchanged ?? false, state is ReviewFact.Waived or ReviewFact.GuardWaived ? t.Exception : null, a?.Launch));
         }
         var reviews = review.Count == 0 ? ReviewFact.NotRequested
             : review.Any(r => r.State == ReviewFact.Stale) ? ReviewFact.Stale
             : review.Any(r => r.State == ReviewFact.Pending) ? ReviewFact.Pending
             : review.Any(r => r.State == ReviewFact.Findings) ? ReviewFact.Findings
+            : review.Any(r => r.State == ReviewFact.GuardMissing) ? ReviewFact.GuardMissing
             : review.Any(r => r.State == ReviewFact.Waived) ? ReviewFact.Waived
+            : review.Any(r => r.State == ReviewFact.GuardWaived) ? ReviewFact.GuardWaived
             : ReviewFact.Clean;
 
         var exceptions = run.Tasks.Where(t => t.Exception != null).Select(t => new AcceptedException(t.Id, t.Title, t.Kind, t.Exception!, t.ExceptionFor, t.ExceptionAt)).ToList();
@@ -202,6 +216,8 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
             if (reviews == ReviewFact.Stale) notes.Add("A review was of an earlier commit than the result as it now is, and says nothing about this one.");
             foreach (var r in review.Where(r => r.State == ReviewFact.Clean && r.Guard == null && !r.FolderUnchanged))
                 notes.Add($"{r.Role} was told not to change files; nothing kept it from doing so, and its folder wasn't seen to be unchanged afterwards.");
+            foreach (var r in review.Where(r => r.State == ReviewFact.GuardMissing))
+                notes.Add($"{r.Role}'s review found nothing, and isn't counted as clean. {r.Launch!.MissingText} {(r.FolderUnchanged ? "Its folder was compared with what it was given afterwards and found the same, which says nothing of anything outside it." : "Its folder wasn't seen to be unchanged afterwards.")} You can accept it as it is, with a reason.");
             foreach (var x in exceptions) notes.Add($"Accepted as it is: {x.Title}: {x.Reason}");
             if (run.UpgradedFrom is { } from) notes.Add($"This run was begun by an earlier LlamaTree (format {from}): what that one didn't note is unknown, and isn't counted as shown.");
         }
@@ -218,6 +234,8 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
         ["review"] = new JsonArray([.. Review.Select(r => (JsonNode)new JsonObject
         {
             ["task"] = r.TaskId, ["attempt"] = r.AttemptId, ["role"] = r.Role, ["state"] = r.State, ["reviewed"] = r.Reviewed, ["guard"] = r.Guard, ["folderUnchanged"] = r.FolderUnchanged, ["reason"] = r.Reason, ["stateText"] = ReviewText(r.State),
+            // What its role required and what its session had: a missing guard is said here, and a fallback to another AI.
+            ["guardMissing"] = r.Launch is { Missing: true }, ["launch"] = r.Launch?.ToJson(),
         })]),
         ["exceptions"] = new JsonArray([.. Exceptions.Select(x => (JsonNode)new JsonObject
         {

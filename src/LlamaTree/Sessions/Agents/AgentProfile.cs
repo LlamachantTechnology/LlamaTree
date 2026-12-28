@@ -105,6 +105,19 @@ internal abstract class AgentProfile
     /// <summary>What <see cref="ReadOnlyCommand"/> does, for the person and the session itself: "its file-editing tools are off".</summary>
     public virtual string ReadOnlyWords => "";
 
+    /// <summary>
+    /// Why <see cref="ReadOnlyCommand"/> gives nothing for <paramref name="command"/>, in words for the person; null when it
+    /// gives one. It describes what a start could be held to, and changes nothing about how anything is started.
+    /// </summary>
+    public virtual string? ReadOnlyWhyNot(string command) =>
+        ReadOnlyCommand(command) != null ? null : $"LlamaTree has seen no way of starting {Name} so that it can't change files";
+
+    /// <summary>
+    /// Why a session started with <paramref name="command"/> can't change files, when the command itself says so (a
+    /// read-only sandbox, a mode that only plans); null when nothing in it does, which is all the app can tell.
+    /// </summary>
+    public virtual string? CannotEditWhy(string command) => null;
+
     // ---------------------------------------------------------------- one-off prompts
 
     /// <summary>

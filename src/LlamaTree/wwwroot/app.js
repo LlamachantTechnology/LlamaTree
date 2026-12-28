@@ -6362,6 +6362,9 @@ function showRunDialog(s) {
       return h('div', { class: 'run-task' },
         h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, RUN_KIND[t.kind] ?? t.kind), h('span', { class: 'run-title' }, t.title), badge(label, tn)),
         (t.who || t.note || t.exception) && h('div', { class: 'help' }, [t.who, t.exception ? `accepted because: ${t.exception}` : t.note].filter(Boolean).join(' · ')),
+        // Started without the guard its role requires, or by another AI than its role's own: said on the task, never left to be found.
+        t.guardMissingText && h('div', { class: 'help' }, [badge('Required guard missing', 'warning'), ' ' + t.guardMissingText]),
+        t.fallback && h('div', { class: 'help' }, `Fallback: ${t.fallback}`),
         t.status === 'submitted' && t.handIn && !t.note && h('div', { class: 'help' }, t.handIn === 'frozen' ? 'Its folder is frozen as a commit, which isn’t its result until its worker confirms it.' : 'LlamaTree is freezing its folder. Nothing is recorded yet.'),
         t.summary && (t.canAccept || t.again) && h('div', { class: 'run-summary' }, t.summary),
         (t.again || t.canAccept || owner) && h('div', { class: 'inline run-actions' },
@@ -6444,7 +6447,7 @@ function showRunDialog(s) {
       run.take && h('div', { class: 'run-result' + (run.decision.label === 'verified' ? '' : run.decision.label === 'acceptedWithException' ? ' accepted' : ' passed') },
         h('div', {}, badge(run.decision.text, run.decision.label === 'verified' ? 'success' : run.decision.label === 'acceptedWithException' ? 'warning' : 'info')),
         h('div', { class: 'help' }, `Checks: ${run.decision.checksText}. Reviews: ${run.decision.reviewsText}.`),
-        run.decision.review.map((r) => h('div', { class: 'help' }, `${r.role}: ${r.stateText}${r.reason ? ', because: ' + r.reason : ''}${r.reviewed ? ' (of ' + short(r.reviewed) + ')' : ''}`)),
+        run.decision.review.map((r) => h('div', { class: 'help' }, `${r.role}: ${r.stateText}${r.reason ? ', because: ' + r.reason : ''}${r.reviewed ? ' (of ' + short(r.reviewed) + ')' : ''}${r.launch && r.launch.fallback ? '. Fallback: ' + r.launch.fallback.text : ''}`)),
         run.decision.exceptions.map((x) => h('div', { class: 'help' }, `Accepted as it is: ${x.title}: ${x.reason}`,
           x.for && ` (accepted for ${short(x.for.candidate)}${x.for.evidence ? ', the checks’ results ' + x.for.evidence : ''}${x.for.reviewAttempt ? ', the review ' + x.for.reviewAttempt : ''})`)),
         run.decision.notes.filter((n) => !n.startsWith('Accepted as it is:')).map((n) => h('div', { class: 'help' }, n)),

@@ -32,6 +32,9 @@ internal interface IWorkerSessions
     /// goes down can't be told from a late reading, and is kept apart as an estimate.
     /// </summary>
     SessionRead Read(string session) => new(Used(session));
+
+    /// <summary>The command line the session was started with, as it was started; null when that isn't known.</summary>
+    string? CommandOf(string session) => null;
 }
 
 /// <summary>What a session's agent says its conversation has used (<see cref="IWorkerSessions.Read"/>).</summary>
@@ -874,10 +877,16 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         // Someone who writes and has handed in a task of this run already takes this one in the session it has, where it is.
         if (!TaskKind.Reads(task.Kind) && run.Limits.KeepSessions && await ContinueAsync(run, op, task, attempt, worker, start)) return;
 
-        // A reviewer's session is started so that it can't change files, where its AI has a way LlamaTree has seen work.
-        var (command, guard) = (role.Command, (string?)null);
-        if (TaskKind.Reads(task.Kind) && LlamaTree.Sessions.Agents.For(role.Command) is { } agent && agent.ReadOnlyCommand(role.Command) is { } readOnly)
-            (command, guard) = (readOnly, agent.ReadOnlyWords);
+        // Which of the run's AIs fills the role for this go, by what the role needs (ProviderChoice). A reviewer's session
+        // is started so that it can't change files, where one of them has a way LlamaTree has seen work for its command:
+        // the role's own, or else another, which is kept as a fallback. Where none has, the review is still made, by a
+        // session told to change nothing, with the guard kept as missing: its folder is compared afterwards as ever.
+        if (ProviderChoice.Pick(run, role, TaskKind.Reads(task.Kind), Available ?? (_ => true)) is not { } pick)
+        {
+            await GiveUp($"None of the AIs chosen for this run can be started here now ({string.Join(", ", run.Roles.Select(r => r.Command).Distinct())}), so there is nobody to give it to.");
+            return;
+        }
+        var (command, guard) = (pick.Launch, pick.Record.Given);
         string folder;
         // One at a time in a repository: Git reads the other worktrees' entries while it adds one, and an entry
         // another "git worktree add" has only half written makes it give up ("failed to read .../commondir").
@@ -886,20 +895,23 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         try { folder = await workspaces.ProvisionAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, start); }
         catch (InvalidOperationException ex) { await GiveUp("Its worktree couldn't be made: " + ex.Message); return; }
         finally { turn.Release(); }
-        if (!(await Send(new Provisioned(attempt.AttemptId, folder, start, guard))).Ok)
+        if (!(await Send(new Provisioned(attempt.AttemptId, folder, start, guard, pick.Record))).Ok)
         {
             await Send(new OperationDone(op.OperationId));   // stopped or taken back meanwhile: the folder stays, nothing starts in it
             return;
         }
         try
         {
-            await sessions.StartAsync(run.LeadSessionId, $"{role.Title}: {task.Title}", command, EngineeringPrompts.Brief(run, task, attempt, guard), folder,
+            var started = await sessions.StartAsync(run.LeadSessionId, $"{role.Title}: {task.Title}", command, EngineeringPrompts.Brief(run, task, attempt, guard), folder,
                 new SessionWork(run.RunId, attempt.AttemptId), async session =>
                 {
                     // Saved as this attempt's before it exists. Refused (the run was stopped meanwhile), it isn't started.
                     var bound = await Send(new OperationDone(op.OperationId, session));
                     if (!bound.Ok) throw new ControlException(bound.Message ?? "The run no longer wants this session.");
                 });
+            // What the launch actually gave: where the command the session was started with is known and doesn't carry what was asked, the guard isn't had.
+            if (pick.Record.Asked is { } asked && sessions.CommandOf(started) is { } ran && !ran.Contains(asked, StringComparison.Ordinal))
+                await Send(new StartedWithout(attempt.AttemptId, ran));
         }
         catch (ControlException ex)
         {
@@ -926,7 +938,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             return Fresh();
         try { await workspaces.ReuseAsync(folder, run.RunId, attempt.AttemptId, start); }
         catch (InvalidOperationException) { return Fresh(); }
-        if (!(await Send(new Provisioned(attempt.AttemptId, folder, start))).Ok || !(await Send(new OperationDone(op.OperationId, session))).Ok)
+        // The same session as before: what it was started with is what this go has too.
+        if (!(await Send(new Provisioned(attempt.AttemptId, folder, start, Launch: before.Launch))).Ok || !(await Send(new OperationDone(op.OperationId, session))).Ok)
         {
             await Send(new OperationDone(op.OperationId));   // stopped or taken back meanwhile
             return true;
@@ -941,6 +954,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             return false;
         }
     }
+
+    /// <summary>Whether a command's AI can be started here now (the app: whether it is installed). Null: every one is taken to be.</summary>
+    public Func<string, bool>? Available { get; set; }
 
     /// <summary>For a test to hold a hand-in at the moment before its folder is read (inside the worker's call), and let it go when it chooses.</summary>
     internal Func<EngineeringAttempt, Task>? BeforeFreeze { get; set; }

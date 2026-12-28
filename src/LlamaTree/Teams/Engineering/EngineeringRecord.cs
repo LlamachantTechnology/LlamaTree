@@ -116,6 +116,8 @@ internal static class EngineeringRecord
                     // Where it stands for the result as it is (pending, clean, findings, waived, stale), and the commit it was given.
                     ["state"] = stands?.State, ["reviewed"] = stands?.Reviewed, ["waivedBecause"] = stands?.Reason,
                     ["startedSoItCouldntWrite"] = a?.Guard, ["folderComparedAfterwards"] = t.Status == WorkStatus.Accepted && a?.FolderUnchanged == true,
+                    // What its role required of its session, what was asked and what the launch gave; a guard that is missing; another AI used than the role's own.
+                    ["requiredGuardMissing"] = a?.Launch is { Missing: true }, ["guardMissingText"] = a?.Launch?.MissingText, ["fallback"] = a?.Launch?.FallbackText, ["launch"] = a?.Launch?.ToJson(),
                 };
             })]),
             ["landings"] = new JsonArray([.. run.Landings.Select(l => (JsonNode)new JsonObject
@@ -141,7 +143,7 @@ internal static class EngineeringRecord
             ["requests"] = EngineeringBoard.Requests(run.Decisions.Select(TaskDecisions.View)),
             ["independentReview"] = run.Limits.IndependentReview,
             // How many writers worked at once: the mode, what it came to when this was written and why, and each time that changed.
-            ["mode"] = EngineeringBoard.Mode(run),
+            ["mode"] = EngineeringBoard.Mode(run), ["launches"] = EngineeringBoard.Launches(run),
             ["numbers"] = EngineeringBoard.Summary(run, now),
         };
     }
@@ -244,7 +246,7 @@ internal static class EngineeringRecord
         text.Append("\n## Reviews\n\n");
         if (record["reviews"]!.AsArray().Count == 0) text.Append("- No review was requested: nobody but its writers has read the result.\n");
         foreach (var r in record["reviews"]!.AsArray())
-            text.Append($"- {S(r!["reviewer"])} ({S(r["agent"])}): {(r["state"] != null ? ResultDecision.ReviewText(S(r["state"])) + (r["waivedBecause"] != null ? ", because: " + S(r["waivedBecause"]) : "") : r["verdict"] != null ? S(r["verdict"]) : S(r["status"]))}. {(r["startedSoItCouldntWrite"] != null ? "Started so that it couldn't change files. " : "")}{(r["folderComparedAfterwards"]!.GetValue<bool>() ? "Its folder was compared with what it was given afterwards, and was unchanged." : "")}\n");
+            text.Append($"- {S(r!["reviewer"])} ({S(r["agent"])}): {(r["state"] != null ? ResultDecision.ReviewText(S(r["state"])) + (r["waivedBecause"] != null ? ", because: " + S(r["waivedBecause"]) : "") : r["verdict"] != null ? S(r["verdict"]) : S(r["status"]))}. {(r["startedSoItCouldntWrite"] != null ? "Started so that it couldn't change files. " : "")}{(r["folderComparedAfterwards"]!.GetValue<bool>() ? "Its folder was compared with what it was given afterwards, and was unchanged." : "")}{(r["guardMissingText"] != null ? " REQUIRED GUARD MISSING. " + S(r["guardMissingText"]) : "")}{(r["fallback"] != null ? " Fallback: " + S(r["fallback"]) : "")}\n");
         if (record["landings"]!.AsArray().Count > 0) text.Append("\n## Against the branch as it had become\n\n");
         foreach (var l in record["landings"]!.AsArray())
         {
@@ -264,6 +266,11 @@ internal static class EngineeringRecord
         {
             text.Append($"\n## How many wrote at once\n\nMode: {S(mode["name"])}. {S(mode["reason"])} The checks, the reviews and what the result is called are the same in every mode.\n");
             foreach (var c in (mode["changes"]?.AsArray() ?? []).SkipLast(1)) text.Append($"- Before that, from {S(c!["at"])}: {S(c["reason"])}\n");
+        }
+        if (record["launches"] is JsonArray { Count: > 0 } launches)
+        {
+            text.Append("\n## What each session was started with\n\n");
+            foreach (var l in launches) text.Append($"- {S(l!["text"])}\n");
         }
         text.Append($"\n## In numbers\n\n```json\n{record["numbers"]?.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })}\n```\n\nWritten by LlamaTree from what it saw. It isn't signed.\n");
         return text.ToString();

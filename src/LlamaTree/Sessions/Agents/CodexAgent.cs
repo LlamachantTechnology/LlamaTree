@@ -68,6 +68,23 @@ internal sealed class CodexAgent : AgentProfile
 
     public override string ReadOnlyWords => "it runs in its read-only sandbox, and asks you in its own session before anything that writes";
 
+    public override string? ReadOnlyWhyNot(string command)
+    {
+        if (ReadOnlyCommand(command) != null) return null;
+        return ParsedCommand.Parse(Command, command).Subcommand != null ? "this command runs a Codex subcommand, which LlamaTree doesn't add a sandbox to"
+            : "this command sets Codex's sandbox, approvals or profile itself, so LlamaTree doesn't add --sandbox read-only and can't say what they come to";
+    }
+
+    /// <summary>A command that itself asks for the read-only sandbox isn't one for someone who writes.</summary>
+    public override string? CannotEditWhy(string command)
+    {
+        var tokens = ParsedCommand.Parse(Command, command).Tokens;
+        for (var i = 1; i < tokens.Count; i++)
+            if (tokens[i].Equals("--sandbox=read-only", StringComparison.OrdinalIgnoreCase) || (tokens[i] is "-s" or "--sandbox" && i + 1 < tokens.Count && tokens[i + 1].Equals("read-only", StringComparison.OrdinalIgnoreCase)))
+                return "this command starts Codex in its read-only sandbox";
+        return null;
+    }
+
     public override string CompactCommand => "/compact";
 
     /// <summary>

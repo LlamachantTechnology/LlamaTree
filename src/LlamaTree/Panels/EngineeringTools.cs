@@ -422,6 +422,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             };
             // The mode the person chose, how many writers may work now under it and why: it bounds who is given work, and nothing about what the result is held to.
             view["mode"] = EngineeringBoard.Mode(run);
+            view["launches"] = EngineeringBoard.Launches(run);
             view["checks"] = new JsonArray([.. run.Checks.Select(c => (JsonNode)c.Name)]);
             view["tasks"] = new JsonArray([.. run.Tasks.Select(t =>
             {

@@ -31,20 +31,28 @@ internal sealed partial class AppHost
         /// </summary>
         public SessionRead Read(string session)
         {
-            TerminalSession? found;
-            if (Environment.CurrentManagedThreadId == app.appThread) found = app.sessions.GetValueOrDefault(session);
-            else
-            {
-                var done = new TaskCompletionSource<TerminalSession?>(TaskCreationOptions.RunContinuationsAsynchronously);
-                app.RunOnUi(() => done.TrySetResult(app.sessions.GetValueOrDefault(session)));
-                // The app's thread is busy (starting up, say): numbers can wait for the next time they're read.
-                if (!done.Task.Wait(TimeSpan.FromSeconds(3))) throw new TimeoutException();
-                found = done.Task.Result;
-            }
+            var found = Found(session);
             if (found is not { Agent.Conversations: { } store } s) return new SessionRead(null);
             var before = s.Info.Conversation;
             var used = store.Used(s);
             return new SessionRead(used, used != null && before == s.Info.Conversation ? before : null);
+        }
+
+        private TerminalSession? Found(string session)
+        {
+            if (Environment.CurrentManagedThreadId == app.appThread) return app.sessions.GetValueOrDefault(session);
+            var done = new TaskCompletionSource<TerminalSession?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            app.RunOnUi(() => done.TrySetResult(app.sessions.GetValueOrDefault(session)));
+            // The app's thread is busy (starting up, say): numbers can wait for the next time they're read.
+            if (!done.Task.Wait(TimeSpan.FromSeconds(3))) throw new TimeoutException();
+            return done.Task.Result;
+        }
+
+        /// <summary>The command the session has, as it was started: what a run compares with what it asked for. Null when it can't be read now.</summary>
+        public string? CommandOf(string session)
+        {
+            try { return Found(session)?.Info.Command; }
+            catch (TimeoutException) { return null; }
         }
 
         public bool Running(string session) => control.Find(session) is { Running: true };
@@ -74,6 +82,8 @@ internal sealed partial class AppHost
             {
                 // News of a request between two tasks goes as a message between their sessions: held to the same rules
                 // and your answers as any other, and refused where the run keeps the two apart.
+                // Whether one of a run's AIs can be started here: by the agents found installed when last looked (at most a minute before a run starts); all of them while that isn't known.
+                Available = command => installedAgents is not { } known || (Agents.For(command) is { } agent && known.Contains(agent.Id)),
                 Carry = (from, to, text) =>
                 {
                     try { return relay.Send(from, to, text).Outcome != SendOutcome.Denied; }

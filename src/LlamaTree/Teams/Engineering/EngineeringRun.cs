@@ -242,6 +242,12 @@ internal sealed class EngineeringAttempt
     public string? Guard { get; set; }
     /// <summary>For a review: whether its folder was compared with what it was given once it had handed in, and found the same.</summary>
     public bool FolderUnchanged { get; set; }
+    /// <summary>
+    /// What this go was started with: what its role required of the AI, which of the run's AIs was used, what was asked
+    /// of it and what the launch gave, and any fallback (<see cref="ProviderChoice"/>). Null where that wasn't noted:
+    /// a run kept before it was, or a go no session was started for. (Format 4.)
+    /// </summary>
+    public LaunchRecord? Launch { get; set; }
     /// <summary>Known only to the worker it was given to: a result must carry it.</summary>
     public string HandoffId { get; set; } = "";
     /// <summary>When its task became ready to be given out for this go. Null when that isn't known (a run kept before this was noted, or a task given by hand before it was ready).</summary>

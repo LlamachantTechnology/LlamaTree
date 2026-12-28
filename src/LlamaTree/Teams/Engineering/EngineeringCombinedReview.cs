@@ -75,10 +75,12 @@ internal static class EngineeringCombined
                 : verdict.State == CombinedReviewState.None && l.MovedTo != null
                 ? (CombinedReviewState.Invalidated, $"Your branch moved again (to {l.MovedTo[..Math.Min(10, l.MovedTo.Length)]}) after a review of the combined result was asked for, so what was to be reviewed won't land. Check the result against your branch again, then ask.", null, null)
                 : (verdict.State, verdict.Why, counted?.Verdict, counted?.Summary);
-            var clean = counted?.Verdict == EngineeringScheduler.Clean;
+            // Nothing found, by a session without the guard its role requires: not a clean review of what would land, as it isn't one of the result.
+            var unguarded = counted is { Verdict: EngineeringScheduler.Clean, Launch: { Missing: true, Required: RoleNeed.ReadOnly } };
+            var clean = counted?.Verdict == EngineeringScheduler.Clean && !unguarded;
             l.Reviews = l.Combined switch
             {
-                CombinedReviewState.Valid => clean ? ReviewFact.Clean : ReviewFact.Findings,
+                CombinedReviewState.Valid => clean ? ReviewFact.Clean : unguarded ? ReviewFact.GuardMissing : ReviewFact.Findings,
                 CombinedReviewState.Pending => ReviewFact.Pending,
                 CombinedReviewState.Invalidated => ReviewFact.Stale,
                 _ => run.Roles.Any(r => r.Reviews) ? ReviewFact.Pending : ReviewFact.NotRequested,
@@ -96,6 +98,7 @@ internal static class EngineeringCombined
     public static string? Text(EngineeringLanding l) => l.Combined switch
     {
         null => null,
+        CombinedReviewState.Valid when l.Reviews == ReviewFact.GuardMissing => "read as it would land by a session that didn't have the guard its role requires, which found nothing: required guard missing, so it isn't counted as a clean review and what would land isn't called verified on it",
         CombinedReviewState.Valid when l.CombinedVerdict == EngineeringScheduler.Clean => "reviewed as it would land: a fresh session read the combined result itself, for your branch as it was checked, and found nothing to fix",
         CombinedReviewState.Valid => "reviewed as it would land, and the reviewer found something" + (l.CombinedSummary is { Length: > 0 } said ? $" (\"{(said.Length > 300 ? said[..299] + "…" : said)}\")" : "") + ": it is yours to take as it is or not",
         CombinedReviewState.Pending => "being reviewed as it would land: a review of the combined result itself has been asked for and isn't in yet",

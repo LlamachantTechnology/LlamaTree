@@ -49,6 +49,23 @@ internal sealed class ClaudeAgent(Func<string?, string?>? themeFile = null) : Ag
 
     public override string ReadOnlyWords => "its file-editing tools are off; a shell command that writes still goes by its own permission settings";
 
+    public override string? ReadOnlyWhyNot(string command)
+    {
+        if (ReadOnlyCommand(command) != null) return null;
+        return !ParsedCommand.Parse(Command, command).IsInteractive ? "this command isn't Claude's interactive interface, so its file tools can't be taken away for a session"
+            : "this command picks Claude's tools itself (--disallowedTools or --tools), so LlamaTree doesn't add its own and can't say what they come to";
+    }
+
+    /// <summary>Plan mode changes no files (--permission-mode plan): such a command isn't one for someone who writes.</summary>
+    public override string? CannotEditWhy(string command)
+    {
+        var tokens = ParsedCommand.Parse(Command, command).Tokens;
+        for (var i = 1; i < tokens.Count; i++)
+            if (tokens[i].Equals("--permission-mode=plan", StringComparison.OrdinalIgnoreCase) || (tokens[i].Equals("--permission-mode", StringComparison.OrdinalIgnoreCase) && i + 1 < tokens.Count && tokens[i + 1].Equals("plan", StringComparison.OrdinalIgnoreCase)))
+                return "this command starts Claude in plan mode, which changes no files";
+        return null;
+    }
+
     public override string CompactCommand => "/compact";
 
     /// <summary>

@@ -1,0 +1,361 @@
+using System.Text.Json;
+using LlamaTree.Teams;
+using LlamaTree.Teams.Engineering;
+using Bench = LlamaTree.Tests.EngineeringReliabilityTests.Bench;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// Who fills a role, by what the role needs: the rule that picks among the run's own AIs (tried by itself over every
+/// case), what each AI can and can't be held to, and whole runs with real Git, the tools and played sessions: a
+/// reviewer held to reading by its own AI; by another of the run's when its own can't be or isn't there, with the
+/// fallback kept and shown; and by none, where the missing guard is said everywhere, the review isn't counted as
+/// clean, and the result isn't called verified. Beside each, the run where the guard is had.
+/// </summary>
+public class EngineeringGuardTests
+{
+    // ---------------------------------------------------------------- what each AI can be held to
+
+    [Theory]
+    // Claude: its file tools off, for its interactive interface, unless the command picks its tools itself.
+    [InlineData("claude", "--disallowedTools Edit,Write,NotebookEdit", null)]
+    [InlineData("claude --model opus", "--disallowedTools Edit,Write,NotebookEdit", null)]
+    [InlineData("claude --disallowedTools Bash", null, "picks Claude's tools itself")]
+    [InlineData("claude --tools Read", null, "picks Claude's tools itself")]
+    [InlineData("claude -p", null, "isn't Claude's interactive interface")]
+    // Codex: its read-only sandbox, unless the command is a subcommand or sets the sandbox, approvals or profile itself.
+    [InlineData("codex", "--sandbox read-only", null)]
+    [InlineData("codex --model gpt-5", "--sandbox read-only", null)]
+    [InlineData("codex --sandbox workspace-write", null, "sets Codex's sandbox, approvals or profile itself")]
+    [InlineData("codex -p work", null, "sets Codex's sandbox, approvals or profile itself")]
+    [InlineData("codex --dangerously-bypass-approvals-and-sandbox", null, "sets Codex's sandbox, approvals or profile itself")]
+    [InlineData("codex exec", null, "runs a Codex subcommand")]
+    // The others: no way LlamaTree has seen work.
+    [InlineData("grok", null, "no way of starting Grok")]
+    [InlineData("opencode", null, "no way of starting OpenCode")]
+    [InlineData("some-other-tool", null, "no way of starting")]
+    public void Each_AI_says_what_a_reviewer_of_it_can_be_held_to_and_why_not_when_it_cant(string command, string? adds, string? whyNot)
+    {
+        var agent = LlamaTree.Sessions.Agents.For(command);
+        if (agent == null) { Assert.Equal("some-other-tool", command); return; }   // not a command of any agent here: nothing to hold
+        Assert.Equal(adds == null ? null : command + " " + adds, agent.ReadOnlyCommand(command));
+        if (whyNot == null) Assert.Null(agent.ReadOnlyWhyNot(command));
+        else Assert.Contains(whyNot, agent.ReadOnlyWhyNot(command));
+        // Whichever it is, the command itself is never changed by being asked: what a session is started with for ordinary work is as it was.
+        Assert.Equal(agent, LlamaTree.Sessions.Agents.For(command));
+    }
+
+    [Theory]
+    [InlineData("claude", null)]
+    [InlineData("claude --permission-mode acceptEdits", null)]
+    [InlineData("claude --permission-mode plan", "plan mode")]
+    [InlineData("claude --permission-mode=plan", "plan mode")]
+    [InlineData("codex", null)]
+    [InlineData("codex --sandbox workspace-write", null)]
+    [InlineData("codex --sandbox read-only", "read-only sandbox")]
+    [InlineData("codex -s read-only", "read-only sandbox")]
+    [InlineData("codex --sandbox=read-only", "read-only sandbox")]
+    [InlineData("grok", null)]
+    [InlineData("opencode", null)]
+    public void A_command_that_itself_keeps_its_session_from_changing_files_isnt_one_for_someone_who_writes(string command, string? why)
+    {
+        var said = LlamaTree.Sessions.Agents.For(command)!.CannotEditWhy(command);
+        if (why == null) Assert.Null(said);
+        else Assert.Contains(why, said);
+    }
+
+    // ---------------------------------------------------------------- the rule that picks
+
+    private static EngineeringRun Run(string writer, string reviewer, string? second = null)
+    {
+        var run = new EngineeringRun
+        {
+            RunId = "run", LeadSessionId = "lead", BaseCommit = "base",
+            Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Command = writer, Writes = true }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = reviewer, Reviews = true }],
+        };
+        if (second != null) run.Roles.Add(new EngineeringRole { Id = "reviewer2", Title = "Second reviewer", Command = second, Reviews = true });
+        return run;
+    }
+
+    private static ProviderPick? Pick(EngineeringRun run, string role, bool reads, params string[] gone) =>
+        ProviderChoice.Pick(run, run.Role(role)!, reads, c => !gone.Any(g => c.StartsWith(g, StringComparison.Ordinal)));
+
+    [Fact]
+    public void A_reviewer_is_its_roles_own_AI_when_that_can_be_held_to_reading_with_what_was_asked_and_given_kept()
+    {
+        var claude = Pick(Run("codex", "claude"), "reviewer", reads: true)!;
+        Assert.Equal("claude --disallowedTools Edit,Write,NotebookEdit", claude.Launch);
+        Assert.Equal((RoleNeed.ReadOnly, "Claude", "claude", "--disallowedTools Edit,Write,NotebookEdit", false), (claude.Record.Required, claude.Record.Provider, claude.Record.Command, claude.Record.Asked, claude.Record.Missing));
+        Assert.Equal(LlamaTree.Sessions.Agents.For("claude")!.ReadOnlyWords, claude.Record.Given);
+        Assert.Null(claude.Record.FallbackTo ?? claude.Record.FallbackText ?? claude.Record.MissingText);
+
+        var codex = Pick(Run("claude", "codex --model gpt-5"), "reviewer", reads: true)!;
+        Assert.Equal(("codex --model gpt-5 --sandbox read-only", "--sandbox read-only", false), (codex.Launch, codex.Record.Asked, codex.Record.Missing));
+        Assert.Equal(LlamaTree.Sessions.Agents.For("codex")!.ReadOnlyWords, codex.Record.Given);
+    }
+
+    [Fact]
+    public void A_reviewer_whose_own_AI_cant_be_held_to_reading_or_isnt_there_is_another_of_the_runs_that_can_and_the_fallback_is_kept()
+    {
+        // Its own can't (the command picks its own tools); the writer's AI can.
+        var cant = Pick(Run("codex", "claude --disallowedTools Bash"), "reviewer", reads: true)!;
+        Assert.Equal("codex --sandbox read-only", cant.Launch);
+        Assert.Equal(("Codex", "codex", "--sandbox read-only", false, "Claude", "Codex"), (cant.Record.Provider, cant.Record.Command, cant.Record.Asked, cant.Record.Missing, cant.Record.FallbackFrom, cant.Record.FallbackTo));
+        Assert.Contains("picks Claude's tools itself", cant.Record.FallbackWhy);
+        Assert.Equal($"Codex was started in place of Claude: {cant.Record.FallbackWhy}", cant.Record.FallbackText);
+        Assert.NotNull(cant.Record.Given);
+
+        // Its own could, and isn't there to be started.
+        var gone = Pick(Run("codex", "claude"), "reviewer", reads: true, "claude")!;
+        Assert.Equal(("codex --sandbox read-only", "Claude", "Codex", "it can't be started here now."), (gone.Launch, gone.Record.FallbackFrom, gone.Record.FallbackTo, gone.Record.FallbackWhy));
+
+        // Another reviewer's AI is asked before a writer's; and one that can't is passed over for one that can.
+        var second = Pick(Run("codex", "grok", second: "claude"), "reviewer", reads: true)!;
+        Assert.Equal(("claude --disallowedTools Edit,Write,NotebookEdit", "Grok", "Claude"), (second.Launch, second.Record.FallbackFrom, second.Record.FallbackTo));
+        var passed = Pick(Run("codex", "grok", second: "opencode"), "reviewer", reads: true)!;
+        Assert.Equal(("codex --sandbox read-only", "Codex"), (passed.Launch, passed.Record.FallbackTo));
+        // Only the run's own AIs: Claude is installed in none of these, and is never brought in.
+        Assert.DoesNotContain("claude", passed.Launch);
+    }
+
+    [Fact]
+    public void When_none_of_the_runs_AIs_can_be_held_to_reading_the_roles_own_is_started_and_the_guard_is_kept_as_missing()
+    {
+        var none = Pick(Run("opencode", "grok"), "reviewer", reads: true)!;
+        Assert.Equal("grok", none.Launch);
+        Assert.Equal((RoleNeed.ReadOnly, "Grok", true), (none.Record.Required, none.Record.Provider, none.Record.Missing));
+        Assert.Null(none.Record.Asked ?? none.Record.Given ?? none.Record.FallbackTo);
+        Assert.Contains("Grok (`grok`): LlamaTree has seen no way of starting Grok so that it can't change files.", none.Record.MissingWhy);
+        Assert.Contains("OpenCode (`opencode`): LlamaTree has seen no way of starting OpenCode so that it can't change files.", none.Record.MissingWhy);
+        Assert.StartsWith("The guard its role requires is missing:", none.Record.MissingText);
+        Assert.Contains("nothing in how it was started keeps it from doing so", none.Record.MissingText);
+
+        // The one AI of a run, with a command that sets its own sandbox: missing, and said to be the only one.
+        var alone = Pick(Run("codex --sandbox workspace-write", "codex --sandbox workspace-write"), "reviewer", reads: true)!;
+        Assert.Equal(("codex --sandbox workspace-write", true), (alone.Launch, alone.Record.Missing));
+        Assert.EndsWith("No other AI was chosen for this run.", alone.Record.MissingWhy);
+
+        // Its own isn't there, and the one that is can't be held either: that one is started, the guard missing, the fallback kept.
+        var both = Pick(Run("opencode", "claude"), "reviewer", reads: true, "claude")!;
+        Assert.Equal(("opencode", true, "Claude", "OpenCode"), (both.Launch, both.Record.Missing, both.Record.FallbackFrom, both.Record.FallbackTo));
+        // Nothing of the run's can be started at all: nobody to give it to.
+        Assert.Null(Pick(Run("codex", "claude"), "reviewer", reads: true, "claude", "codex"));
+    }
+
+    [Fact]
+    public void Someone_who_writes_is_its_roles_own_AI_as_ever_and_another_only_when_its_command_cant_change_files_or_it_isnt_there()
+    {
+        // Every AI there is, as a writer with its plain command: itself, the command untouched, nothing asked, nothing missing.
+        foreach (var command in LlamaTree.Sessions.Agents.All.Select(a => a.Programs[0]).Append("claude --model opus").Append("codex --sandbox workspace-write").Append("codex --dangerously-bypass-approvals-and-sandbox"))
+        {
+            var own = Pick(Run(command, "claude"), "writer", reads: false)!;
+            Assert.Equal((command, RoleNeed.Edit, false), (own.Launch, own.Record.Required, own.Record.Missing));
+            Assert.Null(own.Record.Asked ?? own.Record.Given ?? own.Record.FallbackTo);
+        }
+        // A command that can't change files isn't a writer's: the run's other AI is, and it is kept.
+        var sandboxed = Pick(Run("codex --sandbox read-only", "claude"), "writer", reads: false)!;
+        Assert.Equal(("claude", "Codex", "Claude"), (sandboxed.Launch, sandboxed.Record.FallbackFrom, sandboxed.Record.FallbackTo));
+        Assert.Contains("read-only sandbox", sandboxed.Record.FallbackWhy);
+        var gone = Pick(Run("codex", "claude"), "writer", reads: false, "codex")!;
+        Assert.Equal(("claude", "it can't be started here now."), (gone.Launch, gone.Record.FallbackWhy));
+        // With nothing else to turn to it is started as before, and what its role requires is kept as missing.
+        var alone = Pick(Run("codex --sandbox read-only", "codex --sandbox read-only"), "writer", reads: false)!;
+        Assert.Equal(("codex --sandbox read-only", true), (alone.Launch, alone.Record.Missing));
+        Assert.StartsWith("What its role requires is missing:", alone.Record.MissingText);
+    }
+
+    // ---------------------------------------------------------------- whole runs
+
+    private static Task<Bench> StartAsync(string writer, string reviewer) => Bench.StartAsync(new EngineeringStart("Change the library, and flag what was changed.",
+        [new EngineeringRole { Id = "writer", Title = "Writer", Command = writer, Writes = true, Max = 2 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = reviewer, Reviews = true }],
+        [EngineeringReliabilityTests.Checks()], new EngineeringLimits { FixRounds = 0, MaxActive = 3 }), EngineeringReliabilityTests.Project);
+
+    /// <summary>One task, written and handed in, the checks passed, and the reviewer's session started: the run as it stands then.</summary>
+    private static async Task ToReviewAsync(Bench b)
+    {
+        await b.OkAsync("lead", "engineering_plan", new
+        {
+            requestId = "plan-1", expectedPlanRevision = 0,
+            tasks = new[] { new { key = "a", title = "Change a", allowedRoleIds = new[] { "writer" }, dependsOn = Array.Empty<string>(), writeScopes = new[] { "lib.py", "a.flag" }, acceptance = new[] { "a is done" } } },
+        });
+        await b.UntilAsync(() => b.Run.Tasks.SingleOrDefault(t => t.Key == "a") is { Status: WorkStatus.Running } t && b.Attempt(t) is { Worktree: not null, SessionId: not null } && b.Dispatch.Idle, "the writer's session");
+        File.WriteAllText(Path.Combine(b.Attempt("a").Worktree!, "a.flag"), "2\n");
+        await b.HandInAsync(b.Task("a"), "hand-a");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the reviewer to start");
+    }
+
+    private static (string Command, string Brief) Reviewer(Bench b) => b.Sessions.Started.Single(s => s.Id == b.Attempt(b.Kind(TaskKind.Review)).SessionId) is var s ? (s.Command, s.Brief) : default;
+
+    [Fact]
+    public async Task A_reviewer_held_to_reading_by_its_own_AI_is_recorded_as_asked_and_given_and_a_clean_review_verifies()
+    {
+        await using var b = await StartAsync("codex", "claude");
+        await ToReviewAsync(b);
+        var (command, brief) = Reviewer(b);
+        Assert.Equal("claude --disallowedTools Edit,Write,NotebookEdit", command);
+        Assert.Contains("started so that it can't change files", brief);
+        var launch = b.Attempt(b.Kind(TaskKind.Review)).Launch!;
+        Assert.Equal((RoleNeed.ReadOnly, "Claude", "--disallowedTools Edit,Write,NotebookEdit", false, null), (launch.Required, launch.Provider, launch.Asked, launch.Missing, launch.FallbackTo));
+        Assert.Equal(b.Attempt(b.Kind(TaskKind.Review)).Guard, launch.Given);
+        // The writer: its own AI, its command as it is, and nothing to say of it.
+        Assert.Equal("codex", b.Sessions.Started.Single(s => s.Id == b.Attempt("a").SessionId).Command);
+        Assert.Equal((RoleNeed.Edit, false, null), (b.Attempt("a").Launch!.Required, b.Attempt("a").Launch!.Missing, b.Attempt("a").Launch!.FallbackTo));
+
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var done = await b.AgreeAsync("a guarded review, clean", RunStatus.Verified);
+        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean), (done.Decision.Label, done.Decision.Reviews));
+        Assert.True(b.Attempt(b.Kind(TaskKind.Review)).FolderUnchanged);   // the folder comparison afterwards, as ever
+        var shown = Assert.Single(done.Page["launches"]!.AsArray())!;
+        Assert.Equal((false, "--disallowedTools Edit,Write,NotebookEdit"), (shown["missing"]!.GetValue<bool>(), shown["asked"]!.GetValue<string>()));
+        Assert.All(done.All, t => Assert.DoesNotContain("guard missing", t, StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain("Fallback:", done.Text);
+    }
+
+    [Fact]
+    public async Task A_reviewer_whose_own_AI_cant_give_the_guard_is_another_of_the_runs_that_can_and_the_fallback_is_shown_everywhere()
+    {
+        // Claude with a command that picks its own tools can't be given LlamaTree's; Codex, which writes in this run, has its read-only sandbox.
+        await using var b = await StartAsync("codex", "claude --disallowedTools Bash");
+        await ToReviewAsync(b);
+        var (command, brief) = Reviewer(b);
+        Assert.Equal("codex --sandbox read-only", command);
+        Assert.Contains("started so that it can't change files (it runs in its read-only sandbox", brief);
+        var launch = b.Attempt(b.Kind(TaskKind.Review)).Launch!;
+        Assert.Equal(("Codex", "--sandbox read-only", false, "Claude", "Codex"), (launch.Provider, launch.Asked, launch.Missing, launch.FallbackFrom, launch.FallbackTo));
+
+        var under = await b.AgreeAsync("a review given to another AI", RunStatus.Verifying);
+        Assert.All(under.All, t => Assert.Contains("Codex was started in place of Claude", t));
+        Assert.Equal("Reviewer (can't change files) (Codex in place of Claude)", under.Page["tasks"]!.AsArray().Single(t => t!["kind"]!.GetValue<string>() == TaskKind.Review)!["who"]!.GetValue<string>());
+
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        // Guarded, so it counts: the result is verified, and the fallback stays said.
+        var done = await b.AgreeAsync("a review by another AI, clean", RunStatus.Verified);
+        Assert.Equal(ResultLabel.Verified, done.Decision.Label);
+        Assert.All(done.All, t => Assert.Contains("Codex was started in place of Claude", t));
+        Assert.Contains("Fallback: Codex was started in place of Claude: this command picks Claude's tools itself", done.Text);
+    }
+
+    [Fact]
+    public async Task A_reviewer_whose_own_AI_isnt_there_is_another_of_the_runs_and_so_is_a_writer()
+    {
+        await using var b = await StartAsync("codex", "claude");
+        b.Dispatch.Available = command => !command.StartsWith("claude", StringComparison.Ordinal);
+        await ToReviewAsync(b);
+        Assert.Equal("codex --sandbox read-only", Reviewer(b).Command);
+        var launch = b.Attempt(b.Kind(TaskKind.Review)).Launch!;
+        Assert.Equal(("Claude", "Codex", "it can't be started here now.", false), (launch.FallbackFrom, launch.FallbackTo, launch.FallbackWhy, launch.Missing));
+        await b.AgreeAsync("a review given to the AI that is there", RunStatus.Verifying);
+
+        // And a writer whose AI isn't there: the run's other AI writes, and it is kept and shown.
+        await using var w = await StartAsync("codex", "claude");
+        w.Dispatch.Available = command => !command.StartsWith("codex", StringComparison.Ordinal);
+        await w.OkAsync("lead", "engineering_plan", new
+        {
+            requestId = "plan-1", expectedPlanRevision = 0,
+            tasks = new[] { new { key = "a", title = "Change a", allowedRoleIds = new[] { "writer" }, dependsOn = Array.Empty<string>(), writeScopes = new[] { "lib.py", "a.flag" }, acceptance = new[] { "a is done" } } },
+        });
+        await w.UntilAsync(() => w.Run.Tasks.SingleOrDefault(t => t.Key == "a") is { Status: WorkStatus.Running } t && w.Attempt(t) is { SessionId: not null } && w.Dispatch.Idle, "the writer's session");
+        Assert.Equal("claude", Assert.Single(w.Sessions.Started).Command);   // as a writer: its command as it is, nothing taken from it
+        Assert.Equal((RoleNeed.Edit, "Codex", "Claude", false), (w.Attempt("a").Launch!.Required, w.Attempt("a").Launch!.FallbackFrom, w.Attempt("a").Launch!.FallbackTo, w.Attempt("a").Launch!.Missing));
+        var shown = await w.AgreeAsync("a writer's task given to the AI that is there", RunStatus.Active);
+        Assert.All(shown.All, t => Assert.Contains("Claude was started in place of Codex", t));
+    }
+
+    [Fact]
+    public async Task With_no_AI_that_can_give_the_guard_the_review_is_made_and_said_to_lack_it_everywhere_and_the_result_is_not_verified()
+    {
+        // Neither of the run's AIs has a way of being held to reading.
+        await using var b = await StartAsync("opencode", "grok");
+        await ToReviewAsync(b);
+        var (command, brief) = Reviewer(b);
+        Assert.Equal("grok", command);
+        Assert.Contains("change no files", brief);
+        Assert.DoesNotContain("started so that it can't change files", brief);   // it isn't told it is held when it isn't
+        var a = b.Attempt(b.Kind(TaskKind.Review));
+        Assert.Equal((RoleNeed.ReadOnly, true, null, null), (a.Launch!.Required, a.Launch.Missing, a.Launch.Asked, a.Guard));
+
+        // Before it is in: missing, and said in every place.
+        var under = await b.AgreeAsync("a review without its required guard, under way", RunStatus.Verifying);
+        Assert.All(under.All, t => Assert.Contains("The guard its role requires is missing", t));
+        Assert.Equal("Reviewer (required guard missing)", under.Page["tasks"]!.AsArray().Single(t => t!["kind"]!.GetValue<string>() == TaskKind.Review)!["who"]!.GetValue<string>());
+        Assert.Contains("REQUIRED GUARD MISSING", under.Text);
+
+        // It finds nothing. Not skipped (it was made, and its folder compared afterwards as ever), not a pass: its own
+        // state, the result "checks passed, not verified", and why.
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var done = await b.AgreeAsync("a review without its required guard, clean", RunStatus.Verified);
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing, "Checks passed, not verified"), (done.Decision.Label, done.Decision.Reviews, done.Decision.Text));
+        Assert.Equal(ReviewFact.GuardMissing, Assert.Single(done.Decision.Review).State);
+        Assert.True(b.Attempt(b.Kind(TaskKind.Review)).FolderUnchanged);
+        Assert.Contains(done.Decision.Notes, n => n.Contains("isn't counted as clean") && n.Contains("The guard its role requires is missing") && n.Contains("Its folder was compared with what it was given afterwards and found the same"));
+        Assert.All(done.All, t => Assert.Contains("required guard missing", t, StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("run and compared afterwards, not held to reading", done.Text);
+        var review = b.Kind(TaskKind.Review);
+        var row = done.Page["tasks"]!.AsArray().Single(t => t!["id"]!.GetValue<string>() == review.Id)!;
+        Assert.Equal((true, true, false), (row["guardMissing"]!.GetValue<bool>(), row["canAccept"]!.GetValue<bool>(), done.Page["needsYou"]!.GetValue<bool>()));
+
+        // The person can accept it as it is, with a reason, as they accept a finding: then it is that, and still not verified.
+        var accepted = await b.Coordinator.SendAsync(b.Decision("accept", review, done.Seen(review), "Grok has no read-only mode; I read the diff myself."));
+        Assert.True(accepted.Ok, accepted.Message);
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var after = await b.AgreeAsync("a review without its required guard, accepted", RunStatus.AcceptedWithException);
+        Assert.Equal((ResultLabel.Accepted, ReviewFact.GuardWaived), (after.Decision.Label, after.Decision.Reviews));
+        Assert.Contains("required guard missing, accepted by you as it is, because: Grok has no read-only mode; I read the diff myself.", after.Text);
+    }
+
+    [Fact]
+    public async Task A_session_found_started_without_what_was_asked_of_it_has_no_guard_and_its_review_is_not_counted()
+    {
+        // The launch is asked for Claude with its file tools off; the session is found to have been started with the plain command.
+        await using var b = await StartAsync("codex", "claude");
+        b.Sessions.Ran = command => command.StartsWith("claude", StringComparison.Ordinal) ? "claude" : command;
+        await ToReviewAsync(b);
+        var a = b.Attempt(b.Kind(TaskKind.Review));
+        Assert.Equal("claude --disallowedTools Edit,Write,NotebookEdit", Reviewer(b).Command);
+        Assert.Equal(("--disallowedTools Edit,Write,NotebookEdit", null, true, null), (a.Launch!.Asked, a.Launch.Given, a.Launch.Missing, a.Guard));
+        Assert.Contains("was to be started with `--disallowedTools Edit,Write,NotebookEdit`, and its session was started as `claude`, without it", a.Launch.MissingWhy);
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var done = await b.AgreeAsync("a review whose launch didn't give what was asked", RunStatus.Verified);
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (done.Decision.Label, done.Decision.Reviews));
+
+        // Beside it: found started with what was asked, nothing is noted and the review counts.
+        await using var ok = await StartAsync("codex", "claude");
+        ok.Sessions.Ran = command => command;
+        await ToReviewAsync(ok);
+        Assert.Equal((false, ok.Attempt(ok.Kind(TaskKind.Review)).Guard), (ok.Attempt(ok.Kind(TaskKind.Review)).Launch!.Missing, ok.Attempt(ok.Kind(TaskKind.Review)).Launch!.Given));
+        Assert.NotNull(ok.Attempt(ok.Kind(TaskKind.Review)).Guard);
+    }
+
+    [Fact]
+    public void A_review_kept_before_launches_were_noted_counts_as_it_did_and_a_finding_is_a_finding_whatever_the_guard()
+    {
+        // Read from a run that says nothing of launches: no launch on the go, and nothing missing is made up for it.
+        var kept = JsonSerializer.Deserialize<EngineeringAttempt>("""{ "attemptId": "a1", "guard": "its file-editing tools are off", "folderUnchanged": true }""", EngineeringRun.Json)!;
+        Assert.Null(kept.Launch);
+        Assert.Equal("its file-editing tools are off", kept.Guard);
+        // And a launch kept is read back whole.
+        var launch = new LaunchRecord { Required = RoleNeed.ReadOnly, Provider = "Grok", Command = "grok", Missing = true, MissingWhy = "why.", FallbackFrom = "Claude", FallbackTo = "Grok", FallbackWhy = "it can't be started here now." };
+        var back = JsonSerializer.Deserialize<LaunchRecord>(JsonSerializer.Serialize(launch, EngineeringRun.Json), EngineeringRun.Json)!;
+        Assert.Equal(launch.ToJson().ToJsonString(), back.ToJson().ToJsonString());
+
+        // Only a review that is in, found nothing and lacked a guard it required is the person's to accept on that account.
+        var run = Run("opencode", "grok");
+        var task = new EngineeringTask { Id = "r", Kind = TaskKind.Review, Title = "Review", Status = WorkStatus.Accepted, CurrentAttemptId = "a1" };
+        var go = new EngineeringAttempt { AttemptId = "a1", TaskId = "r", Verdict = EngineeringScheduler.Clean, Launch = launch };
+        run.Tasks.Add(task);
+        run.Attempts.Add(go);
+        Assert.True(ProviderChoice.Unguarded(run, task));
+        go.Verdict = EngineeringScheduler.Findings;
+        Assert.False(ProviderChoice.Unguarded(run, task));   // a finding is a finding: accepted as one, by the rule there was
+        Assert.True(EngineeringBoard.CanAccept(run, task));
+        (go.Verdict, launch.Missing) = (EngineeringScheduler.Clean, false);
+        Assert.False(ProviderChoice.Unguarded(run, task));
+        Assert.False(EngineeringBoard.CanAccept(run, task));
+        (launch.Missing, task.Exception) = (true, "read it myself");
+        Assert.False(ProviderChoice.Unguarded(run, task));   // accepted already
+    }
+}

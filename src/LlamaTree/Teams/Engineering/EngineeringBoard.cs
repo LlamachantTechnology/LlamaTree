@@ -64,7 +64,8 @@ internal static partial class EngineeringBoard
     public static bool CanAccept(EngineeringRun run, EngineeringTask t) =>
         run.Phase != RunPhase.Cancelled &&
         (t is { Kind: TaskKind.Verification, Status: WorkStatus.Failed } ||
-         (t is { Kind: TaskKind.Review, Status: WorkStatus.Accepted, Exception: null } && run.Attempt(t.CurrentAttemptId)?.Verdict == EngineeringScheduler.Findings));
+         (t is { Kind: TaskKind.Review, Status: WorkStatus.Accepted, Exception: null } && run.Attempt(t.CurrentAttemptId)?.Verdict == EngineeringScheduler.Findings) ||
+         ProviderChoice.Unguarded(run, t));   // nothing found, without the guard its role requires: theirs to accept, with a reason
 
     /// <summary>"retry" for a task that failed, "release" for one that was interrupted, null when there's nothing to give out again.</summary>
     public static string? Again(EngineeringRun run, EngineeringTask t) =>
@@ -278,6 +279,8 @@ internal static partial class EngineeringBoard
         ReviewFact.Waived => "this is the very commit the run's reviews were of; a reviewer found something, which was accepted as it is",
         ReviewFact.Findings => "this is the very commit the run's reviews were of, and a reviewer found something",
         ReviewFact.Stale => "the run's reviews were of an earlier commit than this one, and say nothing about it",
+        ReviewFact.GuardMissing => "this is the very commit the run's reviews were of; one found nothing without the guard its role requires, and isn't counted as clean",
+        ReviewFact.GuardWaived => "this is the very commit the run's reviews were of; one was made without the guard its role requires, which was accepted as it is",
         ReviewFact.NotRequested when l.Commit == l.Result => "no review was requested for this run: nobody but its writers has read it",
         ReviewFact.NotRequested => "no review was requested for this run, and nobody has reviewed the combination",
         ReviewFact.Pending when l.Commit == l.Result => "its reviews aren't in",
@@ -374,12 +377,40 @@ internal static partial class EngineeringBoard
     /// <summary>Whether the run is waiting for the person: a question nobody has answered, or something only they can settle.</summary>
     public static bool NeedsPerson(EngineeringRun run) =>
         run.Phase != RunPhase.Cancelled &&
-        (run.Questions.Any(q => q.Status == EngineeringQuestion.Open) || run.Tasks.Any(t => CanAccept(run, t) || Again(run, t) != null));
+        // A review without its required guard that found nothing can be accepted, and nothing waits for that: the run is over, and its result says what it is.
+        (run.Questions.Any(q => q.Status == EngineeringQuestion.Open) || run.Tasks.Any(t => (CanAccept(run, t) && !ProviderChoice.Unguarded(run, t)) || Again(run, t) != null));
 
     private static string Worker(EngineeringRun run, EngineeringTask t) =>
         run.Attempt(t.CurrentAttemptId) is not { } a ? ""
         : a.WorkerId == EngineeringScheduler.Host ? "LlamaTree"
-        : (run.Role(a.RoleId ?? "")?.Title ?? a.RoleId ?? "") + (a.Guard != null ? " (can't change files)" : "");
+        : (run.Role(a.RoleId ?? "")?.Title ?? a.RoleId ?? "") + (a.Guard != null ? " (can't change files)" : a.Launch is { Missing: true, Required: RoleNeed.ReadOnly } ? " (required guard missing)" : "")
+          + (a.Launch?.FallbackTo is { } to ? $" ({to} in place of {a.Launch.FallbackFrom})" : "");
+
+    /// <summary>
+    /// What the goes at the run's tasks were started with, where there is something to say of it: every review (what
+    /// its role required, what was asked of its session and what the launch gave), and any go given to another AI than
+    /// its role's own, or started without what its role requires. The same for the window, the lead and the record.
+    /// </summary>
+    public static JsonArray Launches(EngineeringRun run) => new([.. run.Attempts.Where(a => a.Launch is { } l && (l.Required == RoleNeed.ReadOnly || l.Missing || l.FallbackTo != null)).Select(a =>
+    {
+        var json = a.Launch!.ToJson();
+        var t = run.TaskOf(a.TaskId);
+        (json["attempt"], json["task"], json["title"], json["kind"], json["role"], json["current"], json["folderComparedAfterwards"]) =
+            (a.AttemptId, a.TaskId, t?.Title, t?.Kind, run.Role(a.RoleId ?? "")?.Title ?? a.RoleId, t?.CurrentAttemptId == a.AttemptId, a.FolderUnchanged);
+        json["text"] = LaunchText(run, a);
+        return (JsonNode)json;
+    })]);
+
+    /// <summary>One go's launch in a sentence or two, for the Run panel and the record's text.</summary>
+    public static string LaunchText(EngineeringRun run, EngineeringAttempt a)
+    {
+        var l = a.Launch!;
+        var said = $"\"{run.TaskOf(a.TaskId)?.Title}\" ({run.Role(a.RoleId ?? "")?.Title ?? a.RoleId}): required {RoleNeed.Words(l.Required)}; started with {l.Provider}"
+            + (l.Required != RoleNeed.ReadOnly ? "." : l.Missing ? ". REQUIRED GUARD MISSING." : $", asked `{l.Asked}`, which gives: {l.Given}.");
+        if (l.FallbackText is { } fallback) said += " Fallback: " + fallback;
+        if (l.MissingText is { } missing) said += " " + missing + (l.Required == RoleNeed.ReadOnly ? (a.FolderUnchanged ? " Its folder was compared with what it was given afterwards and found the same (run and compared afterwards, not held to reading)." : " Its folder is compared with what it was given when it hands in (run and compared afterwards, not held to reading).") : "");
+        return said;
+    }
 
     /// <summary>The run for the window: all of it, with what the person can do about each task.</summary>
     /// <param name="sight">What is known of the run where it is shown and isn't in the run itself. Null: nothing.</param>
@@ -403,7 +434,7 @@ internal static partial class EngineeringBoard
             // The limits as they were chosen, and what they come to: how many may write, how many of the run's sessions may have a task at once, and the lower of the two.
             ["concurrency"] = new JsonObject { ["writerPool"] = at.WriterPool, ["atOnce"] = at.AtOnce, ["effective"] = at.Effective },
             // The mode the run was started in, how many writers may work now under it, and why: said again each time it changes.
-            ["mode"] = Mode(run),
+            ["mode"] = Mode(run), ["launches"] = Launches(run),
             ["taskMinutes"] = run.Limits.TaskMinutes,
             ["constraints"] = new JsonArray([.. run.Constraints.Select(c => (JsonNode)c)]),
             ["sessions"] = new JsonArray([.. run.Workers.Where(w => w.SessionId != null).Select(w => (JsonNode)new JsonObject { ["session"] = w.SessionId, ["role"] = run.Role(w.RoleId)?.Title ?? w.RoleId, ["busy"] = run.ActiveOf(w.Id) != null })]),
@@ -415,6 +446,8 @@ internal static partial class EngineeringBoard
                     ["id"] = t.Id, ["kind"] = t.Kind, ["title"] = t.Title, ["status"] = t.Status, ["note"] = t.Note, ["exception"] = t.Exception, ["who"] = Worker(run, t),
                     ["session"] = a == null ? null : run.SessionOf(a), ["summary"] = a?.Summary, ["verdict"] = a?.Verdict, ["commit"] = t.OutputCommit,
                     ["again"] = Again(run, t), ["canAccept"] = CanAccept(run, t),
+                    // Started without the guard its role requires (a review), or by another AI than its role's own: said on the task itself.
+                    ["guardMissing"] = a?.Launch is { Missing: true }, ["guardMissingText"] = a?.Launch?.MissingText, ["fallback"] = a?.Launch?.FallbackText,
                     // What it is shown as: sent back with any decision about it, which is taken only while the task is still exactly this.
                     ["seen"] = DecisionBinding.Of(run, t).ToJson(), ["handIn"] = HandIn(run, t),
                 };
@@ -580,6 +613,7 @@ internal static partial class EngineeringBoard
         details.Append("\n\n**Who takes part**\n\n" + string.Join("\n", run.Roles.Select(r => $"- {r.Title} ({r.Command}){(r.Max > 1 ? $", up to {r.Max} at once" : "")}: {(r.Reviews ? "reviews, changes no files" : "writes, in a worktree of its own")}")));
         var at = Concurrency(run);
         details.Append($"\n\n**How many work at once**\n\n- Writer pool: {at.WriterPool}.\n- At once in this run: {at.AtOnce} session{(at.AtOnce == 1 ? "" : "s")} with a task, so {at.Effective} writer{(at.Effective == 1 ? "" : "s")} at once.\n- {Mode(run)["reason"]}\n- A task may take {run.Limits.TaskMinutes} minutes.");
+        if (Launches(run) is { Count: > 0 } launches) details.Append("\n\n**What each session was started with**\n\n" + string.Join("\n", launches.Select(l => "- " + Clip(l!["text"]!.GetValue<string>(), 1200))));
         if (run.Constraints.Count > 0) details.Append("\n\n**Constraints**\n\n" + string.Join("\n", run.Constraints.Select(c => "- " + Clip(c, MaxConstraint + 1))));
         details.Append("\n\n**The checks LlamaTree runs**\n\n" + (run.Checks.Sum(c => c.Steps.Count) == 0 ? "None." : string.Join("\n", run.Checks.SelectMany(c => c.Steps).Select(s => $"- `{Line(s)}`: {Judged(s)}")))
             + (run.Checks.SelectMany(c => c.Resources).ToList() is { Count: > 0 } shared ? $"\n\nA go at them waits its turn for: {string.Join(", ", shared)}." : ""));
@@ -632,6 +666,8 @@ internal static partial class EngineeringBoard
             {
                 WorkStatus.Accepted when t.Exception != null => ("Accepted as it is", "warning"),
                 WorkStatus.Accepted when TaskKind.Reads(t.Kind) && a?.Verdict == EngineeringScheduler.Findings => ("Found something", "warning"),
+                // Nothing found, by a session without the guard its role requires: never shown as done.
+                WorkStatus.Accepted when TaskKind.Reads(t.Kind) && a?.Launch is { Missing: true, Required: RoleNeed.ReadOnly } => ("Required guard missing", "warning"),
                 WorkStatus.Accepted => ("Done", "success"),
                 WorkStatus.Running or WorkStatus.Reserved => ("Working", "info"),
                 // Handed in by someone who writes is not recorded: its folder is to be frozen, and its worker to confirm what was.
