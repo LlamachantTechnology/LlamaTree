@@ -674,13 +674,15 @@ public class EngineeringOriginTests
         f.Start(DotNetProject.Files("<"));
         var candidate = f.Branch("work", ("src/App/Booking.cs", DotNetProject.Booking("<=")));
         static CheckStep Step(params string[] arguments) => new CheckStep { Executable = "dotnet", Arguments = [.. arguments], TimeoutSeconds = 600 }.Recognised();
-        static string[] Traces() => Directory.GetDirectories(Path.GetTempPath(), "llamatree-check-*-trace-*");
-        var leftBefore = Traces();
-        var verifier = new Verifier(f.Runner);
+        // The copies are made in a folder of this test's own (the runner's is the machine's temporary folder, which every
+        // test running at once shares), so what is left in it afterwards is left by these goes and no other.
+        using var own = new TempFolder();
+        var runner = new CheckRunner(f.Store, temp: own.Path);
+        var verifier = new Verifier(runner);
 
         // The checks as a run tries them on the starting commit: the tests there, to hold the candidate's against.
         var right = EngineeringVerificationTests.Fixture.Profile(Step("test", "tests/App.Tests", "-nologo"));
-        var plain = await f.Runner.RunAsync(f.Repo.Root, f.Run, right, f.Base, everyStep: true, origin: false);
+        var plain = await runner.RunAsync(f.Repo.Root, f.Run, right, f.Base, everyStep: true, origin: false);
         Assert.True(plain.Outcome == CheckOutcome.Passed, plain.Note + "\n" + f.Log(plain));
         Assert.Null(plain.Steps!.Single().Origin);   // a go that is only there to be compared with isn't looked into
         PreflightCheck Start(CheckProfile profile, params StepEvidence[] steps) =>
@@ -716,17 +718,9 @@ public class EngineeringOriginTests
         Assert.Contains("not this candidate", EngineeringBoard.StepText(not.Steps[1]));
         Assert.Null(not.Steps[0].Origin);   // a build runs no tests: nothing is asked of it
 
-        // Every folder the steps' processes wrote what they loaded into is gone again.
-        // Held as "nothing more is left than there was": other tests share the machine's temporary folder, so a folder
-        // of theirs that was there before may be gone by now, and one of theirs that is there now goes when their step
-        // ends. One of this test's that was left would stay, however long it is waited for.
-        var left = Traces().Except(leftBefore).ToArray();
-        for (var waited = 0; left.Length > 0 && waited < 120; waited++)
-        {
-            await Task.Delay(500);
-            left = [.. left.Where(Directory.Exists)];
-        }
-        Assert.Empty(left);
+        // Every folder the steps' processes wrote what they loaded into is gone again, with the copies themselves: looked
+        // for in this test's own folder, where nothing is another test's, so it is held exactly and without waiting.
+        Assert.Empty(Directory.GetFileSystemEntries(own.Path, "llamatree-check-*"));
     }
 
     /// <summary>

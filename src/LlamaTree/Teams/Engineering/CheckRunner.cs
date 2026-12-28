@@ -18,7 +18,8 @@ namespace LlamaTree.Teams.Engineering;
 /// approve for that reason, and this is no sandbox. The copy has the commit's files as Git checks them out, and no .git
 /// folder; what a filter would fetch (large-file storage) is as Git leaves it for a repository that isn't trusted.
 /// </remarks>
-internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = null)
+/// <param name="temp">The folder each go's copy is made in; the machine's temporary folder when null, as it is for every run. (A test gives a folder of its own, to see what a go leaves behind without other goes' folders beside it.)</param>
+internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = null, string? temp = null)
 {
     /// <summary>The most kept of one step's output: its start and its end, where a failure's summary is.</summary>
     public const int KeepHead = 100_000, KeepTail = 400_000;
@@ -274,7 +275,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         var treeOf = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct);
         if (!treeOf.Ok || treeOf.Text.Trim() is not { Length: >= 40 } tree) return Incomplete("That commit isn't in the repository.");
 
-        var folder = Path.Combine(Path.GetTempPath(), "llamatree-check-" + Guid.NewGuid().ToString("N")[..12]);
+        var folder = Path.Combine(temp ?? Path.GetTempPath(), "llamatree-check-" + Guid.NewGuid().ToString("N")[..12]);
         var index = folder + ".index";
         var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
         IDisposable? lease = null;
