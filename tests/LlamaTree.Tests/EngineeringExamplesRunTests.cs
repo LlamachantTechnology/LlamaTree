@@ -126,7 +126,9 @@ public class EngineeringExamplesRunTests
     [Fact]
     public async Task A_weakened_test_and_a_constant_pass_the_projects_own_test_and_are_sent_back_by_the_kept_examples_and_the_fix_is_verified_and_held_to_them_again_when_they_change_and_on_a_moved_branch()
     {
-        await using var b = await Bench.StartAsync(Start(AcceptanceKind.BugFix), Project("&lt;=", Asserts), holdExamples: true);
+        // The copies the checks and the examples are run in are made in a folder of this test's own, so that what the run leaves behind can be looked for exactly.
+        using var own = new TempFolder();
+        await using var b = await Bench.StartAsync(Start(AcceptanceKind.BugFix), Project("&lt;=", Asserts), holdExamples: true, scratch: own.Path);
         var sets = new AcceptanceStore(b.Runs.Store);
         // How many times the examples had been applied when each session was started.
         var appliedAtStart = new ConcurrentQueue<int>();
@@ -306,15 +308,11 @@ public class EngineeringExamplesRunTests
         // Nothing was left in the repository by any of it, and the kept files are as recorded.
         Assert.Equal("", b.Repo.Git("status", "--porcelain"));
         Assert.Null(sets.Changed(b.RunId, newer));
-        // Other tests share the machine's temporary folder, and a folder of theirs goes when their evaluator ends: one
-        // that this run left would stay, however long it is waited for.
-        var left = Directory.EnumerateDirectories(Path.GetTempPath(), "llamatree-examples-*").ToArray();
-        for (var waited = 0; left.Length > 0 && waited < 120; waited++)
-        {
-            await Task.Delay(500);
-            left = [.. left.Where(Directory.Exists)];
-        }
-        Assert.Empty(left);
+        // Every copy the examples were applied in is gone again, with its index: looked for in this test's own folder,
+        // where nothing is another test's, so it is held exactly and without waiting. (It was looked for in the
+        // machine's temporary folder, where another test's copy that outlived the wait failed this one.)
+        Assert.Empty(Directory.GetFileSystemEntries(own.Path, "llamatree-examples-*"));
+        Assert.True(b.Run.Behaviour.Count >= 11);   // the control: they were applied, each in a copy made there
     }
 
     // ---------------------------------------------------------------- examples that couldn't be applied are applied again, a bounded number of times (closing review)

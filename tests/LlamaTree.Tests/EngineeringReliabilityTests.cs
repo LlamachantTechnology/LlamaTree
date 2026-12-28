@@ -103,6 +103,8 @@ public class EngineeringReliabilityTests
         public TimeProvider? Clock;
         /// <summary>Which saves of the run fail, as a full disk fails them; null: none.</summary>
         public Func<EngineeringRun, bool>? Refuse;
+        /// <summary>Where the copies for the checks and the examples are made; null: the machine's temporary folder.</summary>
+        public string? Scratch;
         private readonly List<Barrier> barriers = [];
         private int calls;
 
@@ -130,9 +132,10 @@ public class EngineeringReliabilityTests
         /// <summary>A run of another project than this file's own: started as <paramref name="start"/> says, from a commit of <paramref name="project"/>.</summary>
         /// <param name="holdExamples">Whether the kept examples are held at <see cref="Examples"/> before they are first applied.</param>
         /// <param name="maxSessions">How many sessions this profile's runs share, as its file says; null: the file doesn't say, and it is the default.</param>
-        public static async Task<Bench> StartAsync(EngineeringStart start, (string, string)[] project, bool holdExamples = false, int? maxSessions = null, TimeProvider? clock = null)
+        /// <param name="scratch">A folder of the test's own for the copies the checks and the examples are run in; null: the machine's temporary folder, as for every run.</param>
+        public static async Task<Bench> StartAsync(EngineeringStart start, (string, string)[] project, bool holdExamples = false, int? maxSessions = null, TimeProvider? clock = null, string? scratch = null)
         {
-            var b = new Bench { Clock = clock };
+            var b = new Bench { Clock = clock, Scratch = scratch };
             b.Repo.Commit(project);
             File.WriteAllText(b.Data.File(EngineeringFeature.FileName), maxSessions is { } shared ? $$"""{ "preview": true, "maxSessions": {{shared}} }""" : """{ "preview": true }""");
             if (holdExamples) b.Examples = b.Barrier();
@@ -152,7 +155,7 @@ public class EngineeringReliabilityTests
             Runs = new EngineeringRuns(Data.Path, null, c =>
             {
                 Sessions.Coordinator = c;
-                Dispatch = new EngineeringDispatch(c, Sessions, new GitWorkspaces(), new TeamSnapshots(), new CheckRunner(Runs.Store));
+                Dispatch = new EngineeringDispatch(c, Sessions, new GitWorkspaces(), new TeamSnapshots(), new CheckRunner(Runs.Store, temp: Scratch));
                 Dispatch.BeforeFrozenKept = (_, _) => Kept?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
                 Dispatch.BeforeExamples = _ => Examples?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
                 Dispatch.BeforeDiagnosis = _ => Diagnosis?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
@@ -268,7 +271,7 @@ public class EngineeringReliabilityTests
         }
 
         /// <summary>Checks the result against the person's branch as it is now, as the window's button does, to its end.</summary>
-        public Task LandAsync() => Runs.Land(RunId, Repo.Root, new CheckRunner(Runs.Store));
+        public Task LandAsync() => Runs.Land(RunId, Repo.Root, new CheckRunner(Runs.Store, temp: Scratch));
 
         /// <summary>
         /// The one comparison made after every step. The run is read as it is, as the window's page, as the lead's tool

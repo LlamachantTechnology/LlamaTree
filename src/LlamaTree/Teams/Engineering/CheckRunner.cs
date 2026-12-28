@@ -21,6 +21,9 @@ namespace LlamaTree.Teams.Engineering;
 /// <param name="temp">The folder each go's copy is made in; the machine's temporary folder when null, as it is for every run. (A test gives a folder of its own, to see what a go leaves behind without other goes' folders beside it.)</param>
 internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = null, string? temp = null)
 {
+    /// <summary>The folder copies are made in, where one was given: what applies the person's examples for the same run makes its copies there too.</summary>
+    public string? Temp => temp;
+
     /// <summary>The most kept of one step's output: its start and its end, where a failure's summary is.</summary>
     public const int KeepHead = 100_000, KeepTail = 400_000;
 

@@ -624,7 +624,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
 
     // ---------------------------------------------------------------- the person's kept examples
 
-    private readonly BehaviourRunner behaviour = new(checks.Store);
+    private readonly BehaviourRunner behaviour = new(checks.Store, checks.Temp);
     /// <summary>What applies the kept examples, for a test to say which commits' files can't be read.</summary>
     internal BehaviourRunner Behaviour => behaviour;
     private Task examples = Task.CompletedTask;   // the applying of the kept examples that is under way, or the last one

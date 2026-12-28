@@ -355,7 +355,8 @@ internal static class EngineeringBehaviour
 /// recorded before each use (<see cref="EvaluatorRunner"/> does that, and doesn't run them when they differ), and a
 /// place that has come to lie inside a folder the work is done in is refused the same way.
 /// </summary>
-internal sealed class BehaviourRunner(EngineeringStore store)
+/// <param name="temp">The folder each copy is made in; the machine's temporary folder when null, as it is for every run. (A test gives a folder of its own, as it gives <see cref="CheckRunner"/> one.)</param>
+internal sealed class BehaviourRunner(EngineeringStore store, string? temp = null)
 {
     public AcceptanceStore Sets { get; } = new(store);
 
@@ -374,7 +375,7 @@ internal sealed class BehaviourRunner(EngineeringStore store)
         if (Unread?.Invoke(commit) == true || !treeOf.Ok || treeOf.Text.Trim() is not { Length: >= 40 } tree) return Not("That commit isn't in the repository, or Git couldn't read it just then, so the examples couldn't be applied to it.");
         if (AcceptanceStore.Misplaced(Sets.FolderOf(run.RunId), [repo, .. run.Attempts.Select(a => a.Worktree).OfType<string>()]) is { } misplaced) return Not(misplaced + " It wasn't run.", tree);
 
-        var folder = Path.Combine(Path.GetTempPath(), "llamatree-examples-" + Guid.NewGuid().ToString("N")[..12]);
+        var folder = Path.Combine(temp ?? Path.GetTempPath(), "llamatree-examples-" + Guid.NewGuid().ToString("N")[..12]);
         var index = folder + ".index";
         var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
         try
