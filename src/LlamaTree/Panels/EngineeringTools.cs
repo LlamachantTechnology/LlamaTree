@@ -453,6 +453,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             // The examples the person gave for the run, as they are kept, and what they show of the result: the result is
             // held to them besides its own tests, and you can't change them.
             if (EngineeringBehaviour.Json(run) is { } acceptance) view["acceptance"] = acceptance;
+            // What LlamaTree found of where a failed go comes from: a diagnosis for whoever mends it, and never a result.
+            if (EngineeringIsolation.Json(run) is { } diagnoses) view["diagnoses"] = diagnoses;
             // What the result is said to be, worked out in one place: report it in these terms and no others.
             var decision = ResultDecision.Of(run);
             view["decision"] = decision.ToJson();

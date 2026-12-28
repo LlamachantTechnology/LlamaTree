@@ -420,6 +420,8 @@ internal static partial class EngineeringBoard
             })]),
             // The examples you gave, as they are kept, and what they show of the result. Null for a run that keeps none.
             ["acceptance"] = EngineeringBehaviour.Json(run),
+            // What LlamaTree found when it looked for the tasks a failure comes from, each time the result's checks failed. A diagnosis, never a result.
+            ["diagnoses"] = EngineeringIsolation.Json(run),
             // Every log the run has, by the reference it is read with: nothing else of the run's can be read as one.
             ["logs"] = new JsonArray([.. EngineeringLogs.Of(run).Select(l => (JsonNode)new JsonObject { ["ref"] = l.Ref, ["kind"] = l.Kind, ["what"] = l.What })]),
             ["preflight"] = new JsonArray([.. Preflight(run).Select(p => (JsonNode)new JsonObject { ["text"] = p.Text, ["tone"] = p.Tone, ["checks"] = p.Checks, ["output"] = p.LogRef })]),
@@ -436,7 +438,7 @@ internal static partial class EngineeringBoard
                 ["reviewCombined"] = ReviewCombined(run),
             } : null,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
-            ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds,
+            ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds, ["diagnosticGoes"] = run.Limits.DiagnosticGoes,
             ["planChanges"] = Math.Max(0, run.PlanRevision - 1), ["planChangesAllowed"] = run.Limits.Replans, ["workersChoose"] = !run.AutoAssign,
             // What one task's owner asked another's, each with what became of it: the tasks by their names in the run, and no id of a go at one.
             ["requests"] = Requests(run.Decisions.Select(TaskDecisions.View)), ["independentReview"] = run.Limits.IndependentReview,
@@ -571,6 +573,9 @@ internal static partial class EngineeringBoard
             details.Append("\n\n**Asked between tasks**\n\n" + string.Join("\n", run.Decisions.Select(TaskDecisions.View).Select(r =>
                 $"- \"{r.From}\" asked \"{r.To}\" ({RequestText(r)}): {Clip(r.Question, 600)}{(r.Decision != null ? " Decided: " + Clip(r.Decision, 600) : "")}{(r.Note != null ? " " + Clip(r.Note, 300) : "")}")));
         if (EngineeringBehaviour.Text(run) is { Length: > 0 } kept) details.Append("\n\n**The examples you gave**\n\n" + Clip(kept, 8000));
+        if (run.Diagnoses.Count > 0)
+            details.Append("\n\n**Where a failure comes from**\n\n" + string.Join("\n", run.Diagnoses.Select(d => "- " + Clip(EngineeringIsolation.Line(run, d), 1500)))
+                + "\n\nA diagnosis, not a result: only the checks and the reviews of the mended result say whether it passes.");
         var decision = ResultDecision.Of(run);
         if (Result(run) is { } result && Offer(run, sight) is { } offer)
             // What the result was shown to be: the one decision, with each fact for itself and what keeps it short of verified.
@@ -983,6 +988,8 @@ internal static partial class EngineeringBoard
         if (steps.Count > MaxChecks) throw new ArgumentException($"A run can have up to {MaxChecks} checks.");
         var limits = new EngineeringLimits { MaxActive = Number(msg, "atOnce", "At once in this run", 2, 1, MaxAtOnce), TaskMinutes = Number(msg, "taskMinutes", "Minutes a task may take", 45, MinTaskMinutes, MaxTaskMinutes) };
         // Off unless asked for: nothing from an author or the lead to a reviewer until the reviews are in.
+        // How many goes LlamaTree may make to look for the tasks a failure comes from; 0 turns that off.
+        limits.DiagnosticGoes = Number(msg, "diagnosticGoes", "Goes to look for where a failure comes from", 8, 0, 64);
         limits.IndependentReview = msg.ValueKind == JsonValueKind.Object && msg.TryGetProperty("independentReview", out var apart) && apart.ValueKind == JsonValueKind.True;
         // Said before anything starts, and nothing is cut to fit: a constraint the person wrote and the run dropped would bind nobody.
         var constraints = Text(msg, "constraints").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();

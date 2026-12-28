@@ -6399,6 +6399,18 @@ function showRunDialog(s) {
           h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, p.checks), h('span', { class: 'run-title' }, p.text), badge(p.tone === 'danger' ? 'Look at this' : 'As it should be', p.tone)),
           p.output && h('div', { class: 'inline run-actions' }, h('button', { class: 'btn', onclick: () => showOutput({ checks: p.checks, note: p.text, outcome: '', output: p.output }, false) }, 'Show what they printed')))),
       ],
+      // What LlamaTree found when it looked for the tasks a failure comes from. A diagnosis for whoever mends it, and never a result.
+      (run.diagnoses ?? []).length > 0 && [
+        h('div', { class: 'run-section' }, 'Where a failure comes from'),
+        ...run.diagnoses.map((d) => h('div', { class: 'run-task' },
+          h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, 'Diagnosis'), h('span', { class: 'run-title' }, d.stateText[0].toUpperCase() + d.stateText.slice(1)),
+            badge(d.state === 'pending' ? 'Looking' : d.status === 'isolated' ? 'Isolated' : 'Nobody blamed', d.state === 'pending' ? 'info' : d.status === 'isolated' ? 'warning' : 'neutral')),
+          h('div', { class: 'run-summary' }, d.line),
+          h('div', { class: 'help' }, 'A diagnosis, not a result: only the checks and the reviews of the mended result say whether it passes.'),
+          (d.tried ?? []).filter((g) => g.log).map((g) => h('div', { class: 'inline run-actions' },
+            h('span', { class: 'help' }, (g.tasks.length ? 'Tried with the work of ' + g.tasks.length + (g.tasks.length === 1 ? ' task' : ' tasks') : 'The same tree once more') + ': ' + g.result + (g.why ? ' (' + g.why + ')' : '')),
+            h('button', { class: 'btn', onclick: () => showOutput({ checks: 'Diagnostic go', note: g.note || g.result, outcome: '', output: g.log }, false) }, 'Show what it printed'))))),
+      ],
       run.evidence.length > 0 && [
         h('div', { class: 'run-section' }, 'What the checks came to'),
         ...run.evidence.map((e) => h('div', { class: 'run-task' },

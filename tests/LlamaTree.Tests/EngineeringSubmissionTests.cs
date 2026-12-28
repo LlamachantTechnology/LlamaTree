@@ -1028,8 +1028,15 @@ public class EngineeringSubmissionTests
         var failed = s.Apply(run, new RecordChecks(checks.AttemptId,
             [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed." }]), T0);
         Assert.True(failed.Ok, failed.Message);
+        // Before anyone mends it, LlamaTree looks for the tasks the failure comes from. Here that comes to nothing
+        // (it couldn't be run), so nobody is named and the whole candidate is mended, as it was before there was a search.
+        var search = run.Operations.Single(o => o.Kind == EngineeringOperation.Diagnose);
+        Assert.DoesNotContain(run.Tasks, t => t.Kind == TaskKind.Fix);
+        Assert.True(s.Apply(run, new Finish(search.OperationId, null), T0).Ok);
+        Assert.Equal(EngineeringDiagnosis.NotHad, Assert.Single(run.Diagnoses).State);
 
         var fix = run.Tasks.Single(t => t.Kind == TaskKind.Fix);
+        Assert.Null(fix.OfferFirst);
         Assert.Equal(["src/", "Src/"], fix.WriteScopes);
     }
 }

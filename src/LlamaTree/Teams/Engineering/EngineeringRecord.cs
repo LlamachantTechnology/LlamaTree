@@ -97,6 +97,7 @@ internal static class EngineeringRecord
             })]),
             // The person's examples as they were kept, each version, and every time one was applied, with a digest of what the evaluator printed. Null for a run that kept none.
             ["acceptance"] = EngineeringBehaviour.Json(run, Digest),
+            ["diagnoses"] = EngineeringIsolation.Json(run),
             ["beforeTheWork"] = new JsonArray([.. EngineeringBoard.Preflight(run).Select(p => (JsonNode)new JsonObject { ["checks"] = p.Checks, ["found"] = p.Text, ["asItShouldBe"] = p.Tone != "danger" })]),
             // The checks as they were tried before the work came in, each with its own output and every try with a file broken.
             ["beforeTheWorkGoes"] = new JsonArray([.. (run.Preflight?.Checks ?? []).Select(p => (JsonNode)new JsonObject
@@ -211,6 +212,16 @@ internal static class EngineeringRecord
             else if (g["steps"] == null) text.Append("  - What each step did wasn't recorded for this go: not known.\n");
             foreach (var step in g["steps"]?.AsArray() ?? []) if (step!["said"] != null) text.Append($"  - Step: {S(step["said"])}\n");
             foreach (var flag in g["flags"]?.AsArray() ?? []) text.Append($"  - Flagged, to look at: {S(flag!["text"])}\n");
+        }
+        if (record["diagnoses"] is JsonArray diagnoses)
+        {
+            text.Append("\n## Where a failure comes from\n\nA diagnosis each time, not a result: only the checks and the reviews of the mended result say whether it passes.\n\n");
+            foreach (var d in diagnoses)
+            {
+                text.Append($"- {S(d!["line"])}\n");
+                foreach (var g in d["tried"]!.AsArray())
+                    text.Append($"  - {(g!["tasks"]!.AsArray().Count == 0 ? "The same tree once more" : string.Join(" + ", g["tasks"]!.AsArray().Select(t => S(t))))}: {S(g["result"])}{(g["why"] != null ? $" ({S(g["why"])})" : "")}{(g["log"] != null ? $", output {S(g["log"])}" : "")}\n");
+            }
         }
         if (record["acceptance"] is { } kept)
         {

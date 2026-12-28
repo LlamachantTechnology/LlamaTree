@@ -143,6 +143,12 @@ internal sealed record RequestLandingReview(string LandingId) : EngineeringComma
 /// </summary>
 internal sealed record LandingMoved(string LandingId, string Tip) : EngineeringCommand;
 /// <summary>
+/// What looking for the tasks a failure comes from came to: for the go at the checks <paramref name="AttemptId"/>, the
+/// failed result <paramref name="EvidenceId"/> and the plan as it stood. Kept only while a diagnosis waits for exactly
+/// that; anything else is dropped. It changes no task and no result.
+/// </summary>
+internal sealed record RecordDiagnosis(string AttemptId, string EvidenceId, int PlanRevision, EngineeringDiagnosis Found, IReadOnlyList<CheckInvocation>? Goes = null) : EngineeringCommand;
+/// <summary>
 /// What the go <see cref="EngineeringLanding.Id"/> came to, with the evidence of the checks run on it: kept only for
 /// the go that is still the current one, begun by <see cref="OfferLanding"/>. With the landing's state
 /// <see cref="EngineeringLanding.Failed"/> it only ends that go, saying why.
@@ -329,7 +335,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             HandInAgain c => Unhanded(run, c, now),
             Freeze c => Frozen(run, c, now),
             Capture c => Captured(run, c),
-            RecordChecks c => Checked(run, c),
+            RecordChecks c => Checked(run, c, now),
             AcceptException c => Excepted(run, c, now),
             Fail c => Failed(run, c, now),
             Interrupt c => Interrupted(run, c),
@@ -350,6 +356,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             OfferLanding c => Offered(run, c, now),
             RequestLandingReview c => AskedLandingReview(run, c),
             LandingMoved c => Moved(run, c),
+            RecordDiagnosis c => Diagnosed(run, c, now),
             RecordLanding c => Landed(run, c),
             RecordPreflight c => Preflown(run, c),
             RecordUsage c => Used(run, c),
@@ -372,8 +379,11 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (result.Ok)
         {
             // The checks and the reviews have all come to something, and it isn't clean: mended by itself while rounds are left.
-            if (command is not (RequestFix or Pause or Cancel) && run.Phase == RunPhase.Active && run.FixRound < run.Limits.FixRounds && Unsettled(run) is { Auto: true })
+            // Not while LlamaTree is still looking for the tasks a failure comes from: whoever mends it is told what was found.
+            EngineeringIsolation.Sync(run);
+            if (command is not (RequestFix or Pause or Cancel) && run.Phase == RunPhase.Active && run.FixRound < run.Limits.FixRounds && !EngineeringIsolation.Pending(run) && Unsettled(run) is { Auto: true })
                 Mend(run, null, now);
+            EngineeringIsolation.Sync(run);
             Ready(run, now);
             Dispatch(run, now);
             EngineeringCombined.Sync(run);
@@ -618,6 +628,10 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     }
 
     /// <summary>Whether a ready task is waiting for a free worker to take it itself (see <see cref="ClaimTask"/>), rather than for the app to give it out.</summary>
+    /// <summary>Whether <paramref name="w"/> is one of those <paramref name="t"/> is offered to first, and is there and free to take it.</summary>
+    internal static bool First(EngineeringRun run, EngineeringTask t, EngineeringWorker w) =>
+        t.OfferFirst?.Contains(w.Id) == true && t.AllowedRoleIds.Contains(w.RoleId) && !Busy(run, w.Id) && (w.SessionId != null || !run.Limits.KeepSessions);
+
     internal static bool Claimable(EngineeringRun run, EngineeringTask t, DateTime now) =>
         t.Status == WorkStatus.Ready && !TaskKind.Reads(t.Kind) && !TaskKind.ByHost(t.Kind) &&
         run.Limits.KeepSessions && run.Workers.Any(w => t.AllowedRoleIds.Contains(w.RoleId) && w.SessionId != null && !Busy(run, w.Id)) &&
@@ -629,6 +643,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// </summary>
     private string? Assign(EngineeringRun run, EngineeringTask t, string? workerId, DateTime now)
     {
+        // Offered first to someone else who is there and free to take it: theirs to take before anyone else's.
+        if (workerId != null && run.Worker(workerId) is { } asks && !First(run, t, asks) && run.Workers.Any(w => First(run, t, w)))
+            return "It is offered first to whoever wrote the tasks the failure was found to come from, and one of them is free to take it.";
         // Two that change files at the same time don't share any: each has a worktree of its own, but the results have to combine.
         if (t.Kind == TaskKind.Implementation &&
             run.Tasks.FirstOrDefault(o => o != t && o.Kind == TaskKind.Implementation && (WorkStatus.Held(o.Status) || o.Status == WorkStatus.Interrupted) && PlanValidator.Overlap(t.WriteScopes, o.WriteScopes)) is { } other)
@@ -638,7 +655,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (active >= run.Limits.MaxActive) return $"Waiting for a free session: the run may use {run.Limits.MaxActive} at once.";
         if (elsewhere?.Invoke(run.RunId) is { } shared && AtWork(run) + shared.Busy >= shared.Max)
             return $"Waiting for a free session: this profile's runs may use {shared.Max} at once between them, and the others have {shared.Busy}.";
-        var worker = workerId != null ? run.Worker(workerId) : run.Workers.FirstOrDefault(w => t.AllowedRoleIds.Contains(w.RoleId) && !Busy(run, w.Id));
+        // One of those it is offered to first, when any of them is there and free; else anyone who may take it.
+        var worker = workerId != null ? run.Worker(workerId)
+            : run.Workers.FirstOrDefault(w => First(run, t, w)) ?? run.Workers.FirstOrDefault(w => t.AllowedRoleIds.Contains(w.RoleId) && !Busy(run, w.Id));
         if (worker == null && workerId == null && t.AllowedRoleIds.Select(run.Role).OfType<EngineeringRole>().FirstOrDefault(r => run.Workers.Count(w => w.RoleId == r.Id) < Math.Max(1, r.Max)) is { } role)
         {
             worker = new EngineeringWorker { Id = newId(), RoleId = role.Id };
@@ -899,7 +918,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 
-    private static EngineeringResult Checked(EngineeringRun run, RecordChecks c)
+    private EngineeringResult Checked(EngineeringRun run, RecordChecks c, DateTime now)
     {
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
         if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { Kind: TaskKind.Verification } t) return No("unknown_attempt", "There's no such go at the checks in this run.");
@@ -946,6 +965,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
                 : missing.Count > 0 ? "Not run: " + string.Join(", ", missing) + "."
                 : string.Join(" ", bad.Select(e => $"{run.Checks.First(p => p.Id == e.ProfileId).Name}: {e.Note ?? e.Outcome}"));
             a.Error = t.Note;
+            // Before anyone is asked to mend it: which tasks the failure comes from is looked for, where that can be
+            // told (a new failure, several tasks, goes left). Noted either way, with why when nothing is run.
+            if (EngineeringIsolation.Begin(run, a, bad, newId(), now)) Note(run, EngineeringOperation.Diagnose, a);
         }
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
@@ -1039,17 +1061,23 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         }
         var writers = run.Roles.Where(r => r.Writes).Select(r => r.Id).ToList();
         if (writers.Count == 0) return No("nobody_writes", "Nobody in this run writes, so there's nobody to mend it.");
+        // What LlamaTree found of where the failed checks come from, when it isolated them: told to whoever mends it.
+        // Anything else it came to (unstable, inconclusive, not isolated, not searched) blames nobody and changes nothing here.
+        var isolated = wrong.Checks != null && EngineeringIsolation.Of(run) is { Isolated: true } found ? found : null;
 
         var accepted = new List<string>();
         // Each whole, however long: whoever mends it is sent a short brief that says so, and reads the whole a page at a
         // time (engineering_brief). What matters most in a finding may well be said last.
         if (wrong.Checks != null) accepted.Add("The checks LlamaTree runs pass. Now: " + wrong.Checks.Note);
+        if (isolated != null) accepted.AddRange(EngineeringIsolation.Brief(run, isolated));
         foreach (var review in wrong.Findings)
             accepted.Add($"What {run.Role(run.Attempt(review.CurrentAttemptId)?.RoleId ?? "")?.Title ?? "the reviewer"} found is dealt with: {run.Attempt(review.CurrentAttemptId)?.Summary}");
         if (!string.IsNullOrWhiteSpace(note)) accepted.Add("The person says: " + note.Trim());
         run.FixRound++;
         // It may write where the plan's tasks could, and nowhere else: mending isn't leave to change what the plan kept out of reach.
-        var pieces = run.Tasks.Where(t => t.Kind == TaskKind.Implementation).ToList();
+        // Mending a failure that was isolated, and nothing a reviewer found besides: where the tasks concerned could write, and no further.
+        var concerned = isolated != null && wrong.Findings.Count == 0 ? isolated.Concerns.Select(run.TaskOf).OfType<EngineeringTask>().ToList() : [];
+        var pieces = concerned.Count > 0 ? concerned : run.Tasks.Where(t => t.Kind == TaskKind.Implementation).ToList();
         var scopes = pieces.Any(t => t.WriteScopes.Count == 0) ? [] : pieces.SelectMany(t => t.WriteScopes).Distinct(StringComparer.Ordinal).ToList();
         var fix = new EngineeringTask
         {
@@ -1057,6 +1085,11 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             DependsOn = [basis.Id], AllowedRoleIds = writers, Acceptance = accepted, WriteScopes = scopes, Priority = int.MaxValue, Order = run.Tasks.Count,
         };
         run.Tasks.Add(fix);
+        if (isolated != null)
+        {
+            // Offered first to whoever wrote the tasks concerned; the tasks it shows without keep their commits, as every accepted task does.
+            (isolated.FixTaskId, fix.OfferFirst) = (fix.Id, EngineeringIsolation.Writers(run, isolated) is { Count: > 0 } first ? first : null);
+        }
         // What its result is checked and reviewed as: the new candidate, from nothing. What the person accepted of the
         // old one is kept as history, and is not carried over: it was given for that candidate, as they were shown it.
         Supersede(run, run.Tasks.Where(t => t.Kind is TaskKind.Verification or TaskKind.Review), now, "The result it was accepted for was sent back to be mended, and what was mended is checked and reviewed anew.");
@@ -1204,6 +1237,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Freeze o => (o.AttemptId, op.Kind == EngineeringOperation.Capture),
             HandInAgain o => (o.AttemptId, op.Kind == EngineeringOperation.Capture),
             RecordChecks o => (o.AttemptId, op.Kind == EngineeringOperation.Verify),
+            RecordDiagnosis o => (o.AttemptId, op.Kind == EngineeringOperation.Diagnose),
             // Past its time; or a hand-in that can't be frozen with certainty, whose session is no longer there to hand in again.
             Interrupt o => (o.AttemptId, op.Kind is EngineeringOperation.Reconcile or EngineeringOperation.Capture),
             Fail o => (o.AttemptId, true),
@@ -1219,7 +1253,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Capture o => Captured(run, o),
             Freeze o => Frozen(run, o, now),
             HandInAgain o => Unhanded(run, o, now),
-            RecordChecks o => Checked(run, o),
+            RecordChecks o => Checked(run, o, now),
+            RecordDiagnosis o => Diagnosed(run, o, now),
             Fail o => Failed(run, o, now),
             Interrupt o => Interrupted(run, o),
             _ => No("unknown_command", "That isn't something a step comes to."),
@@ -1362,6 +1397,24 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         return new EngineeringResult();
     }
 
+    public const string StaleDiagnosis = "stale_diagnosis";
+
+    /// <summary>
+    /// Keeps what a diagnosis came to, for exactly the failed go and the plan it was made for. One for anything else
+    /// (the result was sent back meanwhile, the plan changed, it was cut off) is dropped. No task, evidence or label is
+    /// touched: the goes it made are counted, as diagnostic goes, and that is all.
+    /// </summary>
+    private static EngineeringResult Diagnosed(EngineeringRun run, RecordDiagnosis c, DateTime now)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (c.Goes != null) run.CheckGoes.AddRange(c.Goes);   // the goes it made were made, whatever becomes of what they found
+        if (run.Diagnoses.LastOrDefault(d => d.EvidenceId == c.EvidenceId && d.AttemptId == c.AttemptId) is not { State: EngineeringDiagnosis.Pending } waits
+            || c.PlanRevision != run.PlanRevision || waits.PlanRevision != c.PlanRevision || !EngineeringIsolation.Current(run, waits))
+            return No(StaleDiagnosis, "That diagnosis is of a failure that isn't the one the run has now, so it isn't kept.");
+        EngineeringIsolation.Fill(waits, c.Found, now);
+        return new EngineeringResult { AttemptId = c.AttemptId };
+    }
+
     public const string NothingCombined = "nothing_combined", NoReviewer = "no_reviewer", AlreadyAsked = "already_asked";
 
     /// <summary>
@@ -1470,6 +1523,13 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // whoever was preparing it is gone, and what it would have come to is late if it ever arrives.
         foreach (var l in run.Landings.Where(l => l.State == EngineeringLanding.Pending))
             l.Abandon("LlamaTree closed while this was being checked against your branch, so it came to nothing. Check it against your branch again.");
+        // A diagnosis that was under way is simply not had: whoever mends the result does so without it.
+        foreach (var d in run.Diagnoses.Where(d => d.State == EngineeringDiagnosis.Pending))
+        {
+            d.Why = "LlamaTree closed while it was looking for the tasks the failure comes from, so nothing was found. Nobody is blamed.";
+            foreach (var op in run.Operations.Where(o => o.Kind == EngineeringOperation.Diagnose && o.AttemptId == d.AttemptId && o.State == EngineeringOperation.PendingState)) op.State = EngineeringOperation.Done;
+        }
+        EngineeringIsolation.Sync(run);
         if (run.Phase == RunPhase.Cancelled) return new EngineeringResult();
         foreach (var a in run.Attempts.Where(a => a.WorkerId != Host && a.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked))
         {

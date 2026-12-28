@@ -95,6 +95,8 @@ public class EngineeringReliabilityTests
         public Barrier? Kept;
         /// <summary>Where the person's kept examples are held just before they are applied outside a go at the checks; null holds nothing.</summary>
         public Barrier? Examples;
+        /// <summary>Holds a search for where a failure comes from at the moment it is about to be run.</summary>
+        public Barrier? Diagnosis;
         /// <summary>Which saves of the run fail, as a full disk fails them; null: none.</summary>
         public Func<EngineeringRun, bool>? Refuse;
         private readonly List<Barrier> barriers = [];
@@ -148,15 +150,17 @@ public class EngineeringReliabilityTests
                 Dispatch = new EngineeringDispatch(c, Sessions, new GitWorkspaces(), new TeamSnapshots(), new CheckRunner(Runs.Store));
                 Dispatch.BeforeFrozenKept = (_, _) => Kept?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
                 Dispatch.BeforeExamples = _ => Examples?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
+                Dispatch.BeforeDiagnosis = _ => Diagnosis?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
                 Dispatch.Attach();
             }, save: SaveAsync);
             Mcp = new PanelMcp(new PanelStore(Data.File("panels-" + Guid.NewGuid().ToString("N")[..8] + ".json")), engineering: Runs);
         }
 
         /// <summary>LlamaTree closes as it is, and starts again: the run is read back as it was last saved.</summary>
-        public async Task ReopenAsync()
+        /// <param name="atRest">False: it closes with something of the app's own still under way (held at a barrier), which is then lost with it.</param>
+        public async Task ReopenAsync(bool atRest = true)
         {
-            await UntilAsync(() => Dispatch.Idle, "the run to come to rest");
+            if (atRest) await UntilAsync(() => Dispatch.Idle, "the run to come to rest");
             await Coordinator.DisposeAsync();
             Open();
             Assert.Empty(await Runs.OpenAsync());
@@ -435,6 +439,20 @@ public class EngineeringReliabilityTests
                 ("the decision", decision.Behaviour), ("the page", S(page["decision"]!["behaviour"])), ("the lead's tool", S(view["decision"]!["behaviour"])), ("the record", S(record["decision"]!["behaviour"])));
             Same("the kept examples", EngineeringBehaviour.Json(run)?.ToJsonString(), ("the page", page["acceptance"]?.ToJsonString()), ("the lead's tool", view["acceptance"]?.ToJsonString()));
             Same("the kept examples", EngineeringBehaviour.Json(run, Digest)?.ToJsonString(), ("the record", record["acceptance"]?.ToJsonString()));
+            // What LlamaTree found of where a failure comes from: the same everywhere, each with what it came to in words, and never among the results.
+            Same("the diagnoses", EngineeringIsolation.Json(run)?.ToJsonString(), ("the page", page["diagnoses"]?.ToJsonString()), ("the lead's tool", view["diagnoses"]?.ToJsonString()), ("the record", record["diagnoses"]?.ToJsonString()));
+            foreach (var d in run.Diagnoses)
+            {
+                var line = EngineeringIsolation.Line(run, d);
+                if (!text.Contains("- " + line)) wrong.Add("the diagnoses: the record's text doesn't say: " + line);
+                if (line.Length <= 1500 && !details.Contains("- " + line)) wrong.Add("the diagnoses: the Run panel doesn't say: " + line);
+                foreach (var g in d.Tried.Where(g => g.LogRef != null))
+                {
+                    if (!logs.Contains(g.LogRef!)) wrong.Add("the diagnoses: what a diagnostic go printed isn't among the logs the page says can be read");
+                    if (run.Evidence.Any(e => e.LogRef == g.LogRef)) wrong.Add("the diagnoses: a diagnostic go is among the run's results");
+                }
+            }
+            if (run.Evidence.Any(e => e.Purpose == CheckPurpose.Diagnostic)) wrong.Add("the diagnoses: a diagnostic go is among the run's results");
             if (examples != null)
             {
                 var kept0 = page["acceptance"]!;

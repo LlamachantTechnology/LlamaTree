@@ -406,8 +406,50 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     private void StopUnwanted(EngineeringRun run)
     {
         lock (gate)
+        {
             foreach (var (attemptId, stop) in checking)
                 if (!Wanted(run, attemptId)) stop.Cancel();
+            // And each search for where a failure comes from that nothing waits for any more.
+            foreach (var (id, stop) in diagnosing)
+                if (run.Diagnoses.FirstOrDefault(d => d.Id == id) is not { State: EngineeringDiagnosis.Pending }) stop.Cancel();
+        }
+    }
+
+    private readonly Dictionary<string, CancellationTokenSource> diagnosing = [];   // a search for where a failure comes from, by its diagnosis
+
+    /// <summary>For a test to hold a diagnosis at the moment it is about to be run, and let it go when it chooses.</summary>
+    internal Func<EngineeringDiagnosis, Task>? BeforeDiagnosis { get; set; }
+
+    /// <summary>
+    /// Looks for the tasks the failed go at the checks comes from (<see cref="FailureIsolation"/>): the identical tree
+    /// once more, then combinations of the tasks' commits, each a go marked diagnostic and none of them evidence for
+    /// the run. What it finds is recorded for exactly that failed go; cut off, it comes to nothing.
+    /// </summary>
+    private async Task<EngineeringCommand?> DiagnoseAsync(EngineeringRun run, EngineeringAttempt attempt)
+    {
+        if (EngineeringIsolation.Waiting(run, attempt.AttemptId) is not { } d || run.Evidence.FirstOrDefault(e => e.EvidenceId == d.EvidenceId) is not { } failed
+            || run.Checks.FirstOrDefault(p => p.Id == failed.ProfileId && p.Version == failed.ProfileVersion) is not { } profile) return null;
+        using var stop = new CancellationTokenSource();
+        lock (gate) diagnosing[d.Id] = stop;
+        try
+        {
+            if (BeforeDiagnosis is { } hold) await hold(d).WaitAsync(stop.Token);
+            using var asked = CheckRunner.Begin(CheckPurpose.Diagnostic, CheckPurpose.Diagnostic);
+            var report = await FailureIsolation.DiagnoseAsync(checks, coordinator.Run, profile, failed, new IsolationBudget(MaxGoes: d.Budget), stop.Token);
+            return new RecordDiagnosis(attempt.AttemptId, d.EvidenceId, d.PlanRevision, EngineeringIsolation.Kept(report), asked.Goes);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            return null;   // nothing waits for it: it is simply not had
+        }
+        catch (Exception e) when (e is IOException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return null;   // it couldn't be run: not had, and the result is mended without it
+        }
+        finally
+        {
+            lock (gate) diagnosing.Remove(d.Id);
+        }
     }
 
     private readonly Verifier verifier = new(checks);
@@ -618,6 +660,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         foreach (var t in run.Tasks.Where(t => EngineeringScheduler.Claimable(run, t, now)))
             foreach (var w in run.Workers.Where(w => t.AllowedRoleIds.Contains(w.RoleId) && w.SessionId != null && run.ActiveOf(w.Id) == null))
             {
+                // Offered first to whoever wrote the tasks a failure was found to come from: nobody else is told while one of them can take it.
+                if (!EngineeringScheduler.First(run, t, w) && run.Workers.Any(o => EngineeringScheduler.First(run, t, o))) continue;
                 if (!sessions.Running(w.SessionId!))
                 {
                     _ = coordinator.SendAsync(new SessionGone(w.Id, w.SessionId!));   // nobody there to take it
@@ -748,6 +792,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 break;
             case EngineeringOperation.Verify:
                 outcome = await VerifyAsync(run, attempt);
+                break;
+            case EngineeringOperation.Diagnose:
+                outcome = await DiagnoseAsync(run, attempt);
                 break;
             case EngineeringOperation.Stop:
                 if (run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session);

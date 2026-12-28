@@ -116,6 +116,11 @@ internal sealed class EngineeringLimits
     /// answer to a request between tasks. Off unless the person asked for it: then only two reviewers are kept apart.
     /// </summary>
     public bool IndependentReview { get; set; }
+    /// <summary>
+    /// How many goes at the checks the run may make to look for the tasks a failure comes from (<see cref="FailureIsolation"/>),
+    /// all its diagnoses together. 0: it doesn't look. None of them is a go a result rests on.
+    /// </summary>
+    public int DiagnosticGoes { get; set; } = 8;
 }
 
 /// <summary>A part someone can take in the run, which the person chose: who writes, who reviews.</summary>
@@ -166,6 +171,11 @@ internal sealed class EngineeringTask
     public DateTime? ReadyAt { get; set; }
     /// <summary>For a <see cref="TaskKind.CombinedReview"/>: the go at landing whose combined commit it is a review of.</summary>
     public string? LandingId { get; set; }
+    /// <summary>
+    /// For a task that mends a failure LlamaTree isolated: the workers who wrote the tasks concerned, who are offered it
+    /// first. Anyone its roles allow takes it when none of them is there and free. Null otherwise.
+    /// </summary>
+    public List<string>? OfferFirst { get; set; }
     /// <summary>The commit that holds its accepted result, which the tasks that depend on it start from.</summary>
     public string? OutputCommit { get; set; }
     /// <summary>Why it's ready and not started, or failed, in words for the board.</summary>
@@ -682,6 +692,8 @@ internal sealed class EngineeringEvidence
 internal sealed class EngineeringOperation
 {
     public const string Launch = "launch", Capture = "capture", Integrate = "integrate", Verify = "verify", Reconcile = "reconcile", Stop = "stop";
+    /// <summary>Look for the tasks a failed go at the candidate's checks comes from. Noted for that go's attempt; what it finds is a diagnosis and never a result.</summary>
+    public const string Diagnose = "diagnose";
     public const string PendingState = "pending", Done = "done";
 
     public string OperationId { get; set; } = "";
@@ -819,6 +831,11 @@ internal sealed class EngineeringRun
     /// what would land), every one kept: which of them count is <see cref="AcceptanceRules.Judge"/>'s to say.
     /// </summary>
     public List<BehaviourEvidence> Behaviour { get; set; } = [];
+    /// <summary>
+    /// Each time a go at the candidate's checks failed: what LlamaTree found when it looked for the tasks the failure
+    /// comes from, or why it didn't look. Never evidence, and read by no label. (Format 4, like the fields above.)
+    /// </summary>
+    public List<EngineeringDiagnosis> Diagnoses { get; set; } = [];
     /// <summary>The checks tried on the starting commit while the work is under way; null until that's done.</summary>
     public EngineeringPreflight? Preflight { get; set; }
     /// <summary>

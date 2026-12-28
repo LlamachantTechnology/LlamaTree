@@ -35,6 +35,8 @@ internal static partial class EngineeringLogs
     public const string Landing = "landing", LandingProbe = "landingProbe";
     /// <summary>What the evaluator of the person's kept examples printed when they were applied to a commit.</summary>
     public const string Examples = "examples";
+    /// <summary>What the checks printed on a go made to look for the tasks a failure comes from: the same tree again, or some tasks' commits combined. Never a result.</summary>
+    public const string Diagnosis = "diagnosis";
 
     public const string Kept = "kept", Expired = "expired", Missing = "missing", CutShort = "cut";
 
@@ -114,6 +116,9 @@ internal static partial class EngineeringLogs
         }
         foreach (var b in run.Behaviour.Where(b => b.LogRef != null))
             yield return new RunLog(b.LogRef!, Examples, $"The examples you gave, version {b.Version}, applied to {(b.Role == BehaviourRole.Base ? "the commit the run started from" : b.Role == BehaviourRole.Landing ? "what would land on your branch" : "the result")} ({Short(b.Commit)})");
+        foreach (var d in run.Diagnoses)
+            foreach (var g in d.Tried.Where(g => g.LogRef != null))
+                yield return new RunLog(g.LogRef!, Diagnosis, $"{Name(d.ProfileId)} on {(g.Tasks.Count == 0 ? $"the result {Short(d.Candidate)} once more" : $"the work of {string.Join(" + ", g.Tasks)} combined ({Short(g.Commit ?? "")})")}, to look for where the failed go {d.EvidenceId} comes from: a diagnosis, not a result");
     }
 
     /// <summary>
@@ -121,7 +126,7 @@ internal static partial class EngineeringLogs
     /// on what would land, and what they printed there with a file broken on purpose. Not what they printed on the
     /// commit the run started from, which the lead isn't shown.
     /// </summary>
-    public static bool ForLead(RunLog log) => log.Kind is Result or ResultProbe or Landing or LandingProbe;
+    public static bool ForLead(RunLog log) => log.Kind is Result or ResultProbe or Landing or LandingProbe or Diagnosis;
 
     /// <summary>The log of <paramref name="run"/> kept under <paramref name="reference"/>; null when the run has no such log.</summary>
     public static RunLog? Find(EngineeringRun run, string? reference) => string.IsNullOrEmpty(reference) ? null : Of(run).FirstOrDefault(l => l.Ref == reference);
