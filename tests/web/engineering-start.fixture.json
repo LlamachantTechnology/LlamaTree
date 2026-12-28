@@ -14,6 +14,7 @@
     "checkMinutes": 7,
     "shared": "test database",
     "workersChoose": true,
+    "mode": "auto",
     "rows": [
       { "id": "r-1", "line": "npm test", "kind": "tests", "counted": "junit", "values": { "junit": "reports/a.xml", "trx": "old/*.trx" }, "min": 3 },
       { "id": "r-2", "line": "dotnet build", "kind": "", "counted": "", "values": {}, "min": 1 },
@@ -38,6 +39,7 @@
     ],
     "shared": "test database",
     "checkMinutes": 7,
-    "workersChoose": true
+    "workersChoose": true,
+    "mode": "auto"
   }
 }

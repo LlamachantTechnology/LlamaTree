@@ -399,6 +399,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         var waits = run.DecisionWaits.Count > 0 && run.DecisionWaits[^1].To == null ? run.DecisionWaits[^1] : null;
         if (status == RunStatus.NeedsDecision && waits == null) run.DecisionWaits.Add(new DecisionWait { From = now });
         else if (status != RunStatus.NeedsDecision && waits != null) waits.To = now;
+        // How many writers may work now, and why: said again whenever it has changed. It bounds who is given work and nothing else.
+        Said(run, now);
         result.Version = ++run.Version;
         if (key != null && result.Ok) run.Receipts[key] = new EngineeringReceipt { Body = body, Actor = actor, Result = result };
         return result;
@@ -655,6 +657,10 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (active >= run.Limits.MaxActive) return $"Waiting for a free session: the run may use {run.Limits.MaxActive} at once.";
         if (elsewhere?.Invoke(run.RunId) is { } shared && AtWork(run) + shared.Busy >= shared.Max)
             return $"Waiting for a free session: this profile's runs may use {shared.Max} at once between them, and the others have {shared.Busy}.";
+        // The run's mode bounds how many write at once (WriterMode): one, or in Auto as many as the plan's ready tasks
+        // and the free sessions justify. A team's bound is the limits above and nothing more, as it was before there were modes.
+        if (!TaskKind.Reads(t.Kind) && RunMode.Of(run.Limits.Mode) != RunMode.Team && Choice(run) is { } may && WriterMode.WritersBusy(run) >= may.Writers)
+            return "Waiting for a writer to be free. " + may.Reason;
         // One of those it is offered to first, when any of them is there and free; else anyone who may take it.
         var worker = workerId != null ? run.Worker(workerId)
             : run.Workers.FirstOrDefault(w => First(run, t, w)) ?? run.Workers.FirstOrDefault(w => t.AllowedRoleIds.Contains(w.RoleId) && !Busy(run, w.Id));
@@ -670,6 +676,18 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         Set(t, WorkStatus.Reserved);
         Note(run, EngineeringOperation.Launch, a);
         return null;
+    }
+
+    /// <summary>How many writers may work in <paramref name="run"/> now, and why: the one rule (<see cref="WriterMode.Choose"/>), given the run as it is and the profile's sessions as they are.</summary>
+    internal WriterChoice Choice(EngineeringRun run) => WriterMode.Of(run, elsewhere?.Invoke(run.RunId));
+
+    /// <summary>Keeps what the mode comes to now when that isn't what was last said (<see cref="EngineeringRun.ModeChoices"/>), so it is said again wherever the run is shown.</summary>
+    private void Said(EngineeringRun run, DateTime now)
+    {
+        var may = Choice(run);
+        if (run.ModeChoices.LastOrDefault() is { } said && said.Writers == may.Writers && said.Reason == may.Reason) return;
+        run.ModeChoices.Add(new ModeChoice { At = now, Writers = may.Writers, Reason = may.Reason });
+        if (run.ModeChoices.Count > EngineeringRun.MaxModeChoices) run.ModeChoices.RemoveRange(0, run.ModeChoices.Count - EngineeringRun.MaxModeChoices);
     }
 
     private EngineeringAttempt Attempt(EngineeringRun run, EngineeringTask t, string workerId, string? roleId, DateTime now)

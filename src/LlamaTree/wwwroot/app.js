@@ -6059,6 +6059,11 @@ function showStartRunDialog(s) {
   const minutes = h('input', { type: 'number', min: '1', max: '120', value: String(EC.defaults.checkMinutes), style: 'width:80px' });
   // Under each limit: what is wrong with what was typed, or that it was left empty and which number is used then.
   const limitNotes = { writers: h('div', { class: 'help', hidden: true }), atOnce: h('div', { class: 'help', hidden: true }), taskMinutes: h('div', { class: 'help', hidden: true }), checkMinutes: h('div', { class: 'help', hidden: true }) };
+  // How the writers work: three choices, a line each, Auto picked. It bounds how many write at once and nothing else.
+  const modeName = 'run-mode-' + Math.random().toString(36).slice(2, 8);
+  const modeChoices = EC.modes.map((m) => ({ id: m.id, input: h('input', { type: 'radio', name: modeName, value: m.id, checked: m.id === EC.defaultMode }), line: m }));
+  const pickedMode = () => EC.modeState(modeChoices.find((m) => m.input.checked)?.id).mode;
+  const modeNote = h('div', { class: 'help', hidden: true });
   let starting = false;         // from Start being pressed until the host refuses: nothing redrawn meanwhile turns Start back on
   const choose = h('input', { type: 'checkbox' });
   const shared = h('input', { type: 'text', spellcheck: 'false', maxlength: '300', placeholder: 'for example: test database, port 5432' });
@@ -6195,7 +6200,11 @@ function showStartRunDialog(s) {
       note.hidden = !note.textContent;
     }
     // The numbers shown are worked out from the same reading of the boxes as the message that is sent.
-    const at = EC.concurrency(writers.value, atOnce.value, lim());
+    const picked = EC.modeState(pickedMode());
+    atOnce.disabled = picked.atOnceDisabled;
+    modeNote.textContent = picked.note;
+    modeNote.hidden = !picked.note;
+    const at = EC.concurrency(writers.value, atOnce.value, lim(), picked.mode);
     fill(numbers, at.lines.map((l) => h('div', { class: 'help' }, l)), at.notes.map((n) => h('div', { class: 'help run-note' }, n)));
     const can = EC.startState({ limits: set, constraints: state_, starting });
     go.disabled = can.disabled;
@@ -6206,6 +6215,7 @@ function showStartRunDialog(s) {
     { atOnce: atOnce.validity?.badInput, taskMinutes: taskMinutes.validity?.badInput, checkMinutes: minutes.validity?.badInput });
   constraints.addEventListener('input', limits);
   writers.addEventListener('change', limits);
+  for (const m of modeChoices) m.input.addEventListener('change', limits);
   atOnce.addEventListener('input', limits);
   taskMinutes.addEventListener('input', limits);
   minutes.addEventListener('input', limits);
@@ -6232,7 +6242,7 @@ function showStartRunDialog(s) {
       // The message is built where it can be tested without a window, and read by the host's EngineeringBoard.Start.
       // Its limits are the numbers the dialog is showing (set.values), each as typed or the one default for a box left empty.
       const done = await request('engineering.start', EC.startMessage({
-        session: s.id, goal: goal.value, writer: writer.value, ...set.values,
+        session: s.id, goal: goal.value, writer: writer.value, ...set.values, mode: pickedMode(),
         reviewer: reviewer.value, reviewer2: reviewer2.value, constraints: constraints.value, rows, shared: shared.value, workersChoose: choose.checked,
         acceptance: { kind: exampleKind.value, command: exampleCommand.value, files: exampleFiles.value, examples: examples.value },
       }));
@@ -6246,8 +6256,10 @@ function showStartRunDialog(s) {
     field('Goal', goal),
     field('Who writes', h('div', { class: 'inline' }, writer, writers)),
     limitNotes.writers,
+    field('How the writers work', h('div', {}, modeChoices.map((m) => h('label', { class: 'help run-left', style: 'display:block' }, m.input, ' ', h('b', {}, m.line.name), ': ', m.line.line))), 'This bounds how many write at once, and nothing else: the checks, the reviews and what the result is called are the same in all three.'),
     field('At once in this run', h('div', { class: 'inline' }, atOnce, h('span', { class: 'help' }, 'sessions with a task at the same time')), 'A cap on this run, whatever the writer pool is: the lower of the two is how many writers work at once.'),
     limitNotes.atOnce,
+    modeNote,
     numbers,
     field('Minutes a task may take', taskMinutes),
     limitNotes.taskMinutes,
@@ -6481,6 +6493,8 @@ function showRunDialog(s) {
         r.tests ? ` · required tests, at least ${r.atLeast}${r.report ? `, known from the ${r.report === 'trx' ? 'TRX' : 'JUnit'} report at ${r.reportAt}` : r.namePattern ? ', known by the names it prints' : ', counted from what it prints'}` : ' · command'))),
       h('div', { class: 'help' }, `Takes part: ${run.roles.map((r) => `${r.title} (${r.command}${r.max > 1 ? ` ×${r.max}` : ''})`).join(', ')}.`),
       run.independentReview && h('div', { class: 'help' }, 'Reviews are kept independent: until every review of the candidate is in, nothing goes to a reviewer from the lead or from anyone who wrote.'),
+      // The mode, how many writers may work now under it, and why: said again here each time it changes.
+      run.mode && h('div', { class: 'help', title: 'The mode bounds how many write at once. The checks, the reviews and what the result is called are the same in every mode.' }, run.mode.reason),
       // The limits as they were chosen: three numbers, kept apart.
       run.concurrency && h('div', { class: 'help' }, `Writer pool: ${run.concurrency.writerPool}. At once in this run: ${run.concurrency.atOnce} sessions with a task, so ${run.concurrency.effective} ${run.concurrency.effective === 1 ? 'writer' : 'writers'} at once. This profile’s runs share ${run.concurrency.profileCapacity} sessions, ${run.concurrency.profileBusy} with work now. A task may take ${run.taskMinutes} minutes.`),
       (run.constraints ?? []).length > 0 && h('div', { class: 'help' }, 'Constraints: ', run.constraints.map((c) => h('div', {}, c))),

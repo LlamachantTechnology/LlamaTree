@@ -140,6 +140,8 @@ internal static class EngineeringRecord
             // What one task's owner asked another's and what was decided, each by the tasks' names in the run, oldest first.
             ["requests"] = EngineeringBoard.Requests(run.Decisions.Select(TaskDecisions.View)),
             ["independentReview"] = run.Limits.IndependentReview,
+            // How many writers worked at once: the mode, what it came to when this was written and why, and each time that changed.
+            ["mode"] = EngineeringBoard.Mode(run),
             ["numbers"] = EngineeringBoard.Summary(run, now),
         };
     }
@@ -258,6 +260,11 @@ internal static class EngineeringRecord
         foreach (var q in record["requests"]?.AsArray() ?? [])
             text.Append($"- \"{S(q!["from"])}\" asked \"{S(q["to"])}\" ({S(q["stateText"])}): {S(q["question"])}{(q["decision"] != null ? " Decided: " + S(q["decision"]) : "")}{(q["note"] != null ? " " + S(q["note"]) : "")}\n");
         if (record["independentReview"]?.GetValue<bool>() == true) text.Append("\nThis run kept its reviews independent: nothing went from an author or the lead to a reviewer until every review of the candidate was in.\n");
+        if (record["mode"] is { } mode)
+        {
+            text.Append($"\n## How many wrote at once\n\nMode: {S(mode["name"])}. {S(mode["reason"])} The checks, the reviews and what the result is called are the same in every mode.\n");
+            foreach (var c in (mode["changes"]?.AsArray() ?? []).SkipLast(1)) text.Append($"- Before that, from {S(c!["at"])}: {S(c["reason"])}\n");
+        }
         text.Append($"\n## In numbers\n\n```json\n{record["numbers"]?.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })}\n```\n\nWritten by LlamaTree from what it saw. It isn't signed.\n");
         return text.ToString();
     }

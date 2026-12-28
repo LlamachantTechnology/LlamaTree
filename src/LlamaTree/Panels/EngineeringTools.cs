@@ -420,6 +420,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 ["writerPool"] = EngineeringBoard.Concurrency(run).WriterPool, ["writersAtOnce"] = EngineeringBoard.Concurrency(run).Effective,
                 ["planChangesLeft"] = Math.Max(0, run.Limits.Replans - Math.Max(0, run.PlanRevision - 1)),
             };
+            // The mode the person chose, how many writers may work now under it and why: it bounds who is given work, and nothing about what the result is held to.
+            view["mode"] = EngineeringBoard.Mode(run);
             view["checks"] = new JsonArray([.. run.Checks.Select(c => (JsonNode)c.Name)]);
             view["tasks"] = new JsonArray([.. run.Tasks.Select(t =>
             {

@@ -574,6 +574,16 @@ public class EngineeringReliabilityTests
             }
             if (held != null && over && !S(view["next"])!.Contains("Give them no command to take it with for now: " + held)) wrong.Add("the lead isn't told to pass on no command while nothing is offered");
 
+            // The mode, how many writers may work now and why: what the run last said (the one rule's sentence), the same
+            // in every place, with each time it changed; and in words in the Run panel and the record's text.
+            var mode = EngineeringBoard.Mode(run);
+            Same("the mode", mode.ToJsonString(), ("the page", page["mode"]?.ToJsonString()), ("the lead's tool", view["mode"]?.ToJsonString()), ("the record", record["mode"]?.ToJsonString()));
+            Same("the mode: which, how many may write now, and why", run.ModeChoices.LastOrDefault() is { } may ? $"{RunMode.Of(run.Limits.Mode)} {may.Writers}: {may.Reason}" : null,
+                ("the page", $"{S(page["mode"]?["mode"])} {page["mode"]?["writersNow"]}: {S(page["mode"]?["reason"])}"));
+            Same("the mode: each time it changed", Lines(run.ModeChoices.Select(c => $"{c.Writers}: {c.Reason}")), ("the record", Lines(record["mode"]!["changes"]!.AsArray().Select(c => $"{c!["writers"]}: {S(c["reason"])}"))));
+            if (!details.Contains("\n- " + S(mode["reason"]))) wrong.Add("the mode: the Run panel doesn't say: " + S(mode["reason"]));
+            if (!text.Contains($"Mode: {RunMode.Name(run.Limits.Mode)}. {S(mode["reason"])}")) wrong.Add("the mode: the record's text doesn't say: " + S(mode["reason"]));
+
             Assert.True(wrong.Count == 0, $"After {step}, what the run is and what is shown of it disagree:\n- " + string.Join("\n- ", wrong));
             return shown;
         }

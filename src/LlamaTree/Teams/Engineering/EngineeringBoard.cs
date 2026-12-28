@@ -253,6 +253,22 @@ internal static partial class EngineeringBoard
     }
 
     /// <summary>
+    /// The run's mode as it is shown everywhere (the window, the lead's tool, the record): which it is, how many
+    /// writers may work now and why, in the sentence <see cref="WriterMode.Choose"/> gave, and each time that changed
+    /// before. What the run last said (<see cref="EngineeringRun.ModeChoices"/>); for a run nothing was asked of yet,
+    /// what its limits alone come to.
+    /// </summary>
+    public static JsonObject Mode(EngineeringRun run)
+    {
+        var (said, first) = (run.ModeChoices.LastOrDefault(), run.ModeChoices.Count == 0 ? WriterMode.Of(run) : null);
+        return new JsonObject
+        {
+            ["mode"] = RunMode.Of(run.Limits.Mode), ["name"] = RunMode.Name(run.Limits.Mode), ["writersNow"] = said?.Writers ?? first!.Writers, ["reason"] = said?.Reason ?? first!.Reason, ["since"] = said?.At.ToString("o"),
+            ["changes"] = new JsonArray([.. run.ModeChoices.Select(c => (JsonNode)new JsonObject { ["at"] = c.At.ToString("o"), ["writers"] = c.Writers, ["reason"] = c.Reason })]),
+        };
+    }
+
+    /// <summary>
     /// What the reviews say of what a landing offers, in words: from the reviews there were (<see cref="EngineeringLanding.Reviews"/>),
     /// never from the commit being the same as the result. Null when nothing is offered or nothing is known.
     /// </summary>
@@ -386,6 +402,8 @@ internal static partial class EngineeringBoard
             })]),
             // The limits as they were chosen, and what they come to: how many may write, how many of the run's sessions may have a task at once, and the lower of the two.
             ["concurrency"] = new JsonObject { ["writerPool"] = at.WriterPool, ["atOnce"] = at.AtOnce, ["effective"] = at.Effective },
+            // The mode the run was started in, how many writers may work now under it, and why: said again each time it changes.
+            ["mode"] = Mode(run),
             ["taskMinutes"] = run.Limits.TaskMinutes,
             ["constraints"] = new JsonArray([.. run.Constraints.Select(c => (JsonNode)c)]),
             ["sessions"] = new JsonArray([.. run.Workers.Where(w => w.SessionId != null).Select(w => (JsonNode)new JsonObject { ["session"] = w.SessionId, ["role"] = run.Role(w.RoleId)?.Title ?? w.RoleId, ["busy"] = run.ActiveOf(w.Id) != null })]),
@@ -561,7 +579,7 @@ internal static partial class EngineeringBoard
         var details = new StringBuilder((held != null ? "**This run is held**\n\n" + Clip(held, 1500) + "\n\n" : "") + "**The goal**\n\n" + Clip(run.Goal, 3000));
         details.Append("\n\n**Who takes part**\n\n" + string.Join("\n", run.Roles.Select(r => $"- {r.Title} ({r.Command}){(r.Max > 1 ? $", up to {r.Max} at once" : "")}: {(r.Reviews ? "reviews, changes no files" : "writes, in a worktree of its own")}")));
         var at = Concurrency(run);
-        details.Append($"\n\n**How many work at once**\n\n- Writer pool: {at.WriterPool}.\n- At once in this run: {at.AtOnce} session{(at.AtOnce == 1 ? "" : "s")} with a task, so {at.Effective} writer{(at.Effective == 1 ? "" : "s")} at once.\n- A task may take {run.Limits.TaskMinutes} minutes.");
+        details.Append($"\n\n**How many work at once**\n\n- Writer pool: {at.WriterPool}.\n- At once in this run: {at.AtOnce} session{(at.AtOnce == 1 ? "" : "s")} with a task, so {at.Effective} writer{(at.Effective == 1 ? "" : "s")} at once.\n- {Mode(run)["reason"]}\n- A task may take {run.Limits.TaskMinutes} minutes.");
         if (run.Constraints.Count > 0) details.Append("\n\n**Constraints**\n\n" + string.Join("\n", run.Constraints.Select(c => "- " + Clip(c, MaxConstraint + 1))));
         details.Append("\n\n**The checks LlamaTree runs**\n\n" + (run.Checks.Sum(c => c.Steps.Count) == 0 ? "None." : string.Join("\n", run.Checks.SelectMany(c => c.Steps).Select(s => $"- `{Line(s)}`: {Judged(s)}")))
             + (run.Checks.SelectMany(c => c.Resources).ToList() is { Count: > 0 } shared ? $"\n\nA go at them waits its turn for: {string.Join(", ", shared)}." : ""));
@@ -987,6 +1005,14 @@ internal static partial class EngineeringBoard
         if (steps.Count == 0) throw new ArgumentException("Give at least one check, such as the command that runs the tests: it's what LlamaTree verifies the result with.");
         if (steps.Count > MaxChecks) throw new ArgumentException($"A run can have up to {MaxChecks} checks.");
         var limits = new EngineeringLimits { MaxActive = Number(msg, "atOnce", "At once in this run", 2, 1, MaxAtOnce), TaskMinutes = Number(msg, "taskMinutes", "Minutes a task may take", 45, MinTaskMinutes, MaxTaskMinutes) };
+        // How many writers work at once: "auto", "one" or "team". A message that doesn't say (a test's, or a window from
+        // before there were modes) starts a team, which is what every run was; the dialog sends "auto" unless another is picked.
+        limits.Mode = Text(msg, "mode") switch
+        {
+            "" => RunMode.Team,
+            var chosen when chosen is RunMode.Auto or RunMode.One or RunMode.Team => chosen,
+            var other => throw new ArgumentException($"A run's mode is auto, one or team, and this says {Clip(other, 40)}."),
+        };
         // Off unless asked for: nothing from an author or the lead to a reviewer until the reviews are in.
         // How many goes LlamaTree may make to look for the tasks a failure comes from; 0 turns that off.
         limits.DiagnosticGoes = Number(msg, "diagnosticGoes", "Goes to look for where a failure comes from", 8, 0, 64);

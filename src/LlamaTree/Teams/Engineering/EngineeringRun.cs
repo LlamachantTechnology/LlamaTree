@@ -121,6 +121,11 @@ internal sealed class EngineeringLimits
     /// all its diagnoses together. 0: it doesn't look. None of them is a go a result rests on.
     /// </summary>
     public int DiagnosticGoes { get; set; } = 8;
+    /// <summary>
+    /// How many writers work at once (<see cref="RunMode"/>): "auto", "one" or "team". A run kept before there were
+    /// modes says nothing here and is a team, with the limits it has. (Format 4.)
+    /// </summary>
+    public string Mode { get; set; } = RunMode.Team;
 }
 
 /// <summary>A part someone can take in the run, which the person chose: who writes, who reviews.</summary>
@@ -836,6 +841,13 @@ internal sealed class EngineeringRun
     /// comes from, or why it didn't look. Never evidence, and read by no label. (Format 4, like the fields above.)
     /// </summary>
     public List<EngineeringDiagnosis> Diagnoses { get; set; } = [];
+    /// <summary>
+    /// How many writers may work at once under the run's mode and why (<see cref="WriterMode"/>), each time that
+    /// changed, oldest first (the last <see cref="MaxModeChoices"/>): the last is what holds now. Said wherever the run
+    /// is shown, and read by nothing that judges the result. Empty in a run nothing was asked of yet. (Format 4.)
+    /// </summary>
+    public List<ModeChoice> ModeChoices { get; set; } = [];
+    public const int MaxModeChoices = 30;
     /// <summary>The checks tried on the starting commit while the work is under way; null until that's done.</summary>
     public EngineeringPreflight? Preflight { get; set; }
     /// <summary>

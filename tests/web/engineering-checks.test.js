@@ -316,3 +316,31 @@ test('a redraw goes round the box being typed in: it is never taken out of the p
   assert.deepEqual(parent.childNodes.map((n) => n.name), ['help', 'kind', 'typing']);
   assert.equal(checks.fillAround(parent, [kind], new Node_('elsewhere'), kind), false);
 });
+
+test('the dialog offers Auto, One writer and Team, a line each, with Auto picked, and sends the one that is', () => {
+  assert.deepEqual(checks.modes.map((m) => [m.id, m.name]), [['auto', 'Auto'], ['one', 'One writer'], ['team', 'Team']]);
+  for (const m of checks.modes) assert.ok(m.line.length > 10 && !m.line.includes('\n'), m.id);
+  assert.equal(checks.defaultMode, 'auto');
+  // Nothing picked, or something that isn't a mode, is the default; the at-once number is off for one writer alone.
+  assert.deepEqual([undefined, '', 'fast', 'auto'].map((m) => checks.modeState(m).mode), ['auto', 'auto', 'auto', 'auto']);
+  assert.deepEqual(['auto', 'one', 'team'].map((m) => checks.modeState(m).atOnceDisabled), [false, true, false]);
+  assert.match(checks.modeState('one').note, /isn’t used for writers/);
+  assert.match(checks.modeState('auto').note, /The most writers Auto will have at work at once/);
+  assert.equal(checks.modeState('team').note, '');
+  // Sent as picked; a form that holds none (a window from before there were modes) sends none, and the host starts a team.
+  assert.equal(fixture.form.mode, 'auto');
+  for (const mode of ['auto', 'one', 'team']) assert.equal(checks.startMessage({ ...fixture.form, mode }).mode, mode);
+  const { mode: _, ...before } = fixture.form;
+  assert.equal('mode' in checks.startMessage(before), false);
+  // One writer keeps the at-once number it had: it is sent as it stands, and bounds nothing for writers.
+  assert.equal(checks.startMessage({ ...fixture.form, mode: 'one' }).atOnce, fixture.form.atOnce);
+  // The numbers shown say what the mode comes to: one writer whatever the two numbers, and for Auto its upper bound.
+  const one = checks.concurrency('3', '3', hostLimits, 'one');
+  assert.equal(one.effective, 1);
+  assert.ok(one.notes.some((n) => /One writer: one writes at a time/.test(n)));
+  const auto = checks.concurrency('3', '2', hostLimits, 'auto');
+  assert.equal(auto.effective, 2);
+  assert.ok(auto.notes.some((n) => /Auto: one writer to begin with, and up to 2/.test(n)));
+  // Without a mode (as before), and as a team, nothing is added to what was shown.
+  assert.deepEqual(checks.concurrency('3', '2', hostLimits, 'team'), checks.concurrency('3', '2', hostLimits));
+});
