@@ -634,6 +634,103 @@ public class EngineeringCombinedReviewTests
         }
     }
 
+    // ---------------------------------------------------------------- the branch and its commit are read as one, within a time (closing review)
+
+    /// <summary>
+    /// The folder is on another branch at T, and main has moved on to U. Between Git's commands the person switches
+    /// to main. A look never gives "main at T", which was true at no moment: it gives a branch with that branch's own
+    /// commit, here main at U once the switch is seen and the branch read again.
+    /// </summary>
+    [Fact]
+    public async Task A_look_at_the_branch_never_pairs_one_branchs_name_with_another_branchs_commit_when_the_folder_is_switched_between_gits_commands()
+    {
+        using var repo = new TempRepo();
+        var main = repo.Git("symbolic-ref", "--short", "HEAD").Trim();
+        repo.Write("a.txt", "1\n");
+        repo.Git("add", "-A");
+        repo.Git("commit", "-q", "-m", "T");
+        var t = repo.Git("rev-parse", "HEAD").Trim();
+        repo.Write("a.txt", "2\n");
+        repo.Git("commit", "-q", "-am", "U");
+        var u = repo.Git("rev-parse", "HEAD").Trim();
+        repo.Git("branch", "other", t);
+        repo.Git("checkout", "-q", "other");
+
+        var switched = 0;
+        var where = await EngineeringLandings.LookAsync(repo.Root, default, () =>
+        {
+            if (Interlocked.Increment(ref switched) == 1) repo.Git("checkout", "-q", main);
+            return Task.CompletedTask;
+        });
+        Assert.NotEqual((t, main), (where.Tip, where.Branch));   // main was never at T while it was looked at
+        Assert.Equal((u, main), (where.Tip, where.Branch));
+        Assert.Equal(2, switched);   // read again after the switch was seen, and it held still that time
+
+        // A folder that is switched every time it is read can't be read: said, with nothing given.
+        var flip = 0;
+        var ex = await Assert.ThrowsAsync<IOException>(() => EngineeringLandings.LookAsync(repo.Root, default, () =>
+        {
+            repo.Git("checkout", "-q", Interlocked.Increment(ref flip) % 2 == 1 ? "other" : main);
+            return Task.CompletedTask;
+        }));
+        Assert.Contains("changed while it was being read", ex.Message);
+        Assert.Equal(EngineeringLandings.Reads, flip);
+        // A folder that is no repository: Git says so, which is not "no branch and no commit yet"; where only the two are asked for, neither is given.
+        using var plain = new TempFolder();
+        await Assert.ThrowsAsync<IOException>(() => EngineeringLandings.LookAsync(plain.Path));
+        Assert.Equal((null, null), await EngineeringLandings.WhereAsync(plain.Path));
+
+        // Left alone: the branch and its commit, and with no branch checked out the commit alone.
+        repo.Git("checkout", "-q", "other");
+        Assert.Equal((t, "other"), await EngineeringLandings.LookAsync(repo.Root));
+        repo.Git("checkout", "-q", "--detach", u);
+        Assert.Equal((u, null), await EngineeringLandings.LookAsync(repo.Root));
+
+        // Git given no time to answer: not read, and said so.
+        var late = await Assert.ThrowsAsync<TimeoutException>(() => EngineeringLandings.LookAsync(repo.Root, default, null, TimeSpan.Zero));
+        Assert.Contains("without finishing", late.Message);
+        Assert.Equal((null, null), await EngineeringLandings.WhereAsync(repo.Root, default, TimeSpan.Zero));
+    }
+
+    /// <summary>
+    /// A read of the branch that never comes back (a Git that hangs). The look gives up after its time: nothing is
+    /// offered, with why, and the next look, the status and the record aren't left waiting behind it.
+    /// </summary>
+    [Fact]
+    public async Task A_look_whose_read_of_the_branch_hangs_gives_up_after_its_time_offers_nothing_and_lets_the_next_look_through()
+    {
+        var (b, landed, _, _, _) = await UnderReviewAsync();
+        await using var __ = b;
+        Assert.Equal(landed.Id, b.Runs.Sight(b.RunId).Current);
+        var never = new TaskCompletionSource<(string? Tip, string? Branch)>();
+        var stopped = new TaskCompletionSource();
+        b.Runs.Where = (_, ct) =>
+        {
+            ct.Register(() => stopped.TrySetResult());   // what was started for the read is told to stop
+            return never.Task;
+        };
+        b.Runs.LookWithin = TimeSpan.FromMilliseconds(300);
+        var hung = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        try { Assert.Same(hung, await Task.WhenAny(hung, Task.Delay(TimeSpan.FromSeconds(30)))); }
+        finally { if (!hung.IsCompleted) never.TrySetResult((null, null)); }   // a look that would wait for ever isn't left behind by a failing test
+        await hung;
+        await stopped.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        var sight = b.Runs.Sight(b.RunId);
+        Assert.Null(sight.Current);
+        Assert.Contains("couldn't read your branch just now", sight.Unseen);
+        Assert.Contains("didn't answer within", sight.Unseen);
+        Assert.Null(EngineeringBoard.Offer(b.Run, sight)!.Commit);
+        Assert.Null(b.Runs.PageOf(b.Run)["take"]?["command"]);
+
+        // The turn was given back: a look that can read finds the branch where it was checked, and offers it again.
+        b.Runs.Where = EngineeringLandings.WhereAsync;
+        b.Runs.LookWithin = TimeSpan.FromSeconds(60);
+        var next = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        Assert.Same(next, await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(60))));
+        await next;
+        Assert.Equal(landed.Id, b.Runs.Sight(b.RunId).Current);
+    }
+
     [Fact]
     public async Task While_one_look_at_the_branch_is_reading_it_another_waits_and_reads_it_as_it_is_after_that()
     {

@@ -174,11 +174,53 @@ internal static class EngineeringLandings
                 : "the reviews were of the result alone, before the two were combined, and nobody has reviewed them together."));
 
     /// <summary>Where the person's branch is now: the commit <paramref name="folder"/> is at and the branch checked out there. Null for what can't be read (no commit yet, no branch checked out).</summary>
-    public static async Task<(string? Tip, string? Branch)> WhereAsync(string folder, CancellationToken ct = default)
+    /// <remarks>What <see cref="LookAsync"/> reads, with anything it couldn't read (Git failed, didn't answer in time, or the folder was switched each time it was read) given as nothing read: neither a commit nor a branch.</remarks>
+    public static Task<(string? Tip, string? Branch)> WhereAsync(string folder, CancellationToken ct = default) => WhereAsync(folder, ct, GitWithin);
+
+    public static async Task<(string? Tip, string? Branch)> WhereAsync(string folder, CancellationToken ct, TimeSpan within)
     {
-        var head = await GitService.RunAsync(folder, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], ct: ct);
-        var on = await GitService.RunAsync(folder, ["symbolic-ref", "-q", "--short", "HEAD"], ct: ct);
-        return (head.Ok && head.Text.Trim() is { Length: >= 40 } at ? at : null, on.Ok && on.Text.Trim().Length > 0 ? on.Text.Trim() : null);
+        try { return await LookAsync(folder, ct, null, within); }
+        catch (Exception ex) when (ex is IOException or TimeoutException) { return (null, null); }
+    }
+
+    /// <summary>How many times a folder's branch is read before it is given up as one that won't hold still.</summary>
+    internal const int Reads = 3;
+    /// <summary>How long each of Git's commands of a look has to answer.</summary>
+    internal static readonly TimeSpan GitWithin = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// The branch checked out in <paramref name="folder"/> and the commit that branch is at, read so that the two are
+    /// of one moment. Git gives them in separate commands, and the person can switch branches between two of them: so
+    /// the branch's name is read, then that branch's own commit by its full name (never through HEAD, which may be
+    /// somewhere else by then), then the name again. Where the name changed meanwhile it is all read again, a few
+    /// times (<see cref="Reads"/>). With no branch checked out, the commit the folder is at and no branch.
+    /// </summary>
+    /// <param name="between">For a test: called after the commit is read and before the name is read again.</param>
+    /// <param name="within">How long each of Git's commands has (<see cref="GitWithin"/> when null).</param>
+    /// <exception cref="TimeoutException">A command of Git's didn't answer in that time; it was stopped.</exception>
+    /// <exception cref="IOException">Git couldn't say (not a repository, say), or the folder was switched to another branch each time it was read.</exception>
+    public static async Task<(string? Tip, string? Branch)> LookAsync(string folder, CancellationToken ct = default, Func<Task>? between = null, TimeSpan? within = null)
+    {
+        var limit = within ?? GitWithin;
+        // "-q" makes both commands answer "no" (no branch checked out; no commit yet) with exit code 1 and nothing said. Anything else is Git failing.
+        async Task<string?> Git(params string[] arguments)
+        {
+            var result = await GitService.RunAsync(folder, arguments, ct: ct, timeout: limit);
+            if (result.Ok) return result.Text.Trim() is { Length: > 0 } text ? text : null;
+            if (result.TimedOut) throw new TimeoutException(result.Error);
+            if (result.ExitCode == 1 && result.Error.Length == 0) return null;
+            throw new IOException(result.Error.Length > 0 ? result.Error : $"git {arguments[0]} ended with {result.ExitCode}");
+        }
+        for (var read = 0; read < Reads; read++)
+        {
+            var name = await Git("symbolic-ref", "-q", "HEAD");
+            var tip = await Git("rev-parse", "--verify", "-q", (name ?? "HEAD") + "^{commit}");
+            if (between != null) await between();
+            if (await Git("symbolic-ref", "-q", "HEAD") != name) continue;
+            const string Heads = "refs/heads/";
+            return (tip is { Length: >= 40 } ? tip : null, name == null ? null : name.StartsWith(Heads, StringComparison.Ordinal) ? name[Heads.Length..] : name);
+        }
+        throw new IOException($"the branch checked out there changed while it was being read, each of {Reads} times");
     }
 
     /// <summary>

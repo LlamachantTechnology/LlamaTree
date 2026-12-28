@@ -13,6 +13,9 @@ internal sealed record GitResult(int ExitCode, byte[] Output, string Error)
     /// <summary>Output went past the requested limit, so reading stopped and git was ended; <see cref="Output"/> is incomplete.</summary>
     public bool Truncated { get; init; }
 
+    /// <summary>Git ran longer than the time it was given and was ended; <see cref="Error"/> says so.</summary>
+    public bool TimedOut { get; init; }
+
     /// <summary>Not run: the repository's own settings can run programs and the person hasn't trusted it (see <see cref="RepoTrust"/>).</summary>
     public bool NeedsTrust { get; init; }
 }
@@ -271,7 +274,7 @@ internal static class GitService
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                return new GitResult(1, [], $"git {args.FirstOrDefault(a => !a.StartsWith('-') && !a.Contains('='))} was stopped after {limit.TotalSeconds:0} s without finishing.");
+                return new GitResult(1, [], $"git {args.FirstOrDefault(a => !a.StartsWith('-') && !a.Contains('='))} was stopped after {limit.TotalSeconds:0} s without finishing.") { TimedOut = true };
             }
         }
         var psi = CreateStartInfo(dir, args, stdin != null, environment);

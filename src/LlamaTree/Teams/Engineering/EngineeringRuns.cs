@@ -202,7 +202,15 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// </summary>
     /// <param name="own">Whether this is the go itself looking, at its end; any other look gives way to a go that is under way.</param>
     /// <summary>Reads where a folder's branch is, in place of <see cref="EngineeringLandings.WhereAsync"/>: for a test whose folder can't be read.</summary>
-    internal Func<string, CancellationToken, Task<(string? Tip, string? Branch)>> Where { get; set; } = EngineeringLandings.WhereAsync;
+    internal Func<string, CancellationToken, Task<(string? Tip, string? Branch)>> Where { get; set; } = (folder, ct) => EngineeringLandings.LookAsync(folder, ct);
+
+    /// <summary>
+    /// How long one look at a branch may take in all. Looks at a run's branch are made one at a time, and the run's
+    /// status, its record and a request for a review each wait for theirs: a read that never came back (a Git that
+    /// hangs on a lock, or on a drive that went away) would hold them all. Past this the look is one that couldn't
+    /// read the branch: what it started is told to stop, nothing is offered, and the next look has its turn.
+    /// </summary>
+    internal TimeSpan LookWithin { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>
     /// The looks at one run's branch. Two can be asked for at once (the window asks, the lead's tool asks, a review
@@ -242,7 +250,15 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             {
                 // A folder that isn't there any more has no branch to read: said, not left to Git to say or not.
                 if (!Directory.Exists(folder)) throw new DirectoryNotFoundException($"The folder {folder} isn't there.");
-                where = await Where(folder, default);
+                using var limit = new CancellationTokenSource();
+                var reading = Where(folder, limit.Token);
+                try { where = await reading.WaitAsync(LookWithin); }
+                catch (TimeoutException) when (!reading.IsCompleted)
+                {
+                    limit.Cancel();   // Git, if it is still there, is ended
+                    _ = reading.ContinueWith(late => late.Exception, TaskScheduler.Default);   // whatever it comes to later is nobody's
+                    throw new TimeoutException($"Git didn't answer within {LookWithin.TotalSeconds:0} s");
+                }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException) { (where, trouble) = ((null, null), ex.Message); }
             await SawAsync(runId, latest, own, order, number, where, trouble, review);
