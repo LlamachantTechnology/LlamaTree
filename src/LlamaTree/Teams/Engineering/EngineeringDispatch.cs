@@ -257,7 +257,29 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         coordinator.Committed += changed => { Task.Run(PumpAsync); };
         // A worker's call to hand in comes through here, so its folder is read inside that call (HandInAsync).
         coordinator.HandIn = HandInAsync;
+        coordinator.Sample = SampleAsync;
         _ = Task.Run(PumpAsync);
+    }
+
+    private int sampling;
+
+    /// <summary>
+    /// Reads what the sessions have used once more because the clock asked (a run with a token budget, see
+    /// <see cref="EngineeringRuns.TickAsync"/>): a writer quietly at work hands nothing in and ends nothing, and what
+    /// it uses is seen only by reading. One reading at a time: where one takes longer than the clock's step, the next
+    /// step's is left out, not begun beside it. Counted as under way meanwhile, as any reading is.
+    /// </summary>
+    internal async Task SampleAsync()
+    {
+        if (Interlocked.CompareExchange(ref sampling, 1, 0) != 0) return;
+        lock (gate) running++;
+        try { await TallyAsync(); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { /* numbers, not the run's result: read again at the next look */ }
+        finally
+        {
+            lock (gate) running--;
+            Volatile.Write(ref sampling, 0);
+        }
     }
 
     /// <summary>Carries out everything pending that isn't already being carried out, and returns once those are done (others may have been noted meanwhile).</summary>

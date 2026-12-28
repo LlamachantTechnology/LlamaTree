@@ -48,6 +48,14 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
     /// </summary>
     public Func<SubmitResult, Task<EngineeringResult>>? HandIn { get; set; }
 
+    /// <summary>
+    /// Has what the run's sessions have used read again, where something carries out the run's work
+    /// (<see cref="EngineeringDispatch.SampleAsync"/>): asked by the clock for a run with a token budget, whose writer
+    /// may be at work and saying nothing. It reads outside the run's turn, and what is new comes back as a command.
+    /// Null where nothing does: the budget is then held against what was last recorded.
+    /// </summary>
+    public Func<Task>? Sample { get; set; }
+
     /// <summary>The run as last committed. It's replaced, never changed: whoever holds it may read it freely.</summary>
     public EngineeringRun Run => Volatile.Read(ref current);
 

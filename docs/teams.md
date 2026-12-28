@@ -186,7 +186,7 @@ Auto chooses from the plan's shape and the sessions that are free, not from meas
 
 **A budget.** Optional, and either box can be left empty: **tokens**, 1,000 to 100,000,000,000, and **minutes**, 1 to 10,080 (a week).
 
-- **Tokens** are counted from each agent's own record of its conversation (see *the run in numbers*, below), which LlamaTree reads when the run starts, after each hand-in is frozen, and when the run ends. So a token budget is held against what was last read, not against what a session has used since. A session whose agent keeps no such record is outside the count, which is said beside the budget, and is never counted as nothing; a run none of whose sessions is counted can't reach a token budget.
+- **Tokens** are counted from each agent's own record of its conversation (see *the run in numbers*, below), which LlamaTree reads when the run starts, after each hand-in is frozen, when the run ends, and, for a run with a token budget, about once a minute while it has work under way, so a writer that works on quietly is seen too. A token budget is held against what was last read, not against what a session has used since: a session can go past it by what it uses between two readings, and the budget says so wherever it is shown. A session whose agent keeps no such record is outside the count, which is said beside the budget, and is never counted as nothing; a run none of whose sessions is counted can't reach a token budget.
 - **Minutes** are by the clock from when the run began. The time the run waits for you (a question, a decision, a pause) counts as much as the time it works.
 
 When a budget is reached, the run's dialog says **Budget reached**, with which budget it was and what was counted. That is not a failure and not a pass:
@@ -197,7 +197,7 @@ When a budget is reached, the run's dialog says **Budget reached**, with which b
 
 It is then yours: type the budget as it is to be from now into the two boxes beside it (empty for none) and press **Raise the budget and carry on**, accept what there is, or **Stop run**. The new numbers must leave the run within its budget: more tokens than are counted, more minutes than have gone by since the run began. Raising is taken only for the stop you were shown, and only once what was in hand has been stopped and kept, which takes a moment. What was stopped is then ready to be given out again, and what was kept of it stays kept.
 
-A run whose last result comes in as its budget is reached is not stopped: it has its result, the dialog says **Budget reached, result stands**, and nothing of it is thrown away. Raising the budget is then only for more work, such as a review of what would land.
+A run whose last result comes in as its budget is reached is not stopped: it has its result, the dialog says **Budget reached, result stands**, and nothing of it is thrown away. Raising the budget is then only for more work, such as a review of what would land. The same holds for a run that ended within its budget and has passed it since (its minutes went by afterwards): a review of what would land asked for then is refused, the budget is noted as reached at that moment, and it is given out once you raise it.
 
 **Examples of your own.** At the foot of the start dialog you can give examples that the result is held to besides its own tests. Leave the boxes empty for a run without them.
 

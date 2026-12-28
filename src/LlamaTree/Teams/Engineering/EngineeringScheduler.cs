@@ -379,7 +379,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Cancel c => NotUnderWay(run, c.RunId, "stopped", stopping: true) ?? Cancelled(run),
             Restarted => Reopened(run, now),
             OfferLanding c => Offered(run, c, now),
-            RequestLandingReview c => AskedLandingReview(run, c),
+            RequestLandingReview c => AskedLandingReview(run, c, now),
             LandingMoved c => Moved(run, c),
             LandingSeen c => Seen(run, c),
             RecordDiagnosis c => Diagnosed(run, c, now),
@@ -1549,9 +1549,21 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// from that commit exactly, in a session of its own that can't change files. It waits for a free reviewer under
     /// the same limits as any task. Refused with why when it can't be asked (<see cref="EngineeringCombined.WhyNot"/>).
     /// </summary>
-    private EngineeringResult AskedLandingReview(EngineeringRun run, RequestLandingReview c)
+    private EngineeringResult AskedLandingReview(EngineeringRun run, RequestLandingReview c, DateTime now)
     {
-        if (EngineeringCombined.WhyNot(run, c.LandingId) is var (code, why)) return No(code, why);
+        if (EngineeringCombined.WhyNot(run, c.LandingId, now) is var (code, why))
+        {
+            // At its budget and never noted as stopped (the run was over before anything looked at the clock): noted
+            // now, with nothing in hand, so that the person has a stop to raise. The refusal is kept with it.
+            if (code == BudgetReached && RunBudget.Stopped(run) == null && run.Phase == RunPhase.Active && RunBudget.Reached(run, now) is { } reached)
+            {
+                run.BudgetStops.Add(new BudgetStop { Id = newId(), At = now, Kind = reached.Kind, Why = reached.Why });
+                var refused = No(code, why);
+                refused.Changed = true;
+                return refused;
+            }
+            return No(code, why);
+        }
         var landing = run.Landings[^1];
         var task = new EngineeringTask
         {

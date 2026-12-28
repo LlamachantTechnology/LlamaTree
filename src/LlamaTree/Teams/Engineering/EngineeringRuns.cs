@@ -445,15 +445,27 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// <summary>
     /// Tells each run under way whose worker is past its time that it is (see <see cref="Tick"/>), and each that has
     /// reached its budget by the clock or by what is counted with nothing else happening in it: a writer that is
-    /// quietly at work sends no command, and the budget is the run's, not a command's. A run with neither is left
-    /// alone: nothing is saved for it.
+    /// quietly at work sends no command, and the budget is the run's, not a command's. For a run with a token budget
+    /// what its sessions used is read again first (at most once in <see cref="SampleEvery"/>). A run with none of
+    /// these is left alone: nothing is saved for it.
     /// </summary>
     public async Task TickAsync(DateTime? now = null)
     {
         var at = now ?? time.GetUtcNow().UtcDateTime;
+        var readings = new List<Task>();
         foreach (var c in runs.Values.ToList())
         {
             var run = c.Run;
+            // A token budget is held against what was last read of what the sessions used, and a writer quietly at
+            // work has nothing read by handing in or ending: read again here, at most once in SampleEvery, off this
+            // loop and outside the run's turn. What is new comes back as a command, and the budget is asked after it.
+            if (run.Limits.TokenBudget != null && run.Phase == RunPhase.Active && run.Tasks.Count > 0 && HeldOf(run.RunId) == null && RunBudget.Stopped(run) == null
+                && !RunStatus.Over(EngineeringScheduler.Status(run)) && c.Sample is { } sample
+                && (!sampled.TryGetValue(run.RunId, out var last) || at - last >= SampleEvery || at < last))
+            {
+                sampled[run.RunId] = at;
+                readings.Add(Task.Run(sample));
+            }
             // A run held because it couldn't be saved is tried again by the clock too: a file another program had open is free again soon.
             if (HeldOf(run.RunId) != null)
             {
@@ -470,7 +482,15 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             try { await c.SendAsync(new Tick()); }
             catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { /* the app is closing */ }
         }
+        // The readings begun above, to their end: each has told its run what was new by then, and a run that is at its budget with it has noted so.
+        try { await Task.WhenAll(readings); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { /* numbers: read again at the next look */ }
     }
+
+    /// <summary>How often, at most, the clock has what the sessions of a run with a token budget used read again (<see cref="RunBudget.TokensRead"/> says so to the person).</summary>
+    public static readonly TimeSpan SampleEvery = TimeSpan.FromMinutes(1);
+
+    private readonly ConcurrentDictionary<string, DateTime> sampled = new(StringComparer.Ordinal);
 
     /// <summary>
     /// A worker's session can't be started until LlamaTree's window is open (<paramref name="held"/>), or now has been:

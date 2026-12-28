@@ -27,7 +27,8 @@ internal static class EngineeringCombined
     /// Whether a review of the latest go at landing can be asked for now: null when it can, else why not in words.
     /// Said in the same words to the person and to the lead, and what the window's button and the lead's tool go by.
     /// </summary>
-    public static (string Code, string Why)? WhyNot(EngineeringRun run, string? landingId = null)
+    /// <param name="now">The moment it is asked at, where whoever asks has one: the run's budget is then held against it as it is now, noted as reached or not. Null: only a stop that was noted counts.</param>
+    public static (string Code, string Why)? WhyNot(EngineeringRun run, string? landingId = null, DateTime? now = null)
     {
         if (run.Phase == RunPhase.Cancelled) return ("cancelled", "This run was stopped.");
         if (EngineeringScheduler.Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException)) return ("no_result", "This run has no result to take yet, so there is nothing combined with your branch to review.");
@@ -38,7 +39,9 @@ internal static class EngineeringCombined
         if (!Combination(latest)) return (EngineeringScheduler.NothingCombined, "The last check against your branch left nothing combined that passed the run's checks, so there is nothing to review.");
         if (latest.Result != run.CandidateTask()?.OutputCommit) return (EngineeringScheduler.StaleLanding, "The run's result has changed since that check against your branch. Check it against your branch again.");
         if (latest.MovedTo != null) return (EngineeringScheduler.StaleLanding, $"Your branch has moved again since the result was checked against it, so what was combined won't land. Check it against your branch again, then ask.");
-        if (RunBudget.Stopped(run) != null) return (EngineeringScheduler.BudgetReached, "This run reached its budget, and a review of what would land is new work: none is given out until you raise the budget. The result can be taken as it is meanwhile.");
+        // At its budget as things are now, whether or not that was ever noted: a run whose last review came in before
+        // anything looked at the clock has no stop, and is at its budget all the same once the time has gone by.
+        if (RunBudget.Stopped(run) != null || (now is { } at && RunBudget.Reached(run, at) != null)) return (EngineeringScheduler.BudgetReached, "This run reached its budget, and a review of what would land is new work: none is given out until you raise the budget. The result can be taken as it is meanwhile.");
         if (!run.Roles.Any(r => r.Reviews)) return (EngineeringScheduler.NoReviewer, "This run has nobody who reviews, so there is no one to review the combined result. It can be taken as it is, checked and not reviewed; a run started with a reviewer can have it reviewed.");
         if (Open(run, latest) != null) return (EngineeringScheduler.AlreadyAsked, "A review of this combined result has been asked for already, and isn't in yet.");
         if (latest.Combined == Unconfirmed) return (EngineeringScheduler.AlreadyAsked, "A review of this combined result is in already. It isn't counted until LlamaTree has read your branch and found it where the review was given for: look at the run again.");

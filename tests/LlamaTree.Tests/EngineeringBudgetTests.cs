@@ -345,6 +345,46 @@ public class EngineeringBudgetTests
     }
 
     [Fact]
+    public void A_run_that_ended_before_anything_looked_at_the_clock_gives_no_review_of_what_would_land_out_once_its_budget_is_reached_though_no_stop_was_noted()
+    {
+        // The other order from the test above: the run's last review is in before its budget is reached, so no stop is
+        // noted for it (it has its result, and nothing left to give out). Then the time runs out.
+        var (s, run, review) = AtReview(minutes: 30);
+        var r = run.Attempt(review.CurrentAttemptId)!;
+        Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0.AddMinutes(29)));
+        Ok(s.Apply(run, new Capture(r.AttemptId, null), T0.AddMinutes(29)));
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(run));
+        Assert.Empty(run.BudgetStops);
+        run.Landings.Add(new EngineeringLanding { Id = "l1", State = EngineeringLanding.Done, Outcome = LandingOutcome.Passed, Tip = "tip", Branch = "main", Commit = "combined", Tree = "tree", Result = "commit-a" });
+
+        // The control: within the budget such a review can be asked for, and is. (Of a copy: the run itself goes on untouched.)
+        var within = run.Copy();
+        Assert.Null(EngineeringCombined.WhyNot(within, now: T0.AddMinutes(29)));
+        Ok(s.Apply(within, new RequestLandingReview("l1"), T0.AddMinutes(29)));
+        Assert.Single(within.Tasks, t => t.Kind == TaskKind.CombinedReview);
+
+        // Past it, the review is new work and isn't given out: the budget is asked as it is now, not only whether a stop was noted.
+        Assert.Equal(EngineeringScheduler.BudgetReached, EngineeringCombined.WhyNot(run, now: T0.AddMinutes(45))?.Code);
+        var refused = s.Apply(run, new RequestLandingReview("l1"), T0.AddMinutes(45));
+        Assert.Equal((false, EngineeringScheduler.BudgetReached), (refused.Ok, refused.Code));
+        Assert.DoesNotContain(run.Tasks, t => t.Kind == TaskKind.CombinedReview);
+        // The refusal notes the stop, so that there is something for the person to raise: the run's result stands as it was.
+        var stop = RunBudget.Stopped(run)!;
+        Assert.Equal((RunBudget.Minutes, 0, T0.AddMinutes(45)), (stop.Kind, stop.Recoverable.Count, stop.At));
+        Assert.True(refused.Changed);
+        Assert.Equal((RunStatus.Verified, "commit-a"), (EngineeringScheduler.Status(run), EngineeringBoard.Result(run)?.Commit));
+        Assert.Contains("Budget reached", RunBudget.Text(run));
+        Assert.Contains("the run's result stands as it is", RunBudget.Text(run));
+        // Asked again, the same refusal, and no second stop.
+        Assert.Equal(EngineeringScheduler.BudgetReached, s.Apply(run, new RequestLandingReview("l1"), T0.AddMinutes(46)).Code);
+        Assert.Single(run.BudgetStops);
+        // Raised by the person for that stop, it is given out.
+        Ok(s.Apply(run, new RaiseBudget(null, 600, new BudgetBinding("run", stop.Id)), T0.AddMinutes(50)));
+        Ok(s.Apply(run, new RequestLandingReview("l1"), T0.AddMinutes(51)));
+        Assert.Single(run.Tasks, t => t.Kind == TaskKind.CombinedReview);
+    }
+
+    [Fact]
     public void No_search_for_where_a_failure_comes_from_is_begun_while_the_run_is_at_its_budget()
     {
         static EngineeringRun Run(int? minutes)
@@ -581,6 +621,55 @@ public class EngineeringBudgetTests
         var stopped = await b.AgreeAsync("at its time budget, with nobody having said anything", RunStatus.NeedsDecision);
         Assert.All(stopped.All, t => Assert.Contains("time budget is 30 minutes by the clock from when it began, and 31 have gone by.", t));   // (an apostrophe is escaped in the JSON of three of them)
         Assert.All(stopped.All, t => Assert.Contains("the time the run waits for you (a question, a decision, a pause) counts as much as the time it works", t));
+    }
+
+    [Fact]
+    public async Task A_token_budget_stops_a_run_whose_writer_is_quietly_at_work_once_the_clock_has_what_its_session_used_read_again()
+    {
+        var clock = new Clock(new DateTime(2026, 12, 28, 9, 0, 0, DateTimeKind.Utc));
+        await using var b = await Bench.StartAsync(new EngineeringStart("Change the library, and flag what was changed.",
+            [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 3 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
+            [EngineeringReliabilityTests.Checks()], new EngineeringLimits { FixRounds = 0, MaxActive = 3, Mode = RunMode.Team, TokenBudget = 10_000, TaskMinutes = 600, LaunchMinutes = 600 }), Project, clock: clock);
+        await PlanAsync(b, Piece("a", "lib.py", "a.flag"));
+        var first = b.Attempt("a");
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.flag"), "half done\n");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+
+        // The ledger, played: what the writer's agent has written down of what its conversation used, and how often that was read.
+        var (used, reads) = (4_000L, 0);
+        b.Sessions.UsedBy = session =>
+        {
+            if (session != first.SessionId) return null;
+            Interlocked.Increment(ref reads);
+            return new TokenUse(Interlocked.Read(ref used), 0, 0);
+        };
+
+        // The writer writes on and says nothing: nothing is handed in, nothing ends. The clock's look has it read, and it is within the budget.
+        clock.At = clock.At.AddMinutes(2);
+        await b.Runs.TickAsync();
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal((4_000L, (BudgetStop?)null), (RunBudget.Counted(b.Run).Total, RunBudget.Stopped(b.Run)));
+        // Looked at again before a minute has gone by, it isn't read again: reading a transcript takes time.
+        var before = reads;
+        clock.At = clock.At.AddSeconds(30);
+        await b.Runs.TickAsync();
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal(before, reads);
+
+        // It passes its budget, still with nothing said by anyone: the next reading stops the run, and what was in hand is kept.
+        Interlocked.Exchange(ref used, 11_000);
+        clock.At = clock.At.AddMinutes(2);
+        await b.Runs.TickAsync();
+        await b.UntilAsync(() => b.Task("a").Status == WorkStatus.Interrupted && b.Dispatch.Idle, "the go to be stopped and kept");
+        var stop = RunBudget.Stopped(b.Run)!;
+        Assert.Equal((RunBudget.Tokens, clock.At), (stop.Kind, stop.At));
+        Assert.Contains("token budget is 10,000, and 11,000 are counted", stop.Why);
+        Assert.Contains(first.SessionId!, b.Sessions.Stopped);
+        Assert.Equal("half done", b.Repo.Git("show", stop.Recoverable.Single().Commit + ":a.flag").Trim());
+        var stopped = await b.AgreeAsync("at its token budget, with nobody having said anything", RunStatus.NeedsDecision);
+        // How often it is looked at is said wherever the budget is, and so is what that leaves open.
+        Assert.All(stopped.All, t => Assert.Contains("read again about once a minute while the run has work under way", t));
+        Assert.All(stopped.All, t => Assert.Contains("can go past it by what it uses between two readings", t));
     }
 
     [Fact]

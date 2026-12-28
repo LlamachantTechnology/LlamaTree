@@ -95,6 +95,9 @@ internal static class RunBudget
     /// <summary>What a time budget counts, said wherever one is shown: all the time since the run began, the time it waits for the person included.</summary>
     public const string ClockCounts = "The time budget is by the clock from when the run began: the time the run waits for you (a question, a decision, a pause) counts as much as the time it works.";
 
+    /// <summary>What a token budget is held against and how often that is looked at, said wherever one is shown: it is read, not metered, so it can be passed between two readings.</summary>
+    public const string TokensRead = "The token budget is held against what LlamaTree last read of what each agent writes down of its own conversation: read again about once a minute while the run has work under way, when work is handed in and when the run ends. A session can go past it by what it uses between two readings.";
+
     /// <summary>The budget as the limits have it, in words; null when the run has none.</summary>
     public static string? Words(EngineeringLimits limits) => (limits.TokenBudget, limits.BudgetMinutes) switch
     {
@@ -144,7 +147,7 @@ internal static class RunBudget
         // Said wherever the budget is: the clock doesn't stop while the run waits for the person.
         if (run.Limits.BudgetMinutes != null) said += " " + ClockCounts;
         if (run.Limits.TokenBudget != null)
-            said += (total is { } used ? $" {N(used)} tokens counted in {counted} session{(counted == 1 ? "" : "s")}." : "") + (Outside(run) is { } outside ? " " + outside : "");
+            said += " " + TokensRead + (total is { } used ? $" {N(used)} tokens counted in {counted} session{(counted == 1 ? "" : "s")}." : "") + (Outside(run) is { } outside ? " " + outside : "");
         // Reached as the run came to its end: the run has its result, which stands, and there is nothing to raise it for.
         if (Stopped(run) is { } atEnd && RunStatus.Over(EngineeringScheduler.Status(run)) && run.Phase != RunPhase.Cancelled)
             said += $" Budget reached as the run was coming to its end: {atEnd.Why} What was being handed in then was recorded, and the run's result stands as it is: nothing of it was thrown away for the budget. No new work is given out for this run (a review of what would land is new work) unless you raise the budget."
