@@ -1,5 +1,5 @@
 scenario,arm,kind,tool,attempt,ready,graded,elapsedSeconds,humanInterventions,spend,spendUnit,excluded,note
-localized,imported,live,Example tool,1,ready,accepted,540,0,1.20,USD,,"Invented, to show the format."
-localized,imported,live,Example tool,2,ready,rejected,610,1,0.95,USD,,"Invented, to show the format."
-localized,imported,live,Example tool,3,timedOut,timeout,1800,0,,,,"Invented, to show the format: this one's cost wasn't recorded."
-localized,imported,live,Example tool,4,,,,,,,"Invented, to show the format: started against the wrong commit.",
+localized,imported,live,Invented example (not a real tool or result),1,ready,accepted,540,0,1.20,USD,,"Invented, to show the format."
+localized,imported,live,Invented example (not a real tool or result),2,ready,rejected,610,1,0.95,USD,,"Invented, to show the format."
+localized,imported,live,Invented example (not a real tool or result),3,timedOut,timeout,1800,0,,,,"Invented, to show the format: this one's cost wasn't recorded."
+localized,imported,live,Invented example (not a real tool or result),4,,,,,,,"Invented, to show the format: started against the wrong commit.",
