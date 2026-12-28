@@ -178,6 +178,30 @@ public class EngineeringDemoTests
     }
 
     [Fact]
+    public async Task A_demonstration_given_a_folder_that_is_there_already_makes_nothing_and_deletes_nothing_of_it()
+    {
+        using var theirs = new TempFolder();
+        File.WriteAllText(theirs.File("sentinel.txt"), "keep me");
+        Directory.CreateDirectory(theirs.File("repo"));
+        File.WriteAllText(Path.Combine(theirs.File("repo"), "work.txt"), "and me");
+
+        // Not asked to keep anything: a demonstration deletes its folder when it is done, and this folder is not its own.
+        var told = await EngineeringDemo.RunAsync(keep: false, root: theirs.Path);
+
+        Assert.Contains("is there already: the demonstration is made in a folder of its own", told.Problem);
+        Assert.Equal((true, false, false, false), (told.Nothing, told.Ok, told.Removed, told.Kept));
+        Assert.Equal(("keep me", "and me"), (File.ReadAllText(theirs.File("sentinel.txt")), File.ReadAllText(Path.Combine(theirs.File("repo"), "work.txt"))));
+        Assert.Equal(["repo", "sentinel.txt"], Directory.EnumerateFileSystemEntries(theirs.Path).Select(Path.GetFileName).Order());
+        var closing = EngineeringDemo.Closing(told);
+        Assert.StartsWith("\nThe demonstration wasn't started, and nothing was made: ", closing);
+        Assert.DoesNotContain("was deleted", closing);
+        // A file by that name is no folder of the demonstration's either, and is left as it is.
+        var file = await EngineeringDemo.RunAsync(keep: false, root: theirs.File("sentinel.txt"));
+        Assert.True(file.Nothing);
+        Assert.Equal("keep me", File.ReadAllText(theirs.File("sentinel.txt")));
+    }
+
+    [Fact]
     public void Only_the_demonstration_can_start_a_run_marked_as_one()
     {
         // The window's message for starting a run has no word for it: whatever it sends, a run started from the window is never a demonstration.

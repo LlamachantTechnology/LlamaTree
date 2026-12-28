@@ -86,7 +86,7 @@ internal static class EngineeringReplay
     /// and would run; with <paramref name="run"/>, runs it and compares. Never throws for what it finds: a record that
     /// can't be read, or a repository that isn't one, is a report saying so.
     /// </summary>
-    /// <param name="scratch">Where the copy's output is kept while it runs; a new folder under the temporary folder when null. Deleted afterwards either way.</param>
+    /// <param name="scratch">Where the replay makes the folder its copy's output is kept in while it runs; the temporary folder when null. The replay makes a new folder of its own there and deletes that one afterwards, and nothing else: a folder it was given is left with whatever it held (and is removed only if the replay made it and it is empty again).</param>
     public static async Task<JsonObject> ReplayAsync(string recordPath, string repo, bool run, CancellationToken ct = default, string? scratch = null)
     {
         var (needs, commands, results, notReplayed) = (new JsonArray(), new JsonArray(), new JsonArray(), new JsonArray());
@@ -165,10 +165,13 @@ internal static class EngineeringReplay
         if (!run || S(report["state"]) == Blocked) return report;
 
         // ---- The go itself: in a store of its own that is deleted afterwards, for a run that is no run.
-        var folder = scratch ?? Path.Combine(Path.GetTempPath(), "llamatree-replay-" + Guid.NewGuid().ToString("N")[..12]);
+        // A folder of the replay's own, new each time, inside the one it was given: that one may hold somebody's files, and is never deleted with what is in it.
+        var parentMade = scratch != null && !Directory.Exists(scratch) && !File.Exists(scratch);
+        var folder = Path.Combine(scratch ?? Path.GetTempPath(), "llamatree-replay-" + Guid.NewGuid().ToString("N")[..12]);
         var (headBefore, statusBefore) = (await GitAsync(repo, ct, "rev-parse", "HEAD"), await GitAsync(repo, ct, "status", "--porcelain"));
         try
         {
+            Directory.CreateDirectory(folder);
             var store = new EngineeringStore(folder);
             var runner = new CheckRunner(store);
             var stand = new EngineeringRun { RunId = "replay-" + Guid.NewGuid().ToString("N")[..12], Goal = "A replay: not a run." };
@@ -225,8 +228,13 @@ internal static class EngineeringReplay
         }
         finally
         {
-            try { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { report["leftBehind"] = folder; }
+            try
+            {
+                if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+                // The folder it was given, where the replay made that too: taken away again only when it is empty, and never with anything in it.
+                if (parentMade && Directory.Exists(scratch) && !Directory.EnumerateFileSystemEntries(scratch!).Any()) Directory.Delete(scratch!, recursive: false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { report["leftBehind"] = Directory.Exists(folder) ? folder : scratch; }
         }
         report["ran"] = true;
         var (differs, nots, matches) = (results.Sum(r => r!["differed"]!.AsArray().Count), results.Sum(r => r!["couldNot"]!.AsArray().Count), results.Sum(r => r!["matched"]!.AsArray().Count));

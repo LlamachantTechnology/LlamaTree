@@ -218,6 +218,28 @@ public class EngineeringReplayTests
     }
 
     [Fact]
+    public async Task A_replay_deletes_only_the_folder_it_made_and_never_what_was_in_the_folder_it_was_given()
+    {
+        var (b, _) = await EngineeringRecordTests.VerifiedAsync();
+        await using var bench = b;
+        using var files = new TempFolder();
+        var path = Kept(files, b.Runs.RecordOf(b.Run, DateTime.UtcNow));
+        // A folder that was there before, with something of someone's in it.
+        var given = files.File("given");
+        Directory.CreateDirectory(Path.Combine(given, "theirs"));
+        File.WriteAllText(Path.Combine(given, "sentinel.txt"), "keep me");
+        File.WriteAllText(Path.Combine(given, "theirs", "notes.txt"), "and me");
+
+        var report = await EngineeringReplay.ReplayAsync(path, b.Repo.Root, run: true, scratch: given);
+
+        Assert.True(S(report["state"]) == EngineeringReplay.Matched, EngineeringReplay.Text(report));
+        Assert.Null(report["leftBehind"]);
+        Assert.Equal(("keep me", "and me"), (File.ReadAllText(Path.Combine(given, "sentinel.txt")), File.ReadAllText(Path.Combine(given, "theirs", "notes.txt"))));
+        // What the replay made there is gone, and nothing else is: the folder holds what it held.
+        Assert.Equal(["sentinel.txt", "theirs"], Directory.EnumerateFileSystemEntries(given).Select(Path.GetFileName).Order());
+    }
+
+    [Fact]
     public async Task A_replay_that_lacks_something_says_what_and_runs_nothing()
     {
         var (b, made) = await EngineeringRecordTests.VerifiedAsync();

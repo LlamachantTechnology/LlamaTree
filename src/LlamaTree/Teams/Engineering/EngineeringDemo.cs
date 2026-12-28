@@ -283,11 +283,17 @@ internal static class EngineeringDemo
         var told = new Told([], null, null, null, null, [], root, keep, false, null);
         var flavour = Flavour.Of(dotnet);
         if (dotnet && await DotNetMissingAsync(ct) is { } missing) return told with { Problem = missing, Kept = false, Removed = !Directory.Exists(root), Nothing = true };
+        // A folder (or a file) that is there already is somebody's: nothing is made in it, and nothing of it is ever
+        // deleted, with --keep or without. Only a folder this call made itself is deleted when the story is over.
+        if (Directory.Exists(root) || File.Exists(root))
+            return told with { Problem = $"{root} is there already: the demonstration is made in a folder of its own, and what is there is left as it is.", Kept = false, Removed = false, Nothing = true };
         EngineeringRuns? runs = null;
         var coordinators = new List<EngineeringCoordinator>();
+        var made = false;
         try
         {
-            if (Directory.Exists(root) || File.Exists(root)) throw new InvalidOperationException($"{root} is there already: the demonstration is made in a folder of its own.");
+            Directory.CreateDirectory(root);
+            made = true;
             var (repo, data) = (Path.Combine(root, "repo"), Path.Combine(root, "data"));
             Directory.CreateDirectory(repo);
             Directory.CreateDirectory(data);
@@ -457,7 +463,7 @@ internal static class EngineeringDemo
                 try { await c.DisposeAsync(); }
                 catch (Exception ex) when (ex is InvalidOperationException or IOException or ObjectDisposedException) { /* it is going anyway */ }
         }
-        if (!keep) told = told with { Removed = await RemoveAsync(root) };
+        if (!keep && made) told = told with { Removed = await RemoveAsync(root) };
         return told;
     }
 
@@ -487,7 +493,7 @@ internal static class EngineeringDemo
         return wrong;
     }
 
-    /// <summary>Deletes the demonstration's folder, with the worktrees and the run in it. Git marks its own files read-only on Windows, so that is cleared first. Whether it is gone.</summary>
+    /// <summary>Deletes the demonstration's folder, with the worktrees and the run in it: called only for a folder this demonstration made (see <see cref="RunAsync"/>). Git marks its own files read-only on Windows, so that is cleared first. Whether it is gone.</summary>
     private static async Task<bool> RemoveAsync(string root)
     {
         for (var tries = 0; tries < 5 && Directory.Exists(root); tries++)
