@@ -140,7 +140,11 @@ internal static class EngineeringRecord
                 ["branchWasAt"] = l.Tip, ["branchTree"] = l.TipTree, ["branch"] = l.Branch, ["commit"] = l.Commit, ["tree"] = l.Tree, ["outcome"] = l.Outcome, ["note"] = l.Note, ["at"] = l.At.ToString("o"),
                 ["result"] = l.Result, ["resultTree"] = l.ResultTree,
                 // What the reviews and the checks say of this very tree, from the reviews there were: a combination is checked on its own, and reviewed by nobody.
-                ["reviewed"] = l.Reviewed, ["reviews"] = l.Reviews, ["checks"] = l.Checks, ["label"] = l.Label, ["reviewScope"] = EngineeringBoard.LandingReviews(l),
+                // What it is called is said only of the one to take when this was written ("label"). What an earlier go, or one of
+                // a run that was stopped, was called at the time is history under a name of its own ("wasCalled"), never a label.
+                ["reviewed"] = l.Reviewed, ["reviews"] = l.Reviews, ["checks"] = l.Checks,
+                ["label"] = offer != null && offer.Current && l == offer.Latest ? l.Label : null, ["wasCalled"] = offer != null && offer.Current && l == offer.Latest ? null : l.Label,
+                ["notVerifiedWhy"] = l.NotVerifiedWhy, ["reviewScope"] = EngineeringBoard.LandingReviews(l),
                 ["behaviour"] = l.Behaviour, ["behaviourWhy"] = l.BehaviourWhy,
                 // Each review that was asked for of the combined commit itself, as it was given, and where that leaves it.
                 ["combinedReview"] = l.Combined, ["combinedReviewWhy"] = l.CombinedWhy, ["combinedVerdict"] = l.CombinedVerdict, ["combinedSummary"] = l.CombinedSummary, ["movedTo"] = l.MovedTo,
@@ -169,7 +173,9 @@ internal static class EngineeringRecord
 
     /// <summary>
     /// Whether a branch whose tree is <paramref name="tree"/> holds files this record says were checked and passed: the
-    /// result's own tree when the run was verified, or a landing's that passed. Null when it does; else why not.
+    /// result's own tree when its checks passed, or what the record offered to take when it was written (the landing
+    /// marked current). Null when it does; else why not. A tree an earlier go at landing passed on, which the record
+    /// doesn't offer any more (the branch moved, a later go failed, the run was stopped), is history and isn't held.
     /// </summary>
     public static string? Holds(JsonNode record, string tree)
     {
@@ -178,11 +184,15 @@ internal static class EngineeringRecord
         var passed = record["decision"]?["checks"]?.GetValue<string>() is { } checks ? checks == CheckFact.Passed : record["verified"]?.GetValue<bool>() == true;
         var result = record["result"]?["tree"]?.GetValue<string>() == tree;
         if (passed && result) return null;
-        if ((record["landings"]?.AsArray() ?? []).Any(l => l?["outcome"]?.GetValue<string>() == LandingOutcome.Passed && l["tree"]?.GetValue<string>() == tree)) return null;
+        var landings = (record["landings"]?.AsArray() ?? []).Where(l => l?["outcome"]?.GetValue<string>() == LandingOutcome.Passed && l["tree"]?.GetValue<string>() == tree).ToList();
+        if (landings.Any(l => l!["current"]?.GetValue<bool>() == true)) return null;
+        if (landings.Count > 0 && !result) return Historical;
         return !result ? "That tree isn't one this record says was checked and passed."
             : (record["accepted"]?.AsArray().Count ?? 0) > 0 || record["decision"] == null ? "That is the run's result, which was accepted as it is and not verified."
             : $"That is the run's result, and this record doesn't say its checks passed ({record["decision"]!["checksText"]}).";
     }
+
+    public const string Historical = "That tree is one an earlier check against the branch passed on, and not what this record offers to take: it is history, not a recommendation.";
 
     /// <summary>The record for a person to read, with how to check a branch against it by hand.</summary>
     public static string Text(JsonObject record)
@@ -276,6 +286,8 @@ internal static class EngineeringRecord
             var stood = l!["state"] == null ? "" : l["current"]?.GetValue<bool>() == true ? " (the one to take when this was written)"
                 : S(l["state"]) == EngineeringLanding.Pending ? " (begun, and not finished)" : S(l["state"]) == EngineeringLanding.Failed ? " (came to nothing)" : " (an earlier look, not what to take)";
             text.Append($"- {S(l["at"])}: branch at `{S(l["branchWasAt"])}`: **{S(l["outcome"])}**{stood}{(l["commit"] != null ? $", commit `{S(l["commit"])}` (tree `{S(l["tree"])}`)" : "")}. {S(l["note"])}\n");
+            if (l["label"] != null) text.Append($"  - Called {S(l["label"])}.\n");
+            else if (l["wasCalled"] != null) text.Append($"  - It was called {S(l["wasCalled"])} at the time, which says nothing of what to take now.\n");
             if (l["reviewScope"] != null) text.Append($"  - Reviews: {S(l["reviewScope"])}.\n");
             if (l["behaviour"] != null) text.Append($"  - The examples given for the run: {EngineeringBehaviour.StateText(S(l["behaviour"]))}. {S(l["behaviourWhy"])}\n");
             foreach (var held in l["heldAgainst"]?.AsArray() ?? []) text.Append($"  - {S(held)}\n");

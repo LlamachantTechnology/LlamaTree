@@ -62,7 +62,7 @@ public class EngineeringStrandedRunTests
         run.Preflight = new EngineeringPreflight { Id = "pre1", Checks = [new PreflightCheck { ProfileId = "tests", ProfileVersion = 2, Outcome = CheckOutcome.Passed }] };
         var evidence = Evidence(run, checks);
         evidence.BaselineId = "pre1";
-        evidence.Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names1" }];
+        evidence.Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names1", Origin = SeenStrictly.Origin() }];
         return evidence;
     }
 
@@ -325,7 +325,14 @@ public class EngineeringStrandedRunTests
         Review(s, run, "clean");
         Assert.Equal(ResultLabel.Verified, ResultDecision.Of(run).Label);
         Ok(s.Apply(run, new OfferLanding("l1", "candidate", "main", "tip"), T0));
-        Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l1", Tip = "tip", Result = "candidate", Commit = "landed", Tree = "tree-landed", Outcome = LandingOutcome.Passed, Note = "Passes.", At = T0 }, []), T0));
+        Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l1", Tip = "tip", Result = "candidate", Commit = "landed", Tree = "tree-landed", Outcome = LandingOutcome.Passed, Note = "Passes.", At = T0 },
+            [new EngineeringEvidence { EvidenceId = Id(), ProfileId = "tests", ProfileVersion = 2, CandidateCommit = "landed", TreeId = "tree-landed", PlanRevision = run.PlanRevision, Outcome = CheckOutcome.Passed, Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names2" }] }]), T0));
+        // While that is the one to take, the record holds its tree, and says what it is called as a label. (Called verified here as a review of it would have had it.)
+        run.Landings[0].Label = ResultLabel.Verified;
+        var offered = System.Text.Json.Nodes.JsonNode.Parse(EngineeringRecord.Build(run, _ => null, T0).ToJsonString())!;
+        Assert.Equal((true, ResultLabel.Verified, null), (offered["landings"]![0]!["current"]!.GetValue<bool>(), offered["landings"]![0]!["label"]?.GetValue<string>(), offered["landings"]![0]!["wasCalled"]?.GetValue<string>()));
+        Assert.Null(EngineeringRecord.Holds(offered, "tree-landed"));
+        Assert.Contains("  - Called verified.\n", EngineeringRecord.Text(offered.AsObject()));
         Ok(s.Apply(run, new OfferLanding("l2", "candidate", "main", "tip2"), T0));
         Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l2", Tip = "tip2", Result = "candidate", Commit = "landed2", Tree = "tree-bad", Outcome = LandingOutcome.NotPassed, Note = "Fails.", At = T0 }, []), T0));
 
@@ -338,7 +345,13 @@ public class EngineeringStrandedRunTests
         // Read back as someone else would have it: only trees it says were checked and passed are held.
         var read = System.Text.Json.Nodes.JsonNode.Parse(record.ToJsonString())!;
         Assert.Null(EngineeringRecord.Holds(read, "tree-of-candidate"));
-        Assert.Null(EngineeringRecord.Holds(read, "tree-landed"));
+        // What an earlier check against the branch passed on isn't what the record offers any more (a later one failed):
+        // it is history, said as that, and not held as a tree to have. Nor is what it was called then a label now.
+        Assert.Equal(EngineeringRecord.Historical, EngineeringRecord.Holds(read, "tree-landed"));
+        Assert.Equal((false, null, ResultLabel.Verified), (read["landings"]![0]!["current"]!.GetValue<bool>(), read["landings"]![0]!["label"]?.GetValue<string>(), read["landings"]![0]!["wasCalled"]?.GetValue<string>()));
+        Assert.DoesNotContain("\"label\":\"verified\"", read["landings"]!.ToJsonString());
+        Assert.Contains("It was called verified at the time, which says nothing of what to take now.", EngineeringRecord.Text(record));
+        Assert.DoesNotContain("Called verified.", EngineeringRecord.Text(record));
         Assert.NotNull(EngineeringRecord.Holds(read, "tree-bad"));
         Assert.NotNull(EngineeringRecord.Holds(read, "some-other-tree"));
 
