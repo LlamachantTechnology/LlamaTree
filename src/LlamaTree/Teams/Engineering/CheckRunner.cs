@@ -124,7 +124,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             EvidenceId = Guid.NewGuid().ToString("N")[..12], RunId = run.RunId, ProfileId = profile.Id, ProfileVersion = profile.Version, CandidateCommit = candidate,
             PlanRevision = run.PlanRevision, EnvironmentId = EnvironmentOf(profile), At = time.GetUtcNow().UtcDateTime,
         };
-        var once = await OnceAsync(repo, profile, candidate, log, everyStep, ct, origin, waited);
+        var once = await OnceAsync(repo, profile, candidate, log, everyStep, ct, origin, waited, since: baseline);
         noted?.Add(new CheckInvocation(purpose, profile.Id, candidate, evidence.At, once.Steps.Sum(s => s.DurationMs), (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds,
             waited.Ms, waited.For, once.Outcome, baseline != null ? evidence.EvidenceId : null));
         (evidence.TreeId, evidence.Outcome, evidence.ExitCode, evidence.Tests, evidence.Note) = (once.Tree ?? "", once.Outcome, once.ExitCode, once.Tests, once.Note);
@@ -265,7 +265,8 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// </summary>
     /// <param name="origin">Whether to look into where each step's tests take their code from.</param>
     /// <param name="wait">Told how long it waited for something another go was using, and for what.</param>
-    private async Task<Once> OnceAsync(string repo, CheckProfile profile, string commit, StringBuilder log, bool everyStep, CancellationToken ct, bool origin = false, Waited? wait = null)
+    /// <param name="since">The commit this one is held against, where it is a candidate: what differs from it is the work, whose own code a step's tests must be seen to load (<see cref="DotNetOrigin.Decide"/>). Null: no work is asked after.</param>
+    private async Task<Once> OnceAsync(string repo, CheckProfile profile, string commit, StringBuilder log, bool everyStep, CancellationToken ct, bool origin = false, Waited? wait = null, string? since = null)
     {
         var did = new List<Did>();
         Once Incomplete(string why, string? tree = null, int? code = null, int step = -1) => new(CheckOutcome.Incomplete, tree, code, null, why, step, did);
@@ -298,6 +299,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
 
             var (tests, counted) = (0, false);
             HashSet<string>? tracked = null;   // the commit's own files, listed once when a step's build is held against them
+            WorkChanged? work = null;          // what differs from the commit this one is held against, read once
             Once? first = null;   // what the go came to, at the first step that kept it from passing
             for (var i = 0; i < profile.Steps.Count; i++)
             {
@@ -364,7 +366,8 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                             tracked ??= await TrackedAsync(repo, tree, ct);
                             var build = DotNetOrigin.Manifest(folder, tracked.Contains);
                             var named = cut ? [] : TestReports.Tested(ran.Output);
-                            kept.Origin = DotNetOrigin.Decide(i, build, DotNetOrigin.Loads(trace, [.. build.Assemblies.Select(a => a.Name), .. named.Select(OriginPaths.NameOf)]), named, count.Executed) with { Behaviour = StepOrigin.BehaviourNotAsked };
+                            if (since != null && since != commit) work ??= new WorkChanged(await CandidateBuilder.ChangesAsync(repo, since, commit));
+                            kept.Origin = DotNetOrigin.Decide(i, build, DotNetOrigin.Loads(trace, [.. build.Assemblies.Select(a => a.Name), .. named.Select(OriginPaths.NameOf)]), named, count.Executed, work: work) with { Behaviour = StepOrigin.BehaviourNotAsked };
                         }
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)

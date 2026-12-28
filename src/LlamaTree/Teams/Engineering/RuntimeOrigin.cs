@@ -313,10 +313,15 @@ internal static class ProbeOrigin
 /// <param name="Name">The file's name ("App.dll").</param>
 /// <param name="Test">Whether its project is a test project: the tests themselves, not the code they are there to test.</param>
 /// <param name="Hashes">SHA-256 of each intermediate output the compiler wrote for it in the copy (one for each target framework and configuration built). None: it wasn't built there.</param>
-internal sealed record BuiltAssembly(string Name, bool Test, IReadOnlyList<string> Hashes);
+/// <param name="Folder">Its project's folder from the top of the copy, with / between its parts ("" for the top itself); null where that isn't known.</param>
+internal sealed record BuiltAssembly(string Name, bool Test, IReadOnlyList<string> Hashes, string? Folder = null);
 
-/// <summary>What was built in the copy at <paramref name="Folder"/>, by content.</summary>
+/// <summary>What was built in the copy at <paramref name="Folder"/>, by content: one entry for each project found there.</summary>
 internal sealed record BuildManifest(string Folder, IReadOnlyList<BuiltAssembly> Assemblies);
+
+/// <summary>What the work being checked changed, against the commit it is held to.</summary>
+/// <param name="Paths">Every path that differs, with how; null when Git couldn't say.</param>
+internal sealed record WorkChanged(IReadOnlyList<ChangedPath>? Paths);
 
 /// <summary>A file one process loaded, as the runtime named it, with its contents' hash (null when it couldn't be read).</summary>
 internal sealed record LoadedModule(string Path, string? Hash);
@@ -385,10 +390,12 @@ internal static partial class DotNetOrigin
     /// compiler's own output under a folder named obj (reference assemblies left out). A file the commit itself holds
     /// (<paramref name="tracked"/>, by its path from the copy's top with forward slashes) is not a build, wherever it is.
     /// </summary>
-    public static BuildManifest Manifest(string folder, Func<string, bool>? tracked = null)
+    /// <param name="windows">Whether names are held without regard to case, as Windows holds them (this system's kind when not given): elsewhere App.dll and app.dll are two files.</param>
+    public static BuildManifest Manifest(string folder, Func<string, bool>? tracked = null, bool? windows = null)
     {
-        var projects = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);   // file name → whether a test project
-        var built = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var how = windows ?? OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        // Each project by its own folder: two of the same name, or of names that differ only by case, are two projects, each with its own builds.
+        var projects = new List<(string Name, string Dir, bool Test, List<string> Hashes)>();
         var dlls = new List<string>();
         void Walk(string dir, bool inObj)
         {
@@ -403,7 +410,7 @@ internal static partial class DotNetOrigin
                     string text;
                     try { text = File.ReadAllText(f); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
                     var name = AssemblyName().Match(text) is { Success: true } m ? m.Groups[1].Value : Path.GetFileNameWithoutExtension(f);
-                    projects[name + ".dll"] = TestProject().IsMatch(text) || (projects.TryGetValue(name + ".dll", out var was) && was);
+                    projects.Add((name + ".dll", dir, TestProject().IsMatch(text), []));
                 }
                 else if (inObj && ext == ".dll") dlls.Add(f);
             }
@@ -417,13 +424,20 @@ internal static partial class DotNetOrigin
         Walk(folder, false);
         foreach (var dll in dlls)
         {
-            if (!projects.ContainsKey(Path.GetFileName(dll))) continue;
+            var named = projects.Where(p => p.Name.Equals(Path.GetFileName(dll), how)).ToList();
+            if (named.Count == 0) continue;
             if (tracked != null && tracked(Path.GetRelativePath(folder, dll).Replace('\\', '/'))) continue;
             if (OriginPaths.HashOf(dll) is not { } hash) continue;
-            if (!built.TryGetValue(Path.GetFileName(dll), out var hashes)) built[Path.GetFileName(dll)] = hashes = [];
-            if (!hashes.Contains(hash)) hashes.Add(hash);
+            // A build is its own project's: the one of that name in the nearest folder above it. Where none of that
+            // name is above it (one folder for every project's output), it may be any of them.
+            var owners = named;
+            for (var at = Path.GetDirectoryName(dll); at != null && at.Length >= folder.Length; at = Path.GetDirectoryName(at))
+                if (named.Where(p => p.Dir.Equals(at, how)).ToList() is { Count: > 0 } here) { owners = here; break; }
+            foreach (var p in owners)
+                if (!p.Hashes.Contains(hash)) p.Hashes.Add(hash);
         }
-        return new BuildManifest(folder, [.. projects.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => new BuiltAssembly(p.Key, p.Value, built.TryGetValue(p.Key, out var h) ? h : []))]);
+        return new BuildManifest(folder, [.. projects.OrderBy(p => p.Name, StringComparer.Ordinal).ThenBy(p => p.Dir, StringComparer.Ordinal)
+            .Select(p => new BuiltAssembly(p.Name, p.Test, p.Hashes, Path.GetRelativePath(folder, p.Dir).Replace('\\', '/') is var rel && rel == "." ? "" : rel))]);
     }
 
     [GeneratedRegex(@"(?:[A-Za-z]:[\\/]|\\\\|/)[^\u0000-\u001f""<>|*?]*\.(?:dll|exe)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -495,10 +509,21 @@ internal static partial class DotNetOrigin
     /// projects and whose assembly the runner didn't name as a file it tested; where there are none, the test
     /// projects themselves, which is then said (<see cref="StepOrigin.Limit"/>) and never strict.
     /// </remarks>
-    public static StepOrigin Decide(int step, BuildManifest build, IReadOnlyList<ProcessLoads> processes, IReadOnlyList<string> tested, int? executed, bool? windows = null)
+    /// <param name="windows">Whether paths and names are Windows' (this system's kind when not given): there a file's name is held without regard to case, elsewhere to the letter, so App.dll and app.dll are two assemblies.</param>
+    /// <param name="work">
+    /// What the work being checked changed (<see cref="WorkChanged"/>). Given, the code under test is the work's: every
+    /// project of the copy that isn't a test project and has a file the work changed must be among what a test
+    /// process loaded, as its own build in the copy. Another project's build (a helper the tests lean on) doesn't
+    /// stand in for one the work changed. Where the work changed no such project (tests, documentation), any of the
+    /// copy's application builds shows that the copy's build is what ran, and that is said. Null: nothing is held to
+    /// it (a go on the commit a run starts from has no work to ask after).
+    /// </param>
+    public static StepOrigin Decide(int step, BuildManifest build, IReadOnlyList<ProcessLoads> processes, IReadOnlyList<string> tested, int? executed, bool? windows = null, WorkChanged? work = null)
     {
-        var how = StringComparer.OrdinalIgnoreCase;
-        var byName = build.Assemblies.ToDictionary(a => a.Name, how);
+        var onWindows = windows ?? OperatingSystem.IsWindows();
+        var how = onWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var byName = build.Assemblies.ToLookup(a => a.Name, how);
+        bool Built(string name, string hash) => byName[name].Any(a => a.Hashes.Contains(hash, StringComparer.OrdinalIgnoreCase));
         // The tests themselves: a test project's assembly, and every file the runner said it tested, whatever its
         // project's own file says (a test project whose test packages come from a Directory.Build.props above it has
         // nothing in its file that marks it). None of them is the code under test: the tests' own assembly matching
@@ -519,22 +544,47 @@ internal static partial class DotNetOrigin
             foreach (var m in p.Modules)
             {
                 var name = OriginPaths.NameOf(m.Path);
-                var known = byName.TryGetValue(name, out var a);
+                var known = byName.Contains(name);
                 if (!known && !testNames.Contains(name)) continue;
-                var one = new ModuleSeen(name, m.Path, m.Hash, OriginPaths.Inside(m.Path, build.Folder, windows), known && m.Hash != null && a!.Hashes.Contains(m.Hash, how));
+                var one = new ModuleSeen(name, m.Path, m.Hash, OriginPaths.Inside(m.Path, build.Folder, windows), known && m.Hash != null && Built(name, m.Hash));
                 if (!seen.Contains(one)) seen.Add(one);
             }
+
+        // The projects the work changed that aren't test projects: each path by the project whose folder is nearest
+        // above it. Documentation is no code of any of them. A source file of .NET's in no project's folder is built
+        // into nobody knows which assembly.
+        var (changedHere, unplaced) = (new List<BuiltAssembly>(), (string?)null);
+        if (work?.Paths is { } paths)
+        {
+            var within = onWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var placed = build.Assemblies.Where(a => a.Folder != null).ToList();
+            foreach (var path in paths.SelectMany(c => c.From != null ? new[] { c.Path, c.From } : [c.Path]).Distinct(StringComparer.Ordinal))
+            {
+                if (ProbeChoice.IsDocumentation(path)) continue;
+                var above = placed.Where(a => a.Folder!.Length == 0 || path.StartsWith(a.Folder + "/", within)).ToList();
+                if (above.Count == 0)
+                {
+                    if (Path.GetExtension(path).ToLowerInvariant() is ".cs" or ".fs" or ".vb" && !ProbeChoice.IsTest(path)) unplaced ??= path;
+                    continue;
+                }
+                var nearest = above.Max(a => a.Folder!.Length);
+                foreach (var a in above.Where(a => a.Folder!.Length == nearest && !testNames.Contains(a.Name)))
+                    if (!changedHere.Contains(a)) changedHere.Add(a);
+            }
+        }
+        static string Project(BuiltAssembly a) => a.Folder is { Length: > 0 } at ? $"{at} ({a.Name})" : a.Name;
+        var unloaded = changedHere.Where(a => !seen.Any(m => how.Equals(m.Name, a.Name) && m.Hash != null && a.Hashes.Contains(m.Hash, StringComparer.OrdinalIgnoreCase))).ToList();
 
         OriginFact loaded;
         // Other contents than the build: stale inside the copy, another checkout outside it. A file the runner named
         // that no project here builds is the candidate's only inside the copy.
-        var wrong = seen.Where(m => byName.ContainsKey(m.Name) ? !m.Matches && m.Hash != null : !m.InCopy).ToList();
-        var unread = seen.Where(m => byName.ContainsKey(m.Name) && m.Hash == null).ToList();
+        var wrong = seen.Where(m => byName.Contains(m.Name) ? !m.Matches && m.Hash != null : !m.InCopy).ToList();
+        var unread = seen.Where(m => byName.Contains(m.Name) && m.Hash == null).ToList();
         var good = seen.Where(m => m.Matches && under.Contains(m.Name)).ToList();
         if (wrong.Count > 0)
         {
             var w = wrong.FirstOrDefault(m => under.Contains(m.Name)) ?? wrong[0];
-            var builtAs = byName.TryGetValue(w.Name, out var b) && b.Hashes.Count > 0 ? $"the copy's build of it is {Short(b.Hashes[0])}" : "nothing in the copy built it";
+            var builtAs = byName[w.Name].FirstOrDefault(b => b.Hashes.Count > 0) is { } b ? $"the copy's build of it is {Short(b.Hashes[0])}" : "nothing in the copy built it";
             loaded = OriginFact.Contradicted(w.InCopy
                 ? $"The test process loaded {w.Path} ({Short(w.Hash)}), which is inside the copy and isn't what was built there ({builtAs}): a build left over, or one brought in."
                 : $"The test process loaded {w.Path} ({Short(w.Hash)}), which is outside the copy LlamaTree gave it and isn't what was built there ({builtAs}).");
@@ -549,11 +599,22 @@ internal static partial class DotNetOrigin
             loaded = OriginFact.NotShown($"The test process loaded {unread[0].Path}, which couldn't be read afterwards to compare with the build.");
         else if (good.Count == 0)
             loaded = OriginFact.NotShown($"The test process loaded none of {string.Join(", ", under.Order(StringComparer.Ordinal))}: its tests ran without the code they are there to test.");
+        // The copy's build of something was loaded. That shows the tests used the work only where what was loaded is
+        // what the work changed: a helper the tests lean on, loaded as built, says nothing of an application they never loaded.
+        else if (work is { Paths: null })
+            loaded = OriginFact.NotShown($"The test process loaded {string.Join(", ", good.Select(m => m.Name).Distinct())} as the copy built it, and Git couldn't give what the work changed, so nothing shows that this is the code the work changed.");
+        else if (unloaded.Count > 0)
+            loaded = OriginFact.NotShown($"The work changed {string.Join(", ", unloaded.Select(Project))}, and the test process loaded {string.Join(", ", good.Select(m => m.Name).Distinct())} and not {string.Join(", ", unloaded.Select(a => a.Name))} as the copy built it: "
+                + "its tests ran without the code the work changed.");
+        else if (unplaced != null)
+            loaded = OriginFact.NotShown($"The work changed {unplaced}, which is in no project's folder in the copy, so which assembly it is built into isn't known, nor whether the test process loaded it.");
         else
         {
             var copies = good.Count(m => !m.InCopy);
             loaded = OriginFact.Shown($"The test process loaded {string.Join(", ", good.Select(m => $"{m.Name} ({Short(m.Hash)})").Distinct())}, the same contents as the build in the copy"
-                + (copies > 0 ? $"; {(copies == good.Count ? "from" : "some from")} a copy of it elsewhere ({good.First(m => !m.InCopy).Path}), which is the same code." : "."));
+                + (copies > 0 ? $"; {(copies == good.Count ? "from" : "some from")} a copy of it elsewhere ({good.First(m => !m.InCopy).Path}), which is the same code." : ".")
+                + (work == null ? "" : changedHere.Count > 0 ? $" That is every application project the work changed ({string.Join(", ", changedHere.Select(a => a.Folder is { Length: > 0 } at ? at : a.Name))})."
+                    : app.Count > 0 ? " The work changed no file of an application project in the copy, so this shows that its tests ran on the copy's build, and no more." : ""));
         }
         // Every project in the copy is a test project: what was matched to the copy's build is the tests themselves.
         // The code they are there to test may be none of the copy's (a package, another repository's build), and a
@@ -569,7 +630,7 @@ internal static partial class DotNetOrigin
     /// traced into <paramref name="traceFolder"/> (made here; outside the copy), and gives what it printed and the
     /// step's origin. The traces are removed afterwards.
     /// </summary>
-    public static async Task<(ProcessRan Ran, StepOrigin Origin)> ObserveAsync(CheckStep step, int index, string folder, string traceFolder, Func<string, bool>? tracked = null, CancellationToken ct = default)
+    public static async Task<(ProcessRan Ran, StepOrigin Origin)> ObserveAsync(CheckStep step, int index, string folder, string traceFolder, Func<string, bool>? tracked = null, CancellationToken ct = default, WorkChanged? work = null)
     {
         Directory.CreateDirectory(traceFolder);
         try
@@ -579,7 +640,7 @@ internal static partial class DotNetOrigin
             var build = Manifest(folder, tracked);
             var tested = TestReports.Tested(ran.Output);
             var loads = Loads(traceFolder, [.. build.Assemblies.Select(a => a.Name), .. tested.Select(OriginPaths.NameOf)]);
-            return (ran, Decide(index, build, loads, tested, executed));
+            return (ran, Decide(index, build, loads, tested, executed, work: work));
         }
         finally
         {

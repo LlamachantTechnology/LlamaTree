@@ -410,6 +410,109 @@ public class EngineeringOriginTests
         Assert.Equal(probed.Probed!, JsonSerializer.Deserialize<StepOrigin>(JsonSerializer.Serialize(probed))!.Probed!);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void What_the_work_changed_must_itself_be_among_what_the_test_process_loaded(bool windows)
+    {
+        var p = new Place(windows);
+        string helper = new('e', 64), other = new('f', 64);
+        var build = new BuildManifest(p.Copy,
+        [
+            new BuiltAssembly("App.dll", false, [New], "src/App"), new BuiltAssembly("Support.dll", false, [helper], "src/Support"),
+            new BuiltAssembly("App.Tests.dll", true, [NewTests], "tests/App.Tests"),
+        ]);
+        var tests = (p.TestBin(p.Copy, "App.Tests.dll"), (string?)NewTests);
+        var (app, support) = ((p.TestBin(p.Copy, "App.dll"), (string?)New), (p.TestBin(p.Copy, "Support.dll"), (string?)helper));
+        StepOrigin Decide(WorkChanged? work, params (string, string?)[] loaded) => DotNetOrigin.Decide(0, build, [Host([tests, .. loaded])], [tests.Item1], 3, windows, work);
+        static WorkChanged Work(params ChangedPath[] paths) => new(paths);
+
+        // Nothing asked after (a go on the starting commit): the helper alone is the copy's build, as before.
+        Assert.Equal(OriginGrade.Strict, Grade(Decide(null, support)));
+        // The work changed the application, and only the helper was loaded.
+        var not = Decide(Work(new ChangedPath("src/App/Booking.cs", "M")), support);
+        Assert.Equal((OriginGrade.Unproven, OriginState.NotShown), (Grade(not), not.Loaded.State));
+        Assert.Equal("The work changed src/App (App.dll), and the test process loaded Support.dll and not App.dll as the copy built it: its tests ran without the code the work changed.", not.Loaded.Why);
+        Assert.False(not.IsSettled());   // a file broken in a copy is then what is asked
+        // Loaded too: strict. And both changed, both loaded.
+        Assert.Equal(OriginGrade.Strict, Grade(Decide(Work(new ChangedPath("src/App/Booking.cs", "M")), support, app)));
+        var both = Decide(Work(new ChangedPath("src/App/Booking.cs", "M"), new ChangedPath("src/Support/Two.cs", "A")), support, app);
+        Assert.Equal(OriginGrade.Strict, Grade(both));
+        Assert.Contains("That is every application project the work changed (src/App, src/Support).", both.Loaded.Why);
+        // Both changed, one loaded: the other is named.
+        Assert.Contains("The work changed src/Support (Support.dll), and the test process loaded App.dll and not Support.dll", Decide(Work(new ChangedPath("src/App/Booking.cs", "M"), new ChangedPath("src/Support/Two.cs", "D")), app).Loaded.Why);
+        // A file moved out of a project changed the project it left; a project's own file and its settings are its code.
+        Assert.Equal(OriginGrade.Unproven, Grade(Decide(Work(new ChangedPath("tests/App.Tests/Moved.cs", "R", "src/App/Moved.cs", true)), support)));
+        Assert.Equal(OriginGrade.Unproven, Grade(Decide(Work(new ChangedPath("src/App/App.csproj", "M")), support)));
+        // Tests and documentation only, a project's own read-me included: no application project is the work's.
+        var only = Decide(Work(new ChangedPath("tests/App.Tests/BookingTests.cs", "M"), new ChangedPath("README.md", "M"), new ChangedPath("src/App/README.md", "A")), support);
+        Assert.Equal(OriginGrade.Strict, Grade(only));
+        Assert.Contains("The work changed no file of an application project in the copy", only.Loaded.Why);
+        // A source file in no project's folder: which assembly holds it isn't known.
+        var loose = Decide(Work(new ChangedPath("shared/Clock.cs", "A")), support, app);
+        Assert.Equal(OriginGrade.Unproven, Grade(loose));
+        Assert.Contains("The work changed shared/Clock.cs, which is in no project's folder in the copy", loose.Loaded.Why);
+        Assert.Equal(OriginGrade.Strict, Grade(Decide(Work(new ChangedPath("web/app.js", "M"), new ChangedPath("build/Directory.Build.props", "M")), support, app)));
+        // Git couldn't say what the work changed: nothing shows that what was loaded is the work.
+        var unread = Decide(new WorkChanged(null), support, app);
+        Assert.Equal(OriginGrade.Unproven, Grade(unread));
+        Assert.Contains("Git couldn't give what the work changed", unread.Loaded.Why);
+        // The application loaded with other contents than the copy's build is still the wrong code, whatever the work changed.
+        Assert.Equal(OriginGrade.NotCandidate, Grade(Decide(Work(new ChangedPath("src/App/Booking.cs", "M")), support, (p.TestBin(p.Copy, "App.dll"), other))));
+    }
+
+    [Fact]
+    public void Two_assemblies_whose_names_differ_only_by_case_are_two_where_the_file_system_tells_them_apart()
+    {
+        string lower = new('e', 64);
+        // Two projects, App and app, each with its own build. Where names are held to the letter the test process
+        // loaded app.dll, the helper, and never App.dll, which the work changed.
+        foreach (var windows in new[] { false, true })
+        {
+            var p = new Place(windows);
+            var build = new BuildManifest(p.Copy, [new BuiltAssembly("App.dll", false, [New], "src/App"), new BuiltAssembly("app.dll", false, [lower], "lib/app"), new BuiltAssembly("App.Tests.dll", true, [NewTests], "tests/App.Tests")]);
+            var tests = p.TestBin(p.Copy, "App.Tests.dll");
+            var o = DotNetOrigin.Decide(0, build, [Host((tests, NewTests), (p.TestBin(p.Copy, "app.dll"), lower))], [tests], 3, windows, new WorkChanged([new ChangedPath("src/App/Booking.cs", "M")]));
+            // On Windows one folder holds one of the two names, and the file loaded can't be told from the other's by its name: its contents are lib/app's build, not src/App's.
+            Assert.Equal((OriginGrade.Unproven, OriginState.NotShown), (Grade(o), o.Loaded.State));
+            Assert.Contains("The work changed src/App (App.dll)", o.Loaded.Why);
+            // Without the work asked after, to the letter: app.dll is a build of the copy, and App.dll is no part of it.
+            var plain = DotNetOrigin.Decide(0, build, [Host((tests, NewTests), (p.TestBin(p.Copy, "app.dll"), lower))], [tests], 3, windows);
+            Assert.Equal(OriginGrade.Strict, Grade(plain));
+            Assert.Contains(plain.Modules!, m => m is { Name: "app.dll", Matches: true });
+            // The other's contents under this one's name is the wrong code to the letter; on Windows it is a build of that name.
+            var swapped = DotNetOrigin.Decide(0, build, [Host((tests, NewTests), (p.TestBin(p.Copy, "app.dll"), New))], [tests], 3, windows);
+            Assert.Equal(windows ? OriginGrade.Strict : OriginGrade.NotCandidate, Grade(swapped));
+        }
+    }
+
+    [Fact]
+    public void Each_project_in_the_copy_is_listed_with_its_own_folder_and_its_own_builds()
+    {
+        using var copy = new TempFolder();
+        void Write(string path, string text)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(copy.Path, path))!);
+            File.WriteAllText(Path.Combine(copy.Path, path), text);
+        }
+        Write("src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        Write("lib/app/app.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        Write("tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup></Project>");
+        Write("src/App/obj/Debug/net10.0/App.dll", "one");
+        Write("lib/app/obj/Debug/net10.0/app.dll", "two");
+        Write("tests/App.Tests/obj/Debug/net10.0/App.Tests.dll", "tests");
+        Write("tests/App.Tests/obj/Debug/net10.0/ref/App.Tests.dll", "reference");
+
+        var listed = DotNetOrigin.Manifest(copy.Path, windows: false);
+        Assert.Equal([("App.Tests.dll", true, "tests/App.Tests"), ("App.dll", false, "src/App"), ("app.dll", false, "lib/app")], listed.Assemblies.Select(a => (a.Name, a.Test, a.Folder!)));
+        Assert.Equal([OriginPaths.HashOf(Encoding.UTF8.GetBytes("one"))], listed.Assemblies.Single(a => a.Name == "App.dll").Hashes);
+        Assert.Equal([OriginPaths.HashOf(Encoding.UTF8.GetBytes("two"))], listed.Assemblies.Single(a => a.Name == "app.dll").Hashes);
+        // As Windows holds names: still two projects, each with the build under its own folder.
+        var merged = DotNetOrigin.Manifest(copy.Path, windows: true);
+        Assert.Equal(3, merged.Assemblies.Count);
+        Assert.Equal([OriginPaths.HashOf(Encoding.UTF8.GetBytes("one"))], merged.Assemblies.Single(a => a.Folder == "src/App").Hashes);
+    }
+
     // ---------------------------------------------------------------- .NET, once for real
 
     /// <summary>
@@ -624,6 +727,78 @@ public class EngineeringOriginTests
             left = [.. left.Where(Directory.Exists)];
         }
         Assert.Empty(left);
+    }
+
+    /// <summary>
+    /// An application, a plain helper project the tests lean on, and a test project that refers to both and whose
+    /// tests use the helper only, for real through the runner and the verifier. The test process loads the helper's
+    /// build from the copy and never the application's. A candidate that changes the application isn't strict on the
+    /// strength of the helper: the step says which project the work changed and its tests never loaded. One that
+    /// changes the helper, which the tests do load, is strict; so is one that changes only the tests, and says that
+    /// the work changed no application project.
+    /// </summary>
+    [Fact]
+    public async Task A_helper_project_the_tests_loaded_doesnt_make_a_step_strict_when_the_work_changed_an_application_they_never_loaded()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        const string Plain = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework></PropertyGroup>
+            </Project>
+            """;
+        static string Tests(string name) => $"public class SuiteTests {{ [Xunit.Fact] public void {name}() => Xunit.Assert.Equal(2, FixtureSupport.Numbers.Two()); }}\n";
+        static string Numbers(string how) => $"namespace FixtureSupport;\npublic static class Numbers {{ public static int Two() => {how}; }}\n";
+        f.Start(("src/App/App.csproj", Plain), ("src/App/Booking.cs", DotNetProject.Booking("<")),
+            ("src/FixtureSupport/FixtureSupport.csproj", Plain), ("src/FixtureSupport/Numbers.cs", Numbers("2")),
+            ("tests/Suite.Tests/Suite.Tests.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+                    <PackageReference Include="xunit" Version="2.9.3" />
+                    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+                    <ProjectReference Include="../../src/App/App.csproj" />
+                    <ProjectReference Include="../../src/FixtureSupport/FixtureSupport.csproj" />
+                  </ItemGroup>
+                </Project>
+                """),
+            ("tests/Suite.Tests/SuiteTests.cs", Tests("Holds")));
+        static CheckStep Step(params string[] arguments) => new CheckStep { Executable = "dotnet", Arguments = [.. arguments], TimeoutSeconds = 600 }.Recognised();
+        var verifier = new Verifier(f.Runner);
+        var profile = EngineeringVerificationTests.Fixture.Profile(Step("test", "tests/Suite.Tests", "-nologo", "--logger", "trx;LogFileName=r.trx", "--results-directory", "TestResults"));
+        (profile.Steps[0].Report, profile.Steps[0].ReportPath, profile.Steps[0].CountPattern) = (TestReports.Trx, "TestResults/*.trx", null);
+        var plain = await f.Runner.RunAsync(f.Repo.Root, f.Run, profile, f.Base, everyStep: true, origin: false);
+        Assert.True(plain.Outcome == CheckOutcome.Passed, plain.Note + "\n" + f.Log(plain));
+        var start = new PreflightCheck { ProfileId = profile.Id, ProfileVersion = profile.Version, Outcome = CheckOutcome.Passed, Steps = [plain.Steps!.Single()], Tree = plain.TreeId, EnvironmentId = CheckRunner.EnvironmentOf(profile) };
+
+        // The work changed the application, and the tests loaded only the helper.
+        var application = f.Branch("app", ("src/App/Booking.cs", DotNetProject.Booking("<=")));
+        var not = await verifier.CandidateAsync(f.Run, profile, application, start, null, [], default);
+        var seen = not.Steps!.Single();
+        Assert.True(OriginRules.Grade(seen.Origin!) != OriginGrade.Strict, "strict: " + seen.Origin!.Loaded.Why);
+        Assert.Contains(not.Reasons!, r => r.Contains("The work changed src/App (App.dll)") && r.Contains("the test process loaded FixtureSupport.dll") && r.Contains("and not App.dll"));
+        Assert.True(not.Outcome == CheckOutcome.Incomplete, not.Outcome + ": " + not.Note + "\n" + f.Log(not));
+        // The file then broken in a copy is the work's own, and the build stops on it before any test: nothing of the tests.
+        Assert.Equal("src/App/Booking.cs", not.Broke);
+        Assert.Contains("nothing shows that its tests use what it built", not.Note);
+
+        // The control: the work changed the helper, which the test process loaded as the copy built it.
+        var helper = f.Branch("helper", ("src/FixtureSupport/Numbers.cs", Numbers("1 + 1")));
+        var strict = await verifier.CandidateAsync(f.Run, profile, helper, start, null, [], default);
+        Assert.True(strict.Outcome == CheckOutcome.Passed, strict.Outcome + ": " + strict.Note + "\n" + f.Log(strict));
+        var origin = strict.Steps!.Single().Origin!;
+        Assert.Equal((OriginGrade.Strict, null), (OriginRules.Grade(origin), origin.Limit));
+        Assert.Contains(origin.Modules!, m => m is { Name: "FixtureSupport.dll", InCopy: true, Matches: true });
+        Assert.DoesNotContain(origin.Modules!, m => m.Name == "App.dll");   // the application was never loaded, and the work didn't touch it
+        Assert.Contains("every application project the work changed (src/FixtureSupport)", origin.Loaded.Why);
+        Assert.Null(strict.Probes);
+
+        // The work changed tests only: no application project of the copy is the work's, and the copy's build was what ran.
+        var tests = f.Branch("tests", ("tests/Suite.Tests/SuiteTests.cs", Tests("Holds") .Replace("}\n", " [Xunit.Fact] public void Also() => Xunit.Assert.Equal(2, FixtureSupport.Numbers.Two()); }\n")));
+        var only = await verifier.CandidateAsync(f.Run, profile, tests, start, null, [], default);
+        Assert.True(only.Outcome == CheckOutcome.Passed, only.Outcome + ": " + only.Note + "\n" + f.Log(only));
+        Assert.Equal(OriginGrade.Strict, OriginRules.Grade(only.Steps!.Single().Origin!));
+        Assert.Contains("The work changed no file of an application project in the copy", only.Steps!.Single().Origin!.Loaded.Why);
     }
 
     /// <summary>
