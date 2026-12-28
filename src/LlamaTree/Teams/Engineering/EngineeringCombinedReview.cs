@@ -60,10 +60,12 @@ internal static class EngineeringCombined
     /// recorded; one that was taken back or failed stays as not in. Called after everything that changes the run.
     /// </summary>
     /// <param name="opened">
-    /// Whether this is a kept run being opened, and not a run that has just changed. Opening is no event of the run, so
-    /// it writes no history: a go at landing that another has taken the place of stays exactly as it was kept, and what
-    /// a review was given (<see cref="CombinedReview"/>) is only ever what was noted when it was given out. One that
-    /// the file doesn't have is not made up from the go at landing as it is now: a review with none counts for nothing.
+    /// Whether this is a kept run being opened, and not a run that has just changed: read from its file, or told that
+    /// LlamaTree started again (<see cref="Restarted"/>). Opening is no event of the run, so it writes no history: a go
+    /// at landing that another has taken the place of stays exactly as it was kept, and what a review was given
+    /// (<see cref="CombinedReview"/>) is only ever what was noted when it was given out. One that the file doesn't
+    /// have is not made up from the go at landing as it is now, when the run is opened or by anything that happens in
+    /// it afterwards: a review with none counts for nothing, and is said to have none (<see cref="BindingMissing"/>).
     /// </param>
     public static void Sync(EngineeringRun run, bool opened = false)
     {
@@ -81,7 +83,10 @@ internal static class EngineeringCombined
                     if (at >= 0) landing.CombinedReviews.RemoveAt(at);
                     continue;
                 }
-                if (at < 0 && opened) continue;
+                // What a go was given is noted while it is in hand, from when it has its session, and never afterwards:
+                // one that is handed in or recorded with no note of it was not noted when it was given out (the file
+                // didn't have it), and what it was given is not made up from the go at landing as it is now.
+                if (at < 0 && (opened || a.Status is not (AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked))) continue;
                 // What it was given: the combined commit, for the branch as it was when the go at landing checked it.
                 var given = at >= 0 ? landing.CombinedReviews[at] : new CombinedReview(a.AttemptId, commit, tree, landing.Tip, Fresh: !run.Attempts.Any(o => o != a && o.SessionId == a.SessionId), Finished: false);
                 var now = given with { Finished = a.Status == AttemptStatus.Accepted && a.Verdict != null };
@@ -91,9 +96,16 @@ internal static class EngineeringCombined
         }
         foreach (var l in run.Landings.Where(l => l.CombinedReviews.Count > 0 || run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == l.Id)))
         {
-            if (opened && l != latest) continue;
+            // A go at landing that another has taken the place of is history: what it was called is what was kept, by
+            // the rules and the run as they were then, whether the run is being opened or has just changed. All that
+            // is still said of one is that a review of it that was waiting or under way when it was taken over came to
+            // nothing (the review was taken back with that); never while a run is opened, which is no event of the run.
+            if (l != latest && (opened || l.Combined != CombinedReviewState.Pending || Open(run, l) != null)) continue;
             if (l is not { Commit: { } commit, Tree: { } tree }) continue;
             var verdict = CombinedReviewRules.Judge(commit, tree, l.MovedTo ?? l.Tip, l.CombinedReviews);
+            // A review that is recorded with nothing kept of what it was given (the file didn't have it): it can't be
+            // held against this commit and this branch, so it counts for nothing, and that is what is said of it.
+            var unbound = verdict.State is CombinedReviewState.None or CombinedReviewState.Invalidated && Unbound(run, l);
             // Asked for, and nobody has it yet: under way, as far as the person is concerned.
             var waiting = verdict.State is CombinedReviewState.None or CombinedReviewState.Invalidated && l.MovedTo == null && Open(run, l) != null;
             // A review that is in counts only for a branch read after it came in and found where it was given for: the
@@ -112,6 +124,7 @@ internal static class EngineeringCombined
                 : held is var (state, why) ? (state, why, null, null)
                 : verdict.State == CombinedReviewState.None && l.MovedTo != null
                 ? (CombinedReviewState.Invalidated, (elsewhere != null ? elsewhere + " " : $"Your branch moved again (to {l.MovedTo[..Math.Min(10, l.MovedTo.Length)]}) ") + "after a review of the combined result was asked for, so what was to be reviewed won't land." + Again, null, null)
+                : unbound ? (CombinedReviewState.None, BindingMissing, null, null)
                 : (verdict.State, verdict.Why, counted?.Verdict, counted?.Summary);
             // Nothing found, by a session without the guard its role requires: not a clean review of what would land, as it isn't one of the result.
             var unguarded = counted is { Verdict: EngineeringScheduler.Clean } && LaunchRecord.Uncounted(counted.Launch);
@@ -134,6 +147,18 @@ internal static class EngineeringCombined
         }
         Relabel(run);
     }
+
+    /// <summary>
+    /// What is said of a go at landing whose review is recorded with nothing kept of what the review was given: it is
+    /// missing, and the review counts for nothing (as a review without its required guard is said to be that, and
+    /// isn't counted as clean). A new review can be asked for.
+    /// </summary>
+    public const string BindingMissing = "A review of the combined result is recorded, and what that review was given is missing: the run doesn't keep which commit it read, with which files, for your branch where. So it isn't counted as a review of what would land: not reviewed, and not verified on it. You can ask for a review of the combined result again.";
+
+    /// <summary>Whether a review of what <paramref name="l"/> combined was handed in and recorded with no note of what it was given kept on the go at landing.</summary>
+    private static bool Unbound(EngineeringRun run, EngineeringLanding l) =>
+        run.Tasks.Where(t => t.Kind == TaskKind.CombinedReview && t.LandingId == l.Id)
+            .Any(t => run.Attempts.Any(a => a.TaskId == t.Id && a.SessionId != null && a.Status == AttemptStatus.Accepted && a.Verdict != null && !l.CombinedReviews.Any(r => r.AttemptId == a.AttemptId)));
 
     /// <summary>
     /// Brings what each go at landing says of what it offers in line with the run as it is and the rules as they are

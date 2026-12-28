@@ -1,3 +1,4 @@
+using System.Text.Json;
 using LlamaTree.Teams.Engineering;
 
 namespace LlamaTree.Tests;
@@ -696,9 +697,7 @@ public class EngineeringProvenanceTests
             var (s, run) = AtLanding();
             Ok(s.Apply(run, new RecordLanding(Combined(), [Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-landed")]), T0));
             var landing = run.Landings[^1];
-            run.Tasks.Add(new EngineeringTask { Id = "cr", Kind = TaskKind.CombinedReview, Title = "Review combined result", Status = WorkStatus.Accepted, CurrentAttemptId = "cr1", LandingId = landing.Id });
-            run.Attempts.Add(new EngineeringAttempt { AttemptId = "cr1", TaskId = "cr", Status = AttemptStatus.Accepted, Verdict = EngineeringScheduler.Clean, SessionId = "fresh", InputCommits = ["landed"], FolderUnchanged = true, Launch = SeenStrictly.Launch() });
-            landing.Confirmed = "cr1";
+            ReviewCombined(run, landing);
             EngineeringCombined.Sync(run);
             Assert.Equal((true, ResultLabel.Verified, 1), (landing.Reviewed, landing.Label, landing.CombinedReviews.Count));
             // A file that has the review and not what it was given: nothing in it says which commit, for which branch.
@@ -720,6 +719,125 @@ public class EngineeringProvenanceTests
         Assert.NotEqual(ReviewFact.Clean, bare.Reviews);
     }
 
+    // ---------------------------------------------------------------- a kept run opened in full: read, told LlamaTree started again, and going on (closing review)
+
+    /// <summary>What "l1" combined, reviewed by a fresh session that found nothing, as the run keeps it: the go, and on the go at landing what that review was given, noted when it was given out.</summary>
+    private static void ReviewCombined(EngineeringRun run, EngineeringLanding landing)
+    {
+        run.Tasks.Add(new EngineeringTask { Id = "cr", Kind = TaskKind.CombinedReview, Title = "Review combined result", Status = WorkStatus.Accepted, CurrentAttemptId = "cr1", LandingId = landing.Id });
+        run.Attempts.Add(new EngineeringAttempt { AttemptId = "cr1", TaskId = "cr", Status = AttemptStatus.Accepted, Verdict = EngineeringScheduler.Clean, SessionId = "fresh", InputCommits = ["landed"], FolderUnchanged = true, Launch = SeenStrictly.Launch() });
+        landing.CombinedReviews.Add(new CombinedReview("cr1", landing.Commit!, landing.Tree!, landing.Tip, Fresh: true, Finished: true));
+        landing.Confirmed = "cr1";
+    }
+
+    /// <summary>
+    /// The run kept in <paramref name="folder"/>, opened as LlamaTree opens it when it starts (read, told that LlamaTree
+    /// started again, saved), and then going on: what its sessions used is read, as it is for a run that is over, and
+    /// the clock looks at it. Its go at landing <paramref name="at"/> as it was once opened, as it is after those, and
+    /// as the file then has it.
+    /// </summary>
+    private static async Task<(EngineeringLanding Opened, EngineeringLanding Later, EngineeringLanding Kept, EngineeringRun Run)> OpenedInFullAsync(string folder, int at)
+    {
+        var runs = new EngineeringRuns(folder);
+        Assert.Empty(await runs.OpenAsync());
+        var coordinator = runs.Of(Assert.Single(runs.All).RunId)!;
+        await using var _ = coordinator;
+        var opened = coordinator.Run.Copy().Landings[at];
+        Ok(await coordinator.SendAsync(new RecordUsage([])));
+        Ok(await coordinator.SendAsync(new Tick()));
+        var later = coordinator.Run.Copy();
+        return (opened, later.Landings[at], Assert.Single(new EngineeringStore(folder).Load().Runs).Landings[at], later);
+    }
+
+    [Fact]
+    public async Task Opening_a_kept_run_in_full_and_what_happens_in_it_afterwards_make_up_no_record_of_what_a_review_of_what_would_land_was_given()
+    {
+        using var temp = new TempFolder();
+        async Task<(EngineeringLanding Opened, EngineeringLanding Later, EngineeringLanding Kept, EngineeringRun Run)> OpenedAsync(bool bound)
+        {
+            var (s, run) = AtLanding();
+            Ok(s.Apply(run, new RecordLanding(Combined(), [Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-landed")]), T0));
+            var landing = run.Landings[^1];
+            ReviewCombined(run, landing);
+            EngineeringCombined.Sync(run);
+            Assert.Equal((true, ResultLabel.Verified, 1), (landing.Reviewed, landing.Label, landing.CombinedReviews.Count));
+            // A file that has the review and not what it was given: nothing in it says which commit, for which branch.
+            if (!bound) landing.CombinedReviews.Clear();
+            var folder = Path.Combine(temp.Path, bound ? "bound" : "unbound");
+            new EngineeringStore(folder).Save(run);
+            return await OpenedInFullAsync(folder, 0);
+        }
+
+        // The control: kept with it, it counts when the run is opened, afterwards, and as the file has it.
+        var whole = await OpenedAsync(bound: true);
+        Assert.All(new[] { whole.Opened, whole.Later, whole.Kept }, l => Assert.Equal((CombinedReviewState.Valid, ReviewFact.Clean, true, ResultLabel.Verified, 1), (l.Combined, l.Reviews, l.Reviewed, l.Label, l.CombinedReviews.Count)));
+        // Kept without it: nothing is written in for it, when LlamaTree is told it started again or by anything that
+        // happens in the run after that. The review counts for nothing, and what it was given is said to be missing.
+        var bare = await OpenedAsync(bound: false);
+        Assert.All(new[] { bare.Opened, bare.Later, bare.Kept }, l =>
+        {
+            Assert.Empty(l.CombinedReviews);
+            Assert.Equal((CombinedReviewState.None, false, null), (l.Combined, l.Reviewed, l.Label));
+            Assert.NotEqual(ReviewFact.Clean, l.Reviews);
+            Assert.Equal(EngineeringCombined.BindingMissing, l.CombinedWhy);
+            Assert.Contains("what that review was given is missing", EngineeringCombined.Text(l));
+            Assert.Contains("That combination is checked, not verified", EngineeringLandings.Combined(l));
+        });
+        // And a review of it can be asked for again: the one that is recorded stands in nobody's way.
+        Assert.Null(EngineeringCombined.WhyNot(bare.Run));
+    }
+
+    [Fact]
+    public async Task Opening_a_kept_run_in_full_leaves_what_an_earlier_check_against_the_branch_combined_called_what_it_was_kept_as()
+    {
+        using var temp = new TempFolder();
+        // What a check against the branch combined was reviewed clean and called verified. Its pass is then one the
+        // rules as they are read as given by earlier rules: said of that go now, it would be called nothing.
+        async Task<(EngineeringLanding Opened, EngineeringLanding Later, EngineeringLanding Kept, EngineeringRun Run, string Was)> OpenedAsync(bool superseded)
+        {
+            var (s, run) = AtLanding();
+            Ok(s.Apply(run, new RecordLanding(Combined(), [Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-landed")]), T0));
+            var first = run.Landings[^1];
+            first.Note = EngineeringLandings.Combined(first);   // as a go at landing writes it
+            ReviewCombined(run, first);
+            Ok(s.Apply(run, new Tick(), T0));
+            Assert.Equal((CombinedReviewState.Valid, true, ResultLabel.Verified), (first.Combined, first.Reviewed, first.Label));
+            if (superseded)
+            {
+                // The branch moved again and the result was checked against it again: that go is the one to take from now.
+                Ok(s.Apply(run, new OfferLanding("l2", "candidate", "main", "tip2"), T0.AddMinutes(5)));
+                var second = Combined();
+                (second.Id, second.Tip, second.Commit, second.Tree) = ("l2", "tip2", "landed2", "tree-landed2");
+                Ok(s.Apply(run, new RecordLanding(second, [Made(run, CheckPurpose.Landing, "landed2", "tree-landed2", "e-landed2")]), T0.AddMinutes(5)));
+                Assert.Equal((2, ResultLabel.Verified), (run.Landings.Count, run.Landings[0].Label));
+            }
+            run.Evidence.Single(e => e.EvidenceId == "e-landed").PolicyVersion = 3;
+            var was = JsonSerializer.Serialize(run.Landings[0], EngineeringRun.Json);
+            var folder = Path.Combine(temp.Path, superseded ? "earlier" : "latest");
+            new EngineeringStore(folder).Save(run);
+            var (opened, later, kept, now) = await OpenedInFullAsync(folder, 0);
+            return (opened, later, kept, now, was);
+        }
+
+        // The control: while it is the latest go, the one there is something to take from, it is called what it is by the rules as they are.
+        var latest = await OpenedAsync(superseded: false);
+        Assert.All(new[] { latest.Opened, latest.Later, latest.Kept }, l =>
+        {
+            Assert.Equal((CombinedReviewState.Valid, true, null), (l.Combined, l.Reviewed, l.Label));
+            Assert.Contains("don't show a pass of each of the run's sets of checks", l.NotVerifiedWhy);
+        });
+        // Once another go has taken its place it is history: opened in full, and with the run going on afterwards, it is
+        // exactly as it was kept, what it was called, why, its reviews and its note included.
+        var earlier = await OpenedAsync(superseded: true);
+        Assert.All(new[] { earlier.Opened, earlier.Later, earlier.Kept }, l =>
+        {
+            Assert.Equal((ResultLabel.Verified, true, null), (l.Label, l.Reviewed, l.NotVerifiedWhy));
+            Assert.Equal(earlier.Was, JsonSerializer.Serialize(l, EngineeringRun.Json));
+        });
+        var record = EngineeringRecord.Build(earlier.Run, _ => null, T0);
+        Assert.Equal((false, null, ResultLabel.Verified), (record["landings"]![0]!["current"]!.GetValue<bool>(), record["landings"]![0]!["label"]?.GetValue<string>(), record["landings"]![0]!["wasCalled"]?.GetValue<string>()));
+    }
+
     [Fact]
     public void What_would_land_isnt_verified_on_a_kept_pass_with_no_steps_in_it_or_beside_a_failure_of_the_same_checks_on_that_commit()
     {
@@ -728,9 +846,7 @@ public class EngineeringProvenanceTests
             var (s, run) = AtLanding();
             Ok(s.Apply(run, new RecordLanding(Combined(), [Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-landed")]), T0));
             var landing = run.Landings[^1];
-            run.Tasks.Add(new EngineeringTask { Id = "cr", Kind = TaskKind.CombinedReview, Title = "Review combined result", Status = WorkStatus.Accepted, CurrentAttemptId = "cr1", LandingId = landing.Id });
-            run.Attempts.Add(new EngineeringAttempt { AttemptId = "cr1", TaskId = "cr", Status = AttemptStatus.Accepted, Verdict = EngineeringScheduler.Clean, SessionId = "fresh", InputCommits = ["landed"], FolderUnchanged = true, Launch = SeenStrictly.Launch() });
-            landing.Confirmed = "cr1";
+            ReviewCombined(run, landing);
             kept(run);
             EngineeringCombined.Sync(run);
             return landing;
@@ -771,6 +887,7 @@ public class EngineeringProvenanceTests
         var go = new EngineeringAttempt { AttemptId = "cr1", TaskId = "cr", Status = AttemptStatus.Accepted, Verdict = EngineeringScheduler.Clean, SessionId = "fresh", InputCommits = ["landed"], Guard = Words, FolderUnchanged = true };
         run.Attempts.Add(go);
         landing.Confirmed = go.AttemptId;
+        landing.CombinedReviews.Add(new CombinedReview(go.AttemptId, landing.Commit!, landing.Tree!, landing.Tip, Fresh: true, Finished: true));   // what it was given, as noted when it was given out
 
         // Its guard seen: clean, and what would land is verified (the control).
         go.Launch = NeverSeen();

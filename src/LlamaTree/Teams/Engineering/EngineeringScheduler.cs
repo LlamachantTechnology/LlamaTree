@@ -435,7 +435,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             EngineeringIsolation.Sync(run);
             Ready(run, now);
             Dispatch(run, now);
-            EngineeringCombined.Sync(run);
+            // LlamaTree starting again is the run being opened, not something that happened in it: nothing is noted of a
+            // review of what would land that the file didn't have, and a go at landing that isn't the latest stays as kept.
+            EngineeringCombined.Sync(run, opened: command is Restarted);
             if (command is AnswerQuestion or AcceptException or Release or Retry or RequestFix or RaiseBudget) run.Interventions++;
             foreach (var a in underWay.Where(a => !AttemptStatus.Active(a.Status))) a.EndedAt ??= now;
         }
