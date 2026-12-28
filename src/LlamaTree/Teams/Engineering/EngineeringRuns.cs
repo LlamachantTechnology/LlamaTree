@@ -90,10 +90,16 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             stop.Dispose();
             throw new ArgumentException("That is already being prepared.");
         }
-        // Asked for again, so the branch may not be where it was: what was offered for it is not offered from here on.
-        offered.TryRemove(runId, out _);
-        unoffered.TryRemove(runId, out _);
-        unseen.TryRemove(runId, out _);
+        // Asked for again, so the branch may not be where it was: what was offered for it is not offered from here on,
+        // and no look at the branch that began before this puts anything back (it counts as begun after them all).
+        var order = looks.GetOrAdd(runId, _ => new Looks());
+        lock (order)
+        {
+            order.Stands = ++order.Begun;
+            offered.TryRemove(runId, out _);
+            unoffered.TryRemove(runId, out _);
+            unseen.TryRemove(runId, out _);
+        }
         targets[runId] = folder;
         Changed?.Invoke(coordinator.Run);
         return Task.Run(async () =>
@@ -198,10 +204,31 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// <summary>Reads where a folder's branch is, in place of <see cref="EngineeringLandings.WhereAsync"/>: for a test whose folder can't be read.</summary>
     internal Func<string, CancellationToken, Task<(string? Tip, string? Branch)>> Where { get; set; } = EngineeringLandings.WhereAsync;
 
+    /// <summary>
+    /// The looks at one run's branch, in the order they began. Two can be under way at once (the window asks, the
+    /// lead's tool asks, a review comes in), and the one that began first may be the one that ends last, with the
+    /// branch as it was before the other read it. What stands is what the look that began latest found: a look that
+    /// ends after one begun later has said what it found says nothing.
+    /// </summary>
+    private sealed class Looks
+    {
+        /// <summary>How many looks have begun; a look's number is this as it began.</summary>
+        public long Begun;
+        /// <summary>The number of the look whose finding stands now.</summary>
+        public long Stands;
+        /// <summary>One look at a time says what it found: what it tells the run and what is offered here are of the same look.</summary>
+        public readonly SemaphoreSlim Turn = new(1, 1);
+    }
+
+    private readonly ConcurrentDictionary<string, Looks> looks = new(StringComparer.Ordinal);
+
     private async Task SeeAsync(string runId, EngineeringLanding latest, string folder, bool own = false)
     {
         (string? Tip, string? Branch) where;
         string? trouble = null;
+        var order = looks.GetOrAdd(runId, _ => new Looks());
+        long number;
+        lock (order) number = ++order.Begun;
         // A review of what this go combined that is in now, before the branch is read: the only one this look can make count.
         var review = Of(runId)?.Run.Landings.FirstOrDefault(l => l.Id == latest.Id)?.CombinedReviews.LastOrDefault(r => r.Finished)?.AttemptId;
         try
@@ -211,23 +238,61 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             where = await Where(folder, default);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { (where, trouble) = ((null, null), ex.Message); }
-        if (!own && Landing(runId)) return;   // asked for anew meanwhile: that go decides
+        await order.Turn.WaitAsync();
+        try
+        {
+            await SawAsync(runId, latest, own, order, number, where, trouble, review);
+        }
+        finally
+        {
+            order.Turn.Release();
+        }
+    }
+
+    /// <summary>
+    /// What one look found, said: to the run (where a review of what was combined was asked for) and in what is
+    /// offered here, as one. Nothing is said by a look that began before the one whose finding stands.
+    /// </summary>
+    private async Task SawAsync(string runId, EngineeringLanding latest, bool own, Looks order, long number, (string? Tip, string? Branch) where, string? trouble, string? review)
+    {
+        // Whether this look is still the latest to have said anything; it is from here on when it is.
+        bool Latest()
+        {
+            if (order.Stands > number) return false;
+            order.Stands = number;
+            return true;
+        }
+        // Asked for anew meanwhile: that go decides, and its own look at its end is not put behind this one.
+        if (!own && Landing(runId)) return;
+        lock (order) if (!Latest()) return;
         // With a review of what was combined asked for, what was seen is kept with the run, whatever it was: moved
         // (to another commit, or to another branch at the same one) the review is of something that won't land; not
         // readable, it isn't counted while that lasts; where it was, a review that was in before this look counts from here on.
         var reviewed = Of(runId) is { } c && c.Run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == latest.Id) ? c : null;
         if (trouble == null && where.Tip == latest.Tip && where.Branch == latest.Branch)
         {
+            // The run is told first: until it is offered here nothing more is said than before. A go asked for
+            // while the run was being told has taken back everything offered, and this doesn't put it there again.
             if (reviewed != null) await reviewed.SendAsync(new LandingSeen(latest.Id, where.Tip, where.Branch, null, review));
-            offered[runId] = latest.Id;
-            unseen.TryRemove(runId, out _);
+            lock (order)
+            {
+                if (!Latest()) return;
+                offered[runId] = latest.Id;
+                unseen.TryRemove(runId, out _);
+            }
             return;
         }
+        // Not offered any more from before the run is told: whoever is told the run changed (its review no longer
+        // counts) is shown it with nothing to take, never with the command for the branch as it was.
+        lock (order)
+        {
+            if (!Latest()) return;
+            offered.TryRemove(runId, out _);
+            unseen[runId] = trouble != null
+                ? $"LlamaTree couldn't read your branch just now ({trouble}), so what was checked for it as it was at {Short(latest.Tip)} isn't offered. Check it against your branch again."
+                : $"Your branch has moved since the result was checked against it (it was at {Short(latest.Tip)}{(latest.Branch != null ? " on " + latest.Branch : "")}, and is at {Short(where.Tip)}{(where.Branch != null ? " on " + where.Branch : "")} now), so what was checked for it as it was isn't offered. Check it against your branch again.";
+        }
         if (reviewed != null) await reviewed.SendAsync(new LandingSeen(latest.Id, where.Tip, where.Branch, trouble ?? (where.Tip == null ? "no commit could be read there" : null), null));
-        offered.TryRemove(runId, out _);
-        unseen[runId] = trouble != null
-            ? $"LlamaTree couldn't read your branch just now ({trouble}), so what was checked for it as it was at {Short(latest.Tip)} isn't offered. Check it against your branch again."
-            : $"Your branch has moved since the result was checked against it (it was at {Short(latest.Tip)}{(latest.Branch != null ? " on " + latest.Branch : "")}, and is at {Short(where.Tip)}{(where.Branch != null ? " on " + where.Branch : "")} now), so what was checked for it as it was isn't offered. Check it against your branch again.";
     }
 
     private readonly ConcurrentDictionary<string, string> trouble = new(StringComparer.Ordinal);

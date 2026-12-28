@@ -497,6 +497,78 @@ public class EngineeringCombinedReviewTests
         Assert.Equal((EngineeringCombined.Unconfirmed, null, false), (before.Combined, before.Label, before.Reviewed));
     }
 
+    // ---------------------------------------------------------------- two looks at the branch at once (review 3)
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Of_two_looks_at_the_branch_at_once_the_one_begun_later_is_what_stands_whichever_of_them_ends_last(bool earlierEndsLast)
+    {
+        var (b, landed, _, _, _) = await UnderReviewAsync();
+        await using var __ = b;
+        await b.AgreeAsync("checked against the branch as it is", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
+        Assert.Equal(landed.Id, b.Runs.Sight(b.RunId).Current);
+
+        // Each look reads the branch and is then held with what it read: the first with the branch where it was checked, the second with it moved.
+        var (first, second) = (b.Barrier(), b.Barrier());
+        var looks = 0;
+        b.Runs.Where = async (folder, ct) =>
+        {
+            var n = Interlocked.Increment(ref looks);
+            var where = await EngineeringLandings.WhereAsync(folder, ct);
+            if (n == 1) await first.HoldAsync();
+            else if (n == 2) await second.HoldAsync();
+            return where;
+        };
+        var earlier = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        await first.ReachedAsync();
+        b.Repo.Commit(("moved-again.txt", "1\n"));
+        var later = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        await second.ReachedAsync();
+        if (earlierEndsLast)
+        {
+            second.Open();
+            await later;
+            first.Open();
+            await earlier;
+        }
+        else
+        {
+            first.Open();
+            await earlier;
+            second.Open();
+            await later;
+        }
+
+        // Nobody has looked since (a third look would put it right, and hide what the two left): the branch has moved, and that is what stands.
+        Assert.Equal(2, looks);
+        var sight = b.Runs.Sight(b.RunId);
+        Assert.Null(sight.Current);
+        Assert.Contains("Your branch has moved", sight.Unseen);
+        var offer = EngineeringBoard.Offer(b.Run, sight)!;
+        Assert.Equal((false, null), (offer.Current, offer.Commit));
+        Assert.Contains("Your branch has moved", offer.Withheld);
+        Assert.Null(b.Runs.PageOf(b.Run)["take"]?["command"]);
+        Assert.Equal((b.Head(), CombinedReviewState.Invalidated), (b.Run.Landings[^1].MovedTo, b.Run.Landings[^1].Combined));
+    }
+
+    [Fact]
+    public async Task Nobody_is_told_the_branch_moved_while_the_command_for_the_branch_as_it_was_is_still_offered()
+    {
+        var (b, landed, _, _, _) = await UnderReviewAsync();
+        await using var __ = b;
+        Assert.Equal(landed.Id, b.Runs.Sight(b.RunId).Current);
+        // Everything anyone is told of the run from here on, as it would be shown at that moment: what the run says of the branch, and what is offered with it.
+        var told = new System.Collections.Concurrent.ConcurrentQueue<(string? MovedTo, string? Offered)>();
+        b.Runs.Changed += r => told.Enqueue((r.Landings[^1].MovedTo, EngineeringBoard.Offer(r, b.Runs.Sight(r.RunId))?.Commit));
+
+        b.Repo.Commit(("moved-again.txt", "1\n"));
+        await b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+
+        Assert.Contains(told, t => t.MovedTo == b.Head());   // the control: it was told
+        Assert.DoesNotContain(told, t => t.MovedTo != null && t.Offered != null);
+    }
+
     // ---------------------------------------------------------------- a stopped run that has goes at landing (review 2)
 
     [Fact]
