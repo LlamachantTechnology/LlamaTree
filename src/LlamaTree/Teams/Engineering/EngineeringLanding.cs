@@ -77,6 +77,12 @@ internal sealed class EngineeringLanding
     /// <summary>For the result itself: the label the run gave it (a <see cref="ResultLabel"/>), which landing it unchanged doesn't raise. Null for a combination.</summary>
     public string? Label { get; set; }
     /// <summary>
+    /// For a combination a fresh session reviewed clean: why it still isn't called verified (its own checks' tests are
+    /// known by number only, where they took their code from wasn't observed strictly, the run's own result isn't
+    /// verified), in words. Null when nothing keeps it from that, when no such review counts, and in a run kept before this was noted.
+    /// </summary>
+    public string? NotVerifiedWhy { get; set; }
+    /// <summary>
     /// What the person's kept examples show of what is offered (an <see cref="OriginState"/>), and why in words: the
     /// same examples the result was held to, applied to this very tree. Null when the run keeps none, or nothing is offered.
     /// </summary>

@@ -43,6 +43,12 @@ internal static class OriginGrade
     public const string Preview = "preview";
     /// <summary>A file broken in the copy made the tests themselves come out differently: they read the copy. Which files they loaded wasn't observed.</summary>
     public const string Noticed = "noticed";
+    /// <summary>
+    /// The test process loaded the copy's own build, and every project in the copy is a test project: the code those
+    /// tests are there to test may be none of the copy's (a package, another repository), and was matched to no build.
+    /// A pass, and never called strict (<see cref="StepOrigin.Limit"/>).
+    /// </summary>
+    public const string TestsOnly = "tests-only";
     /// <summary>Nothing shows where the tests took their code from.</summary>
     public const string Unproven = "unproven";
     /// <summary>The tests used code that isn't the candidate's: from another folder, or with other contents than were built.</summary>
@@ -71,8 +77,12 @@ internal sealed record ProbeTried(string File, bool? Noticed, bool BeforeTests, 
 /// <param name="Loaded">Whether the application code the tests loaded is the candidate's.</param>
 /// <param name="Behaviour">Whether the behaviour asked for was covered (<see cref="AcceptanceRules"/>): filled in from the kept examples, not from the step.</param>
 internal sealed record StepOrigin(int Step, string Adapter, bool Preview, OriginFact Build, OriginFact Tests, OriginFact Loaded, OriginFact Behaviour,
-    IReadOnlyList<ModuleSeen>? Modules = null, IReadOnlyList<ProbeTried>? Probed = null)
+    IReadOnlyList<ModuleSeen>? Modules = null, IReadOnlyList<ProbeTried>? Probed = null, string? Limit = null)
 {
+    // Limit: why the step is short of strict though each of its facts is shown, in words; null when nothing limits it
+    // (and in a run kept before this was noted). Set where what was observed is the copy's own build of test projects
+    // only (OriginGrade.TestsOnly).
+
     /// <summary>Said of <see cref="Behaviour"/> until the kept examples have been applied to the same tree.</summary>
     public static readonly OriginFact NoBehaviour = OriginFact.NotShown("The kept examples haven't been applied to this tree.");
 
@@ -113,8 +123,22 @@ internal static class OriginRules
         if (o.Tests.State != OriginState.Shown || o.Loaded.State != OriginState.Shown) return OriginGrade.Unproven;
         if (o.Adapter == "probe") return OriginGrade.Noticed;
         if (o.Build.State is not (OriginState.Shown or OriginState.NotApplicable)) return OriginGrade.Unproven;
-        return o.Preview ? OriginGrade.Preview : OriginGrade.Strict;
+        return o.Preview ? OriginGrade.Preview : o.Limit != null ? OriginGrade.TestsOnly : OriginGrade.Strict;
     }
+
+    /// <summary>
+    /// Why a step that passed with <paramref name="grade"/> is short of strict, in words for the person; null for
+    /// <see cref="OriginGrade.Strict"/>. Only a strict step can stand behind "Verified": each of these is a pass of
+    /// the checks, called what it is.
+    /// </summary>
+    public static string? Short(string grade, StepOrigin? o = null) => grade switch
+    {
+        OriginGrade.Strict => null,
+        OriginGrade.Preview => "where its application module is found from was asked of a second process (a preview), and what its tests loaded wasn't observed",
+        OriginGrade.Noticed => "a file broken in a copy changed how its tests came out, which shows that they read the copy, and not which application code they loaded",
+        OriginGrade.TestsOnly => o?.Limit is { Length: > 0 } limit ? char.ToLowerInvariant(limit[0]) + limit[1..].TrimEnd('.') : "every project in the copy is a test project, so the code under test was matched to no build",
+        _ => "where its tests took their code from wasn't recorded",
+    };
 
     /// <summary>
     /// Whether a step that ended well, with <paramref name="o"/> known of it, counts as a pass, and the sentence that
@@ -130,6 +154,7 @@ internal static class OriginRules
             OriginGrade.Strict => new(CheckOutcome.Passed, grade, $"\"{line}\" tested this candidate: {o.Loaded.Why}"),
             OriginGrade.Preview => new(CheckOutcome.Passed, grade, $"\"{line}\": {o.Loaded.Why} This is a preview: it says where the code is found from, not what was loaded."),
             OriginGrade.Noticed => new(CheckOutcome.Passed, grade, $"\"{line}\": {o.Loaded.Why}"),
+            OriginGrade.TestsOnly => new(CheckOutcome.Passed, grade, $"\"{line}\": {o.Loaded.Why} {o.Limit} This is a pass, and isn't called strict."),
             _ when o.Tests.State != OriginState.Shown => new(CheckOutcome.Incomplete, grade, $"\"{line}\": {o.Tests.Why} Nothing can be said of where its tests take their code from."),
             _ when o.Build.State == OriginState.Shown => new(CheckOutcome.Incomplete, grade, $"\"{line}\" builds the copy it is given ({o.Build.Why.TrimEnd('.')}), and nothing shows that its tests use what it built: {o.Loaded.Why} "
                 + "A pass from it isn't taken as one. Accept it as it is with the reason, or give checks whose tests can be seen to use the copy."),
@@ -519,7 +544,13 @@ internal static partial class DotNetOrigin
             loaded = OriginFact.Shown($"The test process loaded {string.Join(", ", good.Select(m => $"{m.Name} ({Short(m.Hash)})").Distinct())}, the same contents as the build in the copy"
                 + (copies > 0 ? $"; {(copies == good.Count ? "from" : "some from")} a copy of it elsewhere ({good.First(m => !m.InCopy).Path}), which is the same code." : "."));
         }
-        return new StepOrigin(step, "dotnet", false, buildFact, tests, loaded, StepOrigin.NoBehaviour, seen);
+        // Every project in the copy is a test project: what was matched to the copy's build is the tests themselves.
+        // The code they are there to test may be none of the copy's (a package, another repository's build), and a
+        // test assembly doesn't say which application assembly it used: shown as loaded, and never called strict.
+        var limit = app.Count == 0 && loaded.State == OriginState.Shown
+            ? $"Every project in the copy is a test project ({string.Join(", ", under.Order(StringComparer.Ordinal))}): the tests themselves are the copy's build, and whatever application code they test isn't a project of the copy, so it was matched to no build."
+            : null;
+        return new StepOrigin(step, "dotnet", false, buildFact, tests, loaded, StepOrigin.NoBehaviour, seen, Limit: limit);
     }
 
     /// <summary>

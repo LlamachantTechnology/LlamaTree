@@ -1325,7 +1325,7 @@ public class EngineeringVerificationTests
         var attempt = f.Attempt(f.Kind(TaskKind.Verification));
         var pass = new EngineeringEvidence
         {
-            ProfileId = "checks", ProfileVersion = f.Run.Checks[0].Version, PlanRevision = f.Run.PlanRevision, CandidateCommit = attempt.InputCommits[0], Outcome = CheckOutcome.Passed, Tests = 10,
+            ProfileId = "checks", ProfileVersion = f.Run.Checks[0].Version, PlanRevision = f.Run.PlanRevision, CandidateCommit = attempt.InputCommits[0], TreeId = EngineeringBehaviour.TreeOf(f.Run, attempt.InputCommits[0])!, Outcome = CheckOutcome.Passed, Tests = 10,
             BaselineId = "some other trying of the checks", Steps = [],
         };
         await f.Coordinator.SendAsync(new RecordChecks(attempt.AttemptId, [pass]));

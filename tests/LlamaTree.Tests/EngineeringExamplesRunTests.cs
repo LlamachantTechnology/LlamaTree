@@ -208,7 +208,11 @@ public class EngineeringExamplesRunTests
         Assert.Equal(4, b.Run.Behaviour.Count);   // the starting commit once, and each result once
         await b.ReviewAsync(EngineeringScheduler.Clean, "review-3");
         var verified = await b.AgreeAsync("the fix, reviewed", RunStatus.Verified);
-        Assert.Equal((CheckFact.Passed, ResultLabel.Verified, OriginState.Shown, 2), (verified.Decision.Checks, verified.Decision.Label, verified.Decision.Behaviour, verified.Run.FixRound));
+        // (Its check is a script around msbuild: checks passed, the examples shown, and not verified for that alone.
+        // Seen strictly, the same run is verified: the examples keep nothing from it now.)
+        Assert.Equal((CheckFact.Passed, ResultLabel.ChecksPassed, OriginState.Shown, 2), (verified.Decision.Checks, verified.Decision.Label, verified.Decision.Behaviour, verified.Run.FixRound));
+        SeenStrictly.ShortByOriginOnly(verified.Decision);
+        Assert.Equal(ResultLabel.Verified, SeenStrictly.IfStrict(verified.Run).Label);
         Assert.Contains("\"adjacent\" didn't on the commit the run started from", verified.Decision.BehaviourWhy);
         Offers(verified, EngineeringBoard.Take(fixedCommit));
         // Each step of each go says what the examples show of the tree it ran on: the fourth fact of its origin.
@@ -218,14 +222,14 @@ public class EngineeringExamplesRunTests
         // LlamaTree closes and starts again: the examples, and what applying them came to, are read back as they were, and nothing is applied again.
         await b.ReopenAsync();
         var reopened = await b.AgreeAsync("opened again", RunStatus.Verified);
-        Assert.Equal((ResultLabel.Verified, OriginState.Shown, 4), (reopened.Decision.Label, reopened.Decision.Behaviour, reopened.Run.Behaviour.Count));
+        Assert.Equal((ResultLabel.ChecksPassed, ResultLabel.Verified, OriginState.Shown, 4), (reopened.Decision.Label, SeenStrictly.IfStrict(reopened.Run).Label, reopened.Decision.Behaviour, reopened.Run.Behaviour.Count));
         Assert.Equal(verified.Page["acceptance"]!.ToJsonString(), reopened.Page["acceptance"]!.ToJsonString());
 
         // ---- Unchanged, the examples are not applied again, whatever is looked at: what was shown stays.
         await b.Dispatch.PumpAsync();
         await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
         Assert.Equal(4, b.Run.Behaviour.Count);
-        Assert.Equal(ResultLabel.Verified, (await b.AgreeAsync("looked at again, nothing changed", RunStatus.Verified)).Decision.Label);
+        Assert.Equal(ResultLabel.Verified, SeenStrictly.IfStrict((await b.AgreeAsync("looked at again, nothing changed", RunStatus.Verified)).Run).Label);
 
         // ---- The kept evaluator is changed on disk: it isn't run, what was shown no longer counts, and nothing is called verified.
         var kept = ExamplesFile(b, 1);
@@ -235,7 +239,7 @@ public class EngineeringExamplesRunTests
         await b.UntilAsync(() => b.Run.Behaviour.Count == 6 && b.Dispatch.Idle, "the changed files to be found");
         Assert.All(b.Run.Behaviour.TakeLast(2), e => Assert.True(e.Outcome == BehaviourOutcome.Broken && e.LogRef == null && e.Message!.EndsWith(" It wasn't run."), e.Message));
         var changed = await b.AgreeAsync("the kept evaluator changed on disk", RunStatus.Verified);
-        Assert.Equal((ResultLabel.ChecksPassed, OriginState.NotShown), (changed.Decision.Label, changed.Decision.Behaviour));
+        Assert.Equal((ResultLabel.ChecksPassed, ResultLabel.ChecksPassed, OriginState.NotShown), (changed.Decision.Label, SeenStrictly.IfStrict(changed.Run).Label, changed.Decision.Behaviour));
         Assert.Contains(changed.Decision.Notes, n => n.Contains("don't show that the result does what was asked"));
         // And it is found once: looked at again while still changed, nothing more is noted.
         await b.Dispatch.PumpAsync();
@@ -246,7 +250,7 @@ public class EngineeringExamplesRunTests
         await b.Dispatch.PumpAsync();
         await b.UntilAsync(() => b.Run.Behaviour.Count == 8 && b.Dispatch.Idle, "the examples to be applied again");
         Assert.Equal([(BehaviourRole.Base, BehaviourOutcome.FailedExpectation), (BehaviourRole.Repaired, BehaviourOutcome.Passed)], b.Run.Behaviour.TakeLast(2).Select(e => (e.Role, e.Outcome)));
-        Assert.Equal((ResultLabel.Verified, OriginState.Shown), ((await b.AgreeAsync("the kept evaluator as it was", RunStatus.Verified)) is { } again ? (again.Decision.Label, again.Decision.Behaviour) : default));
+        Assert.Equal((ResultLabel.Verified, OriginState.Shown), ((await b.AgreeAsync("the kept evaluator as it was", RunStatus.Verified)) is { } again ? (SeenStrictly.IfStrict(again.Run).Label, again.Decision.Behaviour) : default));
 
         // ---- The person gives a new version: the first stays kept, nothing shown under it counts, and the new one is applied to both commits.
         var reapplied = b.Examples = b.Barrier();
@@ -258,7 +262,7 @@ public class EngineeringExamplesRunTests
         Assert.NotEqual(set.Identity, newer.Identity);
         Assert.Equal(original, File.ReadAllText(kept));   // version 1 is where it was
         var pending = await b.AgreeAsync("a new version of the examples, not applied yet", RunStatus.Verified);
-        Assert.Equal((ResultLabel.ChecksPassed, OriginState.NotShown), (pending.Decision.Label, pending.Decision.Behaviour));
+        Assert.Equal((ResultLabel.ChecksPassed, ResultLabel.ChecksPassed, OriginState.NotShown), (pending.Decision.Label, SeenStrictly.IfStrict(pending.Run).Label, pending.Decision.Behaviour));
         Assert.Contains("8 earlier results were made with other examples or another evaluator", pending.Decision.BehaviourWhy);
         Assert.Equal(2, pending.Page["acceptance"]!["stillToRun"]!.AsArray().Count);
         b.Examples = null;
@@ -266,7 +270,7 @@ public class EngineeringExamplesRunTests
         await b.UntilAsync(() => b.Run.Behaviour.Count == 10 && b.Dispatch.Idle, "the new version to be applied");
         Assert.All(b.Run.Behaviour.TakeLast(2), e => Assert.Equal((2, newer.Identity), (e.Version, e.Identity)));
         var held2 = await b.AgreeAsync("the new version applied", RunStatus.Verified);
-        Assert.Equal((ResultLabel.Verified, OriginState.Shown), (held2.Decision.Label, held2.Decision.Behaviour));
+        Assert.Equal((ResultLabel.ChecksPassed, ResultLabel.Verified, OriginState.Shown), (held2.Decision.Label, SeenStrictly.IfStrict(held2.Run).Label, held2.Decision.Behaviour));
         Assert.Equal([false, false, false, false, false, false, false, false, true, true], held2.Page["acceptance"]!["applied"]!.AsArray().Select(a => a!["counts"]!.GetValue<bool>()));
         // Only the person's own versions are taken, each newer than the last and for this run's starting commit; and results under anything else say nothing.
         Assert.Equal(EngineeringScheduler.WrongExamples, (await b.Coordinator.SendAsync(new KeepAcceptance(set))).Code);
@@ -296,7 +300,7 @@ public class EngineeringExamplesRunTests
         Assert.Equal((BehaviourRole.Landing, BehaviourOutcome.FailedExpectation, "contained"), (b.Run.Behaviour[^1].Role, b.Run.Behaviour[^1].Outcome, b.Run.Behaviour[^1].Example));
         var refused = await b.AgreeAsync("the branch moved to where the examples don't hold", RunStatus.Verified, withheld: "contained");
         Assert.All(refused.All, t => Assert.DoesNotContain("git merge --ff-only", t));
-        Assert.Equal((ResultLabel.Verified, OriginState.Shown), (refused.Decision.Label, refused.Decision.Behaviour));   // the run's own result is what it was
+        Assert.Equal((ResultLabel.ChecksPassed, ResultLabel.Verified, OriginState.Shown), (refused.Decision.Label, SeenStrictly.IfStrict(refused.Run).Label, refused.Decision.Behaviour));   // the run's own result is what it was
 
         // Nothing was left in the repository by any of it, and the kept files are as recorded.
         Assert.Equal("", b.Repo.Git("status", "--porcelain"));
@@ -307,12 +311,101 @@ public class EngineeringExamplesRunTests
     private static string? ExamplesLog(Bench b, BehaviourEvidence e) => b.Runs.Store.ReadArtifact(b.RunId, e.LogRef!);
     private static void Offers(EngineeringReliabilityTests.Shown shown, string command) => Assert.All(shown.All, t => Assert.Contains(command, t));
 
+    // ---------------------------------------------------------------- a failure the examples show, decided on, and the examples changed under the decision
+
+    /// <summary>The evaluator with one more example, named <paramref name="name"/>: that the booking 10–11 inside 9–12 overlaps it.</summary>
+    private static string WithNested(string name) => Evaluator.Replace("  </Target>",
+        $"    <MSBuild Projects=\"$(Checkout)/booking.proj\" Targets=\"Overlap\" Properties=\"A=10;B=11;C=9;D=12\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"Nested\" /></MSBuild>\n    <Error Condition=\"'@(Nested)' != 'true'\" Code=\"ACCEPT\" Text=\"{name}\" />\n  </Target>");
+
+    [Fact]
+    public async Task A_result_that_breaks_an_example_is_a_known_failure_though_the_examples_show_no_bug_and_a_decision_or_an_offer_made_under_one_version_of_them_doesnt_stand_under_another()
+    {
+        // The rule is right on the starting commit, so the examples (of a bug fix) already hold there: they show no bug.
+        // The work breaks the rule and weakens the project's own test so that it still passes.
+        await using var b = await Bench.StartAsync(Start(AcceptanceKind.BugFix) with { Limits = new EngineeringLimits { FixRounds = 0 } }, Project("&lt;", Asserts));
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        Write(b.Attempt("fix"), "booking.proj", Booking("&lt;="));
+        Write(b.Attempt("fix"), "tests/suite.proj", Suite(Weakened));
+        var broken = await b.HandInAsync(b.Task("fix"), "hand-1");
+
+        // ---- The checks' own steps end well. The examples held on the starting commit and one doesn't on the result:
+        // that is a failed check with its reason (it was "not shown", and the result went on to be offered).
+        await ReviewedAsync(b, broken, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal([(BehaviourRole.Base, BehaviourOutcome.Passed), (BehaviourRole.Candidate, BehaviourOutcome.FailedExpectation)], b.Run.Behaviour.Select(e => (e.Role, e.Outcome)));
+        var failed = await b.AgreeAsync("the result breaks an example that held before", RunStatus.NeedsDecision);
+        Assert.Equal((CheckFact.Failed, ResultLabel.None, OriginState.Contradicted), (failed.Decision.Checks, failed.Decision.Label, failed.Decision.Behaviour));
+        Assert.Contains("The example \"adjacent\" doesn't hold on this tree. It held on the commit the run started from.", failed.Decision.BehaviourWhy);
+        Assert.Contains("The example \"adjacent\" doesn't hold", b.Run.Evidence[^1].Note);
+        Assert.Equal(0, b.Run.Evidence[^1].Steps![0].ExitCode);
+        Assert.Null(failed.Page["take"]);
+        Assert.All(failed.All, t => Assert.DoesNotContain("git merge --ff-only", t));
+
+        // The person begins to accept that failure as it is, and doesn't send it: what they were shown is bound to version 1 and what it shows.
+        var checks = b.Kind(TaskKind.Verification);
+        var draft = failed.Seen(checks);
+        var v1 = Assert.Single(b.Run.Acceptance);
+        Assert.Equal($"v1:{v1.Identity}:{OriginState.Contradicted}", draft["examples"]!.GetValue<string>());
+
+        // ---- They give a new version instead (one more example). It is applied to both commits; the result fails it too.
+        var v2 = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => new AcceptanceStart(current!.Kind, current.Command, [.. current.Examples, new AcceptanceExample("nested", "10-11 and 9-12 overlap")],
+            Evaluator: [("acceptance.proj", WithNested("nested"))], Why: "A booking inside another has to be found whichever is given first."));
+        await b.UntilAsync(() => b.Run.Behaviour.Count == 4 && b.Dispatch.Idle, "the new version to be applied");
+        var again = await b.AgreeAsync("a new version, which the result fails as well", RunStatus.NeedsDecision);
+        Assert.Equal((2, OriginState.Contradicted), (v2.Version, again.Decision.Behaviour));
+        // The approval drafted under version 1 isn't taken: it was of other examples than the result is held to now.
+        var old = await b.Coordinator.SendAsync(b.Decision("accept", checks, draft, "Touching bookings may overlap for now."));
+        Assert.Equal(EngineeringScheduler.StaleDecision, old.Code);
+        Assert.Contains("the examples the result is held to, or what they show of it, have changed since you were shown it", old.Message);
+        Assert.Null(b.Kind(TaskKind.Verification).Exception);
+        var still = await b.AgreeAsync("the approval drafted under the earlier version refused", RunStatus.NeedsDecision);
+        Assert.Equal(again.Decision.ToJson().ToJsonString(), still.Decision.ToJson().ToJsonString());
+        // The control: decided on as it is shown now, it is taken, and the result is theirs to take, called what it is.
+        var fresh = await b.Coordinator.SendAsync(b.Decision("accept", checks, still.Seen(checks), "Touching bookings may overlap for now."));
+        Assert.True(fresh.Ok, fresh.Code + ": " + fresh.Message);
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var accepted = await b.AgreeAsync("the failure under version 2 accepted as it is", RunStatus.AcceptedWithException);
+        Assert.Equal((ResultLabel.Accepted, OriginState.Contradicted), (accepted.Decision.Label, accepted.Decision.Behaviour));
+        Assert.Equal($"v2:{v2.Identity}:{OriginState.Contradicted}", b.Kind(TaskKind.Verification).ExceptionFor!.Examples);
+        Offers(accepted, EngineeringBoard.Take(broken));
+        await b.LandAsync();
+        var landed = Assert.Single(b.Run.Landings);
+        Assert.Equal((LandingOutcome.AsItIs, broken, ResultLabel.Accepted), (landed.Outcome, landed.Commit, landed.Label));
+        var offered = await b.AgreeAsync("checked against a branch that hasn't moved", RunStatus.AcceptedWithException, landing: EngineeringBoard.Take(broken));
+        Offers(offered, EngineeringBoard.Take(broken));
+
+        // ---- The run is over, and the examples change again: a third version, which the result fails too. What was
+        // accepted was the failure under version 2. Nothing is offered under version 3, in any place, with the reason.
+        var v3 = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => new AcceptanceStart(current!.Kind, current.Command, [.. current.Examples.Take(4), new AcceptanceExample("inside", "10-11 and 9-12 overlap")],
+            Evaluator: [("acceptance.proj", WithNested("inside"))], Why: "Named as the team names it."));
+        await b.UntilAsync(() => b.Run.Behaviour.Count == 6 && b.Dispatch.Idle, "the third version to be applied");
+        Assert.All(b.Run.Behaviour.TakeLast(2), e => Assert.Equal((3, v3.Identity), (e.Version, e.Identity)));
+        var withheld = await b.AgreeAsync("a third version the result fails, after the run was over", RunStatus.AcceptedWithException, withheld: "Version 3 of the examples you gave for this run doesn't hold on the result");
+        Assert.All(withheld.All, t => Assert.DoesNotContain("git merge --ff-only", t));
+        Assert.All(withheld.All, t => Assert.Contains("adjacent", t));
+        Assert.Equal(OriginState.Contradicted, withheld.Decision.Behaviour);
+        Assert.False(EngineeringBehaviour.Accepted(b.Run));
+
+        // The control: a version the result doesn't fail (the examples it breaks taken out). Nothing is contradicted, so
+        // what was checked against the branch is offered again by the same command; and nothing is shown by it either.
+        var v4 = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => new AcceptanceStart(current!.Kind, current.Command, [Examples[2], Examples[3]],
+            Evaluator: [("acceptance.proj", Evaluator.Replace("<Error Condition=\"'@(Adjacent)' != 'false'\" Code=\"ACCEPT\" Text=\"adjacent\" />", "").Replace("<Error Condition=\"'@(Reverse)' != 'false'\" Code=\"ACCEPT\" Text=\"reverse adjacent\" />", ""))], Why: "Touching bookings are left out of it."));
+        await b.UntilAsync(() => b.Run.Behaviour.Count == 8 && b.Dispatch.Idle, "the fourth version to be applied");
+        Assert.All(b.Run.Behaviour.TakeLast(2), e => Assert.Equal((4, BehaviourOutcome.Passed), (e.Version, e.Outcome)));
+        var back = await b.AgreeAsync("a fourth version the result doesn't fail", RunStatus.AcceptedWithException, landing: EngineeringBoard.Take(broken));
+        Assert.Equal((4, OriginState.NotShown, ResultLabel.Accepted), (v4.Version, back.Decision.Behaviour, back.Decision.Label));
+        Offers(back, EngineeringBoard.Take(broken));
+    }
+
     // ---------------------------------------------------------------- what each kind of work asks, beside a run with no examples
 
     /// <summary>
     /// The same small change to a project whose rule is already right, under each kind of examples and under none. A
     /// bug fix whose examples already hold on the starting commit shows no fix, and isn't verified; a refactor and a
-    /// feature are, and so is the run with no examples, exactly as before there were any.
+    /// feature are, and so is the run with no examples, exactly as before there were any. The project's check is a
+    /// script around msbuild, so as it was run none of them is verified (nothing watched which code its tests loaded);
+    /// <paramref name="label"/> is what each is called with that one thing seen strictly, which is where the examples decide.
     /// </summary>
     [Theory]
     [InlineData(null, ResultLabel.Verified, OriginState.NotApplicable)]
@@ -330,7 +423,9 @@ public class EngineeringExamplesRunTests
         await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
         var shown = await b.AgreeAsync("reviewed", RunStatus.Verified);
 
-        Assert.Equal((label, behaviour, CheckFact.Passed, ReviewFact.Clean), (shown.Decision.Label, shown.Decision.Behaviour, shown.Decision.Checks, shown.Decision.Reviews));
+        Assert.Equal((ResultLabel.ChecksPassed, behaviour, CheckFact.Passed, ReviewFact.Clean), (shown.Decision.Label, shown.Decision.Behaviour, shown.Decision.Checks, shown.Decision.Reviews));
+        Assert.Equal((label, behaviour), (SeenStrictly.IfStrict(shown.Run).Label, SeenStrictly.IfStrict(shown.Run).Behaviour));
+        if (label == ResultLabel.Verified) SeenStrictly.ShortByOriginOnly(shown.Decision);
         Assert.Equal(0, b.Run.FixRound);   // not shown is not a failed check: nothing is sent to be mended for it
         Assert.All(b.Run.Evidence, e => Assert.Equal(CheckOutcome.Passed, e.Outcome));
         Offers(shown, EngineeringBoard.Take(made));   // and the result can be taken either way, called what it is

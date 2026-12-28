@@ -39,13 +39,17 @@ public class EngineeringBaselineTests
 
     // ---------------------------------------------------------------- the starting commit's tests, as an earlier LlamaTree kept them
 
-    /// <summary>The run as a LlamaTree writing format 2 would have left it, opened by this one, saved, and opened again.</summary>
-    private static EngineeringRun OpenedTwice(EngineeringRun run)
+    /// <summary>
+    /// The run as a LlamaTree writing format <paramref name="saved"/> would have left it, opened by this one, saved,
+    /// and opened again. Format 2 never said which rules read a result; a build of format 3 kept the checks on the
+    /// starting commit without saying it either, and the file's own format number doesn't make up for that.
+    /// </summary>
+    private static EngineeringRun OpenedTwice(EngineeringRun run, int saved = 2)
     {
         using var temp = new TempFolder();
         var store = new EngineeringStore(temp.Path);
         var node = JsonSerializer.SerializeToNode(run, EngineeringRun.Json)!.AsObject();
-        node["schemaVersion"] = 2;
+        node["schemaVersion"] = saved;
         node.Remove("upgradedFrom");
         foreach (var e in node["evidence"]!.AsArray()) e!.AsObject().Remove("policyVersion");
         foreach (var p in node["preflight"]!["checks"]!.AsArray()) p!.AsObject().Remove("policyVersion");
@@ -54,17 +58,19 @@ public class EngineeringBaselineTests
 
         // Marked as read by the rules of before when it is first opened, and still so once it is kept in this format.
         var once = Assert.Single(store.Load().Runs);
-        Assert.Equal((2, 2, 1), (once.SchemaVersion, once.UpgradedFrom, Assert.Single(once.Preflight!.Checks).PolicyVersion));
+        Assert.Equal((saved, saved, 1), (once.SchemaVersion, once.UpgradedFrom, Assert.Single(once.Preflight!.Checks).PolicyVersion));
         store.Save(once);
         var twice = Assert.Single(store.Load().Runs);
-        Assert.Equal((EngineeringRun.CurrentSchema, 2, 1), (twice.SchemaVersion, twice.UpgradedFrom, Assert.Single(twice.Preflight!.Checks).PolicyVersion));
+        Assert.Equal((EngineeringRun.CurrentSchema, saved, 1), (twice.SchemaVersion, twice.UpgradedFrom, Assert.Single(twice.Preflight!.Checks).PolicyVersion));
         return twice;
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task An_unfinished_run_opened_again_has_the_starting_commit_tried_by_the_rules_as_they_are(bool deleted)
+    [InlineData(true, 2)]
+    [InlineData(false, 2)]
+    [InlineData(true, 3)]
+    [InlineData(false, 3)]
+    public async Task An_unfinished_run_opened_again_has_the_starting_commit_tried_by_the_rules_as_they_are(bool deleted, int saved)
     {
         await using var f = new EngineeringDispatchTests.Fixture(files: [("report.junit.src", Junit("C")), .. Writes], checks: Fixture.Profile(Reported("writes")), attach: false);
         Assert.True((await f.PlanAsync(("t", "report.junit.src"))).Ok);
@@ -84,7 +90,7 @@ public class EngineeringBaselineTests
             ],
         };
         // Closed and opened, twice: what it holds for the starting commit is still that earlier trying.
-        var opened = OpenedTwice(f.Run);
+        var opened = OpenedTwice(f.Run, saved);
         (f.Coordinator.Run.Preflight, f.Coordinator.Run.UpgradedFrom) = (opened.Preflight, opened.UpgradedFrom);
         Assert.Equal("earlier", f.Run.Preflight!.Id);
         Assert.False(f.Dispatch.Usable(f.Run));   // everything about it fits but the rules it was read by
@@ -116,7 +122,8 @@ public class EngineeringBaselineTests
         await f.UntilAsync(() => f.Sessions.Started.Count == 2, "the reviewer's session");
         await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
         await f.UntilAsync(() => EngineeringScheduler.Status(f.Run) == RunStatus.Verified, "the run to be verified");
-        Assert.Equal(ResultLabel.Verified, ResultDecision.Of(f.Run).Label);
+        // Checked and reviewed clean. Its checks are a script that writes a report, so which code its tests loaded wasn't observed strictly: not verified.
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.Clean, CheckFact.Passed), (ResultDecision.Of(f.Run).Label, ResultDecision.Of(f.Run).Reviews, ResultDecision.Of(f.Run).Checks));
 
         // A run that is over keeps what it holds, also where that was read by earlier rules: nothing is tried again for it.
         await f.UntilAsync(() => f.Dispatch.Idle, "the run to come to rest");
@@ -195,6 +202,48 @@ public class EngineeringBaselineTests
         Assert.Contains("Nothing shows that", e.Note);
         Assert.DoesNotContain(e.Reasons!, r => r.Contains("came out differently"));
         Assert.Equal(OriginGrade.Unproven, OriginRules.Grade(e.Steps!.Single().Origin!));
+    }
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void A_kept_result_that_says_which_rules_read_it_keeps_that_and_one_that_doesnt_is_read_by_the_rules_of_before_whatever_format_the_file_says(int saved)
+    {
+        using var temp = new TempFolder();
+        var store = new EngineeringStore(temp.Path);
+        var run = new EngineeringRun
+        {
+            RunId = "run1", LeadSessionId = "lead", BaseCommit = "base",
+            Checks = [.. new[] { "says", "silent" }.Select(id => new CheckProfile { Id = id, Name = id, Steps = [new CheckStep { Id = "c1", Executable = "dotnet", Arguments = ["test"], Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/*.trx" }] })],
+            Preflight = new EngineeringPreflight
+            {
+                Id = "pre1",
+                Checks = [new PreflightCheck { ProfileId = "says", ProfileVersion = 1, Outcome = CheckOutcome.Passed }, new PreflightCheck { ProfileId = "silent", ProfileVersion = 1, Outcome = CheckOutcome.Passed }],
+            },
+        };
+        run.Evidence.Add(new EngineeringEvidence { EvidenceId = "says", ProfileId = "says", ProfileVersion = 1, CandidateCommit = "c", TreeId = "t", Outcome = CheckOutcome.Passed, Steps = [] });
+        run.Evidence.Add(new EngineeringEvidence { EvidenceId = "silent", ProfileId = "silent", ProfileVersion = 1, CandidateCommit = "c", TreeId = "t", Outcome = CheckOutcome.Passed, Steps = [] });
+        var node = JsonSerializer.SerializeToNode(run, EngineeringRun.Json)!.AsObject();
+        node["schemaVersion"] = saved;
+        // The control: what says which rules read it. Beside it, what doesn't.
+        Assert.Equal(CheckPolicy.Version, node["evidence"]![0]!["policyVersion"]!.GetValue<int>());
+        Assert.Equal(CheckPolicy.Version, node["preflight"]!["checks"]![0]!["policyVersion"]!.GetValue<int>());
+        node["evidence"]![1]!.AsObject().Remove("policyVersion");
+        node["preflight"]!["checks"]![1]!.AsObject().Remove("policyVersion");
+        Directory.CreateDirectory(Path.GetDirectoryName(store.PathOf(run.RunId))!);
+        File.WriteAllText(store.PathOf(run.RunId), node.ToJsonString());
+
+        var opened = Assert.Single(store.Load().Runs);
+        Assert.Equal([CheckPolicy.Version, 1], opened.Evidence.Select(e => e.PolicyVersion));
+        Assert.Equal([CheckPolicy.Version, 1], opened.Preflight!.Checks.Select(c => c.PolicyVersion));
+        // Nobody claimed today's rules for the silent ones: they are passes by earlier rules, shown as that.
+        Assert.False(EngineeringBoard.Earlier(opened, opened.Evidence[0]));
+        Assert.True(EngineeringBoard.Earlier(opened, opened.Evidence[1]));
+        // And it stays so once the run is kept in this format.
+        store.Save(opened);
+        var again = Assert.Single(store.Load().Runs);
+        Assert.Equal([CheckPolicy.Version, 1], again.Evidence.Select(e => e.PolicyVersion));
+        Assert.Equal([CheckPolicy.Version, 1], again.Preflight!.Checks.Select(c => c.PolicyVersion));
     }
 
     [Fact]

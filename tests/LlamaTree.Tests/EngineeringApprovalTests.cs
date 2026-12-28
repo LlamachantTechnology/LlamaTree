@@ -73,10 +73,10 @@ public class EngineeringApprovalTests
         var go = Now(run, Kind(run, TaskKind.Verification));
         var e = new EngineeringEvidence
         {
-            EvidenceId = id, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = go.InputCommits[0], TreeId = "tree-" + go.InputCommits[0], PlanRevision = run.PlanRevision,
+            EvidenceId = id, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = go.InputCommits[0], TreeId = EngineeringBehaviour.TreeOf(run, go.InputCommits[0]) ?? "tree-" + go.InputCommits[0], PlanRevision = run.PlanRevision,
             Outcome = outcome, Note = outcome == CheckOutcome.Passed ? null : "1 test failed (" + id + ").", BaselineId = "pre1", At = T0,
             Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = outcome == CheckOutcome.Passed ? 0 : 1, Executed = 3, Passed = outcome == CheckOutcome.Passed ? 3 : 2, Failed = outcome == CheckOutcome.Passed ? 0 : 1,
-                Counted = Counting.Report, NamesRef = "names-" + id, Outcome = outcome == CheckOutcome.Passed ? StepOutcome.Passed : StepOutcome.Failed }],
+                Counted = Counting.Report, NamesRef = "names-" + id, Outcome = outcome == CheckOutcome.Passed ? StepOutcome.Passed : StepOutcome.Failed, Origin = outcome == CheckOutcome.Passed ? SeenStrictly.Origin() : null }],
         };
         Ok(s.Apply(run, new RecordChecks(go.AttemptId, [e]), T0));
         return e;
@@ -333,12 +333,16 @@ public class EngineeringApprovalTests
 
     public static TheoryData<string, bool> Cross => new()
     {
-        { "none", false }, { "none", true }, { "clean", false }, { "clean", true }, { "waived", false }, { "waived", true }, { "failed", false }, { "failed", true },
+        { "none", false }, { "none", true }, { "clean", false }, { "clean", true }, { "strict", false }, { "strict", true }, { "waived", false }, { "waived", true }, { "failed", false }, { "failed", true },
     };
 
     /// <summary>
     /// A result that had no reviewer, a clean review, a finding the person waived, or a failed check the person
     /// accepted, taken onto a branch that hasn't moved or one that has: real Git and real checks, the agents played.
+    /// The checks are a script, so nothing watched which code its tests loaded: a clean review of it ("clean") is
+    /// checks passed and reviewed, and not verified. "strict" is the same run with its tests' step kept as a step
+    /// is whose test process was seen to load the candidate's build (set by hand here; EngineeringStrictOriginTests
+    /// reaches it by a real load), and only that one is verified.
     /// </summary>
     [Theory]
     [MemberData(nameof(Cross))]
@@ -350,7 +354,7 @@ public class EngineeringApprovalTests
         (step.CountPattern, step.NamePattern) = (null, @"^ran (\S+)");
         var profile = EngineeringVerificationTests.Fixture.Profile(step);
         var candidate = f.Branch("work", ("tests/C.t", kind == "failed" ? "fail\n" : "ok\n"), ("lib.py", "x = 2\n"));
-        var reviewed = kind is "clean" or "waived";
+        var reviewed = kind is "clean" or "strict" or "waived";
         var (s, run) = (Scheduler(), f.Run);
         (run.LeadSessionId, run.Goal, run.PlanRevision, run.Checks, run.Limits, run.Roles) = ("lead", "Add C.", 0, [profile], new EngineeringLimits { FixRounds = 0 }, reviewed ? [Writer, Reviewer] : [Writer]);
 
@@ -360,13 +364,14 @@ public class EngineeringApprovalTests
         var before = await verifier.BaselineAsync(run, profile, [], null, default);
         Ok(s.Apply(run, new RecordPreflight(new EngineeringPreflight { Id = "pre1", PlanRevision = 1, At = T0, Checks = [before] }), T0));
         HandIn(s, run, run.Tasks.Single(t => t.Key == "a"), candidate);
-        Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, candidate), T0));
+        Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, candidate, OutputTree: f.Repo.Git("rev-parse", candidate + "^{tree}").Trim()), T0));
         var checks = Kind(run, TaskKind.Verification);
         var e = await verifier.CandidateAsync(run, profile, candidate, before, null, [], default);
         e.BaselineId = "pre1";
+        if (kind == "strict") foreach (var ran in e.Steps!.Where(x => x.Tests)) ran.Origin = SeenStrictly.Origin(ran.Step);
         Ok(s.Apply(run, new RecordChecks(Now(run, checks).AttemptId, [e]), T0));
         Assert.True(e.Outcome == (kind == "failed" ? CheckOutcome.Failed : CheckOutcome.Passed), e.Note);
-        if (reviewed) Review(s, run, kind == "clean" ? EngineeringScheduler.Clean : EngineeringScheduler.Findings);
+        if (reviewed) Review(s, run, kind is "clean" or "strict" ? EngineeringScheduler.Clean : EngineeringScheduler.Findings);
         if (kind == "waived") Ok(s.Apply(run, new AcceptException(Kind(run, TaskKind.Review).Id, "A naming matter, for later.", Seen(run, Kind(run, TaskKind.Review))), T0));
         if (kind == "failed") Ok(s.Apply(run, new AcceptException(checks.Id, "C is known to fail; tracked.", Seen(run, checks)), T0));
         Assert.True(RunStatus.Over(EngineeringScheduler.Status(run)));
@@ -381,7 +386,8 @@ public class EngineeringApprovalTests
         var (label, reviews, checked_, place) = kind switch
         {
             "none" => (ResultLabel.ChecksPassed, ReviewFact.NotRequested, CheckFact.Passed, "checks passed, no review requested"),
-            "clean" => (ResultLabel.Verified, ReviewFact.Clean, CheckFact.Passed, "verified"),
+            "clean" => (ResultLabel.ChecksPassed, ReviewFact.Clean, CheckFact.Passed, "checks passed, not verified"),
+            "strict" => (ResultLabel.Verified, ReviewFact.Clean, CheckFact.Passed, "verified"),
             "waived" => (ResultLabel.Accepted, ReviewFact.Waived, CheckFact.Passed, "accepted as it is"),
             _ => (ResultLabel.Accepted, ReviewFact.NotRequested, CheckFact.Failed, "accepted as it is"),
         };
@@ -411,13 +417,23 @@ public class EngineeringApprovalTests
         var surfaces = new[] { page.ToJsonString(), view.ToJsonString(), record.ToJsonString(), text, panel.ToJsonString(), landing.Note };
         // What is written for someone to read (the run's own state, "verified" when it is over with nothing accepted, is not that).
         var words = new[] { text, panel.ToJsonString(), view["next"]!.GetValue<string>(), landing.Note, place, page["decision"]!["text"]!.GetValue<string>(), string.Join(" ", d.Notes) };
-        if (kind == "clean")
+        if (kind is "clean" or "strict")
         {
             Assert.All(new[] { page, view, record }, n => Assert.Equal(ReviewFact.Clean, n["decision"]!["reviews"]!.GetValue<string>()));
             Assert.Contains("clean", view["next"]!.GetValue<string>());
             Assert.Contains("Reviewer (claude): clean", text);
+        }
+        if (kind == "strict")
+        {
             Assert.Contains("Verified", text);
             Assert.Contains("Verified.", panel["items"]![0]!["details"]!.GetValue<string>());
+        }
+        else if (kind == "clean")
+        {
+            // Reviewed clean, and still not called verified anywhere, with why in each place: the grade its tests' step has, and what that means.
+            Assert.All(words, t => Assert.DoesNotMatch(@"\bVerified\b|(?<!not |[Nn]ot |short of )\bverified\b", t));
+            Assert.Equal(OriginGrade.Noticed, d.Origin);
+            Assert.All(new[] { page.ToJsonString(), view.ToJsonString(), record.ToJsonString(), text, panel.ToJsonString() }, t => Assert.Contains("which shows that they read the copy, and not which application code they loaded", t));
         }
         else
         {
@@ -443,7 +459,7 @@ public class EngineeringApprovalTests
         {
             Assert.Equal((LandingOutcome.AsItIs, candidate, true), (landing.Outcome, landing.Commit, landing.Takeable));
             Assert.Equal((reviews, checked_, label), (landing.Reviews, landing.Checks, landing.Label));
-            Assert.Equal(kind is "clean" or "waived", landing.Reviewed);
+            Assert.Equal(kind is "clean" or "strict" or "waived", landing.Reviewed);
             if (!reviewed) Assert.DoesNotContain("reviews were of", landing.Note);
         }
         else

@@ -88,10 +88,31 @@ internal static class EngineeringCombined
             l.Reviewed = clean;
             // Verified, for what would land, only with all of it: its own checks passed, the examples (where the run
             // keeps any) hold on it, a fresh session read this very commit for the branch as it is and found nothing,
-            // and the run's own result is verified, since the combination can't be more than what it is made of.
-            l.Label = clean && Combination(l) && l.Checks == CheckFact.Passed && l.Behaviour is null or OriginState.Shown or OriginState.NotApplicable
-                && ResultDecision.Of(run).Label == ResultLabel.Verified ? ResultLabel.Verified : null;
+            // and the run's own result is verified, since the combination can't be more than what it is made of. Its own
+            // checks, as they were kept for this very commit and tree: every test by name, and every step that runs tests
+            // strict in where its tests took their code from. Anything less is said (NotVerifiedWhy), and isn't verified.
+            l.NotVerifiedWhy = clean && Combination(l) ? Unverified(run, l) : null;
+            l.Label = clean && Combination(l) && l.NotVerifiedWhy == null ? ResultLabel.Verified : null;
         }
+    }
+
+    /// <summary>
+    /// Why what <paramref name="l"/> combined isn't called verified though a fresh session reviewed it clean: null when
+    /// nothing keeps it from that. Read from the goes at the checks kept for this very landing (its commit and tree,
+    /// one for each of the run's sets of checks as they are), never from what the run's result was called alone.
+    /// </summary>
+    public static string? Unverified(EngineeringRun run, EngineeringLanding l)
+    {
+        if (l.Checks != CheckFact.Passed) return "its own checks aren't kept as passed.";
+        if (l.Behaviour is not (null or OriginState.Shown or OriginState.NotApplicable)) return "the examples you gave for this run aren't shown to hold on it" + (l.BehaviourWhy is { Length: > 0 } why ? ": " + why : ".");
+        var own = run.Checks.Select(p => run.Evidence.LastOrDefault(e => e.AttemptId == "landing:" + l.Id && e.ProfileId == p.Id && e.ProfileVersion == p.Version && e.CandidateCommit == l.Commit && e.TreeId == l.Tree)).ToList();
+        if (own.Count == 0 || own.Any(e => e is not { Outcome: CheckOutcome.Passed, Steps: not null }) || own.Any(e => EngineeringBoard.Earlier(run, e!)))
+            return "the checks kept for this very commit don't show a pass of each of the run's sets of checks by the rules as they are.";
+        var (coverage, origin, originWhy) = ResultDecision.Shown(run.Checks, [.. own.Select(e => e!)]);
+        if (coverage != TestCoverage.Identities) return coverage == TestCoverage.Commands ? "its checks are commands that ended well, none of them there to run tests." : "its tests are known by how many ran, not which.";
+        if (origin != OriginGrade.Strict) return originWhy;
+        var result = ResultDecision.Of(run);
+        return result.Label == ResultLabel.Verified ? null : $"the run's own result is not verified ({result.Text}), and what it is combined into can't be more than that.";
     }
 
     /// <summary>What the review of the combined commit came to, in words for the person; null when none was ever asked for.</summary>
@@ -99,7 +120,8 @@ internal static class EngineeringCombined
     {
         null => null,
         CombinedReviewState.Valid when l.Reviews == ReviewFact.GuardMissing => "read as it would land by a session that didn't have the guard its role requires, which found nothing: required guard missing, so it isn't counted as a clean review and what would land isn't called verified on it",
-        CombinedReviewState.Valid when l.CombinedVerdict == EngineeringScheduler.Clean => "reviewed as it would land: a fresh session read the combined result itself, for your branch as it was checked, and found nothing to fix",
+        CombinedReviewState.Valid when l.CombinedVerdict == EngineeringScheduler.Clean => "reviewed as it would land: a fresh session read the combined result itself, for your branch as it was checked, and found nothing to fix"
+            + (l.NotVerifiedWhy is { Length: > 0 } not ? ". It is checked and reviewed, and not called verified: " + not.TrimEnd('.') : ""),
         CombinedReviewState.Valid => "reviewed as it would land, and the reviewer found something" + (l.CombinedSummary is { Length: > 0 } said ? $" (\"{(said.Length > 300 ? said[..299] + "…" : said)}\")" : "") + ": it is yours to take as it is or not",
         CombinedReviewState.Pending => "being reviewed as it would land: a review of the combined result itself has been asked for and isn't in yet",
         CombinedReviewState.Invalidated => "its review no longer counts: " + l.CombinedWhy,

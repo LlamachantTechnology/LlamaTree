@@ -76,7 +76,7 @@ public class EngineeringDiagnosisRunTests
     // ---------------------------------------------------------------- the pool: isolated, mended by who it concerns, verified as any result
 
     [Fact]
-    public async Task The_pool_in_a_real_run_A_and_B_are_an_interaction_C_is_kept_the_repair_goes_to_one_who_wrote_them_and_is_verified_as_any_result()
+    public async Task The_pool_in_a_real_run_A_and_B_are_an_interaction_C_is_kept_the_repair_goes_to_one_who_wrote_them_and_is_checked_and_reviewed_as_any_result()
     {
         await using var b = await HandedInAsync(new EngineeringLimits());
         await FailedAndReviewedAsync(b);
@@ -142,10 +142,10 @@ public class EngineeringDiagnosisRunTests
         await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the mended result to pass its checks and its reviewer to start");
         await b.ReviewAsync(EngineeringScheduler.Clean, "review-2");
         await b.UntilAsync(() => RunStatus.Over(EngineeringScheduler.Status(b.Run)) && b.Dispatch.Idle, "the run to be over");
-        var over = await b.AgreeAsync("the mended result, verified", RunStatus.Verified);
-        Assert.Equal(ResultLabel.Verified, over.Decision.Label);
+        var over = await b.AgreeAsync("the mended result, checked and reviewed", RunStatus.Verified);
+        SeenStrictly.ShortByOriginOnly(over.Decision);   // the checks are a script; the diagnosis and the repair keep nothing from it
         Assert.Equal(("2", "3", "pool, with notes"), (b.Show(mended, "workers.txt"), b.Show(mended, "connections.txt"), b.Show(mended, "notes.txt")));
-        // What verified it is a go at the checks on the mended commit that is the candidate's own; the diagnosis made none after its five.
+        // What passed it is a go at the checks on the mended commit that is the candidate's own; the diagnosis made none after its five.
         var passed = b.Run.Evidence.Last();
         Assert.Equal((mended, CheckOutcome.Passed, CheckPurpose.Candidate), (passed.CandidateCommit, passed.Outcome, passed.Purpose));
         Assert.Equal(5, Diagnostic(b).Length);

@@ -22,8 +22,8 @@ public class EngineeringDecisionHistoryTests
     private static void Checked(EngineeringScheduler s, EngineeringRun run, string id)
     {
         var go = Now(run, run.Tasks.Single(t => t.Kind == TaskKind.Verification));
-        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [new EngineeringEvidence { EvidenceId = id, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = go.InputCommits.Single(), TreeId = "tree-" + go.InputCommits.Single(), PlanRevision = run.PlanRevision, Outcome = CheckOutcome.Passed, BaselineId = "pre1", At = T0,
-            Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names-" + id, Outcome = StepOutcome.Passed }] }]), T0));
+        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [new EngineeringEvidence { EvidenceId = id, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = go.InputCommits.Single(), TreeId = EngineeringBehaviour.TreeOf(run, go.InputCommits.Single()) ?? "tree-" + go.InputCommits.Single(), PlanRevision = run.PlanRevision, Outcome = CheckOutcome.Passed, BaselineId = "pre1", At = T0,
+            Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names-" + id, Outcome = StepOutcome.Passed, Origin = SeenStrictly.Origin() }] }]), T0));
     }
 
     private static void Reviewed(EngineeringScheduler s, EngineeringRun run, EngineeringTask review, string verdict, string request)

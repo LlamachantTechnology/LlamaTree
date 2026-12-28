@@ -487,8 +487,8 @@ public class EngineeringModeTests
             await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the reviewer to start");
             await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
             await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
-            var verified = await b.AgreeAsync("one writer, reviewed clean", RunStatus.Verified);
-            Assert.Equal(ResultLabel.Verified, verified.Decision.Label);
+            var over = await b.AgreeAsync("one writer, reviewed clean", RunStatus.Verified);
+            SeenStrictly.ShortByOriginOnly(over.Decision);   // the checks are a script; the mode changes nothing of what the result is called
         }
     }
 }

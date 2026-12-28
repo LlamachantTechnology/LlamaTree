@@ -194,7 +194,7 @@ internal static partial class EngineeringBoard
     /// <summary>A step's grade in a word or two for the person (<see cref="OriginGrade"/>).</summary>
     public static string GradeText(StepOrigin o) => OriginRules.Grade(o) switch
     {
-        OriginGrade.Strict => "strict", OriginGrade.Preview => "preview", OriginGrade.Noticed => "noticed", OriginGrade.NotCandidate => "not this candidate", _ => "unproven",
+        OriginGrade.Strict => "strict", OriginGrade.Preview => "preview", OriginGrade.Noticed => "noticed", OriginGrade.TestsOnly => "tests only", OriginGrade.NotCandidate => "not this candidate", _ => "unproven",
     };
 
     /// <summary>
@@ -203,7 +203,7 @@ internal static partial class EngineeringBoard
     /// third rests on. Null for a step nothing was looked into.
     /// </summary>
     public static string? OriginText(StepOrigin? o) => o == null ? null
-        : $"Where its tests took their code from: {GradeText(o)} (build {State(o.Build)}, tests ran {State(o.Tests)}, code loaded {State(o.Loaded)}, behaviour {State(o.Behaviour)}). {o.Loaded.Why}";
+        : $"Where its tests took their code from: {GradeText(o)} (build {State(o.Build)}, tests ran {State(o.Tests)}, code loaded {State(o.Loaded)}, behaviour {State(o.Behaviour)}). {o.Loaded.Why}{(o.Limit != null ? " " + o.Limit : "")}";
 
     /// <summary>The same as the window, the lead's tools and the record list it: the grade, how it was established, and each fact with what it rests on.</summary>
     public static JsonObject? Origin(StepOrigin? o)
@@ -212,7 +212,7 @@ internal static partial class EngineeringBoard
         static JsonObject Fact(OriginFact f) => new() { ["state"] = State(f), ["why"] = f.Why };
         return new JsonObject
         {
-            ["grade"] = GradeText(o), ["by"] = o.Adapter, ["preview"] = o.Preview, ["build"] = Fact(o.Build), ["testsRan"] = Fact(o.Tests), ["codeLoaded"] = Fact(o.Loaded), ["behaviour"] = Fact(o.Behaviour),
+            ["grade"] = GradeText(o), ["limit"] = o.Limit, ["by"] = o.Adapter, ["preview"] = o.Preview, ["build"] = Fact(o.Build), ["testsRan"] = Fact(o.Tests), ["codeLoaded"] = Fact(o.Loaded), ["behaviour"] = Fact(o.Behaviour),
             ["text"] = Clip(OriginText(o)!, 900),
         };
     }
@@ -354,6 +354,10 @@ internal static partial class EngineeringBoard
                 EngineeringLanding.Failed => $"The last check of the result against your branch came to nothing, so nothing is offered to take. {before} Check it against your branch again.",
                 _ => null,
             });
+        // A known failure comes before anything that was offered: examples the person gave that don't hold on what
+        // would be taken, as they are now (a new version may have been given since it was checked), leave nothing to
+        // take, unless the person accepted that very failure as it is.
+        withheld ??= EngineeringBehaviour.Unheld(run, latest);
         // Kept as done isn't enough where the branch can be looked at: it is the one to take once it was prepared, or
         // seen to hold for the branch as it is, since LlamaTree started.
         var current = withheld == null && latest is { Takeable: true } && (sight == null || sight.Current == latest.Id);
@@ -439,7 +443,7 @@ internal static partial class EngineeringBoard
             // Each check as it was set, by its own id: two rows with one command are two entries here.
             ["checkRows"] = new JsonArray([.. run.Checks.SelectMany(c => c.Steps).Select(s => (JsonNode)new JsonObject
             {
-                ["id"] = s.Id, ["line"] = Line(s), ["tests"] = s.Tests, ["atLeast"] = s.Tests ? Math.Max(1, s.MinTests) : null, ["report"] = s.Report, ["reportAt"] = s.ReportPath,
+                ["id"] = s.Id, ["line"] = Line(s), ["tests"] = s.Tests, ["atLeast"] = s.Tests ? Math.Max(1, s.MinTests) : null, ["report"] = s.Report, ["reportAt"] = s.ReportPath, ["reportFiles"] = s.ReportFiles,
                 ["namePattern"] = s.NamePattern, ["countPattern"] = s.CountPattern, ["minutes"] = Math.Round(s.TimeoutSeconds / 60.0, 1), ["judged"] = Judged(s),
             })]),
             // The limits as they were chosen, and what they come to: how many may write, how many of the run's sessions may have a task at once, and the lower of the two.
@@ -781,7 +785,7 @@ internal static partial class EngineeringBoard
     public static string Judged(CheckStep s) => !s.Tests
         ? "Command: passes when it ends well (exit code 0). It isn't taken to have run any tests."
         : $"Required tests: must end well and be seen to run at least {Math.Max(1, s.MinTests)} test{(Math.Max(1, s.MinTests) == 1 ? "" : "s")}, "
-            + (s.Report != null ? $"each known by name from the {(s.Report == TestReports.Trx ? "TRX" : "JUnit")} report it writes at {s.ReportPath} (it must write it in that go)"
+            + (s.Report != null ? $"each known by name from the {(s.Report == TestReports.Trx ? "TRX" : "JUnit")} report it writes at {s.ReportPath} (it must write it in that go{(s.ReportFiles is { } files ? $", {files} file{(files == 1 ? "" : "s")} of it, no fewer and no more" : "")})"
                 : s.NamePattern != null ? "each known by name from what it prints"
                 : s.CountPattern != null ? "counted from what it prints: how many, not which, so a test swapped for another isn't noticed"
                 : "and LlamaTree has no way to read that from it, so it can't pass")
@@ -797,7 +801,8 @@ internal static partial class EngineeringBoard
     /// <see cref="ByNames"/> with a pattern in <paramref name="value"/>, or a report's kind with where it is written).
     /// Throws <see cref="ArgumentException"/> in words for the person.
     /// </summary>
-    public static CheckStep Typed(string line, int timeoutSeconds, string kind, string counted, string value, int min)
+    /// <param name="files">How many report files the step writes each go, when the person says (its shards); 0: not said. Only for a step known from a report.</param>
+    public static CheckStep Typed(string line, int timeoutSeconds, string kind, string counted, string value, int min, int files = 0)
     {
         var step = Step(line, timeoutSeconds);
         var shown = line.Trim();
@@ -811,6 +816,7 @@ internal static partial class EngineeringBoard
                 "" => value.Length > 0 ? $"\"{value}\"" : null, _ => $"\"{counted}\"",
             },
             min != 1 ? $"at least {min} tests" : null,
+            files != 0 ? $"{files} report files each go" : null,
         }.Where(p => p != null));
         if (kind == "command")
         {
@@ -850,6 +856,8 @@ internal static partial class EngineeringBoard
             throw new ArgumentException($"\"{counted}\" isn't a way LlamaTree knows a check's tests by: for \"{shown}\", choose a TRX or JUnit report it writes, the names it prints, or a number it prints.");
         if (counted.Length == 0 && value.Length > 0)
             throw new SettingsConflict($"\"{shown}\" has \"{value}\" set for it and doesn't say which that is: where a TRX or JUnit report is written, or a pattern for what it prints. Choose one, or clear it.");
+        if (files != 0 && counted is not (TestReports.Trx or TestReports.JUnit))
+            throw new SettingsConflict($"\"{shown}\" says how many report files it writes each go, and isn't known from a report: choose the TRX or JUnit report it writes, or clear the number.");
         (step.Tests, step.MinTests) = (true, min);
         switch (counted)
         {
@@ -857,7 +865,8 @@ internal static partial class EngineeringBoard
             case ByNames: (step.NamePattern, step.CountPattern) = (Pattern(value, shown), null); break;
             case TestReports.Trx or TestReports.JUnit:
                 if (TestReports.PathProblem(value) is { } bad) throw new ArgumentException($"\"{shown}\": {bad}");
-                (step.Report, step.ReportPath, step.CountPattern) = (counted, value.Replace('\\', '/'), null);
+                if (files is < 0 or > TestReports.MaxFiles) throw new ArgumentException($"The number of report files \"{shown}\" writes each go is between 1 and {TestReports.MaxFiles}, and this says {(files == int.MaxValue || files < 0 ? "something that isn't a whole number in that range" : files.ToString(System.Globalization.CultureInfo.InvariantCulture))}.");
+                (step.Report, step.ReportPath, step.CountPattern, step.ReportFiles) = (counted, value.Replace('\\', '/'), null, files > 0 ? files : null);
                 break;
             default:
                 if (step.CountPattern == null)
@@ -868,7 +877,7 @@ internal static partial class EngineeringBoard
     }
 
     /// <summary>The checks as the window sent them: each with what the person set for it (<c>checkSteps</c>), or else a command a line (<c>checks</c>).</summary>
-    private static IEnumerable<(string? Id, string Line, string Kind, string Counted, string Value, int Min)> Sent(JsonElement msg)
+    private static IEnumerable<(string? Id, string Line, string Kind, string Counted, string Value, int Min, int Files)> Sent(JsonElement msg)
     {
         static string Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
         if (msg.ValueKind == JsonValueKind.Object && msg.TryGetProperty("checkSteps", out var steps) && steps.ValueKind == JsonValueKind.Array)
@@ -877,10 +886,12 @@ internal static partial class EngineeringBoard
                 if (Text(s, "line") is { Length: > 0 } line)
                     yield return (s.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null, line, Text(s, "kind"), Text(s, "counted"), Text(s, "value"),
                         // A number that isn't a whole one in range is passed on as one that will be refused, not read as "one".
-                        !s.TryGetProperty("min", out var m) || m.ValueKind == JsonValueKind.Null ? 1 : m.ValueKind == JsonValueKind.Number && m.TryGetInt32(out var n) ? n : m.ValueKind == JsonValueKind.Number && m.GetDouble() > 0 ? int.MaxValue : 0);
+                        !s.TryGetProperty("min", out var m) || m.ValueKind == JsonValueKind.Null ? 1 : m.ValueKind == JsonValueKind.Number && m.TryGetInt32(out var n) ? n : m.ValueKind == JsonValueKind.Number && m.GetDouble() > 0 ? int.MaxValue : 0,
+                        // How many report files it writes each go ("files"), when the row says: not said is 0, and what isn't a whole number is passed on to be refused.
+                        !s.TryGetProperty("files", out var f) || f.ValueKind == JsonValueKind.Null ? 0 : f.ValueKind == JsonValueKind.Number && f.TryGetInt32(out var count) && count != 0 ? count : int.MaxValue);
             yield break;
         }
-        foreach (var line in Text(msg, "checks").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0)) yield return (null, line, "", "", "", 1);
+        foreach (var line in Text(msg, "checks").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0)) yield return (null, line, "", "", "", 1, 0);
     }
 
     /// <summary>The most a check can be asked to run at the least.</summary>
@@ -979,7 +990,7 @@ internal static partial class EngineeringBoard
     {
         var found = new JsonArray();
         var taken = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var (id, line, kind, counted, value, min) in Sent(msg).Take(MaxChecks))
+        foreach (var (id, line, kind, counted, value, min, files) in Sent(msg).Take(MaxChecks))
         {
             // Which row it is of, as the window named it: what is said here is put back on that row, not on one that reads the same.
             var one = new JsonObject { ["id"] = id, ["line"] = line, ["needsPurpose"] = false, ["conflict"] = false };
@@ -992,7 +1003,7 @@ internal static partial class EngineeringBoard
                 // Offered for any check that isn't a plain command and isn't known from a report already.
                 if (kind != "command" && counted is not (TestReports.Trx or TestReports.JUnit)) one["suggest"] = Suggest(plain);
                 if (id != null) IdOf(id, line, taken);
-                var step = Typed(line, 60, kind, counted, value, min);
+                var step = Typed(line, 60, kind, counted, value, min, files);
                 (one["tests"], one["text"]) = (step.Tests, Judged(step));
             }
             catch (ArgumentException ex)
@@ -1047,7 +1058,7 @@ internal static partial class EngineeringBoard
         }
 
         var timeout = Number(msg, "checkMinutes", "Minutes each check may take", 10, 1, 120) * 60;
-        var steps = Sent(msg).Select(s => Typed(s.Line, timeout, s.Kind, s.Counted, s.Value, s.Min)).ToList();
+        var steps = Sent(msg).Select(s => Typed(s.Line, timeout, s.Kind, s.Counted, s.Value, s.Min, s.Files)).ToList();
         // Each row is a check of its own from here on, by an id that doesn't come from what it says or where it stands:
         // the window's for the row when it sent one, so what was set for a row is what its check is held to.
         var taken = new HashSet<string>(StringComparer.Ordinal);

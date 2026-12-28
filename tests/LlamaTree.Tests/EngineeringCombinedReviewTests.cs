@@ -13,19 +13,32 @@ namespace LlamaTree.Tests;
 /// </summary>
 public class EngineeringCombinedReviewTests
 {
-    /// <summary>A run of the reliability tests' own project, one task, taken to its end: verified with a reviewer, checks passed and no review requested without one.</summary>
-    private static async Task<(Bench Bench, string Result)> OverAsync(bool reviewer = true)
+    /// <summary>The checks of a real .NET application with its tests: one "dotnet test" that builds the copy, runs its tests and writes a TRX report of them.</summary>
+    private static CheckProfile DotNetChecks() => EngineeringVerificationTests.Fixture.Profile(new CheckStep
     {
-        var b = await Bench.StartAsync(new EngineeringStart("Change the library.",
+        Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-nologo", "--logger", "trx;LogFileName=tests.trx", "--results-directory", "TestResults"],
+        TimeoutSeconds = 600, Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/tests.trx",
+    });
+
+    /// <summary>
+    /// A run of one task, taken to its end. As it was written first, of the reliability tests' own project, whose check
+    /// is a script that copies a report it was given: checked, reviewed clean with a reviewer, and not verified, since
+    /// nothing watched which code its tests loaded. With <paramref name="strict"/>, of a real .NET application whose
+    /// tests are run by "dotnet test" and seen to load the candidate's own build: verified with a reviewer.
+    /// </summary>
+    private static async Task<(Bench Bench, string Result)> OverAsync(bool reviewer = true, bool strict = false)
+    {
+        var b = await Bench.StartAsync(new EngineeringStart(strict ? "Change the rule." : "Change the library.",
             [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 1 }, .. reviewer ? new[] { new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true } } : []],
-            [EngineeringReliabilityTests.Checks()]), EngineeringReliabilityTests.Project);
+            [strict ? DotNetChecks() : EngineeringReliabilityTests.Checks()]), strict ? DotNetProject.Files("<") : EngineeringReliabilityTests.Project);
+        var file = strict ? "src/App/Booking.cs" : "lib.py";
         await b.OkAsync("lead", "engineering_plan", new
         {
             requestId = "plan-1", expectedPlanRevision = 0,
-            tasks = new[] { new { key = "a", title = "Change a", allowedRoleIds = new[] { "writer" }, dependsOn = Array.Empty<string>(), writeScopes = new[] { "lib.py" }, acceptance = new[] { "a is done" } } },
+            tasks = new[] { new { key = "a", title = "Change a", allowedRoleIds = new[] { "writer" }, dependsOn = Array.Empty<string>(), writeScopes = new[] { file }, acceptance = new[] { "a is done" } } },
         });
         await b.UntilAsync(() => b.Attempt("a") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
-        File.WriteAllText(Path.Combine(b.Attempt("a").Worktree!, "lib.py"), "x = 2\n");
+        File.WriteAllText(Path.Combine(b.Attempt("a").Worktree!, file), strict ? DotNetProject.Booking("<=") : "x = 2\n");
         await b.HandInAsync(b.Task("a"), "hand-a");
         if (reviewer)
         {
@@ -34,7 +47,19 @@ public class EngineeringCombinedReviewTests
         }
         await b.UntilAsync(() => RunStatus.Over(EngineeringScheduler.Status(b.Run)) && b.Dispatch.Idle, "the run to be over");
         var over = await b.AgreeAsync("the run over", RunStatus.Verified);
-        Assert.Equal(reviewer ? ResultLabel.Verified : ResultLabel.ChecksPassed, over.Decision.Label);
+        if (!reviewer) Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.NotRequested), (over.Decision.Label, over.Decision.Reviews));
+        else if (!strict) SeenStrictly.ShortByOriginOnly(over.Decision);
+        else
+        {
+            // The test process was watched: it loaded App.dll as the copy built it, by content. Nothing was broken to find out.
+            Assert.True(over.Decision.Label == ResultLabel.Verified, over.Decision.Text + ": " + string.Join(" ", over.Decision.Notes));
+            Assert.Equal((TestCoverage.Identities, OriginGrade.Strict, null), (over.Decision.Coverage, over.Decision.Origin, over.Decision.OriginWhy));
+            var origin = Assert.Single(Assert.Single(b.Run.Evidence).Steps!).Origin!;
+            Assert.Equal(("dotnet", false, OriginGrade.Strict), (origin.Adapter, origin.Preview, OriginRules.Grade(origin)));
+            Assert.Contains(origin.Modules!, m => m is { Name: "App.dll", InCopy: true, Matches: true });
+            Assert.Null(b.Run.Evidence[0].Probes);
+            Assert.All(over.All, t => Assert.DoesNotContain(ResultDecision.NotStrict, t));
+        }
         return (b, b.Kind(TaskKind.Integration).OutputCommit!);
     }
 
@@ -62,7 +87,9 @@ public class EngineeringCombinedReviewTests
     [Fact]
     public async Task What_would_land_on_a_moved_branch_is_verified_only_once_a_fresh_session_reviewed_that_very_commit_clean_and_no_longer_when_the_branch_moves_again()
     {
-        var (b, result) = await OverAsync();
+        // A real .NET application, its tests run by "dotnet test" and seen to load the build of each commit they are run
+        // on: the one kind of check a result, and what would land, is called verified on.
+        var (b, result) = await OverAsync(strict: true);
         await using var _ = b;
         var first = b.Attempt(b.Kind(TaskKind.Review));
         var own = ResultDecision.Of(b.Run).ToJson().ToJsonString();
@@ -210,10 +237,51 @@ public class EngineeringCombinedReviewTests
         Assert.All(found.All, t => Assert.Contains("the reviewer found something", t));
         Assert.All(found.All, t => Assert.Contains("moved.txt and lib.py disagree about x.", t));
         Assert.All(found.All, t => Assert.Contains(take, t));   // the command is offered as before, with what the review said beside it
-        Assert.Equal(ResultLabel.Verified, found.Decision.Label);   // the run's own result is what it was
+        SeenStrictly.ShortByOriginOnly(found.Decision);   // the run's own result is what it was
         // Taken with that command, the branch is at exactly what was checked and reviewed.
         b.Repo.Git("merge", "-q", "--ff-only", third.Commit!);
         Assert.Equal((third.Commit, third.Tree), (b.Head(), b.TreeOf("HEAD")));
+    }
+
+    // ---------------------------------------------------------------- checks that don't show which code the tests loaded
+
+    [Fact]
+    public async Task What_would_land_checked_by_a_script_that_copies_a_report_is_reviewed_clean_as_it_would_land_and_not_called_verified_and_says_why_everywhere()
+    {
+        var (b, _) = await OverAsync();
+        await using var __ = b;
+        b.Repo.Commit(("moved.txt", "1\n"));
+        var landed = await LandedAsync(b);
+        var take = EngineeringBoard.Take(landed.Commit!);
+
+        // The combination passed its checks, with every test by name, and a fresh session that can't change files reads that very commit and finds nothing.
+        await b.OkAsync("lead", "engineering_review_landing", new { });
+        var (task, reviewing) = await ReviewingAsync(b, landed);
+        await b.OkAsync(reviewing.SessionId!, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Read the two together: nothing to fix."));
+        await b.UntilAsync(() => b.Run.TaskOf(task.Id)!.Status == WorkStatus.Accepted && b.Dispatch.Idle, "the review of the combined result to be recorded");
+        var reviewed = await b.AgreeAsync("what would land, checked by a script and reviewed clean", RunStatus.Verified, landing: take);
+        var now = b.Run.Landings[^1];
+        var own = Assert.Single(b.Run.Evidence, e => e.AttemptId == "landing:" + now.Id);
+        Assert.Equal((CheckOutcome.Passed, now.Commit, now.Tree), (own.Outcome, own.CandidateCommit, own.TreeId));
+        Assert.NotNull(Assert.Single(own.Steps!).NamesRef);
+
+        // Reviewed as it would land, and it counts as that. It isn't called verified: nothing watched which code the
+        // combination's tests loaded, nor the result's own. Each place says so, with why, and none says verified.
+        Assert.Equal((CombinedReviewState.Valid, EngineeringScheduler.Clean, ReviewFact.Clean, true, null), (now.Combined, now.CombinedVerdict, now.Reviews, now.Reviewed, now.Label));
+        Assert.Contains("which shows that they read the copy, and not which application code they loaded", now.NotVerifiedWhy);
+        Assert.All(reviewed.All, t => Assert.Contains("reviewed as it would land: a fresh session read the combined result itself", t));
+        Assert.All(reviewed.All, t => Assert.Contains("It is checked and reviewed, and not called verified: ", t));
+        foreach (var where in new[] { reviewed.Page["take"]!["landing"]!, reviewed.View["landing"]!, reviewed.Record["landings"]!.AsArray().Single(l => l!["current"]!.GetValue<bool>())! })
+            Assert.Equal((null, CombinedReviewState.Valid, EngineeringScheduler.Clean), (where["label"]?.GetValue<string>(), where["combinedReview"]!.GetValue<string>(), where["combinedVerdict"]!.GetValue<string>()));
+        Assert.All(reviewed.All, t => Assert.DoesNotContain("\"label\":\"verified\"", t));
+        // It is still the person's to take, by the same command.
+        Assert.All(reviewed.All, t => Assert.Contains(take, t));
+
+        // Read back the same after LlamaTree starts again.
+        await b.ReopenAsync();
+        await b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        var reopened = await b.AgreeAsync("opened again", RunStatus.Verified, landing: take);
+        Assert.Equal((null, now.NotVerifiedWhy), (reopened.Run.Landings[^1].Label, reopened.Run.Landings[^1].NotVerifiedWhy));
     }
 
     // ---------------------------------------------------------------- a run with nobody who reviews

@@ -54,9 +54,12 @@ internal static class ReviewFact
 /// <summary>The one label a run's result is given, wherever it is shown.</summary>
 internal static class ResultLabel
 {
-    /// <summary>The checks passed with every test known by name, and every review asked for is clean, each of this very result.</summary>
+    /// <summary>
+    /// The checks passed with every test known by name and every step that runs tests seen, strictly, to have loaded the
+    /// candidate's own build (<see cref="OriginGrade.Strict"/>), and every review asked for is clean, each of this very result.
+    /// </summary>
     public const string Verified = "verified";
-    /// <summary>The checks passed; something short of <see cref="Verified"/> is said beside it (no review asked for, tests known by number only, commands only, rules of an earlier LlamaTree).</summary>
+    /// <summary>The checks passed; something short of <see cref="Verified"/> is said beside it (no review asked for, tests known by number only, commands only, where the tests took their code from not observed strictly, rules of an earlier LlamaTree).</summary>
     public const string ChecksPassed = "checksPassed";
     /// <summary>The person accepted a failed check or a finding as it is.</summary>
     public const string Accepted = "acceptedWithException";
@@ -87,8 +90,12 @@ internal sealed record AcceptedException(string TaskId, string Title, string Kin
 /// <param name="Notes">What keeps it short of verified, or limits what it says, a line each, in words for the person.</param>
 internal sealed record ResultDecision(string Status, string Label, string? Commit, string? Tree, string Checks, string Coverage, string Reviews,
     IReadOnlyList<ReviewDecision> Review, IReadOnlyList<AcceptedException> Exceptions, IReadOnlyList<string> Evidence, int? PolicyVersion, IReadOnlyList<string> Notes,
-    string Behaviour = OriginState.NotApplicable, string? BehaviourWhy = null)
+    string Behaviour = OriginState.NotApplicable, string? BehaviourWhy = null, string Origin = OriginState.NotApplicable, string? OriginWhy = null)
 {
+    // Origin: the weakest grade (an OriginGrade) among the steps that run tests in the passes this rests on, the only
+    // one that can stand behind "Verified" being strict; "not-applicable" where the checks didn't pass or no step runs
+    // tests. OriginWhy: for anything short of strict, which step and why, in words.
+
     /// <summary>
     /// What the person's kept examples show of the result (<see cref="Behaviour"/>, an <see cref="OriginState"/>), in
     /// words: "not applicable" for a run that keeps none, which is asked nothing and called nothing less for it.
@@ -111,6 +118,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
     {
         CheckFact.Passed => Coverage switch
         {
+            TestCoverage.Identities when Origin is not (OriginGrade.Strict or OriginState.NotApplicable) => "passed, with every test known by name; which application code the tests loaded wasn't observed strictly",
             TestCoverage.Identities => "passed, with every test known by name",
             TestCoverage.Counts => "passed, with the tests known by how many ran and not which",
             TestCoverage.Commands => "passed: commands that ended well, none of them there to run tests",
@@ -159,14 +167,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
         else if (results.Any(e => EngineeringBoard.Earlier(run, e!))) checks = CheckFact.EarlierRules;
         else checks = CheckFact.Passed;
 
-        var coverage = TestCoverage.Unknown;
-        if (checks == CheckFact.Passed)
-        {
-            var tests = run.Checks.SelectMany((p, i) => p.Steps.Select((s, j) => (Step: s, Did: results[i]!.Steps is { } did && j < did.Count ? did[j] : null))).Where(x => x.Step.Tests).ToList();
-            coverage = tests.Count == 0 ? TestCoverage.Commands
-                : tests.All(x => x.Did is { NamesRef: not null, Counted: Counting.Report or Counting.Names }) && results.All(e => e!.CountOnly != true) ? TestCoverage.Identities
-                : TestCoverage.Counts;
-        }
+        var (coverage, origin, originWhy) = checks == CheckFact.Passed ? Shown(run.Checks, [.. results.Select(e => e!)]) : (TestCoverage.Unknown, OriginState.NotApplicable, null);
 
         // The reviews: each for itself, and only of this very commit.
         var review = new List<ReviewDecision>();
@@ -201,7 +202,8 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
         var behaviour = EngineeringBehaviour.Current(run) == null ? OriginState.NotApplicable : examples?.State ?? OriginState.NotShown;
         var label = !has ? ResultLabel.None
             : exceptions.Count > 0 ? ResultLabel.Accepted
-            : checks == CheckFact.Passed && coverage == TestCoverage.Identities && reviews == ReviewFact.Clean && behaviour is OriginState.Shown or OriginState.NotApplicable ? ResultLabel.Verified
+            // Verified only on complete evidence: every test by name, and every step that runs tests strict in where its tests took their code from.
+            : checks == CheckFact.Passed && coverage == TestCoverage.Identities && origin == OriginGrade.Strict && reviews == ReviewFact.Clean && behaviour is OriginState.Shown or OriginState.NotApplicable ? ResultLabel.Verified
             : ResultLabel.ChecksPassed;
 
         if (has)
@@ -210,6 +212,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
             if (checks == CheckFact.None) notes.Add("No checks were agreed for this run, so nothing LlamaTree ran says the result works.");
             if (coverage == TestCoverage.Counts) notes.Add("The tests are known by how many ran, not which: the same number could be other tests. A report file (TRX or JUnit) would name them.");
             if (coverage == TestCoverage.Commands) notes.Add("The checks are commands that ended well. None is there to run tests, so nothing says any test ran.");
+            if (originWhy != null) notes.Add(NotStrict + originWhy);
             if (behaviour == OriginState.Contradicted) notes.Add("The examples you gave for this run don't hold on the result: " + examples!.Why);
             if (behaviour == OriginState.NotShown) notes.Add("The examples you gave for this run don't show that the result does what was asked: " + (examples?.Why ?? "they haven't been applied to it."));
             if (reviews == ReviewFact.NotRequested) notes.Add("No review requested: nobody but its writers has read the result.");
@@ -224,7 +227,32 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
 
         var used = results.OfType<EngineeringEvidence>().ToList();
         return new ResultDecision(status, label, has ? candidate : null, has ? used.LastOrDefault(e => e.TreeId.Length > 0)?.TreeId : null, checks, coverage, reviews, review, exceptions,
-            [.. used.Select(e => e.EvidenceId)], used.Count > 0 ? used.Min(e => e.PolicyVersion) : null, notes, behaviour, examples?.Why);
+            [.. used.Select(e => e.EvidenceId)], used.Count > 0 ? used.Min(e => e.PolicyVersion) : null, notes, behaviour, examples?.Why, origin, originWhy);
+    }
+
+    /// <summary>What begins the line that says why checks that passed aren't strict evidence, wherever the result's notes are shown.</summary>
+    public const string NotStrict = "Not verified on these checks: ";
+
+    /// <summary>
+    /// How much goes that passed show: how their tests are known (a <see cref="TestCoverage"/>), and the weakest grade
+    /// of where a step's tests took their code from (an <see cref="OriginGrade"/>; "not-applicable" when no step runs
+    /// tests), with which step and why for anything short of strict. <paramref name="results"/>: one go for each of
+    /// <paramref name="profiles"/>, in their order, each of which passed. The one place that says so, for a run's
+    /// result and for what would land alike: only strict, with every test by name, can be called verified.
+    /// </summary>
+    public static (string Coverage, string Origin, string? OriginWhy) Shown(IReadOnlyList<CheckProfile> profiles, IReadOnlyList<EngineeringEvidence> results)
+    {
+        var tests = profiles.SelectMany((p, i) => p.Steps.Select((s, j) => (Step: s, Did: i < results.Count && results[i].Steps is { } did && j < did.Count ? did[j] : null))).Where(x => x.Step.Tests).ToList();
+        if (tests.Count == 0) return (TestCoverage.Commands, OriginState.NotApplicable, null);
+        var coverage = tests.All(x => x.Did is { NamesRef: not null, Counted: Counting.Report or Counting.Names }) && results.All(e => e.CountOnly != true) ? TestCoverage.Identities : TestCoverage.Counts;
+        // The weakest first: one step short of strict is what the whole comes to.
+        string[] order = [OriginGrade.Unproven, OriginGrade.Noticed, OriginGrade.Preview, OriginGrade.TestsOnly, OriginGrade.Strict];
+        var graded = tests.Select(x => (x.Step, x.Did?.Origin, Grade: x.Did?.Origin is { } o ? OriginRules.Grade(o) is var g && order.Contains(g) ? g : OriginGrade.Unproven : OriginGrade.Unproven)).ToList();
+        var weakest = graded.MinBy(x => Array.IndexOf(order, x.Grade));
+        if (weakest.Grade == OriginGrade.Strict) return (coverage, OriginGrade.Strict, null);
+        var others = graded.Count(x => x.Grade != OriginGrade.Strict) - 1;
+        return (coverage, weakest.Grade, $"\"{EngineeringBoard.Line(weakest.Step)}\": {OriginRules.Short(weakest.Grade, weakest.Origin)}{(others > 0 ? $" (and {others} more of the steps that run tests are short of strict)" : "")}. "
+            + "Only a step whose own test process is seen to load the candidate's build, by content, is strict (dotnet test): the checks passed, and that is what this is called.");
     }
 
     /// <summary>As the window, the lead's tools and the record all carry it.</summary>
@@ -244,6 +272,8 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
         })]),
         ["evidence"] = new JsonArray([.. Evidence.Select(e => (JsonNode)e)]),
         ["behaviour"] = Behaviour, ["behaviourText"] = BehaviourText, ["behaviourWhy"] = BehaviourWhy,
+        // Where the tests took their code from, at its weakest: only "strict" can stand behind "verified".
+        ["origin"] = Origin, ["originWhy"] = OriginWhy,
         ["policyVersion"] = PolicyVersion,
         ["notes"] = new JsonArray([.. Notes.Select(n => (JsonNode)n)]),
     };

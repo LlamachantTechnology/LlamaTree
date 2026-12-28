@@ -267,11 +267,27 @@ public class EngineeringOriginTests
     }
 
     [Fact]
-    public void Where_every_project_is_a_test_project_the_tests_are_the_code_and_a_runners_file_outside_the_copy_is_caught()
+    public void Where_every_project_is_a_test_project_the_step_passes_as_tests_only_and_is_never_strict_and_a_runners_file_outside_the_copy_is_caught()
     {
         var p = new Place(OperatingSystem.IsWindows());
         var only = new BuildManifest(p.Copy, [new BuiltAssembly("Suite.Tests.dll", true, [NewTests])]);
-        Assert.Equal(OriginGrade.Strict, Grade(DotNetOrigin.Decide(0, only, [Host((p.In(p.Copy, "bin/Suite.Tests.dll"), NewTests))], [], 4)));
+        // The tests' own assembly was loaded from the copy, as built there. That is all that can be matched: no project
+        // of the copy is an application, so whatever the tests test (a package, a file from elsewhere) was matched to
+        // no build. The step passes, graded "tests-only", and says so; it isn't strict. (It was strict before: the
+        // test's own assembly was taken to be the application.)
+        var alone = DotNetOrigin.Decide(0, only, [Host((p.In(p.Copy, "bin/Suite.Tests.dll"), NewTests))], [], 4);
+        Assert.Equal((OriginGrade.TestsOnly, OriginState.Shown, OriginState.Shown), (Grade(alone), alone.Tests.State, alone.Loaded.State));
+        Assert.Contains("Every project in the copy is a test project", alone.Limit);
+        var judged = OriginRules.Assess("dotnet test", alone);
+        Assert.Equal((CheckOutcome.Passed, OriginGrade.TestsOnly), (judged.Outcome, judged.Grade));
+        Assert.Contains("isn't called strict", judged.Note);
+        Assert.Contains("tests only", EngineeringBoard.StepText(new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 4, Passed = 4, Failed = 0, Origin = alone }));
+        // The same with the application as an assembly from outside the copy, which no project of the copy builds (a dependency): still tests only.
+        var outside = DotNetOrigin.Decide(0, only, [Host((p.In(p.Copy, "bin/Suite.Tests.dll"), NewTests), (p.In(p.Shadow, "App.dll"), Old))], [], 4);
+        Assert.NotEqual(OriginGrade.Strict, Grade(outside));
+        // The control: the application is a project of the copy, and the test process loaded its build: strict, with nothing limiting it.
+        var both = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host((p.TestBin(p.Copy, "App.Tests.dll"), NewTests), (p.TestBin(p.Copy, "App.dll"), New))], [], 4);
+        Assert.Equal((OriginGrade.Strict, null), (Grade(both), both.Limit));
         Assert.Equal(OriginGrade.NotCandidate, Grade(DotNetOrigin.Decide(0, only, [Host((p.In(p.Original, "bin/Suite.Tests.dll"), OldTests))], [], 4)));
 
         // The runner names a file no project in the copy builds, outside the copy: it tested something else.

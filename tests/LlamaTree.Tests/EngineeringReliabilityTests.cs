@@ -499,14 +499,30 @@ public class EngineeringReliabilityTests
                 var expected = judged.State is CombinedReviewState.Valid or CombinedReviewState.Pending ? judged.State : l.MovedTo == null && open ? CombinedReviewState.Pending : l.MovedTo != null ? CombinedReviewState.Invalidated : judged.State;
                 Same($"the review of what {l.Id} combined", expected, ("the run", l.Combined));
                 var clean = judged.State == CombinedReviewState.Valid && run.Attempt(judged.Review!.AttemptId)?.Verdict == EngineeringScheduler.Clean;
-                Same($"what {l.Id} would land is called", clean && decision.Label == ResultLabel.Verified && l.Checks == CheckFact.Passed ? ResultLabel.Verified : null, ("the run", l.Label));
+                // And only where its own checks, as kept for that very commit and tree, name every test and saw each step's
+                // tests load the build strictly (worked out here from the kept steps, not from what the landing says of itself).
+                var own = run.Evidence.Where(e => e.AttemptId == "landing:" + l.Id && e.CandidateCommit == l.Commit && e.TreeId == l.Tree && e.Outcome == CheckOutcome.Passed).ToList();
+                var strictly = run.Checks.Count > 0 && run.Checks.All(p => own.LastOrDefault(e => e.ProfileId == p.Id && e.ProfileVersion == p.Version) is { Steps: { } steps }
+                    && p.Steps.Any(s => s.Tests) && steps.Where(s => s.Tests).All(s => s is { NamesRef: not null, Origin: { } o } && OriginRules.Grade(o) == OriginGrade.Strict));
+                Same($"what {l.Id} would land is called", clean && decision.Label == ResultLabel.Verified && l.Checks == CheckFact.Passed && strictly ? ResultLabel.Verified : null, ("the run", l.Label));
+                if (clean && l.Label != ResultLabel.Verified)
+                {
+                    if (l.NotVerifiedWhy is not { Length: > 0 } why) wrong.Add($"what {l.Id} would land: reviewed clean and not called verified, and nothing says why");
+                    else foreach (var (where, said) in new[] { ("the page", page.ToJsonString()), ("the lead's tool", view.ToJsonString()), ("the record", record.ToJsonString()) })
+                        if (l == run.Landings[^1] && !said.Contains(System.Text.Json.JsonEncodedText.Encode(why.TrimEnd('.'), System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString()) && !said.Contains(JsonValue.Create(why.TrimEnd('.'))!.ToJsonString().Trim('"'))) wrong.Add($"what {l.Id} would land: why it isn't called verified isn't said in {where}");
+                }
                 Same($"whether {l.Id} was reviewed as it would land", clean ? "true" : "false", ("the run", l.Reviewed == true ? "true" : "false"));
                 foreach (var r in l.CombinedReviews)
                     if (run.Attempt(r.AttemptId) is not { } go || (r.Commit, r.Tree) != (l.Commit, l.Tree) || go.StartCommit != l.Commit || r.Finished != (go.Status == AttemptStatus.Accepted)) wrong.Add($"the review of what {l.Id} combined: a review is kept that isn't of that commit, or isn't as its go stands");
             }
             static string Combined(JsonNode? l) => $"{S(l?["id"])} {S(l?["combinedReview"])} {S(l?["combinedVerdict"])} {S(l?["label"])} {S(l?["reviews"])} {l?["reviewed"]} moved to {S(l?["movedTo"])}: {S(l?["combinedReviewWhy"])}";
             string CombinedKept(EngineeringLanding l) => $"{l.Id} {l.Combined} {l.CombinedVerdict} {l.Label} {l.Reviews} {(l.Reviewed is { } read ? read ? "true" : "false" : "")} moved to {l.MovedTo}: {l.CombinedWhy}";
-            Same("the review of each combined result", Lines(run.Landings.Select(CombinedKept)), ("the record", Lines(record["landings"]!.AsArray().Select(Combined))));
+            // In the record, what a go at landing is called is a label only for the one to take when it was written; what
+            // another was called at the time is kept under a name of its own, and is no label.
+            static string InRecord(JsonNode? l) => $"{S(l?["id"])} {S(l?["combinedReview"])} {S(l?["combinedVerdict"])} {(l?["current"]?.GetValue<bool>() == true ? S(l["label"]) : S(l?["wasCalled"]))} {S(l?["reviews"])} {l?["reviewed"]} moved to {S(l?["movedTo"])}: {S(l?["combinedReviewWhy"])}";
+            Same("the review of each combined result", Lines(run.Landings.Select(CombinedKept)), ("the record", Lines(record["landings"]!.AsArray().Select(InRecord))));
+            foreach (var l in record["landings"]!.AsArray())
+                if (l!["current"]?.GetValue<bool>() == true ? l["wasCalled"] != null : l["label"] != null) wrong.Add($"the record: what {S(l["id"])} is called is given as a label though it isn't the one to take, or as history though it is");
             foreach (var (where, one0) in new[] { ("the page", page["take"]?["landing"]), ("the lead's tool", view["landing"]) })
                 if (one0 != null && run.Landings.FirstOrDefault(l => l.Id == S(one0["id"])) is { } its) Same("the review of the latest combined result", CombinedKept(its), (where, Combined(one0)));
             Same("whether a review of the combined result can be asked for", page["take"]?["reviewCombined"]?.ToJsonString(), ("the lead's tool", view["reviewCombined"]?.ToJsonString()));
@@ -548,7 +564,15 @@ public class EngineeringReliabilityTests
 
             // What is offered to take it with: one command or none, the same everywhere, and never one the run itself doesn't hold as current.
             var (last, sight) = (run.Landings.LastOrDefault(), Runs.Sight(run.RunId));
-            var kept = last is { State: EngineeringLanding.Done, Takeable: true } && sight.Current == last.Id && sight.Unoffered == null && !sight.Preparing && sight.Held == null ? EngineeringBoard.Take(last.Commit!) : null;
+            // Nor one for a result, or for something that would land, that the examples the person gave don't hold on as
+            // they are now, unless the person accepted the result as it is with exactly that shown to them (worked out
+            // here from what the run keeps: the examples, what applying them came to, and what the exception was given for).
+            var excepted = run.Tasks.FirstOrDefault(t => t.Kind == TaskKind.Verification) is { Exception: not null } checksTask ? checksTask : null;
+            var failing = EngineeringBehaviour.Current(run) is { } held0
+                && ((EngineeringBehaviour.Result(run)?.State == OriginState.Contradicted
+                        && (excepted == null || (excepted.ExceptionFor?.Examples is { } acceptedFor ? acceptedFor != $"v{held0.Version}:{held0.Identity}:{OriginState.Contradicted}" : run.Acceptance.Count > 1)))
+                    || (last is { Behaviour: OriginState.Contradicted, Commit: not null } && last.Commit != last.Result));
+            var kept = !failing && last is { State: EngineeringLanding.Done, Takeable: true } && sight.Current == last.Id && sight.Unoffered == null && !sight.Preparing && sight.Held == null ? EngineeringBoard.Take(last.Commit!) : null;
             Same("the command of the check against the branch", landing, ("the run", kept), ("the page", S(page["take"]?["landing"]?["command"])), ("the lead's tool", S(view["landing"]?["command"])),
                 ("the record", record["landings"]!.AsArray().Where(l => l!["current"]!.GetValue<bool>()).Select(l => S(l!["take"])).SingleOrDefault()));
             if (record["landings"]!.AsArray().Count(l => l!["take"] != null) > (landing == null ? 0 : 1)) wrong.Add("the record gives a command for more than the one check against the branch that is current");
@@ -869,7 +893,7 @@ public class EngineeringReliabilityTests
     // ---------------------------------------------------------------- the same run with nothing going wrong
 
     [Fact]
-    public async Task The_same_run_with_nothing_going_wrong_is_verified_and_offers_its_result_the_same_everywhere()
+    public async Task The_same_run_with_nothing_going_wrong_is_checked_and_reviewed_clean_and_not_verified_on_a_script_and_offers_its_result_the_same_everywhere()
     {
         await using var b = await Bench.StartAsync();
         await b.PlanAsync(bWrites: "b.note");
@@ -905,11 +929,21 @@ public class EngineeringReliabilityTests
         var checkedNow = await b.AgreeAsync("the checks passed, the review under way", RunStatus.Verifying);
         Assert.Equal((CheckFact.Passed, TestCoverage.Identities, ReviewFact.Pending, ResultLabel.None), (checkedNow.Decision.Checks, checkedNow.Decision.Coverage, checkedNow.Decision.Reviews, checkedNow.Decision.Label));
 
-        // Reviewed clean: verified, with nothing accepted and nothing mended.
+        // Reviewed clean, with nothing accepted and nothing mended. And not verified: the run's check is a script that
+        // copies a report it was given. A file broken in a copy showed that it reads the copy; nothing watched which
+        // code its tests loaded. (This asserted "Verified" before: that was the defect. A real load is verified in
+        // EngineeringCombinedReviewTests.A_real_dotnet_test_seen_to_load_the_candidates_build_is_verified...)
         await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
         await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
         var verified = await b.AgreeAsync("reviewed clean", RunStatus.Verified);
-        Assert.Equal((ResultLabel.Verified, "Verified", candidate, b.TreeOf(candidate)), (verified.Decision.Label, verified.Decision.Text, verified.Decision.Commit, verified.Decision.Tree));
+        Assert.Equal((ResultLabel.ChecksPassed, "Checks passed, not verified", candidate, b.TreeOf(candidate)), (verified.Decision.Label, verified.Decision.Text, verified.Decision.Commit, verified.Decision.Tree));
+        SeenStrictly.ShortByOriginOnly(verified.Decision);
+        // Why is said in every place the result is named, and none of them calls it verified.
+        Assert.All(verified.All, t => Assert.Contains("which shows that they read the copy, and not which application code they loaded", t));
+        Assert.All(verified.All, t => Assert.DoesNotContain("\"label\":\"verified\"", t));
+        Assert.DoesNotContain("**Came to:** Verified", verified.Text);
+        Assert.False(verified.Record["verified"]!.GetValue<bool>());
+        Assert.Equal(("checks passed, not verified", "Checks passed"), (verified.Page["place"]!.GetValue<string>(), b.Runs.PanelOf(verified.Run)["badge"]!["text"]!.GetValue<string>()));
         Assert.Empty(verified.Decision.Exceptions);
         Assert.DoesNotContain(b.Run.Tasks, t => t.Kind == TaskKind.Fix);
         Assert.Equal(0, b.Run.Interventions);
@@ -919,11 +953,11 @@ public class EngineeringReliabilityTests
             (verified.Page["take"]!["command"]!.GetValue<string>(), verified.Record["result"]!["take"]!.GetValue<string>(), verified.View["take"]!["command"]!.GetValue<string>()));
         Assert.Contains(EngineeringBoard.Take(candidate), verified.Text);
 
-        // Checked against the branch, which hasn't moved: the result itself is what lands, as verified as it was.
+        // Checked against the branch, which hasn't moved: the result itself is what lands, called what it was called and no more.
         await b.LandAsync();
         var landed = Assert.Single(b.Run.Landings);
         Assert.Equal((EngineeringLanding.Done, LandingOutcome.AsItIs, candidate, b.Head()), (landed.State, landed.Outcome, landed.Commit, landed.Tip));
-        Assert.Equal((CheckFact.Passed, ReviewFact.Clean, true, ResultLabel.Verified), (landed.Checks, landed.Reviews, landed.Reviewed, landed.Label));
+        Assert.Equal((CheckFact.Passed, ReviewFact.Clean, true, ResultLabel.ChecksPassed), (landed.Checks, landed.Reviews, landed.Reviewed, landed.Label));
         Assert.Single(b.Run.Evidence);   // nothing was run again for a commit that is the result itself
         var offered = await b.AgreeAsync("checked against the branch", RunStatus.Verified, landing: EngineeringBoard.Take(candidate));
         Offers(offered, EngineeringBoard.Take(candidate));
@@ -1025,11 +1059,11 @@ public class EngineeringReliabilityTests
         var panel = b.Runs.PanelOf(done.Run);
         Assert.Equal(("checks passed, no review requested", "Engineering run · checks passed, no review requested", "Checks passed", "info"),
             (done.Page["place"]!.GetValue<string>(), panel["subtitle"]!.GetValue<string>(), panel["badge"]!["text"]!.GetValue<string>(), panel["badge"]!["tone"]!.GetValue<string>()));
-        Assert.Contains("**The result**\n\nChecks passed. No review requested.\n\n- Checks: passed, with every test known by name.\n- Reviews: none requested.", panel["items"]![0]!["details"]!.GetValue<string>());
+        Assert.Contains("**The result**\n\nChecks passed. No review requested.\n\n- Checks: passed, with every test known by name; which application code the tests loaded wasn't observed strictly.\n- Reviews: none requested.", panel["items"]![0]!["details"]!.GetValue<string>());
         Assert.Equal("Checks passed. No review requested", done.View["decision"]!["text"]!.GetValue<string>());
-        Assert.StartsWith("Checks passed. No review requested. This run is over. Checks: passed, with every test known by name. Reviews: none requested.", done.View["next"]!.GetValue<string>());
+        Assert.StartsWith("Checks passed. No review requested. This run is over. Checks: passed, with every test known by name; which application code the tests loaded wasn't observed strictly. Reviews: none requested.", done.View["next"]!.GetValue<string>());
         Assert.Equal((false, "Checks passed. No review requested"), (done.Record["verified"]!.GetValue<bool>(), done.Record["decision"]!["text"]!.GetValue<string>()));
-        Assert.Contains("- **Came to:** Checks passed. No review requested\n- **Checks:** passed, with every test known by name\n- **Reviews:** none requested\n", done.Text);
+        Assert.Contains("- **Came to:** Checks passed. No review requested\n- **Checks:** passed, with every test known by name; which application code the tests loaded wasn't observed strictly\n- **Reviews:** none requested\n", done.Text);
         Assert.Contains("- No review was requested: nobody but its writers has read the result.", done.Text);
         Assert.Empty(done.Record["reviews"]!.AsArray());
         // "Verified" as what the result is called is nowhere: not as a badge, a headline, a label or what it came to.

@@ -396,7 +396,7 @@ public class EngineeringBudgetTests
         await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
         await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
         var done = await b.AgreeAsync("after a budget stop, reviewed clean", RunStatus.Verified);
-        Assert.Equal(ResultLabel.Verified, done.Decision.Label);
+        SeenStrictly.ShortByOriginOnly(done.Decision);   // the checks are a script: nothing a budget stop did keeps it from verified
     }
 
     // ---------------------------------------------------------------- probes a failure makes pointless

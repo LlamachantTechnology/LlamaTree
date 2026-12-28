@@ -187,7 +187,7 @@ public class EngineeringGuardTests
     private static (string Command, string Brief) Reviewer(Bench b) => b.Sessions.Started.Single(s => s.Id == b.Attempt(b.Kind(TaskKind.Review)).SessionId) is var s ? (s.Command, s.Brief) : default;
 
     [Fact]
-    public async Task A_reviewer_held_to_reading_by_its_own_AI_is_recorded_as_asked_and_given_and_a_clean_review_verifies()
+    public async Task A_reviewer_held_to_reading_by_its_own_AI_is_recorded_as_asked_and_given_and_its_clean_review_counts()
     {
         await using var b = await StartAsync("codex", "claude");
         await ToReviewAsync(b);
@@ -204,7 +204,8 @@ public class EngineeringGuardTests
         await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
         await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
         var done = await b.AgreeAsync("a guarded review, clean", RunStatus.Verified);
-        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean), (done.Decision.Label, done.Decision.Reviews));
+        // The review counts as clean. (The run's checks are a script, which alone keeps the result from verified.)
+        SeenStrictly.ShortByOriginOnly(done.Decision);
         Assert.True(b.Attempt(b.Kind(TaskKind.Review)).FolderUnchanged);   // the folder comparison afterwards, as ever
         var shown = Assert.Single(done.Page["launches"]!.AsArray())!;
         Assert.Equal((false, "--disallowedTools Edit,Write,NotebookEdit"), (shown["missing"]!.GetValue<bool>(), shown["asked"]!.GetValue<string>()));
@@ -230,9 +231,9 @@ public class EngineeringGuardTests
 
         await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
         await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
-        // Guarded, so it counts: the result is verified, and the fallback stays said.
+        // Guarded, so it counts as a clean review, and the fallback stays said. (The run's checks are a script, which alone keeps the result from verified.)
         var done = await b.AgreeAsync("a review by another AI, clean", RunStatus.Verified);
-        Assert.Equal(ResultLabel.Verified, done.Decision.Label);
+        SeenStrictly.ShortByOriginOnly(done.Decision);
         Assert.All(done.All, t => Assert.Contains("Codex was started in place of Claude", t));
         Assert.Contains("Fallback: Codex was started in place of Claude: this command picks Claude's tools itself", done.Text);
     }

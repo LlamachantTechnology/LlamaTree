@@ -31,12 +31,12 @@ public class EngineeringDecisionTests
         return r;
     }
 
-    private static EngineeringEvidence Passed(EngineeringRun run, string candidate, bool named = true, bool tests = true) => new()
+    private static EngineeringEvidence Passed(EngineeringRun run, string candidate, bool named = true, bool tests = true, bool strict = true) => new()
     {
-        EvidenceId = "e-" + candidate, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = candidate, TreeId = "tree-" + candidate, PlanRevision = run.PlanRevision,
+        EvidenceId = "e-" + candidate, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = candidate, TreeId = EngineeringBehaviour.TreeOf(run, candidate) ?? "tree-" + candidate, PlanRevision = run.PlanRevision,
         Outcome = CheckOutcome.Passed, BaselineId = run.Preflight?.Id,
         Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = tests, Ran = true, ExitCode = 0, Executed = tests ? 3 : null, Passed = tests ? 3 : null, Failed = tests ? 0 : null,
-            Counted = !tests ? null : named ? Counting.Report : Counting.Count, NamesRef = tests && named ? "names1" : null }],
+            Counted = !tests ? null : named ? Counting.Report : Counting.Count, NamesRef = tests && named ? "names1" : null, Origin = tests && strict ? SeenStrictly.Origin() : null }],
         CountOnly = tests && !named ? true : null,
     };
 
@@ -93,6 +93,84 @@ public class EngineeringDecisionTests
         Assert.Equal(2, d.Review.Count);
         Assert.All(d.Review, r => Assert.Equal((ReviewFact.Clean, "candidate1", true), (r.State, r.Reviewed, r.FolderUnchanged)));
         Assert.Empty(d.Exceptions);
+    }
+
+    /// <summary>
+    /// A finished run whose checks passed with every test by name and whose review was clean, its tests' step kept
+    /// with each thing that can be known of where its tests took their code from short of having watched the test
+    /// process load the candidate's build.
+    /// </summary>
+    public static TheoryData<string> Short => new() { OriginGrade.Preview, OriginGrade.Noticed, OriginGrade.TestsOnly, OriginGrade.Unproven };
+
+    private static StepOrigin? Kept(string grade) => grade switch
+    {
+        // A second process asked where the module is found (Node, Python): a preview.
+        OriginGrade.Preview => new StepOrigin(0, "python", true, OriginFact.NotApplicable("Python runs from source: nothing is built."), OriginFact.Shown("3 tests ran."), OriginFact.Shown("The module \"lib\" is found in the copy."), StepOrigin.NoBehaviour),
+        // A file broken in a copy changed how the tests came out (a wrapper script that writes or copies a report passes by this).
+        OriginGrade.Noticed => new StepOrigin(0, "probe", false, OriginFact.NotApplicable("Nothing is known to be built."), OriginFact.Shown("3 tests ran."), OriginFact.Shown("With lib.py broken in a copy the tests came out differently."), StepOrigin.NoBehaviour),
+        // The test process was watched, and all it loaded of the copy is test projects: the application could be anything.
+        OriginGrade.TestsOnly => SeenStrictly.Origin() with { Limit = "Every project in the copy is a test project: whatever application code they test was matched to no build." },
+        OriginGrade.Strict => SeenStrictly.Origin(),
+        // Nothing kept at all (a go from before it was noted, or a result handed in without it).
+        _ => null,
+    };
+
+    [Theory]
+    [MemberData(nameof(Short))]
+    public void A_clean_review_of_checks_whose_tests_werent_seen_strictly_to_load_the_candidates_build_is_checks_passed_and_says_why_everywhere(string grade)
+    {
+        var run = Finished(reviewers: 1, (r, c) => { var e = Passed(r, c); e.Steps![0].Origin = Kept(grade); return e; });
+        if (Kept(grade) is { } kept) Assert.Equal(grade, OriginRules.Grade(kept));
+        var d = ResultDecision.Of(run);
+
+        // Everything else a verified result has: checks passed by the rules as they are, every test by name, a clean review of that commit.
+        Assert.Equal((CheckFact.Passed, TestCoverage.Identities, ReviewFact.Clean), (d.Checks, d.Coverage, d.Reviews));
+        // And it isn't one: the honest name below it, with the grade and why.
+        Assert.Equal((ResultLabel.ChecksPassed, "Checks passed, not verified", grade), (d.Label, d.Text, d.Origin));
+        Assert.Contains("wasn't observed strictly", d.ChecksText);
+        var why = Assert.Single(d.Notes, n => n.StartsWith(ResultDecision.NotStrict));
+        Assert.Contains("\"dotnet test\"", why);
+        Assert.Contains(OriginRules.Short(grade, Kept(grade))!, why);
+
+        // The same in every place the result is named.
+        var page = EngineeringBoard.Page(run);
+        var view = LlamaTree.Panels.EngineeringTools.View(run, "lead");
+        var record = EngineeringRecord.Build(run, _ => null, T0);
+        var panel = EngineeringBoard.Panel(run);
+        Assert.All(new[] { page["decision"]!, view["decision"]!, record["decision"]! }, n => Assert.Equal((ResultLabel.ChecksPassed, grade, d.OriginWhy), (n["label"]!.GetValue<string>(), n["origin"]!.GetValue<string>(), n["originWhy"]!.GetValue<string>())));
+        Assert.False(record["verified"]!.GetValue<bool>());
+        Assert.Equal("checks passed, not verified", page["place"]!.GetValue<string>());
+        Assert.Equal("Checks passed", panel["badge"]!["text"]!.GetValue<string>());
+        Assert.All(new[] { page.ToJsonString(), view.ToJsonString(), record.ToJsonString(), EngineeringRecord.Text(record), panel.ToJsonString() }, t => Assert.Contains(OriginRules.Short(grade, Kept(grade))!, t.Replace("\\u0027", "'")));
+        Assert.All(new[] { EngineeringRecord.Text(record), panel.ToJsonString(), view["next"]!.GetValue<string>() }, t => Assert.DoesNotMatch(@"\bVerified\b|(?<!not |[Nn]ot |short of )\bverified\b", t));
+    }
+
+    [Fact]
+    public void The_same_checks_with_the_test_process_seen_to_load_the_candidates_build_are_verified_and_one_weaker_step_among_several_keeps_them_from_it()
+    {
+        // The control: strict, and nothing else different.
+        var strict = ResultDecision.Of(Finished(reviewers: 1, (r, c) => { var e = Passed(r, c); e.Steps![0].Origin = Kept(OriginGrade.Strict); return e; }));
+        Assert.Equal((ResultLabel.Verified, "Verified", OriginGrade.Strict, null), (strict.Label, strict.Text, strict.Origin, strict.OriginWhy));
+        Assert.DoesNotContain(strict.Notes, n => n.StartsWith(ResultDecision.NotStrict));
+        Assert.Equal("strict", strict.ToJson()["origin"]!.GetValue<string>());
+
+        // Two steps that run tests, one strict and one a preview: the weakest is what the checks are worth, and it is the one named.
+        var profile = new CheckProfile
+        {
+            Id = "checks", Name = "Checks",
+            Steps =
+            [
+                new CheckStep { Id = "c1", Executable = "dotnet", Arguments = ["test"], Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/*.trx" },
+                new CheckStep { Id = "c2", Executable = "node", Arguments = ["--test"], Tests = true, Report = TestReports.JUnit, ReportPath = "out/report.junit" },
+            ],
+        };
+        StepEvidence Step(int at, string command, string grade) => new() { Step = at, Command = command, Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names" + at, Origin = Kept(grade) is { } o ? o with { Step = at } : null };
+        var (coverage, origin, why) = ResultDecision.Shown([profile], [new EngineeringEvidence { ProfileId = "checks", ProfileVersion = 1, Outcome = CheckOutcome.Passed, Steps = [Step(0, "dotnet test", OriginGrade.Strict), Step(1, "node --test", OriginGrade.Preview)] }]);
+        Assert.Equal((TestCoverage.Identities, OriginGrade.Preview), (coverage, origin));
+        Assert.StartsWith("\"node --test\": ", why);
+        // Both strict: strict. A set of checks that runs no tests has no such question, and is commands only (never verified, as before).
+        Assert.Equal((TestCoverage.Identities, OriginGrade.Strict, null), ResultDecision.Shown([profile], [new EngineeringEvidence { ProfileId = "checks", ProfileVersion = 1, Outcome = CheckOutcome.Passed, Steps = [Step(0, "dotnet test", OriginGrade.Strict), Step(1, "node --test", OriginGrade.Strict)] }]));
+        Assert.Equal((TestCoverage.Commands, OriginState.NotApplicable, null), ResultDecision.Shown([Profile(tests: false)], [Passed(new EngineeringRun(), "c", tests: false)]));
     }
 
     [Fact]
