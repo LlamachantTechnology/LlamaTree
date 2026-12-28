@@ -246,6 +246,100 @@ public class EngineeringProvenanceTests
         new(set.Version, set.Identity, "candidate", "tree-candidate", BehaviourRole.Candidate, outcome, outcome == BehaviourOutcome.Passed ? 0 : 1, outcome == BehaviourOutcome.Passed ? null : "adjacent", outcome == BehaviourOutcome.Passed ? null : "adjacent", "log", T0);
 
     [Fact]
+    public void A_failed_check_accepted_while_the_run_kept_no_examples_doesnt_cover_the_first_examples_it_is_given_when_the_result_fails_them()
+    {
+        // The checks fail on the candidate, and the person accepts that as it is. The run keeps no examples: what they
+        // accepted is bound to none.
+        var (s, run, go) = AtChecks();
+        var failed = Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate");
+        (failed.Outcome, failed.ExitCode, failed.Steps![0].ExitCode, failed.Steps[0].Failed, failed.Steps[0].Passed, failed.Steps[0].Outcome, failed.Note) = (CheckOutcome.Failed, 1, 1, 1, 2, StepOutcome.Failed, "A test failed.");
+        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [failed]), T0));
+        var checks = Kind(run, TaskKind.Verification);
+        Assert.Equal(WorkStatus.Failed, checks.Status);
+        Ok(s.Apply(run, new AcceptException(checks.Id, "That test is known to fail here.", DecisionBinding.Of(run, checks)), T0));
+        Assert.Null(checks.ExceptionFor!.Examples);
+        var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
+        Ok(s.Apply(run, new Capture(r.AttemptId, null, Unchanged: true), T0));
+        Assert.Equal((RunStatus.AcceptedWithException, ResultLabel.Accepted), (EngineeringScheduler.Status(run), ResultDecision.Of(run).Label));
+        var take = EngineeringBoard.Take("candidate");
+        string[] Shown() => [EngineeringBoard.Page(run).ToJsonString(), LlamaTree.Panels.EngineeringTools.View(run, "lead").ToJsonString(), EngineeringRecord.Build(run, _ => null, T0).ToJsonString(), EngineeringRecord.Text(EngineeringRecord.Build(run, _ => null, T0)), EngineeringBoard.Panel(run).ToJsonString()];
+        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
+
+        // The first examples the run is given. Not applied yet, they contradict nothing: the result can still be taken.
+        var first = Examples(1, "x1");
+        Ok(s.Apply(run, new KeepAcceptance(first), T0));
+        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
+
+        // Applied, the result fails one. What the person accepted was a failed check, before there were examples: it
+        // was never the examples' failure, so nothing is offered, with the reason, in every place.
+        Ok(s.Apply(run, new RecordBehaviour([Applied(first, BehaviourOutcome.FailedExpectation)]), T0));
+        Assert.Equal(OriginState.Contradicted, ResultDecision.Of(run).Behaviour);
+        Assert.False(EngineeringBehaviour.Accepted(run));
+        var offer = EngineeringBoard.Offer(run)!;
+        Assert.Null(offer.Command);
+        Assert.Contains("Version 1 of the examples you gave for this run doesn't hold on the result: The example \"adjacent\" doesn't hold on this tree.", offer.Withheld);
+        Assert.All(Shown(), t => Assert.DoesNotContain("git merge --ff-only", t));
+        Assert.All(Shown(), t => Assert.Contains("Version 1 of the examples you gave for this run doesn", t));
+
+        // The control: an acceptance bound to these very examples and what they show covers it, and one bound to
+        // another version, other examples or another state of them doesn't.
+        var bound = checks.ExceptionFor;
+        checks.ExceptionFor = bound with { Examples = EngineeringBehaviour.Binding(run) };
+        Assert.Equal($"v1:{first.Identity}:{OriginState.Contradicted}", checks.ExceptionFor.Examples);
+        Assert.True(EngineeringBehaviour.Accepted(run));
+        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
+        foreach (var other in new[] { $"v2:{first.Identity}:{OriginState.Contradicted}", $"v1:{Examples(1, "x2").Identity}:{OriginState.Contradicted}", $"v1:{first.Identity}:{OriginState.NotShown}" })
+        {
+            checks.ExceptionFor = bound with { Examples = other };
+            Assert.False(EngineeringBehaviour.Accepted(run));
+            Assert.Null(EngineeringBoard.Offer(run)!.Command);
+        }
+        // And one kept with nothing noted of what it was given for is bound to nothing, as the one above.
+        checks.ExceptionFor = null;
+        Assert.False(EngineeringBehaviour.Accepted(run));
+        Assert.Null(EngineeringBoard.Offer(run)!.Command);
+    }
+
+    [Fact]
+    public void A_new_version_of_the_examples_with_the_same_contents_says_nothing_until_it_has_been_applied_itself()
+    {
+        // The same evaluator and the same examples, kept as a second version: the same identity, another version.
+        var (v1, v2) = (Examples(1, "x1"), Examples(2, "x1"));
+        Assert.Equal(v1.Identity, v2.Identity);
+        foreach (var outcome in new[] { BehaviourOutcome.Passed, BehaviourOutcome.FailedExpectation })
+        {
+            var under1 = Applied(v1, outcome);
+            // Under version 1 it says what it says.
+            Assert.Equal(outcome == BehaviourOutcome.Passed ? OriginState.Shown : OriginState.Contradicted, AcceptanceRules.Judge(v1, [under1], "tree-candidate").State);
+            // Under version 2 nothing has been applied: what version 1 showed isn't said of it, either way, and it is still to be run.
+            var judged = AcceptanceRules.Judge(v2, [under1], "tree-candidate");
+            Assert.Equal(OriginState.NotShown, judged.State);
+            Assert.Contains("Version 2 of the examples hasn't been applied to this tree.", judged.Why);
+            Assert.Contains("An earlier result was made under another version of the examples and isn't counted.", judged.Why);
+            Assert.Equal([BehaviourRole.Candidate], judged.Needed);
+            // Applied under version 2 itself, it counts.
+            var anew = AcceptanceRules.Judge(v2, [under1, Applied(v2, outcome)], "tree-candidate");
+            Assert.Equal(outcome == BehaviourOutcome.Passed ? OriginState.Shown : OriginState.Contradicted, anew.State);
+        }
+
+        // Through a run: verified with version 1 holding, then given the same again as version 2.
+        var (s, run) = AtLanding();
+        Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l1", Tip = "tip1", Branch = "main", Result = "candidate", ResultTree = "tree-candidate", Commit = "candidate", Tree = "tree-candidate", Outcome = LandingOutcome.AsItIs, At = T0 }, []), T0));
+        Ok(s.Apply(run, new KeepAcceptance(v1), T0));
+        Ok(s.Apply(run, new RecordBehaviour([Applied(v1, BehaviourOutcome.Passed)]), T0));
+        Assert.Equal((ResultLabel.Verified, OriginState.Shown), (ResultDecision.Of(run).Label, ResultDecision.Of(run).Behaviour));
+        Ok(s.Apply(run, new KeepAcceptance(v2), T0));
+        Assert.Equal((ResultLabel.ChecksPassed, OriginState.NotShown), (ResultDecision.Of(run).Label, ResultDecision.Of(run).Behaviour));
+        Assert.Equal(ResultLabel.ChecksPassed, run.Landings[^1].Label);
+        Assert.Contains(("candidate", BehaviourRole.Candidate), EngineeringBehaviour.Needed(run));
+        Assert.Contains("Made under another version of the examples: not counted.", EngineeringBehaviour.Line(run, run.Behaviour[0]));
+        Assert.False(EngineeringBehaviour.Json(run)!["applied"]![0]!["counts"]!.GetValue<bool>());
+        Ok(s.Apply(run, new RecordBehaviour([Applied(v2, BehaviourOutcome.Passed)]), T0));
+        Assert.Equal((ResultLabel.Verified, OriginState.Shown), (ResultDecision.Of(run).Label, ResultDecision.Of(run).Behaviour));
+    }
+
+    [Fact]
     public void Examples_given_after_a_result_was_offered_take_back_what_it_was_called_and_one_it_fails_takes_back_the_offer_until_a_version_holds_on_it()
     {
         // Over, verified, checked against a branch that hasn't moved: the result itself is offered, called verified.

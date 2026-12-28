@@ -286,16 +286,23 @@ internal static class AcceptanceRules
 {
     /// <summary>
     /// Judges <paramref name="tree"/> (a candidate, a repaired result, or what would land: <paramref name="role"/>)
-    /// under <paramref name="current"/>, the newest set. Only evidence made under this very set counts: the same evaluator
-    /// and the same examples, by their hashes. Evidence under another evaluator or other examples is given back as invalidated, and
+    /// under <paramref name="current"/>, the newest set. Only evidence made under this very set counts: this version of
+    /// it, with the same evaluator and the same examples, by their hashes. A new version is applied anew before
+    /// anything is said under it, also when its contents are those of an earlier one: the person gave it as a change
+    /// of what is asked, and the comparison is repeated. Evidence under another version, another evaluator or other examples is given back as invalidated, and
     /// both the starting commit and the tree are to be tried again, so that the two sides are compared by the same
     /// measure.
     /// </summary>
+    /// <summary>Whether <paramref name="e"/> was made under <paramref name="set"/> itself: its version, and its evaluator and examples by their hashes. The one place that says so.</summary>
+    public static bool Counts(AcceptanceSet set, BehaviourEvidence e) => e.Version == set.Version && e.Identity == set.Identity;
+
     public static BehaviourVerdict Judge(AcceptanceSet current, IReadOnlyList<BehaviourEvidence> evidence, string tree, string role = BehaviourRole.Candidate)
     {
-        bool Counts(BehaviourEvidence e) => e.Identity == current.Identity;
+        bool Counts(BehaviourEvidence e) => AcceptanceRules.Counts(current, e);
         var invalid = evidence.Where(e => !Counts(e)).ToList();
-        var stale = invalid.Count > 0 ? $" {(invalid.Count == 1 ? "An earlier result was" : $"{invalid.Count} earlier results were")} made with other examples or another evaluator and {(invalid.Count == 1 ? "isn't" : "aren't")} counted." : "";
+        // Why they don't count, as it is: other contents, or the same contents under a version that isn't this one.
+        var made = invalid.All(e => e.Identity == current.Identity) ? "made under another version of the examples" : "made with other examples or another evaluator";
+        var stale = invalid.Count > 0 ? $" {(invalid.Count == 1 ? "An earlier result was" : $"{invalid.Count} earlier results were")} {made} and {(invalid.Count == 1 ? "isn't" : "aren't")} counted." : "";
         var onBase = evidence.LastOrDefault(e => Counts(e) && e.Commit == current.BaseCommit);
         var onTree = evidence.LastOrDefault(e => Counts(e) && e.Tree == tree && e.Commit != current.BaseCommit) ?? evidence.LastOrDefault(e => Counts(e) && e.Tree == tree);
         BehaviourVerdict Not(string state, string why, params string[] needed) => new(state, why + stale, needed, invalid);

@@ -112,11 +112,14 @@ internal static class EngineeringBehaviour
 
     /// <summary>
     /// Whether the person accepted, as it is, the very thing the examples show of the result now: their reason was
-    /// given on a go at the checks, for the examples as they are and what they show (<see cref="DecisionBinding.Examples"/>).
-    /// One accepted before that was noted counts only while the run has held no other version since.
+    /// given on a go at the checks, for the examples as they are and what they show (<see cref="DecisionBinding.Examples"/>):
+    /// this version, this identity, this state. Only that covers it. A reason bound to no examples was given for
+    /// something else (a failed check in a run that kept none yet, whose first examples came later), or was kept
+    /// before what it was given for was noted: neither is known to be of what the examples show now, and what isn't
+    /// known to have been accepted isn't.
     /// </summary>
     public static bool Accepted(EngineeringRun run) => run.Tasks.FirstOrDefault(t => t.Kind == TaskKind.Verification) is { Exception: not null } checks
-        && (checks.ExceptionFor?.Examples is { } bound ? bound == Binding(run) : run.Acceptance.Count <= 1);
+        && Binding(run) is { } now && checks.ExceptionFor?.Examples == now;
 
     /// <summary>
     /// Why nothing is offered to take on account of the examples: they are contradicted, as they are now, on the
@@ -169,7 +172,8 @@ internal static class EngineeringBehaviour
 
     /// <summary>One application in a line, for the person.</summary>
     public static string Line(EngineeringRun run, BehaviourEvidence e) =>
-        $"Version {e.Version} on {RoleText(e.Role)} ({e.Commit[..Math.Min(10, e.Commit.Length)]}): {OutcomeText(e)}." + (Current(run) is { } set && e.Identity != set.Identity ? " Made with other examples or another evaluator: not counted." : "");
+        $"Version {e.Version} on {RoleText(e.Role)} ({e.Commit[..Math.Min(10, e.Commit.Length)]}): {OutcomeText(e)}."
+        + (Current(run) is not { } set || AcceptanceRules.Counts(set, e) ? "" : e.Identity != set.Identity ? " Made with other examples or another evaluator: not counted." : " Made under another version of the examples: not counted.");
 
     /// <summary>What a go flagged in the work's own tests, as the window, the lead's tools and the record list it. Null when the diff wasn't read.</summary>
     public static JsonArray? Flags(EngineeringEvidence e) => e.Flags == null ? null : new JsonArray([.. e.Flags.Select(f => (JsonNode)new JsonObject
@@ -207,7 +211,7 @@ internal static class EngineeringBehaviour
             {
                 var o = new JsonObject
                 {
-                    ["version"] = e.Version, ["identity"] = e.Identity, ["counts"] = e.Identity == set.Identity, ["commit"] = e.Commit, ["tree"] = e.Tree, ["on"] = e.Role, ["outcome"] = e.Outcome, ["exitCode"] = e.ExitCode,
+                    ["version"] = e.Version, ["identity"] = e.Identity, ["counts"] = AcceptanceRules.Counts(set, e), ["commit"] = e.Commit, ["tree"] = e.Tree, ["on"] = e.Role, ["outcome"] = e.Outcome, ["exitCode"] = e.ExitCode,
                     ["example"] = e.Example, ["message"] = e.Message, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"), ["text"] = Line(run, e),
                 };
                 if (digest != null) o["outputDigest"] = digest(e.LogRef);

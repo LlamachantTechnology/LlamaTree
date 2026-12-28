@@ -390,8 +390,17 @@ public class EngineeringBehaviourTests
             Assert.Equal((OriginState.Shown, 2), (again.State, again.Invalidated.Count));
         }
 
-        // The same evaluator and examples kept again under a new number are the same measure: what was shown stays shown.
-        Assert.Equal(OriginState.Shown, AcceptanceRules.Judge(Set(AcceptanceKind.BugFix, version: 2), earlier, TreeA).State);
+        // The same evaluator and examples kept again under a new number are a new version all the same: the person gave
+        // it as a change of what is asked, and the plan has the comparison repeated for one ("retain the earlier version
+        // and repeat the comparison"). What was shown under version 1 isn't said of version 2 until it has been applied
+        // itself. (This read "what was shown stays shown" before the third review: a verdict reused before the rerun.)
+        var renumbered = Set(AcceptanceKind.BugFix, version: 2);
+        Assert.Equal(v1.Identity, renumbered.Identity);
+        var reused = AcceptanceRules.Judge(renumbered, earlier, TreeA);
+        Assert.Equal((OriginState.NotShown, 2), (reused.State, reused.Invalidated.Count));
+        Assert.Equal([BehaviourRole.Base, BehaviourRole.Candidate], reused.Needed);
+        Assert.Contains("made under another version of the examples and aren't counted", reused.Why);
+        Assert.Equal(OriginState.Shown, AcceptanceRules.Judge(renumbered, [.. earlier, On(renumbered, BehaviourRole.Base, BehaviourOutcome.FailedExpectation, "adjacent"), On(renumbered, BehaviourRole.Candidate, BehaviourOutcome.Passed)], TreeA).State);
     }
 
     [Fact]
