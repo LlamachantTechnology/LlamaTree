@@ -211,6 +211,47 @@ public class EngineeringToolTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task The_lead_told_to_read_what_the_evaluator_printed_can_read_it_by_the_id_it_is_given_a_page_at_a_time_and_nobody_else_can()
+    {
+        // A run with a result whose checks passed and whose review was clean ...
+        await FinishAsync(runs.Store.WriteArtifact(started.RunId, "Passed: 3 tests\n"));
+        // ... and the person's examples, with what their evaluator printed on the result, where one of them didn't hold.
+        var set = new AcceptanceSet(1, AcceptanceKind.Feature, "base", new EvaluatorCommand("python", ["{evaluator}/accept.py", "{checkout}"]), [new AcceptanceExample("adjacent", "touching bookings are allowed")], [],
+            new string('e', 64), new string('x', 64), DateTime.UtcNow);
+        Run.Acceptance.Add(set);
+        var printed = string.Concat(Enumerable.Range(0, 900).Select(i => $"line {i:0000} of the evaluator\n"));
+        var log = runs.Store.WriteArtifact(Run.RunId, printed);
+        var onBase = runs.Store.WriteArtifact(Run.RunId, "the evaluator on the commit the run started from\n");
+        Assert.True((await Coordinator.SendAsync(new RecordBehaviour([
+            new BehaviourEvidence(set.Version, set.Identity, "base", "tree-base", BehaviourRole.Base, BehaviourOutcome.FailedExpectation, 1, "adjacent", "adjacent", onBase, DateTime.UtcNow),
+            new BehaviourEvidence(set.Version, set.Identity, "candidate", "tree-candidate", BehaviourRole.Candidate, BehaviourOutcome.FailedExpectation, 1, "adjacent", "adjacent", log, DateTime.UtcNow)]))).Ok);
+
+        // The lead is told to read it, with the id to read it by ...
+        var board = await OkAsync("lead", "engineering_status");
+        var block = board["blocks"]!.AsArray().Single(x => x!["action"]?["id"]?.GetValue<string>() == RepositoryProfiles.ReadEvaluator)!;
+        Assert.Equal(log, block["action"]!["output"]!.GetValue<string>());
+        // ... and that id is one its tool reads, in pages, as it reads what the checks printed.
+        var read = "";
+        int? cursor = 0;
+        for (var pages = 0; cursor != null; pages++)
+        {
+            Assert.True(pages < 10);
+            var page = await OkAsync("lead", "engineering_read", new { artifactId = log, cursor });
+            Assert.True(page["text"]!.GetValue<string>().Length <= EngineeringTools.PageSize);
+            Assert.Contains("The examples you gave, version 1, applied to the result", page["what"]!.GetValue<string>());
+            read += page["text"]!.GetValue<string>();
+            cursor = page["nextCursor"]?.GetValue<int>();
+        }
+        Assert.Equal(printed, read);
+        Assert.Equal("the evaluator on the commit the run started from\n", (await OkAsync("lead", "engineering_read", new { artifactId = onBase }))["text"]!.GetValue<string>());
+        // The run's own, and the lead's alone: no worker reads it, and no other run's lead.
+        foreach (var other in new[] { "session-a", "session-review", "someone-else" })
+            Assert.StartsWith("not_in_run:", (await CallAsync(other, "engineering_read", new { artifactId = log, runId = Run.RunId })).Text);
+        // What the checks printed on the commit the run started from is still not the lead's to read: that rule is as it was.
+        Assert.False(EngineeringLogs.ForLead(new RunLog("x", EngineeringLogs.Preflight, "the checks on the starting commit")));
+    }
+
+    [Fact]
     public async Task The_lead_reads_what_the_checks_printed_a_page_at_a_time_and_nobody_else_does()
     {
         await PlanAsync("a");
@@ -370,6 +411,11 @@ public class EngineeringToolTests : IAsyncLifetime
         Assert.StartsWith("run_over:", (await CallAsync("lead", "engineering_claim", new { requestId = "y", taskId = "t" })).Text);
         Assert.StartsWith("run_over:", (await CallAsync("lead", "engineering_question", new { requestId = "z", attemptId = "a", text = "?" })).Text);
         Assert.StartsWith("run_over:", (await CallAsync("lead", "engineering_brief")).Text);
+        // What it is told then is true: one thing can still be asked for once a run is over, and the refusal names it and doesn't say nothing can.
+        var refusal = (await CallAsync("lead", "engineering_brief")).Text;
+        Assert.Contains("engineering_review_landing", refusal);
+        Assert.Contains("Nothing else about it can be changed", refusal);
+        Assert.DoesNotContain("nothing about it can be changed", refusal);
 
         // Nothing changed for any of it, and the run has taken no session back: the lead can lead another.
         Assert.Same(kept, Run);

@@ -105,6 +105,14 @@ public class EngineeringDemoTests
         var other = told with { Lead = lead.DeepClone().AsObject(), Disagreements = [] };
         other.Lead!["decision"]!["label"] = dotnet ? ResultLabel.ChecksPassed : ResultLabel.Verified;
         Assert.Contains(EngineeringDemo.Disagreements(other), d => d.StartsWith("What the result is called: "));
+        // The command to take it is compared in all four as well: the lead's tool gives the same one, and one that gave another, or none, is caught.
+        Assert.Equal(take, S(lead["take"]!["command"]));
+        foreach (var wrong in new[] { "git merge --ff-only 0000000000000000000000000000000000000000", null })
+        {
+            var differing = lead.DeepClone().AsObject();
+            if (wrong == null) differing.Remove("take"); else differing["take"]!["command"] = wrong;
+            Assert.Contains(EngineeringDemo.Disagreements(told with { Lead = differing, Disagreements = [] }), d => d.StartsWith("The command to take it: ") && d.Contains("the lead's tool says " + (wrong ?? "nothing")));
+        }
         Assert.Contains(EngineeringDemo.Disagreements(told with { Replay = new JsonObject { ["state"] = EngineeringReplay.Differed, ["results"] = new JsonArray() } }), d => d.Contains("The replay of the record came to \"differed\""));
 
         // ---- It is the demonstration's own: everything is under its folder, with a data folder of its own, and the temporary folder got nothing else from it.

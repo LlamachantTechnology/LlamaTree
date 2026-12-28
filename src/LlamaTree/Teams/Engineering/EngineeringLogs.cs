@@ -123,10 +123,12 @@ internal static partial class EngineeringLogs
 
     /// <summary>
     /// Whether the run's lead may read <paramref name="log"/> through its tool: what the checks printed on a result or
-    /// on what would land, and what they printed there with a file broken on purpose. Not what they printed on the
-    /// commit the run started from, which the lead isn't shown.
+    /// on what would land, what they printed there with a file broken on purpose, and what the evaluator of the
+    /// person's examples printed: the lead is told to read that where the examples don't show the result does what
+    /// was asked (<see cref="RepositoryProfiles.ReadEvaluator"/>), so it has to be able to. Not what the checks
+    /// printed on the commit the run started from, which the lead isn't shown.
     /// </summary>
-    public static bool ForLead(RunLog log) => log.Kind is Result or ResultProbe or Landing or LandingProbe or Diagnosis;
+    public static bool ForLead(RunLog log) => log.Kind is Result or ResultProbe or Landing or LandingProbe or Diagnosis or Examples;
 
     /// <summary>The log of <paramref name="run"/> kept under <paramref name="reference"/>; null when the run has no such log.</summary>
     public static RunLog? Find(EngineeringRun run, string? reference) => string.IsNullOrEmpty(reference) ? null : Of(run).FirstOrDefault(l => l.Ref == reference);

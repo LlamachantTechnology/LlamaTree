@@ -12,7 +12,8 @@ namespace LlamaTree.Panels;
 /// on, never anything the call says: a worker is the session the app started for an attempt and noted before it
 /// existed. Every answer is a small JSON text with the run's version, so a caller can wait for what comes after it.
 /// A run that is over has no claim on any session; the session that led it can still read what it came to
-/// (engineering_status, engineering_read), by its id or as its latest run, and can change nothing about it.
+/// (engineering_status, engineering_read), by its id or as its latest run, and ask for a review of what would land
+/// (engineering_review_landing); it can change nothing else about it.
 /// </summary>
 /// <remarks>
 /// There's no tool here to answer a question, accept a failed check or change who takes part: those are the person's,
@@ -71,7 +72,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         }
         // Only what reads: anything else, and whatever is added later, is refused for a run that is over.
         if (over && tool is not ("engineering_status" or "engineering_read" or "engineering_review_landing"))
-            throw No("run_over", $"The run {found.RunId} is over: what it came to can be read (engineering_status, and engineering_read for what its checks printed), and nothing about it can be changed. The person can start another run.");
+            throw No("run_over", $"The run {found.RunId} is over: what it came to can be read (engineering_status, and engineering_read for what its checks and the evaluator of the person's examples printed), and a review of what would land on the person's branch can be asked for (engineering_review_landing). Nothing else about it can be changed. The person can start another run.");
         var coordinator = runs.Of(found.RunId) ?? throw No("not_in_run", "That run isn't open.");
         var run = over ? coordinator.Run : found;
         var lead = run.LeadSessionId == session;
@@ -255,7 +256,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             {
                 var id = Needed("artifactId", 64);
                 // The lead's own scope, narrower than the window's (EngineeringLogs.ForLead): what the checks printed on
-                // a result or on what would land, and there with a file broken on purpose. Looked up in this run alone.
+                // a result or on what would land, there with a file broken on purpose, and what the evaluator of the
+                // person's examples printed (a block's action tells the lead to read that). Looked up in this run alone.
                 // Workers are given what they need in their folder and their task, and read nothing here.
                 if (!lead || EngineeringLogs.Read(run, runs.Store, id, Number("cursor") ?? 0, PageSize, leadOnly: true) is not { } page)
                     throw No("not_yours", "There's nothing by that id for this session to read.");
@@ -741,11 +743,11 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
           },
           {
             "name": "engineering_read",
-            "description": "For the lead of an engineering run: reads what the run's checks printed, a page at a time (up to 6,000 characters; nextCursor is where the next page starts). It reads exactly these logs, each by the id engineering_status shows for it under evidence: an entry's output (what the checks printed on the result, or for an entry marked for landing on what would land on the person's branch), and the output of each of that entry's probes (the same checks run on a copy with a file broken on purpose, one log for each try). Not what the checks printed on the commit the run started from, not the lists of tests by name, not another run's logs, and nothing of a worker's: those ids are refused (not_yours), as is any call from a worker. A log that is no longer kept is refused as gone, naming which it was; one that was cut short when it was kept says so (cut, note). Also for a run of its own that is over.",
+            "description": "For the lead of an engineering run: reads what the run's checks printed, a page at a time (up to 6,000 characters; nextCursor is where the next page starts). It reads exactly these logs, each by the id engineering_status shows for it under evidence: an entry's output (what the checks printed on the result, or for an entry marked for landing on what would land on the person's branch), and the output of each of that entry's probes (the same checks run on a copy with a file broken on purpose, one log for each try). It also reads what the evaluator of the person's own examples printed, by the id a block's action gives as its output where engineering_status says to read what the evaluator printed. Not what the checks printed on the commit the run started from, not the lists of tests by name, not another run's logs, and nothing of a worker's: those ids are refused (not_yours), as is any call from a worker. A log that is no longer kept is refused as gone, naming which it was; one that was cut short when it was kept says so (cut, note). Also for a run of its own that is over.",
             "inputSchema": {
               "type": "object",
               "properties": {
-                "artifactId": { "type": "string", "description": "The id of the log: an evidence entry's output, or the output of one of its probes." },
+                "artifactId": { "type": "string", "description": "The id of the log: an evidence entry's output, the output of one of its probes, or the output a block's action names for what the evaluator printed." },
                 "runId": { "type": "string", "description": "A run of your own that is over, when it isn't the run you are in or your latest." },
                 "cursor": { "type": "integer", "description": "Where to read from: the nextCursor of the page before. Leave out for the start." }
               },
