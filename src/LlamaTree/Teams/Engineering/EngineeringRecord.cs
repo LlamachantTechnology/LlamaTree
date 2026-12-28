@@ -103,11 +103,11 @@ internal static class EngineeringRecord
             ["reviews"] = new JsonArray([.. run.Tasks.Where(t => t.Kind == TaskKind.Review).Select(t =>
             {
                 var a = run.Attempt(t.CurrentAttemptId);
-                var role = run.Workers.FirstOrDefault(w => w.Id == a?.WorkerId) is { } w ? run.Role(w.RoleId) : null;
+                var role = run.Workers.FirstOrDefault(w => w.Id == a?.WorkerId) is { } w ? run.Role(w.RoleId) : run.Role(t.AllowedRoleIds.FirstOrDefault() ?? "");   // nobody has it yet: named by the role it is for, as the decision names it
                 var stands = decision.Review.FirstOrDefault(r => r.TaskId == t.Id);
                 return (JsonNode)new JsonObject
                 {
-                    ["reviewer"] = role?.Title, ["agent"] = role?.Command, ["of"] = a?.StartCommit, ["verdict"] = a?.Verdict, ["status"] = t.Status,
+                    ["reviewer"] = role?.Title ?? "Reviewer", ["agent"] = role?.Command, ["of"] = a?.StartCommit, ["verdict"] = a?.Verdict, ["status"] = t.Status,
                     // Where it stands for the result as it is (pending, clean, findings, waived, stale), and the commit it was given.
                     ["state"] = stands?.State, ["reviewed"] = stands?.Reviewed, ["waivedBecause"] = stands?.Reason,
                     ["startedSoItCouldntWrite"] = a?.Guard, ["folderComparedAfterwards"] = t.Status == WorkStatus.Accepted && a?.FolderUnchanged == true,
