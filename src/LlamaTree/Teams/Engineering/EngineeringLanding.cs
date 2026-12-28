@@ -51,10 +51,29 @@ internal sealed class EngineeringLanding
     /// <summary>The tree of the branch as it was: what a failure of the combination is compared with.</summary>
     public string? TipTree { get; set; }
     /// <summary>
-    /// Whether what is offered is the very tree the run's reviews were of. False for a combination with a branch that
-    /// moved: its checks are its own, and nobody has reviewed the two together. Null in a run kept before this was noted.
+    /// Whether what is offered is the very commit that reviews of the run were made of and settled for: every review
+    /// asked for came to clean, or to a finding the person waived (<see cref="Reviews"/> says which). False when no
+    /// review was made of it: none was requested, or it is a combination with a branch that moved, whose checks are
+    /// its own and which nobody has reviewed. That the commit is the result's own doesn't make it true. Null when
+    /// nothing is offered, and in a run kept before this was noted.
     /// </summary>
     public bool? Reviewed { get; set; }
+    /// <summary>
+    /// Where the reviews of what is offered stand (a <see cref="ReviewFact"/>), from the reviews there actually were:
+    /// for the result itself, what the run's own reviews of that very commit came to (none requested, clean, a finding
+    /// the person waived…); for a combination with a branch that moved, <see cref="ReviewFact.Pending"/> when the run
+    /// has reviewers (nobody has read the two together) and <see cref="ReviewFact.NotRequested"/> when it has none.
+    /// That the commit is the same as the result says only that it is unchanged. Null when nothing is offered, and in
+    /// a run kept before this was noted.
+    /// </summary>
+    public string? Reviews { get; set; }
+    /// <summary>
+    /// What the checks say of what is offered (a <see cref="CheckFact"/>): the run's own for the result itself, which
+    /// may be failed checks the person accepted; the combination's own when the branch moved. Null as <see cref="Reviews"/> is.
+    /// </summary>
+    public string? Checks { get; set; }
+    /// <summary>For the result itself: the label the run gave it (a <see cref="ResultLabel"/>), which landing it unchanged doesn't raise. Null for a combination.</summary>
+    public string? Label { get; set; }
     /// <summary>How the checks on the combination were held against the branch as it was and the run's result, a line each.</summary>
     public List<string> Compared { get; set; } = [];
     /// <summary>Tests of either that the combination no longer runs, by name where names are known.</summary>
@@ -101,7 +120,7 @@ internal static class EngineeringLandings
         evidence.Clear();
         landing.Compared.Clear();
         landing.Missing.Clear();
-        (landing.Commit, landing.Tree, landing.Reviewed) = (null, null, null);
+        (landing.Commit, landing.Tree, landing.Reviewed, landing.Reviews, landing.Checks, landing.Label) = (null, null, null, null, null, null);
         var (at, branch) = await WhereAsync();
         if (at is not { } tip) return As(LandingOutcome.Unknown, "LlamaTree couldn't read which commit your folder is at.");
         (landing.Tip, landing.Branch, landing.TipTree) = (tip, branch, await TreeAsync(tip));
@@ -115,8 +134,17 @@ internal static class EngineeringLandings
 
         if (commit == candidate)
         {
-            landing.Reviewed = true;
-            return As(LandingOutcome.AsItIs, "Your branch hasn't moved from what the result builds on, so the result itself is what lands: the very files the checks ran on and the reviews were of.");
+            // The same commit: that shows it is unchanged, and nothing else. What its checks and its reviews came to is
+            // read from the run, from the reviews there actually were, and landing it raises none of that: a result
+            // nobody was asked to review is not reviewed here, and one accepted with a failed check still has it.
+            var decision = ResultDecision.Of(run);
+            if (decision.Commit == candidate)
+            {
+                (landing.Reviews, landing.Checks, landing.Label) = (decision.Reviews, decision.Checks, decision.Label);
+                landing.Reviewed = decision.Reviews is ReviewFact.Clean or ReviewFact.Waived;
+            }
+            return As(LandingOutcome.AsItIs, "Your branch hasn't moved from what the result builds on, so the result itself is what lands, unchanged. That it is the same commit says only that: "
+                + (decision.Commit == candidate ? $"what the run showed of it stands as it was. {decision.Text}. Checks: {decision.ChecksText}. Reviews: {decision.ReviewsText}." : "what the run showed of it isn't known here."));
         }
         if (commit == tip)
         {
@@ -126,7 +154,8 @@ internal static class EngineeringLandings
 
         // The branch moved. What would land is the two together, which nobody has checked yet: kept, then checked by
         // the rules the result itself was checked by, and held against the tests of both the branch and the result.
-        landing.Reviewed = false;
+        // It starts with nothing shown of it: its own checks are run below, and no review of the result is a review of it.
+        (landing.Reviewed, landing.Reviews, landing.Checks) = (false, run.Roles.Any(r => r.Reviews) ? ReviewFact.Pending : ReviewFact.NotRequested, CheckFact.Pending);
         if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, "landing-" + id + (landing.MovedAgain > 0 ? "-" + landing.MovedAgain : ""), commit) is { } notKept) return As(LandingOutcome.Unknown, notKept);
         evidence.Clear();
         landing.Compared.Clear();
@@ -147,14 +176,20 @@ internal static class EngineeringLandings
             evidence.Clear();
             landing.Compared.Clear();
             landing.Missing.Clear();
-            (landing.Commit, landing.Tree, landing.Reviewed) = (null, null, null);
+            (landing.Commit, landing.Tree, landing.Reviewed, landing.Reviews, landing.Checks, landing.Label) = (null, null, null, null, null, null);
             return As(LandingOutcome.Unknown, "Your branch kept moving while this was being checked, three times over, so nothing was checked against the branch as it is now. Try again when it rests.");
         }
         var bad = evidence.FirstOrDefault(e => e.Outcome != CheckOutcome.Passed);
+        landing.Checks = evidence.Count == 0 ? CheckFact.None
+            : evidence.Any(e => e.Outcome is CheckOutcome.Failed or CheckOutcome.ExistingFailure or CheckOutcome.UnclassifiedFailure) ? CheckFact.Failed
+            : bad != null ? CheckFact.Inconclusive : CheckFact.Passed;
+        var unread = landing.Reviews == ReviewFact.NotRequested
+            ? "no review was requested for this run, and nobody has reviewed the combination either."
+            : "the reviews were of the result alone, before the two were combined, and nobody has reviewed them together.";
         var where = $"your branch as it was ({tip[..10]})";
         return evidence.Count == 0 ? As(LandingOutcome.NotPassed, "The run has no checks to run on the result combined with your branch.")
             : bad == null ? As(LandingOutcome.Passed, $"Your branch has moved since the run began. The result combined with {where} passes the run's checks, held against the tests of both. "
-                + "That combination is checked, not verified: the reviews were of the result alone, before the two were combined, and nobody has reviewed them together.")
+                + "That combination is checked, not verified: " + unread)
             : As(LandingOutcome.NotPassed, $"Your branch has moved since the run began, and the result combined with {where} doesn't pass the run's checks: {bad.Note} Nothing is offered to take. The run's own result stands as it was.");
     }
 }

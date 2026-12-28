@@ -96,7 +96,7 @@ public class EngineeringStoreTests
         Assert.Equal("superseded", (await coordinator.SendAsync(new SubmitResult("s1", was.WorkerId, task.Id, was.AttemptId, was.HandoffId, "done"))).Code);
 
         // Looked into and released: one new go, with one start.
-        Ok(await coordinator.SendAsync(new Release(task.Id)));
+        Ok(await coordinator.SendAsync(new Release(task.Id, DecisionBinding.Of(coordinator.Run, coordinator.Run.TaskOf(task.Id)!))));
         run = coordinator.Run;
         Assert.Equal(2, run.Attempts.Count);
         Assert.Equal(run.Attempt(Of(run, "a").CurrentAttemptId)!.AttemptId, Assert.Single(run.Operations, o => o.State == EngineeringOperation.PendingState).AttemptId);

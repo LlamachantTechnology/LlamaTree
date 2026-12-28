@@ -316,7 +316,7 @@ public class EngineeringDispatchTests
         Assert.Contains("rule.", f.Kind(TaskKind.Fix).Note);
         Assert.True(File.Exists(Path.Combine(mending.Worktree!, "rule.cmd")));
         Assert.Equal(WorkStatus.Pending, f.Kind(TaskKind.Verification).Status);   // nothing is checked until it's mended properly
-        Assert.True((await f.Coordinator.SendAsync(new Retry(fix.Id))).Ok);
+        Assert.True((await f.Coordinator.SendAsync(new Retry(fix.Id, DecisionBinding.Of(f.Coordinator.Run, f.Coordinator.Run.TaskOf(fix.Id)!)))).Ok);
         await f.UntilAsync(() => f.Sessions.Started.Count == 5, "another session to mend it");
         fix = f.Kind(TaskKind.Fix);
         mending = f.Attempt(fix);
@@ -358,7 +358,7 @@ public class EngineeringDispatchTests
 
         // It can hand nothing in any more; the person gives the task out again, and someone starts afresh.
         Assert.Equal("superseded", (await f.Coordinator.SendAsync(new SubmitResult("late", late.WorkerId, late.TaskId, late.AttemptId, late.HandoffId, "Done."))).Code);
-        Assert.True((await f.Coordinator.SendAsync(new Release(f.Task("a").Id))).Ok);
+        Assert.True((await f.Coordinator.SendAsync(new Release(f.Task("a").Id, DecisionBinding.Of(f.Coordinator.Run, f.Task("a"))))).Ok);
         await f.UntilAsync(() => f.Sessions.Started.Count == 2, "a new session for it");
         Assert.NotEqual(late.AttemptId, f.Attempt(f.Task("a")).AttemptId);
     }

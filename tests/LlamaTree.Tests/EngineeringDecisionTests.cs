@@ -117,7 +117,7 @@ public class EngineeringDecisionTests
         Assert.Equal((ResultLabel.None, ReviewFact.Findings), (ResultDecision.Of(run).Label, ResultDecision.Of(run).Reviews));
 
         var review = run.Tasks.Single(t => t.Kind == TaskKind.Review);
-        Ok(Scheduler().Apply(run, new AcceptException(review.Id, "A naming matter, for later."), T0));
+        Ok(Scheduler().Apply(run, new AcceptException(review.Id, "A naming matter, for later.", DecisionBinding.Of(run, review)), T0));
         var d = ResultDecision.Of(run);
 
         Assert.Equal((ResultLabel.Accepted, ReviewFact.Waived, CheckFact.Passed), (d.Label, d.Reviews, d.Checks));
@@ -132,7 +132,7 @@ public class EngineeringDecisionTests
         var run = Finished(reviewers: 0, (r, c) => { var e = Passed(r, c); (e.Outcome, e.Note) = (CheckOutcome.ExistingFailure, "fails as before"); return e; });
         var checks = run.Tasks.Single(t => t.Kind == TaskKind.Verification);
         Assert.Equal(WorkStatus.Failed, checks.Status);
-        Ok(Scheduler().Apply(run, new AcceptException(checks.Id, "Known, tracked elsewhere."), T0));
+        Ok(Scheduler().Apply(run, new AcceptException(checks.Id, "Known, tracked elsewhere.", DecisionBinding.Of(run, checks)), T0));
 
         var d = ResultDecision.Of(run);
         Assert.Equal(RunStatus.AcceptedWithException, d.Status);

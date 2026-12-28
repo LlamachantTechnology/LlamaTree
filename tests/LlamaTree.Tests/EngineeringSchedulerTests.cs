@@ -386,7 +386,7 @@ public class EngineeringSchedulerTests
         Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(run));
         Assert.Equal("superseded", s.Apply(run, new SubmitResult(Id(), a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done"), T0).Code);
 
-        Ok(s.Apply(run, new Release(t.Id), T0));
+        Ok(s.Apply(run, new Release(t.Id, DecisionBinding.Of(run, t)), T0));
         var second = Now(run, t);
         Assert.Equal((2, WorkStatus.Reserved), (second.Number, t.Status));
         Assert.NotEqual(a.HandoffId, second.HandoffId);
@@ -411,7 +411,7 @@ public class EngineeringSchedulerTests
         Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(run));
 
         Assert.Equal("not_interrupted", s.Apply(run, new Release(t.Id), T0).Code);
-        Ok(s.Apply(run, new Retry(t.Id), T0));
+        Ok(s.Apply(run, new Retry(t.Id, DecisionBinding.Of(run, t)), T0));
         Assert.Equal((3, WorkStatus.Reserved), (Now(run, t).Number, t.Status));
     }
 
@@ -569,9 +569,11 @@ public class EngineeringSchedulerTests
         Assert.Equal("empty", s.Apply(run, new AcceptException(checks.Id, " "), T0).Code);
         Assert.Equal("nothing_to_accept", s.Apply(run, new AcceptException(Of(run, "a").Id, "Fine."), T0).Code);
 
-        Ok(s.Apply(run, new AcceptException(checks.Id, "That test is flaky on this machine."), T0));
+        // Said without what it was made on, it isn't taken: the task could hold another failure by now.
+        Assert.Equal(EngineeringScheduler.UnboundDecision, s.Apply(run.Copy(), new AcceptException(checks.Id, "That test is flaky on this machine."), T0).Code);
+        Ok(s.Apply(run, new AcceptException(checks.Id, "That test is flaky on this machine.", DecisionBinding.Of(run, checks)), T0));
         Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(run));   // the finding still stands
-        Ok(s.Apply(run, new AcceptException(review.Id, "Out of scope; noted for later."), T0));
+        Ok(s.Apply(run, new AcceptException(review.Id, "Out of scope; noted for later.", DecisionBinding.Of(run, review)), T0));
 
         // Over, and never called verified: the failed evidence and both reasons stay with it.
         Assert.Equal(RunStatus.AcceptedWithException, EngineeringScheduler.Status(run));
@@ -767,7 +769,7 @@ public class EngineeringSchedulerTests
         Review(s, run, "findings");
         Assert.Equal((1, 1, RunStatus.NeedsDecision), (run.FixRound, run.Tasks.Count(t => t.Kind == TaskKind.Fix), EngineeringScheduler.Status(run)));
         // They can have it mended once more, with a word of their own, or accept it; an agent has no such command.
-        Assert.Equal(TaskKind.Fix, run.TaskOf(Ok(s.Apply(run, new RequestFix("Keep the public names."), T0)).TaskId)!.Kind);
+        Assert.Equal(TaskKind.Fix, run.TaskOf(Ok(s.Apply(run, new RequestFix("Keep the public names.", DecisionBinding.Of(run, Kind(run, TaskKind.Review))), T0)).TaskId)!.Kind);
         Assert.Equal(2, run.FixRound);
         Assert.Contains("The person says: Keep the public names.", run.Tasks.Last().Acceptance);
         Assert.Equal(["fix-1"], Now(run, run.Tasks.Last()).InputCommits);   // from the latest candidate, not the first
@@ -785,7 +787,7 @@ public class EngineeringSchedulerTests
             Checks(s2, before, outcome, "It failed before too.");
             Assert.Equal((0, RunStatus.NeedsDecision), (before.FixRound, EngineeringScheduler.Status(before)));
             Assert.True(EngineeringScheduler.Unsettled(before) is { Auto: false });
-            Ok(s2.Apply(before, new RequestFix(), T0));
+            Ok(s2.Apply(before, new RequestFix(null, DecisionBinding.Of(before, Kind(before, TaskKind.Verification))), T0));
             Assert.Equal(1, before.FixRound);
         }
 
@@ -802,7 +804,7 @@ public class EngineeringSchedulerTests
         var (s4, settled, checks4, _) = AtCandidate(fixes: 0);
         Review(s4, settled, "clean");
         Checks(s4, settled, CheckOutcome.Failed);
-        Ok(s4.Apply(settled, new AcceptException(checks4.Id, "Known."), T0));
+        Ok(s4.Apply(settled, new AcceptException(checks4.Id, "Known.", DecisionBinding.Of(settled, checks4)), T0));
         settled.Limits.FixRounds = 2;
         Ok(s4.Apply(settled, new Tick(), T0));
         Assert.Equal((0, RunStatus.AcceptedWithException), (settled.FixRound, EngineeringScheduler.Status(settled)));
@@ -933,9 +935,9 @@ public class EngineeringSchedulerTests
         Checks(s, run, CheckOutcome.Failed);
         Assert.Equal((0, null), (run.Interventions, run.EndedAt));
 
-        Ok(s.Apply(run, new Retry(checks.Id), T0.AddMinutes(1)));
+        Ok(s.Apply(run, new Retry(checks.Id, DecisionBinding.Of(run, checks)), T0.AddMinutes(1)));
         Checks(s, run, CheckOutcome.Failed);
-        Ok(s.Apply(run, new AcceptException(checks.Id, "Known."), T0.AddMinutes(5)));
+        Ok(s.Apply(run, new AcceptException(checks.Id, "Known.", DecisionBinding.Of(run, checks)), T0.AddMinutes(5)));
         Assert.Equal((2, T0.AddMinutes(5), RunStatus.AcceptedWithException), (run.Interventions, run.EndedAt, EngineeringScheduler.Status(run)));
 
         // Read an hour later, it's still the five minutes it took.

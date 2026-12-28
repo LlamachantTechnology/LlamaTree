@@ -48,6 +48,21 @@ public class EngineeringStrandedRunTests
         PlanRevision = began.PlanRevision, EnvironmentId = "here", Outcome = outcome, Note = note,
     };
 
+    /// <summary>
+    /// The same, for checks that must run tests and did, each test known by name, held against a starting commit that
+    /// passed: what a result has to have, with a clean review, to be called verified. (Passing checks with no step in
+    /// them, as <see cref="Evidence"/> has for the tests of the run's course, show nothing of the result and verify none.)
+    /// </summary>
+    private static EngineeringEvidence Tested(EngineeringRun run, EngineeringAttempt checks)
+    {
+        run.Checks[0].Steps = [new CheckStep { Id = "c1", Executable = "dotnet", Arguments = ["test"], Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/*.trx" }];
+        run.Preflight = new EngineeringPreflight { Id = "pre1", Checks = [new PreflightCheck { ProfileId = "tests", ProfileVersion = 2, Outcome = CheckOutcome.Passed }] };
+        var evidence = Evidence(run, checks);
+        evidence.BaselineId = "pre1";
+        evidence.Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names1" }];
+        return evidence;
+    }
+
     /// <summary>A run of two pieces, taken as far as its candidate: the checks are running and the review is given out.</summary>
     /// <param name="fixes">How many times the candidate is sent back to be mended by itself.</param>
     private static (EngineeringScheduler, EngineeringRun) AtCandidate(int fixes = 0)
@@ -124,7 +139,7 @@ public class EngineeringStrandedRunTests
         // The checks fail while the review is still out, so nothing is mended yet; the person has them run again.
         Ok(s.Apply(run, new RecordChecks(Now(run, checks).AttemptId, [Evidence(run, Now(run, checks), CheckOutcome.Failed, "\"dotnet test\" failed (exit code 1).")]), T0));
         Assert.Equal(0, run.FixRound);
-        Ok(s.Apply(run, new Retry(checks.Id), T0));
+        Ok(s.Apply(run, new Retry(checks.Id, DecisionBinding.Of(run, checks)), T0));
         var second = Now(run, checks);
         Review(s, run, "clean");
 
@@ -162,8 +177,9 @@ public class EngineeringStrandedRunTests
         var (s, run) = AtCandidate();
         Assert.Null(EngineeringBoard.Result(run));   // nothing to take while it's being checked
         var go = Now(run, Kind(run, TaskKind.Verification));
-        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [Evidence(run, go)]), T0));
+        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [Tested(run, go)]), T0));
         Review(s, run, "clean");
+        Assert.Equal(ResultLabel.Verified, ResultDecision.Of(run).Label);
 
         var result = EngineeringBoard.Result(run)!.Value;
         Assert.Equal(("candidate", "tree-of-candidate"), (result.Commit, result.Tree));
@@ -183,10 +199,11 @@ public class EngineeringStrandedRunTests
     {
         var (s, run) = AtCandidate();
         var go = Now(run, Kind(run, TaskKind.Verification));
-        var passed = Evidence(run, go);
+        var passed = Tested(run, go);
         passed.LogRef = "log1";
         Ok(s.Apply(run, new RecordChecks(go.AttemptId, [passed]), T0));
         Review(s, run, "clean");
+        Assert.Equal(ResultLabel.Verified, ResultDecision.Of(run).Label);
         Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l1", Tip = "tip", Commit = "landed", Tree = "tree-landed", Outcome = LandingOutcome.Passed, Note = "Passes.", At = T0 }, []), T0));
         Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l2", Tip = "tip2", Commit = "landed2", Tree = "tree-bad", Outcome = LandingOutcome.NotPassed, Note = "Fails.", At = T0 }, []), T0));
 
@@ -217,7 +234,7 @@ public class EngineeringStrandedRunTests
         Ok(s.Apply(run, new RecordChecks(Now(run, checks).AttemptId, [Evidence(run, Now(run, checks), CheckOutcome.Failed, "1 test failed.")]), T0));
         Review(s, run, "clean");
         Assert.Null(EngineeringBoard.Result(run));   // a failed check nobody has accepted is nothing to take
-        Ok(s.Apply(run, new AcceptException(checks.Id, "Known flaky test."), T0));
+        Ok(s.Apply(run, new AcceptException(checks.Id, "Known flaky test.", DecisionBinding.Of(run, checks)), T0));
         Assert.Equal(RunStatus.AcceptedWithException, EngineeringScheduler.Status(run));
 
         var result = EngineeringBoard.Result(run)!.Value;

@@ -11,6 +11,8 @@ namespace LlamaTree.Panels;
 /// changed files: the first has its folder frozen as a commit, the second confirms that commit as its result). Who is calling is the session the call came in
 /// on, never anything the call says: a worker is the session the app started for an attempt and noted before it
 /// existed. Every answer is a small JSON text with the run's version, so a caller can wait for what comes after it.
+/// A run that is over has no claim on any session; the session that led it can still read what it came to
+/// (engineering_status, engineering_read), by its id or as its latest run, and can change nothing about it.
 /// </summary>
 /// <remarks>
 /// There's no tool here to answer a question, accept a failed check or change who takes part: those are the person's,
@@ -53,9 +55,25 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             return value.Length <= max ? value : throw No("too_long", $"{name} can be up to {max} characters; this is {value.Length}.");
         }
 
-        var run = runs.RunOf(session) ?? throw No("not_in_run", "This session isn't in an engineering run. The person starts one from the session's menu.");
-        if (Text("runId") is { } named && named != run.RunId) throw No("wrong_run", $"This session is in the run {run.RunId}, not {named}.");
-        var coordinator = runs.Of(run.RunId) ?? throw No("not_in_run", "That run isn't open.");
+        // The run it is in now; or, for the session that led it, a run that is over: the one it names, or its latest
+        // when it is in none. That one is only read. Its workers' sessions were released when it ended, and aren't
+        // taken back by being asked about: nobody but its lead reads it.
+        var found = runs.RunOf(session);
+        var named = Text("runId");
+        var over = false;
+        if (found == null || (named != null && named != found.RunId))
+        {
+            var led = EngineeringFeature.LedAndOver(session, runs.All);
+            if ((named == null ? led.FirstOrDefault() : led.FirstOrDefault(r => r.RunId == named)) is { } finished) (found, over) = (finished, true);
+            else if (found != null) throw No("wrong_run", $"This session is in the run {found.RunId}, not {named}.");
+            else if (led.Count > 0) throw No("wrong_run", $"This session led the run {led[0].RunId}, which is over, not {named}.");
+            else throw No("not_in_run", "This session isn't in an engineering run. The person starts one from the session's menu.");
+        }
+        // Only what reads: anything else, and whatever is added later, is refused for a run that is over.
+        if (over && tool is not ("engineering_status" or "engineering_read"))
+            throw No("run_over", $"The run {found.RunId} is over: what it came to can be read (engineering_status, and engineering_read for what its checks printed), and nothing about it can be changed. The person can start another run.");
+        var coordinator = runs.Of(found.RunId) ?? throw No("not_in_run", "That run isn't open.");
+        var run = over ? coordinator.Run : found;
         var lead = run.LeadSessionId == session;
         var worker = lead ? null : run.Workers.FirstOrDefault(w => w.SessionId == session);
 
@@ -277,7 +295,11 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
 
     private static string Named(string[] files) => string.Join(", ", files.Take(5)) + (files.Length > 5 ? $", and {files.Length - 5} more" : "");
 
-    /// <summary>What <paramref name="session"/> may see of <paramref name="run"/>: the lead the whole board; a worker its own task and nothing of anyone else's.</summary>
+    /// <summary>
+    /// What <paramref name="session"/> may see of <paramref name="run"/>: the lead the whole board, with what its result
+    /// is said to be (<see cref="ResultDecision"/>, the same decision the window and the record carry); a worker its own
+    /// task and nothing of anyone else's.
+    /// </summary>
     internal static JsonObject View(EngineeringRun run, string session)
     {
         var status = EngineeringScheduler.Status(run);
@@ -301,6 +323,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 if (t.DependsOn.Count > 0) o["dependsOn"] = new JsonArray([.. t.DependsOn.Select(d => (JsonNode)d)]);
                 if (t.Note != null) o["note"] = t.Note;
                 if (t.Exception != null) o["acceptedAsItIsBecause"] = t.Exception;
+                if (t.ExceptionFor != null) o["acceptedFor"] = t.ExceptionFor.ToJson();
                 if (run.Attempt(t.CurrentAttemptId) is { } a)
                 {
                     // Handed in by someone who writes, and not yet the task's result: which of the two steps it waits for.
@@ -313,8 +336,16 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             })]);
             view["evidence"] = new JsonArray([.. run.Evidence.Select(e => (JsonNode)new JsonObject
             {
-                ["checks"] = run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, ["outcome"] = e.Outcome, ["note"] = e.Note, ["candidate"] = e.CandidateCommit, ["output"] = e.LogRef,
+                ["id"] = e.EvidenceId, ["checks"] = run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, ["outcome"] = e.Outcome, ["note"] = e.Note, ["candidate"] = e.CandidateCommit, ["output"] = e.LogRef,
+                ["for"] = e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? "landing" : "result",
+                // Each step for itself: what it came to, the exit code it ended with, and where the two disagree.
+                ["steps"] = EngineeringBoard.Steps(e),
             })]);
+            // What the result is said to be, worked out in one place: report it in these terms and no others.
+            var decision = ResultDecision.Of(run);
+            view["decision"] = decision.ToJson();
+            if (EngineeringBoard.LandingOf(run) is { } landing) view["landing"] = EngineeringBoard.Landing(landing);
+            if (RunStatus.Over(status)) view["readOnly"] = true;
             var open = run.Questions.Where(q => q.Status == EngineeringQuestion.Open).ToList();
             if (open.Count > 0) view["waitingForThePerson"] = new JsonArray([.. open.Select(q => (JsonNode)q.Text)]);
             view["next"] = status switch
@@ -324,8 +355,12 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 RunStatus.WaitingForUser => "Nothing can go on until the person answers what's listed under waitingForThePerson, in LlamaTree's window. Tell them.",
                 RunStatus.NeedsDecision => "Something failed or was found that the run can't settle: see the tasks' notes. Tell the person what and why; what happens next is theirs to decide in LlamaTree's window. A task that failed because the plan was wrong you can put right yourself: give the whole plan again with that task changed (engineering_plan, expectedPlanRevision: this planRevision).",
                 RunStatus.Paused => "The person paused the run.",
-                RunStatus.Verified => "Done: every task is accepted, the checks passed on the candidate and the reviews are clean. Tell the person; the candidate isn't on any branch of theirs until they put it there.",
-                RunStatus.AcceptedWithException => "Over: the person accepted it as it is, with something not passing. Say so plainly if you report on it.",
+                // Over, with a result. What it is called is the decision's label, never the run's state: a run nobody was
+                // asked to review ends too, and its result is not verified and has no clean review.
+                RunStatus.Verified or RunStatus.AcceptedWithException =>
+                    $"{decision.Text}. This run is over. Checks: {decision.ChecksText}. Reviews: {decision.ReviewsText}."
+                    + string.Concat(decision.Notes.Select(n => " " + n))
+                    + " Report it to the person in exactly these terms, adding nothing the decision doesn't say. The result isn't on any branch of theirs until they put it there.",
                 _ => "The run was stopped.",
             };
             return view;
@@ -392,8 +427,13 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
     public const string ToolsJson = """
           {
             "name": "engineering_status",
-            "description": "For a session in a LlamaTree engineering run (it's told so by a [LlamaTree engineering run] message). The lead sees the goal, who takes part, the tasks and where each stands, what the checks came to and what to do next. A worker sees its own task: what it's accepted by, where it may write, and the ids to hand in with. Call it first, and whenever unsure.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "For a session in a LlamaTree engineering run (it's told so by a [LlamaTree engineering run] message). The lead sees the goal, who takes part, the tasks and where each stands, what the checks came to, what the result is said to be (decision: say verified only when its label is verified, and give each review as the state it has there) and what to do next. A worker sees its own task: what it's accepted by, where it may write, and the ids to hand in with. Call it first, and whenever unsure. The session that led a run can still read it once it is over (readOnly true), and change nothing: its latest run when it is in none, or the one runId names.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "runId": { "type": "string", "description": "For the lead: a run of its own that is over, to read what it came to. Leave out for the run you are in, or your latest when you are in none." }
+              }
+            }
           },
           {
             "name": "engineering_plan",
@@ -493,11 +533,12 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
           },
           {
             "name": "engineering_read",
-            "description": "For the lead of an engineering run: reads what a set of checks printed, a page at a time, by the id engineering_status shows as an evidence entry's output.",
+            "description": "For the lead of an engineering run: reads what a set of checks printed, a page at a time, by the id engineering_status shows as an evidence entry's output. Also for a run of its own that is over.",
             "inputSchema": {
               "type": "object",
               "properties": {
                 "artifactId": { "type": "string" },
+                "runId": { "type": "string", "description": "A run of your own that is over, when it isn't the run you are in or your latest." },
                 "cursor": { "type": "integer", "description": "Where to read from: the nextCursor of the page before. Leave out for the start." }
               },
               "required": ["artifactId"]

@@ -64,7 +64,9 @@ internal static class ResultLabel
 internal sealed record ReviewDecision(string TaskId, string? AttemptId, string Role, string State, string? Reviewed, string? Guard, bool FolderUnchanged, string? Reason);
 
 /// <summary>Something the person accepted as it is.</summary>
-internal sealed record AcceptedException(string TaskId, string Title, string Kind, string Reason);
+/// <param name="For">What exactly they accepted: the task as they were shown it (see <see cref="DecisionBinding"/>). Null in a run kept before this was noted.</param>
+/// <param name="At">When. Null as <paramref name="For"/> is.</param>
+internal sealed record AcceptedException(string TaskId, string Title, string Kind, string Reason, DecisionBinding? For = null, DateTime? At = null);
 
 /// <summary>
 /// What can be said of a run's result, worked out in one place from what the run holds, so that the window, the lead's
@@ -85,6 +87,38 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
         ResultLabel.ChecksPassed => Reviews == ReviewFact.NotRequested ? "Checks passed. No review requested" : "Checks passed, not verified",
         ResultLabel.Accepted => "Not verified: accepted as it is",
         _ => "No result yet",
+    };
+
+    /// <summary>What the checks came to, in words: with how much a pass shows of the tests it ran.</summary>
+    public string ChecksText => Checks switch
+    {
+        CheckFact.Passed => Coverage switch
+        {
+            TestCoverage.Identities => "passed, with every test known by name",
+            TestCoverage.Counts => "passed, with the tests known by how many ran and not which",
+            TestCoverage.Commands => "passed: commands that ended well, none of them there to run tests",
+            _ => "passed",
+        },
+        CheckFact.Failed => "failed",
+        CheckFact.Inconclusive => "couldn't say",
+        CheckFact.Pending => "not yet run on this result",
+        CheckFact.EarlierRules => "passed by the rules of an earlier LlamaTree",
+        _ => "none were agreed",
+    };
+
+    /// <summary>Where the reviews as a whole stand, in words: each state as itself, and never clean unless every review asked for was.</summary>
+    public string ReviewsText => ReviewText(Reviews);
+
+    /// <summary>A review's state (a <see cref="ReviewFact"/>) in words.</summary>
+    public static string ReviewText(string state) => state switch
+    {
+        ReviewFact.NotRequested => "none requested",
+        ReviewFact.Pending => "pending",
+        ReviewFact.Clean => "clean",
+        ReviewFact.Findings => "findings",
+        ReviewFact.Waived => "findings, waived by you",
+        ReviewFact.Stale => "stale: of an earlier commit than this result",
+        _ => state,
     };
 
     /// <summary>What <paramref name="run"/>'s result is, from the run as it stands.</summary>
@@ -136,7 +170,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
             : review.Any(r => r.State == ReviewFact.Waived) ? ReviewFact.Waived
             : ReviewFact.Clean;
 
-        var exceptions = run.Tasks.Where(t => t.Exception != null).Select(t => new AcceptedException(t.Id, t.Title, t.Kind, t.Exception!)).ToList();
+        var exceptions = run.Tasks.Where(t => t.Exception != null).Select(t => new AcceptedException(t.Id, t.Title, t.Kind, t.Exception!, t.ExceptionFor, t.ExceptionAt)).ToList();
         var has = status is RunStatus.Verified or RunStatus.AcceptedWithException && candidate != null;
         var label = !has ? ResultLabel.None
             : exceptions.Count > 0 ? ResultLabel.Accepted
@@ -165,12 +199,16 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
     /// <summary>As the window, the lead's tools and the record all carry it.</summary>
     public JsonObject ToJson() => new()
     {
-        ["label"] = Label, ["text"] = Text, ["commit"] = Commit, ["tree"] = Tree, ["checks"] = Checks, ["coverage"] = Coverage, ["reviews"] = Reviews,
+        ["label"] = Label, ["text"] = Text, ["commit"] = Commit, ["tree"] = Tree, ["checks"] = Checks, ["checksText"] = ChecksText, ["coverage"] = Coverage, ["reviews"] = Reviews, ["reviewsText"] = ReviewsText,
         ["review"] = new JsonArray([.. Review.Select(r => (JsonNode)new JsonObject
         {
-            ["task"] = r.TaskId, ["role"] = r.Role, ["state"] = r.State, ["reviewed"] = r.Reviewed, ["guard"] = r.Guard, ["folderUnchanged"] = r.FolderUnchanged, ["reason"] = r.Reason,
+            ["task"] = r.TaskId, ["attempt"] = r.AttemptId, ["role"] = r.Role, ["state"] = r.State, ["reviewed"] = r.Reviewed, ["guard"] = r.Guard, ["folderUnchanged"] = r.FolderUnchanged, ["reason"] = r.Reason, ["stateText"] = ReviewText(r.State),
         })]),
-        ["exceptions"] = new JsonArray([.. Exceptions.Select(x => (JsonNode)new JsonObject { ["task"] = x.TaskId, ["title"] = x.Title, ["kind"] = x.Kind, ["reason"] = x.Reason })]),
+        ["exceptions"] = new JsonArray([.. Exceptions.Select(x => (JsonNode)new JsonObject
+        {
+            // What exactly was accepted, not only why: the go at the task, the commit, and the checks' results or the review.
+            ["task"] = x.TaskId, ["title"] = x.Title, ["kind"] = x.Kind, ["reason"] = x.Reason, ["for"] = x.For?.ToJson(), ["at"] = x.At?.ToString("o"),
+        })]),
         ["evidence"] = new JsonArray([.. Evidence.Select(e => (JsonNode)e)]),
         ["policyVersion"] = PolicyVersion,
         ["notes"] = new JsonArray([.. Notes.Select(n => (JsonNode)n)]),

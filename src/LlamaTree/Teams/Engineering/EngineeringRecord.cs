@@ -8,27 +8,37 @@ namespace LlamaTree.Teams.Engineering;
 /// A run written down so that it can be checked again without LlamaTree: what it was asked, the commit it started
 /// from, the result and the exact tree the checks ran on, each command of each check, each go at them with a digest of
 /// what it printed, who reviewed and how they were held to reading, and everything the person accepted with their
-/// reason. Someone with the repository and this record can compare a branch's tree with it and run the same commands.
+/// reason and what exactly it was given for. What the result is said to be is the run's one decision
+/// (<see cref="ResultDecision"/>), the same as the window and the lead's tools show: "verified" only when it was, and
+/// each review as what it came to. Someone with the repository and this record can compare a branch's tree with it and run the same commands.
 /// It says what LlamaTree saw; it is not signed, and proves nothing to someone who doesn't trust its author.
 /// </summary>
 internal static class EngineeringRecord
 {
-    public const int Format = 2;
+    // 3: what the result is said to be is the run's one decision, carried whole; "verified" is true only for that label.
+    public const int Format = 3;
 
     /// <param name="output">What a go at the checks printed, by its reference; null when it's no longer kept.</param>
     public static JsonObject Build(EngineeringRun run, Func<string, string?> output, DateTime now)
     {
         var status = EngineeringScheduler.Status(run);
         var result = EngineeringBoard.Result(run);
+        var decision = ResultDecision.Of(run);
         string? Digest(string? reference) => reference != null && output(reference) is { } text ? "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text))) : null;
         return new JsonObject
         {
             ["format"] = Format, ["madeBy"] = "LlamaTree engineering run", ["madeAt"] = now.ToString("o"),
             ["run"] = run.RunId, ["goal"] = run.Goal, ["status"] = status,
-            ["verified"] = status == RunStatus.Verified,
+            // The run's state says when it was over; what its result was shown to be is the decision, and only that says verified.
+            ["verified"] = decision.Label == ResultLabel.Verified,
+            ["decision"] = decision.ToJson(),
             ["startedFrom"] = run.BaseCommit,
             ["result"] = result is { } r ? new JsonObject { ["commit"] = r.Commit, ["tree"] = r.Tree, ["take"] = EngineeringBoard.Take(r.Commit) } : null,
-            ["accepted"] = new JsonArray([.. run.Tasks.Where(t => t.Exception != null).Select(t => (JsonNode)new JsonObject { ["what"] = t.Title, ["reason"] = t.Exception })]),
+            ["accepted"] = new JsonArray([.. run.Tasks.Where(t => t.Exception != null).Select(t => (JsonNode)new JsonObject
+            {
+                // What exactly the reason was given for, as the person was shown it. Null where a run was kept before this was noted.
+                ["what"] = t.Title, ["reason"] = t.Exception, ["for"] = t.ExceptionFor?.ToJson(), ["at"] = t.ExceptionAt?.ToString("o"),
+            })]),
             ["checks"] = new JsonArray([.. run.Checks.Select(c => (JsonNode)new JsonObject
             {
                 ["id"] = c.Id, ["name"] = c.Name, ["version"] = c.Version,
@@ -41,7 +51,7 @@ internal static class EngineeringRecord
             })]),
             ["goes"] = new JsonArray([.. run.Evidence.Select(e => (JsonNode)new JsonObject
             {
-                ["checks"] = e.ProfileId, ["checksVersion"] = e.ProfileVersion, ["commit"] = e.CandidateCommit, ["tree"] = e.TreeId, ["outcome"] = e.Outcome,
+                ["id"] = e.EvidenceId, ["checks"] = e.ProfileId, ["checksVersion"] = e.ProfileVersion, ["commit"] = e.CandidateCommit, ["tree"] = e.TreeId, ["outcome"] = e.Outcome,
                 ["exitCode"] = e.ExitCode, ["tests"] = e.Tests, ["note"] = e.Note, ["machine"] = e.EnvironmentId, ["at"] = e.At.ToString("o"),
                 ["for"] = e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? "what would land on a branch that had moved" : "the result",
                 ["output"] = Digest(e.LogRef),
@@ -55,6 +65,8 @@ internal static class EngineeringRecord
                 {
                     ["command"] = s.Command, ["mustRunTests"] = s.Tests, ["ran"] = s.Ran, ["exitCode"] = s.ExitCode, ["tests"] = s.Executed, ["passed"] = s.Passed, ["failed"] = s.Failed, ["skipped"] = s.Skipped,
                     ["namesTheStartingFolder"] = s.Mentioned, ["knownBy"] = s.Counted, ["names"] = Digest(s.NamesRef), ["problem"] = s.Problem, ["testedElsewhere"] = s.Elsewhere,
+                    // What the step came to, which its exit code alone doesn't say, and what limits what is known of it.
+                    ["outcome"] = s.Outcome, ["conflict"] = s.Conflict, ["countOnlyWhy"] = s.CountOnlyWhy, ["clipped"] = s.Clipped, ["truncated"] = s.Truncated, ["said"] = EngineeringBoard.StepText(s),
                     ["noticedBrokenFile"] = e.NoticedSteps != null && i < e.NoticedSteps.Count ? e.NoticedSteps[i] : null,
                 })]),
             })]),
@@ -63,9 +75,12 @@ internal static class EngineeringRecord
             {
                 var a = run.Attempt(t.CurrentAttemptId);
                 var role = run.Workers.FirstOrDefault(w => w.Id == a?.WorkerId) is { } w ? run.Role(w.RoleId) : null;
+                var stands = decision.Review.FirstOrDefault(r => r.TaskId == t.Id);
                 return (JsonNode)new JsonObject
                 {
                     ["reviewer"] = role?.Title, ["agent"] = role?.Command, ["of"] = a?.StartCommit, ["verdict"] = a?.Verdict, ["status"] = t.Status,
+                    // Where it stands for the result as it is (pending, clean, findings, waived, stale), and the commit it was given.
+                    ["state"] = stands?.State, ["reviewed"] = stands?.Reviewed, ["waivedBecause"] = stands?.Reason,
                     ["startedSoItCouldntWrite"] = a?.Guard, ["folderComparedAfterwards"] = t.Status == WorkStatus.Accepted && a?.FolderUnchanged == true,
                 };
             })]),
@@ -73,8 +88,8 @@ internal static class EngineeringRecord
             {
                 ["branchWasAt"] = l.Tip, ["branchTree"] = l.TipTree, ["branch"] = l.Branch, ["commit"] = l.Commit, ["tree"] = l.Tree, ["outcome"] = l.Outcome, ["note"] = l.Note, ["at"] = l.At.ToString("o"),
                 ["result"] = l.Result, ["resultTree"] = l.ResultTree,
-                // Whose tree the reviews were of: the result's. A combination is checked on its own, and reviewed by nobody.
-                ["reviewed"] = l.Reviewed, ["reviewScope"] = l.Reviewed == true ? "this tree is the result the reviews were of" : l.Reviewed == false ? "the reviews were of the result alone; nobody reviewed the combination" : null,
+                // What the reviews and the checks say of this very tree, from the reviews there were: a combination is checked on its own, and reviewed by nobody.
+                ["reviewed"] = l.Reviewed, ["reviews"] = l.Reviews, ["checks"] = l.Checks, ["label"] = l.Label, ["reviewScope"] = EngineeringBoard.LandingReviews(l),
                 ["heldAgainst"] = new JsonArray([.. l.Compared.Select(c => (JsonNode)c)]), ["missingTests"] = new JsonArray([.. l.Missing.Select(m => (JsonNode)m)]),
                 ["take"] = l.Takeable ? EngineeringBoard.Take(l.Commit!) : null,
             })]),
@@ -88,11 +103,15 @@ internal static class EngineeringRecord
     /// </summary>
     public static string? Holds(JsonNode record, string tree)
     {
-        if (record["verified"]?.GetValue<bool>() == true && record["result"]?["tree"]?.GetValue<string>() == tree) return null;
+        // Checked and passed, which is less than verified: a result nobody was asked to review is held too, and its record says so.
+        // A record written before the decision was carried says only whether the run was verified.
+        var passed = record["decision"]?["checks"]?.GetValue<string>() is { } checks ? checks == CheckFact.Passed : record["verified"]?.GetValue<bool>() == true;
+        var result = record["result"]?["tree"]?.GetValue<string>() == tree;
+        if (passed && result) return null;
         if ((record["landings"]?.AsArray() ?? []).Any(l => l?["outcome"]?.GetValue<string>() == LandingOutcome.Passed && l["tree"]?.GetValue<string>() == tree)) return null;
-        return record["verified"]?.GetValue<bool>() != true && record["result"]?["tree"]?.GetValue<string>() == tree
-            ? "That is the run's result, which was accepted as it is and not verified."
-            : "That tree isn't one this record says was checked and passed.";
+        return !result ? "That tree isn't one this record says was checked and passed."
+            : (record["accepted"]?.AsArray().Count ?? 0) > 0 || record["decision"] == null ? "That is the run's result, which was accepted as it is and not verified."
+            : $"That is the run's result, and this record doesn't say its checks passed ({record["decision"]!["checksText"]}).";
     }
 
     /// <summary>The record for a person to read, with how to check a branch against it by hand.</summary>
@@ -100,10 +119,19 @@ internal static class EngineeringRecord
     {
         string S(JsonNode? n) => n?.ToString() ?? "";
         var text = new StringBuilder($"# Engineering run {S(record["run"])}\n\n{S(record["goal"])}\n\n");
-        text.Append($"- **Came to:** {S(record["status"])}{(record["verified"]?.GetValue<bool>() == true ? "" : " (not verified)")}\n- **Started from:** `{S(record["startedFrom"])}`\n");
+        // What it came to is the decision, in its own words: the run's state says only when it was over.
+        if (record["decision"] is { } decision)
+        {
+            text.Append($"- **Came to:** {S(decision["text"])}\n- **Checks:** {S(decision["checksText"])}\n- **Reviews:** {S(decision["reviewsText"])}\n");
+            foreach (var note in decision["notes"]?.AsArray() ?? []) text.Append($"  - {S(note)}\n");
+        }
+        else text.Append($"- **Came to:** {S(record["status"])}{(record["verified"]?.GetValue<bool>() == true ? "" : " (not verified)")}\n");
+        text.Append($"- **Started from:** `{S(record["startedFrom"])}`\n");
         if (record["result"] is { } result)
             text.Append($"- **Result:** commit `{S(result["commit"])}`\n- **Files the checks ran on (tree):** `{S(result["tree"])}`\n- **To take it:** `{S(result["take"])}`\n");
-        foreach (var a in record["accepted"]!.AsArray()) text.Append($"- **Accepted as it is:** {S(a!["what"])}: {S(a["reason"])}\n");
+        foreach (var a in record["accepted"]!.AsArray())
+            text.Append($"- **Accepted as it is:** {S(a!["what"])}: {S(a["reason"])}"
+                + (a["for"] is { } seen ? $" (accepted for commit `{S(seen["candidate"])}`{(seen["evidence"] != null ? $", the checks' results {S(seen["evidence"])}" : "")}{(seen["reviewAttempt"] != null ? $", the review {S(seen["reviewAttempt"])}" : "")}{(a["at"] != null ? ", at " + S(a["at"]) : "")})" : "") + "\n");
         text.Append("\n## To check a branch against this record\n\n1. `git rev-parse <branch>^{tree}` prints the branch's tree. It holds what was checked only if that is the tree above, or the tree of a landing below that passed (a landing's tree was checked, and reviewed by nobody as a whole).\n2. Run the commands below in a clean copy of that commit. They are what LlamaTree ran.\n\n## The checks\n\n");
         foreach (var c in record["checks"]!.AsArray())
             foreach (var s in c!["commands"]!.AsArray()) text.Append($"- `{S(s!["command"])}`{(s["mustRunTests"]?.GetValue<bool>() == true ? " (must show that tests ran)" : "")}{(s["judged"] != null ? ": " + S(s["judged"]) : "")}\n");
@@ -117,12 +145,14 @@ internal static class EngineeringRecord
             if (g["heldAgainst"] != null) text.Append($"  - Held against the same checks on `{S(g["heldAgainst"]!["commit"])}`, the commit the run started from.\n");
             if (g["earlierRules"] != null) text.Append($"  - {S(g["earlierRules"])}\n");
             else if (g["steps"] == null) text.Append("  - What each step did wasn't recorded for this go: not known.\n");
+            foreach (var step in g["steps"]?.AsArray() ?? []) if (step!["said"] != null) text.Append($"  - Step: {S(step["said"])}\n");
         }
         if (record["beforeTheWork"]!.AsArray().Count > 0) text.Append("\n## The checks, tried before the work came in\n\n");
         foreach (var p in record["beforeTheWork"]!.AsArray()) text.Append($"- {(p!["asItShouldBe"]!.GetValue<bool>() ? "" : "**Look at this.** ")}{S(p["found"])}\n");
         text.Append("\n## Reviews\n\n");
+        if (record["reviews"]!.AsArray().Count == 0) text.Append("- No review was requested: nobody but its writers has read the result.\n");
         foreach (var r in record["reviews"]!.AsArray())
-            text.Append($"- {S(r!["reviewer"])} ({S(r["agent"])}): {(r["verdict"] != null ? S(r["verdict"]) : S(r["status"]))}. {(r["startedSoItCouldntWrite"] != null ? "Started so that it couldn't change files. " : "")}{(r["folderComparedAfterwards"]!.GetValue<bool>() ? "Its folder was compared with what it was given afterwards, and was unchanged." : "")}\n");
+            text.Append($"- {S(r!["reviewer"])} ({S(r["agent"])}): {(r["state"] != null ? ResultDecision.ReviewText(S(r["state"])) + (r["waivedBecause"] != null ? ", because: " + S(r["waivedBecause"]) : "") : r["verdict"] != null ? S(r["verdict"]) : S(r["status"]))}. {(r["startedSoItCouldntWrite"] != null ? "Started so that it couldn't change files. " : "")}{(r["folderComparedAfterwards"]!.GetValue<bool>() ? "Its folder was compared with what it was given afterwards, and was unchanged." : "")}\n");
         if (record["landings"]!.AsArray().Count > 0) text.Append("\n## Against the branch as it had become\n\n");
         foreach (var l in record["landings"]!.AsArray())
         {

@@ -822,7 +822,7 @@ public class EngineeringVerificationTests
 
         // The person has them run again once there is room: tried on the starting commit again, kept, and the candidate held against it.
         failing = false;
-        Assert.True((await f.Coordinator.SendAsync(new Retry(f.Kind(TaskKind.Verification).Id))).Ok);
+        Assert.True((await f.Coordinator.SendAsync(new Retry(f.Kind(TaskKind.Verification).Id, DecisionBinding.Of(f.Coordinator.Run, f.Kind(TaskKind.Verification))))).Ok);
         await f.UntilAsync(() => f.Run.Evidence.Count == 2 && f.Kind(TaskKind.Verification).Status == WorkStatus.Failed, "the checks' verdict, run again");
         Assert.Equal((CheckOutcome.FewerTests, f.Run.Preflight!.Id), (f.Run.Evidence[1].Outcome, f.Run.Evidence[1].BaselineId));
         Assert.Equal(["suite.T10"], f.Run.Evidence[1].Missing!);

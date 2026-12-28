@@ -99,10 +99,92 @@ internal static class EngineeringBoard
         RunStatus.WaitingForUser => "waiting for your answer",
         RunStatus.NeedsDecision => "waiting for you to decide",
         RunStatus.Paused => "paused",
-        RunStatus.Verified => "verified",
-        RunStatus.AcceptedWithException => "accepted as it is",
+        // Over, with a result: named by what the result was shown to be (ResultDecision), which is "verified" only
+        // when it was. The run's own state says when it is over; it isn't what its result is called.
+        RunStatus.Verified or RunStatus.AcceptedWithException => ResultDecision.Of(run) switch
+        {
+            { Label: ResultLabel.Verified } => "verified",
+            { Label: ResultLabel.Accepted } => "accepted as it is",
+            { Label: ResultLabel.ChecksPassed, Reviews: ReviewFact.NotRequested } => "checks passed, no review requested",
+            { Label: ResultLabel.ChecksPassed } => "checks passed, not verified",
+            _ => "over, with no result",
+        },
         _ => "stopped",
     };
+
+    /// <summary>
+    /// Where the hand-in of someone who writes stands while it isn't yet the task's result: "capturePending" (its folder
+    /// is still to be frozen) or "frozen" (kept as a commit, which its worker has still to confirm). Null for a task
+    /// with nothing handed in and waiting, and for a review, which is handed in in one step.
+    /// </summary>
+    public static string? HandIn(EngineeringRun run, EngineeringTask t) =>
+        t.Kind == TaskKind.Review || run.Attempt(t.CurrentAttemptId) is not { Status: AttemptStatus.Submitted } a || a.WorkerId == EngineeringScheduler.Host ? null
+        : AttemptStatus.Frozen(a) ? "frozen" : "capturePending";
+
+    /// <summary>What one step of a go at the checks came to, in a line for the person: its outcome, and whatever limits what that says.</summary>
+    public static string StepText(StepEvidence s)
+    {
+        var came = s.Outcome switch
+        {
+            StepOutcome.Passed => "passed",
+            StepOutcome.Failed => "failed",
+            StepOutcome.Inconclusive => "couldn't say",
+            _ => s.Ran ? "ran, and what it came to wasn't noted" : "didn't run to its end",
+        };
+        var line = $"`{s.Command}`: {came}" + (s.ExitCode is { } code ? $" (exit code {code})" : "")
+            + (s.Tests && s.Executed is { } n ? $", {n} test{(n == 1 ? "" : "s")} seen to run" + (s.Failed is > 0 and var bad ? $", {bad} failed" : "") : "") + ".";
+        return string.Join(" ", new[]
+        {
+            line, s.Conflict, s.Problem, s.CountOnlyWhy,
+            s.Clipped ? "A line it printed was too long to keep whole, and was shortened." : null,
+            s.Truncated ? "Part of what it printed was dropped for length." : null,
+        }.Where(p => !string.IsNullOrWhiteSpace(p)));
+    }
+
+    /// <summary>
+    /// What each step of a go at the checks did, as the window, the lead's tools and the record all list it: its
+    /// outcome and the exit code its command ended with (which can disagree, and then <c>conflict</c> says how), how
+    /// its tests are known and why by number only, and whether what it printed was shortened. Null when the go kept none.
+    /// </summary>
+    public static JsonArray? Steps(EngineeringEvidence e) => e.Steps == null ? null : new JsonArray([.. e.Steps.Select(s => (JsonNode)new JsonObject
+    {
+        ["command"] = s.Command, ["mustRunTests"] = s.Tests, ["ran"] = s.Ran, ["outcome"] = s.Outcome, ["exitCode"] = s.ExitCode,
+        ["executed"] = s.Executed, ["passed"] = s.Passed, ["failed"] = s.Failed, ["skipped"] = s.Skipped, ["knownBy"] = s.Counted,
+        ["conflict"] = s.Conflict, ["problem"] = s.Problem, ["countOnlyWhy"] = s.CountOnlyWhy, ["clipped"] = s.Clipped, ["truncated"] = s.Truncated, ["text"] = Clip(StepText(s), 900),
+    })]);
+
+    /// <summary>
+    /// What the reviews say of what a landing offers, in words: from the reviews there were (<see cref="EngineeringLanding.Reviews"/>),
+    /// never from the commit being the same as the result. Null when nothing is offered or nothing is known.
+    /// </summary>
+    public static string? LandingReviews(EngineeringLanding l) => l.Reviews switch
+    {
+        ReviewFact.Clean => "this is the very commit the run's reviews were of, and they were clean",
+        ReviewFact.Waived => "this is the very commit the run's reviews were of; a reviewer found something, which was accepted as it is",
+        ReviewFact.Findings => "this is the very commit the run's reviews were of, and a reviewer found something",
+        ReviewFact.Stale => "the run's reviews were of an earlier commit than this one, and say nothing about it",
+        ReviewFact.NotRequested when l.Commit == l.Result => "no review was requested for this run: nobody but its writers has read it",
+        ReviewFact.NotRequested => "no review was requested for this run, and nobody has reviewed the combination",
+        ReviewFact.Pending when l.Commit == l.Result => "its reviews aren't in",
+        ReviewFact.Pending => "not reviewed: the run's reviews were of the result alone, and nobody has reviewed the combination",
+        // Kept before the reviews were noted with a landing: that the tree is the result's is all that was known.
+        null => l.Reviewed switch { true => "this is the run's result as it was; what its reviews came to wasn't noted with this", false => "the run's reviews were of the result alone; nobody reviewed the combination", null => null },
+        var other => other,
+    };
+
+    /// <summary>A landing as the window and the lead's tools carry it.</summary>
+    public static JsonObject Landing(EngineeringLanding landing) => new()
+    {
+        ["outcome"] = landing.Outcome, ["note"] = landing.Note, ["tip"] = landing.Tip, ["branch"] = landing.Branch, ["tree"] = landing.Tree,
+        ["command"] = landing.Takeable ? Take(landing.Commit!) : null, ["confirm"] = landing.Takeable ? Taken(landing.Commit!) : null, ["at"] = landing.At.ToString("o"),
+        ["reviewed"] = landing.Reviewed, ["reviews"] = landing.Reviews, ["reviewsText"] = LandingReviews(landing), ["checks"] = landing.Checks, ["label"] = landing.Label,
+        ["result"] = landing.Result, ["resultTree"] = landing.ResultTree, ["tipTree"] = landing.TipTree, ["movedAgain"] = landing.MovedAgain,
+        ["compared"] = new JsonArray([.. landing.Compared.Select(c => (JsonNode)Clip(c, 600))]), ["missing"] = new JsonArray([.. landing.Missing.Select(m => (JsonNode)m)]),
+    };
+
+    /// <summary>The landing that counts for the run's result as it is: the last one prepared for it. Null when none was, or the run has no result.</summary>
+    public static EngineeringLanding? LandingOf(EngineeringRun run) =>
+        Result(run) is { } result ? run.Landings.LastOrDefault(l => l.Result == result.Commit || (l.Result == null && !l.Takeable)) : null;
 
     /// <summary>Whether the run is waiting for the person: a question nobody has answered, or something only they can settle.</summary>
     public static bool NeedsPerson(EngineeringRun run) =>
@@ -133,6 +215,8 @@ internal static class EngineeringBoard
                     ["id"] = t.Id, ["kind"] = t.Kind, ["title"] = t.Title, ["status"] = t.Status, ["note"] = t.Note, ["exception"] = t.Exception, ["who"] = Worker(run, t),
                     ["session"] = a == null ? null : run.SessionOf(a), ["summary"] = a?.Summary, ["verdict"] = a?.Verdict, ["commit"] = t.OutputCommit,
                     ["again"] = Again(run, t), ["canAccept"] = CanAccept(run, t),
+                    // What it is shown as: sent back with any decision about it, which is taken only while the task is still exactly this.
+                    ["seen"] = DecisionBinding.Of(run, t).ToJson(), ["handIn"] = HandIn(run, t),
                 };
             })]),
             ["questions"] = new JsonArray([.. run.Questions.Where(q => q.Status == EngineeringQuestion.Open).Select(q => (JsonNode)new JsonObject
@@ -141,8 +225,8 @@ internal static class EngineeringBoard
             })]),
             ["evidence"] = new JsonArray([.. run.Evidence.Select(e => (JsonNode)new JsonObject
             {
-                ["checks"] = run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, ["outcome"] = e.Outcome, ["note"] = e.Note, ["tests"] = e.Tests,
-                ["candidate"] = e.CandidateCommit, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"), ["tree"] = e.TreeId, ["earlier"] = Earlier(run, e),
+                ["id"] = e.EvidenceId, ["checks"] = run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, ["outcome"] = e.Outcome, ["note"] = e.Note, ["tests"] = e.Tests,
+                ["candidate"] = e.CandidateCommit, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"), ["tree"] = e.TreeId, ["earlier"] = Earlier(run, e), ["steps"] = Steps(e),
                 ["for"] = e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? "landing" : "result",
                 ["reasons"] = new JsonArray([.. (e.Reasons ?? []).Select(r => (JsonNode)Clip(r, 600))]),
                 ["missing"] = new JsonArray([.. (e.Missing ?? []).Select(m => (JsonNode)m)]),
@@ -154,13 +238,7 @@ internal static class EngineeringBoard
             ["take"] = Result(run) is { } result ? new JsonObject
             {
                 ["command"] = Take(result.Commit), ["confirm"] = Taken(result.Commit), ["tree"] = result.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
-                ["landing"] = run.Landings.LastOrDefault(l => l.Result == result.Commit || (l.Result == null && !l.Takeable)) is { } landing ? new JsonObject
-                {
-                    ["outcome"] = landing.Outcome, ["note"] = landing.Note, ["tip"] = landing.Tip, ["branch"] = landing.Branch, ["tree"] = landing.Tree,
-                    ["command"] = landing.Takeable ? Take(landing.Commit!) : null, ["confirm"] = landing.Takeable ? Taken(landing.Commit!) : null, ["at"] = landing.At.ToString("o"),
-                    ["reviewed"] = landing.Reviewed, ["result"] = landing.Result, ["resultTree"] = landing.ResultTree, ["tipTree"] = landing.TipTree, ["movedAgain"] = landing.MovedAgain,
-                    ["compared"] = new JsonArray([.. landing.Compared.Select(c => (JsonNode)Clip(c, 600))]), ["missing"] = new JsonArray([.. landing.Missing.Select(m => (JsonNode)m)]),
-                } : null,
+                ["landing"] = LandingOf(run) is { } landing ? Landing(landing) : null,
             } : null,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
             ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds,
@@ -246,13 +324,17 @@ internal static class EngineeringBoard
             details.Append("\n\n**The checks, tried before the work came in**\n\n" + string.Join("\n", Preflight(run).Select(p => $"- {(p.Tone == "danger" ? "**Look at this.** " : "")}{Clip(p.Text, 600)}")));
         foreach (var q in run.Questions.Where(q => q.Status == EngineeringQuestion.Open))
             details.Append($"\n\n**Asked of you** ({run.TaskOf(run.Attempt(q.AttemptId)?.TaskId)?.Title})\n\n{Clip(q.Text, 2000)}");
+        var decision = ResultDecision.Of(run);
         if (Result(run) is { } result)
-            details.Append($"\n\n**The result**\n\n"
-                + (result.Accepted.Count == 0 ? "Verified." + (run.Tasks.Any(t => EngineeringScheduler.OnEarlierRules(run, t)) ? " " + EarlierNote : "") : "Not verified: accepted as it is.\n\n" + string.Join("\n", result.Accepted.Select(a => "- " + Clip(a, 400))) + "\n\n")
-                + $" Commit `{result.Commit}`, kept in this repository and on no branch of yours. To take it, on the branch the run started from: `{Take(result.Commit)}`."
+            // What the result was shown to be: the one decision, with each fact for itself and what keeps it short of verified.
+            details.Append($"\n\n**The result**\n\n{decision.Text}.\n\n- Checks: {decision.ChecksText}.\n- Reviews: {decision.ReviewsText}."
+                + string.Concat(decision.Review.Select(r => $"\n- {r.Role}: {ResultDecision.ReviewText(r.State)}{(r.Reason != null ? ", because: " + Clip(r.Reason, 300) : "")}."))
+                + string.Concat(decision.Notes.Select(n => "\n- " + Clip(n, 500)))
+                + $"\n\nCommit `{result.Commit}`, kept in this repository and on no branch of yours. To take it, on the branch the run started from: `{Take(result.Commit)}`."
                 + " " + Taken(result.Commit) + " If Git refuses, the branch has moved since the run began, and what a merge would make was never checked."
                 + (result.Tree != null ? $" Afterwards `git rev-parse HEAD^{{tree}}` prints `{result.Tree}`, the files the checks ran on." : "")
-                + (run.Landings.LastOrDefault(l => l.Result == result.Commit || (l.Result == null && !l.Takeable)) is { } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
+                + (LandingOf(run) is { } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
+                    + (LandingReviews(landing) is { } reviews ? $"\n\nReviews of what would land: {reviews}." : "")
                     + (landing.Compared.Count > 0 ? "\n\n" + string.Join("\n", landing.Compared.Select(c => "- " + Clip(c, 400))) : "")
                     + (landing is { Takeable: true, Outcome: LandingOutcome.Passed } ? $"\n\nTo take that: `{Take(landing.Commit!)}`. {Taken(landing.Commit!)}" : "") : ""));
 
@@ -274,6 +356,8 @@ internal static class EngineeringBoard
                 WorkStatus.Accepted when t.Kind == TaskKind.Review && a?.Verdict == EngineeringScheduler.Findings => ("Found something", "warning"),
                 WorkStatus.Accepted => ("Done", "success"),
                 WorkStatus.Running or WorkStatus.Reserved => ("Working", "info"),
+                // Handed in by someone who writes is not recorded: its folder is to be frozen, and its worker to confirm what was.
+                WorkStatus.Submitted when HandIn(run, t) != null => ("Handed in, not yet recorded", "info"),
                 WorkStatus.Submitted => ("Handed in", "info"),
                 WorkStatus.Blocked => ("Needs your answer", "warning"),
                 WorkStatus.Failed => ("Failed", "danger"),
@@ -298,7 +382,10 @@ internal static class EngineeringBoard
                 ["key"] = "Result",
                 ["title"] = Clip(run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Name ?? e.ProfileId, 150),
                 ["subtitle"] = Clip($"{e.Note ?? e.Outcome} · on {e.CandidateCommit[..Math.Min(10, e.CandidateCommit.Length)]}", 300),
-                ["details"] = e.Reasons is { Count: > 0 } ? Clip($"Tree `{e.TreeId}`\n\n" + string.Join("\n", e.Reasons.Select(r => "- " + r)), PanelSpec.MaxDetails) : null,
+                ["details"] = e.Reasons is { Count: > 0 } || e.Steps is { Count: > 0 }
+                    ? Clip($"Tree `{e.TreeId}`\n\n" + string.Join("\n", (e.Reasons ?? []).Select(r => "- " + r))
+                        + (e.Steps is { Count: > 0 } ? "\n\n**Each step**\n\n" + string.Join("\n", e.Steps.Select(s => "- " + StepText(s))) : ""), PanelSpec.MaxDetails)
+                    : null,
                 ["time"] = e.At.ToString("o"),
                 ["badges"] = new JsonArray(new JsonObject { ["text"] = e.Outcome == CheckOutcome.Passed ? "Passed" : e.Outcome == CheckOutcome.Failed ? "Failed" : "Not a pass", ["tone"] = e.Outcome == CheckOutcome.Passed ? "success" : "danger" }),
             });
@@ -309,7 +396,10 @@ internal static class EngineeringBoard
             ["title"] = "Run",
             ["subtitle"] = Clip($"Engineering run · {place}", 120),
             ["badge"] = needs ? new JsonObject { ["text"] = "Your decision", ["tone"] = "warning" }
-                : status == RunStatus.Verified ? new JsonObject { ["text"] = "Verified", ["tone"] = "success" }
+                // "Verified" only for a result that was: checks by name and clean reviews of that very commit.
+                : decision.Label == ResultLabel.Verified ? new JsonObject { ["text"] = "Verified", ["tone"] = "success" }
+                : decision.Label == ResultLabel.ChecksPassed ? new JsonObject { ["text"] = "Checks passed", ["tone"] = "info" }
+                : decision.Label == ResultLabel.Accepted ? new JsonObject { ["text"] = "Accepted as it is", ["tone"] = "warning" }
                 : working > 0 ? new JsonObject { ["text"] = $"{working} working", ["tone"] = "info" } : null,
             ["items"] = items,
         };

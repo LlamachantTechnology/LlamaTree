@@ -155,6 +155,14 @@ internal sealed class EngineeringTask
     public string? Note { get; set; }
     /// <summary>The person's reason for accepting it as it is, though a check failed or a reviewer found something.</summary>
     public string? Exception { get; set; }
+    /// <summary>
+    /// What exactly that reason was given for: the task as the person was shown it when they accepted it (the go at
+    /// it, the commit, the checks' results or the review). Null with no <see cref="Exception"/>, and in a run kept
+    /// before this was noted: then what was accepted is known by the task alone.
+    /// </summary>
+    public DecisionBinding? ExceptionFor { get; set; }
+    /// <summary>When it was accepted. Null as <see cref="ExceptionFor"/> is.</summary>
+    public DateTime? ExceptionAt { get; set; }
 }
 
 /// <summary>One go at a task by one worker, from one exact starting point.</summary>
@@ -562,6 +570,11 @@ internal sealed class EngineeringResult
     public Dictionary<string, string>? TaskIds { get; set; }
     /// <summary>Everything wrong with a plan that was refused.</summary>
     public List<string>? Errors { get; set; }
+    /// <summary>
+    /// For a decision of the person's that was refused because the task isn't as they were shown it (stale_decision),
+    /// or said nothing of what it was made on (unbound_decision): the task as it is now, to be read and decided on again.
+    /// </summary>
+    public DecisionBinding? Current { get; set; }
     /// <summary>The run's version once the command was applied.</summary>
     public int Version { get; set; }
 

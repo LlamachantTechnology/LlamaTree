@@ -6090,7 +6090,7 @@ function showStartRunDialog(s) {
     h('div', { class: 'help' }, `A preview. “${s.name}” leads: its AI plans the work as tasks and changes no files itself. LlamaTree starts a session for each task in a Git worktree of its own, combines what they made, runs your checks on the result and has it reviewed. Nothing lands on a branch of yours until you take it.`),
     field('Goal', goal),
     field('Who writes', h('div', { class: 'inline' }, writer, writers)),
-    field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on.'),
+    field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on. With nobody reviewing, a result whose checks pass is shown as “Checks passed. No review requested”, and never as verified.'),
     field('Who reviews as well', reviewer2, 'Optional: a second review of the same result, made without seeing the first. The two reviewers can’t message each other until both are in.'),
     field('Checks', checks, 'A command a line, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass. Below, say for each whether it is there to run tests: one that is must be seen to run them, all those it ran before.'),
     rows,
@@ -6115,7 +6115,7 @@ function showRunDialog(s) {
   const body = h('div', { class: 'run-board' });
   const foot = h('div', { class: 'inline run-foot' });
   const drafts = new Map();   // what's typed and not sent, kept across redraws
-  let accepting = null;       // the task whose "accept as it is" reason is being written
+  let accepting = null;       // what the "accept as it is" reason being written is for: a task as it is shown (shownAs)
   let output = null;          // { title, text, next, artifact }: what a check printed, when shown
   let stale = false;
 
@@ -6128,6 +6128,11 @@ function showRunDialog(s) {
     return t;
   };
   const badge = (text, tone_) => h('span', { class: `panel-badge tone-${tone(tone_)}` }, text);
+  // A task as it is shown now: its id is the same from one failure to the next (the checks of each candidate, each go at
+  // them), so what is typed for one is kept under what it was shown as, and is neither shown nor sent for the next.
+  const shownAs = (t) => t.seen?.key ?? t.id;
+  const short = (commit) => (commit ? commit.slice(0, 12) : 'no commit');
+  const shownWhat = (t) => t.kind === 'review' ? `this review of ${short(t.seen?.candidate)}` : `these checks on ${short(t.seen?.candidate)}`;
   const showOutput = async (e, more) => {
     try {
       const run = state.runs.get(s.id);
@@ -6148,25 +6153,31 @@ function showRunDialog(s) {
       return;
     }
     const taskRow = (t) => {
-      const [label, tn] = t.exception ? ['Accepted as it is', 'warning'] : t.kind === 'review' && t.status === 'accepted' && t.verdict === 'findings' ? ['Found something', 'warning'] : RUN_TASK[t.status] ?? [t.status, 'neutral'];
+      const [label, tn] = t.exception ? ['Accepted as it is', 'warning'] : t.kind === 'review' && t.status === 'accepted' && t.verdict === 'findings' ? ['Found something', 'warning']
+        : t.status === 'submitted' && t.handIn ? ['Handed in, not yet recorded', 'info'] : RUN_TASK[t.status] ?? [t.status, 'neutral'];
+      const key = 'accept:' + shownAs(t);
       const owner = t.session && state.byId.get(t.session);
       return h('div', { class: 'run-task' },
         h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, RUN_KIND[t.kind] ?? t.kind), h('span', { class: 'run-title' }, t.title), badge(label, tn)),
         (t.who || t.note || t.exception) && h('div', { class: 'help' }, [t.who, t.exception ? `accepted because: ${t.exception}` : t.note].filter(Boolean).join(' · ')),
+        t.status === 'submitted' && t.handIn && !t.note && h('div', { class: 'help' }, t.handIn === 'frozen' ? 'Its folder is frozen as a commit, which isn’t its result until its worker confirms it.' : 'LlamaTree is freezing its folder. Nothing is recorded yet.'),
         t.summary && (t.canAccept || t.again) && h('div', { class: 'run-summary' }, t.summary),
         (t.again || t.canAccept || owner) && h('div', { class: 'inline run-actions' },
           owner && h('button', { class: 'btn', title: `Open ${owner.name}`, onclick: () => { closeModal(); expand(owner.id); } }, 'Open its session'),
-          t.again && h('button', { class: 'btn', onclick: () => decide({ action: t.again, task: t.id }) }, t.kind === 'verification' ? 'Run the checks again' : t.kind === 'integration' ? 'Combine again' : 'Give it out again'),
-          t.canAccept && run.canFix && h('button', { class: 'btn', title: 'Someone who writes is given what failed or was found, starting from the result as it is; the checks and the reviews are then done again', onclick: () => decide({ action: 'fix' }) }, 'Have it mended'),
-          t.canAccept && accepting !== t.id && h('button', { class: 'btn', onclick: () => { accepting = t.id; render(); } }, 'Accept as it is…')),
-        t.canAccept && accepting === t.id && h('div', { class: 'run-accept' },
-          box('accept:' + t.id, 'Why it’s accepted with this not passing. The reason is kept with the run.', state.runLimits?.reason ?? 2000),
+          // Each decision goes with what the task was shown as (seen): the run takes it only while the task is still exactly that.
+          t.again && h('button', { class: 'btn', onclick: () => decide({ action: t.again, task: t.id, seen: t.seen }) }, t.kind === 'verification' ? 'Run the checks again' : t.kind === 'integration' ? 'Combine again' : 'Give it out again'),
+          t.canAccept && run.canFix && h('button', { class: 'btn', title: 'Someone who writes is given what failed or was found, starting from the result as it is; the checks and the reviews are then done again', onclick: () => decide({ action: 'fix', task: t.id, seen: t.seen }) }, 'Have it mended'),
+          t.canAccept && accepting !== shownAs(t) && h('button', { class: 'btn', onclick: () => { accepting = shownAs(t); render(); } }, 'Accept as it is…')),
+        t.canAccept && accepting === shownAs(t) && h('div', { class: 'run-accept' },
+          h('div', { class: 'help' }, `You are accepting ${shownWhat(t)}, as shown here. If it is mended or done again meanwhile, this is not taken for what comes after: you decide on that anew.`),
+          box(key, 'Why it’s accepted with this not passing. The reason is kept with the run, with what it was given for.', state.runLimits?.reason ?? 2000),
           h('div', { class: 'inline' },
             h('button', { class: 'btn', onclick: () => { accepting = null; render(); } }, 'Cancel'),
-            h('button', { class: 'btn primary', onclick: async () => { await decide({ action: 'accept', task: t.id, text: drafts.get('accept:' + t.id) ?? '' }); } }, 'Accept as it is'))));
+            h('button', { class: 'btn primary', onclick: async () => { await decide({ action: 'accept', task: t.id, seen: t.seen, text: drafts.get(key) ?? '' }); } }, 'Accept as it is'))));
     };
     fill(body,
-      h('div', { class: 'run-status' }, badge(run.place[0].toUpperCase() + run.place.slice(1), run.needsYou ? 'warning' : run.status === 'verified' ? 'success' : 'info'), h('span', { class: 'run-goal' }, run.goal)),
+      // Green only for a result that was verified (run.decision): a run is also over, with state "verified", when nobody was asked to review.
+      h('div', { class: 'run-status' }, badge(run.place[0].toUpperCase() + run.place.slice(1), run.needsYou ? 'warning' : run.decision?.label === 'verified' ? 'success' : run.decision?.label === 'acceptedWithException' ? 'warning' : 'info'), h('span', { class: 'run-goal' }, run.goal)),
       run.trouble && h('div', { class: 'run-result accepted' }, run.trouble),
       run.questions.length > 0 && [
         h('div', { class: 'run-section' }, 'Asked of you'),
@@ -6191,21 +6202,32 @@ function showRunDialog(s) {
             badge(e.earlier ? 'Passed, by earlier rules' : e.outcome === 'passed' ? 'Passed' : e.outcome === 'failed' ? 'Failed' : 'Not a pass', e.earlier ? 'warning' : e.outcome === 'passed' ? 'success' : 'danger')),
           e.earlier && h('div', { class: 'help' }, 'An earlier LlamaTree gave this pass and kept nothing of what each check did, so whether tests were seen to run, held against the starting commit, and seen to read the copy isn’t known.'),
           (e.reasons ?? []).filter((r) => r !== e.note).map((r) => h('div', { class: 'help' }, r)),
+          // Each step for itself: what it came to, the exit code it ended with, where the two disagree, and what was shortened or is known by number only.
+          (e.steps ?? []).map((st) => h('div', { class: 'help run-step' + (st.conflict ? ' conflict' : st.outcome === 'failed' ? ' failed' : '') }, st.text)),
           h('div', { class: 'inline run-actions' }, h('span', { class: 'help' }, `${e.for === 'landing' ? 'for your branch, ' : ''}on ${e.candidate.slice(0, 10)} · `, liveTime(e.at)),
             e.output && h('button', { class: 'btn', onclick: () => showOutput(e, false) }, 'Show what they printed'),
             e.brokeOutput && h('button', { class: 'btn', title: 'The same checks with ' + e.broke + ' broken on purpose in a copy, to see which of them notice', onclick: () => showOutput({ checks: e.checks, note: 'With ' + e.broke + ' broken on purpose', outcome: '', output: e.brokeOutput }, false) }, 'With a file broken')))),
       ],
-      run.take && h('div', { class: 'run-result' + (run.take.accepted.length ? ' accepted' : '') },
-        run.take.accepted.length ? ['Not verified: accepted as it is. ', ...run.take.accepted.map((a) => h('div', { class: 'help' }, a))] : 'Verified. ',
+      // What the result is said to be is the run's one decision, as the lead's tools and the record have it: “Verified” only
+      // for that label, each review as the state it is in, and what was accepted with what it was accepted for.
+      run.take && h('div', { class: 'run-result' + (run.decision.label === 'verified' ? '' : run.decision.label === 'acceptedWithException' ? ' accepted' : ' passed') },
+        h('div', {}, badge(run.decision.text, run.decision.label === 'verified' ? 'success' : run.decision.label === 'acceptedWithException' ? 'warning' : 'info')),
+        h('div', { class: 'help' }, `Checks: ${run.decision.checksText}. Reviews: ${run.decision.reviewsText}.`),
+        run.decision.review.map((r) => h('div', { class: 'help' }, `${r.role}: ${r.stateText}${r.reason ? ', because: ' + r.reason : ''}${r.reviewed ? ' (of ' + short(r.reviewed) + ')' : ''}`)),
+        run.decision.exceptions.map((x) => h('div', { class: 'help' }, `Accepted as it is: ${x.title}: ${x.reason}`,
+          x.for && ` (accepted for ${short(x.for.candidate)}${x.for.evidence ? ', the checks’ results ' + x.for.evidence : ''}${x.for.reviewAttempt ? ', the review ' + x.for.reviewAttempt : ''})`)),
+        run.decision.notes.filter((n) => !n.startsWith('Accepted as it is:')).map((n) => h('div', { class: 'help' }, n)),
         'The result is commit ', h('code', {}, run.candidate.slice(0, 12)), ', kept in this repository and on no branch of yours. To take it, on the branch the run started from: ',
         h('code', {}, run.take.command),
         h('div', { class: 'help' }, 'If Git refuses, the branch has moved since the run began, and what a merge would make was never checked.',
           run.take.tree && [' Afterwards ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' prints ', h('code', {}, run.take.tree), ', the files the checks ran on.'],
           ' And ', h('code', {}, 'git rev-parse HEAD'), ' must print the result’s commit: Git also reports success when your branch is already ahead of it, and then nothing was taken.'),
         run.take.landing && h('div', { class: 'run-landing' },
-          h('div', {}, badge(run.take.landing.outcome === 'passed' ? 'Checked for your branch, not reviewed' : run.take.landing.outcome === 'asItIs' ? 'Checked for your branch' : run.take.landing.outcome === 'taken' ? 'Already there' : 'Not offered',
-            run.take.landing.outcome === 'passed' || run.take.landing.outcome === 'asItIs' ? 'success' : run.take.landing.outcome === 'taken' ? 'info' : 'danger'),
+          // The result itself on a branch that hasn't moved is the same commit, and no more is said of it than the run showed.
+          h('div', {}, badge(run.take.landing.outcome === 'passed' ? 'Checked for your branch, not reviewed' : run.take.landing.outcome === 'asItIs' ? 'The result itself, unchanged' : run.take.landing.outcome === 'taken' ? 'Already there' : 'Not offered',
+            run.take.landing.outcome === 'passed' ? 'success' : run.take.landing.outcome === 'asItIs' ? (run.take.landing.label === 'verified' ? 'success' : run.take.landing.label === 'acceptedWithException' ? 'warning' : 'info') : run.take.landing.outcome === 'taken' ? 'info' : 'danger'),
             ' ', run.take.landing.note, ' ', h('span', { class: 'help' }, liveTime(run.take.landing.at))),
+          run.take.landing.reviewsText && h('div', { class: 'help' }, `Reviews of what would land: ${run.take.landing.reviewsText}.`),
           (run.take.landing.compared ?? []).map((c) => h('div', { class: 'help' }, c)),
           run.take.landing.outcome === 'passed' && h('div', {}, 'To take that: ', h('code', {}, run.take.landing.command),
             h('div', { class: 'help' }, 'Then ', h('code', {}, 'git rev-parse HEAD'), ' must print that commit: Git also reports success when your branch is already ahead of it, and then nothing was taken.'))),
@@ -6226,7 +6248,8 @@ function showRunDialog(s) {
   const onChange = () => {
     // Not under the person's fingers: redrawn once they leave the box they're typing in.
     if (body.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA') { stale = true; return; }
-    if (accepting && !state.runs.get(s.id)?.tasks.some((t) => t.id === accepting && t.canAccept)) accepting = null;
+    // What a reason was being written for is gone (mended, checked again, accepted elsewhere): its form closes, and the next failure gets an empty one.
+    if (accepting && !state.runs.get(s.id)?.tasks.some((t) => shownAs(t) === accepting && t.canAccept)) accepting = null;
     render();
   };
   openModal(`Engineering run in “${s.name}”`, body, foot);

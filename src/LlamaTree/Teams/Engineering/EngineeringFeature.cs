@@ -56,6 +56,13 @@ internal static class EngineeringFeature
     public static EngineeringRun? RunOf(string session, IEnumerable<EngineeringRun> runs) =>
         runs.FirstOrDefault(r => Live(r) && (r.LeadSessionId == session || r.Workers.Any(w => w.SessionId == session)));
 
+    /// <summary>
+    /// The runs <paramref name="session"/> led that are over (stopped ones too), the latest first: what it may still
+    /// read, and nothing more. A run's workers aren't in this: being over, it has no claim on them, and they none on it.
+    /// </summary>
+    public static IReadOnlyList<EngineeringRun> LedAndOver(string session, IEnumerable<EngineeringRun> runs) =>
+        [.. runs.Where(r => r.LeadSessionId == session && !Live(r)).OrderByDescending(r => r.StartedAt ?? DateTime.MinValue).ThenByDescending(r => r.EndedAt ?? DateTime.MinValue)];
+
     /// <summary>Why <paramref name="session"/> can't lead a new run now, in words for the person; null when it can.</summary>
     public static string? WhyNotLead(string session, TeamStore teams, IEnumerable<EngineeringRun> runs)
     {

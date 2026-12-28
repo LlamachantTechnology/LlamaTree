@@ -279,24 +279,48 @@ internal sealed partial class AppHost
             return null;
         }
 
+        var result = await coordinator.SendAsync(EngineeringDecision(msg));
+        if (!result.Ok)
+        {
+            // Decided on something that is no longer what the run holds: the window is sent the run as it is now, so
+            // what it shows, and what a new decision would be made on, is that.
+            if (StaleDecision(result)) Post(EngineeringMessage());
+            throw new ArgumentException(result.Message);
+        }
+        return null;
+    }
+
+    /// <summary>Whether a decision was refused for what it was made on: the task isn't as it was shown, or the decision doesn't say what it was shown.</summary>
+    internal static bool StaleDecision(EngineeringResult result) => result is { Ok: false, Code: EngineeringScheduler.StaleDecision or EngineeringScheduler.UnboundDecision };
+
+    /// <summary>
+    /// The command a decision made in the window is (an "engineering.decide" message): its action, the task or question
+    /// it is about, the words written for it, and for what is decided on a task as it was shown (accept as it is, run
+    /// or give out again, have it mended) what it was shown as, under "seen" (see <see cref="DecisionBinding"/>). A
+    /// message without one, as a window from before this was asked for sends, is still made into its command, with
+    /// nothing seen: the run refuses that (unbound_decision) rather than take it for the task as it happens to be now.
+    /// Throws <see cref="ArgumentException"/> in words for the person.
+    /// </summary>
+    internal static EngineeringCommand EngineeringDecision(JsonElement msg)
+    {
         var words = (OptStr(msg, "text") ?? "").Trim();
-        EngineeringCommand command = Str(msg, "action") switch
+        var seen = DecisionBinding.Read(msg);
+        // What it was shown as names its task: a message that names another is two decisions in one, and is neither.
+        if (seen != null && OptStr(msg, "task") is { Length: > 0 } named && named != seen.TaskId) throw new ArgumentException("That decision names one task and was shown for another, so it wasn't taken.");
+        return Str(msg, "action") switch
         {
             "answer" => words.Length is > 0 and <= EngineeringBoard.MaxAnswer ? new AnswerQuestion(Str(msg, "question"), words)
                 : throw new ArgumentException($"Write the answer (up to {EngineeringBoard.MaxAnswer} characters)."),
-            "accept" => words.Length is > 0 and <= EngineeringBoard.MaxReason ? new AcceptException(Str(msg, "task"), words)
+            "accept" => words.Length is > 0 and <= EngineeringBoard.MaxReason ? new AcceptException(Str(msg, "task"), words, seen)
                 : throw new ArgumentException($"Say why it's accepted as it is (up to {EngineeringBoard.MaxReason} characters): the reason is kept with the run."),
-            "retry" => new Retry(Str(msg, "task")),
-            "fix" => words.Length <= EngineeringBoard.MaxReason ? new RequestFix(words.Length > 0 ? words : null)
+            "retry" => new Retry(Str(msg, "task"), seen),
+            "fix" => words.Length <= EngineeringBoard.MaxReason ? new RequestFix(words.Length > 0 ? words : null, seen)
                 : throw new ArgumentException($"What you add for whoever mends it can be up to {EngineeringBoard.MaxReason} characters."),
-            "release" => new Release(Str(msg, "task")),
+            "release" => new Release(Str(msg, "task"), seen),
             "pause" => new Pause(),
             "resume" => new Resume(),
             "stop" => new Cancel(),
             _ => throw new ArgumentException("LlamaTree doesn't know that decision."),
         };
-        var result = await coordinator.SendAsync(command);
-        if (!result.Ok) throw new ArgumentException(result.Message);
-        return null;
     }
 }

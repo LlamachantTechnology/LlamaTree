@@ -96,7 +96,7 @@ public class EngineeringBoardTests
         Assert.Equal(("retry", false), (Task_("implementation")["again"]!.GetValue<string>(), Task_("implementation")["canAccept"]!.GetValue<bool>()));
         Assert.Equal("waiting for you to decide", EngineeringBoard.Place(Now()));
         Shows();
-        await Ok(new Retry(Now().Tasks[0].Id));
+        await Ok(new Retry(Now().Tasks[0].Id, DecisionBinding.Of(Now(), Now().Tasks[0])));
         Assert.Null(Task_("implementation")["again"]);
 
         // Through to failed checks: accepting as it is is offered there, and nowhere else.
@@ -111,7 +111,8 @@ public class EngineeringBoardTests
         Assert.Equal(1, EngineeringBoard.Page(Now())["tasks"]!.AsArray().Count(t => t!["canAccept"]!.GetValue<bool>()));
         Assert.Equal("log1", EngineeringBoard.Page(Now())["evidence"]![0]!["output"]!.GetValue<string>());
         Shows();
-        await Ok(new AcceptException(Task_("verification")["id"]!.GetValue<string>(), "Known flaky test."));
+        // A decision is sent with what the page showed the task as, and is taken for exactly that.
+        await Ok(new AcceptException(Task_("verification")["id"]!.GetValue<string>(), "Known flaky test.", DecisionBinding.Read(JsonDocument.Parse(new System.Text.Json.Nodes.JsonObject { ["seen"] = Task_("verification")["seen"]!.DeepClone() }.ToJsonString()).RootElement)));
         Assert.Equal(("Known flaky test.", false), (Task_("verification")["exception"]!.GetValue<string>(), Task_("verification")["canAccept"]!.GetValue<bool>()));
 
         // Stopped: nothing is offered any more.

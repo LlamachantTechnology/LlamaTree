@@ -304,6 +304,85 @@ public class EngineeringToolTests : IAsyncLifetime
         Assert.StartsWith("not_lead:", (await CallAsync("session-a", "engineering_plan", new { requestId = "mine", expectedPlanRevision = 2, tasks = new[] { Planned("a") } })).Text);
     }
 
+    /// <summary>Takes the run to its end: one piece handed in and recorded, combined, checked, and reviewed clean by the session "session-review".</summary>
+    private async Task FinishAsync(string log)
+    {
+        async Task Do(EngineeringCommand c) { var r = await Coordinator.SendAsync(c); Assert.True(r.Ok, r.Code + ": " + r.Message); }
+        EngineeringAttempt Of(string kind) => Run.Attempt(Run.Tasks.Single(t => t.Kind == kind).CurrentAttemptId)!;
+        await PlanAsync("a");
+        var a = AttemptOf("a");
+        await Do(new SubmitResult("s-a", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Raised."));
+        await Do(new Capture(a.AttemptId, "commit-a"));
+        await Do(new Capture(Of(TaskKind.Integration).AttemptId, "candidate"));
+        await Do(new RecordChecks(Of(TaskKind.Verification).AttemptId, [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree1", PlanRevision = 1, Outcome = CheckOutcome.Passed, LogRef = log }]));
+        var r = Of(TaskKind.Review);
+        await Do(new OperationDone(Run.Operations.Single(o => o.Kind == EngineeringOperation.Launch && o.AttemptId == r.AttemptId).OperationId, "session-review"));
+        await Do(new SubmitResult("s-r", r.WorkerId, r.TaskId, r.AttemptId, r.HandoffId, "Read all of it.", "clean"));
+        await Do(new Capture(r.AttemptId, null, Unchanged: true));
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(Run));
+    }
+
+    [Fact]
+    public async Task The_lead_of_a_run_that_is_over_reads_what_it_came_to_and_can_change_nothing()
+    {
+        // While it is under way, nothing is read-only about it.
+        Assert.Null((await OkAsync("lead", "engineering_status"))["readOnly"]);
+        var log = runs.Store.WriteArtifact(started.RunId, "Passed: 3 tests\n");
+        await FinishAsync(log);
+        // Over: the run has no more claim on its sessions, and that stays so.
+        Assert.Null(runs.RunOf("lead"));
+        var (kept, version) = (Run, Run.Version);
+
+        var over = await OkAsync("lead", "engineering_status");
+        Assert.Equal(("lead", started.RunId, true, RunStatus.Verified), (over["you"]!.GetValue<string>(), over["runId"]!.GetValue<string>(), over["readOnly"]!.GetValue<bool>(), over["status"]!.GetValue<string>()));
+        // What it came to is the run's one decision: these checks are no commands at all, so it is not "verified", and the review that was made is clean.
+        Assert.Equal(ResultDecision.Of(Run).ToJson().ToJsonString(), over["decision"]!.ToJsonString());
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.None, ReviewFact.Clean, "candidate"),
+            (over["decision"]!["label"]!.GetValue<string>(), over["decision"]!["checks"]!.GetValue<string>(), over["decision"]!["reviews"]!.GetValue<string>(), over["decision"]!["commit"]!.GetValue<string>()));
+        Assert.StartsWith("Checks passed, not verified", over["next"]!.GetValue<string>());
+        Assert.Contains("This run is over", over["next"]!.GetValue<string>());
+        // By its id as well, and what its checks printed is still its to read.
+        Assert.Equal(over.ToJsonString(), (await OkAsync("lead", "engineering_status", new { runId = started.RunId })).ToJsonString());
+        Assert.Equal("Passed: 3 tests\n", (await OkAsync("lead", "engineering_read", new { artifactId = log }))["text"]!.GetValue<string>());
+        Assert.StartsWith("wrong_run:", (await CallAsync("lead", "engineering_status", new { runId = "another" })).Text);
+
+        // Nobody else reads it: not a stranger, not the sessions that worked in it, by its id or without.
+        foreach (var other in new[] { "someone-else", "session-a", "session-review" })
+        {
+            Assert.StartsWith("not_in_run:", (await CallAsync(other, "engineering_status")).Text);
+            Assert.StartsWith("not_in_run:", (await CallAsync(other, "engineering_status", new { runId = started.RunId })).Text);
+            Assert.StartsWith("not_in_run:", (await CallAsync(other, "engineering_read", new { artifactId = log, runId = started.RunId })).Text);
+        }
+
+        // And the lead only reads: everything that would change or wait on the run is refused, as over.
+        Assert.StartsWith("run_over:", (await CallAsync("lead", "engineering_plan", new { requestId = "late", expectedPlanRevision = 1, tasks = new[] { Planned("b") } })).Text);
+        Assert.StartsWith("run_over:", (await CallAsync("lead", "engineering_wait", new { afterVersion = 0 })).Text);
+        Assert.StartsWith("run_over:", (await CallAsync("lead", "engineering_submit", new { requestId = "x", taskId = "t", attemptId = "a", handoffId = "h", summary = "done" })).Text);
+        Assert.StartsWith("run_over:", (await CallAsync("lead", "engineering_claim", new { requestId = "y", taskId = "t" })).Text);
+        Assert.StartsWith("run_over:", (await CallAsync("lead", "engineering_question", new { requestId = "z", attemptId = "a", text = "?" })).Text);
+        Assert.StartsWith("run_over:", (await CallAsync("lead", "engineering_brief")).Text);
+
+        // Nothing changed for any of it, and the run has taken no session back: the lead can lead another.
+        Assert.Same(kept, Run);
+        Assert.Equal(version, Run.Version);
+        Assert.Null(runs.RunOf("lead"));
+        Assert.Null(runs.RunOf("session-a"));
+        Assert.Null(EngineeringFeature.WhyNotLead("lead", new LlamaTree.Teams.TeamStore(null), runs.All));
+
+        // It does lead another: that one is what its tools are about, and the finished one is read by its id.
+        var second = await runs.StartAsync("lead", repo.Root, new EngineeringStart("Raise c.", [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true }], [new CheckProfile { Id = "rule", Name = "Rule" }]));
+        var live = await OkAsync("lead", "engineering_status");
+        Assert.Equal((second.RunId, "planning", null), (live["runId"]!.GetValue<string>(), live["status"]!.GetValue<string>(), live["readOnly"]?.GetValue<bool>()));
+        Assert.Equal(over.ToJsonString(), (await OkAsync("lead", "engineering_status", new { runId = started.RunId })).ToJsonString());
+        Assert.StartsWith("run_over:", (await CallAsync("lead", "engineering_plan", new { runId = started.RunId, requestId = "late2", expectedPlanRevision = 1, tasks = new[] { Planned("b") } })).Text);
+        // The live run takes its plan as ever, and once it is stopped the lead's latest run is what it reads.
+        await OkAsync("lead", "engineering_plan", new { requestId = "plan-2", expectedPlanRevision = 0, tasks = new[] { Planned("c") } });
+        Assert.True((await runs.Of(second.RunId)!.SendAsync(new Cancel())).Ok);
+        var latest = await OkAsync("lead", "engineering_status");
+        Assert.Equal((second.RunId, true, RunStatus.Cancelled, ResultLabel.None), (latest["runId"]!.GetValue<string>(), latest["readOnly"]!.GetValue<bool>(), latest["status"]!.GetValue<string>(), latest["decision"]!["label"]!.GetValue<string>()));
+        Assert.Same(kept, Run);
+    }
+
     [Fact]
     public async Task The_runs_of_a_profile_share_its_sessions_and_one_that_lets_go_wakes_the_others()
     {

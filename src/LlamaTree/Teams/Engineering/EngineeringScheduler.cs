@@ -47,22 +47,26 @@ internal sealed record ConfirmResult(string RequestId, string WorkerId, string T
 /// </summary>
 internal sealed record RecordChecks(string AttemptId, IReadOnlyList<EngineeringEvidence> Evidence) : EngineeringCommand;
 /// <summary>The person accepts a failed check or a reviewer's finding as it is, and says why. Theirs alone: no agent can send it.</summary>
-internal sealed record AcceptException(string TaskId, string Reason) : EngineeringCommand;
+/// <param name="Seen">What the person was shown when they decided (see <see cref="DecisionBinding"/>): taken only while the task is still exactly that.</param>
+internal sealed record AcceptException(string TaskId, string Reason, DecisionBinding? Seen = null) : EngineeringCommand;
 /// <summary>An attempt failed. One that failed for a passing reason is given out again, within the run's limit.</summary>
 internal sealed record Fail(string AttemptId, string Reason, bool Transient = false) : EngineeringCommand;
 /// <summary>An attempt's session was lost, or the app restarted: what became of it isn't known until someone looks.</summary>
 internal sealed record Interrupt(string AttemptId, string Reason) : EngineeringCommand;
 /// <summary>An interrupted task has been looked into, its work kept, and may be given out again.</summary>
-internal sealed record Release(string TaskId) : EngineeringCommand;
+/// <param name="Seen">The task as the person was shown it: taken only while it is still exactly that.</param>
+internal sealed record Release(string TaskId, DecisionBinding? Seen = null) : EngineeringCommand;
 /// <summary>The person lets a failed task be tried again.</summary>
-internal sealed record Retry(string TaskId) : EngineeringCommand;
+/// <param name="Seen">The task as the person was shown it: taken only while it is still exactly that.</param>
+internal sealed record Retry(string TaskId, DecisionBinding? Seen = null) : EngineeringCommand;
 /// <summary>
 /// The checks of a run still under way passed by the rules of an earlier LlamaTree, which kept nothing of what each
 /// step did: what that pass rests on isn't known, so they are run again. LlamaTree's own, on opening such a run.
 /// </summary>
 internal sealed record Recheck(string TaskId) : EngineeringCommand;
 /// <summary>The person has the candidate mended: what failed or was found goes to someone who writes, and the result is checked and reviewed again.</summary>
-internal sealed record RequestFix(string? Note = null) : EngineeringCommand;
+/// <param name="Seen">The failed checks or the finding the person was looking at when they asked: taken only while that is still what is wrong.</param>
+internal sealed record RequestFix(string? Note = null, DecisionBinding? Seen = null) : EngineeringCommand;
 /// <summary>The app has made the folder an attempt works in, checked out at exactly <paramref name="StartCommit"/>.</summary>
 internal sealed record Provisioned(string AttemptId, string Worktree, string StartCommit, string? Guard = null) : EngineeringCommand;
 /// <summary>An attempt's session can't be started until LlamaTree's window is open: its time stands still meanwhile, and its task says why.</summary>
@@ -115,6 +119,12 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     public const string Host = "host";
 
     public const string Clean = "clean", Findings = "findings";
+
+    /// <summary>
+    /// Why a decision of the person's is refused for what it was made on: the task isn't as they were shown it, or the
+    /// decision doesn't say what they were shown. Either way nothing is changed, and they decide again on what is there now.
+    /// </summary>
+    public const string StaleDecision = "stale_decision", UnboundDecision = "unbound_decision";
 
     private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
     private readonly Func<string> newSecret = newSecret ?? (() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)).ToLowerInvariant());
@@ -203,13 +213,13 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Freeze c => Frozen(run, c, now),
             Capture c => Captured(run, c),
             RecordChecks c => Checked(run, c),
-            AcceptException c => Excepted(run, c),
+            AcceptException c => Excepted(run, c, now),
             Fail c => Failed(run, c, now),
             Interrupt c => Interrupted(run, c),
-            Release c => Again(run, c.TaskId, WorkStatus.Interrupted, now),
-            Retry c => Again(run, c.TaskId, WorkStatus.Failed, now),
+            Release c => Again(run, c.TaskId, WorkStatus.Interrupted, now, c.Seen),
+            Retry c => Again(run, c.TaskId, WorkStatus.Failed, now, c.Seen),
             Recheck c => Rechecked(run, c.TaskId, now),
-            RequestFix c => Mend(run, c.Note),
+            RequestFix c => Mend(run, c.Note, c.Seen, asked: true),
             OperationDone c => Done(run, c, now),
             Finish c => Finished(run, c, now),
             Provisioned c => Placed(run, c),
@@ -676,15 +686,37 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 
-    private static EngineeringResult Excepted(EngineeringRun run, AcceptException c)
+    /// <summary>
+    /// Whether a decision of the person's about <paramref name="t"/> was made on the task as it is: null when
+    /// <paramref name="seen"/> is exactly what the task is now. Otherwise why it is refused, with what the task is now
+    /// (<see cref="EngineeringResult.Current"/>): the same task holds, in turn, the checks and the reviews of each
+    /// candidate and each go at them, so its id alone doesn't say which of those the person was looking at. Decided
+    /// here, where nothing can change in between. Nothing of the run is touched by it.
+    /// </summary>
+    /// <param name="required">Whether a decision that says nothing of what it was made on is refused too (unbound_decision); else it is only compared when it says.</param>
+    private static EngineeringResult? NotAsShown(EngineeringRun run, EngineeringTask t, DecisionBinding? seen, bool required = true)
+    {
+        var now = DecisionBinding.Of(run, t);
+        if (seen == now || (seen == null && !required)) return null;
+        return seen == null
+            ? new EngineeringResult { Ok = false, Code = UnboundDecision, TaskId = t.Id, Current = now, Message = $"That decision about \"{t.Title}\" doesn't say what it was made on, so it wasn't taken: the task may hold another failure or finding by now. Look at it as it is shown now, and decide on that." }
+            : new EngineeringResult { Ok = false, Code = StaleDecision, TaskId = t.Id, Current = now, Message = $"\"{t.Title}\" isn't as it was when you decided: {seen.Differs(now)} Nothing was changed. Look at it as it is now, and decide on that." };
+    }
+
+    private static EngineeringResult Excepted(EngineeringRun run, AcceptException c, DateTime now)
     {
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
         if (run.TaskOf(c.TaskId) is not { } t) return No("unknown_task", $"There's no task {c.TaskId} in this run.");
+        // Made on another failure or finding than the task holds now: said first, whatever else is wrong with it.
+        if (c.Seen != null && NotAsShown(run, t, c.Seen) is { } stale) return stale;
         if (string.IsNullOrWhiteSpace(c.Reason)) return No("empty", "Say why it's accepted as it is: the reason is kept with the run.");
         var failedChecks = t.Kind == TaskKind.Verification && t.Status == WorkStatus.Failed;
         var finding = t.Kind == TaskKind.Review && t.Status == WorkStatus.Accepted && t.Exception == null && run.Attempt(t.CurrentAttemptId)?.Verdict == Findings;
         if (!failedChecks && !finding) return No("nothing_to_accept", $"\"{t.Title}\" has no failed check or finding to accept as it is.");
-        t.Exception = c.Reason.Trim();
+        // Nothing is accepted unseen: a decision that doesn't say what it was made on is not taken for whatever is there now.
+        if (NotAsShown(run, t, c.Seen) is { } unbound) return unbound;
+        // Kept with the reason: what exactly was accepted, as it was shown.
+        (t.Exception, t.ExceptionFor, t.ExceptionAt) = (c.Reason.Trim(), c.Seen, now);
         if (failedChecks) Set(t, WorkStatus.Accepted);
         else t.TaskVersion++;
         return new EngineeringResult { TaskId = t.Id };
@@ -722,11 +754,25 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// if one of them could), and a result that changes something else is refused like any other task's. The checks and every review then wait for its result, and are
     /// done afresh on it: nothing said about the old candidate counts for the new one.
     /// </summary>
-    private EngineeringResult Mend(EngineeringRun run, string? note)
+    /// <param name="seen">For the person's asking (<paramref name="asked"/>): the failed checks or the finding they were looking at, which must still be what is wrong. LlamaTree's own mending, decided on the run as it is in the same step, has none.</param>
+    private EngineeringResult Mend(EngineeringRun run, string? note, DecisionBinding? seen = null, bool asked = false)
     {
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        // What they were looking at is no task of this run (or of another run altogether): nothing here is what they decided on.
+        if (seen != null && (seen.RunId != run.RunId || run.TaskOf(seen.TaskId) == null))
+            return new EngineeringResult { Ok = false, Code = StaleDecision, Message = "What you asked to have mended isn't in this run as it is now. Nothing was changed. Look at it as it is now, and decide on that." };
+        if (seen != null && NotAsShown(run, run.TaskOf(seen.TaskId)!, seen) is { } stale) return stale;
         if (Unsettled(run) is not { } wrong || run.CandidateTask() is not { } basis || run.Tasks.First(t => t.Kind == TaskKind.Verification) is not { } checks)
             return No("nothing_to_fix", "There's nothing to mend now: the checks and the reviews are still under way, or nothing failed and nothing was found.");
+        if (asked)
+        {
+            // Asked for on one failure or finding, as it was shown: it must be one of those that are wrong now.
+            var about = seen == null ? null : run.TaskOf(seen.TaskId);
+            var first = wrong.Checks ?? wrong.Findings[0];
+            if (about == null) return NotAsShown(run, first, null)!;
+            if (about != wrong.Checks && !wrong.Findings.Contains(about))
+                return new EngineeringResult { Ok = false, Code = StaleDecision, TaskId = about.Id, Current = DecisionBinding.Of(run, first), Message = $"\"{about.Title}\" isn't what is wrong with the result now. Nothing was changed. Look at it as it is now, and decide on that." };
+        }
         var writers = run.Roles.Where(r => r.Writes).Select(r => r.Id).ToList();
         if (writers.Count == 0) return No("nobody_writes", "Nobody in this run writes, so there's nobody to mend it.");
 
@@ -749,7 +795,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         foreach (var t in run.Tasks.Where(t => t.Kind is TaskKind.Verification or TaskKind.Review))
         {
             t.DependsOn = [.. t.DependsOn.Select(d => d == basis.Id ? fix.Id : d)];
-            (t.Exception, t.Note) = (null, null);
+            (t.Exception, t.ExceptionFor, t.ExceptionAt, t.Note) = (null, null, null, null);
             Set(t, WorkStatus.Pending);
         }
         return new EngineeringResult { TaskId = fix.Id };
@@ -789,11 +835,14 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 
-    private static EngineeringResult Again(EngineeringRun run, string taskId, string from, DateTime now)
+    private static EngineeringResult Again(EngineeringRun run, string taskId, string from, DateTime now, DecisionBinding? seen)
     {
         if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
         if (run.TaskOf(taskId) is not { } t) return No("unknown_task", $"There's no task {taskId} in this run.");
+        // For the go that was shown as failed or interrupted: asked twice, or late, it isn't done to the go after it.
+        if (seen != null && NotAsShown(run, t, seen) is { } stale) return stale;
         if (t.Status != from) return No("not_" + from, $"\"{t.Title}\" isn't {from}, so there's nothing to give out again.");
+        if (NotAsShown(run, t, seen) is { } unbound) return unbound;
         Set(t, WorkStatus.Ready, now);
         return new EngineeringResult { TaskId = t.Id };
     }
