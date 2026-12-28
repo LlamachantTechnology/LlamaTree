@@ -68,7 +68,7 @@ public class EngineeringStoreTests
         Assert.Equal([WorkStatus.Blocked, WorkStatus.Reserved], run.Tasks.Take(2).Select(t => t.Status));
         Assert.Equal("Half days too?", Assert.Single(run.Questions).Text);
         Assert.Equal(2, run.Operations.Count(o => o.Kind == EngineeringOperation.Launch && o.State == EngineeringOperation.PendingState));
-        Assert.Contains("p1", run.Receipts.Keys);
+        Assert.Equal("t1", run.Receipt(EngineeringScheduler.Lead, "p1")!.Result.TaskIds!["a"]);   // kept as the lead's, which a worker's "p1" would not be
         // Kept in its own folder, and nothing of it beside the workflows' files.
         Assert.True(File.Exists(Path.Combine(temp.Path, "engineering", "run1", "run.json")));
         Assert.Equal(["engineering"], Directory.EnumerateFileSystemEntries(temp.Path).Select(Path.GetFileName));
@@ -185,7 +185,7 @@ public class EngineeringStoreTests
         Assert.Equal([1], published);
         Assert.Same(before, coordinator.Run);
         Assert.DoesNotContain(coordinator.Run.Operations, o => o.Kind == EngineeringOperation.Capture);
-        Assert.DoesNotContain("s1", coordinator.Run.Receipts.Keys);
+        Assert.Equal([EngineeringRun.ReceiptKey(EngineeringScheduler.Lead, "p1")], coordinator.Run.Receipts.Keys);   // the plan's, and none for what wasn't kept
         Assert.Equal(WorkStatus.Reserved, Of(Assert.Single(store.Load().Runs), "a").Status);
 
         // The same request once the disk allows it is taken as new: the failure left no answer behind to be given again.

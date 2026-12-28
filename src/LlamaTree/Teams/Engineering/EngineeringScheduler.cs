@@ -8,7 +8,11 @@ internal abstract record EngineeringCommand(string? RequestId = null);
 /// <summary>The lead's plan, against the plan revision it was made for.</summary>
 internal sealed record SubmitPlan(string RequestId, int ExpectedPlanRevision, PlanProposal Plan) : EngineeringCommand(RequestId);
 /// <summary>A worker takes a ready task itself. The same step as being given it: one of two that ask wins.</summary>
-internal sealed record ClaimTask(string RequestId, string WorkerId, string TaskId, int ExpectedTaskVersion) : EngineeringCommand(RequestId);
+/// <param name="ExpectedTaskVersion">
+/// The task's version as the worker read it (engineering_status shows it on what is ready): a claim made against an
+/// earlier state of the task loses. Null from a caller that doesn't say: the claim is for the task as it is now.
+/// </param>
+internal sealed record ClaimTask(string RequestId, string WorkerId, string TaskId, int? ExpectedTaskVersion = null) : EngineeringCommand(RequestId);
 /// <summary>The worker an attempt was given to has read its brief: its time starts now.</summary>
 internal sealed record Acknowledge(string AttemptId) : EngineeringCommand;
 /// <summary>A worker needs something from the person before it can go on.</summary>
@@ -98,7 +102,41 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
     private readonly Func<string> newSecret = newSecret ?? (() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)).ToLowerInvariant());
 
+    /// <summary>Who a request with an id is from when it's the lead's; a worker's is from "worker:" and its id.</summary>
+    public const string Lead = "lead";
+
     private static EngineeringResult No(string code, string message) => EngineeringResult.Refused(code, message);
+
+    private static EngineeringResult Reused(string id) => No("request_reused", $"The request id \"{id}\" was used before for something else: give each request an id of its own.");
+
+    /// <summary>
+    /// Who <paramref name="command"/> is from, as LlamaTree knows them: whoever takes an agent's call puts the worker of
+    /// the session it came in on into the command, and only the lead gives a plan. Never something the caller states.
+    /// </summary>
+    internal static string Actor(EngineeringCommand command) => command switch
+    {
+        SubmitPlan => Lead,
+        ClaimTask c => "worker:" + c.WorkerId,
+        AskQuestion c => "worker:" + c.WorkerId,
+        SubmitResult c => "worker:" + c.WorkerId,
+        _ => "app",
+    };
+
+    /// <summary>What <paramref name="command"/> asks, as text: only what the caller sent, and nothing read from the run.</summary>
+    private static string Body(EngineeringCommand command) => command.GetType().Name + JsonSerializer.Serialize(command, command.GetType(), EngineeringRun.Json);
+
+    /// <summary>
+    /// Whether an answer kept before who asked was noted was given for this very request. A claim kept then holds the
+    /// task's version as LlamaTree read it at the time, which the caller never sent: it is the same claim when the
+    /// worker, the task and the id are.
+    /// </summary>
+    private static bool SameAsBefore(string kept, string body, EngineeringCommand command)
+    {
+        if (kept == body) return true;
+        if (command is not ClaimTask claim || !kept.StartsWith(nameof(ClaimTask) + "{", StringComparison.Ordinal)) return false;
+        try { return JsonSerializer.Deserialize<ClaimTask>(kept[nameof(ClaimTask).Length..], EngineeringRun.Json) is { } was && was with { ExpectedTaskVersion = claim.ExpectedTaskVersion } == claim; }
+        catch (JsonException) { return false; }
+    }
 
     /// <summary>Notes something for the app to do for <paramref name="a"/>, with what it is noted for: the plan as it stands, the task, and the one commit the attempt starts from.</summary>
     private void Note(EngineeringRun run, string kind, EngineeringAttempt a) => run.Operations.Add(new EngineeringOperation
@@ -113,9 +151,20 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// </summary>
     public EngineeringResult Apply(EngineeringRun run, EngineeringCommand command, DateTime now)
     {
-        var body = command.GetType().Name + JsonSerializer.Serialize(command, command.GetType(), EngineeringRun.Json);
-        if (command.RequestId is { Length: > 0 } asked && run.Receipts.TryGetValue(asked, out var had))
-            return had.Body == body ? had.Result : No("request_reused", $"The request id \"{asked}\" was used before for something else: give each request an id of its own.");
+        // A request sent again is known by who sent it, its id and what it asked, before anything of the run as it is
+        // now is looked at: the run has moved on since the first time, and the answer is the one given then.
+        var body = Body(command);
+        var (actor, key) = (Actor(command), (string?)null);
+        if (command.RequestId is { Length: > 0 } asked)
+        {
+            key = EngineeringRun.ReceiptKey(actor, asked);
+            if (run.Receipt(actor, asked) is { } had) return had.Body == body ? had.Result : Reused(asked);
+            // Kept before who asked was noted, under the bare id (or one that happens to read like this key). What
+            // such an answer was given for names its worker, so the very same request is answered again; anything
+            // else under that id is refused, since whose it was can't be told and a retry must not be done twice.
+            if (run.Receipts.GetValueOrDefault(asked) is { Actor: null } old) return SameAsBefore(old.Body, body, command) ? old.Result : Reused(asked);
+            if (run.Receipts.ContainsKey(key)) return Reused(asked);
+        }
 
         var result = command switch
         {
@@ -160,7 +209,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (command is AnswerQuestion or AcceptException or Release or Retry or RequestFix) run.Interventions++;
         run.EndedAt = RunStatus.Over(Status(run)) ? run.EndedAt ?? now : null;
         result.Version = ++run.Version;
-        if (command.RequestId is { Length: > 0 } id) run.Receipts[id] = new EngineeringReceipt { Body = body, Result = result };
+        if (key != null) run.Receipts[key] = new EngineeringReceipt { Body = body, Actor = actor, Result = result };
         return result;
     }
 
@@ -390,7 +439,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (WorkStatus.Held(t.Status))
             return new EngineeringResult { Ok = false, Code = "already_claimed", Message = $"\"{t.Title}\" has been taken already.", TaskId = t.Id, OwnerId = run.Attempt(t.CurrentAttemptId)?.WorkerId };
         if (t.Status != WorkStatus.Ready) return No("not_ready", $"\"{t.Title}\" isn't ready to be taken ({t.Status}).");
-        if (t.TaskVersion != c.ExpectedTaskVersion) return No("stale_task", $"\"{t.Title}\" has changed since you read it: read it again, then claim.");
+        if (c.ExpectedTaskVersion is { } read && t.TaskVersion != read) return No("stale_task", $"\"{t.Title}\" has changed since you read it: read it again, then claim.");
         if (TaskKind.ByHost(t.Kind) || !t.AllowedRoleIds.Contains(w.RoleId)) return No("not_allowed", $"\"{t.Title}\" isn't for your role.");
         if (Busy(run, w.Id)) return No("busy", "You have a task already: hand it in first.");
         return Assign(run, t, w.Id, now) is { } why ? No("unavailable", why) : new EngineeringResult { TaskId = t.Id, AttemptId = t.CurrentAttemptId, OwnerId = w.Id };

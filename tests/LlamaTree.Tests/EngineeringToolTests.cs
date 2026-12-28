@@ -87,7 +87,7 @@ public class EngineeringToolTests : IAsyncLifetime
         Assert.Equal(plain, await NamesAsync(new PanelMcp(new PanelStore(off.File("panels.json")), engineering: new EngineeringRuns(off.Path))));
         // On: the same, and the run's own after them. Every session sees them, as a run can be started for it later.
         var listed = await NamesAsync(mcp);
-        Assert.Equal(plain.Concat(["engineering_status", "engineering_plan", "engineering_wait", "engineering_submit", "engineering_claim", "engineering_question", "engineering_read"]).ToArray(), listed);
+        Assert.Equal(plain.Concat(["engineering_status", "engineering_plan", "engineering_wait", "engineering_submit", "engineering_claim", "engineering_brief", "engineering_question", "engineering_read"]).ToArray(), listed);
 
         // Listed or not, a session that isn't in a run is told so, and nothing happens.
         var (refused, text) = await CallAsync("someone-else", "engineering_status");
@@ -269,6 +269,10 @@ public class EngineeringToolTests : IAsyncLifetime
         }
         Assert.Contains("engineering_plan", EngineeringPrompts.LeadBrief(Run));
         Assert.Contains($"handoffId {attempt.HandoffId}", EngineeringPrompts.Brief(Run, task, attempt));
+        // All of it fits, so all of it is sent, with nothing said of a longer one to read: which is the same text.
+        Assert.DoesNotContain("shortened", EngineeringPrompts.Brief(Run, task, attempt));
+        Assert.Equal(EngineeringPrompts.Whole(Run, task, attempt), EngineeringPrompts.Brief(Run, task, attempt));
+        Assert.Equal(EngineeringPrompts.Whole(Run, task, attempt), (await OkAsync("session-a", "engineering_brief"))["text"]!.GetValue<string>());
     }
 
     [Fact]

@@ -7,7 +7,7 @@ namespace LlamaTree.Panels;
 
 /// <summary>
 /// The tools of an engineering run, for the sessions in one: the lead reads where the run stands and gives it its plan;
-/// a worker reads its task, asks the person a question, and hands in. Who is calling is the session the call came in
+/// a worker reads its task and the whole of its brief, asks the person a question, and hands in. Who is calling is the session the call came in
 /// on, never anything the call says: a worker is the session the app started for an attempt and noted before it
 /// existed. Every answer is a small JSON text with the run's version, so a caller can wait for what comes after it.
 /// </summary>
@@ -104,10 +104,34 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             case "engineering_claim":
             {
                 if (worker == null) throw No("not_worker", "Only a worker of the run takes a task. As the lead you plan, and LlamaTree hands the tasks out.");
-                var taskId = Needed("taskId", 64);
-                // Against the task as it is now: whoever asks second finds it taken.
-                var wanted = run.TaskOf(taskId) ?? throw No("unknown_task", $"There's no task {taskId} in this run.");
-                return await Send(new ClaimTask(Needed("requestId", MaxRequestId), worker.Id, taskId, wanted.TaskVersion));
+                // Only what the caller sent, and who it is: nothing of the task as it is now goes into the request, so
+                // the same claim sent again after a lost answer is the same request, though the task has been taken
+                // since (by this very claim). Against which state of the task it's made is the caller's to say, and
+                // is decided with every other claim, in turn.
+                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("expectedTaskVersion", out var stated) && stated.ValueKind != JsonValueKind.Null && Number("expectedTaskVersion") == null)
+                    throw No("invalid", "expectedTaskVersion is the whole number engineering_status shows as the task's taskVersion.");
+                return await Send(new ClaimTask(Needed("requestId", MaxRequestId), worker.Id, Needed("taskId", 64), Number("expectedTaskVersion")));
+            }
+
+            case "engineering_brief":
+            {
+                if (worker == null) throw No("not_worker", "A brief is a worker's, for the task it has. As the lead, engineering_status shows you the goal, the constraints and every task.");
+                // Its own go, by the session it was started for, in the run as it is now: a task taken back or given
+                // to someone else is no longer this session's to read, and the one who has it now reads its own.
+                var now = coordinator.Run;
+                var mine = now.ActiveIn(session);
+                if (Text("attemptId") is { Length: > 0 } other && other != mine?.AttemptId)
+                    throw No("not_yours", "That brief isn't this session's to read: a brief is read by the session its task was given to, while it has it.");
+                if (mine == null || now.TaskOf(mine.TaskId) is not { } task) throw No("no_task", "You have no task now, so there's no brief to read. Call engineering_status.");
+                var text = EngineeringPrompts.Whole(now, task, mine);
+                var version = EngineeringPrompts.VersionOf(text);
+                if (Text("briefVersion") is { Length: > 0 } read && read != version)
+                    throw No("brief_changed", $"The brief is now {version}, not the {read} you were reading: read it again from the start (leave out cursor and briefVersion).");
+                var from = Math.Clamp(Number("cursor") ?? 0, 0, text.Length);
+                var page = text.Substring(from, Math.Min(PageSize, text.Length - from));
+                var answer = new JsonObject { ["taskId"] = task.Id, ["attemptId"] = mine.AttemptId, ["briefVersion"] = version, ["characters"] = text.Length, ["text"] = page, ["version"] = now.Version };
+                if (from + page.Length < text.Length) answer["nextCursor"] = from + page.Length;
+                return answer.ToJsonString();
             }
 
             case "engineering_question":
@@ -195,10 +219,12 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             {
                 view["ready"] = new JsonArray([.. ready.Select(t => (JsonNode)new JsonObject
                 {
-                    ["taskId"] = t.Id, ["title"] = t.Title, ["acceptance"] = new JsonArray([.. t.Acceptance.Select(a => (JsonNode)a)]),
+                    // The task as this worker read it: a claim says so (expectedTaskVersion), and one made against an earlier state loses.
+                    ["taskId"] = t.Id, ["taskVersion"] = t.TaskVersion, ["title"] = t.Title, ["acceptance"] = new JsonArray([.. t.Acceptance.Select(a => (JsonNode)a)]),
                     ["mayChange"] = t.WriteScopes.Count > 0 ? string.Join(", ", t.WriteScopes) : "anywhere in the repository",
                 })]);
-                view["next"] = "You have no task now, and these are ready for you to take: pick one with engineering_claim (taskId). You're then given it here, in this session. One nobody takes is given out by LlamaTree after a while.";
+                if (run.Constraints.Count > 0) view["constraints"] = new JsonArray([.. run.Constraints.Select(c => (JsonNode)c)]);
+                view["next"] = "You have no task now, and these are ready for you to take: pick one with engineering_claim (taskId, and expectedTaskVersion: its taskVersion here). You're then given it here, in this session. One nobody takes is given out by LlamaTree after a while.";
                 return view;
             }
             view["next"] = RunStatus.Over(status) ? "You have no task now, and the run is over. There's nothing more to do here."
@@ -212,7 +238,12 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             ["mayChange"] = task.Kind == TaskKind.Review ? "nothing" : task.WriteScopes.Count > 0 ? string.Join(", ", task.WriteScopes) : "anywhere in the repository",
             ["folder"] = attempt.Worktree, ["startsFrom"] = attempt.StartCommit,
         };
+        // The whole of what it was given, by the name of its exact text: read a page at a time with engineering_brief.
+        var brief = EngineeringPrompts.Whole(run, task, attempt);
+        view["task"]!["brief"] = new JsonObject { ["briefVersion"] = EngineeringPrompts.VersionOf(brief), ["characters"] = brief.Length, ["pages"] = (brief.Length + PageSize - 1) / PageSize };
         view["goal"] = run.Goal;
+        // What the person ruled in or out for the whole run binds whoever does a part of it: all of it, as the lead sees it.
+        if (run.Constraints.Count > 0) view["constraints"] = new JsonArray([.. run.Constraints.Select(c => (JsonNode)c)]);
         var asked = run.Questions.Where(q => q.AttemptId == attempt.AttemptId).ToList();
         if (asked.Count > 0)
             view["questions"] = new JsonArray([.. asked.Select(q => (JsonNode)new JsonObject { ["text"] = q.Text, ["status"] = q.Status, ["answer"] = q.Answer })]);
@@ -222,7 +253,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             AttemptStatus.Submitted => "Handed in. LlamaTree records what's in your folder; there's nothing more to do.",
             _ => task.Kind == TaskKind.Review
                 ? "Read the candidate in your folder, change nothing, and hand in with engineering_submit: a summary, and verdict \"clean\" or \"findings\"."
-                : "Do the task in your folder and hand in with engineering_submit. You needn't commit. If you can't go on without a decision, ask with engineering_question.",
+                : "Do the task in your folder and hand in with engineering_submit. You needn't commit. If you can't go on without a decision, ask with engineering_question. The whole brief of the task, if what you were sent was shortened, is read with engineering_brief.",
         };
         return view;
     }
@@ -295,10 +326,23 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             "inputSchema": {
               "type": "object",
               "properties": {
-                "requestId": { "type": "string", "description": "An id of your own for this request." },
-                "taskId": { "type": "string" }
+                "requestId": { "type": "string", "description": "An id of your own for this request. Sent again unchanged (after a dropped connection), it gets the same answer: the task you took, and the same attempt." },
+                "taskId": { "type": "string" },
+                "expectedTaskVersion": { "type": "integer", "description": "The taskVersion engineering_status shows for the task under ready. If the task has changed since, the claim is refused and you read again. Left out, the claim is for the task as it is now." }
               },
               "required": ["requestId", "taskId"]
+            }
+          },
+          {
+            "name": "engineering_brief",
+            "description": "For a worker in an engineering run: reads the whole brief of the task you have now, a page at a time. What was typed into your session is shortened when the goal, the constraints, what the task is accepted by or where it may write don't fit one message, and says so: then read all of this before you start. Only the session a task was given to can read its brief, while it has the task.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "cursor": { "type": "integer", "description": "Where to read from: the nextCursor of the page before. Leave out for the start." },
+                "briefVersion": { "type": "string", "description": "The briefVersion of the page before, so the pages are known to be of one brief. Leave out for the start." },
+                "attemptId": { "type": "string", "description": "Your attemptId, to be sure which task's brief you read. Left out, it's the task you have now." }
+              }
             }
           },
           {

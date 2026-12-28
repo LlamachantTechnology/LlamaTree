@@ -70,61 +70,140 @@ internal sealed class GitWorkspaces : IWorkspaces
     }
 }
 
-/// <summary>What a worker is told when it's given a task. The tools it names are the run's own; everything else it needs is in its folder.</summary>
+/// <summary>
+/// What a worker is told when it's given a task. The tools it names are the run's own; everything else it needs is in
+/// its folder. What is typed into a session has to fit one prompt (<see cref="SessionControl.MaxPrompt"/>), and a run
+/// may legally hold more than that: so what a worker can't do without (which task, which attempt, the id to hand in
+/// with, what it may and may not change, how to hand in) is given its room first, and the goal, the constraints, what
+/// the task is accepted by and where it may write share what is left. Whatever doesn't fit is said to be missing, and
+/// the whole brief (<see cref="Whole"/>) is the worker's to read a page at a time (engineering_brief).
+/// </summary>
 internal static class EngineeringPrompts
 {
+    /// <summary>The most a part of a brief may take to say that some of it is left out.</summary>
+    private const int Note = 120;
+
+    /// <summary>What is sent to the session: at most one prompt long, never cut where it says how to hand in.</summary>
     /// <param name="guard">For a review started so that it can't change files: how, in words.</param>
     /// <param name="next">Whether this goes to a session that has done a task of this run already, in the same folder.</param>
-    public static string Brief(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt, string? guard = null, bool next = false)
+    public static string Brief(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt, string? guard = null, bool next = false) =>
+        Compose(run, task, attempt, guard ?? attempt.Guard, next, SessionControl.MaxPrompt);
+
+    /// <summary>
+    /// The complete brief of <paramref name="attempt"/>, with nothing left out: what its session reads through
+    /// engineering_brief. Worked out from the run alone, so it reads the same whoever asks and whenever.
+    /// </summary>
+    public static string Whole(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt) =>
+        Compose(run, task, attempt, attempt.Guard, attempt.SessionId != null && run.Attempts.Any(a => a.AttemptId != attempt.AttemptId && a.SessionId == attempt.SessionId), null);
+
+    /// <summary>Which brief a page is of: a short name for its exact text, so pages read one after another are known to be of the same one.</summary>
+    public static string VersionOf(string brief) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(brief)))[..12].ToLowerInvariant();
+
+    /// <param name="max">How long it may be; null for the whole of it.</param>
+    private static string Compose(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt, string? guard, bool next, int? max)
     {
-        var b = new StringBuilder();
-        b.Append(next
-            ? $"[LlamaTree engineering run {run.RunId}] Your next task in the same run. What you handed in before is recorded. Your folder has been put at the commit this task starts from, so nothing of the earlier task is in it unless this one builds on it: read it afresh. "
-            : $"[LlamaTree engineering run {run.RunId}] You've been given one task of a run that several AI agents are working on. LlamaTree hands out the tasks and checks the result itself. ");
-        b.Append(task.Kind == TaskKind.Review
-            ? "Your task is a review: read the candidate in this folder, change no files, and give a verdict." +
-              (guard != null ? $" Your session was started so that it can't change files ({guard}): don't try to work round that, and if something you need can't be done without writing, say so in what you hand in." : "") + "\n\n"
-            : task.Kind == TaskKind.Fix
-            ? "Your task is to mend the run's combined result: this folder is a worktree of your own holding it exactly, and nobody else writes here. Change only what the mending needs.\n\n"
-            : "This folder is a worktree of your own, at the exact commit the task starts from. Nobody else writes here.\n\n");
-        b.Append($"Goal of the run: {Limit(run.Goal, 1200)}\n");
-        foreach (var c in run.Constraints.Take(10)) b.Append($"Constraint: {Limit(c, 300)}\n");
-        b.Append($"\nTask: {task.Title}\n");
-        if (task.Acceptance.Count > 0) b.Append("Accepted when:\n" + string.Concat(task.Acceptance.Select(a => $"- {a}\n")));
-        if (task.Kind == TaskKind.Fix && run.Checks.Sum(c => c.Steps.Count) > 0)
-            b.Append("The checks LlamaTree runs on what you hand in, which you can run here yourself: " + string.Join("; ", run.Checks.SelectMany(c => c.Steps).Select(EngineeringBoard.Line)) + "\n");
-        if (task.Kind is TaskKind.Implementation or TaskKind.Fix)
-            b.Append(task.WriteScopes.Count == 0 ? "You may change files anywhere in the repository.\n"
-                : $"You may change files only under: {string.Join(", ", task.WriteScopes)}. A change outside is refused."
-                  + (task.Kind == TaskKind.Fix ? " That is everywhere the plan's tasks could write: if it can't be mended within that, don't reach outside, ask the person with engineering_question.\n" : "\n"));
-        b.Append($"\ntaskId {task.Id} · attemptId {attempt.AttemptId} · handoffId {attempt.HandoffId}\n");
-        b.Append("When you're done, hand in with engineering_submit (taskId, attemptId, handoffId, a summary");
-        b.Append(task.Kind == TaskKind.Review ? $", and verdict: \"{EngineeringScheduler.Clean}\" or \"{EngineeringScheduler.Findings}\"). "
-            : run.Limits.KeepSessions ? "). You needn't commit: LlamaTree records the folder as it is the moment you hand in, so finish writing first, and change nothing in it afterwards. Your session stays: if the run has another task for you, it's given to you here. "
-            : "). You needn't commit: LlamaTree records the folder as it is. ");
-        b.Append("If you need a decision from the person first, ask with engineering_question. Only what you hand in through those tools counts: what you write here in the conversation doesn't.");
-        var text = b.ToString();
-        return text.Length <= SessionControl.MaxPrompt ? text : text[..SessionControl.MaxPrompt];
+        var writes = task.Kind is TaskKind.Implementation or TaskKind.Fix;
+        var head = (next
+                ? $"[LlamaTree engineering run {run.RunId}] Your next task in the same run. What you handed in before is recorded. Your folder has been put at the commit this task starts from, so nothing of the earlier task is in it unless this one builds on it: read it afresh. "
+                : $"[LlamaTree engineering run {run.RunId}] You've been given one task of a run that several AI agents are working on. LlamaTree hands out the tasks and checks the result itself. ")
+            + (task.Kind == TaskKind.Review
+                ? "Your task is a review: read the candidate in this folder, change no files, and give a verdict." +
+                  (guard != null ? $" Your session was started so that it can't change files ({guard}): don't try to work round that, and if something you need can't be done without writing, say so in what you hand in." : "") + "\n\n"
+                : task.Kind == TaskKind.Fix
+                ? "Your task is to mend the run's combined result: this folder is a worktree of your own holding it exactly, and nobody else writes here. Change only what the mending needs.\n\n"
+                : "This folder is a worktree of your own, at the exact commit the task starts from. Nobody else writes here.\n\n");
+        var title = $"\nTask: {task.Title}\n";
+        var outside = !writes || task.WriteScopes.Count == 0 ? ""
+            : ". A change outside is refused." + (task.Kind == TaskKind.Fix ? " That is everywhere the plan's tasks could write: if it can't be mended within that, don't reach outside, ask the person with engineering_question.\n" : "\n");
+        var tail = $"\ntaskId {task.Id} · attemptId {attempt.AttemptId} · handoffId {attempt.HandoffId}\n"
+            + "When you're done, hand in with engineering_submit (taskId, attemptId, handoffId, a summary"
+            + (task.Kind == TaskKind.Review ? $", and verdict: \"{EngineeringScheduler.Clean}\" or \"{EngineeringScheduler.Findings}\"). "
+                : run.Limits.KeepSessions ? "). You needn't commit: LlamaTree records the folder as it is the moment you hand in, so finish writing first, and change nothing in it afterwards. Your session stays: if the run has another task for you, it's given to you here. "
+                : "). You needn't commit: LlamaTree records the folder as it is. ")
+            + "If you need a decision from the person first, ask with engineering_question. Only what you hand in through those tools counts: what you write here in the conversation doesn't.";
+        const string shortened = "\nThis brief is shortened to fit one message, and says above where. Before you start, read the whole of it with engineering_brief, a page at a time: what is left out here binds you as much as what is not.\n";
+
+        // What shares the room that is left, in the order it is given room: what the task may change and is accepted
+        // by before the run's goal and constraints, each with a least share none of the others can take from it.
+        var checks = task.Kind == TaskKind.Fix ? run.Checks.SelectMany(c => c.Steps).Select(EngineeringBoard.Line).ToList() : [];
+        (IReadOnlyList<string> Items, Func<int, string, string> Line, bool Partial, int Least, string Missing)[] parts =
+        [
+            (writes ? task.WriteScopes : [], (i, s) => (i > 0 ? ", " : "") + s, false, 1200, " … and {0} more, which the whole brief lists"),
+            (task.Acceptance, (_, s) => $"- {s}\n", true, 1400, "- … {0} more or longer in the whole brief\n"),
+            (checks, (i, s) => (i > 0 ? "; " : "") + s, false, 500, " … and {0} more in the whole brief"),
+            ([run.Goal], (_, s) => s, true, 1000, " (shortened: the whole brief has the rest)"),
+            (run.Constraints, (i, s) => $"Constraint {i + 1}: {s}\n", true, 1400, "Constraint: … {0} more or longer in the whole brief\n"),
+        ];
+        var given = new string[parts.Length];
+        var cut = false;
+        for (var squeezed = false; ; squeezed = true)
+        {
+            // Squeezed: even the least shares don't fit (a title or a guard longer than any LlamaTree makes), so each part only says it's left out.
+            var room = max is { } m ? Math.Max(0, m - head.Length - title.Length - outside.Length - tail.Length - shortened.Length - 400) : int.MaxValue;
+            var needs = parts.Select(p => p.Items.Select((s, i) => p.Line(i, s).Length).Sum()).ToArray();
+            var least = parts.Select((p, i) => squeezed ? 0 : Math.Min(needs[i], p.Least)).ToArray();
+            cut = false;
+            for (var i = 0; i < parts.Length; i++)
+            {
+                var share = max == null ? int.MaxValue : squeezed ? 0 : Math.Max(least[i], Math.Min(needs[i], room - least.Skip(i + 1).Sum()));
+                given[i] = Fit(parts[i].Items, parts[i].Line, parts[i].Partial, share, parts[i].Missing, out var shorter);
+                room -= Math.Min(room, given[i].Length);
+                cut |= shorter;
+            }
+            var b = new StringBuilder(head);
+            b.Append("Goal of the run: ").Append(given[3]).Append('\n').Append(given[4]).Append(title);
+            if (task.Acceptance.Count > 0) b.Append("Accepted when:\n").Append(given[1]);
+            if (checks.Count > 0) b.Append("The checks LlamaTree runs on what you hand in, which you can run here yourself: ").Append(given[2]).Append('\n');
+            if (writes) b.Append(task.WriteScopes.Count == 0 ? "You may change files anywhere in the repository.\n" : "You may change files only under: " + given[0] + outside);
+            if (cut) b.Append(shortened);
+            b.Append(tail);
+            if (max is not { } most || b.Length <= most) return b.ToString();
+            // Never cut where it says which task this is and how to hand in: whatever else must go, that stays whole.
+            if (squeezed) return b.ToString(0, Math.Max(0, most - shortened.Length - tail.Length)) + shortened + tail;
+        }
+    }
+
+    /// <summary>
+    /// As many of <paramref name="items"/> as fit in <paramref name="room"/> characters, each written by
+    /// <paramref name="line"/>: whole ones first, then (where a part of one is still of use) the start of the next. When
+    /// any is left out or shortened, <paramref name="missing"/> says how many, in at most <see cref="Note"/> characters.
+    /// </summary>
+    private static string Fit(IReadOnlyList<string> items, Func<int, string, string> line, bool partial, int room, string missing, out bool shorter)
+    {
+        var lines = items.Select((s, i) => line(i, s)).ToList();
+        shorter = lines.Sum(l => (long)l.Length) > room;
+        if (!shorter) return string.Concat(lines);
+        var (b, left, shown) = (new StringBuilder(), room - Note, 0);
+        for (; shown < lines.Count && lines[shown].Length <= left; shown++)
+        {
+            b.Append(lines[shown]);
+            left -= lines[shown].Length;
+        }
+        // The start of one that doesn't fit whole, where that still tells something: never of a path, which would read as another path.
+        var spare = left - line(shown, "…").Length;
+        if (partial && spare >= 200) b.Append(line(shown, items[shown][..Math.Min(items[shown].Length, spare)] + "…"));
+        return b.Append(string.Format(missing, items.Count - shown)).ToString();
     }
 
     /// <summary>What the lead is told when the person starts a run in its session: typed into its conversation as it stands.</summary>
     public static string LeadBrief(EngineeringRun run)
     {
-        var b = new StringBuilder();
-        b.Append($"[LlamaTree engineering run {run.RunId}] The person has started an engineering run in this session, with you as its lead. You plan; LlamaTree does the rest: ");
-        b.Append("it starts a session for each task in a worktree of its own, records what each produced, combines the pieces, runs the checks the person approved and has the result reviewed. ");
-        b.Append("You don't edit files for the run, start sessions, or prompt the workers; you can message them (send_message).\n\n");
-        b.Append($"Goal: {Limit(run.Goal, 2000)}\n");
-        foreach (var c in run.Constraints.Take(10)) b.Append($"Constraint: {Limit(c, 300)}\n");
-        b.Append("Taking part: " + string.Join("; ", run.Roles.Select(r => $"\"{r.Id}\" ({r.Title}, {(r.Writes ? "writes" : r.Reviews ? "reviews" : "reads")})")) + ".\n");
-        b.Append($"Limits: up to {run.Limits.MaxTasks} tasks, {run.Limits.MaxActive} sessions at once.\n\n");
-        b.Append("Call engineering_status, then give the plan with engineering_plan (expectedPlanRevision 0): tasks that change files, each with what it's accepted by, the roles that may take it, ");
-        b.Append("what it depends on and where it may write. Then wait with engineering_wait, or return to the person. The run's state is LlamaTree's, not this conversation's: read it rather than remember it.");
-        var text = b.ToString();
-        return text.Length <= SessionControl.MaxPrompt ? text : text[..SessionControl.MaxPrompt];
+        var head = $"[LlamaTree engineering run {run.RunId}] The person has started an engineering run in this session, with you as its lead. You plan; LlamaTree does the rest: "
+            + "it starts a session for each task in a worktree of its own, records what each produced, combines the pieces, runs the checks the person approved and has the result reviewed. "
+            + "You don't edit files for the run, start sessions, or prompt the workers; you can message them (send_message).\n\n";
+        var tail = "Taking part: " + string.Join("; ", run.Roles.Select(r => $"\"{r.Id}\" ({r.Title}, {(r.Writes ? "writes" : r.Reviews ? "reviews" : "reads")})")) + ".\n"
+            + $"Limits: up to {run.Limits.MaxTasks} tasks, {run.Limits.MaxActive} sessions at once.\n\n"
+            + "Call engineering_status, then give the plan with engineering_plan (expectedPlanRevision 0): tasks that change files, each with what it's accepted by, the roles that may take it, "
+            + "what it depends on and where it may write. Then wait with engineering_wait, or return to the person. The run's state is LlamaTree's, not this conversation's: read it rather than remember it.";
+        const string shortened = "The goal or the constraints are shortened here to fit one message: engineering_status has the whole of both, and they bind the plan as much as what is shown.\n";
+        // The goal and the constraints share what is left once how to go on has its room: each at least half of it.
+        var room = Math.Max(0, SessionControl.MaxPrompt - head.Length - tail.Length - shortened.Length - "Goal: \n".Length);
+        var constraints = string.Concat(run.Constraints.Select((c, i) => $"Constraint {i + 1}: {c}\n"));
+        var goal = Fit([run.Goal], (_, s) => s, true, Math.Max(room / 2, room - constraints.Length), " (shortened: engineering_status has the whole goal)", out var cutGoal);
+        var listed = Fit(run.Constraints, (i, s) => $"Constraint {i + 1}: {s}\n", true, Math.Max(0, room - goal.Length), "Constraint: … {0} more or longer in engineering_status\n", out var cutList);
+        var text = head + $"Goal: {goal}\n" + listed + (cutGoal || cutList ? shortened : "") + tail;
+        return text.Length <= SessionControl.MaxPrompt ? text : text[..Math.Max(0, SessionControl.MaxPrompt - tail.Length)] + tail;
     }
-
-    private static string Limit(string s, int max) => s.Length <= max ? s : s[..max] + "…";
 }
 
 /// <summary>

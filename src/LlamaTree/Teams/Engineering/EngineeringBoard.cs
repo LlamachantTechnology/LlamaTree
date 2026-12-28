@@ -15,7 +15,7 @@ internal static class EngineeringBoard
     /// <summary>The id of the panel that shows a lead's run.</summary>
     public const string PanelId = "run";
 
-    public const int MaxGoal = 6000, MaxReason = 2000, MaxAnswer = 4000, MaxChecks = 8, MaxWriters = 3;
+    public const int MaxGoal = 6000, MaxReason = 2000, MaxAnswer = 4000, MaxChecks = 8, MaxWriters = 3, MaxConstraints = 20, MaxConstraint = 500;
 
     /// <summary>The run the window shows for <paramref name="lead"/>: its latest that wasn't stopped, or null.</summary>
     public static EngineeringRun? Shown(IEnumerable<EngineeringRun> runs, string lead) =>
@@ -498,7 +498,12 @@ internal static class EngineeringBoard
         if (steps.Count == 0) throw new ArgumentException("Give at least one check, such as the command that runs the tests: it's what LlamaTree verifies the result with.");
         if (steps.Count > MaxChecks) throw new ArgumentException($"A run can have up to {MaxChecks} checks.");
         var limits = new EngineeringLimits { MaxActive = Number(msg, "atOnce", 2, 1, 4), TaskMinutes = Number(msg, "taskMinutes", 45, 5, 240) };
-        var constraints = Text(msg, "constraints").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).Take(20).Select(l => Clip(l, 500)).ToList();
+        // Said before anything starts, and nothing is cut to fit: a constraint the person wrote and the run dropped would bind nobody.
+        var constraints = Text(msg, "constraints").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
+        if (constraints.Count > MaxConstraints)
+            throw new ArgumentException($"A run takes up to {MaxConstraints} constraints, a line each, and this is {constraints.Count}: put some together, so none is left out.");
+        if (constraints.FindIndex(l => l.Length > MaxConstraint) is >= 0 and var longest)
+            throw new ArgumentException($"A constraint can be up to {MaxConstraint} characters, and line {longest + 1} is {constraints[longest].Length}: shorten it, or split it over two lines, so none of it is cut off.");
         var choose = msg.ValueKind == JsonValueKind.Object && msg.TryGetProperty("workersChoose", out var wc) && wc.ValueKind == JsonValueKind.True;
         // What the checks use that two goes can't use at once, each by a name of the person's.
         var shared = Text(msg, "shared").Split([',', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(n => n.Trim()).Where(n => n.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();

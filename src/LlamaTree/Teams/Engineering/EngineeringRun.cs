@@ -589,7 +589,18 @@ internal sealed class EngineeringRun
     public List<EngineeringAttempt> Attempts { get; set; } = [];
     public List<EngineeringQuestion> Questions { get; set; } = [];
     public List<EngineeringOperation> Operations { get; set; } = [];
+    /// <summary>
+    /// The answers already given, each under who asked and the id they gave (<see cref="ReceiptKey"/>): two workers that
+    /// pick the same id don't meet. One kept before who asked was noted is under the bare id, with no
+    /// <see cref="EngineeringReceipt.Actor"/>.
+    /// </summary>
     public Dictionary<string, EngineeringReceipt> Receipts { get; set; } = [];
+
+    /// <summary>What an answer to <paramref name="actor"/>'s request <paramref name="requestId"/> is kept under.</summary>
+    public static string ReceiptKey(string actor, string requestId) => actor + "|" + requestId;
+
+    /// <summary>The answer <paramref name="actor"/> was given to its request <paramref name="requestId"/>, if one is kept.</summary>
+    public EngineeringReceipt? Receipt(string actor, string requestId) => Receipts.GetValueOrDefault(ReceiptKey(actor, requestId)) is { } r && r.Actor == actor ? r : null;
 
     public EngineeringRole? Role(string id) => Roles.FirstOrDefault(r => r.Id == id);
     public EngineeringTask? TaskOf(string? id) => Tasks.FirstOrDefault(t => t.Id == id);
