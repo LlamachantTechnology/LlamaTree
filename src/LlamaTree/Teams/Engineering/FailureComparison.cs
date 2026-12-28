@@ -4,11 +4,12 @@ namespace LlamaTree.Teams.Engineering;
 
 /// <summary>What a step that failed left behind, for telling one failure from another.</summary>
 /// <param name="Said">What it printed, with the folder of its own go left out.</param>
-/// <param name="Truncated">Whether part of that was dropped for length.</param>
+/// <param name="Truncated">Whether part of that was left out for length: lines dropped from its middle, or a line shortened.</param>
 /// <param name="Executed">How many of its tests ran to a result; null when nothing says.</param>
-/// <param name="Names">Those tests by name; null when only a number is known.</param>
-/// <param name="FailedNames">Those of them that failed; null when not known by name.</param>
-internal sealed record FailedStep(int Step, int? ExitCode, string Said, bool Truncated = false, int? Executed = null, IReadOnlySet<string>? Names = null, IReadOnlySet<string>? FailedNames = null, int? Failed = null);
+/// <param name="Names">Those tests, each with how many times it ran; null when only a number is known.</param>
+/// <param name="FailedNames">Those of them that failed, each with how many times; null when not known by name.</param>
+/// <param name="Failed">How many failed, when what it showed of its tests says.</param>
+internal sealed record FailedStep(int Step, int? ExitCode, string Said, bool Truncated = false, int? Executed = null, Dictionary<TestCase, int>? Names = null, Dictionary<TestCase, int>? FailedNames = null, int? Failed = null);
 
 /// <summary>
 /// Tells a failure the work made from one that was there before it, from the same step on the candidate and on the
@@ -103,8 +104,9 @@ internal static class FailureComparison
         var (named, before) = (Failures(now.Said), Failures(was.Said));
         var fresh = named.Where(f => !before.Contains(f)).ToList();
         var log = $"\n==== Told apart by what each names as failing ====\nOn the candidate:\n{string.Join("\n", named.Select(f => "  " + f))}\nOn {there}:\n{string.Join("\n", before.Select(f => "  " + f))}\n";
-        // By the report, where there is one: a test that fails here and didn't fail there is new, whatever is printed.
-        if (now.FailedNames != null && was.FailedNames != null && now.FailedNames.Where(n => !was.FailedNames.Contains(n)).OrderBy(n => n, StringComparer.Ordinal).ToList() is { Count: > 0 } failing)
+        // By the report, where there is one: a test that fails here and didn't fail there (or fails more times here) is new,
+        // whatever is printed and however much of it was kept.
+        if (now.FailedNames != null && was.FailedNames != null && TestNames.Gone(now.FailedNames, true, was.FailedNames, true).Select(t => t.Name).ToList() is { Count: > 0 } failing)
             return (CheckOutcome.Failed, $" New in this run: {failing[0]} fails{(failing.Count > 1 ? $", and {failing.Count - 1} more" : "")}; on {there} {(failing.Count == 1 ? "it" : "they")} didn't.", log);
         if ((now.FailedNames == null || was.FailedNames == null) && now.Failed is { } bad && was.Failed is { } badThere && bad > badThere)
             return (CheckOutcome.UnclassifiedFailure, $" The same step fails on {there} too, and whether this is the same failure isn't known: {bad} test{(bad == 1 ? "" : "s")} failed here where {badThere} failed there.", log);
@@ -113,14 +115,15 @@ internal static class FailureComparison
             return (CheckOutcome.Failed, $" New in this run: {fresh[0]}{(fresh.Count > 1 ? $", and {fresh.Count - 1} more" : "")}."
                 + (named.Count > fresh.Count ? $" {Counted(named.Count - fresh.Count)} besides {(named.Count - fresh.Count == 1 ? "was" : "were")} there before." : ""), log);
 
-        // From here on it may be the old failure. Each thing that could hide a new one keeps it from being called that.
+        // From here on it may be the old failure. Each thing that could hide a new one keeps it from being called that:
+        // first of all output that wasn't kept whole, since what is compared below is what was printed.
         string Unknown(string why) => $" The same step fails on {there} too, and whether this is the same failure isn't known: {why}";
         if (now.Truncated || was.Truncated)
             return (CheckOutcome.UnclassifiedFailure, Unknown("it printed more than is kept, so part of it was never compared."), log);
         if (now.ExitCode != was.ExitCode)
             return (CheckOutcome.UnclassifiedFailure, Unknown($"it ends differently (exit code {now.ExitCode} here, {was.ExitCode} there), as when the program that runs the tests itself stops."), log);
-        if (now.Names != null && was.Names != null && was.Names.Where(n => !now.Names.Contains(n)).Take(3).ToList() is { Count: > 0 } gone)
-            return (CheckOutcome.UnclassifiedFailure, Unknown($"tests that ran there didn't run here ({string.Join(", ", gone)}{(was.Names.Count(n => !now.Names.Contains(n)) > 3 ? "…" : "")}), as when something stops before they are reached."), log);
+        if (now.Names != null && was.Names != null && TestNames.Gone(was.Names, true, now.Names, true).Select(t => t.Name).ToList() is { Count: > 0 } gone)
+            return (CheckOutcome.UnclassifiedFailure, Unknown($"tests that ran there didn't run here ({string.Join(", ", gone.Take(3))}{(gone.Count > 3 ? "…" : "")}), as when something stops before they are reached."), log);
         if (now.Executed is { } ran && was.Executed is { } ranThere && ran < ranThere)
             return (CheckOutcome.UnclassifiedFailure, Unknown($"{ran} test{(ran == 1 ? "" : "s")} ran here where {ranThere} ran there, as when something stops before the rest are reached."), log);
         if ((now.Executed == null) != (was.Executed == null))

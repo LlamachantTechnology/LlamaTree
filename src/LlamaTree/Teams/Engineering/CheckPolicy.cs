@@ -6,6 +6,23 @@ namespace LlamaTree.Teams.Engineering;
 /// <param name="Steps">What each step did there; null when not known.</param>
 internal sealed record Expected(string Where, string? Unavailable, IReadOnlyList<StepEvidence>? Steps);
 
+/// <summary>What one step of a go came to (<see cref="CheckPolicy.Step"/>).</summary>
+internal static class StepOutcome
+{
+    /// <summary>It ended with exit code 0, nothing it showed failed, and a step that is there to run tests was seen to run enough of them.</summary>
+    public const string Passed = "passed";
+    /// <summary>It ended badly, or what it showed of its tests lists a failure, whatever it ended with.</summary>
+    public const string Failed = "failed";
+    /// <summary>Neither is shown: it didn't run to its end, or it ended well with no report, one that can't be relied on, or too few tests.</summary>
+    public const string Inconclusive = "inconclusive";
+}
+
+/// <summary>What <see cref="CheckPolicy.Step"/> makes of one step.</summary>
+/// <param name="Outcome">A <see cref="StepOutcome"/>.</param>
+/// <param name="Why">The reason, as words to follow the command's line ("failed (exit code 1).").</param>
+/// <param name="Conflict">Where the exit code and the report don't agree, as a sentence; else null.</param>
+internal sealed record StepVerdict(string Outcome, string Why, string? Conflict);
+
 /// <summary>
 /// The one place that says whether a go at the checks that ended well is enough to call its tree checked. Running the
 /// commands is <see cref="CheckRunner"/>'s; this decides what their ending well shows. The same rules hold for a run's
@@ -13,11 +30,12 @@ internal sealed record Expected(string Where, string? Unavailable, IReadOnlyList
 /// branch that moved: nothing else turns a go into a pass.
 /// </summary>
 /// <remarks>
-/// A go that ended well is still not a pass when: a step that is there to run tests wasn't seen to run enough of them;
-/// there is nothing to compare it with, so tests that have gone missing couldn't be told; tests that ran before don't
-/// run now (by name where names are known, by number where only a number is); or nothing shows that a step that runs
-/// tests reads the copy it is given and not some other folder. Each is said in words, with what can be done about it,
-/// and is the person's to accept with a reason: that makes the run accepted as it is, never verified.
+/// A go that ended well is still not a pass when: a step's report lists a failure; a step that is there to run tests
+/// wasn't seen to run enough of them; there is nothing to compare it with, so tests that have gone missing couldn't be
+/// told; tests that ran before don't run now (by name where names are known, by number where only a number is); or
+/// nothing shows that a step that runs tests reads the copy it is given and not some other folder. Each is said in
+/// words, with what can be done about it, and is the person's to accept with a reason: that makes the run accepted as
+/// it is, never verified.
 /// </remarks>
 internal static class CheckPolicy
 {
@@ -32,16 +50,45 @@ internal static class CheckPolicy
     private static string List(IReadOnlyList<string> names) => string.Join(", ", names.Take(5)) + (names.Count > 5 ? $", and {names.Count - 5} more" : "");
 
     /// <summary>
+    /// What one step came to, from the exit code its command ended with and what it showed of its tests, together.
+    /// The same for every go: on the commit a run started from, on a candidate, on the commit a failure is compared
+    /// with, on a copy with a file broken on purpose, and on what would land. A failure the report lists is a failure
+    /// though the command ended with 0 (a wrapper may hide how the tests ended); a command that ended badly failed
+    /// though its report lists none; and a step that is there to run tests passes only when a report or count that
+    /// can be relied on shows it ran enough of them. The exit code itself is never changed by this.
+    /// </summary>
+    public static StepVerdict Step(CheckStep step, StepEvidence did)
+    {
+        if (!did.Ran || did.ExitCode is not { } exit) return new StepVerdict(StepOutcome.Inconclusive, "didn't run to its end.", null);
+        if (did.Failed is > 0 and var bad)
+        {
+            var lists = $"{(did.Counted is null or Counting.Report ? "its report lists" : "it showed")} {(bad == 1 ? "a test that failed" : bad + " tests that failed")}";
+            return exit != 0 ? new StepVerdict(StepOutcome.Failed, $"failed (exit code {exit}).", null)
+                : new StepVerdict(StepOutcome.Failed, $"ended with exit code 0, and {lists}. That is a failure, whatever the command ended with.", $"The command ended with exit code 0, and {lists}.");
+        }
+        if (exit != 0)
+            return new StepVerdict(StepOutcome.Failed, $"failed (exit code {exit}).",
+                did is { Problem: null, Failed: 0, Executed: > 0 } ? $"The command ended with exit code {exit}, and what it showed of its tests lists {Tests(did.Executed.Value)} and none that failed." : null);
+        if (step.Tests && (did.Problem != null || did.Executed is null || did.Executed < Math.Max(1, step.MinTests)))
+            return new StepVerdict(StepOutcome.Inconclusive, "ended well, and "
+                + (did.Problem != null ? char.ToLowerInvariant(did.Problem[0]) + did.Problem[1..]
+                    : did.Executed is null ? "nothing it printed says any test ran."
+                    : did.Executed == 0 ? "no test ran in it."
+                    : $"{Tests(did.Executed.Value)} ran in it where at least {Math.Max(1, step.MinTests)} must run.") + " That isn't a pass.", null);
+        return new StepVerdict(StepOutcome.Passed, "ended well.", null);
+    }
+
+    /// <summary>
     /// Judges <paramref name="e"/>, a go at <paramref name="profile"/> as <see cref="CheckRunner"/> left it, and changes
     /// its outcome, note and reasons to what it comes to. Only a go that ended well is looked at: one that failed or
     /// couldn't be finished already says so.
     /// </summary>
     /// <param name="expected">What it must still run the tests of: one commit for a candidate, two for what would land on a moved branch.</param>
     /// <param name="noticed">For each step, whether it stopped ending well with a source file broken on purpose; null where that wasn't seen.</param>
-    /// <param name="names">The tests kept under a <see cref="StepEvidence.NamesRef"/>: those that ran, and those skipped.</param>
+    /// <param name="names">The tests kept under a <see cref="StepEvidence.NamesRef"/>: those that ran, and those skipped, with how many times each.</param>
     /// <param name="common">Where two commits are expected: what both started from, so tests each added aren't taken for the same ones.</param>
     public static EngineeringEvidence Assess(CheckProfile profile, EngineeringEvidence e, IReadOnlyList<Expected> expected, IReadOnlyList<bool?>? noticed,
-        Func<string, (HashSet<string> Executed, HashSet<string> Skipped)?> names, IReadOnlyList<StepEvidence>? common = null)
+        Func<string, TestNames?> names, IReadOnlyList<StepEvidence>? common = null)
     {
         if (e.Outcome != CheckOutcome.Passed) return e;
         var reasons = e.Reasons ??= [];
@@ -59,15 +106,14 @@ internal static class CheckPolicy
         {
             var (step, did) = (profile.Steps[i], steps[i]);
             var line = EngineeringBoard.Line(step);
-            if (!did.Ran || did.ExitCode != 0) return Not(CheckOutcome.Incomplete, $"\"{line}\" didn't run to a good end, so the checks as a whole didn't pass.");
+            // 1. The step itself passed: it ended well, nothing it showed failed, and one that is there to run tests ran some, by its own account.
+            var verdict = Step(step, did);
+            if (verdict.Outcome == StepOutcome.Failed) return Not(CheckOutcome.Failed, $"\"{line}\" {verdict.Why}");
+            if (!did.Ran) return Not(CheckOutcome.Incomplete, $"\"{line}\" didn't run to a good end, so the checks as a whole didn't pass.");
+            if (verdict.Outcome != StepOutcome.Passed) return Not(CheckOutcome.Incomplete, $"\"{line}\" {verdict.Why}");
             if (!step.Tests) continue;
-
-            // 1. A step that is there to run tests ran some, by its own account.
-            if (did.Problem != null) return Not(CheckOutcome.Incomplete, $"\"{line}\": {did.Problem} Nothing shows which tests ran.");
             if (did.Executed is not { } ran || did.Counted == null)
                 return Not(CheckOutcome.Incomplete, $"\"{line}\" is there to run tests, and nothing it printed or wrote says any ran. That isn't a pass.");
-            if (ran < Math.Max(1, step.MinTests))
-                return Not(CheckOutcome.Incomplete, $"\"{line}\" ran {Tests(ran)}, where at least {Math.Max(1, step.MinTests)} must run. That isn't a pass.");
 
             // 2. What ran before still runs: said first, since it names what is gone.
             var kept = new List<string>();   // one line for each commit it was held against
@@ -77,29 +123,35 @@ internal static class CheckPolicy
                 if (x.Unavailable != null)
                     return Not(CheckOutcome.Incomplete, $"There is nothing to compare with on {x.Where}: {x.Unavailable.TrimEnd('.')}. So tests that have gone missing couldn't be told. Run the checks again, or accept it as it is with the reason.");
                 var was = x.Steps != null && i < x.Steps.Count ? x.Steps[i] : null;
-                // Ended well there with no test shown: none to go missing. One that ended badly may have stopped before its tests, and shows nothing.
-                if (was is { Ran: true, ExitCode: 0, Executed: null, Problem: null, Truncated: false })
+                // Only a count of none that can be relied on, from a step that ended well, shows there was none to go
+                // missing. One that ended well and showed nothing may have run tests nobody could read.
+                if (was is { Ran: true, ExitCode: 0, Executed: 0, Counted: not null, Problem: null })
                 {
-                    kept.Add($"on {x.Where} it ended well and showed no test, so there was none there to go missing");
+                    kept.Add($"on {x.Where} it ended well and {(was.Counted == Counting.Report ? "its report lists" : "what it printed counts")} no test, so there was none there to go missing");
                     continue;
                 }
+                if (was is { Ran: true, ExitCode: 0, Executed: null, Problem: null })
+                    return Not(CheckOutcome.Incomplete, $"On {x.Where}, \"{line}\" ended well and nothing says which tests it ran, or that it ran none, so tests that have gone missing couldn't be told. "
+                        + "Accept it as it is with the reason, if you know none have.");
                 if (was is not { Ran: true } || was.Executed == null || was.Problem != null)
                     return Not(CheckOutcome.Incomplete, $"On {x.Where}, \"{line}\" didn't get as far as showing which tests it runs{(was?.Problem != null ? $" ({was.Problem.TrimEnd('.')})" : "")}, so tests that have gone missing couldn't be told. "
                         + "Accept it as it is with the reason, if you know none have.");
                 var (nowNames, wasNames) = (did.NamesRef != null ? names(did.NamesRef) : null, was.NamesRef != null ? names(was.NamesRef) : null);
                 if (nowNames is { } n && wasNames is { } w)
                 {
-                    var gone = w.Executed.Where(t => !n.Executed.Contains(t)).OrderBy(t => t, StringComparer.Ordinal).ToList();
+                    // Every test that ran there, the ones that failed there too, as many times as it ran there.
+                    var gone = TestNames.Gone(w, n);
                     if (gone.Count > 0)
                     {
-                        var skipped = gone.Where(n.Skipped.Contains).ToList();
-                        e.Missing = [.. (e.Missing ?? []).Concat(gone).Distinct().Take(50)];
-                        return Not(CheckOutcome.FewerTests, $"The checks ended well without {(gone.Count == 1 ? "a test" : gone.Count + " tests")} that ran on {x.Where}: {List(gone)}"
-                            + (skipped.Count > 0 ? $" ({(skipped.Count == gone.Count ? "now skipped" : skipped.Count + " of them now skipped")})" : "")
-                            + $". {(n.Executed.Count(t => !w.Executed.Contains(t)) is > 0 and var added ? $"{Tests(added)} ran that didn't run there, which doesn't make up for {(gone.Count == 1 ? "it" : "them")}. " : "")}"
+                        var (lost, skipped) = (gone.Sum(t => t.Was - t.Now), gone.Count(t => t.Skipped));
+                        var shown = gone.Select(t => t.Was == 1 ? t.Name : $"{t.Name} ({(t.Now == 0 ? $"listed {t.Was} times there" : $"listed {t.Was} times there and {t.Now} here")})").ToList();
+                        e.Missing = [.. (e.Missing ?? []).Concat(gone.Select(t => t.Name)).Distinct().Take(50)];
+                        return Not(CheckOutcome.FewerTests, $"The checks ended well without {(lost == 1 ? "a test" : lost + " tests")} that ran on {x.Where}: {List(shown)}"
+                            + (skipped > 0 ? $" ({(skipped == gone.Count ? "now skipped" : skipped + " of them now skipped")})" : "")
+                            + $". {(TestNames.Added(w, n) is > 0 and var added ? $"{Tests(added)} ran that didn't run there, which doesn't make up for {(lost == 1 ? "it" : "them")}. " : "")}"
                             + "If tests were meant to go, accept it as it is with the reason; else have it mended.");
                     }
-                    kept.Add($"every test that ran on {x.Where} ({w.Executed.Count}) ran here, by name");
+                    kept.Add($"every test that ran on {x.Where} ({w.Ran}) ran here, by name");
                 }
                 else
                 {
@@ -107,7 +159,7 @@ internal static class CheckPolicy
                     if (ran < was.Executed)
                         return Not(CheckOutcome.FewerTests, $"The checks ended well, having run {Tests(ran)} where {was.Executed} ran on {x.Where}. If tests were meant to go, accept it as it is with the reason; else have it mended.");
                     kept.Add($"{Tests(ran)} ran, no fewer than on {x.Where} ({was.Executed})"
-                        + (was.ExitCode != 0 ? "; the step failed there, and that number may leave out tests that failed or were never reached, so one of those gone now wouldn't show" : ""));
+                        + (was.ExitCode != 0 || was.Failed > 0 ? "; the step failed there, and that number may leave out tests that failed or were never reached, so one of those gone now wouldn't show" : ""));
                 }
             }
             // Two commits, numbers only: as many as either isn't yet as many as both. What each added to what they share must all be here.
@@ -139,7 +191,7 @@ internal static class CheckPolicy
 
 
             reasons.Add($"\"{line}\": " + (kept.Count > 0 ? string.Join("; ", kept) + "." : $"{Tests(ran)} ran.")
-                + (numbersOnly && kept.Count > 0 ? " Only how many is known, not which: the same number could be other tests." : ""));
+                + (numbersOnly && kept.Count > 0 ? " Only how many is known, not which: the same number could be other tests." + (did.CountOnlyWhy != null ? " " + did.CountOnlyWhy : "") : ""));
         }
         return e;
     }

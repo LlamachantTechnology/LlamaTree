@@ -1,0 +1,742 @@
+using LlamaTree.Teams.Engineering;
+using Fixture = LlamaTree.Tests.EngineeringVerificationTests.Fixture;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// What a step's reports say, and what is made of it: every test case counted once wherever it stands in the file, a
+/// failure that a report lists counted as one whatever the command ended with, each test known by all of its name and
+/// as many times as it ran, and nothing taken for whole that was cut short, left out or couldn't be kept. Each case
+/// that must not pass stands beside the same case, sound, that does.
+/// </summary>
+public class EngineeringReportTests
+{
+    // ---------------------------------------------------------------- the reports, as fixtures
+
+    /// <summary>A JUnit report as Node's runner writes it: the first two cases in a suite, the rest directly under the top. kind: "" passed, else failure, error or skipped.</summary>
+    private static string Junit(params (string Name, string Kind)[] cases)
+    {
+        static string Case((string Name, string Kind) c) => $"<testcase name=\"{c.Name}\" classname=\"suite\">{(c.Kind.Length > 0 ? $"<{c.Kind}/>" : "")}</testcase>";
+        var inSuite = cases.Take(2).ToList();
+        return $"<testsuites><testsuite name=\"suite\" tests=\"{inSuite.Count}\">{string.Concat(inSuite.Select(Case))}</testsuite>{string.Concat(cases.Skip(2).Select(Case))}</testsuites>\n";
+    }
+
+    /// <summary>A TRX report of the same cases, its totals as they are. kind: "" passed, failure, error, skipped.</summary>
+    private static string Trx((string Name, string Kind)[] cases, string? summary = null, int? total = null)
+    {
+        int Of(string kind) => cases.Count(c => c.Kind == kind);
+        static string Outcome(string kind) => kind switch { "" => "Passed", "failure" => "Failed", "error" => "Error", "skipped" => "NotExecuted", _ => kind };
+        return "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>"
+            + string.Concat(cases.Select(c => $"<UnitTestResult testId=\"{c.Name}\" testName=\"suite.{c.Name}\" outcome=\"{Outcome(c.Kind)}\"/>"))
+            + $"</Results><ResultSummary outcome=\"{summary ?? (Of("failure") + Of("error") > 0 ? "Failed" : "Completed")}\">"
+            + $"<Counters total=\"{total ?? cases.Length}\" executed=\"{cases.Length - Of("skipped")}\" passed=\"{Of("")}\" failed=\"{Of("failure")}\" error=\"{Of("error")}\" notExecuted=\"{Of("skipped")}\"/></ResultSummary></TestRun>\n";
+    }
+
+    private static readonly (string, string)[] AllPass = [("A", ""), ("B", ""), ("C", "")];
+    private static readonly (string, string)[] CFails = [("A", ""), ("B", ""), ("C", "failure")];
+
+    /// <summary>
+    /// A command that hides how its tests ended: it writes the report it is asked for (junit or trx) from a file the
+    /// commit holds, and ends with 0 unless exit.txt says otherwise. It stops when lib.py is broken, so it can be seen
+    /// to read the copy. With a.flag and b.flag both there, it writes the report with a failure instead.
+    /// </summary>
+    private static (string, string)[] Wrapper => Fixture.Script("wrapper",
+        "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\nset R=report\nif exist a.flag if exist b.flag set R=bad\nif not exist out mkdir out\ntype !R!.%1.src > out\\report.%1\necho wrote it\nset E=0\nif exist exit.txt set /p E=<exit.txt\nexit /b !E!",
+        "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nR=report; if [ -f a.flag ] && [ -f b.flag ]; then R=bad; fi\nmkdir -p out && cat $R.$1.src > out/report.$1 && echo wrote it\nE=0; if [ -f exit.txt ]; then E=$(tr -d '\\r\\n' < exit.txt); fi\nexit $E");
+
+    private static (string, string)[] Reports((string, string)[] cases, string? trxSummary = null) =>
+        [("report.junit.src", Junit(cases)), ("report.trx.src", Trx(cases, trxSummary))];
+
+    private static (string, string)[] Project((string, string)[] cases) =>
+        [("lib.py", "x = 1\n"), .. Reports(cases), ("bad.junit.src", Junit(CFails)), ("bad.trx.src", Trx(CFails)), .. Wrapper];
+
+    /// <summary>A required step that runs the wrapper for one kind of report and is read from it.</summary>
+    private static CheckStep Reported(string kind)
+    {
+        var plain = Fixture.Step("wrapper", tests: false);
+        return new CheckStep { Executable = plain.Executable, Arguments = [.. plain.Arguments, kind], TimeoutSeconds = 60, Tests = true, Report = kind == "trx" ? TestReports.Trx : TestReports.JUnit, ReportPath = "out/report." + kind };
+    }
+
+    /// <summary>Both reports, each fed to a required step of its own.</summary>
+    private static CheckProfile Both => Fixture.Profile(Reported("junit"), Reported("trx"));
+
+    private static async Task<(PreflightCheck Before, EngineeringEvidence E)> VerifyAsync(Fixture f, CheckProfile profile, string candidate)
+    {
+        var verifier = new Verifier(f.Runner);
+        var before = await verifier.BaselineAsync(f.Run, profile, [], null, default);
+        return (before, await verifier.CandidateAsync(f.Run, profile, candidate, before, null, [], default));
+    }
+
+    // ---------------------------------------------------------------- a failure the report lists, a command that ends with 0
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task On_the_starting_commit_a_failure_in_fresh_reports_is_a_failure_though_the_command_ends_with_0(bool fails)
+    {
+        using var f = new Fixture();
+        f.Start(Project(fails ? CFails : AllPass));
+
+        var before = await new Verifier(f.Runner).BaselineAsync(f.Run, Both, [], null, default);
+
+        Assert.Equal(fails ? CheckOutcome.Failed : CheckOutcome.Passed, before.Outcome);
+        Assert.Equal(2, before.Steps!.Count);
+        Assert.All(before.Steps, s =>
+        {
+            // The command's own ending is kept as it was; what the step came to is said beside it.
+            Assert.Equal((true, 0, 3), (s.Ran, s.ExitCode, s.Executed));
+            Assert.Equal((fails ? 2 : 3, fails ? 1 : 0, Counting.Report), (s.Passed, s.Failed, s.Counted));
+            Assert.Equal(fails ? StepOutcome.Failed : StepOutcome.Passed, s.Outcome);
+            Assert.Equal(fails, s.Conflict?.Contains("ended with exit code 0") == true);
+            // Every name is kept, the failing one too: a later go is held against all three.
+            var names = TestCount.Parse(f.Store.ReadArtifact("run1", s.NamesRef!));
+            Assert.Equal(["suite.A", "suite.B", "suite.C"], names.Executed.Keys.Select(t => t.Display).Order());
+            Assert.Equal(fails ? new[] { "suite.C" } : [], names.Failed.Keys.Select(t => t.Display));
+        });
+        if (fails) Assert.Contains("ended with exit code 0, and its report lists a test that failed", before.Note);
+    }
+
+    [Fact]
+    public async Task On_a_candidate_a_failure_in_fresh_reports_is_a_failure_though_the_command_ends_with_0()
+    {
+        using var f = new Fixture();
+        f.Start(Project(AllPass));
+
+        var (_, bad) = await VerifyAsync(f, Both, f.Branch("breaks", [("lib.py", "x = 2\n"), .. Reports(CFails)]));
+        Assert.Equal((CheckOutcome.Failed, 0), (bad.Outcome, bad.ExitCode));
+        Assert.Contains("its report lists a test that failed", bad.Note);
+        Assert.Contains("passes on the commit the run started from, so the change broke it", bad.Note);
+        Assert.Equal((StepOutcome.Failed, 0, 1), (bad.Steps![0].Outcome, bad.Steps[0].ExitCode, bad.Steps[0].Failed));
+        Assert.Contains("It is taken as failed", f.Log(bad));
+
+        // The same candidate with nothing failing: a pass, every test of the start still here by name.
+        var (_, good) = await VerifyAsync(f, Both, f.Branch("fine", ("lib.py", "x = 2\n")));
+        Assert.Equal((CheckOutcome.Passed, null), (good.Outcome, good.CountOnly));
+        Assert.Equal(2, good.Reasons!.Count(r => r.Contains("every test that ran on the commit the run started from (3) ran here, by name")));
+    }
+
+    [Fact]
+    public async Task A_starting_commit_that_fails_can_be_mended_and_not_by_losing_the_test_that_failed()
+    {
+        using var f = new Fixture();
+        f.Start(Project(CFails));   // A and B pass, C fails, and the command ends with 0
+        var verifier = new Verifier(f.Runner);
+        var before = await verifier.BaselineAsync(f.Run, Both, [], null, default);
+        Assert.Equal(CheckOutcome.Failed, before.Outcome);
+        Task<EngineeringEvidence> Candidate(string name, (string, string)[] cases) =>
+            verifier.CandidateAsync(f.Run, Both, f.Branch(name, [("lib.py", $"x = '{name}'\n"), .. Reports(cases)]), before, null, [], default);
+
+        // Mended: C runs and passes. That is a pass, held against all three by name.
+        var mended = await Candidate("mended", AllPass);
+        Assert.Equal((CheckOutcome.Passed, null), (mended.Outcome, mended.CountOnly));
+
+        // Left as it was: the failure the start already had, told as that. The start's ending with 0 isn't taken for its passing.
+        var same = await Candidate("same", CFails);
+        Assert.Equal(CheckOutcome.ExistingFailure, same.Outcome);
+        Assert.Contains("it was there before", same.Note);
+
+        // C deleted, skipped, or swapped for D: each ends well with nothing failing, and none of them is a pass.
+        var deleted = await Candidate("deleted", [("A", ""), ("B", "")]);
+        Assert.Equal((CheckOutcome.FewerTests, "suite.C"), (deleted.Outcome, Assert.Single(deleted.Missing!)));
+        var skipped = await Candidate("skipped", [("A", ""), ("B", ""), ("C", "skipped")]);
+        Assert.Equal((CheckOutcome.FewerTests, "suite.C"), (skipped.Outcome, Assert.Single(skipped.Missing!)));
+        Assert.Contains("(now skipped)", skipped.Note);
+        var replaced = await Candidate("replaced", [("A", ""), ("B", ""), ("D", "")]);
+        Assert.Equal((CheckOutcome.FewerTests, "suite.C"), (replaced.Outcome, Assert.Single(replaced.Missing!)));
+        Assert.Contains("1 test ran that didn't run there, which doesn't make up for it", replaced.Note);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task What_would_land_on_a_moved_branch_fails_by_its_reports_though_the_command_ends_with_0(bool fails)
+    {
+        using var f = new Fixture();
+        f.Start(Project(AllPass));
+        var profile = Both;
+        f.Run.Checks = [profile];
+        // The result alone passes, and so does the branch alone: only the two together write the report with a failure.
+        var candidate = f.Branch("work", ("lib.py", "x = 2\n"), ("a.flag", "\n"));
+        var (before, e) = await VerifyAsync(f, profile, candidate);
+        Assert.Equal(CheckOutcome.Passed, e.Outcome);
+        f.Run.Preflight = new EngineeringPreflight { Id = "p1", Checks = [before] };
+        f.Run.Evidence.Add(e);
+        f.Repo.Commit(fails ? ("b.flag", "\n") : ("notes.txt", "elsewhere\n"));
+
+        var (landing, evidence) = await EngineeringLandings.PrepareAsync(f.Run, candidate, f.Repo.Root, f.Runner, "l1", DateTime.UtcNow);
+
+        var merged = Assert.Single(evidence);
+        if (fails)
+        {
+            Assert.Equal((LandingOutcome.NotPassed, false), (landing.Outcome, landing.Takeable));
+            Assert.Equal((CheckOutcome.Failed, 0), (merged.Outcome, merged.ExitCode));
+            Assert.Contains("its report lists a test that failed", landing.Note);
+            Assert.Contains("Nothing is offered to take", landing.Note);
+        }
+        else
+        {
+            Assert.Equal((LandingOutcome.Passed, true), (landing.Outcome, landing.Takeable));
+            Assert.Equal(CheckOutcome.Passed, merged.Outcome);
+        }
+    }
+
+    [Fact]
+    public async Task An_error_in_a_report_an_aborted_run_and_a_bad_ending_beside_a_clean_report_are_none_of_them_a_pass()
+    {
+        using var f = new Fixture();
+        f.Start(Project(AllPass));
+        Task<EngineeringEvidence> Run(string kind, string branch, params (string, string)[] files) =>
+            f.Runner.RunAsync(f.Repo.Root, f.Run, Fixture.Profile(Reported(kind)), f.Branch(branch, files));
+
+        // As it stands: both pass.
+        Assert.Equal(CheckOutcome.Passed, (await f.Runner.RunAsync(f.Repo.Root, f.Run, Both, f.Base)).Outcome);
+
+        // An error is a failure, in either kind of report.
+        (string, string)[] errors = [("A", ""), ("B", ""), ("C", "error")];
+        Assert.Equal(CheckOutcome.Failed, (await Run("junit", "junit-error", Reports(errors))).Outcome);
+        Assert.Equal(CheckOutcome.Failed, (await Run("trx", "trx-error", Reports(errors))).Outcome);
+
+        // A run that says it was aborted shows no pass, though every result it lists passed; one that also lists a failure failed.
+        var aborted = await Run("trx", "aborted", Reports(AllPass, "Aborted"));
+        Assert.Equal((CheckOutcome.Incomplete, 0), (aborted.Outcome, aborted.ExitCode));
+        Assert.Contains("it says the run was aborted", aborted.Note);
+        Assert.Equal((StepOutcome.Inconclusive, null), (aborted.Steps![0].Outcome, aborted.Steps[0].Executed));
+        Assert.Equal(CheckOutcome.Failed, (await Run("trx", "aborted-failing", Reports(CFails, "Aborted"))).Outcome);
+
+        // Every test passed by the report, and the command ended badly: failed, with the exit code as it was and the two said not to agree.
+        var ended = await Run("junit", "exit-3", ("exit.txt", "3\n"));
+        Assert.Equal((CheckOutcome.Failed, 3), (ended.Outcome, ended.ExitCode));
+        Assert.Contains("failed (exit code 3)", ended.Note);
+        Assert.Contains("the two don't agree", ended.Note);
+        Assert.Equal((StepOutcome.Failed, 3, 3, 0), (ended.Steps![0].Outcome, ended.Steps[0].ExitCode, ended.Steps[0].Passed, ended.Steps[0].Failed));
+        Assert.Contains("ended with exit code 3", ended.Steps[0].Conflict);
+    }
+
+    [Theory]
+    //          tests  ran    exit executed failed problem  min  comes to                  exit and report disagree
+    [InlineData(true, true, 0, 3, 0, null, 1, StepOutcome.Passed, false)]
+    [InlineData(true, true, 0, 3, 1, null, 1, StepOutcome.Failed, true)]            // a wrapper hid the ending
+    [InlineData(true, true, 1, 3, 1, null, 1, StepOutcome.Failed, false)]
+    [InlineData(true, true, 3, 3, 0, null, 1, StepOutcome.Failed, true)]            // ended badly, report all passed
+    [InlineData(true, true, 0, null, null, "it says the run was aborted.", 1, StepOutcome.Inconclusive, false)]
+    [InlineData(true, true, 0, null, 1, "it says the run was aborted.", 1, StepOutcome.Failed, true)]   // a failure that is known stays known
+    [InlineData(true, true, 0, null, null, null, 1, StepOutcome.Inconclusive, false)]
+    [InlineData(false, true, 0, null, null, null, 1, StepOutcome.Passed, false)]    // a plain command has no tests to show
+    [InlineData(false, true, 0, 3, 1, null, 1, StepOutcome.Failed, true)]
+    [InlineData(true, true, 0, 2, 0, null, 5, StepOutcome.Inconclusive, false)]
+    [InlineData(true, true, 0, 5, 0, null, 5, StepOutcome.Passed, false)]
+    [InlineData(true, false, null, null, null, null, 1, StepOutcome.Inconclusive, false)]
+    public void What_a_step_came_to_is_worked_out_one_way_from_its_ending_and_its_report(bool tests, bool ran, int? exit, int? executed, int? failed, string? problem, int min, string outcome, bool conflict)
+    {
+        var step = new CheckStep { Executable = "runner", Tests = tests, MinTests = min, Report = TestReports.JUnit, ReportPath = "r.xml" };
+        var did = new StepEvidence { Ran = ran, ExitCode = exit, Executed = executed, Passed = executed - (failed ?? 0), Failed = failed, Counted = executed != null ? Counting.Report : null, Problem = problem };
+
+        var verdict = CheckPolicy.Step(step, did);
+
+        Assert.Equal((outcome, conflict), (verdict.Outcome, verdict.Conflict != null));
+        Assert.Equal(exit, did.ExitCode);   // never rewritten
+        Assert.Equal(verdict.Outcome, CheckPolicy.Step(step, did).Outcome);
+    }
+
+    // ---------------------------------------------------------------- reading a JUnit report
+
+    private static string Write(TempFolder folder, string name, string text)
+    {
+        var path = Path.Combine(folder.Path, name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
+        return path;
+    }
+
+    /// <summary>What Node's runner writes for a suite of two and a test of its own beside it (the plan's Appendix B).</summary>
+    private const string Mixed = "<testsuites><testsuite name=\"math\" tests=\"2\"><testcase name=\"one\" classname=\"test\"/><testcase name=\"two\" classname=\"test\"/></testsuite><testcase name=\"overlap\" classname=\"test\"><failure message=\"overlap\"/></testcase></testsuites>\n";
+
+    [Fact]
+    public void Every_test_case_is_counted_once_wherever_it_stands_in_a_JUnit_report()
+    {
+        using var folder = new TempFolder();
+        // Flat: one suite at the top.
+        var flat = TestReports.ReadJUnit(Write(folder, "flat.xml", "<testsuite name=\"s\" tests=\"2\" failures=\"0\"><testcase name=\"a\"/><testcase name=\"b\"/></testsuite>"));
+        Assert.Equal((null, 2, 0), (flat.Problem, flat.Passed, flat.Failed));
+
+        // Mixed: a case directly under the top counts, and here it is the one that failed.
+        var mixed = TestReports.ReadJUnit(Write(folder, "mixed.xml", Mixed));
+        Assert.Equal((null, 3, 2, 1), (mixed.Problem, mixed.Executed, mixed.Passed, mixed.Failed));
+        Assert.Equal(["math > test.one", "math > test.two", "test.overlap"], mixed.Names!.Select(n => n.Name));
+        Assert.Equal(TestResult.Failed, mixed.Names![2].Result);
+        // The same file without it: what is gone shows by name.
+        var deleted = TestReports.ReadJUnit(Write(folder, "deleted.xml", Mixed[..Mixed.IndexOf("<testcase name=\"overlap\"", StringComparison.Ordinal)] + "</testsuites>"));
+        Assert.Equal((null, 2), (deleted.Problem, deleted.Executed));
+        Assert.Equal("test.overlap", Assert.Single(TestNames.Gone(TestCount.Parse(mixed.NamesText), TestCount.Parse(deleted.NamesText))).Name);
+
+        // Nested: suites inside suites, a total given for the suite's own cases or for all below it; the same name in two suites is two tests.
+        var nested = TestReports.ReadJUnit(Write(folder, "nested.xml", """
+            <testsuites tests="5" failures="1">
+              <testsuite name="outer" tests="5" failures="1">
+                <testcase name="top" classname="test"/>
+                <testsuite name="left" tests="2"><testcase name="same" classname="test"/><testcase name="only" classname="test"><failure/></testcase></testsuite>
+                <testsuite name="right" tests="2"><testcase name="same" classname="test"/><testsuite name="deep" tests="1"><testcase name="leaf" classname="test"/></testsuite></testsuite>
+              </testsuite>
+            </testsuites>
+            """));
+        Assert.Equal((null, 5, 4, 1), (nested.Problem, nested.Executed, nested.Passed, nested.Failed));
+        Assert.Equal(5, nested.Names!.Select(n => n.Case).Distinct().Count());
+        Assert.Contains("outer > right > deep > test.leaf", nested.Names!.Select(n => n.Name));
+    }
+
+    [Theory]
+    // A suite that says it has tests and lists none.
+    [InlineData("<testsuites><testsuite name=\"s\" tests=\"3\"></testsuite></testsuites>", "<testsuites><testsuite name=\"s\" tests=\"0\"></testsuite></testsuites>", "the suite \"s\" says 3 tests and lists none", 0)]
+    // The top says five, and the suites under it hold three: a part of the run isn't in the file.
+    [InlineData("<testsuites tests=\"5\"><testsuite name=\"s\" tests=\"3\"><testcase name=\"a\"/><testcase name=\"b\"/><testcase name=\"c\"/></testsuite></testsuites>",
+        "<testsuites tests=\"3\"><testsuite name=\"s\" tests=\"3\"><testcase name=\"a\"/><testcase name=\"b\"/><testcase name=\"c\"/></testsuite></testsuites>", "it says 5 tests and lists 3, so the run was cut short", 0)]
+    // A nested suite cut short, though the outer total was written to match.
+    [InlineData("<testsuite name=\"o\" tests=\"1\"><testsuite name=\"in\" tests=\"4\"><testcase name=\"a\"/></testsuite></testsuite>",
+        "<testsuite name=\"o\" tests=\"1\"><testsuite name=\"in\" tests=\"1\"><testcase name=\"a\"/></testsuite></testsuite>", "the suite \"in\" says 4 tests and lists 1", 0)]
+    // It says one failed and lists none that did: it contradicts itself, and the failure it counts stays known.
+    [InlineData("<testsuite name=\"s\" tests=\"2\" failures=\"1\"><testcase name=\"a\"/><testcase name=\"b\"/></testsuite>",
+        "<testsuite name=\"s\" tests=\"2\" failures=\"0\"><testcase name=\"a\"/><testcase name=\"b\"/></testsuite>", "the suite \"s\" says 1 failed and lists 0 that did", 1)]
+    // A failure of the suite itself, outside any test.
+    [InlineData("<testsuite name=\"s\" tests=\"1\"><testcase name=\"a\"/><error message=\"could not load\"/></testsuite>",
+        "<testsuite name=\"s\" tests=\"1\"><testcase name=\"a\"/><system-out>fine</system-out></testsuite>", "reports a failure of its own", 1)]
+    // Test cases somewhere a report doesn't hold them.
+    [InlineData("<testsuite name=\"s\" tests=\"1\"><testcase name=\"a\"/><properties><testcase name=\"hidden\"><failure/></testcase></properties></testsuite>",
+        "<testsuite name=\"s\" tests=\"1\"><testcase name=\"a\"/><properties><property name=\"x\" value=\"y\"/></properties></testsuite>", "test cases where a JUnit report doesn't hold them", 0)]
+    public void A_JUnit_report_whose_totals_and_cases_dont_agree_shows_no_pass(string wrong, string sound, string problem, int knownFailed)
+    {
+        using var folder = new TempFolder();
+        var bad = TestReports.ReadJUnit(Write(folder, "bad.xml", wrong));
+        Assert.Contains(problem, bad.Problem);
+        Assert.Equal((null, null, knownFailed > 0 ? knownFailed : (int?)null), (bad.Executed, bad.Names, bad.Failed));
+
+        var good = TestReports.ReadJUnit(Write(folder, "good.xml", sound));
+        Assert.Null(good.Problem);
+        Assert.Equal(0, good.Failed);
+    }
+
+    // ---------------------------------------------------------------- reading a TRX report
+
+    [Fact]
+    public void A_TRX_report_is_read_from_its_summary_its_totals_and_its_results_together()
+    {
+        using var folder = new TempFolder();
+        TestCount Read(string text) => TestReports.ReadTrx(Write(folder, Guid.NewGuid().ToString("N") + ".trx", text), folder.Path);
+
+        // Sound: two passed, one failed, the names as they are.
+        var sound = Read(Trx(CFails));
+        Assert.Equal((null, 3, 2, 1), (sound.Problem, sound.Executed, sound.Passed, sound.Failed));
+        Assert.Equal(["suite.A", "suite.B", "suite.C"], sound.Names!.Select(n => n.Name));
+        Assert.Null(Read(Trx(AllPass)).Problem);
+
+        // Aborted: no pass, though each result listed passed. With a failure listed, that failure is still known.
+        var aborted = Read(Trx(AllPass, "Aborted"));
+        Assert.Equal(("it says the run was aborted.", null, null), (aborted.Problem, aborted.Executed, aborted.Failed));
+        Assert.Equal(1, Read(Trx(CFails, "Aborted")).Failed);
+        // Neither is any other ending than a run that finished.
+        Assert.Contains("isn't a run that finished", Read(Trx(AllPass, "InProgress")).Problem);
+        // It says the run failed, and every test in it passed: something else failed, and that counts.
+        var elsewhere = Read(Trx(AllPass, "Failed"));
+        Assert.Equal(("it says the run failed, and lists no test that did.", 1), (elsewhere.Problem, elsewhere.Failed));
+        // Totals that aren't what is listed: fewer results than it says, or other numbers of passed and failed.
+        Assert.Contains("it says 7 tests and lists 3, so the run was cut short", Read(Trx(AllPass, total: 7)).Problem);
+        var miscounted = Read(Trx(AllPass).Replace("passed=\"3\" failed=\"0\"", "passed=\"2\" failed=\"1\""));
+        Assert.Contains("its totals say 2 passed and 1 failed, and it lists 3 passed and 0 failed", miscounted.Problem);
+        Assert.Equal(1, miscounted.Failed);
+        // No summary, or no totals in it: the run may not have finished.
+        Assert.Contains("it has no summary of the run", Read(Trx(AllPass).Replace("ResultSummary", "Other")).Problem);
+        Assert.Contains("it has no totals", Read(Trx(AllPass).Replace("Counters", "Other")).Problem);
+        // A result that isn't one of a finished test.
+        Assert.Contains("the run didn't finish", Read(Trx([("A", ""), ("B", "InProgress")]).Replace("passed=\"1\"", "passed=\"1\" inProgress=\"1\"")).Problem);
+        Assert.Contains("which LlamaTree doesn't know", Read(Trx([("A", ""), ("B", "Sideways")])).Problem);
+        // An error in the run itself, beside tests that all passed.
+        var crashed = Read(Trx(AllPass).Replace("<ResultSummary outcome=\"Completed\">", "<ResultSummary outcome=\"Completed\"><RunInfos><RunInfo outcome=\"Error\"><Text>Test host process crashed</Text></RunInfo></RunInfos>"));
+        Assert.Contains("an error in the run itself (Test host process crashed)", crashed.Problem);
+        Assert.Equal(1, crashed.Failed);
+
+        // A test run for several rows lists them inside its own result: counted as the file's own total counts them, once.
+        string Rows(int total) => "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results><UnitTestResult testId=\"t\" testName=\"Adds\" outcome=\"Passed\"><InnerResults>"
+            + "<UnitTestResult testId=\"t\" testName=\"Adds (1,2)\" outcome=\"Passed\"/><UnitTestResult testId=\"t\" testName=\"Adds (2,3)\" outcome=\"Passed\"/></InnerResults></UnitTestResult></Results>"
+            + $"<TestDefinitions><UnitTest id=\"t\" storage=\"{Path.Combine(folder.Path, "bin", "Debug", "net10.0", "calc.dll")}\"><TestMethod className=\"Calc.Sums, calc\" name=\"Adds\"/></UnitTest></TestDefinitions>"
+            + $"<ResultSummary outcome=\"Completed\"><Counters total=\"{total}\" passed=\"{total}\" failed=\"0\"/></ResultSummary></TestRun>";
+        Assert.Equal((null, 1), (Read(Rows(1)).Problem, Read(Rows(1)).Passed));
+        var rows = Read(Rows(2));
+        Assert.Equal((null, 2), (rows.Problem, rows.Passed));
+        // Each is known by its project (from the top of the copy), its framework, its class and its name.
+        Assert.Equal(new TestCase("Adds (1,2)", "Calc.Sums", "", "bin/Debug/net10.0/calc.dll", "net10.0"), rows.Names![0].Case);
+        Assert.Equal("bin/Debug/net10.0/calc.dll::Calc.Sums.Adds (1,2)", rows.Names[0].Name);
+    }
+
+    // ---------------------------------------------------------------- which test is which
+
+    [Fact]
+    public void A_test_listed_twice_is_two_results_of_one_test_and_a_test_named_like_a_second_is_its_own()
+    {
+        using var folder = new TempFolder();
+        var read = TestReports.ReadJUnit(Write(folder, "r.xml", "<testsuite name=\"s\" tests=\"3\"><testcase name=\"A\"/><testcase name=\"A\"/><testcase name=\"A #2\"/></testsuite>"));
+
+        // Three results, of two tests: A twice, and the one whose name really is "A #2" once.
+        Assert.Equal((3, 3), (read.Passed, read.Names!.Count));
+        var kept = TestCount.Parse(read.NamesText);
+        Assert.Equal(3, kept.Ran);
+        Assert.Equal([("s.A", 2), ("s.A #2", 1)], kept.Executed.Select(t => (t.Key.Display, t.Value)).Order());
+
+        // Held against it: the same passes, A once is one short, and "A #2" three times doesn't stand in for the second A.
+        TestNames Now(params string[] names) => TestCount.Parse(TestReports.ReadJUnit(Write(folder, "now.xml", $"<testsuite name=\"s\" tests=\"{names.Length}\">{string.Concat(names.Select(n => $"<testcase name=\"{n}\"/>"))}</testsuite>")).NamesText);
+        Assert.Empty(TestNames.Gone(kept, Now("A #2", "A", "A")));
+        Assert.Equal([("s.A", 2, 1, false)], TestNames.Gone(kept, Now("A", "A #2")));
+        Assert.Equal([("s.A", 2, 0, false)], TestNames.Gone(kept, Now("A #2", "A #2", "A #2")));
+        Assert.Equal(2, TestNames.Added(kept, Now("A #2", "A #2", "A #2")));
+    }
+
+    [Fact]
+    public void A_test_is_known_by_all_of_its_name_and_a_list_kept_by_an_earlier_LlamaTree_can_still_be_held_against()
+    {
+        // The same class and name in two suites, two projects or for two frameworks: each its own test.
+        var one = new TestCase("adds", "Calc", "unit", "a/bin/net10.0/a.dll", "net10.0");
+        Assert.Equal(5, new[] { one, one with { Suite = "slow" }, one with { Project = "b/bin/net10.0/b.dll" }, one with { Framework = "net11.0" }, one with { Class = "Other" } }.Distinct().Count());
+        // Kept and read back whole, whatever stands in a name.
+        var odd = new TestCase("with\ttab and \\ and\nline", "C", "outer" + TestCase.Within + "inner", "p.dll", "net10.0");
+        var text = new TestCount(Counting.Report, 2, 1, 1, [new TestSeen(odd, TestResult.Passed), new TestSeen(one, TestResult.Failed), new TestSeen(one, TestResult.Passed), new TestSeen(new TestCase("later"), TestResult.Skipped)]).NamesText!;
+        Assert.Equal(5, text.Split('\n').Length);   // the heading, and a line a result
+        var back = TestCount.Parse(text);
+        Assert.True(back.Structured);
+        Assert.Equal((1, 2, 1, 1), (back.Executed[odd], back.Executed[one], back.Failed[one], back.Skipped[new TestCase("later")]));
+
+        // A list as LlamaTree kept it before: a name in one piece a line, a second of the same name marked " #2".
+        var old = TestCount.Parse("+ suite.A\n+ suite.A #2\n- suite.C\n~ suite.S");
+        Assert.False(old.Structured);
+        Assert.Equal((3, 1, 1), (old.Ran, old.Failed.Count, old.Skipped.Count));
+        TestNames Now(params string[] names) => TestCount.Parse(new TestCount(Counting.Report, names.Length, 0, 0, [.. names.Select(n => new TestSeen(new TestCase(n, "suite", "suite"), TestResult.Passed))]).NamesText);
+        Assert.Empty(TestNames.Gone(old, Now("A", "A", "C")));
+        Assert.Equal([("suite.A", 2, 1, false)], TestNames.Gone(old, Now("A", "C", "D")));
+        Assert.Equal("suite.C", Assert.Single(TestNames.Gone(old, Now("A", "A"))).Name);
+    }
+
+    [Fact]
+    public void Which_test_it_is_doesnt_depend_on_the_folder_of_the_go()
+    {
+        using var first = new TempFolder();
+        using var second = new TempFolder();
+        TestCase Junit(TempFolder go) => TestReports.ReadJUnit(Write(go, "r.xml",
+            $"<testsuite name=\"{Path.Combine(go.Path, "tests", "a.test.js")}\" tests=\"1\"><testcase name=\"one\" classname=\"{go.Path.Replace('\\', '/')}/tests/a.test.js\"/></testsuite>"), go.Path).Names![0].Case;
+        Assert.Equal(Junit(first), Junit(second));
+        Assert.Equal("./tests/a.test.js", Junit(first).Class);
+        Assert.DoesNotContain(Path.GetFileName(first.Path), Junit(first).Line);
+
+        TestCase InTrx(TempFolder go) => TestReports.ReadTrx(Write(go, "r.trx", "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results><UnitTestResult testId=\"t\" testName=\"Calc.Adds\" outcome=\"Passed\"/></Results>"
+            + $"<TestDefinitions><UnitTest id=\"t\" storage=\"{Path.Combine(go.Path, "bin", "calc.dll")}\"/></TestDefinitions><ResultSummary outcome=\"Completed\"><Counters total=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary></TestRun>"), go.Path).Names![0].Case;
+        Assert.Equal(InTrx(first), InTrx(second));
+        Assert.Equal("bin/calc.dll", InTrx(first).Project);
+        // On macOS the same temporary folder is also known with /private before it.
+        Assert.Equal("bin/calc.dll", TestReports.Relative("/private/var/folders/x/go/bin/calc.dll", "/var/folders/x/go"));
+        Assert.Equal("bin/calc.dll", TestReports.Relative("/var/folders/x/go/bin/calc.dll", "/private/var/folders/x/go/"));
+    }
+
+    // ---------------------------------------------------------------- finding the report files
+
+    [Fact]
+    public void A_reports_place_is_matched_part_by_part_the_same_on_every_system()
+    {
+        using var folder = new TempFolder();
+        foreach (var p in new[] { "a/TestResults/one.xml", "a/other/stray.xml", "TestResults/top.xml", "a/b/TestResults/deep.xml", "a/TestResults/sub/under.xml", "a/TestResults/notes.txt", "lower/testresults/case.xml", "root.xml" })
+            Write(folder, p, "x");
+        string[] Found(string pattern) => [.. TestReports.Find(folder.Path, pattern).Keys.Select(k => TestReports.Relative(k, folder.Path)).Order(StringComparer.Ordinal)];
+
+        // Only files whose own folder is TestResults, at any depth (none included): not every .xml below.
+        Assert.Equal(["TestResults/top.xml", "a/TestResults/one.xml", "a/b/TestResults/deep.xml"], Found("**/TestResults/*.xml"));
+        Assert.Equal(["TestResults/top.xml"], Found("TestResults/*.xml"));
+        Assert.Equal(["a/TestResults/one.xml", "a/TestResults/sub/under.xml"], Found("a/TestResults/**/*.xml"));
+        Assert.Equal(["a/TestResults/one.xml"], Found("a/**/TestResults/o?e.xml"));
+        Assert.Equal(["root.xml"], Found("*.xml"));
+        Assert.Equal(8, Found("**").Length);
+        // Letter for letter, capitals too, whatever the system's own files make of them.
+        Assert.Equal(["lower/testresults/case.xml"], Found("lower/testresults/*.xml"));
+        Assert.Empty(Found("lower/TestResults/*.xml"));
+        Assert.Empty(Found("a/testresults/*.XML"));
+        Assert.Empty(Found("Nowhere/*.xml"));
+        Assert.Null(TestReports.Search(folder.Path, "Nowhere/*.xml").Problem);   // none there: that is known, not doubtful
+
+        Assert.True(TestReports.Matches("*.trx", "a.trx") && TestReports.Matches("a*b*c", "axxbxxc") && TestReports.Matches("?", "x") && TestReports.Matches("*", ""));
+        Assert.False(TestReports.Matches("*.trx", "a.trx.bak") || TestReports.Matches("a?c", "ac") || TestReports.Matches("A.xml", "a.xml"));
+    }
+
+    [Fact]
+    public void More_report_files_than_are_read_or_a_folder_that_cant_be_looked_into_isnt_the_same_as_no_report()
+    {
+        using var folder = new TempFolder();
+        foreach (var i in Enumerable.Range(0, 3)) Write(folder, $"out/r{i}.xml", "<testsuite name=\"s\" tests=\"1\"><testcase name=\"t" + i + "\"/></testsuite>");
+        var step = new CheckStep { Executable = "x", Tests = true, Report = TestReports.JUnit, ReportPath = "out/*.xml" };
+
+        // At the limit: all of them, and nothing said. One more: said, not cut to the first so many.
+        Assert.Equal((3, null), (TestReports.Search(folder.Path, "out/*.xml", maxFiles: 3) is var at ? (at.Files.Count, at.Problem) : default));
+        Assert.Equal("more than 2 files match", TestReports.Search(folder.Path, "out/*.xml", maxFiles: 2).Problem);
+        Assert.Equal((null, 3), (TestReports.Read(step, "", folder.Path, null) is var whole ? (whole.Problem, whole.Passed) : default));
+
+        // A folder that can't be read: what was found elsewhere isn't taken for everything.
+        IEnumerable<(string, bool)> Locked(string dir) => Path.GetFileName(dir) == "locked" ? throw new UnauthorizedAccessException()
+            : new DirectoryInfo(dir).EnumerateFileSystemInfos().Select(e => (e.Name, e is DirectoryInfo));
+        Directory.CreateDirectory(Path.Combine(folder.Path, "locked"));
+        var unread = TestReports.Search(folder.Path, "**/*.xml", list: Locked);
+        Assert.Equal((3, "locked couldn't be looked into"), (unread.Files.Count, unread.Problem));
+        Assert.Null(TestReports.Search(folder.Path, "out/*.xml", list: Locked).Problem);   // not on the way to what is asked for
+
+        // What couldn't be listed before the step ran leaves no way to tell which files the step wrote.
+        Assert.Contains("couldn't all be listed before the step ran (locked couldn't be looked into)", TestReports.Read(step, "", folder.Path, at.Files, unread.Problem).Problem);
+    }
+
+    [Fact]
+    public void The_most_report_files_one_step_is_read_from_is_a_limit_that_says_so()
+    {
+        using var folder = new TempFolder();
+        Directory.CreateDirectory(Path.Combine(folder.Path, "out"));
+        for (var i = 0; i < TestReports.MaxFiles; i++) File.WriteAllText(Path.Combine(folder.Path, "out", $"r{i}.xml"), "");
+        Assert.Equal((TestReports.MaxFiles, null), (TestReports.Search(folder.Path, "out/*.xml") is var at ? (at.Files.Count, at.Problem) : default));
+
+        File.WriteAllText(Path.Combine(folder.Path, "out", "one-more.xml"), "");
+        Assert.Equal($"more than {TestReports.MaxFiles:N0} files match", TestReports.Search(folder.Path, "out/*.xml").Problem);
+        var read = TestReports.Read(new CheckStep { Executable = "x", Tests = true, Report = TestReports.JUnit, ReportPath = "out/*.xml" }, "", folder.Path, null);
+        Assert.Contains($"The reports at out/*.xml couldn't all be found: more than {TestReports.MaxFiles:N0} files match", read.Problem);
+        Assert.DoesNotContain("wrote no report", read.Problem);
+    }
+
+    [Fact]
+    public void Only_the_reports_the_step_wrote_in_this_go_are_read()
+    {
+        using var folder = new TempFolder();
+        static string Suite(string test) => $"<testsuite name=\"s\" tests=\"1\"><testcase name=\"{test}\"/></testsuite>";
+        Write(folder, "out/old.xml", Suite("old"));
+        Write(folder, "out/again.xml", Suite("before"));
+        var step = new CheckStep { Executable = "x", Tests = true, Report = TestReports.JUnit, ReportPath = "out/*.xml" };
+        var before = TestReports.Search(folder.Path, step.ReportPath);
+
+        // Nothing written: what is there says nothing about this go.
+        Assert.Contains("was there before the step ran", TestReports.Read(step, "", folder.Path, before.Files).Problem);
+
+        // One written again (longer now) and one new: those two, and not the one left from before.
+        Write(folder, "out/again.xml", Suite("written-again"));
+        Write(folder, "out/new.xml", Suite("new"));
+        var read = TestReports.Read(step, "", folder.Path, before.Files);
+        Assert.Equal((null, 2), (read.Problem, read.Passed));
+        Assert.Equal(["s.written-again", "s.new"], read.Names!.Select(n => n.Name));
+    }
+
+    // ---------------------------------------------------------------- limits: names, the artifact, what was printed
+
+    private static string Many(int n, int from = 0) => $"<testsuite name=\"s\" tests=\"{n}\">" + string.Concat(Enumerable.Range(from, n).Select(i => $"<testcase name=\"t{i}\"/>")) + "</testsuite>";
+
+    [Fact]
+    public void More_tests_than_are_kept_by_name_are_known_by_number_and_say_why()
+    {
+        using var folder = new TempFolder();
+        var step = new CheckStep { Executable = "x", Tests = true, Report = TestReports.JUnit, ReportPath = "out/*.xml" };
+
+        // At the limit: each by name.
+        Write(folder, "out/a.xml", Many(TestReports.MaxNames));
+        var at = TestReports.Read(step, "", folder.Path, null);
+        Assert.Equal((null, null, TestReports.MaxNames, TestReports.MaxNames), (at.Problem, at.CountOnly, at.Passed, at.Names!.Count));
+
+        // One more, in the one file: the totals stand, the names don't, and the reason is given.
+        Write(folder, "out/a.xml", Many(TestReports.MaxNames + 1));
+        var over = TestReports.Read(step, "", folder.Path, null);
+        Assert.Equal((null, TestReports.MaxNames + 1, 0, null, Counting.Report), (over.Problem, over.Passed, over.Failed, over.Names, over.Counted));
+        Assert.Contains($"{TestReports.MaxNames + 1:N0} tests, more than the {TestReports.MaxNames:N0} that are kept by name", over.CountOnly);
+
+        // The same across two files.
+        Write(folder, "out/a.xml", Many(TestReports.MaxNames));
+        Write(folder, "out/b.xml", Many(1, from: TestReports.MaxNames));
+        var two = TestReports.Read(step, "", folder.Path, null);
+        Assert.Equal((null, TestReports.MaxNames + 1, null), (two.Problem, two.Passed, two.Names));
+
+        // As the run keeps it: by number, with why, and no list that could be taken for every test.
+        using var data = new TempFolder();
+        var kept = new StepEvidence { Counted = over.Counted, Executed = over.Executed };
+        new CheckRunner(new EngineeringStore(data.Path)).KeepNames("run1", kept, over);
+        Assert.Equal((Counting.Count, null, over.CountOnly, TestReports.MaxNames + 1), (kept.Counted, kept.NamesRef, kept.CountOnlyWhy, kept.Executed));
+    }
+
+    [Fact]
+    public void A_list_of_names_longer_than_is_kept_or_one_that_cant_be_kept_leaves_the_tests_known_by_number()
+    {
+        using var data = new TempFolder();
+        var store = new EngineeringStore(data.Path);
+        var runner = new CheckRunner(store);
+        // One test whose line brings the whole list to exactly as many characters as asked.
+        static TestCount Long(int characters) => new(Counting.Report, 1, 0, 0, [new TestSeen(new TestCase(new string('n', characters - TestCount.Header.Length - "\n+ ".Length)), TestResult.Passed)]);
+        StepEvidence Keep(CheckRunner with, TestCount count)
+        {
+            var kept = new StepEvidence { Counted = count.Counted, Executed = count.Executed, Passed = count.Passed };
+            with.KeepNames("run1", kept, count);
+            return kept;
+        }
+
+        // Exactly what an artifact holds: kept whole, and read back whole.
+        var fits = Long(EngineeringStore.MaxArtifact);
+        Assert.Equal(EngineeringStore.MaxArtifact, fits.NamesText!.Length);
+        var whole = Keep(runner, fits);
+        Assert.Equal((Counting.Report, null), (whole.Counted, whole.CountOnlyWhy));
+        Assert.Equal(fits.NamesText, store.ReadArtifact("run1", whole.NamesRef!));
+
+        // One character more: not kept cut short. Known by number, with the reason and the total as it was.
+        var cut = Keep(runner, Long(EngineeringStore.MaxArtifact + 1));
+        Assert.Equal((Counting.Count, null, 1), (cut.Counted, cut.NamesRef, cut.Executed));
+        Assert.Contains($"come to {EngineeringStore.MaxArtifact + 1:N0} characters, more than the {EngineeringStore.MaxArtifact:N0} that are kept", cut.CountOnlyWhy);
+
+        // The disk refuses (a file stands where the run's folder would be): the same, with what the disk said.
+        using var nowhere = new TempFolder();
+        File.WriteAllText(Path.Combine(nowhere.Path, EngineeringStore.FolderName), "in the way");
+        var refused = Keep(new CheckRunner(new EngineeringStore(nowhere.Path)), Long(100));
+        Assert.Equal((Counting.Count, null, 1), (refused.Counted, refused.NamesRef, refused.Executed));
+        Assert.Contains("couldn't be kept", refused.CountOnlyWhy);
+
+        // Judged: tests known by number on one side are never held by name, and the result says so.
+        var profile = new CheckProfile { Id = "checks", Name = "Checks", Steps = [new CheckStep { Executable = "runner", Tests = true, Report = TestReports.JUnit, ReportPath = "r.xml" }] };
+        (cut.Ran, cut.ExitCode, cut.InCopy) = (true, 0, true);
+        var e = new EngineeringEvidence { Outcome = CheckOutcome.Passed, Steps = [cut] };
+        (whole.Ran, whole.ExitCode) = (true, 0);
+        CheckPolicy.Assess(profile, e, [new Expected(Verifier.Start, null, [whole])], [true], reference => TestCount.Parse(store.ReadArtifact("run1", reference)));
+        Assert.Equal((CheckOutcome.Passed, true), (e.Outcome, e.CountOnly));
+        Assert.Contains(e.Reasons!, r => r.Contains("Only how many is known, not which") && r.Contains($"more than the {EngineeringStore.MaxArtifact:N0} that are kept"));
+    }
+
+    [Fact]
+    public void A_line_shortened_and_lines_dropped_are_each_marked_and_told_apart()
+    {
+        // A line as long as is kept: whole.
+        var whole = new CheckRunner.Kept();
+        whole.Add(new string('x', CheckRunner.KeepLine));
+        Assert.Equal((false, false, CheckRunner.KeepLine + 1), (whole.Clipped, whole.Dropped, whole.ToString().Length));
+
+        // One character longer: shortened, said where, and not counted as lines dropped. What comes after it doesn't push it out.
+        var clipped = new CheckRunner.Kept();
+        clipped.Add("first");
+        clipped.Add(new string('x', CheckRunner.KeepLine + 1));
+        clipped.Add("last");
+        Assert.Equal((true, false), (clipped.Clipped, clipped.Dropped));
+        Assert.Contains("[… 1 characters of this line left out …]", clipped.ToString());
+        Assert.StartsWith("first\n", clipped.ToString());
+        Assert.EndsWith("left out …]\nlast\n", clipped.ToString());
+
+        // Many lines: the middle is dropped, and no line was shortened.
+        var dropped = new CheckRunner.Kept();
+        for (var i = 0; i < 100; i++) dropped.Add(i + new string('y', 10_000));
+        Assert.Equal((false, true), (dropped.Clipped, dropped.Dropped));
+        Assert.Contains("characters left out here", dropped.ToString());
+        Assert.Contains("99yyy", dropped.ToString());
+    }
+
+    [Fact]
+    public void A_whole_report_still_names_the_tests_when_what_was_printed_was_cut_and_names_read_from_what_was_printed_dont()
+    {
+        using var folder = new TempFolder();
+        Write(folder, "out/r.xml", Mixed);
+        const string printed = "ran suite.A\nran suite.B\nPassed: 2 tests\n";
+
+        // From a report: read whole, whatever became of the output.
+        var report = TestReports.Read(new CheckStep { Executable = "x", Tests = true, Report = TestReports.JUnit, ReportPath = "out/r.xml" }, printed, folder.Path, null, cut: true);
+        Assert.Equal((null, 3, 3), (report.Problem, report.Executed, report.Names!.Count));
+
+        // From what was printed: whole output gives them, output with a part left out can't give all of them.
+        var names = new CheckStep { Executable = "x", Tests = true, NamePattern = @"^ran (\S+)" };
+        Assert.Equal((null, 2), (TestReports.Read(names, printed, folder.Path, null) is var all ? (all.Problem, all.Executed) : default));
+        Assert.Contains("printed more than is kept", TestReports.Read(names, printed, folder.Path, null, cut: true).Problem);
+        var number = new CheckStep { Executable = "x", Tests = true, CountPattern = @"Passed: (\d+) tests" };
+        Assert.Equal(2, TestReports.Read(number, printed, folder.Path, null).Executed);
+        var partial = TestReports.Read(number, printed, folder.Path, null, cut: true);
+        Assert.Contains("printed more than is kept", partial.Problem);
+        Assert.Null(partial.Executed);
+
+        // Telling one failure from another rests on what was printed: with a line shortened or lines dropped it isn't called the old one,
+        // though a test the report shows newly failing is still new.
+        var same = new Dictionary<TestCase, int> { [new TestCase("A")] = 1 };
+        FailedStep Step(bool cut, Dictionary<TestCase, int> failed) => new(0, 1, "Failed!\n", cut, 3, same, failed, failed.Count);
+        Assert.Equal(CheckOutcome.ExistingFailure, FailureComparison.Classify(Step(false, same), Step(false, same), false, null, "the start").Outcome);
+        Assert.Equal(CheckOutcome.UnclassifiedFailure, FailureComparison.Classify(Step(true, same), Step(false, same), false, null, "the start").Outcome);
+        Assert.Equal(CheckOutcome.Failed, FailureComparison.Classify(Step(true, new() { [new TestCase("A")] = 2 }), Step(false, same), false, null, "the start").Outcome);
+    }
+
+    // ---------------------------------------------------------------- held against what ran before
+
+    private static readonly CheckProfile One = new() { Id = "checks", Name = "Checks", Steps = [new CheckStep { Executable = "runner", Tests = true, Report = TestReports.JUnit, ReportPath = "r.xml" }] };
+
+    /// <summary>A step as a go left it, its tests kept under a reference that is the list itself: "+A +B -C ~S" (passed, failed, skipped).</summary>
+    private static StepEvidence Did(string tests, int exit = 0)
+    {
+        var all = tests.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        int Of(char sign) => all.Count(t => t[0] == sign);
+        return new StepEvidence { Tests = true, Ran = true, ExitCode = exit, Executed = Of('+') + Of('-'), Passed = Of('+'), Failed = Of('-'), Skipped = Of('~'), Counted = Counting.Report, NamesRef = tests, InCopy = true };
+    }
+
+    private static TestNames? Listed(string reference) =>
+        TestCount.Parse(string.Join("\n", reference.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(t => $"{t[0]} {new TestCase(t[1..], "suite").Line}").Prepend(TestCount.Header)));
+
+    private static EngineeringEvidence Judge(string now, params (string Where, string Tests, int Exit)[] against) =>
+        CheckPolicy.Assess(One, new EngineeringEvidence { Outcome = CheckOutcome.Passed, Steps = [Did(now)] }, [.. against.Select(a => new Expected(a.Where, null, [Did(a.Tests, a.Exit)]))], [true], Listed);
+
+    [Fact]
+    public void A_test_that_failed_before_must_still_run_deleting_skipping_or_swapping_it_isnt_mending_it()
+    {
+        (string, string, int) start = (Verifier.Start, "+A +B -C", 1);
+
+        // Mended: all three run and pass.
+        var mended = Judge("+A +B +C", start);
+        Assert.Equal((CheckOutcome.Passed, null), (mended.Outcome, mended.CountOnly));
+        Assert.Contains(mended.Reasons!, r => r.Contains("every test that ran on the commit the run started from (3) ran here, by name"));
+
+        var deleted = Judge("+A +B", start);
+        Assert.Equal((CheckOutcome.FewerTests, "suite.C"), (deleted.Outcome, Assert.Single(deleted.Missing!)));
+        var skipped = Judge("+A +B ~C", start);
+        Assert.Equal(CheckOutcome.FewerTests, skipped.Outcome);
+        Assert.Contains("suite.C (now skipped)", skipped.Note);
+        var replaced = Judge("+A +B +D", start);
+        Assert.Equal((CheckOutcome.FewerTests, "suite.C"), (replaced.Outcome, Assert.Single(replaced.Missing!)));
+        Assert.Contains("1 test ran that didn't run there", replaced.Note);
+
+        // A test that ran twice there and once here is one short, though its name is still listed.
+        var once = Judge("+A +B +C", (Verifier.Start, "+A +A +B +C", 0));
+        Assert.Equal(CheckOutcome.FewerTests, once.Outcome);
+        Assert.Contains("without a test that ran on the commit the run started from: suite.A (listed 2 times there and 1 here)", once.Note);
+        Assert.Equal(CheckOutcome.Passed, Judge("+A +A +B +C", (Verifier.Start, "+A +A +B +C", 0)).Outcome);
+
+        // A go marked as ended well whose own step lists a failure is a failure, whatever its exit code.
+        var listed = Judge("+A +B -C", start);
+        Assert.Equal(CheckOutcome.Failed, listed.Outcome);
+        Assert.Contains("ended with exit code 0, and its report lists a test that failed", listed.Note);
+    }
+
+    [Fact]
+    public void A_test_added_on_the_branch_that_moved_must_run_in_what_would_land()
+    {
+        (string, string, int) branch = ("your branch as it was", "+A +B +C +E", 0), result = ("the run's result", "+A +B +C +D", 0);
+
+        // Both sides' tests are there: E from the branch, D from the result.
+        Assert.Equal(CheckOutcome.Passed, Judge("+A +B +C +D +E", branch, result).Outcome);
+        // E is gone, with as many tests as the result alone had and one more besides.
+        var lost = Judge("+A +B +C +D +F", branch, result);
+        Assert.Equal((CheckOutcome.FewerTests, "suite.E"), (lost.Outcome, Assert.Single(lost.Missing!)));
+        Assert.Contains("that ran on your branch as it was: suite.E", lost.Note);
+        // The result's own test is gone: said of the result.
+        Assert.Contains("that ran on the run's result: suite.D", Judge("+A +B +C +E", branch, result).Note);
+    }
+
+    [Fact]
+    public void Only_a_count_of_none_that_can_be_relied_on_shows_there_were_no_tests_before()
+    {
+        static Expected Start(StepEvidence was) => new(Verifier.Start, null, [was]);
+        EngineeringEvidence Against(StepEvidence was) => CheckPolicy.Assess(One, new EngineeringEvidence { Outcome = CheckOutcome.Passed, Steps = [Did("+A +B")] }, [Start(was)], [true], Listed);
+
+        // A report with no test in it, from a step that ended well: there were none.
+        var none = Against(new StepEvidence { Tests = true, Ran = true, ExitCode = 0, Executed = 0, Passed = 0, Failed = 0, Counted = Counting.Report });
+        Assert.Equal(CheckOutcome.Passed, none.Outcome);
+        Assert.Contains(none.Reasons!, r => r.Contains("its report lists no test, so there was none there to go missing"));
+
+        // Ended well and nothing could be read of its tests: not known, so not "none".
+        var unread = Against(new StepEvidence { Tests = true, Ran = true, ExitCode = 0 });
+        Assert.Equal(CheckOutcome.Incomplete, unread.Outcome);
+        Assert.Contains("nothing says which tests it ran, or that it ran none", unread.Note);
+        // The same with a report that can't be relied on, or a count of none from a step that ended badly.
+        Assert.Equal(CheckOutcome.Incomplete, Against(new StepEvidence { Tests = true, Ran = true, ExitCode = 0, Problem = "The step wrote no report at r.xml." }).Outcome);
+        var failedThere = Against(new StepEvidence { Tests = true, Ran = true, ExitCode = 1, Executed = 0, Passed = 0, Failed = 0, Counted = Counting.Report });
+        Assert.DoesNotContain(failedThere.Reasons ?? [], r => r.Contains("none there to go missing"));
+        Assert.Equal(true, failedThere.CountOnly);
+    }
+}

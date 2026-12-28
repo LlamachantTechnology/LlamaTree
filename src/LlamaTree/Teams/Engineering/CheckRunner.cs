@@ -23,6 +23,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// <summary>The most kept of one step's output: its start and its end, where a failure's summary is.</summary>
     public const int KeepHead = 100_000, KeepTail = 400_000;
 
+    /// <summary>The most kept of one line of it. A longer one is shortened to this, so that it can't push out everything kept before it.</summary>
+    public const int KeepLine = 100_000;
+
     private readonly TimeProvider time = time ?? TimeProvider.System;
 
     /// <summary>
@@ -83,7 +86,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     internal EngineeringStore Store => store;
 
     /// <summary>The tests kept under a step's <see cref="StepEvidence.NamesRef"/> for <paramref name="run"/>; null when they're no longer there.</summary>
-    public Func<string, (HashSet<string> Executed, HashSet<string> Skipped)?> NamesOf(EngineeringRun run) =>
+    public Func<string, TestNames?> NamesOf(EngineeringRun run) =>
         reference => store.ReadArtifact(run.RunId, reference) is { } text ? TestCount.Parse(text) : null;
 
     /// <summary>
@@ -115,25 +118,22 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             log.Append($"\n==== The same checks on {there}, every step of them ====\n");
             var was = await OnceAsync(repo, profile, baseline, log, everyStep: true, ct);
             var (now, step) = (once.Did[once.Step], once.Step < was.Did.Count ? was.Did[once.Step] : null);
-            static FailedStep Of(int i, Did d) => new(i, d.Evidence.ExitCode, d.Said, d.Evidence.Truncated, d.Count.Executed, d.Count.Names?.Where(n => n.Result != TestResult.Skipped).Select(n => n.Name).ToHashSet(StringComparer.Ordinal),
-                d.Count.Names?.Where(n => n.Result == TestResult.Failed).Select(n => n.Name).ToHashSet(StringComparer.Ordinal), d.Count.Failed);
-            var ended = step is { Evidence: { Ran: true, ExitCode: 0 } };
-            var (outcome, note, told) = FailureComparison.Classify(Of(once.Step, now), step is { Evidence.Ran: true } && !ended ? Of(once.Step, step) : null, ended,
-                step is { Evidence.Ran: true } ? null : was.Steps.Count == 0 ? was.Note : "it isn't installed, or ran out of time", there);
+            static Dictionary<TestCase, int>? Times(Did d, Func<TestSeen, bool> which) => d.Count.Names?.Where(which).GroupBy(n => n.Case).ToDictionary(g => g.Key, g => g.Count());
+            // What it printed is cut short when lines were dropped from it or one was shortened: either keeps two failures from being called the same.
+            static FailedStep Of(int i, Did d) => new(i, d.Evidence.ExitCode, d.Said, d.Evidence.Truncated || d.Evidence.Clipped, d.Count.Executed, Times(d, n => n.Result != TestResult.Skipped),
+                Times(d, n => n.Result == TestResult.Failed), d.Count.Failed);
+            // The step there is judged as every step is: ending with 0 isn't passing when its report lists a failure,
+            // or when it showed nothing of the tests it is there to run.
+            var came = step is { Evidence.Ran: true } ? step.Evidence.Outcome : null;
+            var (outcome, note, told) = FailureComparison.Classify(Of(once.Step, now), came == StepOutcome.Failed ? Of(once.Step, step!) : null, came == StepOutcome.Passed,
+                came == StepOutcome.Inconclusive ? "it ended there without showing what its tests came to" : was.Steps.Count == 0 ? was.Note : "it isn't installed, or ran out of time", there);
             (evidence.Outcome, evidence.Note) = (outcome, once.Note + note);
             if (told != null) log.Append(told);
         }
 
         // Which tests ran, by name, kept beside the output: a later go is held against them.
         evidence.Steps = once.Steps;
-        foreach (var d in once.Did)
-            if (d.Count.NamesText is { } names)
-                try
-                {
-                    if (names.Length < EngineeringStore.MaxArtifact) d.Evidence.NamesRef = store.WriteArtifact(run.RunId, names);
-                    else (d.Evidence.Counted, d.Evidence.Problem) = (Counting.Count, null);   // too many to keep by name: known by number
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { d.Evidence.Counted = Counting.Count; }
+        foreach (var d in once.Did) KeepNames(run.RunId, d.Evidence, d.Count);
 
         evidence.DurationMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         try
@@ -147,6 +147,30 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             evidence.Note = "The checks' output couldn't be kept: " + ex.Message;
         }
         return evidence;
+    }
+
+    /// <summary>
+    /// Keeps the tests <paramref name="count"/> lists by name beside the run, and notes where on <paramref name="kept"/>.
+    /// When they can't be kept by name (more than are kept, a list longer than an artifact holds, or the disk
+    /// refusing), the totals stand, the step's tests are marked as known by number only, and why is noted: what is
+    /// left is never taken for each test by name.
+    /// </summary>
+    internal void KeepNames(string runId, StepEvidence kept, TestCount count)
+    {
+        void ByNumber(string why) => (kept.Counted, kept.NamesRef, kept.CountOnlyWhy) = (Counting.Count, null, why);
+        if (count.Names == null)
+        {
+            if (count.CountOnly != null) ByNumber(count.CountOnly);
+            return;
+        }
+        var names = count.NamesText!;
+        if (names.Length > EngineeringStore.MaxArtifact)
+        {
+            ByNumber($"The names of its {count.Names.Count:N0} tests come to {names.Length:N0} characters, more than the {EngineeringStore.MaxArtifact:N0} that are kept: they are known by number only.");
+            return;
+        }
+        try { kept.NamesRef = store.WriteArtifact(runId, names); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ByNumber($"The names of its tests couldn't be kept ({ex.Message.TrimEnd('.')}): they are known by number only."); }
     }
 
     /// <summary>One step as it went: what is kept of it, what it printed (the folder of its own go left out), and the tests it showed.</summary>
@@ -200,24 +224,29 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                 var line = $"{step.Executable} {string.Join(' ', step.Arguments)}";
                 var kept = new StepEvidence { Step = i, Command = EngineeringBoard.Line(step), Tests = step.Tests };
                 log.Append($"\n$ {line}\n");
-                var before = step.Report != null && TestReports.PathProblem(step.ReportPath) == null ? TestReports.Find(folder, step.ReportPath!) : null;
+                var before = step.Report != null && TestReports.PathProblem(step.ReportPath) == null ? TestReports.Search(folder, step.ReportPath!) : null;
                 var from = Stopwatch.GetTimestamp();
                 var ran = await StepAsync(step, folder, ct);
                 kept.DurationMs = (long)Stopwatch.GetElapsedTime(from).TotalMilliseconds;
                 log.Append(ran.Output);
                 var said = ran.Output.Replace(folder, ".", OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+                (kept.Truncated, kept.Clipped) = (ran.Truncated, ran.Clipped);
                 if (ran.Missing || ran.TimedOut)
                 {
                     if (ran.TimedOut) log.Append($"\n[stopped after {step.TimeoutSeconds} s without finishing]\n");
+                    kept.Outcome = StepOutcome.Inconclusive;
                     did.Add(new Did(kept, said, new TestCount(null, null, null, null, null)));
                     first ??= Incomplete(ran.Missing ? $"\"{step.Executable}\" isn't installed here, or isn't on the path." : $"\"{step.Executable}\" was stopped after {step.TimeoutSeconds} s without finishing.", tree, step: i);
                     if (everyStep) continue;
                     return first;
                 }
                 log.Append($"\n[exit code {ran.ExitCode}]\n");
-                (kept.Ran, kept.ExitCode, kept.Truncated) = (true, ran.ExitCode, ran.Truncated);
+                (kept.Ran, kept.ExitCode) = (true, ran.ExitCode);
 
-                var count = TestReports.Read(step, ran.Output, folder, before);
+                // A report file is read whole whatever became of what was printed. Names or a number read from what
+                // was printed, and what the runner says it tested, are only as whole as what was kept of it.
+                var cut = ran.Truncated || ran.Clipped;
+                var count = TestReports.Read(step, ran.Output, folder, before?.Files, before?.Problem, cut);
                 (kept.Executed, kept.Passed, kept.Failed, kept.Skipped, kept.Counted, kept.Problem) = (count.Executed, count.Passed, count.Failed, count.Skipped, count.Counted, count.Problem);
                 if (step.Tests && !step.Countable) kept.Problem = "LlamaTree has no way to read how many tests this command ran: it needs a report file or a pattern for what it prints.";
                 // What a runner says it tested: inside this copy, or somewhere else.
@@ -226,7 +255,8 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                     var top = Path.GetFullPath(folder) + Path.DirectorySeparatorChar;
                     var inside = (string p) => new[] { Path.GetFullPath(p), Path.GetFullPath(p).StartsWith("/private/", StringComparison.Ordinal) ? Path.GetFullPath(p)["/private".Length..] : "/private" + Path.GetFullPath(p) }
                         .Any(full => full.StartsWith(top, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
-                    (kept.Elsewhere, kept.InCopy) = (loaded.FirstOrDefault(p => !inside(p)), loaded.All(inside));
+                    // One named outside the copy is known whatever was left out; that all of them are inside it isn't.
+                    (kept.Elsewhere, kept.InCopy) = (loaded.FirstOrDefault(p => !inside(p)), loaded.All(inside) && !cut);
                 }
                 // Or what it printed names the folder the run was started in: a copy has no reason to know of it, so
                 // something the command used (a path it was set up with, a package installed from there) led it back.
@@ -236,21 +266,23 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                 did.Add(new Did(kept, said, count));
                 if (count.Executed is { } n) (tests, counted) = (tests + (count.Passed ?? n), true);
 
-                if (ran.ExitCode != 0)
+                // What the step came to, from how it ended and what it showed together (CheckPolicy.Step, as for every go).
+                var verdict = CheckPolicy.Step(step, kept);
+                (kept.Outcome, kept.Conflict) = (verdict.Outcome, verdict.Conflict);
+                if (verdict.Conflict != null) log.Append($"\n[{verdict.Conflict} It is taken as failed.]\n");
+                if (verdict.Outcome == StepOutcome.Failed)
                 {
-                    first ??= new Once(CheckOutcome.Failed, tree, ran.ExitCode, counted ? tests : null, $"\"{line}\" failed (exit code {ran.ExitCode}).", i, did);
+                    // The exit code kept is the command's own, also where the report is what makes it a failure.
+                    first ??= new Once(CheckOutcome.Failed, tree, ran.ExitCode, counted ? tests : null,
+                        $"\"{line}\" {verdict.Why}" + (ran.ExitCode != 0 && verdict.Conflict != null ? " What it showed of its tests lists none that failed: the two don't agree, and it stays a failure." : ""), i, did);
                     if (everyStep) continue;
                     return first with { Tests = counted ? tests : null };
                 }
                 // A step that is there to run tests proves nothing by ending well: it must say it ran some, itself.
-                if (step.Tests && (kept.Problem != null || count.Executed is null || count.Executed < Math.Max(1, step.MinTests)))
+                if (verdict.Outcome != StepOutcome.Passed)
                 {
                     log.Append("\n[this step is there to run tests, and wasn't seen to run enough of them]\n");
-                    first ??= Incomplete($"\"{line}\" ended well, and "
-                        + (kept.Problem != null ? char.ToLowerInvariant(kept.Problem[0]) + kept.Problem[1..]
-                            : count.Executed is null ? "nothing it printed says any test ran."
-                            : count.Executed == 0 ? "no test ran in it."
-                            : $"{count.Executed} test{(count.Executed == 1 ? "" : "s")} ran in it where at least {step.MinTests} must.") + " That isn't a pass.", tree, 0, i);
+                    first ??= Incomplete($"\"{line}\" {verdict.Why}", tree, 0, i);
                     if (everyStep) continue;
                     return first;
                 }
@@ -285,7 +317,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// <summary>What a failed step's output names as failing (see <see cref="FailureComparison.Failures"/>).</summary>
     internal static IReadOnlyList<string> Failures(string? output) => FailureComparison.Failures(output);
 
-    private sealed record Ran(int ExitCode, string Output, bool TimedOut = false, bool Missing = false, bool Truncated = false);
+    /// <param name="Truncated">Whether lines were dropped from the middle of what it printed.</param>
+    /// <param name="Clipped">Whether a line it printed was shortened.</param>
+    private sealed record Ran(int ExitCode, string Output, bool TimedOut = false, bool Missing = false, bool Truncated = false, bool Clipped = false);
 
     /// <summary>One step in <paramref name="folder"/>: the program started directly with its arguments, both of its outputs read together, stopped with everything it started when its time is up.</summary>
     private static async Task<Ran> StepAsync(CheckStep step, string folder, CancellationToken ct)
@@ -321,27 +355,34 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         try
         {
             await process.WaitForExitAsync(limit.Token);
-            return new Ran(process.ExitCode, output.ToString(), Truncated: output.Dropped);
+            return new Ran(process.ExitCode, output.ToString(), Truncated: output.Dropped, Clipped: output.Clipped);
         }
         catch (OperationCanceledException)
         {
             try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } catch (Win32Exception) { }
             try { await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); } catch (TimeoutException) { }
             ct.ThrowIfCancellationRequested();   // the run was stopped: that isn't a result
-            return new Ran(-1, output.ToString(), TimedOut: true);
+            return new Ran(-1, output.ToString(), TimedOut: true, Truncated: output.Dropped, Clipped: output.Clipped);
         }
     }
 
-    /// <summary>A step's output as it comes, kept within <see cref="KeepHead"/> and <see cref="KeepTail"/>: the middle of something very long is dropped, and says so.</summary>
-    private sealed class Kept
+    /// <summary>
+    /// A step's output as it comes, kept within <see cref="KeepHead"/> and <see cref="KeepTail"/>: the middle of
+    /// something very long is dropped, and one line longer than <see cref="KeepLine"/> is shortened. Each says so where it
+    /// happened, and each is told apart (<see cref="Dropped"/>, <see cref="Clipped"/>).
+    /// </summary>
+    internal sealed class Kept
     {
         private readonly StringBuilder head = new();
         private readonly Queue<string> tail = new();
         private int tailSize;
-        private long dropped;
+        private long dropped, clipped;
 
-        /// <summary>Whether anything was left out for length.</summary>
+        /// <summary>Whether whole lines were left out of the middle for length.</summary>
         public bool Dropped { get { lock (head) return dropped > 0; } }
+
+        /// <summary>Whether a line was shortened for length.</summary>
+        public bool Clipped { get { lock (head) return clipped > 0; } }
 
         public void Add(string? line)
         {
@@ -353,7 +394,12 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                     head.Append(line).Append('\n');
                     return;
                 }
-                if (line.Length > KeepTail) line = line[..KeepTail];
+                if (line.Length > KeepLine)
+                {
+                    var over = line.Length - KeepLine;
+                    clipped += over;
+                    line = line[..KeepLine] + $"[… {over:N0} characters of this line left out …]";
+                }
                 tail.Enqueue(line);
                 tailSize += line.Length + 1;
                 while (tailSize > KeepTail && tail.Count > 1)

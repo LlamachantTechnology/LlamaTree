@@ -57,10 +57,12 @@ internal sealed class Verifier(CheckRunner checks)
         for (var i = 0; i < profile.Steps.Count; i++)
         {
             var did = with.Steps != null && i < with.Steps.Count ? with.Steps[i] : null;
+            // Whether it failed is said as for every step: by its exit code and its report together.
+            var failed = did is { Ran: true } && CheckPolicy.Step(profile.Steps[i], did).Outcome == StepOutcome.Failed;
             // Stopped with no test run: the command read the copy, and its tests themselves were never reached.
-            if (profile.Steps[i].Tests && did is { Ran: true } && did.ExitCode != 0 && (did.Executed ?? 0) == 0) beforeTests = true;
+            if (profile.Steps[i].Tests && failed && (did!.Executed ?? did.Failed ?? 0) == 0) beforeTests = true;
             noticed.Add(did is not { Ran: true } ? null
-                : did.ExitCode != 0 || (profile.Steps[i].Tests && plain != null && i < plain.Count && plain[i].Executed is { } before && (did.Executed ?? 0) < before));
+                : failed || (profile.Steps[i].Tests && plain != null && i < plain.Count && plain[i].Executed is { } before && (did.Executed ?? 0) < before));
         }
         return (noticed, with.LogRef, beforeTests);
     }

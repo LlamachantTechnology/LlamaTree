@@ -295,6 +295,17 @@ internal sealed class StepEvidence
     public string? Problem { get; set; }
     /// <summary>Whether part of what it printed was dropped for length.</summary>
     public bool Truncated { get; set; }
+    /// <summary>Whether a line it printed was too long to keep whole and was shortened.</summary>
+    public bool Clipped { get; set; }
+    /// <summary>
+    /// What the step came to, from its exit code and what it showed of its tests together (a <see cref="StepOutcome"/>):
+    /// <see cref="ExitCode"/> stays what the command itself ended with. Null in a run kept before this was noted.
+    /// </summary>
+    public string? Outcome { get; set; }
+    /// <summary>Where its exit code and its report don't agree (ended with 0 and lists a failure, or ended badly and lists none), in words; else null.</summary>
+    public string? Conflict { get; set; }
+    /// <summary>Why its tests are known by number only though it showed each of them (too many to keep by name, or the names couldn't be kept); else null.</summary>
+    public string? CountOnlyWhy { get; set; }
     /// <summary>A file outside the copy that the runner said it tested, when it says: the step tested something else.</summary>
     public string? Elsewhere { get; set; }
     /// <summary>Whether the runner named what it tested, all of it inside the copy.</summary>

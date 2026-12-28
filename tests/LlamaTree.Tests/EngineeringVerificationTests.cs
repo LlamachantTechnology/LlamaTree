@@ -275,7 +275,7 @@ public class EngineeringVerificationTests
     {
         const string there = "the commit the run started from";
         const string old = "  Failed Old.Test [12 ms]\nPassed: 9 tests\n";
-        static FailedStep Step(string said, int code = 1, int? ran = 10, bool cut = false, string[]? names = null) => new(1, code, said, cut, ran, names?.ToHashSet());
+        static FailedStep Step(string said, int code = 1, int? ran = 10, bool cut = false, string[]? names = null) => new(1, code, said, cut, ran, names?.ToDictionary(n => new TestCase(n), _ => 1));
         string Outcome(FailedStep now, FailedStep? was, bool passedThere = false) => FailureComparison.Classify(now, was, passedThere, null, there).Outcome;
 
         // The same in every way that is looked at (a time that differs is noise): there before.
@@ -581,7 +581,7 @@ public class EngineeringVerificationTests
         ["ab"] = ["A", "B"], ["abc"] = ["A", "B", "C"], ["abd"] = ["A", "B", "D"], ["abcd"] = ["A", "B", "C", "D"], ["az"] = ["A", "Z"],
     };
 
-    private static (HashSet<string>, HashSet<string>)? Names(string reference) => Kept.TryGetValue(reference, out var names) ? (names.ToHashSet(), new HashSet<string>()) : null;
+    private static TestNames? Names(string reference) => Kept.TryGetValue(reference, out var names) ? TestCount.Parse(TestCount.Header + "\n" + string.Join("\n", names.Select(n => "+ " + n))) : null;
 
     private static EngineeringEvidence Judge((CheckProfile Profile, EngineeringEvidence E) go, Expected[] expected, bool? noticed = true, StepEvidence[]? common = null) =>
         CheckPolicy.Assess(go.Profile, go.E, expected, [true, noticed], Names, common);
@@ -605,10 +605,16 @@ public class EngineeringVerificationTests
         // The starting commit never got as far as its tests (its build failed): which tests there were isn't known.
         // The same step ended badly there and showed no test: it may have stopped before them, so nothing is known.
         Assert.Equal(CheckOutcome.Incomplete, Judge(Ended(), [Before(ran: null)]).Outcome);
-        // It ended well there and showed none: a project with no tests yet has none to go missing.
-        var noTests = Judge(Ended(), [new Expected(Verifier.Start, null, [new StepEvidence { Ran = true, ExitCode = 0 }, new StepEvidence { Tests = true, Ran = true, ExitCode = 0 }])]);
+        // It ended well there and its report lists no test: a project with no tests yet has none to go missing.
+        Expected Empty(int? ran, string? counted) => new(Verifier.Start, null, [new StepEvidence { Ran = true, ExitCode = 0 }, new StepEvidence { Tests = true, Ran = true, ExitCode = 0, Executed = ran, Passed = ran, Counted = counted }]);
+        var noTests = Judge(Ended(), [Empty(0, Counting.Report)]);
         Assert.Equal(CheckOutcome.Passed, noTests.Outcome);
-        Assert.Contains(noTests.Reasons!, r => r.Contains("ended well and showed no test"));
+        Assert.Contains(noTests.Reasons!, r => r.Contains("ended well and its report lists no test, so there was none there to go missing"));
+        // Rules of version 2, stricter than before (A2): ending well with nothing that says which tests ran isn't
+        // "there were none". Its tests may have run unread, so tests gone since couldn't be told.
+        var unread = Judge(Ended(), [Empty(null, null)]);
+        Assert.Equal(CheckOutcome.Incomplete, unread.Outcome);
+        Assert.Contains("ended well and nothing says which tests it ran, or that it ran none", unread.Note);
         var blind = Judge(Ended(), [Before(ran: null, didRun: false)]);
         Assert.Equal(CheckOutcome.Incomplete, blind.Outcome);
         Assert.Contains("didn't get as far as showing which tests it runs", blind.Note);
@@ -949,10 +955,11 @@ public class EngineeringVerificationTests
             </testsuite></testsuites>
             """));
         Assert.Equal((null, Counting.Report, 2, 2, 1, 4), (junit.Problem, junit.Counted, junit.Passed, junit.Failed, junit.Skipped, junit.Executed));
-        Assert.Equal(["calc.Sum.adds", "calc.Sum.adds #2", "calc.Sum.carries", "calc.Sum.overflows", "calc.later"], junit.Names!.Select(n => n.Name));
-        Assert.Equal("+ calc.Sum.adds\n+ calc.Sum.adds #2\n- calc.Sum.carries\n- calc.Sum.overflows\n~ calc.later", junit.NamesText);
-        var (ran, skipped) = TestCount.Parse(junit.NamesText);
-        Assert.Equal((4, "calc.later"), (ran.Count, skipped.Single()));
+        Assert.Equal(["calc.Sum.adds", "calc.Sum.adds", "calc.Sum.carries", "calc.Sum.overflows", "calc.later"], junit.Names!.Select(n => n.Name));
+        // Kept a line a result, the test in its parts (name, class, suite): the second "adds" is a second line, not another name.
+        Assert.Equal("#names 2\n+ adds\tcalc.Sum\tcalc\n+ adds\tcalc.Sum\tcalc\n- carries\tcalc.Sum\tcalc\n- overflows\tcalc.Sum\tcalc\n~ later\t\tcalc", junit.NamesText);
+        var kept = TestCount.Parse(junit.NamesText);
+        Assert.Equal((4, 3, 2, "calc.later"), (kept.Ran, kept.Executed.Count, kept.Failed.Count, kept.Skipped.Keys.Single().Display));
 
         // None ran, or all were skipped: a report, and no test that ran to a result.
         Assert.Equal((0, null), (TestReports.ReadJUnit(Write("none.xml", "<testsuite name=\"s\" tests=\"0\"></testsuite>")).Executed, TestReports.ReadJUnit(folder.File("none.xml")).Problem));
@@ -1012,7 +1019,7 @@ public class EngineeringVerificationTests
 
         var fresh = await f.Runner.RunAsync(f.Repo.Root, f.Run, Reported("writes"), f.Base);
         Assert.Equal((CheckOutcome.Passed, 2, Counting.Report), (fresh.Outcome, fresh.Tests, fresh.Steps![0].Counted));
-        Assert.Equal("+ suite.A\n+ suite.B", f.Store.ReadArtifact("run1", fresh.Steps[0].NamesRef!));
+        Assert.Equal("#names 2\n+ A\tsuite\tsuite\n+ B\tsuite\tsuite", f.Store.ReadArtifact("run1", fresh.Steps[0].NamesRef!));
 
         // No report written: not a pass.
         var none = await f.Runner.RunAsync(f.Repo.Root, f.Run, Reported("quiet"), f.Base);
@@ -1079,7 +1086,7 @@ public class EngineeringVerificationTests
     public void A_test_that_fails_now_and_passed_before_is_new_by_the_report_whatever_is_printed()
     {
         const string said = "Failed!  - Failed: 1\n";
-        static FailedStep Step(string[] failed, int ran = 3) => new(0, 1, said, false, ran, new HashSet<string> { "A", "B", "C" }, failed.ToHashSet(), failed.Length);
+        static FailedStep Step(string[] failed, int ran = 3) => new(0, 1, said, false, ran, new[] { "A", "B", "C" }.ToDictionary(n => new TestCase(n), _ => 1), failed.ToDictionary(n => new TestCase(n), _ => 1), failed.Length);
         // The same words, exit code and number of tests: only the report tells that another test is the one failing now.
         var moved = FailureComparison.Classify(Step(["B"]), Step(["A"]), false, null, "the start");
         Assert.Equal(CheckOutcome.Failed, moved.Outcome);

@@ -153,6 +153,60 @@ public class EngineeringCheckTests
     }
 
     [Fact]
+    public async Task A_step_that_ended_with_0_where_the_run_started_and_showed_no_test_isnt_taken_to_have_passed_there()
+    {
+        using var f = new Fixture();
+        var testing = Fixture.Script("rule");
+        testing.Tests = true;
+        var profile = Fixture.Profile(testing);
+        var (cmd, sh) = (f.Repo.Read("rule.cmd"), f.Repo.Read("rule.sh"));
+
+        // Where the run started the step passes, three tests seen: a candidate that fails it broke it.
+        var broke = await f.Runner.RunAsync(f.Repo.Root, f.Run, profile, f.Branch("over", "a.txt", "9\n"), f.Base);
+        Assert.Equal(CheckOutcome.Failed, broke.Outcome);
+        Assert.Contains("so the change broke it", broke.Note);
+
+        // Another start, where the same step ends with 0 and shows no test at all. That isn't passing: whether the
+        // candidate's failure was there before isn't known, and it isn't sent back as the work's doing.
+        f.Repo.Commit(("rule.cmd", "@echo off\r\necho nothing to see\r\n"), ("rule.sh", "echo nothing to see\n"));
+        var silent = f.Head();
+        f.Repo.Git("switch", "-q", "-c", "restored", "main");
+        f.Repo.Commit(("rule.cmd", cmd), ("rule.sh", sh), ("a.txt", "9\n"));
+        var candidate = f.Head();
+        f.Repo.Git("switch", "-q", "main");
+        var unknown = await f.Runner.RunAsync(f.Repo.Root, f.Run, profile, candidate, silent);
+        Assert.Equal((CheckOutcome.UnclassifiedFailure, 1), (unknown.Outcome, unknown.ExitCode));
+        Assert.Contains("it ended there without showing what its tests came to", unknown.Note);
+        Assert.Equal((StepOutcome.Failed, 1), (unknown.Steps![0].Outcome, unknown.Steps[0].ExitCode));
+    }
+
+    [Theory]
+    [InlineData(1000, false)]
+    [InlineData(CheckRunner.KeepLine + 100, true)]
+    public async Task A_number_read_from_what_was_printed_counts_only_when_all_of_it_was_kept(int length, bool shortened)
+    {
+        using var f = new Fixture();
+        // One line of that many characters, then what a runner prints for its tests.
+        var step = OperatingSystem.IsWindows()
+            ? new CheckStep { Executable = "powershell", Arguments = ["-NoProfile", "-NonInteractive", "-Command", $"'x' * {length}; 'Passed: 3 tests'"] }
+            : new CheckStep { Executable = "sh", Arguments = ["-c", $"head -c {length} /dev/zero | tr '\\0' x; echo; echo 'Passed: 3 tests'"] };
+        (step.Tests, step.CountPattern, step.TimeoutSeconds) = (true, @"Passed: (\d+) tests", 120);
+
+        var e = await f.Runner.RunAsync(f.Repo.Root, f.Run, Fixture.Profile(step), f.Base);
+
+        Assert.Equal((shortened, false, 0), (e.Steps![0].Clipped, e.Steps[0].Truncated, e.Steps[0].ExitCode));
+        if (shortened)
+        {
+            // The line was shortened and says so; the number after it is there, and isn't relied on, since other numbers may have been in what was left out.
+            Assert.Equal((CheckOutcome.Incomplete, null), (e.Outcome, e.Tests));
+            Assert.Contains("printed more than is kept", e.Note);
+            Assert.Contains("[… 100 characters of this line left out …]", f.Log(e));
+            Assert.Contains("Passed: 3 tests", f.Log(e));
+        }
+        else Assert.Equal((CheckOutcome.Passed, 3), (e.Outcome, e.Tests));
+    }
+
+    [Fact]
     public async Task What_is_offered_for_a_branch_that_moved_is_the_two_combined_and_only_if_that_passes()
     {
         using var f = new Fixture();
