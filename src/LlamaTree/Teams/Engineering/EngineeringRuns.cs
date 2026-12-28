@@ -209,6 +209,8 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// status, its record and a request for a review each wait for theirs: a read that never came back (a Git that
     /// hangs on a lock, or on a drive that went away) would hold them all. Past this the look is one that couldn't
     /// read the branch: what it started is told to stop, nothing is offered, and the next look has its turn.
+    /// The time a look waits for its turn behind another is part of it: a look whose time runs out before its turn
+    /// comes has read nothing, and is one that couldn't read the branch too. Taken as it is when the look is asked for.
     /// </summary>
     internal TimeSpan LookWithin { get; set; } = TimeSpan.FromSeconds(60);
 
@@ -236,10 +238,33 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         (string? Tip, string? Branch) where;
         string? trouble = null;
         var order = looks.GetOrAdd(runId, _ => new Looks());
+        // The time this look has in all, from here: waiting for its turn counts as much as reading the branch does.
+        var (within, began) = (LookWithin, time.GetTimestamp());
+        TimeSpan Left() => within - time.GetElapsedTime(began);
         // One look at a time, from before it reads the branch to after it has said what it found: the look that reads
         // the branch last is then the one that says so last, whichever was asked for first. The read is short, and is
         // off the run's own turn.
-        await order.Turn.WaitAsync();
+        var mine = false;
+        if (Left() is var wait && wait > TimeSpan.Zero)
+        {
+            using var patience = new CancellationTokenSource(wait, time);
+            try
+            {
+                await order.Turn.WaitAsync(patience.Token);
+                mine = true;
+            }
+            catch (OperationCanceledException) { /* its time ran out behind another look */ }
+        }
+        if (!mine)
+        {
+            // It never had its turn, so it read nothing: a look that couldn't read the branch, as one whose read
+            // hangs is. It is numbered now, after the look it waited behind, and says so in that look's place:
+            // nothing is offered until a look that reads the branch finds it where it was checked.
+            long late;
+            lock (order) late = ++order.Begun;
+            await SawAsync(runId, latest, own, order, late, (null, null), $"another look at your branch was still under way after {within.TotalSeconds:0} s", null);
+            return;
+        }
         try
         {
             long number;
@@ -252,12 +277,13 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
                 if (!Directory.Exists(folder)) throw new DirectoryNotFoundException($"The folder {folder} isn't there.");
                 using var limit = new CancellationTokenSource();
                 var reading = Where(folder, limit.Token);
-                try { where = await reading.WaitAsync(LookWithin); }
+                // What is left of its time after it waited for its turn; none left is a read that didn't answer.
+                try { where = await reading.WaitAsync(Left() is var left && left > TimeSpan.Zero ? left : TimeSpan.Zero, time); }
                 catch (TimeoutException) when (!reading.IsCompleted)
                 {
                     limit.Cancel();   // Git, if it is still there, is ended
                     _ = reading.ContinueWith(late => late.Exception, TaskScheduler.Default);   // whatever it comes to later is nobody's
-                    throw new TimeoutException($"Git didn't answer within {LookWithin.TotalSeconds:0} s");
+                    throw new TimeoutException($"Git didn't answer within {within.TotalSeconds:0} s");
                 }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException) { (where, trouble) = ((null, null), ex.Message); }

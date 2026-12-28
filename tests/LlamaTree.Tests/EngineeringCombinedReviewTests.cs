@@ -809,6 +809,54 @@ public class EngineeringCombinedReviewTests
         Assert.Equal((2, landed.Id), (looks, b.Runs.Sight(b.RunId).Current));
     }
 
+    /// <summary>
+    /// A look that waits its turn behind another has its time too: the time a look has in all, waiting included. When
+    /// that runs out before its turn comes it is a look that couldn't read the branch, as one whose read hangs is:
+    /// nothing is offered, with why, and whoever asked isn't left waiting behind the look that has the turn.
+    /// </summary>
+    [Fact]
+    public async Task A_look_that_waits_its_turn_behind_another_gives_up_after_its_time_as_one_that_couldnt_read_the_branch_and_offers_nothing()
+    {
+        var (b, landed, _, _, _) = await UnderReviewAsync();
+        await using var __ = b;
+        Assert.Equal(landed.Id, b.Runs.Sight(b.RunId).Current);
+        // The first look has its turn and a minute for it, and is held at its read. The second is asked for with less time than that.
+        var first = b.Barrier();
+        var looks = 0;
+        b.Runs.Where = async (folder, ct) =>
+        {
+            if (Interlocked.Increment(ref looks) == 1) await first.HoldAsync();
+            return await EngineeringLandings.WhereAsync(folder, ct);
+        };
+        var earlier = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        await first.ReachedAsync();
+        b.Runs.LookWithin = TimeSpan.FromMilliseconds(300);
+        var later = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        try { Assert.Same(later, await Task.WhenAny(later, Task.Delay(TimeSpan.FromSeconds(30)))); }
+        finally { if (!later.IsCompleted) first.Open(); }   // a look that would wait for ever isn't left behind by a failing test
+        await later;
+        // It never had its turn and read nothing; the first is still at its read.
+        Assert.Equal((1, false), (looks, earlier.IsCompleted));
+        var sight = b.Runs.Sight(b.RunId);
+        Assert.Null(sight.Current);
+        Assert.Contains("couldn't read your branch just now", sight.Unseen);
+        Assert.Contains("was still under way after", sight.Unseen);
+        Assert.Null(EngineeringBoard.Offer(b.Run, sight)!.Commit);
+        Assert.Null(b.Runs.PageOf(b.Run)["take"]?["command"]);
+
+        // The first look ends having read the branch where it was checked. A later look has said since that it couldn't
+        // look, so what the first read is not put back as what stands: nothing is offered until a look that reads it.
+        first.Open();
+        await earlier;
+        Assert.Null(b.Runs.Sight(b.RunId).Current);
+        // The turn is free: the next look reads the branch, finds it where it was checked, and offers it again.
+        b.Runs.LookWithin = TimeSpan.FromSeconds(60);
+        var next = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        Assert.Same(next, await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(60))));
+        await next;
+        Assert.Equal((2, landed.Id), (looks, b.Runs.Sight(b.RunId).Current));
+    }
+
     // ---------------------------------------------------------------- the budget while a review of what would land is under way (closing review)
 
     [Fact]
