@@ -246,6 +246,29 @@ internal sealed class PreflightCheck
     public string? BrokenLogRef { get; set; }
 }
 
+/// <summary>
+/// What one session used for a run, in tokens, from its agent's own transcript. A worker's session is the run's from
+/// its first word; the lead's was there before, so it's counted from when the run first looked at it.
+/// </summary>
+internal sealed class EngineeringUsage
+{
+    public string Session { get; set; } = "";
+    /// <summary>Its role in the run ("Writer", "Reviewer"), or "Lead".</summary>
+    public string Role { get; set; } = "";
+    /// <summary>Its agent's name, when known.</summary>
+    public string? Agent { get; set; }
+    public bool Lead { get; set; }
+    /// <summary>Used for this run: sent to the model (what was read from its cache included, and counted apart), and written by it.</summary>
+    public long Sent { get; set; }
+    public long Cached { get; set; }
+    public long Written { get; set; }
+    /// <summary>Its conversation's totals when last read, which the next reading is measured from.</summary>
+    public long SeenSent { get; set; }
+    public long SeenCached { get; set; }
+    public long SeenWritten { get; set; }
+    public DateTime At { get; set; }
+}
+
 internal sealed class EngineeringPreflight
 {
     public int PlanRevision { get; set; }
@@ -418,6 +441,8 @@ internal sealed class EngineeringRun
     public List<EngineeringLanding> Landings { get; set; } = [];
     /// <summary>The checks tried on the starting commit while the work is under way; null until that's done.</summary>
     public EngineeringPreflight? Preflight { get; set; }
+    /// <summary>What each of the run's sessions has used, as far as its agent says; a session whose agent doesn't isn't here.</summary>
+    public List<EngineeringUsage> Usage { get; set; } = [];
     public List<EngineeringWorker> Workers { get; set; } = [];
     public List<EngineeringTask> Tasks { get; set; } = [];
     public List<EngineeringAttempt> Attempts { get; set; } = [];

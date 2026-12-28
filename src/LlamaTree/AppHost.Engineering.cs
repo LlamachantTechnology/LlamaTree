@@ -20,6 +20,22 @@ internal sealed partial class AppHost
     /// <summary>A run's workers' sessions, started and stopped as a workflow's collaborators are: by LlamaTree, for the lead.</summary>
     private sealed class WorkerSessions(SessionControl control, AppHost app) : IWorkerSessions
     {
+        /// <summary>The session is found on the app's thread, as everywhere; its agent's transcript is read off it.</summary>
+        public TokenUse? Used(string session)
+        {
+            TerminalSession? found;
+            if (Environment.CurrentManagedThreadId == app.appThread) found = app.sessions.GetValueOrDefault(session);
+            else
+            {
+                var done = new TaskCompletionSource<TerminalSession?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                app.RunOnUi(() => done.TrySetResult(app.sessions.GetValueOrDefault(session)));
+                // The app's thread is busy (starting up, say): numbers can wait for the next time they're read.
+                if (!done.Task.Wait(TimeSpan.FromSeconds(3))) throw new TimeoutException();
+                found = done.Task.Result;
+            }
+            return found is { Agent.Conversations: { } store } s ? store.Used(s) : null;
+        }
+
         public bool Running(string session) => control.Find(session) is { Running: true };
 
         public void Prompt(string session, string text) => app.RunOnUi(() => app.TypeWithOrWithoutWindow(session, text));

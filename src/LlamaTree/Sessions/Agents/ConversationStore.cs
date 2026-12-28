@@ -60,6 +60,12 @@ internal interface IConversationStore
     ContextUsage? Context(TerminalSession session) => null;
 
     /// <summary>
+    /// What the session's own conversation has used so far, added up over its replies, or null when the agent doesn't
+    /// write that down or nothing has been said in it yet.
+    /// </summary>
+    TokenUse? Used(TerminalSession session) => null;
+
+    /// <summary>
     /// Where <paramref name="text"/> is first said in the saved <paramref name="conversation"/> (in a prompt or an
     /// answer), or null when it isn't said, or the agent's conversations can't be searched.
     /// </summary>
@@ -144,6 +150,7 @@ internal abstract class ConversationStore(ILiveConversation live) : IConversatio
     public virtual bool Renames => false;
     public virtual bool Rename(string id, string directory, string name) => false;
     public virtual ContextUsage? Context(TerminalSession session) => null;
+    public virtual TokenUse? Used(TerminalSession session) => null;
 
     public string? Live(TerminalSession session, int[] processIds, IReadOnlySet<string> others) => live.Find(session, processIds, others);
 

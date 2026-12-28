@@ -34,6 +34,10 @@ public class EngineeringDispatchTests
 
         public void Stop(string lead, string session) => Stopped.Enqueue(session);
 
+        /// <summary>What a session's agent says its conversation has used, when a test gives it one.</summary>
+        public Func<string, LlamaTree.Sessions.TokenUse?> UsedBy = _ => null;
+        public LlamaTree.Sessions.TokenUse? Used(string session) => UsedBy(session);
+
         public readonly ConcurrentQueue<(string Session, string Text)> Prompted = new();
         public bool Running(string session) => Started.Any(s => s.Id == session) && !Stopped.Contains(session);
         public void Prompt(string session, string text) => Prompted.Enqueue((session, text));
@@ -117,6 +121,8 @@ public class EngineeringDispatchTests
         await using var f = new Fixture();
         f.Repo.Write("notes.txt", "the lead's own, not committed\n");
         var before = f.Repo.Snapshot();
+        // The lead's conversation was there before the run, and had used this much by the time it began.
+        f.Sessions.UsedBy = id => id == "lead" ? new(90_000, 80_000, 900) : null;
         Assert.True((await f.PlanAsync(("a", "a.txt"), ("b", "b.txt"))).Ok);
 
         // Two writers, each started in a worktree of its own at the run's starting commit, on a branch named by the run.
@@ -157,9 +163,16 @@ public class EngineeringDispatchTests
         Assert.Empty(f.Sessions.Stopped);
         Assert.Equal(RunStatus.Verifying, EngineeringScheduler.Status(f.Run));
 
+        // From here each session's agent says what it has used: the writers (Codex) do, the reviewer's doesn't.
+        f.Sessions.UsedBy = id => id == "lead" ? new(95_000, 84_000, 1_000) : f.Sessions.Started.Any(s => s.Id == id && s.Command == "codex") ? new(2_000, 1_500, 300) : null;
         await f.HandInAsync(f.Kind(TaskKind.Review), "clean");
         await f.UntilAsync(() => EngineeringScheduler.Status(f.Run) == RunStatus.Verified, "the run to be verified");
         Assert.True(f.Attempt(f.Kind(TaskKind.Review)).FolderUnchanged);   // counted because its folder was as it was given
+        // What the run used is in its numbers: both writers from their first word, the lead from the run's start, the reviewer named as missing.
+        await f.UntilAsync(() => f.Run.Usage.Count == 3 && f.Run.Usage.Sum(u => u.Sent) == 9_000, "what the sessions used to be recorded");
+        var tokens = EngineeringBoard.Summary(f.Run, DateTime.UtcNow)["tokens"]!;
+        Assert.Equal((9_000L, 7_000L, 700L, 1), (tokens["sent"]!.GetValue<long>(), tokens["cached"]!.GetValue<long>(), tokens["written"]!.GetValue<long>(), tokens["notCounted"]!.GetValue<int>()));
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(f.Run));   // recording numbers changed nothing about the result
         // Over: nobody's session is left running.
         await f.UntilAsync(() => f.Sessions.Stopped.Distinct().Count() == 3, "every session to be stopped");
 

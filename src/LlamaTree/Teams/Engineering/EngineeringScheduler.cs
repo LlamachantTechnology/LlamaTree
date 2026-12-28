@@ -56,6 +56,10 @@ internal sealed record OperationDone(string OperationId, string? SessionId = nul
 internal sealed record Finish(string OperationId, EngineeringCommand? Outcome = null) : EngineeringCommand;
 /// <summary>What the checks came to on the commit the run started from, tried while the work is under way.</summary>
 internal sealed record RecordPreflight(EngineeringPreflight Preflight) : EngineeringCommand;
+/// <summary>What a session's conversation has used in all, as its agent's transcript says now.</summary>
+internal sealed record UsageSample(string Session, string Role, string? Agent, bool Lead, long Sent, long Cached, long Written);
+/// <summary>What the run's sessions have used, read again: kept as the run's numbers, and nothing else about the run changes.</summary>
+internal sealed record RecordUsage(IReadOnlyList<UsageSample> Samples) : EngineeringCommand;
 /// <summary>What was prepared to land on the person's branch, with the evidence of the checks run on it.</summary>
 internal sealed record RecordLanding(EngineeringLanding Landing, IReadOnlyList<EngineeringEvidence> Evidence) : EngineeringCommand;
 /// <summary>LlamaTree has started again: what was under way when it closed is held until someone has looked.</summary>
@@ -130,6 +134,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Restarted => Reopened(run, now),
             RecordLanding c => Landed(run, c),
             RecordPreflight c => Preflown(run, c),
+            RecordUsage c => Used(run, c, now),
             Tick => Overdue(run, now),
             _ => No("unknown_command", "LlamaTree doesn't know that command."),
         };
@@ -742,6 +747,30 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (c.Preflight.Checks.Any(p => run.Checks.FirstOrDefault(x => x.Id == p.ProfileId)?.Version != p.ProfileVersion))
             return No("stale_evidence", "That was for another version of the checks.");
         run.Preflight = c.Preflight;
+        return new EngineeringResult();
+    }
+
+    /// <summary>
+    /// Adds what each session has used since it was last read. A total that has gone down is a new conversation in the
+    /// same session, counted from nothing. The lead's session was there before the run: its first reading is where
+    /// counting starts, so what it had used by then isn't the run's.
+    /// </summary>
+    private static EngineeringResult Used(EngineeringRun run, RecordUsage c, DateTime now)
+    {
+        foreach (var s in c.Samples)
+        {
+            var u = run.Usage.FirstOrDefault(x => x.Session == s.Session);
+            if (u == null)
+            {
+                run.Usage.Add(u = new EngineeringUsage { Session = s.Session, Role = s.Role, Agent = s.Agent, Lead = s.Lead });
+                if (s.Lead) (u.SeenSent, u.SeenCached, u.SeenWritten) = (s.Sent, s.Cached, s.Written);
+            }
+            var fresh = s.Sent + s.Written < u.SeenSent + u.SeenWritten;
+            u.Sent += fresh ? s.Sent : Math.Max(0, s.Sent - u.SeenSent);
+            u.Cached += fresh ? s.Cached : Math.Max(0, s.Cached - u.SeenCached);
+            u.Written += fresh ? s.Written : Math.Max(0, s.Written - u.SeenWritten);
+            (u.SeenSent, u.SeenCached, u.SeenWritten, u.At, u.Agent) = (s.Sent, s.Cached, s.Written, now, s.Agent ?? u.Agent);
+        }
         return new EngineeringResult();
     }
 

@@ -22,6 +22,9 @@ internal interface IWorkerSessions
 
     /// <summary>Types <paramref name="text"/> into a running session and sends it, as LlamaTree itself (a kept session's next task).</summary>
     void Prompt(string session, string text) { }
+
+    /// <summary>What the session's conversation has used in all, from its agent's transcript; null when the session is gone or its agent doesn't say.</summary>
+    Sessions.TokenUse? Used(string session) => null;
 }
 
 /// <summary>The folders a run's workers work in.</summary>
@@ -153,6 +156,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     public async Task PumpAsync()
     {
         Release(coordinator.Run);
+        Baseline(coordinator.Run);
         StopUnwanted(coordinator.Run);
         Preflight(coordinator.Run);
         Offer(coordinator.Run);
@@ -187,6 +191,68 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             ended = true;
         }
         foreach (var session in run.Attempts.Select(a => a.SessionId).OfType<string>().Distinct().Where(sessions.Running)) sessions.Stop(run.LeadSessionId, session);
+        // What the run used, read a last time now that nobody is writing any more.
+        lock (gate) running++;
+        _ = Task.Run(async () =>
+        {
+            try { await TallyAsync(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { /* numbers, not the run's result */ }
+            finally
+            {
+                lock (gate) running--;
+            }
+        }, CancellationToken.None);
+    }
+
+    private bool baselined;
+
+    /// <summary>
+    /// A first look at what the sessions have used, as soon as the run is this dispatcher's: the lead's session was
+    /// there before the run, and what it had used by now is where its count starts, so its planning is the run's.
+    /// </summary>
+    private void Baseline(EngineeringRun run)
+    {
+        lock (gate)
+        {
+            if (baselined || RunStatus.Over(EngineeringScheduler.Status(run))) return;
+            baselined = true;
+            running++;
+        }
+        _ = Task.Run(async () =>
+        {
+            try { await TallyAsync(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { /* numbers, not the run's result */ }
+            finally
+            {
+                lock (gate) running--;
+            }
+        }, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Reads what each of the run's sessions has used so far from its agent's own transcript, and records what's new:
+    /// when work is handed in, and once more when the run is over. A session whose agent doesn't write that down is
+    /// left out, and the run's numbers say so.
+    /// </summary>
+    private async Task TallyAsync()
+    {
+        var run = coordinator.Run;
+        var samples = await Task.Run(() =>
+        {
+            var found = new List<UsageSample>();
+            void Read(string session, string role, string? agent, bool lead)
+            {
+                if (found.Any(s => s.Session == session) || sessions.Used(session) is not { } used) return;
+                if (run.Usage.FirstOrDefault(u => u.Session == session) is { } known && (known.SeenSent, known.SeenCached, known.SeenWritten) == (used.Sent, used.Cached, used.Written)) return;
+                found.Add(new UsageSample(session, role, agent, lead, used.Sent, used.Cached, used.Written));
+            }
+            Read(run.LeadSessionId, "Lead", null, true);
+            foreach (var a in run.Attempts)
+                if (a.SessionId is { } session && run.Role(a.RoleId ?? "") is { } role)
+                    Read(session, role.Title, LlamaTree.Sessions.Agents.For(role.Command)?.Name, false);
+            return found;
+        });
+        if (samples.Count > 0) await coordinator.SendAsync(new RecordUsage(samples));
     }
 
     /// <summary>
@@ -301,6 +367,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 await LaunchAsync(run, op, task, attempt);
                 return;   // done by the session being bound, or by failing
             case EngineeringOperation.Capture:
+                try { await TallyAsync(); } catch (Exception ex) when (ex is not OutOfMemoryException) { }
                 outcome = await CaptureAsync(run, task, attempt);
                 break;
             case EngineeringOperation.Integrate:

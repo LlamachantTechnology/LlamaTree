@@ -178,6 +178,10 @@ internal static class CodexConversations
         return new ContextUsage(t.Tokens, t.Window, false, t.Compactions, t.CompactedAt, t.Model) { LimitIs = "the model's window" };
     }
 
+    /// <summary>What the conversation <paramref name="id"/> has used in all, from its rollout's running total.</summary>
+    public static TokenUse? Used(string id) =>
+        Resumable(id) is { } open && FindRollout(open) is { } file ? TokenTotals.Codex(file.FullName) : null;
+
     private static void ContextLine(JsonElement e, ContextTally t)
     {
         var at = ConversationReader.Time(e, "timestamp");
@@ -341,4 +345,7 @@ internal sealed class CodexConversationStore() : ConversationStore(new LatestInF
 
     public override ContextUsage? Context(TerminalSession session) =>
         session.Info.Conversation is { } id ? CodexConversations.Context(id) : null;
+
+    public override TokenUse? Used(TerminalSession session) =>
+        session.Info.Conversation is { } id ? CodexConversations.Used(id) : null;
 }

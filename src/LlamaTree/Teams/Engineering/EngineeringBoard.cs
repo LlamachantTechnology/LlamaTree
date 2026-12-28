@@ -146,8 +146,9 @@ internal static class EngineeringBoard
     /// <summary>
     /// A run in numbers, for comparing one run with another (or with one agent doing the same task alone, from the same
     /// commit with the same checks): how long it took, how much of that was agents at work, how often something was
-    /// done twice, and how often the person had to step in. What the agents used (tokens, cost) isn't known to
-    /// LlamaTree, and the numbers say so rather than leave it out.
+    /// done twice, and how often the person had to step in; and what the sessions used in tokens, as far as their
+    /// agents write it down. A session that isn't counted is said to be missing, not left out without a word; and what
+    /// it cost isn't worked out, since that depends on each person's plan.
     /// </summary>
     public static JsonObject Summary(EngineeringRun run, DateTime now)
     {
@@ -169,8 +170,40 @@ internal static class EngineeringBoard
             ["planChanges"] = Math.Max(0, run.PlanRevision - 1),
             ["checkRuns"] = run.Evidence.Count,
             ["checkRunsPassed"] = run.Evidence.Count(e => e.Outcome == CheckOutcome.Passed),
-            ["usage"] = "not known to LlamaTree: see each agent's own account of what it used",
+            ["tokens"] = Tokens(run, workers),
+            ["usage"] = Usage(run, workers),
         };
+    }
+
+    /// <summary>The sessions that took part, whose agent doesn't say what they used (or which were gone before anyone looked).</summary>
+    private static int Uncounted(EngineeringRun run, List<EngineeringAttempt> workers) =>
+        workers.Where(a => a.StartedAt != null).Select(a => a.SessionId).OfType<string>().Distinct().Count(s => run.Usage.All(u => u.Session != s));
+
+    private static JsonObject? Tokens(EngineeringRun run, List<EngineeringAttempt> workers)
+    {
+        if (run.Usage.Count == 0) return null;
+        return new JsonObject
+        {
+            ["sent"] = run.Usage.Sum(u => u.Sent), ["cached"] = run.Usage.Sum(u => u.Cached), ["written"] = run.Usage.Sum(u => u.Written),
+            ["total"] = run.Usage.Sum(u => u.Sent + u.Written), ["sessions"] = run.Usage.Count, ["notCounted"] = Uncounted(run, workers),
+            ["bySession"] = new JsonArray([.. run.Usage.Select(u => (JsonNode)new JsonObject
+            {
+                ["role"] = u.Role, ["agent"] = u.Agent, ["lead"] = u.Lead, ["sent"] = u.Sent, ["cached"] = u.Cached, ["written"] = u.Written,
+            })]),
+        };
+    }
+
+    /// <summary>What the run used, in a sentence that also says what isn't in it.</summary>
+    private static string Usage(EngineeringRun run, List<EngineeringAttempt> workers)
+    {
+        if (run.Usage.Count == 0) return "not known to LlamaTree: see each agent's own account of what it used";
+        static string N(long n) => n.ToString("N0", System.Globalization.CultureInfo.InvariantCulture);
+        var (sent, cached, written, missing) = (run.Usage.Sum(u => u.Sent), run.Usage.Sum(u => u.Cached), run.Usage.Sum(u => u.Written), Uncounted(run, workers));
+        return $"{N(sent + written)} tokens: {N(sent)} sent to the models ({N(cached)} of them read from cache) and {N(written)} written by them, in {run.Usage.Count} session{(run.Usage.Count == 1 ? "" : "s")}, "
+             + "as their agents' own transcripts tell it"
+             + (run.Usage.Any(u => u.Lead) ? "; the lead's session is counted from when the run began" : "")
+             + (missing > 0 ? $"; {missing} session{(missing == 1 ? " isn't" : "s aren't")} counted, whose agent doesn't say" : "")
+             + ". What it cost isn't worked out: that depends on your plan.";
     }
 
     /// <summary>The lead's Run panel: where the run stands, then each task with who has it and what came of it, then what the checks came to.</summary>

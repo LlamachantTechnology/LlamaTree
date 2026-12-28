@@ -5985,6 +5985,11 @@ function showRunCleanupDialog(s) {
   load();
 }
 
+/** A count of tokens in a few characters: 950, 12.4k, 3.2M. */
+function tokenCount(n) {
+  return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(0) + 'k' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n);
+}
+
 /** A run in numbers, as one line: how long, how much was done twice, and how often the person stepped in. */
 function runNumbers(run) {
   const n = run.summary;
@@ -5998,6 +6003,7 @@ function runNumbers(run) {
     n.planChanges > 0 && 'plan changed ' + s(n.planChanges, 'time', 'times'),
     'checks run ' + s(n.checkRuns, 'time', 'times'),
     s(n.yourDecisions, 'decision', 'decisions') + ' by you',
+    n.tokens && tokenCount(n.tokens.total) + ' tokens' + (n.tokens.cached > 0 ? ' (' + tokenCount(n.tokens.cached) + ' read from cache)' : '') + (n.tokens.notCounted > 0 ? ', ' + s(n.tokens.notCounted, 'session', 'sessions') + ' not counted' : ''),
   ].filter(Boolean).join(' · ') + '.';
 }
 
