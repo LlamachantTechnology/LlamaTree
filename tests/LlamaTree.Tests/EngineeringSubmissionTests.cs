@@ -209,19 +209,33 @@ public class EngineeringSubmissionTests
     // ---------------------------------------------------------------- one call is not a result
 
     [Fact]
-    public async Task One_call_to_hand_in_records_no_result_and_what_is_written_while_the_folder_is_being_frozen_is_never_taken_unseen()
+    public async Task One_call_to_hand_in_records_no_result_and_what_is_written_while_that_call_is_reading_the_folder_is_never_taken_unseen()
     {
-        await using var b = await Bench.StartAsync();
+        var kept = new Barrier[1];
+        await using var b = await Bench.StartAsync(each: bench =>
+        {
+            kept[0] = bench.Barrier();
+            return d => d.BeforeFrozenKept = (_, _) => kept[0].HoldAsync();
+        });
         await b.PlanAsync(("a", ["a.txt", "late.txt"]));
         var a = b.Attempt("a");
         File.WriteAllText(Path.Combine(a.Worktree!, "a.txt"), "5\n");
 
-        // The capture is held at the moment before the folder is read, and something more is written meanwhile.
+        // The folder is read inside the worker's own call, before it answers. The call is held at the moment before the
+        // folder is read, and something more is written meanwhile: the worker has been told nothing yet.
         var held = b.Barrier();
         b.Changes.Before = folder => folder == a.Worktree ? held.HoldAsync() : Task.CompletedTask;
-        var first = await b.OkAsync(a.SessionId!, "engineering_submit", b.HandIn("a"));
+        var calling = b.OkAsync(a.SessionId!, "engineering_submit", b.HandIn("a"));
         await held.ReachedAsync();
-        File.WriteAllText(Path.Combine(a.Worktree!, "late.txt"), "written while the capture was pending\n");
+        Assert.False(calling.IsCompleted);   // no answer before the folder was read
+        Assert.NotEqual(AttemptStatus.Submitted, b.Attempt("a").Status);   // and nothing is handed in before it either
+        Assert.StartsWith("not_submitted:", (await b.CallAsync(a.SessionId!, "engineering_submit", b.Confirm("a", "0123456789abcdef0123456789abcdef"))).Text);
+        File.WriteAllText(Path.Combine(a.Worktree!, "late.txt"), "written while the call was reading the folder\n");
+        held.Open();
+        // The call answers once the folder was read and the hand-in noted; what was read is still being checked and kept (held there).
+        var first = await calling;
+        await kept[0].ReachedAsync();
+        Assert.Equal(1, b.Snapshots(a.Worktree!));
 
         // What the worker holds so far promises nothing: no commit is named, and it says that nothing is recorded.
         Assert.Equal((false, "capturePending"), (first["recorded"]!.GetValue<bool>(), first["state"]!.GetValue<string>()));
@@ -236,7 +250,7 @@ public class EngineeringSubmissionTests
         Assert.Contains("capture pending", board["tasks"]![0]!["handIn"]!.GetValue<string>());
         Assert.Equal("capturePending", (await b.OkAsync(a.SessionId!, "engineering_status", new { }))["task"]!["handIn"]!["state"]!.GetValue<string>());
 
-        held.Open();
+        kept[0].Open();
         await b.UntilAsync(() => b.Dispatch.Idle, "the capture to be done");
 
         // Nothing is the task's result on the strength of that one call: nobody has seen, let alone confirmed, what was frozen.
@@ -245,8 +259,11 @@ public class EngineeringSubmissionTests
             $"One call to engineering_submit recorded {now.OutputCommit} as the task's result ({now.Status}), holding {string.Join(", ", now.OutputCommit == null ? [] : b.Files(now.OutputCommit))}.");
         Assert.Equal(WorkStatus.Pending, b.Run.Tasks.Single(t => t.Kind == TaskKind.Integration).Status);   // and nothing is built on it
 
-        // The receipt it is then given names exactly what was frozen, the late file included: it is told, not left to find out.
+        // The receipt it is then given names exactly what was frozen. The late file was written while the first call was
+        // still under way, before it answered, so it may be in what that call read, and here it is: the worker is told
+        // so by name, not left to find out. (What is written after the call answered is never in it: see below.)
         var receipt = await b.FrozenAsync("a");
+        Assert.Equal(1, b.Snapshots(a.Worktree!));   // read once, inside the first call, and never since
         var frozen = receipt["frozenCommit"]!.GetValue<string>();
         Assert.Equal((b.Pinned(a.AttemptId), b.TreeOf(frozen)), (frozen, receipt["frozenTree"]!.GetValue<string>()));
         Assert.Equal(["a.txt", "late.txt"], receipt["changed"]!.AsArray().Select(f => f!.GetValue<string>()));
@@ -361,14 +378,18 @@ public class EngineeringSubmissionTests
     [Fact]
     public async Task A_hand_in_sent_again_is_offered_what_was_frozen_the_first_time_and_the_folder_is_never_read_again()
     {
-        await using var b = await Bench.StartAsync();
+        var kept = new Barrier[1];
+        await using var b = await Bench.StartAsync(each: bench =>
+        {
+            kept[0] = bench.Barrier();
+            return d => d.BeforeFrozenKept = (_, _) => kept[0].HoldAsync();
+        });
         await b.PlanAsync(("a", ["a.txt", "late.txt"]));
         var a = b.Attempt("a");
         File.WriteAllText(Path.Combine(a.Worktree!, "a.txt"), "5\n");
 
-        // Sent twice while the folder is still to be read (the answer was lost, say): one hand-in, read once.
-        var held = b.Barrier();
-        b.Changes.Before = folder => folder == a.Worktree ? held.HoldAsync() : Task.CompletedTask;
+        // Sent twice while what was read of the folder is still to be frozen (the answer was lost, say): one hand-in, read once.
+        var held = kept[0];
         var one = await b.OkAsync(a.SessionId!, "engineering_submit", b.HandIn("a"));
         await held.ReachedAsync();
         var same = await b.OkAsync(a.SessionId!, "engineering_submit", b.HandIn("a"));
@@ -398,6 +419,92 @@ public class EngineeringSubmissionTests
         Assert.Equal(frozen, done["outputCommit"]!.GetValue<string>());
         Assert.Equal(["a.txt", "b.txt"], b.Files(b.Attempt("a").OutputCommit!));
         Assert.Equal(["late.txt"], done["writtenSinceFrozen"]!.AsArray().Select(f => f!.GetValue<string>()));
+    }
+
+    // ---------------------------------------------------------------- what is frozen is the folder as it was during the first call
+
+    [Fact]
+    public async Task What_is_frozen_is_the_folder_as_it_was_read_inside_the_first_call_and_a_change_to_the_same_file_after_its_answer_is_never_taken()
+    {
+        await using var b = await Bench.StartAsync();
+        await b.PlanAsync(("a", ["a.txt"]));
+        var a = b.Attempt("a");
+        var file = Path.Combine(a.Worktree!, "a.txt");
+        File.WriteAllText(file, "5\n");
+
+        // A reading of the folder made outside the worker's own call is held until the test lets it go: inside the call, it isn't.
+        var (inCall, later) = (new AsyncLocal<bool>(), b.Barrier());
+        b.Changes.Before = folder => folder == a.Worktree && !inCall.Value ? later.HoldAsync() : Task.CompletedTask;
+        async Task<JsonNode> FirstAsync()
+        {
+            inCall.Value = true;
+            return await b.OkAsync(a.SessionId!, "engineering_submit", b.HandIn("a"));
+        }
+        var first = await FirstAsync();
+        Assert.False(first["recorded"]!.GetValue<bool>());
+
+        // The call has answered. The worker then changes the same file once more: no new name appears anywhere for it.
+        File.WriteAllText(file, "6\n");
+        later.Open();
+
+        var receipt = await b.FrozenAsync("a");
+        var frozen = receipt["frozenCommit"]!.GetValue<string>();
+        Assert.True(b.Show(frozen, "a.txt") == "5",
+            $"The first call to hand in answered while a.txt held 5; what was frozen for it holds {b.Show(frozen, "a.txt")}, which was written after that answer. The receipt lists only {receipt["changed"]!.ToJsonString()}, so nothing shows it.");
+        Assert.Equal(1, b.Snapshots(a.Worktree!));
+        Assert.Contains("during your first call", receipt["next"]!.GetValue<string>());
+        // Wherever the worker is shown the token, it is shown what the token is for.
+        var status = (await b.OkAsync(a.SessionId!, "engineering_status", new { }))["task"]!["handIn"]!;
+        Assert.Equal((receipt["captureToken"]!.GetValue<string>(), "[\"a.txt\"]", 1), (status["captureToken"]!.GetValue<string>(), status["changed"]!.ToJsonString(), status["changedCount"]!.GetValue<int>()));
+
+        // Confirmed, the result is what was read in the call, and the worker is told its folder has moved on in that very file.
+        var done = await b.OkAsync(a.SessionId!, "engineering_submit", b.Confirm("a", receipt["captureToken"]!.GetValue<string>()));
+        Assert.Equal((true, frozen, "5"), (done["recorded"]!.GetValue<bool>(), done["outputCommit"]!.GetValue<string>(), b.Show(b.Task("a").OutputCommit!, "a.txt")));
+        Assert.Equal(["a.txt"], done["writtenSinceFrozen"]!.AsArray().Select(f => f!.GetValue<string>()));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_hand_in_noted_with_nothing_read_in_its_call_is_never_frozen_from_the_folder_as_it_is_after_LlamaTree_reopens(bool sessionThere)
+    {
+        await using var b = await Bench.StartAsync();
+        await b.PlanAsync(("a", ["a.txt"]));
+        var a = b.Attempt("a");
+        var file = Path.Combine(a.Worktree!, "a.txt");
+        File.WriteAllText(file, "5\n");
+
+        // As an earlier LlamaTree could leave it when it closed: the hand-in noted, and the folder still to be read.
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        await b.Coordinator.DisposeAsync();
+        var kept = b.Runs.Store.Load().Runs.Single();
+        Assert.True(new EngineeringScheduler().Apply(kept, new SubmitResult("h1", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Raised it."), DateTime.UtcNow).Ok);
+        b.Runs.Store.Save(kept);
+        // And the folder changes before LlamaTree is back.
+        File.WriteAllText(file, "6\n");
+        if (!sessionThere) b.Sessions.Stop("lead", a.SessionId!);
+        await b.ReopenAsync();
+        await b.UntilAsync(() => b.Dispatch.Idle && !AttemptStatus.CapturePending(b.Attempt("a")), "the hand-in to be settled");
+
+        // Nothing is frozen from the folder as it is now, and nothing of it was read.
+        var now = b.Run.Attempt(a.AttemptId)!;
+        Assert.True(now.FrozenCommit == null && b.Pinned(a.AttemptId) == null && b.Snapshots(a.Worktree!) == 0,
+            $"After reopening, the hand-in was frozen as {now.FrozenCommit ?? b.Pinned(a.AttemptId)}, which holds a.txt = {((now.FrozenCommit ?? b.Pinned(a.AttemptId)) is { } c ? b.Show(c, "a.txt") : "?")}: the folder as it was read after LlamaTree came back, not as it was at the call that handed it in.");
+        Assert.Contains("can't be certain", b.Task("a").Note);
+        if (!sessionThere)
+        {
+            // Nobody is there to hand in again: the task is held for the person, with the folder kept.
+            Assert.Equal((AttemptStatus.Interrupted, WorkStatus.Interrupted), (now.Status, b.Task("a").Status));
+            Assert.Contains(a.Worktree!, b.Task("a").Note);
+            return;
+        }
+        // Its worker is at work again, is told so where it works, and hands in again: under the same id, which is free again.
+        Assert.Equal((AttemptStatus.Running, WorkStatus.Running, null), (now.Status, b.Task("a").Status, now.Summary));
+        Assert.Contains(b.Sessions.Prompted, p => p.Session == a.SessionId && p.Text.Contains("hand in again", StringComparison.OrdinalIgnoreCase) && p.Text.Contains(a.AttemptId));
+        var receipt = await b.FrozenAsync("a", "h1");
+        Assert.Equal(("6", 1), (b.Show(receipt["frozenCommit"]!.GetValue<string>(), "a.txt"), b.Snapshots(a.Worktree!)));   // the folder as it is at this call
+        var done = await b.OkAsync(a.SessionId!, "engineering_submit", b.Confirm("a", receipt["captureToken"]!.GetValue<string>()));
+        Assert.Equal((true, receipt["frozenCommit"]!.GetValue<string>()), (done["recorded"]!.GetValue<bool>(), b.Task("a").OutputCommit));
     }
 
     // ---------------------------------------------------------------- LlamaTree closed in between
@@ -501,13 +608,16 @@ public class EngineeringSubmissionTests
         await b.PlanAsync(("a", ["a.txt"]));
         var a = b.Attempt("a");
         File.WriteAllText(Path.Combine(a.Worktree!, "a.txt"), "5\n");
+        // The folder is read inside the worker's call, which is held at the moment before; the run is stopped meanwhile.
         var held = b.Barrier();
         b.Changes.Before = folder => folder == a.Worktree ? held.HoldAsync() : Task.CompletedTask;
-        await b.OkAsync(a.SessionId!, "engineering_submit", b.HandIn("a"));
+        var calling = b.CallAsync(a.SessionId!, "engineering_submit", b.HandIn("a"));
         await held.ReachedAsync();
 
         Assert.True((await b.Coordinator.SendAsync(new Cancel())).Ok);
         held.Open();
+        var answered = await calling;
+        Assert.True(answered.Refused && answered.Text.StartsWith("cancelled:", StringComparison.Ordinal), answered.Text);   // told so, in the same call
         await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
 
         var now = b.Run.Attempt(a.AttemptId)!;

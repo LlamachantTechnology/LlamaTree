@@ -109,7 +109,8 @@ public class EngineeringDispatchTests
         public async Task HandInAsync(EngineeringTask task, string? verdict = null)
         {
             var a = Attempt(task);
-            var r = await Coordinator.SendAsync(new SubmitResult(Guid.NewGuid().ToString("N"), a.WorkerId, task.Id, a.AttemptId, a.HandoffId, "Done.", verdict));
+            // Through what carries out the run's work, as the tool sends it: the folder of someone who writes is read inside this call.
+            var r = await Dispatch.HandInAsync(new SubmitResult(Guid.NewGuid().ToString("N"), a.WorkerId, task.Id, a.AttemptId, a.HandoffId, "Done.", verdict));
             Assert.True(r.Ok, r.Message);
             if (task.Kind == TaskKind.Review) return;
             await UntilAsync(() => !AttemptStatus.CapturePending(Run.Attempt(a.AttemptId)!), "the folder that was handed in to be frozen");

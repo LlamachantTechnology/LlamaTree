@@ -118,9 +118,9 @@ internal static class EngineeringPrompts
         var tail = $"\ntaskId {task.Id} · attemptId {attempt.AttemptId} · handoffId {attempt.HandoffId}\n"
             + "When you're done, hand in with engineering_submit (taskId, attemptId, handoffId, a summary"
             + (task.Kind == TaskKind.Review ? $", and verdict: \"{EngineeringScheduler.Clean}\" or \"{EngineeringScheduler.Findings}\"). "
-                : "). You needn't commit. Handing in takes two calls. The first freezes your folder as it is at that moment and answers with the commit and tree it was frozen as and a captureToken: that answer is a provisional receipt, and nothing is recorded yet. "
+                : "). You needn't commit. Handing in takes two calls. The first reads your folder once, during that call and before it answers, and answers with the commit and tree it was frozen as and a captureToken: that answer is a provisional receipt, and nothing is recorded yet. "
                     + "Then call engineering_submit again with the same taskId, attemptId and handoffId and that captureToken: only then is exactly that commit recorded as your result, and the answer says so. "
-                    + "So finish writing before the first call: what you write afterwards is not part of your result. "
+                    + "So finish writing before the first call: what you write once it has answered is not part of your result, and what you write while it is under way may or may not be (the answer says exactly what was frozen). "
                     + (run.Limits.KeepSessions ? "Your session stays: if the run has another task for you, it's given to you here. " : ""))
             + "If you need a decision from the person first, ask with engineering_question. Only what you hand in through those tools counts: what you write here in the conversation doesn't.";
         const string shortened = "\nThis brief is shortened to fit one message, and says above where. Before you start, read the whole of it with engineering_brief, a page at a time: what is left out here binds you as much as what is not.\n";
@@ -230,6 +230,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     {
         // Off the run's own queue (and off whoever started the run): a step may wait for Git, a check or the window.
         coordinator.Committed += changed => { Task.Run(PumpAsync); };
+        // A worker's call to hand in comes through here, so its folder is read inside that call (HandInAsync).
+        coordinator.HandIn = HandInAsync;
         _ = Task.Run(PumpAsync);
     }
 
@@ -578,6 +580,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 break;
         }
         await FinishAsync(op, outcome);
+        // Put back as not handed in, and its session is there: it is told, where it works, to hand in again.
+        if (outcome is HandInAgain again && coordinator.Run.Attempt(again.AttemptId) is { Status: AttemptStatus.Running } back && coordinator.Run.SessionOf(back) is { } there && sessions.Running(there))
+            sessions.Prompt(there, $"[LlamaTree engineering run {run.RunId}] Your hand-in of \"{task.Title}\" wasn't taken, and nothing is recorded for it: {again.Why} Check that your folder holds what you mean to hand in, then call engineering_submit again as for a first hand-in (taskId {task.Id}, attemptId {back.AttemptId}, your handoffId, and a summary).");
     }
 
     /// <summary>How long after a save that failed the same result is given again: further apart each time, then at the last of these for as long as it takes.</summary>
@@ -701,7 +706,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         }
     }
 
-    /// <summary>For a test to hold a hand-in at the moment before its folder is read, and let it go when it chooses.</summary>
+    /// <summary>For a test to hold a hand-in at the moment before its folder is read (inside the worker's call), and let it go when it chooses.</summary>
     internal Func<EngineeringAttempt, Task>? BeforeFreeze { get; set; }
 
     /// <summary>For a test to hold a hand-in once its folder is frozen and the commit kept, before the run is told of it.</summary>
@@ -711,20 +716,76 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> Freezing = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// A worker's first call to hand in, taken here so that what it hands in is bound inside that call: for work
+    /// that changes files, the folder is read once into a commit, that commit is kept under the run's ref for the
+    /// attempt and noted on it (<see cref="Prepared"/>), and only then is the hand-in itself noted
+    /// (<paramref name="hand"/>), all before the call is answered. So what is frozen for the hand-in is the folder as
+    /// it was read during the call that made it, and never as it became afterwards. Anything that isn't a first
+    /// hand-in of the caller's own work at files (a review, a call sent again, someone else's attempt) goes to the run
+    /// as it is, which answers or refuses it by its own rules, and nothing is read for it.
+    /// </summary>
+    /// <remarks>
+    /// One folder is read by one call at a time, and the hand-in is noted before the next may read: a second call
+    /// made at the same moment finds the first's hand-in standing and reads nothing. A commit kept by an earlier call
+    /// that came to nothing is replaced by this one's. When the folder can't be read or the commit can't be kept,
+    /// the hand-in is noted with nothing read for it and the attempt then fails saying so, and its session ends:
+    /// nothing certain can be handed in from it, and the same call sent again is told the same.
+    /// </remarks>
+    public async Task<EngineeringResult> HandInAsync(SubmitResult hand)
+    {
+        bool First(EngineeringRun r, out EngineeringAttempt attempt)
+        {
+            attempt = r.Attempt(hand.AttemptId)!;
+            return r.Phase != RunPhase.Cancelled && attempt is { Worktree: not null, StartCommit: not null } && attempt.WorkerId == hand.WorkerId && attempt.HandoffId == hand.HandoffId && attempt.TaskId == hand.TaskId
+                && attempt.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked
+                && r.TaskOf(attempt.TaskId) is { Kind: TaskKind.Implementation or TaskKind.Fix } task && task.CurrentAttemptId == attempt.AttemptId
+                && !string.IsNullOrWhiteSpace(hand.Summary) && r.Receipt(EngineeringScheduler.Actor(hand), hand.RequestId) == null;
+        }
+        var run = coordinator.Run;
+        if (!First(run, out _)) return await Send(hand);
+        var turn = Freezing.GetOrAdd(run.RepoIdentity + "\n" + run.RunId + "\n" + hand.AttemptId, _ => new SemaphoreSlim(1, 1));
+        await turn.WaitAsync();
+        try
+        {
+            if (!First(coordinator.Run, out var attempt)) return await Send(hand);   // handed in meanwhile, by a call made at the same moment
+            async Task<EngineeringResult> Refuse(string why)
+            {
+                if (coordinator.Run.SessionOf(attempt) is { } session) sessions.Stop(run.LeadSessionId, session);   // nothing more is written to what's kept to be looked at
+                var noted = await Send(hand);
+                if (noted.Ok) await Send(new Fail(attempt.AttemptId, why));
+                return noted;   // whoever answers the call reads from the run that the attempt failed, and why
+            }
+            if (BeforeFreeze is { } hold) await hold(attempt);
+            if (await changes.SnapshotAsync(attempt.Worktree!) is not { } read)
+                return await Refuse($"What's in {attempt.Worktree} couldn't be read, so nothing was frozen and nothing is recorded as this task's result. The folder is left as it is.");
+            // Kept first: a result that is then refused is still worth looking at. Whatever an earlier call that came to nothing left is replaced.
+            var had = await CandidateBuilder.RetainedAsync(run.RepoIdentity, run.RunId, attempt.AttemptId);
+            if (had != read && await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, read, had) is { } notKept)
+                return await Refuse($"The folder was read as commit {read}, and that couldn't be kept for the run, so nothing was frozen and nothing is recorded as this task's result. {notKept} The folder is left as it is in {attempt.Worktree}.");
+            if (await CandidateBuilder.TreeOfAsync(run.RepoIdentity, read) is not { } tree)
+                return await Refuse($"What was read of this folder (commit {read}) couldn't be read back, so nothing is recorded as this task's result. The work is kept in {attempt.Worktree}.");
+            var bound = await Send(new Prepared(attempt.AttemptId, read, tree));
+            return bound.Ok ? await Send(hand) : bound;
+        }
+        finally { turn.Release(); }
+    }
+
+    /// <summary>
     /// What a worker produced, once it has handed in. A reviewer's session is stopped first and its folder compared
-    /// with what it was given (<see cref="ReviewedAsync"/>). The folder of someone who writes is frozen: read once, as
-    /// it is, into a commit that is kept under the run's ref for the attempt before anything else is done with it,
-    /// and checked there (it builds on what the task started from, and changes only what the task may). That commit
-    /// is not yet the result: the worker is told which commit and tree it is, and confirms them
+    /// with what it was given (<see cref="ReviewedAsync"/>). The folder of someone who writes was read inside its own
+    /// call to hand in (<see cref="HandInAsync"/>), into a commit kept under the run's ref for the attempt: that
+    /// commit, and no other, is checked here (it builds on what the task started from, and changes only what the task
+    /// may) and frozen. It is not yet the result: the worker is told which commit and tree it is, and confirms them
     /// (<see cref="ConfirmResult"/>), so its session stays until then. Gives the command that notes what was frozen,
     /// or fails the attempt with why not; null when there's nothing of this attempt's to do.
     /// </summary>
     /// <remarks>
-    /// The ref is made only if it isn't there, and one that is there is what was frozen: a first go at this step may
-    /// have got as far as keeping the folder (LlamaTree closed, or the note of it couldn't be saved), and then that
-    /// commit is offered again, never the folder as it has become since. When the folder can't be read, the commit
-    /// can't be kept or its tree can't be read, nothing is frozen and the attempt fails saying so: a capture that
-    /// isn't certain is never taken for one that is.
+    /// The folder is never read here. A first go at this step may have been cut short (LlamaTree closed, or the note
+    /// of it couldn't be saved): the commit read in the call is still kept and noted, and is frozen now. A hand-in
+    /// that has no such commit noted (made by an earlier LlamaTree, which read the folder later), or for which the run
+    /// no longer keeps it, is not certain: nothing is frozen from the folder as it has become since. It is put back as
+    /// not handed in and its worker told to hand in again (<see cref="HandInAgain"/>); with its session gone, the
+    /// task is held for the person.
     /// </remarks>
     private async Task<EngineeringCommand?> CaptureAsync(EngineeringRun run, EngineeringTask task, EngineeringAttempt attempt)
     {
@@ -745,22 +806,28 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         await turn.WaitAsync();
         try
         {
+            // As the attempt is now: the call that handed it in may have failed it since this step was taken up.
+            if (coordinator.Run.Attempt(attempt.AttemptId) is not { Status: AttemptStatus.Submitted, Worktree: not null, StartCommit: not null } now) return null;
+            attempt = now;
             var output = await CandidateBuilder.RetainedAsync(run.RepoIdentity, run.RunId, attempt.AttemptId);
-            if (output == null)
+            if (attempt.PreparedCommit == null || output != attempt.PreparedCommit)
             {
-                if (BeforeFreeze is { } hold) await hold(attempt);
-                output = await changes.SnapshotAsync(attempt.Worktree);
-                if (output == null) return Refuse($"What's in {attempt.Worktree} couldn't be read, so nothing was frozen and nothing is recorded as this task's result. The folder is left as it is.");
-                // Kept first, and only if nothing is kept for this attempt yet: a refused result is still worth looking at.
-                if (await CandidateBuilder.RetainAsync(run.RepoIdentity, run.RunId, attempt.AttemptId, output) is { } notKept)
-                    return Refuse($"The folder was read as commit {output}, and that couldn't be kept for the run, so nothing was frozen and nothing is recorded as this task's result. {notKept} The folder is left as it is in {attempt.Worktree}.");
+                var why = "LlamaTree can't be certain what this folder held at the call that handed it in ("
+                    + (attempt.PreparedCommit == null ? "the folder wasn't read inside that call" : $"it was read as commit {attempt.PreparedCommit}, and the run {(output == null ? "keeps no commit" : "keeps " + output)} for it")
+                    + "), so nothing was frozen and nothing is recorded as this task's result. The folder isn't read now in its place: it may have changed since.";
+                return run.SessionOf(attempt) is { } session && sessions.Running(session)
+                    ? new HandInAgain(attempt.AttemptId, why + " Its worker is asked to hand in again.")
+                    : new Interrupt(attempt.AttemptId, why + $" Its session is gone, so nobody can hand it in again: what it did is in {attempt.Worktree}.");
             }
             if (await CandidateBuilder.TreeOfAsync(run.RepoIdentity, output) is not { } tree)
                 return Refuse($"What was frozen for this hand-in (commit {output}) couldn't be read back, so nothing is recorded as this task's result. The work is kept in {attempt.Worktree}.");
             if (await CandidateBuilder.CheckOutputAsync(run.RepoIdentity, attempt.StartCommit, output, task.WriteScopes) is { } refused)
                 return Refuse(refused + $" The work is kept in {attempt.Worktree}.");
             if (BeforeFrozenKept is { } kept) await kept(attempt, output);
-            return new Freeze(attempt.AttemptId, output, tree);
+            // Which files it changes, by name: shown to the worker with the token, wherever it is shown that.
+            var differ = await GitService.RunAsync(run.RepoIdentity, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", attempt.StartCommit, output, "--"], maxOutputBytes: 1 << 20);
+            var names = differ is { Ok: true, Truncated: false } ? differ.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries) : null;
+            return new Freeze(attempt.AttemptId, output, tree, names?.Take(Panels.EngineeringTools.MaxNamed).ToList(), names?.Length);
         }
         finally { turn.Release(); }
     }

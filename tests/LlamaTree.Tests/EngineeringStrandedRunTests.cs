@@ -509,7 +509,8 @@ public class EngineeringStrandedRunTests
         public async Task OfferAsync(string key)
         {
             var a = Run.Attempt(Task(key).CurrentAttemptId)!;
-            var r = await Coordinator.SendAsync(new SubmitResult(Guid.NewGuid().ToString("N"), a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Done."));
+            // Through what carries out the run's work, as the tool sends it: the writer's folder is read inside this call.
+            var r = await Dispatch.HandInAsync(new SubmitResult(Guid.NewGuid().ToString("N"), a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Done."));
             Assert.True(r.Ok, r.Message);
         }
 

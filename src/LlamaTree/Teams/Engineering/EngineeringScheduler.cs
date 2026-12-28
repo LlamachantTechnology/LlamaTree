@@ -38,7 +38,21 @@ internal sealed record Capture(string AttemptId, string? OutputCommit, bool Unch
 /// is kept under the run's ref for the attempt, builds on what the task started from and changes only what the task
 /// may. Not yet the task's result: the worker is told which commit and tree, and confirms them.
 /// </summary>
-internal sealed record Freeze(string AttemptId, string Commit, string Tree) : EngineeringCommand;
+/// <param name="Changed">The files that differ in it from where the task started, by name (the first of them, when there are very many), so the worker can be shown them wherever it is shown the token. Null where that wasn't read.</param>
+/// <param name="ChangedCount">How many files differ in all.</param>
+internal sealed record Freeze(string AttemptId, string Commit, string Tree, IReadOnlyList<string>? Changed = null, int? ChangedCount = null) : EngineeringCommand;
+/// <summary>
+/// The app read a worker's folder into <paramref name="Commit"/> inside the worker's own call to hand in, before that
+/// call is noted or answered: what the hand-in that follows is bound to. Only that commit and tree can then be frozen
+/// for it (<see cref="Freeze"/>).
+/// </summary>
+internal sealed record Prepared(string AttemptId, string Commit, string Tree) : EngineeringCommand;
+/// <summary>
+/// A hand-in that is noted, and for which what the folder held at the call that made it isn't certain (no commit was
+/// read inside that call, or the run doesn't keep the one that was), is put back as not handed in: nothing is frozen
+/// from the folder as it has become since, and the worker hands in again.
+/// </summary>
+internal sealed record HandInAgain(string AttemptId, string Why) : EngineeringCommand;
 /// <summary>
 /// The second step of handing in work that changes files: the worker sends back the token it was given for what was
 /// frozen (<see cref="EngineeringScheduler.CaptureToken"/>). Only then, and only if the attempt is still its task's
@@ -164,6 +178,12 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// </summary>
     public const string RunOver = "run_over", WrongRun = "wrong_run";
 
+    /// <summary>
+    /// Why a hand-in isn't frozen or confirmed: what would be frozen isn't what was read inside the call that handed
+    /// it in; or the first confirmation came after the time the worker was given for it.
+    /// </summary>
+    public const string NotAsPrepared = "not_as_prepared", ConfirmLate = "confirm_late";
+
     private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
     private readonly Func<string> newSecret = newSecret ?? (() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)).ToLowerInvariant());
 
@@ -261,7 +281,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             AskQuestion c => Ask(run, c, now),
             AnswerQuestion c => Answer(run, c, now),
             SubmitResult c => Submit(run, c, now),
-            ConfirmResult c => Confirm(run, c),
+            ConfirmResult c => Confirm(run, c, now),
+            Prepared c => Bound(run, c),
+            HandInAgain c => Unhanded(run, c, now),
             Freeze c => Frozen(run, c, now),
             Capture c => Captured(run, c),
             RecordChecks c => Checked(run, c),
@@ -646,7 +668,11 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (a.FrozenCommit != null)
             return (a.FrozenCommit, a.FrozenTree) == (c.Commit, c.Tree) ? new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId }
                 : No("already_frozen", $"This hand-in was frozen before, as commit {a.FrozenCommit}: it isn't frozen again as another.");
+        // What was read inside the call that handed it in is what is frozen for it, and nothing read since.
+        if (a.PreparedCommit != null && (a.PreparedCommit, a.PreparedTree) != (c.Commit, c.Tree))
+            return No(NotAsPrepared, $"This folder was read as commit {a.PreparedCommit} inside the call that handed it in: it isn't frozen as another ({c.Commit}).");
         (a.FrozenCommit, a.FrozenTree, a.FrozenAt, a.Deadline, a.Overdue) = (c.Commit, c.Tree, now, now.AddMinutes(run.Limits.LaunchMinutes), false);
+        (a.FrozenChanged, a.FrozenChangedCount) = (c.Changed == null ? null : [.. c.Changed], c.Changed == null ? null : c.ChangedCount ?? c.Changed.Count);
         t.Note = $"Its folder is frozen as commit {Short(c.Commit)}, which isn't its result yet: its worker has to confirm it.";
         t.TaskVersion++;
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
@@ -655,12 +681,50 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     private static string Short(string commit) => commit.Length > 12 ? commit[..12] : commit;
 
     /// <summary>
+    /// Notes what the folder of someone at work was read as, inside its own call to hand in (<see cref="Prepared"/>).
+    /// That alone hands nothing in: the hand-in that follows in the same call is bound to it. Read again in a later
+    /// call (the first came to nothing), the later reading stands.
+    /// </summary>
+    private static EngineeringResult Bound(EngineeringRun run, Prepared c)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
+        if (t.CurrentAttemptId != a.AttemptId) return No("superseded", "That attempt is over.");
+        if (a.WorkerId == Host || t.Kind is not (TaskKind.Implementation or TaskKind.Fix) || a.Status is not (AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked))
+            return No("not_at_work", "That attempt isn't at work on something that changes files, so there's no folder of its to read for a hand-in.");
+        if (string.IsNullOrWhiteSpace(c.Commit) || string.IsNullOrWhiteSpace(c.Tree)) return No("no_output", "There's no commit and tree holding what was read.");
+        (a.PreparedCommit, a.PreparedTree) = (c.Commit, c.Tree);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    /// <summary>
+    /// Puts a hand-in that is still to be frozen back as not handed in (<see cref="HandInAgain"/>): the attempt is at
+    /// work again, with its time to hand in from now, and the id it handed in under is free to hand in with again.
+    /// Nothing of the folder was read for it.
+    /// </summary>
+    private static EngineeringResult Unhanded(EngineeringRun run, HandInAgain c, DateTime now)
+    {
+        if (run.Phase == RunPhase.Cancelled) return No("cancelled", "This run was stopped.");
+        if (run.Attempt(c.AttemptId) is not { } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run.");
+        if (t.CurrentAttemptId != a.AttemptId) return No("superseded", "That attempt is over.");
+        if (!AttemptStatus.CapturePending(a) || a.WorkerId == Host || t.Kind is not (TaskKind.Implementation or TaskKind.Fix)) return No("not_submitted", "That attempt has no hand-in waiting to be frozen.");
+        (a.Status, a.PreparedCommit, a.PreparedTree, a.Summary, a.SubmittedAt, a.Deadline, a.Overdue) = (AttemptStatus.Running, null, null, null, null, now.AddMinutes(run.Limits.TaskMinutes), false);
+        Set(t, WorkStatus.Running);
+        t.Note = c.Why;
+        t.TaskVersion++;
+        // The hand-in never happened: the same call, sent again under the same id, is a hand-in and not the old answer given again.
+        foreach (var key in run.Receipts.Where(r => r.Value.Result.AttemptId == a.AttemptId && r.Value.Body.StartsWith(nameof(SubmitResult) + "{", StringComparison.Ordinal)).Select(r => r.Key).ToList())
+            run.Receipts.Remove(key);
+        return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+    }
+
+    /// <summary>
     /// A worker confirms what was frozen for its hand-in, and that commit and tree become its task's result: nothing
     /// else can. Whether the attempt is still the task's own is looked at again here, where nothing can change in
     /// between. A token for anything but what was frozen is refused and changes nothing. Confirmed again with the same
     /// token, it is answered as done.
     /// </summary>
-    private EngineeringResult Confirm(EngineeringRun run, ConfirmResult c)
+    private EngineeringResult Confirm(EngineeringRun run, ConfirmResult c, DateTime now)
     {
         var (a, t, refused) = Own(run, c.WorkerId, c.AttemptId);
         if (refused != null) return refused;
@@ -674,6 +738,11 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (a.Status != AttemptStatus.Submitted) return No("not_submitted", "Nothing is handed in for this attempt yet: call engineering_submit with a summary first. Its answer carries the token to confirm with.");
         if (a.FrozenCommit == null) return No("capture_pending", "LlamaTree hasn't frozen your folder yet, so there's nothing to confirm. Ask again in a moment (engineering_submit as you first sent it, or engineering_status): the answer then carries the token.");
         if (!right) return No("wrong_token", $"That token isn't for what was frozen for this attempt (commit {a.FrozenCommit}, tree {a.FrozenTree}). Nothing was recorded. Send the captureToken exactly as it was given to you.");
+        // In time, by the clock of this very turn: a first confirmation that comes after the time the worker was told it
+        // had is not taken, whether or not anyone has yet noticed that the time is up or stopped its session. (One
+        // that came in time and is sent again was answered above, or is answered from what was kept.)
+        if (a.Overdue || (a.Deadline is { } due && due <= now))
+            return No(ConfirmLate, $"The {run.Limits.LaunchMinutes} minutes you had to confirm what was frozen (commit {a.FrozenCommit}) are over, so nothing was recorded as your result. That commit is kept and your folder is left as it is; the task is held for the person, who decides what happens to it. Stop work on it.");
         (a.Status, a.OutputCommit, a.OutputTree, a.Deadline, a.Overdue) = (AttemptStatus.Accepted, a.FrozenCommit, a.FrozenTree, null, false);
         (t.OutputCommit, t.Note) = (a.FrozenCommit, null);
         Set(t, WorkStatus.Accepted);
@@ -996,8 +1065,10 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         {
             Capture o => (o.AttemptId, op.Kind is EngineeringOperation.Capture or EngineeringOperation.Integrate),
             Freeze o => (o.AttemptId, op.Kind == EngineeringOperation.Capture),
+            HandInAgain o => (o.AttemptId, op.Kind == EngineeringOperation.Capture),
             RecordChecks o => (o.AttemptId, op.Kind == EngineeringOperation.Verify),
-            Interrupt o => (o.AttemptId, op.Kind == EngineeringOperation.Reconcile),
+            // Past its time; or a hand-in that can't be frozen with certainty, whose session is no longer there to hand in again.
+            Interrupt o => (o.AttemptId, op.Kind is EngineeringOperation.Reconcile or EngineeringOperation.Capture),
             Fail o => (o.AttemptId, true),
             _ => (op.AttemptId, true),
         };
@@ -1010,6 +1081,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             null => new EngineeringResult(),
             Capture o => Captured(run, o),
             Freeze o => Frozen(run, o, now),
+            HandInAgain o => Unhanded(run, o, now),
             RecordChecks o => Checked(run, o),
             Fail o => Failed(run, o, now),
             Interrupt o => Interrupted(run, o),

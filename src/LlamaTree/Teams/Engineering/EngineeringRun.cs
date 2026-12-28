@@ -237,6 +237,16 @@ internal sealed class EngineeringAttempt
     /// </summary>
     public string? FrozenCommit { get; set; }
     public string? FrozenTree { get; set; }
+    /// <summary>
+    /// What the folder was read as inside the worker's own call to hand in, before that call was noted or answered:
+    /// the only commit and tree that can be frozen for the hand-in. Null for a hand-in made without that (by an
+    /// earlier LlamaTree), which is never frozen from the folder as it has become since.
+    /// </summary>
+    public string? PreparedCommit { get; set; }
+    public string? PreparedTree { get; set; }
+    /// <summary>The files that differ in what was frozen from where the task started (the first of them), and how many in all. Null where that wasn't read.</summary>
+    public List<string>? FrozenChanged { get; set; }
+    public int? FrozenChangedCount { get; set; }
     /// <summary>When the folder was frozen.</summary>
     public DateTime? FrozenAt { get; set; }
     public string Status { get; set; } = AttemptStatus.Reserved;

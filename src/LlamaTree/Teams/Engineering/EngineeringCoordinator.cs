@@ -41,6 +41,13 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
     /// </summary>
     public void Hold(string? why) => held = why;
 
+    /// <summary>
+    /// How a worker's call to hand in is taken, where something carries out the run's work: it reads the worker's
+    /// folder inside the call, before the hand-in is noted (<see cref="EngineeringDispatch.HandInAsync"/>). Null where
+    /// nothing does (tests of the rules alone): the hand-in is then sent as any command.
+    /// </summary>
+    public Func<SubmitResult, Task<EngineeringResult>>? HandIn { get; set; }
+
     /// <summary>The run as last committed. It's replaced, never changed: whoever holds it may read it freely.</summary>
     public EngineeringRun Run => Volatile.Read(ref current);
 
