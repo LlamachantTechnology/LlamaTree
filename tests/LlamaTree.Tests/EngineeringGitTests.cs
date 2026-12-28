@@ -134,7 +134,7 @@ public class EngineeringGitTests
     }
 
     [Fact]
-    public async Task A_commit_the_run_keeps_survives_gits_cleanup_and_only_the_runs_own_refs_are_let_go()
+    public async Task A_commit_the_run_keeps_survives_gits_cleanup()
     {
         using var f = new Fixture();
         var (a, b) = (f.Branch("A", "a.txt", "6\n"), f.Branch("B", "b.txt", "6\n"));
@@ -156,14 +156,6 @@ public class EngineeringGitTests
         f.Repo.Git("-c", "gc.reflogExpire=now", "-c", "gc.reflogExpireUnreachable=now", "gc", "-q", "--prune=now");
         Assert.Equal("commit", f.Repo.Git("cat-file", "-t", kept).Trim());
         Assert.Throws<InvalidOperationException>(() => f.Repo.Git("cat-file", "-t", lost));
-
-        // Letting go: this run's refs, and no branch, nor another run's.
-        var branches = f.Repo.Git("for-each-ref", "refs/heads");
-        Assert.Equal(1, await CandidateBuilder.ReleaseAsync(f.Repo.Root, "run1"));
-        Assert.Null(await CandidateBuilder.RetainedAsync(f.Repo.Root, "run1", "candidate"));
-        Assert.Equal(a, await CandidateBuilder.RetainedAsync(f.Repo.Root, "run2", "candidate"));
-        Assert.Equal(branches, f.Repo.Git("for-each-ref", "refs/heads"));
-        Assert.Equal(0, await CandidateBuilder.ReleaseAsync(f.Repo.Root, "run1"));
     }
 
     [Fact]

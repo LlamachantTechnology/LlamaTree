@@ -116,21 +116,6 @@ internal static partial class CandidateBuilder
         return r.Ok && IsSha(r.Text.Trim()) ? r.Text.Trim() : null;
     }
 
-    /// <summary>
-    /// Lets go of everything kept for <paramref name="runId"/>: its own refs and nothing else, no branch and no
-    /// worktree. The commits stay until Git next cleans up. How many refs were removed.
-    /// </summary>
-    public static async Task<int> ReleaseAsync(string repo, string runId)
-    {
-        var prefix = RefOf(runId, "x")[..^1];
-        var list = await GitService.RunAsync(repo, ["for-each-ref", "--format=%(refname)", prefix]);
-        if (!list.Ok) return 0;
-        var removed = 0;
-        foreach (var name in list.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Where(n => n.StartsWith(prefix, StringComparison.Ordinal)))
-            if ((await GitService.RunAsync(repo, ["update-ref", "--no-deref", "-d", name])).Ok) removed++;
-        return removed;
-    }
-
     // ---------------------------------------------------------------- what a worker produced
 
     /// <summary>
