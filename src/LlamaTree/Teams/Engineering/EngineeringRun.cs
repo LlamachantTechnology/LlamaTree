@@ -563,6 +563,12 @@ internal sealed class CheckStep
     /// <summary>Where it writes it, from the top of the copy; * stands for any part of a file's name. The step must write it itself, each go.</summary>
     public string? ReportPath { get; set; }
     /// <summary>
+    /// How many report files the step writes each go, when the person says (its shards: a runner that splits its tests
+    /// over several processes writes one each). A go that wrote another number isn't relied on. Null: not said, and
+    /// every file it wrote at <see cref="ReportPath"/> is read, however many.
+    /// </summary>
+    public int? ReportFiles { get; set; }
+    /// <summary>
     /// For a step that runs Python or Node tests: the application's module (Python) or specifier (Node) whose place the
     /// step's own interpreter is asked for (<see cref="ModuleProbe"/>, a preview). Null: not asked.
     /// </summary>
@@ -634,6 +640,8 @@ internal sealed class CheckProfile
 internal sealed class EngineeringEvidence
 {
     public string EvidenceId { get; set; } = "";
+    /// <summary>The run the checks were run for. A result is kept only by that run. Null in a run kept before this was noted, and for a result nobody ran (a test's).</summary>
+    public string? RunId { get; set; }
     public string ProfileId { get; set; } = "";
     public int ProfileVersion { get; set; }
     public string CandidateCommit { get; set; } = "";

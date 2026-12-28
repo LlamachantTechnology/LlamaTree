@@ -319,6 +319,80 @@ public class EngineeringReportTests
         Assert.Equal(0, good.Failed);
     }
 
+    [Theory]
+    // The suite's own count of its tests can't be read: it isn't passed over as if the suite gave none.
+    [InlineData("<testsuite name=\"s\" tests=\"three\"><testcase name=\"a\"/></testsuite>", "the suite \"s\" gives its tests as \"three\", which isn't a number", 0)]
+    [InlineData("<testsuite name=\"s\" tests=\"\"><testcase name=\"a\"/></testsuite>", "the suite \"s\" gives its tests as \"\"", 0)]
+    [InlineData("<testsuite name=\"s\" tests=\"-1\"><testcase name=\"a\"/></testsuite>", "the suite \"s\" gives its tests as \"-1\"", 0)]
+    [InlineData("<testsuite name=\"s\" tests=\"1.0\"><testcase name=\"a\"/></testsuite>", "the suite \"s\" gives its tests as \"1.0\"", 0)]
+    [InlineData("<testsuites tests=\"n/a\"><testsuite name=\"s\" tests=\"1\"><testcase name=\"a\"/></testsuite></testsuites>", "it gives its tests as \"n/a\"", 0)]
+    // How many failed, had an error or were skipped can't be read: it isn't read as none.
+    [InlineData("<testsuite name=\"s\" tests=\"1\" failures=\"one\"><testcase name=\"a\"/></testsuite>", "the suite \"s\" gives its failures as \"one\"", 0)]
+    [InlineData("<testsuite name=\"s\" tests=\"1\" errors=\"1e0\"><testcase name=\"a\"/></testsuite>", "the suite \"s\" gives its errors as \"1e0\"", 0)]
+    [InlineData("<testsuite name=\"s\" tests=\"1\" failures=\"?\" errors=\"2\"><testcase name=\"a\"/></testsuite>", "the suite \"s\" gives its failures as \"?\"", 2)]
+    [InlineData("<testsuite name=\"s\" tests=\"1\" skipped=\"some\"><testcase name=\"a\"/></testsuite>", "the suite \"s\" gives its skipped as \"some\"", 0)]
+    [InlineData("<testsuite name=\"s\" tests=\"1\" disabled=\"-\"><testcase name=\"a\"/></testsuite>", "the suite \"s\" gives its disabled as \"-\"", 0)]
+    public void A_JUnit_report_one_of_whose_totals_cant_be_read_shows_no_pass(string wrong, string problem, int knownFailed)
+    {
+        using var folder = new TempFolder();
+        var bad = TestReports.ReadJUnit(Write(folder, "bad.xml", wrong));
+        Assert.Contains(problem, bad.Problem);
+        Assert.Contains("can't be read", bad.Problem);
+        Assert.Equal((null, null, knownFailed > 0 ? knownFailed : (int?)null), (bad.Executed, bad.Names, bad.Failed));
+        // And so the step isn't a pass, though its command ended with 0.
+        static string Came(TestCount read) => CheckPolicy.Step(new CheckStep { Executable = "runner", Tests = true, Report = TestReports.JUnit, ReportPath = "r.xml" },
+            new StepEvidence { Ran = true, ExitCode = 0, Executed = read.Executed, Passed = read.Passed, Failed = read.Failed, Skipped = read.Skipped, Counted = read.Counted, Problem = read.Problem }).Outcome;
+        Assert.NotEqual(StepOutcome.Passed, Came(bad));
+
+        // The control: the same report with totals that are numbers and agree, with spaces around one as some runners write it.
+        var good = TestReports.ReadJUnit(Write(folder, "good.xml", "<testsuite name=\"s\" tests=\" 1 \" failures=\"0\" errors=\"0\" skipped=\"0\" disabled=\"0\"><testcase name=\"a\"/></testsuite>"));
+        Assert.Equal((null, 1, 0), (good.Problem, good.Passed, good.Failed));
+        Assert.Equal(StepOutcome.Passed, Came(good));
+    }
+
+    [Fact]
+    public void A_step_said_to_write_a_number_of_report_files_is_relied_on_only_when_it_wrote_that_many()
+    {
+        using var folder = new TempFolder();
+        static string Suite(string test) => $"<testsuite name=\"s\" tests=\"1\"><testcase name=\"{test}\"/></testsuite>";
+        var step = new CheckStep { Executable = "x", Tests = true, Report = TestReports.JUnit, ReportPath = "out/*.xml", ReportFiles = 3 };
+        var before = TestReports.Search(folder.Path, step.ReportPath);
+
+        // Two of its three shards wrote a report, and both list only passes: the third's tests aren't known.
+        Write(folder, "out/shard-1.xml", Suite("one"));
+        Write(folder, "out/shard-2.xml", Suite("two"));
+        var missing = TestReports.Read(step, "", folder.Path, before.Files);
+        Assert.Contains("is to write 3 report files at out/*.xml each go, and wrote 2: the tests of the missing one aren't known", missing.Problem);
+        Assert.Equal((null, null), (missing.Executed, missing.Names));
+
+        // The control: all three.
+        Write(folder, "out/shard-3.xml", Suite("three"));
+        var all = TestReports.Read(step, "", folder.Path, before.Files);
+        Assert.Equal((null, 3), (all.Problem, all.Passed));
+
+        // One more than was said is files nobody said were its own.
+        Write(folder, "out/shard-4.xml", Suite("four"));
+        Assert.Contains("and wrote 4: which of them are this go's isn't known", TestReports.Read(step, "", folder.Path, before.Files).Problem);
+
+        // Not said: every file it wrote is read, however many, as before; and what was said is kept with the run.
+        step.ReportFiles = null;
+        Assert.Equal((null, 4), (TestReports.Read(step, "", folder.Path, before.Files).Problem, TestReports.Read(step, "", folder.Path, before.Files).Passed));
+        step.ReportFiles = 3;
+        var kept = System.Text.Json.JsonSerializer.Deserialize<CheckStep>(System.Text.Json.JsonSerializer.Serialize(step, EngineeringRun.Json), EngineeringRun.Json)!;
+        Assert.Equal(3, kept.ReportFiles);
+        Assert.Null(System.Text.Json.JsonSerializer.Deserialize<CheckStep>("""{"executable":"x"}""", EngineeringRun.Json)!.ReportFiles);
+
+        // As a check's row gives it: only with a report, a whole number from 1, said back in how the check is judged; not given, nothing is held to a number.
+        var typed = EngineeringBoard.Typed("runner --shards 3", 60, "tests", TestReports.JUnit, "out/*.xml", 1, 3);
+        Assert.Equal(3, typed.ReportFiles);
+        Assert.Contains("3 files of it, no fewer and no more", EngineeringBoard.Judged(typed));
+        Assert.Null(EngineeringBoard.Typed("runner", 60, "tests", TestReports.JUnit, "out/*.xml", 1).ReportFiles);
+        Assert.DoesNotContain("files of it", EngineeringBoard.Judged(EngineeringBoard.Typed("runner", 60, "tests", TestReports.JUnit, "out/*.xml", 1)));
+        Assert.Contains("isn't known from a report", Assert.Throws<EngineeringBoard.SettingsConflict>(() => EngineeringBoard.Typed("runner", 60, "tests", EngineeringBoard.ByNames, "^ran (\\S+)", 1, 3)).Message);
+        Assert.Contains("is between 1 and", Assert.Throws<ArgumentException>(() => EngineeringBoard.Typed("runner", 60, "tests", TestReports.JUnit, "out/*.xml", 1, -2)).Message);
+        Assert.Contains("3 report files each go", Assert.Throws<EngineeringBoard.SettingsConflict>(() => EngineeringBoard.Typed("runner", 60, "command", "", "", 1, 3)).Message);
+    }
+
     // ---------------------------------------------------------------- reading a TRX report
 
     [Fact]

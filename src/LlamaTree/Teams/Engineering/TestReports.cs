@@ -351,6 +351,11 @@ internal static class TestReports
             if (now.Linked is { Count: > 0 } links)
                 return Not($"The report {links[0]}{(links.Count > 1 ? $" (and {links.Count - 1} more)" : "")} is a link to somewhere else, and a report is read only from inside the copy the checks ran in. Have the step write the file itself.");
             var fresh = now.Files.Where(f => before == null || !before.TryGetValue(f.Key, out var was) || was != f.Value).Select(f => f.Key).OrderBy(f => f, StringComparer.Ordinal).ToList();
+            // The step's shards, where the person said how many report files it writes each go: fewer is a go some of
+            // whose tests are in no report that was read, and more is files nobody said were its own.
+            if (step.ReportFiles is { } shards && fresh.Count > 0 && fresh.Count != shards)
+                return Not($"The step is to write {shards} report file{(shards == 1 ? "" : "s")} at {step.ReportPath} each go, and wrote {fresh.Count}: "
+                    + (fresh.Count < shards ? $"the tests of the missing {(shards - fresh.Count == 1 ? "one" : "ones")} aren't known, so this isn't all of them." : "which of them are this go's isn't known."));
             if (fresh.Count == 0)
                 return Not(now.Files.Count > 0
                     ? $"The report {step.ReportPath} was there before the step ran, and the step didn't write it again: it says nothing about this go."
@@ -427,7 +432,18 @@ internal static class TestReports
 
     private static TestCount Whole(Listed read) => read.Problem != null ? new TestCount(null, null, read.Failed > 0 ? read.Failed : null, null, null, read.Problem) : Counted(Counting.Report, read.Cases);
 
-    private static int Number(XElement e, string attribute) => int.TryParse((string?)e.Attribute(attribute), out var n) ? n : 0;
+    /// <summary>
+    /// A total a suite gives of itself (<paramref name="attribute"/>: tests, failures, errors, skipped, disabled): the
+    /// number, or null when it gives none. One that is there and isn't a whole number from 0 up can't be read, and is
+    /// never taken for none or for nothing said: <paramref name="problem"/> then says so, and the report isn't relied on.
+    /// </summary>
+    private static int? Total(XElement e, string attribute, string who, ref string? problem)
+    {
+        if ((string?)e.Attribute(attribute) is not { } said) return null;
+        if (int.TryParse(said.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n)) return n;
+        problem ??= $"{who} gives its {attribute} as \"{(said.Length > 40 ? said[..39] + "…" : said)}\", which isn't a number, so what it says of its tests can't be read.";
+        return null;
+    }
 
     /// <summary>What a TRX result's outcome says became of its test; null for one LlamaTree doesn't know.</summary>
     private static TestResult? Came(string outcome) => outcome switch
@@ -615,18 +631,19 @@ internal static class TestReports
             var who = at == root && at.Name.LocalName == "testsuites" ? "it" : $"the suite \"{(string?)at.Attribute("name")}\"";
             if (itself > 0) problem ??= $"{who} reports a failure of its own, outside any test case.";
             // A total is of the suite's own cases or of everything below it, as the runner has it: either will do, and nothing else.
-            if (int.TryParse((string?)at.Attribute("tests"), out var tests) && tests != own.Cases && tests != all.Cases)
+            if (Total(at, "tests", who, ref problem) is { } tests && tests != own.Cases && tests != all.Cases)
                 problem ??= all.Cases == 0 ? $"{who} says {tests} tests and lists none." : $"{who} says {tests} tests and lists {(own.Cases > 0 ? own.Cases : all.Cases)}, so the run was cut short.";
             if (at.Attribute("failures") != null || at.Attribute("errors") != null)
             {
-                var bad = Number(at, "failures") + Number(at, "errors");
+                // One of the two that can't be read leaves the other standing as failures known of; the report is already not relied on.
+                var (unread, bad) = (problem, (Total(at, "failures", who, ref problem) ?? 0) + (Total(at, "errors", who, ref problem) ?? 0));
                 known = Math.Max(known, bad);
-                if (bad != own.Failed && bad != all.Failed && bad != own.Marks && bad != all.Marks)
+                if (problem == unread && bad != own.Failed && bad != all.Failed && bad != own.Marks && bad != all.Marks)
                     problem ??= $"{who} says {bad} failed and lists {all.Failed} that did.";
             }
             // More skipped than are marked as skipped: a case that didn't run stands among those taken to have run, and
             // nothing says which. Fewer is let be: a case marked as skipped isn't counted as run, whatever the total says.
-            if ((at.Attribute("skipped") != null || at.Attribute("disabled") != null) && Number(at, "skipped") + Number(at, "disabled") is var idle && idle > all.Skipped)
+            if ((at.Attribute("skipped") != null || at.Attribute("disabled") != null) && (Total(at, "skipped", who, ref problem) ?? 0) + (Total(at, "disabled", who, ref problem) ?? 0) is var idle && idle > all.Skipped)
                 problem ??= $"{who} says {idle} skipped and lists {(all.Skipped == 0 ? "none that were" : all.Skipped == 1 ? "1 that was" : all.Skipped + " that were")}.";
             return all;
         }
