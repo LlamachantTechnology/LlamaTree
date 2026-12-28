@@ -745,7 +745,10 @@ internal static partial class EngineeringBoard
     // ---------------------------------------------------------------- what the person chose for a new run
 
     /// <summary>A check's command as it was written.</summary>
-    public static string Line(CheckStep s) => string.Join(' ', new[] { s.Executable }.Concat(s.Arguments).Select(p => p.Length == 0 || p.Any(char.IsWhiteSpace) ? $"\"{p}\"" : p));
+    public static string Line(CheckStep s) => Line(s.Executable, s.Arguments);
+
+    /// <summary>The same line from a command's parts, wherever they are kept: a record keeps them so, and its copy to share writes the line again from them (<see cref="RecordRedaction"/>).</summary>
+    public static string Line(string executable, IEnumerable<string> arguments) => string.Join(' ', new[] { executable }.Concat(arguments).Select(p => p.Length == 0 || p.Any(char.IsWhiteSpace) ? $"\"{p}\"" : p));
 
     /// <summary>
     /// A command line as a program and its arguments: split at spaces, with "double quotes" keeping a part together.

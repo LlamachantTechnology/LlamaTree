@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -19,14 +20,35 @@ internal sealed record MachineDetails(string? User, string? Home, string? Temp, 
 /// by default is the full one, and stays on this computer; this copy is made only when the person asks for it.
 /// </summary>
 /// <remarks>
-/// It works by rule, not by knowing what a secret is: an argument after a flag that names a secret, a value given to
-/// such a name, the sign-in part of a URL, and tokens in the shapes well-known services issue them. A secret in none
-/// of those shapes is not found, and the copy says so. Commit ids, trees and digests are left as they are: they are
-/// what the record is checked by.
+/// It works by rule, not by knowing what a secret is, and by what each part of a record is, not by looking for a
+/// value in everything:
+/// <list type="bullet">
+/// <item>A command in its parts (<c>executable</c> and <c>arguments</c>) has the value after an option that names a
+/// secret, and the value given to such a name, replaced (<see cref="Arguments"/>).</item>
+/// <item>A command written as a line, alone or inside a sentence LlamaTree wrote, is written again from those
+/// redacted parts. A text LlamaTree wrote that still shows such an option, or repeats a value taken out, with no
+/// parts to write it again from, is left out whole and says so: a sentence isn't mended word by word.</item>
+/// <item>What has a fixed set of values (outcomes, states, labels, ids, commits, digests, dates) is never searched
+/// for a value: a secret that happens to be "passed" doesn't take the outcomes with it.</item>
+/// <item>What people wrote (the goal, constraints, reasons, what a session said) keeps its words; a value taken out
+/// of a command is replaced there where it is written again and is six characters or longer, or stands right after
+/// its option.</item>
+/// </list>
+/// Everywhere, the sign-in part of a URL and tokens in the shapes well-known services issue them are replaced. A
+/// secret in none of those shapes and after no such option is not found, and the copy says so.
 /// </remarks>
 internal static partial class RecordRedaction
 {
     public const string Mark = "<redacted>";
+
+    /// <summary>What stands where a text was that quotes a command and couldn't be written again from the command's parts.</summary>
+    public const string LeftOutCommand = "Left out of the copy made to share: this text quotes a command with an option that names a secret, and couldn't be written again from the command's parts.";
+
+    /// <summary>What stands where a text was that repeats a value taken out of a command.</summary>
+    public const string LeftOutValue = "Left out of the copy made to share: this text repeats a value that was taken out of a command as a secret.";
+
+    /// <summary>A value shorter than this is only replaced in a command, in a text written again from one, and right after its option: two or three characters are found inside ordinary words.</summary>
+    public const int Shortest = 6;
 
     // Names that say what follows is a secret, as flags and settings spell them.
     [GeneratedRegex(@"(?i)(?:token|secret|passw(?:or)?d|pwd|api[-_]?key|access[-_]?key|private[-_]?key|credential|auth|bearer|connection[-_]?string|signature|sas)")]
@@ -39,51 +61,94 @@ internal static partial class RecordRedaction
     [GeneratedRegex(@"(?<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?<userinfo>[^/\s@""']+)@")]
     private static partial Regex UrlSignIn();
 
+    // A value given to a name in a URL's query: ?name=value or &name=value. Whether the name says it is a secret is asked of SecretName.
+    [GeneratedRegex(@"(?<=[?&])(?<name>[A-Za-z0-9_.\-]+)=(?<value>[^&#\s""'<>]+)")]
+    private static partial Regex UrlQuery();
+
     // Tokens in the shapes they are issued in: GitHub, OpenAI and Anthropic, Slack, AWS access keys, Google API keys, npm, and a signed web token.
     [GeneratedRegex(@"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|npm_[A-Za-z0-9]{30,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b")]
     private static partial Regex TokenShape();
 
-    /// <summary>How many places were redacted, by what was there.</summary>
+    /// <summary>How many places were redacted, by what was there, and what was learnt of the secrets on the way.</summary>
     internal sealed class Count
     {
         public int Arguments, Tokens, Machine, Repeated;
-        /// <summary>Every value that was replaced as a secret, as it was written: what is then looked for in everything else (<see cref="Again"/>). Null: not kept.</summary>
+        /// <summary>Every value that was replaced as a secret, as it was written. Null: not kept.</summary>
         public HashSet<string>? Values;
+        /// <summary>Each option that had its value replaced, as it was spelled, with that value: "--token" and "red", or "--signature=" and what followed.</summary>
+        public HashSet<(string Option, string Value)>? Options;
+        /// <summary>Where in the record a text was written again from a command's parts, and where one was left out.</summary>
+        public List<string> Regenerated = [], LeftOut = [];
 
         public void Saw(string value)
         {
-            // A value that is part of the mark itself would be found in every mark.
-            if (value.Length > 0 && !Mark.Contains(value, StringComparison.Ordinal)) Values?.Add(value);
+            if (value.Length > 0) Values?.Add(value);
+        }
+
+        public void Saw(string option, string value)
+        {
+            Saw(value);
+            if (value.Length > 0) Options?.Add((option, value));
         }
     }
 
     /// <summary>
-    /// A command's arguments with the ones that look like secrets replaced by <see cref="Mark"/>: the value after a
-    /// flag that names a secret, the value given to such a name in the same argument, the sign-in part of a URL, and
-    /// anything in a token's shape. The flag itself stays, so the command can still be read for what it does.
+    /// A command's arguments with the ones that look like secrets replaced by <see cref="Mark"/>: the value after an
+    /// option that names a secret, whatever that value begins with, the value given to such a name in the same
+    /// argument ("--name=value", "name:value"), the sign-in part of a URL, and anything in a token's shape. The option
+    /// itself stays, so the command can still be read for what it does.
     /// </summary>
-    public static List<string> Arguments(IReadOnlyList<string> arguments, Count? count = null)
+    /// <remarks>
+    /// An option is written with "-" or "--" before its name, or with "/" where that can't be a path: on Windows, and
+    /// elsewhere when nothing of that name is there (<paramref name="exists"/>). A value that opens a quote it doesn't
+    /// close was split at its spaces when the command was set (no shell reads a check's line): the arguments up to the
+    /// one that closes the quote are that one value, and all of them are replaced.
+    /// </remarks>
+    /// <param name="windows">Whether "/name" is always an option. Null: as on this computer.</param>
+    /// <param name="exists">Whether a path is there, asked only off Windows of an argument like "/name". Null: this computer's files.</param>
+    public static List<string> Arguments(IReadOnlyList<string> arguments, Count? count = null, bool? windows = null, Func<string, bool>? exists = null)
     {
-        var shown = new List<string>(arguments.Count);
-        var next = false;   // the argument before this one was a flag that names a secret, and this is its value
-        foreach (var a in arguments)
+        var slash = windows ?? OperatingSystem.IsWindows();
+        exists ??= static path => File.Exists(path) || Directory.Exists(path);
+        bool Option(string a)
         {
-            if (next && !a.StartsWith('-'))
+            if (a.Length < 2 || a.Contains('=') || a[0] is not ('-' or '/')) return false;
+            var name = a[0] == '-' ? a.TrimStart('-') : a[1..];
+            if (name.Length == 0 || name.Contains('/') || name.Contains('\\') || !SecretName().IsMatch(name)) return false;
+            return a[0] == '-' || slash || !exists(a);
+        }
+        var shown = new List<string>(arguments.Count);
+        string? after = null;   // the option before this argument names a secret, and this is its value
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var a = arguments[i];
+            if (after != null)
             {
-                next = false;
-                if (count != null) { count.Arguments++; count.Saw(a); }
-                shown.Add(Mark);
+                // A value in quotes that was split at its spaces: one value, to where the quote closes.
+                var last = i;
+                if (a.Length > 0 && (a[0] is '\'' or '"') && !(a.Length > 1 && a[^1] == a[0]))
+                    for (var j = i + 1; j < arguments.Count; j++)
+                        if (arguments[j].EndsWith(a[0])) { last = j; break; }
+                // An option that names a secret, standing where a value was expected, is replaced as one, and its own value after it too.
+                var option = last == i && Option(a);
+                if (count != null)
+                {
+                    count.Arguments += last - i + 1;
+                    if (!option) count.Saw(after, string.Join(' ', arguments.Skip(i).Take(last - i + 1)));
+                }
+                for (var j = i; j <= last; j++) shown.Add(Mark);
+                after = option ? a : null;
+                i = last;
                 continue;
             }
-            next = false;
             if (Named(a) is { } at)
             {
-                if (count != null) { count.Arguments++; count.Saw(a[(at + 1)..]); }
+                if (count != null) { count.Arguments++; count.Saw(a[..(at + 1)], a[(at + 1)..]); }
                 shown.Add(a[..(at + 1)] + Mark);
             }
             else
             {
-                if ((a.StartsWith('-') || a.StartsWith('/')) && !a.Contains('=') && SecretName().IsMatch(a) && !a.Contains(Path.DirectorySeparatorChar) && a.IndexOf('/', 1) < 0) next = true;
+                if (Option(a)) after = a;
                 shown.Add(Tokens(a, count));
             }
         }
@@ -92,8 +157,8 @@ internal static partial class RecordRedaction
 
     /// <summary>
     /// Where in <paramref name="argument"/> a value begins that is given to a name which says it is a secret: the first
-    /// "=" or ":" with such a name before it ("--token=abc", "/p:ApiKey=abc", "-p:Password=abc", "DB_PASSWORD=abc").
-    /// Null when there is none. A path or a URL isn't a name.
+    /// "=" or ":" with such a name before it ("--token=abc", "/p:ApiKey=abc", "-p:Password=abc", "DB_PASSWORD=abc",
+    /// "auth:abc"). Null when there is none. A path or a URL isn't a name.
     /// </summary>
     private static int? Named(string argument)
     {
@@ -107,18 +172,7 @@ internal static partial class RecordRedaction
         return null;
     }
 
-    /// <summary>A command as one line (as <see cref="EngineeringBoard.Line"/> writes it), with the same redactions made word by word.</summary>
-    public static string Line(string line, Count? count = null)
-    {
-        // Split where the line was joined: a quoted argument is one word, quotes kept.
-        var words = Regex.Matches(line, @"""[^""]*""|\S+").Select(m => m.Value).ToList();
-        if (words.Count == 0) return line;
-        var bare = words.Select(w => w.Length >= 2 && w[0] == '"' && w[^1] == '"' ? w[1..^1] : w).ToList();
-        var shown = Arguments(bare, count);
-        return string.Join(' ', shown.Select((s, i) => words[i].StartsWith('"') && s != Mark ? $"\"{s}\"" : s));
-    }
-
-    /// <summary>Text with URL sign-ins and anything in a token's shape replaced.</summary>
+    /// <summary>Text with URL sign-ins, values given to a secret's name in a URL's query, and anything in a token's shape replaced.</summary>
     public static string Tokens(string text, Count? count = null)
     {
         text = UrlSignIn().Replace(text, m =>
@@ -132,26 +186,13 @@ internal static partial class RecordRedaction
             }
             return m.Groups["scheme"].Value + Mark + "@";
         });
+        text = UrlQuery().Replace(text, m =>
+        {
+            if (!SecretName().IsMatch(m.Groups["name"].Value) || m.Groups["value"].Value == Mark) return m.Value;
+            if (count != null) { count.Tokens++; count.Saw(m.Groups["value"].Value); }
+            return m.Groups["name"].Value + "=" + Mark;
+        });
         return TokenShape().Replace(text, _ => { if (count != null) count.Tokens++; return Mark; });
-    }
-
-    /// <summary>
-    /// Text with every one of <paramref name="values"/> replaced wherever it is written: a value that was taken out of
-    /// a command as a secret is one in a sentence that repeats the command too. A value of six characters or more is
-    /// replaced wherever it occurs, also inside a longer word; a shorter one only where it stands by itself (no letter
-    /// or digit beside it), since two or three characters are found inside ordinary words.
-    /// </summary>
-    public static string Again(string text, IReadOnlyCollection<string> values, Count? count = null)
-    {
-        foreach (var value in values.OrderByDescending(v => v.Length).ThenBy(v => v, StringComparer.Ordinal))
-            for (var at = text.IndexOf(value, StringComparison.Ordinal); at >= 0; at = text.IndexOf(value, at, StringComparison.Ordinal))
-            {
-                if (value.Length < 6 && ((at > 0 && char.IsLetterOrDigit(text[at - 1])) || (at + value.Length < text.Length && char.IsLetterOrDigit(text[at + value.Length])))) { at += value.Length; continue; }
-                text = string.Concat(text.AsSpan(0, at), Mark, text.AsSpan(at + value.Length));
-                at += Mark.Length;
-                if (count != null) count.Repeated++;
-            }
-        return text;
     }
 
     /// <summary>Text with this computer's folders and names replaced: the home folder by ~, the temporary folder by &lt;temp&gt;, the account by &lt;user&gt; and the computer by &lt;host&gt;.</summary>
@@ -179,63 +220,210 @@ internal static partial class RecordRedaction
         return Swap(text, machine.Host, "<host>", wholeWord: true);
     }
 
-    /// <summary>The names under which a record holds a command, whole or in its parts.</summary>
-    private static readonly HashSet<string> CommandKeys = new(StringComparer.Ordinal) { "command", "asked", "line" };
+    /// <summary>What a string of a record is, by the name it is kept under and the name of what holds it: which decides what may be done to it.</summary>
+    private enum Part
+    {
+        /// <summary>One of a fixed set of values, or an id, a commit, a digest or a date: never searched for a secret's value.</summary>
+        Fixed,
+        /// <summary>Words a person or a session wrote: kept, with a value taken out of a command replaced where it is written again.</summary>
+        Written,
+        /// <summary>A command as one line.</summary>
+        Command,
+        /// <summary>A sentence LlamaTree wrote, which may quote a command or what one printed: written again from the command's parts, or left out.</summary>
+        Told,
+    }
+
+    private static readonly HashSet<string> FixedKeys = new(StringComparer.Ordinal)
+    {
+        "madeBy", "madeAt", "observations", "run", "status", "label", "wasCalled", "commit", "tree", "coverage", "checksText", "reviewsText", "attempt", "state", "stateText", "reviewed",
+        "required", "requiredText", "provider", "behaviour", "behaviourText", "startedFrom", "take", "takes", "outcome", "at", "output", "outputState", "brokenOutput", "outputDigest",
+        "names", "namesInAnyOrder", "knownBy", "grade", "report", "verdict", "combinedVerdict", "combinedReview", "of", "mode", "since", "kind", "kindText", "result", "resultTree", "reviewedTree",
+        "branchWasAt", "branchTree", "givenOutAt", "startedAt", "handedInAt", "endedAt", "handedIn", "wouldLand", "wouldLandTree", "lookedAt", "supersededAt", "keptAt", "targetTip", "movedTo",
+        "id", "hash", "identity", "checksTriedThere", "comparedWith", "evidence", "candidate", "reviewAttempt", "for", "origin", "reviews", "checks", "task", "before", "after",
+    };
+
+    private static readonly HashSet<string> WrittenKeys = new(StringComparer.Ordinal)
+    {
+        "goal", "reason", "constraints", "summary", "combinedSummary", "waivedBecause", "question", "title", "name", "expected", "role", "reviewer", "acceptance", "what", "from", "to",
+    };
+
+    private static readonly HashSet<string> CommandKeys = new(StringComparer.Ordinal) { "command", "asked", "startedAs" };
+
+    private static Part Of(string? holder, string key) => (holder, key) switch
+    {
+        ("decision", "text") => Part.Fixed,
+        // A set of checks by the name the person gave it, a task by its title, and a sentence about a go at the checks, under names that elsewhere hold an id.
+        ("beforeTheWork", "checks") or ("attempts", "task") => Part.Written,
+        ("missingEvidence", "what") => Part.Told,
+        ("requests", "decision") => Part.Written,
+        _ => CommandKeys.Contains(key) ? Part.Command : FixedKeys.Contains(key) ? Part.Fixed : WrittenKeys.Contains(key) ? Part.Written : Part.Told,
+    };
 
     /// <summary>
     /// A copy of <paramref name="record"/> to give to someone else. Every command has its secret-looking arguments
-    /// replaced, every text its tokens and this computer's folders and names, and the fingerprint of the computer the
-    /// checks ran on is left out. It says that it is such a copy, how many places were changed, and what the rules
-    /// can't find. The record it was made from isn't changed.
+    /// replaced in its parts, and is written again from those parts wherever it stands as a line; every text has its
+    /// tokens and this computer's folders and names replaced; and the fingerprint of the computer the checks ran on
+    /// is left out. It says that it is such a copy, how many places were changed, which texts were written again or
+    /// left out, and what the rules can't find. The record it was made from isn't changed.
     /// </summary>
-    public static JsonObject Shared(JsonObject record, MachineDetails? machine = null)
+    /// <param name="windows">As for <see cref="Arguments"/>.</param>
+    /// <param name="exists">As for <see cref="Arguments"/>.</param>
+    public static JsonObject Shared(JsonObject record, MachineDetails? machine = null, bool? windows = null, Func<string, bool>? exists = null)
     {
         machine ??= MachineDetails.Here();
+        static bool Strings(JsonNode? n) => n is JsonArray parts && parts.All(p => p is JsonValue v && v.TryGetValue<string>(out _));
+
+        // First, every command the record holds in its parts: what its line was, and what it is with the secrets
+        // out of its parts; and with that every value taken out, and each option it stood after.
+        var found = new Count { Values = new(StringComparer.Ordinal), Options = [] };
+        var lines = new Dictionary<string, string>(StringComparer.Ordinal);
+        Learn(record);
+        void Learn(JsonNode? node)
+        {
+            if (node is JsonArray a) { foreach (var item in a) Learn(item); return; }
+            if (node is JsonValue v && v.TryGetValue<string>(out var text)) { Tokens(text, found); return; }
+            if (node is not JsonObject o) return;
+            if (Strings(o["arguments"]))
+            {
+                var parts = o["arguments"]!.AsArray().Select(p => p!.GetValue<string>()).ToList();
+                var shown = Arguments(parts, found, windows, exists);
+                if (o["executable"] is JsonValue e && e.TryGetValue<string>(out var executable))
+                {
+                    var line = Machine(EngineeringBoard.Line(executable, shown), machine);
+                    lines[EngineeringBoard.Line(executable, parts)] = line;
+                    // As the record wrote it beside the parts, where that is another way of writing the same line.
+                    if (o["command"] is JsonValue c && c.TryGetValue<string>(out var written) && written.Length > 0) lines[written] = line;
+                }
+            }
+            foreach (var (_, child) in o) Learn(child);
+        }
+        var known = lines.Where(l => l.Key.Length > 0).OrderByDescending(l => l.Key.Length).ThenBy(l => l.Key, StringComparer.Ordinal).ToList();
+        // What a value is looked for as, where it is looked for: as written, without quotes around it, and as a URL or JSON writes it.
+        var values = found.Values.SelectMany(Forms).Where(v => v.Length >= Shortest).Distinct(StringComparer.OrdinalIgnoreCase).OrderByDescending(v => v.Length).ThenBy(v => v, StringComparer.Ordinal).ToList();
+        var options = found.Options.Select(o => o.Option).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var pairs = found.Options.Select(o => new Regex(Regex.Escape(o.Option) + (o.Option[^1] is '=' or ':' ? @"\s*" : @"(?:\s+|\s*[=:]\s*)") + @"[""']?" + "(?<value>" + Regex.Escape(o.Value.Trim('\'', '"')) + ")",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)).ToList();
+
         var copy = (JsonObject)record.DeepClone();
-        // Twice over the record. The first time only to learn every value the rules take for a secret, wherever it is
-        // first written: a sentence that repeats a command comes before the command in some places and after it in
-        // others. The second time for the copy, where each such value is then replaced in every text there is.
-        var found = new Count { Values = new(StringComparer.Ordinal) };
-        Walk(null, record.DeepClone(), found, []);
         var count = new Count();
-        var values = found.Values.ToList();
-        Walk(null, copy, count, values);
-        JsonNode? Walk(string? key, JsonNode? node, Count tally, IReadOnlyCollection<string> known)
+        Walk(null, null, "", copy);
+        JsonNode? Walk(string? holder, string? key, string path, JsonNode? node)
         {
             switch (node)
             {
                 case JsonObject o:
+                    // A command in its parts: its line is written again from them, whatever the line was.
+                    var parts = Strings(o["arguments"]) ? Arguments([.. o["arguments"]!.AsArray().Select(p => p!.GetValue<string>())], count, windows, exists) : null;
                     foreach (var name in o.Select(p => p.Key).ToList())
                     {
-                        // The command in its parts: redacted as parts, where a flag and its value are two of them.
-                        if (name == "arguments" && o[name] is JsonArray parts && parts.All(p => p is JsonValue v && v.TryGetValue<string>(out _)))
-                            o[name] = new JsonArray([.. Arguments([.. parts.Select(p => p!.GetValue<string>())], tally).Select(a => (JsonNode)Machine(Again(a, known, tally), machine, tally))]);
+                        var at = path.Length == 0 ? name : path + "." + name;
+                        if (name == "arguments" && parts != null) o[name] = new JsonArray([.. parts.Select(p => (JsonNode)(p == Mark ? p : Machine(Again(p), machine, count)))]);
+                        else if (name == "command" && parts != null && o["executable"] is JsonValue e && e.TryGetValue<string>(out var executable) && o[name] is JsonValue was && was.TryGetValue<string>(out var line))
+                        {
+                            var again = Machine(EngineeringBoard.Line(executable, parts), machine);
+                            if (again != line) { o[name] = again; if (parts.Contains(Mark)) count.Regenerated.Add(at); }
+                        }
                         // The computer the checks ran on, as a fingerprint of its system and where its programs are.
-                        else if (name == "machine" && o[name] is JsonValue) { o[name] = Mark; tally.Machine++; }
-                        else if (o[name] is { } child && Walk(name, child, tally, known) is var shownChild && !ReferenceEquals(shownChild, child)) o[name] = shownChild;
+                        else if (name == "machine" && o[name] is JsonValue) { o[name] = Mark; count.Machine++; }
+                        else if (o[name] is { } child && Walk(key, name, at, child) is var shownChild && !ReferenceEquals(shownChild, child)) o[name] = shownChild;
                     }
                     return o;
                 case JsonArray a:
-                    for (var i = 0; i < a.Count; i++) if (a[i] is { } item && Walk(key, item, tally, known) is var shownItem && !ReferenceEquals(shownItem, item)) a[i] = shownItem;
+                    // What is in a list is held by what holds the list, under the list's name.
+                    for (var i = 0; i < a.Count; i++) if (a[i] is { } item && Walk(holder, key, $"{path}[{i}]", item) is var shownItem && !ReferenceEquals(shownItem, item)) a[i] = shownItem;
                     return a;
-                case JsonValue v when v.TryGetValue<string>(out var text):
-                    var shown = key != null && CommandKeys.Contains(key) ? Line(text, tally) : Tokens(text, tally);
-                    shown = Machine(Again(shown, known, tally), machine, tally);
+                case JsonValue v when v.TryGetValue<string>(out var text) && key != null:
+                    var shown = Text(Of(holder, key), text, path);
                     return shown == text ? node : JsonValue.Create(shown);
                 default:
                     return node;
             }
         }
+
+        // A value taken out of a command, where it is written again and is long enough to be looked for.
+        string Again(string text)
+        {
+            foreach (var value in values)
+                for (var at = text.IndexOf(value, StringComparison.OrdinalIgnoreCase); at >= 0; at = text.IndexOf(value, at, StringComparison.OrdinalIgnoreCase))
+                {
+                    text = string.Concat(text.AsSpan(0, at), Mark, text.AsSpan(at + value.Length));
+                    at += Mark.Length;
+                    count.Repeated++;
+                }
+            return text;
+        }
+
+        string Text(Part part, string text, string path)
+        {
+            if (part == Part.Fixed) return Machine(Tokens(text, count), machine, count);
+            // Where a command the record holds in its parts is written out, it is written again from those parts;
+            // what is between is what the rules below are asked of.
+            var pieces = new List<(string Text, bool Command)> { (text, false) };
+            foreach (var (line, again) in known)
+                pieces = [.. pieces.SelectMany(p =>
+                {
+                    if (p.Command || !p.Text.Contains(line, StringComparison.Ordinal)) return [p];
+                    var between = p.Text.Split(line);
+                    return between.SelectMany((b, i) => i == 0 ? new[] { (b, false) } : [(again, true), (b, false)]);
+                })];
+            var written = new StringBuilder();
+            var changed = false;
+            foreach (var (piece, command) in pieces)
+            {
+                if (command) { written.Append(piece); changed = true; continue; }
+                var rest = Tokens(piece, count);
+                if (part == Part.Written)
+                {
+                    // A person's words stay: the value goes where it is written again, and where it stands right after its option.
+                    rest = Again(rest);
+                    foreach (var pair in pairs)
+                        rest = pair.Replace(rest, m => { count.Repeated++; return string.Concat(m.Value.AsSpan(0, m.Groups["value"].Index - m.Index), Mark); });
+                }
+                else
+                {
+                    // A sentence LlamaTree wrote isn't mended word by word: it would say something else than what was seen.
+                    var names = part == Part.Command ? SecretName().IsMatch(rest) : options.Any(o => rest.Contains(o, StringComparison.OrdinalIgnoreCase));
+                    if (names) { count.LeftOut.Add(path); return LeftOutCommand; }
+                    if (values.Any(v => rest.Contains(v, StringComparison.OrdinalIgnoreCase))) { count.LeftOut.Add(path); return LeftOutValue; }
+                }
+                written.Append(rest);
+            }
+            var shown = Machine(written.ToString(), machine, count);
+            if (changed && pieces.Any(p => p.Command && p.Text.Contains(Mark, StringComparison.Ordinal))) count.Regenerated.Add(path);
+            return shown;
+        }
+
         copy["shared"] = true;
         copy["redacted"] = new JsonObject
         {
             ["arguments"] = count.Arguments, ["tokens"] = count.Tokens, ["repeated"] = count.Repeated, ["machine"] = count.Machine,
+            // Which texts were written again from a command's redacted parts, and which were left out, each by where it is in this copy.
+            ["regenerated"] = new JsonArray([.. count.Regenerated.Select(p => (JsonNode)p)]), ["leftOut"] = new JsonArray([.. count.LeftOut.Select(p => (JsonNode)p)]),
             ["text"] = $"This is a copy made to share. {Places(count.Arguments + count.Tokens + count.Repeated)} that looked like a secret and {Places(count.Machine)} naming this computer (its account, home and temporary folders, name and fingerprint) "
-                + $"were replaced by {Mark}, ~, <temp>, <user> or <host>. That is done by rule (flags and names that say a secret follows, sign-ins in URLs, tokens in well-known shapes, and every value those rules replaced wherever else it is written): a secret written any other way is not found, so read it before you send it. "
+                + $"were replaced by {Mark}, ~, <temp>, <user> or <host>. That is done by rule. In a command: the value after an option that names a secret (--token, --password, /api-key, …) and the value given to such a name (--token=…, Password:…). "
+                + "Everywhere: sign-ins in URLs and tokens in well-known shapes. "
+                + $"A sentence of LlamaTree's that quotes such a command has the command written again from its redacted parts ({Texts(count.Regenerated.Count)}); one that couldn't be, or that repeats a value taken out, is left out whole and says so ({Texts(count.LeftOut.Count)}): \"regenerated\" and \"leftOut\" list them. "
+                + $"In what people wrote (the goal, constraints, reasons, what a session said) such a value is replaced where it is written again and is {Shortest} characters or longer, or stands right after its option. "
+                + "What has a fixed set of values (outcomes, states, ids, commits, digests, dates) is not searched. That is all that is done: a secret written any other way is not found, so read it before you send it. "
                 + "A command with a redacted argument can't be replayed from this copy.",
         };
         return copy;
     }
 
+    /// <summary>The ways a value may be written again: as it was, without quotes around it, as a URL writes it and as JSON does.</summary>
+    private static IEnumerable<string> Forms(string value)
+    {
+        foreach (var v in new[] { value, value.Trim('\'', '"') }.Distinct())
+        {
+            yield return v;
+            yield return Uri.EscapeDataString(v);
+            yield return System.Net.WebUtility.UrlEncode(v);
+            yield return System.Text.Json.JsonEncodedText.Encode(v).ToString();
+            yield return v.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        }
+    }
+
     private static string Places(int n) => n == 1 ? "1 place" : n + " places";
+
+    private static string Texts(int n) => n == 1 ? "1 text" : n + " texts";
 }

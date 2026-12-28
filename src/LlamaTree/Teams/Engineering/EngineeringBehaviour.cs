@@ -201,6 +201,8 @@ internal static class EngineeringBehaviour
         {
             ["version"] = set.Version, ["identity"] = set.Identity, ["kind"] = set.Kind, ["kindText"] = KindText(set.Kind), ["keptAt"] = set.At.ToString("o"), ["why"] = set.Why, ["startedFrom"] = set.BaseCommit,
             ["command"] = string.Join(' ', new[] { set.Command.Executable }.Concat(set.Command.Arguments)), ["seconds"] = set.Command.TimeoutSeconds,
+            // The same command in its parts: what a copy made to share writes the line again from (RecordRedaction).
+            ["executable"] = set.Command.Executable, ["arguments"] = new JsonArray([.. set.Command.Arguments.Select(a => (JsonNode)a)]),
             ["examples"] = new JsonArray([.. set.Examples.Select(x => (JsonNode)new JsonObject { ["name"] = x.Name, ["expected"] = x.Expected })]),
             ["files"] = new JsonArray([.. set.Files.Select(f => (JsonNode)new JsonObject { ["name"] = f.Name, ["hash"] = f.Hash, ["evaluator"] = f.Evaluator })]),
             ["earlier"] = new JsonArray([.. run.Acceptance.Where(s => s != set).Select(s => (JsonNode)new JsonObject { ["version"] = s.Version, ["identity"] = s.Identity, ["kind"] = s.Kind, ["keptAt"] = s.At.ToString("o"), ["why"] = s.Why })]),

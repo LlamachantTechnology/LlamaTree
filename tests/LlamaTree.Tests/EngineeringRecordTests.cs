@@ -181,7 +181,8 @@ public class EngineeringRecordTests
         var command = copy["checks"]![0]!["commands"]![0]!;
         Assert.Equal(["test", "--api-key", "<redacted>", "-p:Password=<redacted>", "--logger", "trx", "DB_PASSWORD=<redacted>", "https://<redacted>@example.invalid/feed", "~" + Path.DirectorySeparatorChar + "src"],
             command["arguments"]!.AsArray().Select(a => a!.GetValue<string>()));
-        Assert.Equal($"dotnet test --api-key <redacted> -p:Password=<redacted> --logger trx ~{Path.DirectorySeparatorChar}src", command["command"]!.GetValue<string>());
+        // The line is written again from the redacted parts, whatever the line was: here it left two of them out, and the copy's doesn't.
+        Assert.Equal($"dotnet test --api-key <redacted> -p:Password=<redacted> --logger trx DB_PASSWORD=<redacted> https://<redacted>@example.invalid/feed ~{Path.DirectorySeparatorChar}src", command["command"]!.GetValue<string>());
         Assert.Equal("Deploy with <redacted> for <user> on <host>", copy["goal"]!.GetValue<string>());
         // A name inside another word is not the account's name; the temporary folder goes before the home folder it is in.
         Assert.Equal($"\"cmd\" wrote <temp>{Path.DirectorySeparatorChar}llamatree-check-1 for undeborahs", copy["goes"]![0]!["note"]!.GetValue<string>());
@@ -191,14 +192,17 @@ public class EngineeringRecordTests
         var all = copy.ToJsonString();
         foreach (var secret in new[] { "s3cr3t-value", "hunter2", "pw123", "ghp_0123456789", "DEB-LAPTOP", "0123456789ab\"" }) Assert.DoesNotContain(secret, all);
         Assert.DoesNotContain(home.Replace("\\", "\\\\"), all);
-        // Three arguments in the parts and two in the line; a sign-in in a URL and a token in the goal.
-        Assert.Equal((5, 2), (copy["redacted"]!["arguments"]!.GetValue<int>(), copy["redacted"]!["tokens"]!.GetValue<int>()));
+        // Three arguments in the parts (the line is written again from them, and no longer counted for itself); a sign-in in a URL and a token in the goal.
+        Assert.Equal((3, 2), (copy["redacted"]!["arguments"]!.GetValue<int>(), copy["redacted"]!["tokens"]!.GetValue<int>()));
         Assert.Contains("a secret written any other way is not found", copy["redacted"]!["text"]!.GetValue<string>());
         Assert.Contains("can't be replayed from this copy", copy["redacted"]!["text"]!.GetValue<string>());
 
         // Nothing that isn't a secret is taken for one: an ordinary command comes through as it was.
         Assert.Equal(["test", "--no-build", "--filter", "Category=Fast", "-c", "Release", "tests/Auth.Tests"], RecordRedaction.Arguments(["test", "--no-build", "--filter", "Category=Fast", "-c", "Release", "tests/Auth.Tests"]));
-        Assert.Equal("npm run test -- --token <redacted>", RecordRedaction.Line("npm run test -- --token abc"));
+        // A command kept as a line only (a record of an earlier format) has no parts to be written again from, and a line isn't taken apart
+        // word by word: one that names a secret is left out whole, one that names none stays.
+        var lines = RecordRedaction.Shared(new JsonObject { ["checks"] = new JsonArray(new JsonObject { ["commands"] = new JsonArray(new JsonObject { ["command"] = "npm run test -- --token abc" }, new JsonObject { ["command"] = "npm run test" }) }) }, Machine);
+        Assert.Equal([RecordRedaction.LeftOutCommand, "npm run test"], lines["checks"]![0]!["commands"]!.AsArray().Select(c => c!["command"]!.GetValue<string>()));
     }
 
     [Fact]
