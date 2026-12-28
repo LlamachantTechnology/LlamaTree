@@ -84,7 +84,7 @@ public class EngineeringReplayTests
         // ---- A record that says otherwise than what happens here: said as a difference, by what differs, and never smoothed over.
         var other = record.DeepClone().AsObject();
         var go = other["goes"]!.AsArray().Last(g => S(g!["commit"]) == made && g["steps"] is JsonArray)!;
-        (go["steps"]![0]!["tests"], go["steps"]![0]!["passed"], go["steps"]![0]!["names"]) = (4, 4, "sha256:" + new string('0', 64));
+        (go["steps"]![0]!["tests"], go["steps"]![0]!["passed"], go["steps"]![0]!["namesInAnyOrder"]) = (4, 4, "sha256:" + new string('0', 64));
         var differs = await EngineeringReplay.ReplayAsync(Kept(files, other, "other.json"), b.Repo.Root, run: true, scratch: scratch);
         Assert.Equal(EngineeringReplay.Differed, S(differs["state"]));
         var differed = differs["results"]![0]!["differed"]!.AsArray().Select(d => S(d)!).ToList();
@@ -99,6 +99,17 @@ public class EngineeringReplayTests
         var old = await EngineeringReplay.ReplayAsync(Kept(files, earlier, "earlier.json"), b.Repo.Root, run: true, scratch: scratch);
         Assert.True(S(old["state"]) == EngineeringReplay.Matched, EngineeringReplay.Text(old));
         Assert.Equal(step.Arguments, old["commands"]![0]!["arguments"]!.AsArray().Select(a => S(a)!));
+
+        // ---- The tests are compared whatever order a runner lists them in; a record that holds only the list as written can't say more than that it differs.
+        Assert.Equal(EngineeringReplay.Unordered("h\n+ B\n- A"), EngineeringReplay.Unordered("- A\r\nh\n+ B"));
+        Assert.NotEqual(EngineeringReplay.Unordered("h\n+ B\n- A"), EngineeringReplay.Unordered("h\n+ B\n+ A"));
+        var written = record.DeepClone().AsObject();
+        var writtenGo = written["goes"]!.AsArray().Last(g => S(g!["commit"]) == made && g["steps"] is JsonArray)!;
+        writtenGo["steps"]![0]!.AsObject().Remove("namesInAnyOrder");
+        writtenGo["steps"]![0]!["names"] = "sha256:" + new string('0', 64);
+        var unsure = await EngineeringReplay.ReplayAsync(Kept(files, written, "written.json"), b.Repo.Root, run: true, scratch: scratch);
+        Assert.Empty(unsure["results"]![0]!["differed"]!.AsArray());
+        Assert.Contains(unsure["results"]![0]!["couldNot"]!.AsArray(), c => S(c)!.Contains("can't be told whether more than the order differs"));
     }
 
     [Fact]

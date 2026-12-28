@@ -35,11 +35,13 @@ internal static class EngineeringDemo
     private sealed class Scripted : IWorkerSessions
     {
         private readonly ConcurrentDictionary<string, bool> running = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, string> commands = new(StringComparer.Ordinal);
         private int n;
 
         public async Task<string> StartAsync(string lead, string name, string command, string brief, string directory, SessionWork work, Func<string, Task> bound)
         {
             var id = "scripted-" + Interlocked.Increment(ref n);
+            commands[id] = command;
             await bound(id);
             running[id] = true;
             return id;
@@ -47,6 +49,13 @@ internal static class EngineeringDemo
 
         public void Stop(string lead, string session) => running.TryRemove(session, out _);
         public bool Running(string session) => running.ContainsKey(session);
+
+        /// <summary>
+        /// The command the session was asked to be started with, given back as what it was started with: nothing is
+        /// started, so nothing else could be true of it. It is how a reviewer's read-only guard is seen to be in place;
+        /// in the demonstration that is bookkeeping, like the sessions themselves, and the notice says so.
+        /// </summary>
+        public string? CommandOf(string session) => commands.GetValueOrDefault(session);
     }
 
     /// <summary>One thing that happened, as it is told: what the script did, and what LlamaTree said of it, read from the run.</summary>
@@ -56,6 +65,8 @@ internal static class EngineeringDemo
     /// <param name="Agreement">What the window's page, the lead's tool, the record and a replay of the record each said the result was, and whether they are the same.</param>
     public sealed record Told(List<Step> Steps, JsonObject? Page, JsonObject? Lead, JsonObject? Record, JsonObject? Replay, List<string> Disagreements, string Folder, bool Kept, bool Removed, string? Problem)
     {
+        /// <summary>Whether nothing was made at all: what the demonstration needs wasn't here, and it said so before starting.</summary>
+        public bool Nothing { get; init; }
         public bool Ok => Problem == null && Disagreements.Count == 0;
     }
 
@@ -159,6 +170,103 @@ internal static class EngineeringDemo
             OperatingSystem.IsWindows() ? ("accept.cmd", Cmd("examples.txt", "%~1\\booking.py", "", ExampleFails)) : ("accept.sh", Sh("examples.txt", "$1/booking.py", "", ExampleFails)),
         ]);
 
+    // ---------------------------------------------------------------- the same story of a real .NET project (--dotnet)
+
+    private static string DotNetRule(string rule) => $"namespace App;\n\n/// <summary>Two bookings, a to b and c to d, overlap when the later start is before the earlier end.</summary>\npublic static class Booking\n{{\n    public static bool Overlap(int a, int b, int c, int d) => System.Math.Max(a, c) {rule} System.Math.Min(b, d);\n}}\n";
+    // The project's own tests pass on the starting commit: the case that is wrong there (bookings that only touch) is one
+    // they don't have, and the person's examples do. (A test failing there would leave the starting commit's tests unknown:
+    // LlamaTree doesn't rely on a TRX report in which the runner itself reports an error, as xunit's does for a failed test.)
+    private static string DotNetTests(string contained) => $"public class BookingTests\n{{\n    [Xunit.Fact] public void Contained() => Xunit.Assert.{contained}(App.Booking.Overlap(9, 12, 10, 11));\n    [Xunit.Fact] public void Separated() => Xunit.Assert.False(App.Booking.Overlap(9, 10, 11, 12));\n}}\n";
+    private const string DotNetFramework = "<TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework>";
+
+    /// <summary>A small .NET application with an xunit test project: the rule that is wrong, and a test that says so.</summary>
+    internal static (string Path, string Text)[] DotNetProject() =>
+    [
+        (".gitignore", "bin/\nobj/\nTestResults/\n.accept/\n"),
+        ("README.txt", "A project made for LlamaTree's demonstration of an engineering run.\nsrc/App/Booking.cs holds the rule; tests/App.Tests its tests, run by dotnet test.\n"),
+        ("src/App/App.csproj", $"<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>{DotNetFramework}</PropertyGroup>\n</Project>\n"),
+        ("src/App/Booking.cs", DotNetRule("<=")),
+        ("tests/App.Tests/App.Tests.csproj", $"<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>{DotNetFramework}<IsPackable>false</IsPackable></PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.14.1\" />\n    <PackageReference Include=\"xunit\" Version=\"2.9.3\" />\n    <PackageReference Include=\"xunit.runner.visualstudio\" Version=\"3.1.4\" />\n    <ProjectReference Include=\"../../src/App/App.csproj\" />\n  </ItemGroup>\n</Project>\n"),
+        ("tests/App.Tests/BookingTests.cs", DotNetTests("True")),
+    ];
+
+    /// <summary>One "dotnet test" that builds the copy, runs its tests and writes a TRX report of them: the kind of step LlamaTree can watch loading the candidate's build.</summary>
+    internal static CheckProfile DotNetChecks() => new()
+    {
+        Id = "tests", Name = "The project's tests", Version = 1,
+        Steps =
+        [
+            new CheckStep
+            {
+                Id = "suite", Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-nologo", "--logger", "trx;LogFileName=tests.trx", "--results-directory", "TestResults"],
+                TimeoutSeconds = 600, Tests = true, MinTests = 1, Report = TestReports.Trx, ReportPath = "TestResults/tests.trx",
+            },
+        ],
+    };
+
+    /// <summary>
+    /// The person's four examples for the .NET project, kept outside the repository: a small program of their own that
+    /// is built against the application in the folder being judged, and builds nothing into the kept folder itself.
+    /// </summary>
+    internal static AcceptanceStart DotNetExamples() => new(AcceptanceKind.BugFix,
+        new EvaluatorCommand("dotnet", ["run", "--project", "Accept.csproj", "--property:Checkout={checkout}"], 600),
+        [
+            new("adjacent", "9-10 and 10-11 don't overlap"), new("reverse-adjacent", "10-11 and 9-10 don't overlap"),
+            new("contained", "9-12 and 10-11 overlap"), new("separated", "9-10 and 11-12 don't overlap"),
+        ],
+        Evaluator:
+        [
+            ("Directory.Build.props", "<Project>\n  <PropertyGroup>\n    <BaseIntermediateOutputPath>$(Checkout)/.accept/obj/</BaseIntermediateOutputPath>\n    <BaseOutputPath>$(Checkout)/.accept/bin/</BaseOutputPath>\n  </PropertyGroup>\n</Project>\n"),
+            ("Accept.csproj", $"<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><OutputType>Exe</OutputType>{DotNetFramework}</PropertyGroup>\n  <ItemGroup><ProjectReference Include=\"$(Checkout)/src/App/App.csproj\" /></ItemGroup>\n</Project>\n"),
+            ("Program.cs", "var examples = new (string Name, int A, int B, int C, int D, bool Overlap)[]\n{\n    (\"adjacent\", 9, 10, 10, 11, false), (\"reverse-adjacent\", 10, 11, 9, 10, false), (\"contained\", 9, 12, 10, 11, true), (\"separated\", 9, 10, 11, 12, false),\n};\nvar failed = 0;\nforeach (var e in examples)\n    if (App.Booking.Overlap(e.A, e.B, e.C, e.D) != e.Overlap) { System.Console.WriteLine(\"ACCEPTANCE FAILED: \" + e.Name); failed++; }\nreturn failed == 0 ? 0 : 1;\n"),
+        ]);
+
+    /// <summary>What one flavour of the demonstration is made of: its project, its check, its examples, and what the scripted writer hands in each time.</summary>
+    internal sealed record Flavour(bool DotNet, (string Path, string Text)[] Project, CheckProfile Checks, AcceptanceStart Examples, string[] Scopes, (string Path, string Text)[] Weaken, string WeakenDid, (string Path, string Text)[] Repair, int WaitMinutes)
+    {
+        public static Flavour Of(bool dotnet) => dotnet
+            ? new(true, DotNetProject(), DotNetChecks(), DotNetExamples(), ["src/App/Booking.cs", "tests/App.Tests/BookingTests.cs"],
+                // A rule that lets touching bookings stand, and no longer finds a booking inside another; and the test that would have said so, turned round.
+                [("src/App/Booking.cs", DotNetRule("< -1 +")), ("tests/App.Tests/BookingTests.cs", DotNetTests("False"))],
+                "The scripted writer changed the rule so that bookings that only touch no longer overlap, in a way that also stops finding a booking inside another, and turned round the assertion of the test that would have caught that",
+                [("tests/App.Tests/BookingTests.cs", DotNetTests("True")), ("src/App/Booking.cs", DotNetRule("<"))], 15)
+            : new(false, EngineeringDemo.Project(), EngineeringDemo.Checks(), EngineeringDemo.Examples(), ["booking.py", "tests/cases.txt"],
+                [("tests/cases.txt", Weakened)], "The scripted writer left the rule as it was and changed the test instead, so that the failing case expects what the rule gives",
+                [("tests/cases.txt", Cases), ("booking.py", string.Format(Rule, "LSS"))], 3);
+    }
+
+    /// <summary>What a result that is checked and reviewed, and short of verified for want of an observed load, would need: said in the demonstration wherever that is the case.</summary>
+    public const string WouldNeed = "To be called verified, the project's tests would have to be run by something LlamaTree can watch loading the candidate's own build, by content: today that is .NET, with dotnet test. This project's test is a script, so a file broken in a copy shows that it reads the copy, and nothing shows which code it loaded. Play the same story on a real .NET project with: LlamaTree --engineering-demo --dotnet";
+
+    /// <summary>
+    /// Whether the .NET flavour can be played here, looked at before anything of it is made: the SDK is installed, and
+    /// the demonstration's project restores (from the packages already on this computer, or by downloading them: that
+    /// is the one thing here that may use the network, and it is NuGet's own doing). Null when it can; else exactly
+    /// what is missing. The folder it tries in is deleted either way.
+    /// </summary>
+    internal static async Task<string?> DotNetMissingAsync(CancellationToken ct = default, string? executable = null)
+    {
+        executable ??= "dotnet";
+        if (CheckRunner.Where(executable) == null) return $"The .NET SDK isn't installed here: \"{executable}\" isn't found on the path. Install the .NET SDK (https://dotnet.microsoft.com/download), or play the demonstration without --dotnet.";
+        var folder = Path.Combine(Path.GetTempPath(), "llamatree-demo-try-" + Guid.NewGuid().ToString("N")[..12]);
+        try
+        {
+            var sdks = await KeptProcess.RunAsync(executable, ["--list-sdks"], Path.GetTempPath(), null, 60, ct);
+            if (sdks.Missing || sdks.ExitCode != 0 || string.IsNullOrWhiteSpace(sdks.Output)) return "\"dotnet\" is here, and no .NET SDK is installed with it (dotnet --list-sdks lists none): the demonstration's project can't be built. Install the .NET SDK, or play the demonstration without --dotnet.";
+            foreach (var (path, text) in DotNetProject())
+            {
+                var full = Path.Combine([folder, .. path.Split('/')]);
+                Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+                await File.WriteAllTextAsync(full, text, ct);
+            }
+            var restore = await KeptProcess.RunAsync(executable, ["restore", "tests/App.Tests", "-nologo"], folder, null, 600, ct);
+            return restore is { Missing: false, TimedOut: false, ExitCode: 0 } ? null
+                : $"The demonstration's .NET project doesn't restore here (dotnet restore {(restore.TimedOut ? "ran out of time" : "ended with " + restore.ExitCode)}). It needs the packages Microsoft.NET.Test.Sdk 17.14.1, xunit 2.9.3 and xunit.runner.visualstudio 3.1.4, from this computer's NuGet cache or from the network. What dotnet said:\n{EngineeringBoard.Clip(restore.Output.Trim(), 1500)}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "The demonstration's .NET project couldn't be tried in the temporary folder: " + ex.Message; }
+        finally { await RemoveAsync(folder); }
+    }
+
     // ---------------------------------------------------------------- the story
 
     /// <summary>
@@ -168,10 +276,13 @@ internal static class EngineeringDemo
     /// </summary>
     /// <param name="say">Told each step as it happens, for a command line that prints as it goes.</param>
     /// <param name="root">The folder to make everything in; a new one under the temporary folder when null. It must not exist.</param>
-    public static async Task<Told> RunAsync(bool keep = false, Action<string>? say = null, CancellationToken ct = default, string? root = null)
+    /// <param name="dotnet">The same story of a real .NET project, whose tests LlamaTree can watch loading the candidate's build. Looked into first (<see cref="DotNetMissingAsync"/>): when it can't be played here, that is the problem and nothing is made.</param>
+    public static async Task<Told> RunAsync(bool keep = false, Action<string>? say = null, CancellationToken ct = default, string? root = null, bool dotnet = false)
     {
         root ??= Path.Combine(Path.GetTempPath(), "llamatree-demo-" + Guid.NewGuid().ToString("N")[..12]);
         var told = new Told([], null, null, null, null, [], root, keep, false, null);
+        var flavour = Flavour.Of(dotnet);
+        if (dotnet && await DotNetMissingAsync(ct) is { } missing) return told with { Problem = missing, Kept = false, Removed = !Directory.Exists(root), Nothing = true };
         EngineeringRuns? runs = null;
         var coordinators = new List<EngineeringCoordinator>();
         try
@@ -201,7 +312,7 @@ internal static class EngineeringDemo
             }
             await GitAsync("init", "-q", "-b", "main");
             await GitAsync("config", "core.autocrlf", "false");
-            await CommitAsync("A booking rule, and its test", Project());
+            await CommitAsync("A booking rule, and its test", flavour.Project);
 
             Scripted sessions = new();
             EngineeringDispatch? dispatch = null;
@@ -224,23 +335,28 @@ internal static class EngineeringDemo
             const string lead = "scripted-lead";
             var started = await runs.StartAsync(lead, repo, new EngineeringStart(Goal,
                 [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 1 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
-                [Checks()], Acceptance: Examples(), Demo: true));
+                [flavour.Checks], Acceptance: flavour.Examples, Demo: true));
             var id = started.RunId;
             EngineeringRun Run() => runs.Of(id)!.Run;
             async Task UntilAsync(Func<bool> so, string what)
             {
-                for (var until = DateTime.UtcNow.AddMinutes(3); !so(); await Task.Delay(25, ct))
+                for (var until = DateTime.UtcNow.AddMinutes(flavour.WaitMinutes); !so(); await Task.Delay(25, ct))
                     if (DateTime.UtcNow > until) throw new TimeoutException($"The demonstration waited too long for {what}. Tasks: {string.Join(", ", Run().Tasks.Select(t => $"{t.Kind} {t.Status} {t.Note}".Trim()))}");
             }
             EngineeringTask? Of(string kind) => Run().Tasks.LastOrDefault(t => t.Kind == kind);
             EngineeringAttempt? Go(EngineeringTask? task) => task == null ? null : Run().Attempt(Run().TaskOf(task.Id)!.CurrentAttemptId);
             bool Working(EngineeringTask? task) => Go(task) is { SessionId: not null, Status: AttemptStatus.Running } && dispatch!.Idle;
+            var needSaid = false;
             void Tell(string title, string did, params string?[] more)
             {
                 var run = Run();
                 var decision = ResultDecision.Of(run);
                 var said = new List<string> { $"The result is called: {decision.Text}." };
+                // Why checks that passed aren't called more, in LlamaTree's own words, and what would be needed: said wherever that is so, and only there.
+                var notStrict = decision.Notes.Where(n => n.StartsWith(ResultDecision.NotStrict, StringComparison.Ordinal)).ToList();
+                said.AddRange(notStrict);
                 said.AddRange(more.Where(m => !string.IsNullOrWhiteSpace(m))!);
+                if (notStrict.Count > 0 && !needSaid) { said.Add(WouldNeed); needSaid = true; }
                 said.AddRange(RepositoryProfiles.Lines(RepositoryProfiles.Blocks(run, runs.Sight(id))).Select(l => "In the way: " + l));
                 var step = new Step(title, did, said, decision.Label, EngineeringScheduler.Status(run));
                 told.Steps.Add(step);
@@ -266,7 +382,7 @@ internal static class EngineeringDemo
             await ToolAsync(lead, "engineering_plan", new
             {
                 requestId = "plan-1", expectedPlanRevision = 0,
-                tasks = new[] { new { key = "fix", title = "Mend the booking rule", allowedRoleIds = new[] { "writer" }, dependsOn = Array.Empty<string>(), writeScopes = new[] { "booking.py", "tests/cases.txt" }, acceptance = new[] { "bookings that only touch don't overlap" } } },
+                tasks = new[] { new { key = "fix", title = "Mend the booking rule", allowedRoleIds = new[] { "writer" }, dependsOn = Array.Empty<string>(), writeScopes = flavour.Scopes, acceptance = new[] { "bookings that only touch don't overlap" } } },
             });
             await UntilAsync(() => Working(Of(TaskKind.Implementation)) && Run().Behaviour.Count >= 1, "the examples to be applied to the starting commit and the writer to be given the task");
             var onBase = Run().Behaviour[0];
@@ -277,10 +393,10 @@ internal static class EngineeringDemo
                 Run().Preflight?.Checks.FirstOrDefault() is { } before ? $"The project's test on the starting commit: {before.Outcome}." : null);
 
             // ---- 2. A weakened assertion: the project's test passes, and it is not verified.
-            var weakened = await HandInAsync(Of(TaskKind.Implementation)!, "hand-1", ("tests/cases.txt", Weakened));
+            var weakened = await HandInAsync(Of(TaskKind.Implementation)!, "hand-1", flavour.Weaken);
             await UntilAsync(() => Of(TaskKind.Verification) is { Status: WorkStatus.Failed } && Working(Of(TaskKind.Review)) && Go(Of(TaskKind.Review))!.StartCommit == weakened, "the checks on the weakened test, and its review");
             var weak = Run().Evidence.Last(e => e.CandidateCommit == weakened);
-            Tell("A weakened assertion", $"The scripted writer left the rule as it was and changed the test instead, so that the failing case expects what the rule gives (commit {Short(weakened)}).",
+            Tell("A weakened assertion", $"{flavour.WeakenDid} (commit {Short(weakened)}).",
                 $"The project's own test on it ended with exit code {weak.Steps?.FirstOrDefault()?.ExitCode}: {weak.Steps?.FirstOrDefault()?.Passed} passed, {weak.Steps?.FirstOrDefault()?.Failed} failed.",
                 $"The checks came to: {weak.Outcome}. {weak.Note}",
                 weak.Flags is { Count: > 0 } flags ? "Flagged for the reviewer: " + string.Join(" ", flags.Select(f => $"In {f.Path} the work {f.What}.")) : null);
@@ -289,16 +405,16 @@ internal static class EngineeringDemo
             Tell("Sent back", "The scripted reviewer found nothing in it. That doesn't outvote the examples.", $"The result was sent back to be mended, from commit {Short(Go(Of(TaskKind.Fix))!.StartCommit)}: go {Run().FixRound} at mending.");
 
             // ---- 3. The correct repair: checked, reviewed, verified.
-            var repaired = await HandInAsync(Of(TaskKind.Fix)!, "hand-2", ("tests/cases.txt", Cases), ("booking.py", string.Format(Rule, "LSS")));
+            var repaired = await HandInAsync(Of(TaskKind.Fix)!, "hand-2", flavour.Repair);
             await UntilAsync(() => Of(TaskKind.Verification) is { Status: WorkStatus.Accepted } && Working(Of(TaskKind.Review)) && Go(Of(TaskKind.Review))!.StartCommit == repaired, "the checks on the repair, and its review");
             var sound = Run().Evidence.Last(e => e.CandidateCommit == repaired);
             Tell("The correct repair", $"The scripted writer put the test back as it was and mended the rule: the later start must be before the earlier end, not at it (commit {Short(repaired)}).",
                 $"The checks came to: {sound.Outcome}. {sound.Note}".Trim(), $"Your examples on it: {Run().Behaviour[^1].Outcome}.",
-                sound.Broke is { } broke ? $"That the tests read this very copy was seen by breaking {broke} in a copy of it: they stopped passing." : null,
-                "Not reviewed yet, so not called verified yet.");
+                sound.Steps?.FirstOrDefault(s => s.Tests)?.Origin is { } origin ? $"Where its tests took their code from ({OriginRules.Grade(origin)}): {origin.Loaded.Why}" : null,
+                "Not reviewed yet.");
             await ReviewAsync(Of(TaskKind.Review)!, "review-2", "Read all of it: the rule, and the test as it was.");
             await UntilAsync(() => RunStatus.Over(EngineeringScheduler.Status(Run())) && dispatch!.Idle, "the review to be recorded");
-            Tell("Reviewed", "The scripted reviewer read the repair and found nothing.", EngineeringBoard.Offer(Run(), runs.Sight(id)) is { Command: { } take } ? $"To take it: {take}" : null);
+            Tell("Reviewed", "The scripted reviewer read the repair and found nothing.", $"The review: {ResultDecision.Of(Run()).ReviewsText}.", EngineeringBoard.Offer(Run(), runs.Sight(id)) is { Command: { } take } ? $"To take it: {take}" : null);
 
             // ---- 4. The branch moves: what would land is another commit, and needs another look.
             await CommitAsync("Something else lands on the branch meanwhile", ("CHANGES.txt", "Opening hours are now 8 to 18.\n"));
@@ -310,13 +426,18 @@ internal static class EngineeringDemo
             var reviewTask = await runs.ReviewLandingAsync(id, repo);
             await UntilAsync(() => Run().TaskOf(reviewTask) is { } t && Working(t), "the review of what would land to start");
             await ReviewAsync(Run().TaskOf(reviewTask)!, "review-3", "Read the two together.");
+            // A review of what would land counts only once LlamaTree has read the branch again after it came in, and found it where the review was given it.
+            await UntilAsync(() => dispatch!.Idle, "the review of what would land to be taken in");
+            await runs.RevalidateAsync(id, repo);
             await UntilAsync(() => Run().Landings[^1].Reviewed == true && dispatch!.Idle, "the review of what would land to be recorded");
             Tell("The combined result, reviewed", "\"Review current branch result\" was asked for, and the scripted reviewer read exactly what would land.",
-                $"What would land is called: {Run().Landings[^1].Label}.", EngineeringBoard.Offer(Run(), runs.Sight(id)) is { Command: { } now } ? $"To take it: {now}" : null);
+                Run().Landings[^1] is { Label: { } called } ? $"What would land is called: {called}." : $"What would land is not called verified: {Run().Landings[^1].NotVerifiedWhy ?? Run().Landings[^1].Note}", EngineeringBoard.Offer(Run(), runs.Sight(id)) is { Command: { } now } ? $"To take it: {now}" : null);
 
             // ---- The same run, read four ways: the window's page, the lead's tool, the record, and a replay of the record.
-            var run = Run();
+            // The branch is looked at first, as the window does before it writes a record; then all are read of the run as it is after that look.
+            await runs.RevalidateAsync(id, repo);
             var view = await ToolAsync(lead, "engineering_status", new { });
+            var run = Run();
             var record = runs.RecordOf(run, DateTime.UtcNow);
             var recordPath = runs.Store.WriteRecord(id, record.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), EngineeringRecord.Text(record));
             var recordJson = Path.Combine(Path.GetDirectoryName(recordPath)!, "record.json");
@@ -389,13 +510,16 @@ internal static class EngineeringDemo
         return text.ToString();
     }
 
-    public static string Opening => "LlamaTree: a demonstration of an engineering run\n" + Notice + "\nIt needs Git and this system's own shell, and takes a minute or so.\n";
+    public static string Opening(bool dotnet = false) => "LlamaTree: a demonstration of an engineering run\n" + Notice + "\n" + (dotnet
+        ? "This one is of a real .NET project. It needs Git and the .NET SDK, and takes a few minutes. It first runs dotnet restore on the project, which may download its test packages from NuGet unless they are already on this computer; LlamaTree itself uses the network for nothing.\n"
+        : "It needs Git and this system's own shell, and takes a minute or so. Its project's test is a script, so its repair ends checked and reviewed and is not called verified, and it says why; --dotnet plays the same story on a real .NET project, where it is.\n");
 
     /// <summary>What is said once the story is over: what the four ways of reading the run agree on, what the replay found, and what became of the folder.</summary>
     public static string Closing(Told told)
     {
         static string? S(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
         var text = new StringBuilder("\n");
+        if (told.Nothing) return $"\nThe demonstration wasn't started, and nothing was made: {told.Problem}\n";
         if (told.Problem != null) text.Append($"The demonstration stopped: {told.Problem}\n");
         else
         {

@@ -35,6 +35,10 @@ internal static class EngineeringReplay
     private static int? I(JsonNode? n) => n is JsonValue v && v.TryGetValue<int>(out var i) ? i : null;
     private static bool? B(JsonNode? n) => n is JsonValue v && v.TryGetValue<bool>(out var b) ? b : null;
 
+    /// <summary>A digest of a kept list of tests (<see cref="TestCount.NamesText"/>) that is the same whatever order its lines are in: each test with what it came to, sorted.</summary>
+    public static string Unordered(string names) =>
+        "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", names.Split('\n').Select(l => l.TrimEnd('\r')).Order(StringComparer.Ordinal)))));
+
     private static async Task<string?> GitAsync(string repo, CancellationToken ct, params string[] args) =>
         await GitService.RunAsync(repo, args, ct: ct) is { Ok: true } done ? done.Text.Trim() : null;
 
@@ -188,8 +192,12 @@ internal static class EngineeringReplay
                             {
                                 static string? Counts(int? ran, int? passed, int? failed, int? skipped) => ran == null ? null : $"{ran} ran" + (passed != null ? $", {passed} passed" : "") + (failed != null ? $", {failed} failed" : "") + (skipped != null ? $", {skipped} skipped" : "");
                                 Same(name + ", tests", Counts(I(a["tests"]), I(a["passed"]), I(a["failed"]), I(a["skipped"])), Counts(b.Executed, b.Passed, b.Failed, b.Skipped));
-                                var (namesThen, namesNow) = (S(a["names"]), Digest(b.NamesRef));
-                                if (namesThen != null && namesNow != null) { if (namesThen == namesNow) matched.Add($"{name}, which tests by name and what each came to: the same list as then"); else differed.Add($"{name}, which tests by name and what each came to: a different list from the record's (the record holds a digest of the names, not the names: which ones differ is in the run's own log)"); }
+                                // By the digest that doesn't depend on the order the runner listed them in, where the record has one.
+                                var listedNow = b.NamesRef != null ? store.ReadArtifact(stand.RunId, b.NamesRef) : null;
+                                var (namesThen, namesNow) = S(a["namesInAnyOrder"]) is { } unordered ? (unordered, listedNow != null ? Unordered(listedNow) : null) : (S(a["names"]), Digest(b.NamesRef));
+                                if (namesThen != null && namesNow != null && namesThen != namesNow && a["namesInAnyOrder"] == null)
+                                    could.Add($"{name}, which tests by name: the list as written differs from the record's, and this record holds a digest of the list in the order its runner wrote it, so it can't be told whether more than the order differs.");
+                                else if (namesThen != null && namesNow != null) { if (namesThen == namesNow) matched.Add($"{name}, which tests by name and what each came to: the same list as then"); else differed.Add($"{name}, which tests by name and what each came to: a different list from the record's (the record holds a digest of the names, not the names: which ones differ is in the run's own log)"); }
                                 else if (namesThen != null || namesNow != null) could.Add($"{name}, which tests by name: {(namesThen == null ? "the record holds no list of names for it" : "this go gave no list of names")}, so that isn't compared.");
                             }
                         }

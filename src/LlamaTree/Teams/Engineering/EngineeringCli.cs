@@ -20,9 +20,12 @@ internal static class EngineeringCli
     public static bool Is(string[] args) => args.Length > 0 && args[0] is Replay or Share or Demo;
 
     public const string Usage = """
-        LlamaTree --engineering-demo [--keep]
+        LlamaTree --engineering-demo [--dotnet] [--keep]
             Plays a demonstration of an engineering run with scripted sessions and real Git, in a repository made for
             it under the temporary folder, and deletes it afterwards (--keep: leaves it to look at). No AI is started.
+            Its project's test is a script, and its repair ends checked and reviewed, not verified. --dotnet: the same
+            story of a real .NET project, which reaches verified; needs the .NET SDK, and runs dotnet restore, which
+            may download test packages unless they are cached.
         LlamaTree --engineering-replay <record.json> --repo <folder> [--run]
             Says what replaying a run's record needs and would run; with --run, runs the record's commands on the
             record's commit in a new copy and compares what they come to with the record. Lands nothing.
@@ -48,10 +51,11 @@ internal static class EngineeringCli
                 output.Write(EngineeringReplay.Text(report));
                 return report["state"]!.GetValue<string>() switch { EngineeringReplay.Preview or EngineeringReplay.Matched => Done, EngineeringReplay.Blocked => Cannot, _ => Differs };
             }
-            case [Demo] or [Demo, "--keep"]:
+            case [Demo, .. var options] when options.All(o => o is "--keep" or "--dotnet") && options.Distinct().Count() == options.Length:
             {
-                output.Write(EngineeringDemo.Opening);
-                var told = await EngineeringDemo.RunAsync(keep: args.Length > 1, say: output.Write, ct);
+                var dotnet = options.Contains("--dotnet");
+                output.Write(EngineeringDemo.Opening(dotnet));
+                var told = await EngineeringDemo.RunAsync(keep: options.Contains("--keep"), say: output.Write, ct, dotnet: dotnet);
                 output.Write(EngineeringDemo.Closing(told));
                 return told.Ok ? Done : told.Problem != null ? Cannot : Differs;
             }

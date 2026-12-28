@@ -100,7 +100,9 @@ internal static class EngineeringRecord
                 ["steps"] = e.Steps == null ? null : new JsonArray([.. e.Steps.Select((s, i) => (JsonNode)new JsonObject
                 {
                     ["command"] = s.Command, ["mustRunTests"] = s.Tests, ["ran"] = s.Ran, ["exitCode"] = s.ExitCode, ["tests"] = s.Executed, ["passed"] = s.Passed, ["failed"] = s.Failed, ["skipped"] = s.Skipped,
-                    ["namesTheStartingFolder"] = s.Mentioned, ["knownBy"] = s.Counted, ["names"] = Digest(s.NamesRef), ["problem"] = s.Problem, ["testedElsewhere"] = s.Elsewhere,
+                    ["namesTheStartingFolder"] = s.Mentioned, ["knownBy"] = s.Counted, ["names"] = Digest(s.NamesRef),
+                    // The same list whatever order the runner wrote it in (a runner needn't keep one): what a replay compares.
+                    ["namesInAnyOrder"] = s.NamesRef != null && output(s.NamesRef) is { } listed ? EngineeringReplay.Unordered(listed) : null, ["problem"] = s.Problem, ["testedElsewhere"] = s.Elsewhere,
                     // What the step came to, which its exit code alone doesn't say, and what limits what is known of it.
                     ["outcome"] = s.Outcome, ["conflict"] = s.Conflict, ["countOnlyWhy"] = s.CountOnlyWhy, ["clipped"] = s.Clipped, ["truncated"] = s.Truncated, ["said"] = EngineeringBoard.StepText(s),
                     ["noticedBrokenFile"] = e.NoticedSteps != null && i < e.NoticedSteps.Count ? e.NoticedSteps[i] : null,

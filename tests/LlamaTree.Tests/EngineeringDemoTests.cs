@@ -13,13 +13,20 @@ public class EngineeringDemoTests
 {
     private static string? S(JsonNode? n) => n?.GetValue<string>();
 
-    [Fact]
-    public async Task The_demonstration_shows_the_issue_a_weakened_assertion_refused_the_repair_verified_and_a_moved_branch_reviewed_again_and_every_reading_of_it_agrees()
+    /// <param name="dotnet">
+    /// False: the project whose test is a script, which needs only Git and a shell. Its repair is checked, reviewed
+    /// clean and not called verified, with LlamaTree's reason and what verified would need. True: the same story of a
+    /// real .NET project, built, restored and tested for real by "dotnet test" (as the positive control of
+    /// <see cref="EngineeringCombinedReviewTests"/> is), whose test process is seen to load the candidate's build: verified.
+    /// </param>
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task The_demonstration_shows_the_issue_a_weakened_assertion_refused_the_repair_called_verified_only_where_its_tests_were_seen_to_load_it_and_a_moved_branch_reviewed_again_and_every_reading_of_it_agrees(bool dotnet)
     {
+        var label = dotnet ? ResultLabel.Verified : ResultLabel.ChecksPassed;
         using var home = new TempFolder();
         var root = home.File("demo");
         var said = new List<string>();
-        var told = await EngineeringDemo.RunAsync(keep: true, say: said.Add, root: root);
+        var told = await EngineeringDemo.RunAsync(keep: true, say: said.Add, root: root, dotnet: dotnet);
         Assert.True(told.Problem == null, told.Problem);
         Assert.Empty(told.Disagreements);
         Assert.True(told.Ok);
@@ -30,28 +37,48 @@ public class EngineeringDemoTests
         var (issue, weakened, sentBack, repair, reviewed, moved, combined) = (told.Steps[0], told.Steps[1], told.Steps[2], told.Steps[3], told.Steps[4], told.Steps[5], told.Steps[6]);
         // The issue: the examples don't hold on the starting commit, and its own test fails there.
         Assert.Contains(issue.Said, s => s.Contains("failed-expectation") && s.Contains("doesn't hold there"));
-        Assert.Contains(issue.Said, s => s == "The project's test on the starting commit: failed.");
+        // (The .NET project's own tests don't have the case that is wrong, and pass there: only the examples show the issue.)
+        Assert.Contains(issue.Said, s => s == $"The project's test on the starting commit: {(dotnet ? "passed" : "failed")}.");
         // The weakened assertion: the project's own command ends well with every test passing, and it is not verified.
         Assert.Contains(weakened.Said, s => s.Contains("ended with exit code 0: 2 passed, 0 failed"));
         Assert.Contains(weakened.Said, s => s.StartsWith("The checks came to: failed.") && s.Contains("the examples you gave for this run don't hold"));
+        if (dotnet) Assert.Contains(weakened.Said, s => s == "Flagged for the reviewer: In tests/App.Tests/BookingTests.cs the work rewrote an assertion.");
         Assert.NotEqual(ResultLabel.Verified, weakened.Label);
         Assert.NotEqual(ResultLabel.Verified, sentBack.Label);
         Assert.Contains(sentBack.Said, s => s.Contains("sent back to be mended"));
         // The repair: passed and held to the examples, and not verified until someone has read it.
         Assert.Contains(repair.Said, s => s.StartsWith("The checks came to: passed."));
-        Assert.Contains(repair.Said, s => s.Contains("breaking booking.py in a copy"));
+        Assert.Contains(repair.Said, s => s.StartsWith($"Where its tests took their code from ({(dotnet ? OriginGrade.Strict : OriginGrade.Noticed)}): "));
         Assert.NotEqual(ResultLabel.Verified, repair.Label);
-        Assert.Equal(ResultLabel.Verified, reviewed.Label);
+        Assert.Equal(label, reviewed.Label);
+        Assert.Contains(reviewed.Said, s => s == "The review: clean.");
+        var everything = told.Steps.SelectMany(s => s.Said).ToList();
+        if (dotnet)
+        {
+            // Seen to load the candidate's own build: nothing is said to be short of anything.
+            Assert.Contains(repair.Said, s => s.Contains("App.dll"));
+            Assert.DoesNotContain(everything, s => s.StartsWith(ResultDecision.NotStrict) || s == EngineeringDemo.WouldNeed);
+        }
+        else
+        {
+            // Checked and reviewed clean, and called what that is: with LlamaTree's own reason, and once what verified would need.
+            Assert.Equal("The result is called: Checks passed, not verified.", reviewed.Said[0]);
+            Assert.Contains(reviewed.Said, s => s.StartsWith(ResultDecision.NotStrict) && s.Contains("which shows that they read the copy, and not which application code they loaded"));
+            Assert.Single(everything, s => s == EngineeringDemo.WouldNeed);
+            Assert.Contains("--engineering-demo --dotnet", EngineeringDemo.WouldNeed);
+            Assert.DoesNotContain(told.Steps, s => s.Label == ResultLabel.Verified);
+            Assert.DoesNotContain(everything, s => System.Text.RegularExpressions.Regex.IsMatch(s, @"called: [Vv]erified"));
+        }
         // The branch moved: what would land is another commit, checked and read by nobody until the review that is offered is made.
         Assert.Contains(moved.Said, s => s.Contains("nobody has reviewed them together"));
         Assert.Contains(moved.Said, s => s.StartsWith("In the way: ") && s.EndsWith("You can: Review current branch result."));
         Assert.DoesNotContain(combined.Said, s => s.StartsWith("In the way: "));
-        Assert.Contains(combined.Said, s => s == "What would land is called: verified.");
+        Assert.Contains(combined.Said, s => dotnet ? s == "What would land is called: verified." : s.StartsWith("What would land is not called verified: ") && s.Contains("not which application code they loaded"));
 
         // ---- Read four ways, and each says the same: a demonstration, what the result is called, which commit, what there is to take.
         var (page, lead, record, replay) = (told.Page!, told.Lead!, told.Record!, told.Replay!);
         Assert.Equal([EngineeringDemo.Notice, EngineeringDemo.Notice, EngineeringDemo.Notice, EngineeringDemo.Notice], new[] { S(page["demo"]), S(lead["demo"]), S(record["demo"]), S(replay["demo"]) });
-        Assert.Equal([ResultLabel.Verified, ResultLabel.Verified, ResultLabel.Verified, ResultLabel.Verified],
+        Assert.Equal([label, label, label, label],
             new[] { S(page["decision"]!["label"]), S(lead["decision"]!["label"]), S(record["decision"]!["label"]), S(replay["recordSays"]!["label"]) });
         var result = S(record["result"]!["commit"])!;
         Assert.Equal([result, result, result], new[] { S(page["decision"]!["commit"]), S(lead["decision"]!["commit"]), S(replay["targets"]![0]!["commit"]) });
@@ -74,7 +101,7 @@ public class EngineeringDemoTests
         Assert.NotNull(record["numbers"]!["sessions"]);
         // And a wrong word in any one of them is found: the comparison isn't a formality.
         var other = told with { Lead = lead.DeepClone().AsObject(), Disagreements = [] };
-        other.Lead!["decision"]!["label"] = ResultLabel.ChecksPassed;
+        other.Lead!["decision"]!["label"] = dotnet ? ResultLabel.ChecksPassed : ResultLabel.Verified;
         Assert.Contains(EngineeringDemo.Disagreements(other), d => d.StartsWith("What the result is called: "));
         Assert.Contains(EngineeringDemo.Disagreements(told with { Replay = new JsonObject { ["state"] = EngineeringReplay.Differed, ["results"] = new JsonArray() } }), d => d.Contains("The replay of the record came to \"differed\""));
 
@@ -83,7 +110,7 @@ public class EngineeringDemoTests
         Assert.Equal(["data", "repo"], Directory.EnumerateDirectories(root).Select(Path.GetFileName).Where(n => !n!.StartsWith("repo-eng-")).Order());
         Assert.True(File.Exists(Path.Combine(root, "data", EngineeringFeature.FileName)));
         var closing = EngineeringDemo.Closing(told);
-        Assert.Contains("agree on what the result is called (Verified)", closing);
+        Assert.Contains($"agree on what the result is called ({(dotnet ? "Verified" : "Checks passed, not verified")})", closing);
         Assert.Contains("Kept, as asked: " + root, closing);
         Assert.EndsWith(EngineeringDemo.Notice + "\n", closing);
     }
@@ -112,6 +139,12 @@ public class EngineeringDemoTests
         var (code, said) = await CliAsync(EngineeringCli.Demo);
         Assert.True(code == EngineeringCli.Done, said);
         Assert.StartsWith("LlamaTree: a demonstration of an engineering run\n" + EngineeringDemo.Notice, said);
+        // It says before it starts what it will not show, and at the repair that it is not verified, why, and what would be needed.
+        Assert.Contains("its repair ends checked and reviewed and is not called verified", said);
+        Assert.Contains("The result is called: Checks passed, not verified.", said);
+        Assert.Contains(ResultDecision.NotStrict, said);
+        Assert.Contains(EngineeringDemo.WouldNeed, said);
+        Assert.DoesNotContain("The result is called: Verified", said);
         Assert.EndsWith(EngineeringDemo.Notice + "\n", said);
         foreach (var title in new[] { "1. The issue", "2. A weakened assertion", "4. The correct repair", "6. The branch moved", "7. The combined result, reviewed", "The same run, read four ways" }) Assert.Contains(title, said);
         var folder = System.Text.RegularExpressions.Regex.Match(said, @"The demonstration's folder was deleted: (.+llamatree-demo-[0-9a-f]{12})\r?\n").Groups[1].Value;
@@ -122,6 +155,24 @@ public class EngineeringDemoTests
         Assert.Empty(new EngineeringRuns(data.Path).Store.Load().Runs);
         // Asked for wrongly: the usage, and nothing is played.
         Assert.Equal(EngineeringCli.Cannot, (await CliAsync(EngineeringCli.Demo, "--forever")).Code);
+        Assert.Equal(EngineeringCli.Cannot, (await CliAsync(EngineeringCli.Demo, "--dotnet", "--dotnet")).Code);
+    }
+
+    [Fact]
+    public async Task The_dotnet_demonstration_says_before_it_starts_that_a_restore_may_download_and_without_the_sdk_says_what_is_missing_and_makes_nothing()
+    {
+        Assert.Contains("runs dotnet restore on the project, which may download its test packages from NuGet unless they are already on this computer", EngineeringDemo.Opening(dotnet: true));
+        Assert.DoesNotContain("restore", EngineeringDemo.Opening());
+        // No SDK by that name: said, with what to do, and no folder of the try is left.
+        var tries = Directory.EnumerateDirectories(Path.GetTempPath(), "llamatree-demo-try-*").ToHashSet();
+        var missing = await EngineeringDemo.DotNetMissingAsync(executable: "llamatree-no-such-dotnet");
+        Assert.Contains("The .NET SDK isn't installed here: \"llamatree-no-such-dotnet\" isn't found on the path.", missing);
+        Assert.Contains("or play the demonstration without --dotnet", missing);
+        Assert.Empty(Directory.EnumerateDirectories(Path.GetTempPath(), "llamatree-demo-try-*").Except(tries));
+        // What is told then: nothing was started and nothing made, and it ends as unable to.
+        var told = new EngineeringDemo.Told([], null, null, null, null, [], "nowhere", false, true, missing) { Nothing = true };
+        Assert.False(told.Ok);
+        Assert.StartsWith("\nThe demonstration wasn't started, and nothing was made: The .NET SDK isn't installed here", EngineeringDemo.Closing(told));
     }
 
     [Fact]
