@@ -389,7 +389,9 @@ internal static class TestReports
             }
         }
         if (cut && !string.IsNullOrEmpty(step.CountPattern)) return Not("It printed more than is kept, so the number of tests it printed can't be read for certain. Have it write a report file, or print less.");
-        return Count(step, output) is { } n ? new TestCount(Counting.Count, n, null, null, null) : new TestCount(null, null, null, null, null);
+        if (Count(step, output, out var unread) is { } n) return new TestCount(Counting.Count, n, null, null, null);
+        return unread == null ? new TestCount(null, null, null, null, null)
+            : Not($"What it printed gives the number of tests as \"{(unread.Length > 40 ? unread[..39] + "…" : unread)}\", which isn't a number, so how many ran isn't known: that is never taken for none. Change the pattern so that it takes the number out, or have the step write a report file.");
     }
 
     /// <summary>Totals from the results, with each of them by name unless there are more than <see cref="MaxNames"/>: then the totals stand, and say why they stand alone.</summary>
@@ -398,15 +400,33 @@ internal static class TestReports
             all.Count <= MaxNames ? all : null,
             CountOnly: all.Count <= MaxNames ? null : $"It showed {all.Count:N0} tests, more than the {MaxNames:N0} that are kept by name: they are known by number only.");
 
-    /// <summary>How many tests <paramref name="output"/> says ran, by the step's pattern; null when it has none, or it's no pattern, or nothing matches.</summary>
-    public static int? Count(CheckStep step, string output)
+    /// <summary>
+    /// How many tests <paramref name="output"/> says ran, by the step's pattern; null when it has none, or it's no
+    /// pattern, or nothing matches, or what any match takes out isn't a whole number from 0 up ("unknown", nothing at
+    /// all, a number too large): what can't be read is never counted as none.
+    /// </summary>
+    public static int? Count(CheckStep step, string output) => Count(step, output, out _);
+
+    /// <summary>As <see cref="Count(CheckStep, string)"/>; <paramref name="unread"/> is what stood where a number should and wasn't one, when that is why there is no count.</summary>
+    public static int? Count(CheckStep step, string output, out string? unread)
     {
+        unread = null;
         if (string.IsNullOrEmpty(step.CountPattern)) return null;
         try
         {
             var matches = Regex.Matches(output, step.CountPattern, RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
             if (matches.Count == 0) return null;
-            return matches.Sum(m => m.Groups.Count > 1 && int.TryParse(m.Groups[1].Value, out var n) ? n : 0);
+            long sum = 0;
+            foreach (Match m in matches)
+            {
+                var said = m.Groups.Count > 1 ? m.Groups[1].Value : m.Value;
+                if (m.Groups.Count < 2 || !int.TryParse(said, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) || (sum += n) > int.MaxValue)
+                {
+                    unread = said;
+                    return null;
+                }
+            }
+            return (int)sum;
         }
         catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException)
         {
@@ -493,10 +513,13 @@ internal static class TestReports
         var top = root.Elements(ns + "Results").Elements().Where(Result).ToList();
         var every = root.Elements(ns + "Results").Descendants().Where(Result).ToList();
         var rows = every.Where(e => !Around(e)).ToList();
+        // One summary, with one set of totals: a second of either may say something else, and nothing says which is the run's.
+        var (summaries, totals) = (root.Descendants(ns + "ResultSummary").ToList(), root.Descendants(ns + "Counters").ToList());
         var summary = root.Elements(ns + "ResultSummary").FirstOrDefault();
         var counters = summary?.Elements(ns + "Counters").FirstOrDefault();
 
-        string? problem = null;
+        string? problem = summaries.Count > 1 ? $"it has {summaries.Count} summaries of the run, and a run has one: which of them is this run's isn't known."
+            : totals.Count > 1 ? $"its summary has {totals.Count} sets of totals, and a run has one: which of them is this run's isn't known." : null;
         var cases = new List<TestSeen>();
         var above = 0;   // results that say they failed with no row inside them that did
         var failed = new Dictionary<string, int>(StringComparer.Ordinal);   // the rows whose result is "Failed", by name: how many of each
@@ -506,7 +529,7 @@ internal static class TestReports
             if (name.Length == 0) { problem ??= "a result in it has no test name."; continue; }
             var outcome = Outcome(r);
             var result = Came(outcome);
-            if (outcome is "pending" or "inprogress" or "disconnected" or "passedbutrunaborted") problem ??= $"the result of {name} is \"{(string?)r.Attribute("outcome")}\": the run didn't finish.";
+            if (outcome is "pending" or "inprogress" or "disconnected" or "passedbutrunaborted" or "aborted") problem ??= $"the result of {name} is \"{(string?)r.Attribute("outcome")}\": the run didn't finish.";
             if (result == null) problem ??= $"the result of {name} is {(outcome.Length == 0 ? "not given" : $"\"{(string?)r.Attribute("outcome")}\", which LlamaTree doesn't know")}.";
             if (Around(r))
             {
@@ -521,6 +544,10 @@ internal static class TestReports
             cases.Add(new TestSeen(new TestCase(name, name.StartsWith(cls + ".", StringComparison.Ordinal) ? "" : cls, "", project, framework), result ?? TestResult.Skipped));
         }
         var known = cases.Count(c => c.Result == TestResult.Failed) + above;
+        // A failure any other summary or set of totals says of the run is known of, though it isn't the one read below.
+        if (summaries.Count > 1 || totals.Count > 1)
+            known = Math.Max(known, Math.Max(summaries.Any(s => ((string?)s.Attribute("outcome") ?? "").ToLowerInvariant() is "failed" or "error") ? 1 : 0,
+                totals.Max(t => t.Attributes().Sum(a => FailedKinds.Contains(a.Name.LocalName.ToLowerInvariant()) && int.TryParse(a.Value, out var n) && n > 0 ? n : 0))));
 
         // Its own totals must be what it lists: a run cut short leaves a file that lists less.
         if (summary == null) problem ??= "it has no summary of the run, so the run may not have finished.";
@@ -554,8 +581,8 @@ internal static class TestReports
                 // exactly the rows with that very result: one counted under another kind than its row says is a
                 // file whose totals and rows are of different runs, though the sum of them is the same.
                 foreach (var a in counters.Attributes().Where(a => !a.IsNamespaceDeclaration))
-                    if (a.Name.LocalName.ToLowerInvariant() is var kind && kind is not ("total" or "executed") && !PassedKinds.Contains(kind) && said[kind] >= 0
-                        && (FailedKinds.Contains(kind) ? said[kind] != by.GetValueOrDefault(kind) : said[kind] > by.GetValueOrDefault(kind)))
+                    if (a.Name.LocalName.ToLowerInvariant() is var kind && kind is not ("total" or "executed") && said[kind] >= 0
+                        && (FailedKinds.Contains(kind) || PassedKinds.Contains(kind) ? said[kind] != by.GetValueOrDefault(kind) : said[kind] > by.GetValueOrDefault(kind)))
                         return $"its totals say {said[kind]} under \"{a.Name.LocalName}\", and it lists {by.GetValueOrDefault(kind)} with that result.";
                 return null;
             }
@@ -563,6 +590,10 @@ internal static class TestReports
             // The totals count each row, or each test once whatever its rows: either will do, all of them the same way, and nothing else.
             if (Differs(rows) is { } byRow && (top.Count == rows.Count && !top.Any(Around) ? byRow : Differs(top)) is { } byTest)
                 problem ??= Said("total") == top.Count && top.Count != rows.Count ? byTest : byRow;
+            // A total of results that never came to an end is a run that didn't finish, whatever its rows say.
+            foreach (var a in counters.Attributes().Where(a => !a.IsNamespaceDeclaration))
+                if (a.Name.LocalName.ToLowerInvariant() is var kind and ("passedbutrunaborted" or "aborted" or "disconnected" or "inprogress" or "pending") && said[kind] > 0)
+                    problem ??= $"its totals count {said[kind]} under \"{a.Name.LocalName}\": the run didn't finish.";
             // A failure the totals count is one, though no result shows it.
             known = Math.Max(known, Said(FailedKinds) ?? 0);
         }
@@ -594,6 +625,11 @@ internal static class TestReports
         }
         if (root.Descendants(ns + "RunInfo").Where(i => ((string?)i.Attribute("outcome") ?? "").Equals("Error", StringComparison.OrdinalIgnoreCase)).ToList().FirstOrDefault(i => !Announced(i)) is { } wrong)
             (known, problem) = (Math.Max(known, 1), problem ?? $"it reports an error in the run itself ({Short(wrong.Value)}).");
+        // What the summary itself holds of the run beside what was printed (an error with its message, what went to the
+        // error stream, an exception): the run saying something went wrong with it. xUnit's line accounts for a test
+        // that failed and for nothing here: a real run of one failing test leaves only what it printed (StdOut).
+        if (summaries.SelectMany(s => s.Elements(ns + "Output").Elements()).FirstOrDefault(o => o.Name.LocalName != "StdOut" && !string.IsNullOrWhiteSpace(o.Value)) is { } own)
+            (known, problem) = (Math.Max(known, 1), problem ?? $"its summary reports an error of the run itself ({Short(own.Value)}).");
         return Kept(cases, known, problem);
     }
 

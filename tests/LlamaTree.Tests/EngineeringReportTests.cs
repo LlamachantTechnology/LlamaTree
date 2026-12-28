@@ -592,6 +592,131 @@ public class EngineeringReportTests
     }
 
     [Fact]
+    public void A_pass_counted_as_one_of_an_aborted_run_is_not_a_pass_though_the_row_and_the_summary_say_it_is()
+    {
+        using var folder = new TempFolder();
+        TestCount Read(string text) => TestReports.ReadTrx(Write(folder, Guid.NewGuid().ToString("N") + ".trx", text), folder.Path);
+        static string One(string counters, string row = "Passed") => "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>"
+            + $"<UnitTestResult testId=\"A\" testName=\"suite.A\" outcome=\"{row}\"/></Results><ResultSummary outcome=\"Completed\"><Counters {counters}/></ResultSummary></TestRun>";
+
+        // The control: one row that passed, counted as one that passed.
+        var clean = Read(One("total=\"1\" executed=\"1\" passed=\"1\" passedButRunAborted=\"0\" failed=\"0\""));
+        Assert.Equal((null, 1, 1), (clean.Problem, clean.Executed, clean.Passed));
+
+        // The same row, counted as a pass of a run that was aborted: the totals are of another kind than the row, and
+        // say the run didn't finish. Neither is one clean pass.
+        var aborted = Read(One("total=\"1\" executed=\"1\" passed=\"0\" passedButRunAborted=\"1\" failed=\"0\""));
+        Assert.Contains("its totals say 0 under \"passed\", and it lists 1 with that result", aborted.Problem);
+        Assert.Equal((null, null), (aborted.Executed, aborted.Names));
+        // The row says so too, and the totals agree with it kind by kind: still a run that didn't finish.
+        Assert.Contains("the run didn't finish", Read(One("total=\"1\" executed=\"1\" passed=\"0\" passedButRunAborted=\"1\" failed=\"0\"", "PassedButRunAborted")).Problem);
+        // A pass counted as a warning, where the row says passed (and the other way about): not the row's kind.
+        Assert.Contains("its totals say 0 under \"passed\", and it lists 1 with that result", Read(One("total=\"1\" executed=\"1\" passed=\"0\" warning=\"1\" failed=\"0\"")).Problem);
+        Assert.Contains("its totals say 1 under \"passed\", and it lists 0 with that result", Read(One("total=\"1\" executed=\"1\" passed=\"1\" warning=\"0\" failed=\"0\"", "Warning")).Problem);
+        // A total of results that never came to an end, beside rows that all did.
+        foreach (var kind in new[] { "disconnected", "inProgress", "pending" })
+            Assert.Contains($"its totals say 1 under \"{kind}\", and it lists 0 with that result", Read(One($"total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\" {kind}=\"1\"")).Problem);
+        // A test that was aborted is a failure, and beside it the run isn't one that finished, though the totals are its rows'.
+        var cut = Read(One("total=\"1\" executed=\"1\" passed=\"0\" failed=\"0\" aborted=\"1\"", "Aborted"));
+        Assert.Contains("the result of suite.A is \"Aborted\": the run didn't finish", cut.Problem);
+        Assert.Equal(1, cut.Failed);
+        Assert.NotNull(Read(One("total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\" aborted=\"1\"")).Problem);
+        // A go that ended well with that report shows no pass.
+        var step = new CheckStep { Executable = "dotnet", Tests = true, Report = TestReports.Trx, ReportPath = "r.trx" };
+        Assert.Equal(StepOutcome.Inconclusive, CheckPolicy.Step(step, new StepEvidence { Ran = true, ExitCode = 0, Executed = aborted.Executed, Failed = aborted.Failed, Counted = aborted.Counted, Problem = aborted.Problem }).Outcome);
+    }
+
+    [Fact]
+    public void A_second_summary_or_a_second_set_of_totals_leaves_the_report_not_relied_on()
+    {
+        using var folder = new TempFolder();
+        TestCount Read(string text) => TestReports.ReadTrx(Write(folder, Guid.NewGuid().ToString("N") + ".trx", text), folder.Path);
+        Assert.Null(Read(Trx(AllPass)).Problem);
+
+        // The first summary is of a run that finished with three passes. A second says the run failed.
+        var two = Read(Trx(AllPass).Replace("</TestRun>", "<ResultSummary outcome=\"Failed\"><Counters total=\"3\" executed=\"3\" passed=\"2\" failed=\"1\"/></ResultSummary></TestRun>"));
+        Assert.Contains("it has 2 summaries of the run", two.Problem);
+        Assert.Equal((null, null), (two.Executed, two.Names));
+        Assert.True(two.Failed >= 1);   // the failure the second one counts is known of
+        // The same summary twice is no better: which of them is the run's isn't said.
+        Assert.Contains("it has 2 summaries of the run", Read(Trx(AllPass).Replace("</TestRun>", "<ResultSummary outcome=\"Completed\"><Counters total=\"3\" executed=\"3\" passed=\"3\" failed=\"0\"/></ResultSummary></TestRun>")).Problem);
+        // One summary with two sets of totals, the second of which counts a failure.
+        var totals = Read(Trx(AllPass).Replace("</ResultSummary>", "<Counters total=\"3\" executed=\"3\" passed=\"2\" failed=\"1\"/></ResultSummary>"));
+        Assert.Contains("its summary has 2 sets of totals", totals.Problem);
+        Assert.True(totals.Failed >= 1);
+        // A summary put somewhere else than under the run is one too.
+        Assert.Contains("it has 2 summaries of the run", Read(Trx(AllPass).Replace("<Results>", "<Results><ResultSummary outcome=\"Aborted\"/>")).Problem);
+    }
+
+    [Fact]
+    public void An_error_the_summary_reports_of_the_run_stands_beside_xUnits_line_for_a_test_that_failed()
+    {
+        using var folder = new TempFolder();
+        TestCount Read(string text) => TestReports.ReadTrx(Write(folder, Guid.NewGuid().ToString("N") + ".trx", text.Replace("ROOT", folder.Path)), folder.Path);
+        const string Summary = "<ResultSummary outcome=\"Failed\">", Error = "<ResultSummary outcome=\"Error\">", Infos = "<RunInfos>";
+        // What the real run printed, which the logger keeps in the summary as it was (xunit 2.9.3, adapter 3.1.4): no error of the run.
+        const string Printed = "<Output><StdOut>[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v3.1.4+50e68bbb8b (64-bit .NET 10.0.16)\r\n[xUnit.net 00:00:00.19]   Discovering: App.Tests\r\n"
+            + "[xUnit.net 00:00:00.30]       Assert.True() Failure\r\n[xUnit.net 00:00:00.31]   Finished:    App.Tests\r\n</StdOut></Output>";
+
+        // The control, with what was printed put back where the runner wrote it: one test failed, and the report is sound.
+        var real = Read(XunitOneFailed.Replace(Infos, Printed + Infos));
+        Assert.Equal((null, 2, 1, 1), (real.Problem, real.Executed, real.Passed, real.Failed));
+        Assert.Equal((null, 2), (Read(XunitOneFailed.Replace(Infos, "<Output><StdOut></StdOut><StdErr> </StdErr></Output>" + Infos)).Problem, 2));
+
+        // Beside xUnit's line for the test that failed, the summary says of the run itself that the host failed: that
+        // is an error of the run, which the line doesn't account for, whatever the summary's outcome is.
+        foreach (var summary in new[] { Summary, Error })
+        {
+            var host = Read(XunitOneFailed.Replace(Summary, summary).Replace(Infos, "<Output><ErrorInfo><Message>Test host process crashed</Message></ErrorInfo></Output>" + Infos));
+            Assert.Contains("its summary reports an error of the run itself (Test host process crashed)", host.Problem);
+            Assert.Equal((null, null), (host.Executed, host.Names));
+            Assert.True(host.Failed >= 1);
+            Assert.Contains("its summary reports an error of the run itself (The active test run was aborted.)", Read(XunitOneFailed.Replace(Summary, summary).Replace(Infos, Printed.Replace("</Output>", "<StdErr>The active test run was aborted.</StdErr></Output>") + Infos)).Problem);
+            Assert.Contains("its summary reports an error of the run itself", Read(XunitOneFailed.Replace(Summary, summary).Replace(Infos, "<Output><Exception>System.OutOfMemoryException</Exception></Output>" + Infos)).Problem);
+        }
+        // The same beside tests that all passed: a failure though no test is listed as one.
+        var passed = Read(Trx(AllPass).Replace("<Counters", "<Output><ErrorInfo><Message>Test host process crashed</Message></ErrorInfo></Output><Counters"));
+        Assert.Contains("its summary reports an error of the run itself (Test host process crashed)", passed.Problem);
+        Assert.Equal(1, passed.Failed);
+    }
+
+    [Fact]
+    public void A_number_of_tests_that_isnt_a_number_is_not_a_count_of_none()
+    {
+        var step = new CheckStep { Executable = "x", Tests = true, CountPattern = @"Passed: (\S+) tests" };
+        TestCount Read(string output) => TestReports.Read(step, output, ".", null);
+        StepEvidence Did(TestCount read) => new() { Ran = true, ExitCode = 0, Executed = read.Executed, Passed = read.Passed, Failed = read.Failed, Counted = read.Counted, Problem = read.Problem };
+
+        // The control: a count of none is one, and a baseline of it has no test to go missing.
+        var none = Read("Passed: 0 tests\n");
+        Assert.Equal((Counting.Count, 0, null), (none.Counted, none.Executed, none.Problem));
+        Assert.Equal(7, Read("Passed: 3 tests\nPassed: 4 tests\n").Executed);
+
+        // "unknown" where the number stands: nothing says how many ran, and that is never none.
+        var unknown = Read("Passed: unknown tests\n");
+        Assert.Equal((null, null), (unknown.Executed, unknown.Counted));
+        Assert.Contains("gives the number of tests as \"unknown\", which isn't a number", unknown.Problem);
+        Assert.Null(TestReports.Count(step, "Passed: unknown tests\n"));
+        // One line of several that can't be read leaves the whole unknown.
+        Assert.Null(Read("Passed: 3 tests\nPassed: unknown tests\n").Executed);
+        // A number too large to be one, a negative one and one with a sign are none of them a count.
+        Assert.Null(Read("Passed: 99999999999999999999 tests\n").Executed);
+        Assert.Null(Read("Passed: -1 tests\n").Executed);
+        // A pattern that takes no number out says nothing of how many.
+        Assert.Null(TestReports.Count(new CheckStep { Executable = "x", Tests = true, CountPattern = "Passed" }, "Passed\n"));
+
+        // As the starting commit, it isn't an empty baseline: a candidate that ran three isn't held to have lost none.
+        var one = new CheckProfile { Steps = [step] };
+        var e = CheckPolicy.Assess(one, new EngineeringEvidence { Outcome = CheckOutcome.Passed, Steps = [Did(Read("Passed: 3 tests\n"))] }, [new Expected(Verifier.Start, null, [Did(unknown)])], [true], _ => null);
+        Assert.Equal(CheckOutcome.Incomplete, e.Outcome);
+        Assert.Contains("didn't get as far as showing which tests it runs", e.Note);
+        Assert.Equal(StepOutcome.Inconclusive, CheckPolicy.Step(step, Did(unknown)).Outcome);
+        // The control: held against a real count of none, the same candidate stands.
+        var ok = CheckPolicy.Assess(one, new EngineeringEvidence { Outcome = CheckOutcome.Passed, Steps = [Did(Read("Passed: 3 tests\n"))] }, [new Expected(Verifier.Start, null, [Did(none)])], [true], _ => null);
+        Assert.Contains(ok.Reasons!, r => r.Contains("so there was none there to go missing"));
+    }
+
+    [Fact]
     public void A_failure_in_a_shard_that_was_written_is_a_failure_though_another_shard_is_missing()
     {
         using var folder = new TempFolder();
