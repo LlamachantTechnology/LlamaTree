@@ -73,6 +73,10 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         var run = over ? coordinator.Run : found;
         var lead = run.LeadSessionId == session;
         var worker = lead ? null : run.Workers.FirstOrDefault(w => w.SessionId == session);
+        // A run that is held takes nothing, and is said to be held before anything is done for the call: no folder is
+        // read, nothing is looked up in the repository and nothing is waited for. What only reads the run stays.
+        if (runs.HeldOf(run.RunId) is { } heldBecause && tool is not ("engineering_status" or "engineering_wait" or "engineering_read" or "engineering_brief"))
+            throw No(EngineeringCoordinator.Quarantined, heldBecause);
 
         async Task<JsonObject> Taken(EngineeringCommand command)
         {
@@ -306,9 +310,12 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
     /// <param name="sight">What is known of the run where it is shown and isn't in the run itself (see <see cref="RunSight"/>). Null: nothing.</param>
     internal static JsonObject View(EngineeringRun run, string session, RunSight? sight = null)
     {
-        var view = Seen(run, session, sight);
-        if (sight?.Held is not { } held) return view;
-        // Held: nothing is given out, taken or decided until the run can be saved, and its agents are told so in place of what to do next.
+        if (sight?.Held is not { } held) return Seen(run, session, sight);
+        // Held: nothing is given out, taken or decided until the run can be saved, and its agents are told so in place of
+        // what to do next. The lead still sees the board, as it was kept. A worker is shown that the run is held and
+        // nothing else: no task to take, no ids or token to hand in with, since none of them would be taken.
+        var view = run.LeadSessionId == session ? Seen(run, session, sight)
+            : new JsonObject { ["runId"] = run.RunId, ["version"] = run.Version, ["planRevision"] = run.PlanRevision, ["status"] = EngineeringScheduler.Status(run), ["you"] = "worker" };
         view["held"] = held;
         view["next"] = "This run is held: LlamaTree couldn't save it when it opened it again, so no task is given out, nothing handed in is taken and nothing about it can be changed until it can be saved. "
             + (run.LeadSessionId == session ? "Tell the person, who can have it tried again in LlamaTree's window: " : "Leave your folder as it is and wait; the person has been told: ") + held;
