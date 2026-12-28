@@ -91,6 +91,10 @@ Open the lead session's menu › **Engineering run** › **Manage this run…**.
 - **No command is offered to take the result**, with **Nothing is offered to take now**: the result is being checked against your branch; or the last such check came to nothing; or what it came to couldn't be saved (the reason given names the disk or the file); or the last check found there is nothing to take as it is (your branch already holds the result, the two change the same lines, or the combination doesn't pass); or your branch has moved, or couldn't be read, since the last check was saved; or the run is held. A command shown before was for your branch as it was then, so it is withdrawn. Put right what the reason names, then **Check it against my branch as it is now**.
 - **A check against your branch is shown as "An earlier look", with no command**: it isn't the latest one, or LlamaTree was restarted and hasn't seen since that your branch is still where that check found it, or your branch has moved from there. **Check it against my branch as it is now** for what to take.
 - **Stop, Pause or Carry on answers that the run is over** (`run_over`), or that it is another run (`wrong_run`): the run the dialog was showing finished, or was replaced, before your click arrived. Nothing was changed. Close the dialog and open it again for the run as it is.
+- **"Budget reached"** at the top of the dialog: the run used the tokens or the minutes you gave it. No new work is given out; what was in hand was stopped and kept as commits, and nothing was deleted. Type the budget as it is to be from now and press **Raise the budget and carry on**, accept what there is, or stop the run. See [A budget](teams.md#engineering-runs-preview). If raising is refused: the numbers must be more than what is used already (`budget_not_raised`), what was in hand may still be being stopped and kept, which takes a moment (`budget_keeping`), or the budget was raised or reached again since the dialog showed it (`stale_budget`).
+- **A review is "Required guard missing"**: its reviewer's session wasn't seen to have been started so that it can't change files. Either its AI can't be held to that (Antigravity, Grok, OpenCode, or a Claude or Codex command that picks its own tools or sandbox), or the command the session was started with hasn't been read yet or couldn't be read. A review that found nothing that way isn't counted as clean, and the result isn't verified. Choose Claude or Codex as the reviewer of the next run, or **Accept as it is…** with a reason. See [How sessions are used](teams.md#how-sessions-are-used).
+- **"Where a failure comes from" says "Nobody blamed"**: the search didn't settle which tasks a failure comes from (the same files didn't fail the same way twice, the search stopped before it was through, or nothing was searched, with why). The result is mended as a whole, as it would be without the search.
+- **A review of what would land is "in and not counted yet"**: LlamaTree hasn't read your branch since the review came in, or couldn't. Close the run's dialog and open it again. If it then says the review no longer counts, your branch moved: **Check it against my branch as it is now**, then **Review combined result** again.
 - **A run is "Held"**: LlamaTree read the run when it started and couldn't save that it had opened it again (a full disk, a file another program holds, a folder that became read-only). The run is shown as it was kept; nothing is given out, taken, decided or offered. Nothing of it was changed or lost. Put right what the message names and press **Try again** in the run's dialog; LlamaTree also tries by itself every half minute.
 - **A run is missing after going back to an older LlamaTree**: a run saved by a newer LlamaTree isn't opened by an older one, and isn't shown. It is kept as it is, and [the log](#the-log) says "was saved by a newer LlamaTree". Open it with the newer LlamaTree again.
 - **"Check it against my branch" offers nothing**: the result combined with your branch as it now is fails the run's checks, lost a test that your branch or the result had, or the two change the same lines; or your branch kept moving while it was checked. The reason is beside it, and the run's own result is as it was. Merge them yourself and check the outcome, try again when the branch is still, or start a run from where your branch is now.
@@ -98,6 +102,37 @@ Open the lead session's menu › **Engineering run** › **Manage this run…**.
 - **Waiting for the lead's plan** for a long time: the lead's AI didn't call its tools. Say "call engineering_status" in its session. A session started before the preview was turned on doesn't have those tools until it's restarted.
 
 A run can always be stopped from its dialog. Its folders and branches stay until you clear them up (**Engineering run** › **Clear up after finished runs…**), and its record is in the `engineering` folder of LlamaTree's data folder.
+
+## An engineering run refuses something
+
+A refusal is a code and a sentence saying why. An AI's tool gets both, as `code: sentence`; the window shows the sentence. A refusal changes nothing. These are the ones you or the lead's AI are most likely to meet:
+
+| Code | It means | What to do |
+|---|---|---|
+| `not_in_run` | The session isn't in an engineering run, so the run's tools have nothing to answer with. | Start a run from the session's menu. |
+| `run_over` | The run is over. Its lead can still read it and ask for a review of what would land; nothing else about it changes. | Start another run for more work. |
+| `wrong_run` | The call or the click names another run than the one the session is in. | Open the dialog again; an AI calls `engineering_status`. |
+| `not_lead`, `not_worker` | Only the lead plans and asks for a review of what would land; only a worker takes and hands in tasks. | Nothing: the tool isn't that session's. |
+| `stale_plan` | The plan was made for an earlier revision of the run than the one it is at. | The lead reads where the run stands, then plans from there. |
+| `replan_limit` | The plan has been changed as often as the run allows; the sentence says how often. | Finish with the plan as it is, or start another run. |
+| `invalid_plan` | The plan can't run as it is, or isn't in the shape the tool describes; the sentence says what. | The lead sends a plan that puts that right. |
+| `stale_decision`, `unbound_decision` | What you decided on changed before your click arrived, or the decision didn't say what it was made on. | Look at the task as it is shown now, and decide on that. |
+| `nothing_to_accept`, `nothing_to_fix` | There is no failed check or finding to accept, or nothing to mend now. | Nothing: wait for the checks and reviews under way. |
+| `budget_reached` | The run is at its budget, so no new work is given out, a review of what would land included. | Raise the budget, accept what there is, or stop the run. |
+| `stale_budget` | The budget was raised, or reached again, since the dialog showed it. | Look at it as it is now. |
+| `budget_keeping` | What was in hand at the budget is still being stopped and kept. | Raise the budget again in a moment. |
+| `budget_not_raised` | With those numbers the run would still be at its budget. | Give more than is used already, or leave the box empty for none. |
+| `budget_not_reached` | The run isn't stopped at its budget, so there is nothing to raise. | Nothing. |
+| `nothing_combined` | A review of what would land has nothing to read: the result hasn't been checked against your branch, your branch hadn't moved, or the combination didn't pass. | **Check it against my branch as it is now** first. |
+| `no_reviewer` | The run has nobody who reviews. | Take the result as it is, checked and not reviewed; start the next run with a reviewer. |
+| `already_asked` | A review of this combined result is asked for, in, or counted already. | Open the run's dialog for where it stands. |
+| `stale_landing` | The check against your branch that was named isn't in the run, or the result changed meanwhile. | Check it against your branch again. |
+| `no_result` | The run has no result to take yet. | Wait for the run to finish. |
+| `kept_apart` | A request or a message between two sessions that the run keeps apart until the reviews are in. | The reviewer says it in its review, or asks you with `engineering_question`. |
+| `circular_wait`, `too_many` | A request would leave two tasks waiting on each other, or the task has five requests waiting already. | Wait for one to be settled, or take one back. |
+| `stale_request`, `already_resolved` | An answer came after the task, the plan or the run changed, or the request was answered already. | Nothing: a request is answered once, for the task as it was. |
+| `confirm_late`, `capture_uncertain` | A writer's hand-in wasn't confirmed in time, or couldn't be relied on. | See "Handed in, not yet recorded", above. |
+| `not_saved` | LlamaTree couldn't keep the change (a full disk, a file held by another program), so it wasn't made. | Put right what the sentence names, and do it again. |
 
 ## Moving or resetting your data
 

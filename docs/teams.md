@@ -104,7 +104,7 @@ An **engineering run** is another way for a team of AIs to work, for a task that
 
 - **Several AIs writing at once, without getting in each other's way.** Each task is done in a Git worktree of its own, and two tasks that could touch the same files never run at the same time.
 - **A result that was checked, not one that is said to be fine.** LlamaTree runs your checks itself on the combined result, and only a passing check counts. Nothing an AI says turns a failed check into a pass.
-- **A review by someone who didn't write it.** A reviewer gets a fresh session on the combined result and, where its AI allows, is started so that it can't change files. A second reviewer can review the same result without seeing the first review.
+- **A review by someone who didn't write it.** A reviewer gets a fresh session on the combined result, started so that it can't change files where its AI can be held to that. The guard counts only once LlamaTree has seen what the session was started with: until then, and where it can't be had, the review is shown as **Required guard missing** and isn't counted as clean (see [How sessions are used](#how-sessions-are-used)). A second reviewer can review the same result without seeing the first review.
 - **Nothing of yours touched until you take it.** Your folder, your staged changes and your branches stay as they are. The result is a commit that sits on no branch of yours until you merge it.
 - **It recovers without you where it can, and stops for you where it can't.** A failed check or a finding is sent back to be mended and checked again; a worker that runs too long is stopped; a question waits for your answer while the other tasks go on.
 - **It goes on with the window closed**, as far as its AIs allow (see [How sessions are used](#how-sessions-are-used)).
@@ -144,11 +144,13 @@ Afterwards the folder is deleted, and it says so; `--keep` (with either command)
 
 - the **goal**, and anything the run must not touch;
 - **who writes** (one AI, in one to three sessions: the *writer pool*), **who reviews**, and optionally **who reviews as well**;
+- **How the writers work**: **Auto**, **One writer** or **Team**, with Auto picked when the dialog opens. It bounds how many write at once and nothing else (see *Auto, One writer, Team*, below);
 - **At once in this run**: how many of the run's sessions may have a task at the same time, 1 to 4, and 2 unless you change it. Reviewers count towards it while they review. Under it the dialog shows three numbers, kept apart because they are easy to take for one another:
   - **Writer pool**: how many sessions may write.
   - **This run at once**: the number you set, and how many writers that comes to at once: the lower of it and the writer pool. Three writers under "2 at once" work two at a time, and the third waits for a turn; one writer under "4 at once" works alone, and the rest is room for reviewers.
   - **This profile**: the sessions all of this profile's runs share (four, unless `"maxSessions"` says otherwise), how many have work now, and how many are free. With fewer free than the run would use, it starts with what is free.
 - **Minutes a task may take**: 5 to 240, and 45 unless you change it. A worker that takes longer over one task is stopped, and the task is yours to give out again. Time spent waiting for your answer isn't counted;
+- optionally, a **Budget**: tokens, minutes, or both (see *A budget*, below);
 - optionally, **constraints**: what the run must keep to, a line each (up to 20, each up to 500 characters). The lead and every worker are given all of them. The dialog counts them as you type and says when a line is too long or there are too many;
 - whether **writers take their next task themselves** (see [How sessions are used](#how-sessions-are-used));
 - the **checks**, a command a line, such as `dotnet test`. LlamaTree runs them itself, in a clean copy of the result, not through a shell and not through an AI;
@@ -157,7 +159,8 @@ Afterwards the folder is deleted, and it says so; `--keep` (with either command)
   - **Required tests**: must end well *and* be seen to run tests, at least as many as you say (one, unless you raise it), and every test it ran on the commit the run starts from. You say how LlamaTree knows which tests ran: a **TRX** or **JUnit XML report** the command writes (each test by name; give where it is written, from the top of the repository, `*` allowed in the file's name), **names it prints** (a pattern with the name in brackets), or **a number it prints** (a pattern with the count in brackets).
   For `dotnet test`, pytest, `cargo test`, jest, vitest and `node --test` LlamaTree chooses Required tests itself and reads the number they print. A command that looks like it runs tests and that LlamaTree can't read (`npm test`, `make test`, `go test`, `mvn test`) has to be chosen by you, one way or the other: the run doesn't start until it is.
 - **Minutes each check may take**: 1 to 120, and 10 unless you change it;
-- optionally, **what the checks can't share**: names of your own for things two goes at the checks can't use at once, such as one test database or one port. A go waits its turn for each, across every run on this computer.
+- optionally, **what the checks can't share**: names of your own for things two goes at the checks can't use at once, such as one test database or one port. A go waits its turn for each, across every run on this computer;
+- optionally, **examples of your own** that the result is held to besides its own tests (see *Examples of your own*, below).
 
 Each of those numbers has to be a whole number in its range. One that isn't (30.5 minutes, 0 at once, 500 minutes) is said under its box, and **Start run** stays off until it is put right: nothing is rounded or moved into the range for you, and LlamaTree refuses a start that carries such a number, naming the box, what it holds and the range. A box left empty uses the number it began with, and says so under it. **Start run** is also off from the moment you press it until LlamaTree has answered, so one press starts one run.
 
@@ -173,6 +176,44 @@ Under each check the dialog shows, before anything is started:
 
 Once a run has a result, its dialog, the lead's AI and the record list the same way everything between the result and its being verified and offered to take: **Inspect missing case** shows what a go printed when it ended well without a test that ran before; **Review current branch result** asks a reviewer to read exactly what would land when your branch has moved (the same as **Review combined result**); **Check it against my branch as it is now** when nothing is offered to take. Each says whether it stops the result from being called verified, or only limits what is known.
 
+**Auto, One writer, Team.** **How the writers work** bounds how many write at once, and nothing else: the checks, the reviews, the hand-in and what the result is called are the same in all three.
+
+- **Auto**: one writer to begin with. More write at once only for tasks that are ready (they wait for nobody's unfinished work), that change different files from each other, and that number at least two; then as many as there are such tasks, up to the lower of the writer pool and **At once in this run**, while sessions are free. When the run has a reviewer and this profile's runs share more than one session, Auto also keeps one of those shared sessions from the writers for the run's reviews, and says so ("held back for this run's reviews").
+- **One writer**: one writes at a time, whatever the plan. The **At once in this run** box is off, since it isn't used for writers.
+- **Team**: as many writers at once as the writer pool, **At once in this run** and this profile's free sessions allow. Nothing is held back for the reviews.
+
+Auto chooses from the plan's shape and the sessions that are free, not from measurements: LlamaTree keeps no history of earlier runs to measure a saving from, and says so with every choice it makes. The run's dialog and the Run panel say how many writers may work now and why, and the record keeps each time that changed. The dialog starts a run as Auto unless you pick another. A run that names no mode is a Team, with the limits it has: a run kept from before there were modes is one.
+
+**A budget.** Optional, and either box can be left empty: **tokens**, 1,000 to 100,000,000,000, and **minutes**, 1 to 10,080 (a week).
+
+- **Tokens** are counted from each agent's own record of its conversation (see *the run in numbers*, below), which LlamaTree reads when the run starts, after each hand-in is frozen, and when the run ends. So a token budget is held against what was last read, not against what a session has used since. A session whose agent keeps no such record is outside the count, which is said beside the budget, and is never counted as nothing; a run none of whose sessions is counted can't reach a token budget.
+- **Minutes** are by the clock from when the run began. The time the run waits for you (a question, a decision, a pause) counts as much as the time it works.
+
+When a budget is reached, the run's dialog says **Budget reached**, with which budget it was and what was counted. That is not a failure and not a pass:
+
+- **No new work is given out.** Nothing is mended by itself, no search for where a failure comes from is begun, and no review of what would land is asked for.
+- **What was in hand is stopped and kept.** Each session with a task is stopped, and its task shows as interrupted, "not a failure". What a writer's folder held is kept as a commit under the run's own refs (`refs/llamatree/engineering/<run id>/budget-<attempt id>`), named beside the budget with its folder, which is left as it was. A review that wasn't in is made afresh when the run goes on. A hand-in that was already being recorded is recorded.
+- **Nothing is deleted**, and nothing is recorded as a task's result that wasn't handed in as one.
+
+It is then yours: type the budget as it is to be from now into the two boxes beside it (empty for none) and press **Raise the budget and carry on**, accept what there is, or **Stop run**. The new numbers must leave the run within its budget: more tokens than are counted, more minutes than have gone by since the run began. Raising is taken only for the stop you were shown, and only once what was in hand has been stopped and kept, which takes a moment. What was stopped is then ready to be given out again, and what was kept of it stays kept.
+
+A run whose last result comes in as its budget is reached is not stopped: it has its result, the dialog says **Budget reached, result stands**, and nothing of it is thrown away. Raising the budget is then only for more work, such as a review of what would land.
+
+**Examples of your own.** At the foot of the start dialog you can give examples that the result is held to besides its own tests. Leave the boxes empty for a run without them.
+
+- **The examples are for**: *a bug fix* (they must fail on the commit the run starts from and hold on the result), *a refactor* (they must hold on both) or *a new feature* (they must hold on the result).
+- **Command that judges them**: one command, run by LlamaTree. `{checkout}` stands for the folder of the commit being judged and `{evaluator}` for the folder the kept files are in. It ends well when every example holds; when one doesn't, it prints which.
+- **Files to keep with them**: the program that judges and anything it reads, a line each (up to 16), from the session's folder or by full path. They are copied as they are when the run starts.
+- **Examples**: a line each (up to 20): the name the command prints when the example doesn't hold, a colon, and what is expected.
+
+They are kept in the run's own folder in LlamaTree's data folder (`engineering/<run id>/acceptance/v1`), outside the repository and every worktree, so the work being judged isn't what says what is expected of it. Their contents are compared with what was recorded each time before they are run: changed, they aren't run. Every session and every check runs as your own account, so this keeps work from rewriting what judges it by mistake or by weakening its own tests; it doesn't isolate a hostile process.
+
+LlamaTree runs the command itself, in a fresh copy of the commit's files: on the commit the run started from, on each result once its checks have come to something, and on what a check against your branch combined. The command may take 300 seconds each time; the dialog has no box to change that. One that runs out of time, or stops before it reaches an example, shows nothing either way.
+
+- **An example that doesn't hold on a result fails its checks**, though the checks' own commands ended well, and the result goes to be mended like any other whose checks failed.
+- **A result the examples aren't shown to hold on is never Verified.** What they show is said with the result and listed with what stands in the way, with **Read what the evaluator printed**.
+- **Versions.** The examples you start with are version 1. A change to the examples or to what judges them is a new version, kept with your reason in a folder of its own; earlier versions stay where they are, and what was shown under them is no longer counted. The result is held to the newest, which is applied again wherever it is needed. So a new version can take back an offer already shown: if it doesn't hold on the result, or on what would land, **Nothing is offered to take now** says so, unless you accepted that very failure as it is. This LlamaTree can keep a new version, and its window has no control for giving one yet: a run started from the dialog stays at version 1.
+
 **What happens.**
 
 1. The lead's AI is asked for a plan: tasks that change files, each with what it's accepted by, where it may write, and what it builds on. The lead changes no files itself.
@@ -185,13 +226,15 @@ Once a run has a result, its dialog, the lead's AI and the record list the same 
    What is written to the folder after it was frozen is not part of the result: the writer is told which files those are, and they stay in the folder, where they are kept as a commit before the folder is cleared up. A writer that doesn't confirm within ten minutes is stopped with nothing recorded; the frozen commit and the folder are kept, and the task is yours to **Give out again**. A first confirmation that arrives after that time is refused and records nothing, whether or not LlamaTree had got round to stopping the writer; one that was recorded in time and is sent again gets the same answer as before. Work is recorded for a writer in no other way than this confirmation. A change outside what the task was allowed is refused, with the work kept. A review is handed in in one step, since it changes no files.
 4. LlamaTree combines the pieces into one **candidate** commit, runs your checks on it, and starts each reviewer on it in a new session. Two reviewers of one candidate can't message each other until both reviews are in.
 5. When the checks and every review are in and nothing is left for you to settle, the run is over, and its result is called one of these:
-   - **Verified**: the checks passed with every test known by name, every check that runs tests was seen to load the result's own build (the grade **strict**, below), and every review you asked for is clean, each of them of this very commit.
+   - **Verified**: the checks passed with every test known by name, every check that runs tests was seen to load the result's own build (the grade **strict**, below), every review you asked for is clean, each of them of this very commit, any examples you gave hold on it, and nothing was accepted as it is.
    - **Checks passed. No review requested**: the checks passed, and you named nobody to review. Nobody but its writers has read the result.
-   - **Checks passed, not verified**: the checks passed and the reviews are clean, and something still keeps it short of verified, which is said beside it: the tests are known only by how many ran, or which code the tests loaded wasn't observed strictly (a wrapper script, pytest, jest, anything but `dotnet test`: the line beside it names the check and says what is known of it), or the checks are commands of which none is there to run tests, or the pass was given by an earlier LlamaTree.
+   - **Checks passed, not verified**: the checks passed and the reviews are clean, and something still keeps it short of verified, which is said beside it: the tests are known only by how many ran, or which code the tests loaded wasn't observed strictly (a wrapper script, pytest, jest, anything but `dotnet test`: the line beside it names the check and says what is known of it), or the checks are commands of which none is there to run tests, or the examples you gave aren't shown to hold on it, or the pass was given by an earlier LlamaTree.
    - **No checks were agreed, not verified** (or **No checks were agreed. No review requested**): the run has no check with a command in it, so nothing LlamaTree ran says the result works. The dialog doesn't start a run without a check; this is what a run without one is called, rather than "checks passed".
    - **Not verified: accepted as it is**: you accepted a failed check or a reviewer's finding. Your reason is kept beside it, with the commit and the failure or finding you accepted it for.
 
    This is worked out in one place, so the run's dialog, the Run panel, what the lead's AI is told and the run's record all say the same thing, with the same lines beside it: what the checks came to, where each review stands, and what was accepted. "Verified" appears only for the first.
+
+   **What Verified needs of the checks.** Every check that runs tests must have the grade **strict** for where its tests took their code from. Today that means a .NET check: a `dotnet test` (or `dotnet vstest`) step whose test process LlamaTree sees loading the result's own build, compared by content. **Preview**, **noticed** and **tests only** are passes of the check and leave the result at **Checks passed, not verified**; **unproven** and **not this candidate** are not passes. For Python and Node there is only a preview probe: the interpreter is asked where it would find the application's module, and what the tests loaded isn't observed. The grades are set out under *Limits of the preview*, below.
 
    The candidate is a commit kept in the repository, on no branch of yours; the run's dialog, the Run panel, the lead's AI and the run's record all give the same one command that takes it, `git merge --ff-only` with the commit's full id, or all give none and say why. The result's own command is given only while the result has never been checked against your branch (below); the dialog looks at your branch before it shows any command. That command moves your branch to the candidate itself, or does nothing: if your branch has moved since the run began, Git refuses, because merging the two would make something nobody checked. Afterwards `git rev-parse HEAD` must print the candidate's id (Git also reports success when your branch is already ahead of it, having taken nothing), and `git rev-parse HEAD^{tree}` prints the tree the dialog names, the files the checks ran on. A result you **accepted as it is** is offered the same way, marked as not verified, with your reason beside it.
 
@@ -208,17 +251,35 @@ Each time you ask is a new check against your branch, and **only the latest one 
 
 After taking what a check offered, see for yourself that it was taken: `git rev-parse HEAD` must print the commit in the command, and `git rev-parse HEAD^{tree}` the tree the dialog names, the files that were checked. Git also reports success when your branch is already ahead of that commit, and then nothing was taken.
 
+**Having what would land reviewed.** When your branch has moved and the combination passed, what would land is a commit the run's reviews never read. **Review combined result**, in the run's dialog (listed there too as **Review current branch result**), gives exactly that commit to a reviewer of the run, in a new session held to reading as any reviewer's is. The lead's AI can ask for the same with `engineering_review_landing`, when you ask it to, also for a run that is over. You can take the result meanwhile: the review changes what would land is called, not whether you may take it.
+
+The review counts only once LlamaTree has read your branch again, after the review came in, and found it where the review was given for. The dialog says where it stands under **Reviews of what would land**:
+
+- *being reviewed as it would land*: asked for, and not in yet.
+- *its review is in and not counted yet*: LlamaTree hasn't read your branch since, or couldn't. It looks again whenever the run is looked at: when you open the run's dialog, when the lead's AI asks where the run stands, and when the record is written.
+- *reviewed as it would land*: a fresh session read the combined result itself and found nothing. What would land is called verified only if the rest holds for that very commit too: its own checks passed with every test known by name and the grade strict, your examples hold on it, and the run's own result is verified. Otherwise it says "checked and reviewed, and not called verified", and why.
+- *reviewed as it would land, and the reviewer found something*: yours to take as it is or not.
+- *its review no longer counts*: your branch moved again, or your folder has another branch checked out now. Check the result against your branch again, then ask for the review again.
+- *required guard missing*: the reviewer's session didn't have the guard its role requires and found nothing, so it isn't counted as a clean review.
+
+It is refused, with why, while the result hasn't been checked against your branch, when your branch hadn't moved (what would land is the result itself, which the run's own reviews read), when the combination didn't pass, when the run has nobody who reviews, when the run is at its budget, and when one is asked for or in already.
+
 **The run's record.** Once a run is over, **Write this run's record…** writes `record.md` and `record.json` beside the run on this computer and shows them in their folder. They hold the goal, the commit the run started from, the result and the exact tree the checks ran on, each command, each go at the checks with a digest of what it printed, who reviewed and how they were kept to reading, and everything you accepted with your reason. With the repository and the record, someone else can see whether a branch holds what was checked (`git rev-parse <branch>^{tree}`) and run the same commands. It is LlamaTree's account of what it saw, not a signed proof, and it is sent nowhere.
 
 Since format 4 (`"format": 4` in `record.json`) the record also holds:
 
 - **Before and after, test by test**: for each check that runs tests, what its tests came to on the commit the run started from and on the result, and each test that stands differently in the two, by name (`cases`). Where either side is known by number only, or its list is no longer kept, the record says so and names no test.
-- **The rules the run was held to** (`policy`): what "verified" asks, whether a review was asked for, the examples' version, the limits, your constraints, and where each check's commands ran and with what access.
+- **The rules the run was held to** (`policy`): the number of the check rules (`rules`), what "verified" asks, whether a review was asked for and whether the reviews were kept independent, the examples' version, the mode and the limits, your constraints, and where each check's commands ran and with what access.
 - **What the record can't say** (`missingEvidence`): output that is no longer kept or was cut short, a go whose steps weren't recorded, tests known by number only, a review that isn't in or was made without its guard, no examples given, a combined result nobody reviewed as a whole. An empty list means nothing was found missing, which is not the same as everything being shown.
 - **What you accepted, by number** (`approvals`): every "accept as it is" in the order you decided it, the ones that no longer stand with when and why they stopped. A number names one decision for good.
 - **Every go at every task** (`attempts`): who had it, from which commit, what was handed in and what became of it.
 - **The branch and what the reviews read** (`target`): where your branch was when it was last looked at, the commit and tree the run's reviews were given, and whether what would land on a moved branch was read by anyone as a whole.
-- **Each command in its parts** (`executable`, `arguments`, `seconds` under `checks`), which is what a replay runs.
+- **Each command in its parts** (`executable`, `arguments`, `seconds` under `checks`), which is what a replay runs.@@@ END
+
+@@@ REP
+who reviewed and how they were kept to reading, and everything you accepted with your reason. With the repository
+@@@ WITH
+who reviewed and how they were kept to reading, and everything you accepted with your reason. They also hold how the run went: the mode and each time the number of writers changed (`mode`), what each reviewer's session was started with and whether its guard was seen, with any fallback to another AI (`launches`), the budget and each time it was reached (`budget`), the requests between tasks (`requests`), each search for where a failure came from (`diagnoses`), your examples with every version and each time they were applied (`acceptance`), the run in numbers (`numbers`), and what stood between the result and its being verified and offered when the record was written (`blocks`). With the repository
 
 Everything in it is an observation LlamaTree made on this computer, and the record says so at its top: it is not a guarantee that the code is correct or that the checks test what matters. A record written by an earlier LlamaTree (format 3 or before) has none of these parts and is read as it is; nothing is added to it.
 
@@ -244,6 +305,14 @@ Both commands are part of the preview, and say so and do nothing while it is off
 **When something isn't right.**
 
 - **A check fails, or a reviewer finds something.** LlamaTree gives the candidate to someone who writes, to be mended, and then checks and reviews the result again from nothing. Whoever mends it may change only the files the plan's tasks could; if that isn't enough, it asks you. It does this by itself up to twice: for what a reviewer found, and for a check that ran and failed where it passed before the run began. After that, or for a check that failed the same way before the run began, one that couldn't be run (a tool that isn't installed, a check that ran out of time), or one LlamaTree can't tell from a failure that was there before, it's yours: **Have it mended**, or **Accept as it is…** with a reason that is kept with the run. Nothing an AI says turns a failed check into a pass.
+- **A check fails in a new way, and more than one task changed files.** Before anyone is asked to mend it, LlamaTree looks for the tasks the failure comes from. It runs the checks once more on the very same files, to see that the failure repeats, and then on combinations of the tasks' commits, to find the smallest that shows the same failure. The run's dialog shows this under **Where a failure comes from**: **Looking**, then **Isolated** (one task, or several tasks together) or **Nobody blamed** (the same tree didn't fail the same way twice; whether the failure repeats isn't known; the search stopped before it was through; or nothing was searched, with why). Each go has its own **Show what it printed**. Where the failure was isolated, whoever mends the result is told which tasks it comes from, the files they changed, the commit that shows it with only that work (kept under the run's refs) and which tasks to leave as they are, and the repair is offered first to whoever wrote those tasks.
+
+  **A diagnostic go is never evidence.** It is a diagnosis, not a result: no result rests on it and nothing is called verified by it. The mended result goes through all the checks and reviews again, and only they say whether it passes.
+
+  **The limit.** A run may make 8 diagnostic goes, all its searches together. A run can be started with another limit, from 0 to 64, and 0 turns the search off; the start dialog has no box for it, so a run started there has 8. Nothing is searched when the same failure is there on the commit the run started from, when the checks couldn't be run to an end, when the failure can't be told from what was there before, when only one task changed files, when the goes are used up, or when the run is at its budget: a search is new work, and none is begun there.
+
+- **The run reaches its budget.** See *A budget*, above: what was in hand is stopped and kept as commits, nothing is deleted, and it is yours to raise the budget, accept what there is or stop the run.
+- **A review is shown as "Required guard missing".** The reviewer's session wasn't seen to have been started so that it can't change files (see [How sessions are used](#how-sessions-are-used)). A review that found nothing that way isn't counted as clean, and it is yours to **Accept as it is…**, with a reason.
 - **What you decided on has changed meanwhile.** **Have it mended**, **Accept as it is…**, **Run the checks again** and **Give it out again** are each taken only for the failure or finding you were shown. If the result was mended, or its checks or review were done again, before your decision arrived, the decision is refused, nothing is changed, and the dialog shows the run as it is now for you to decide on. A reason you wrote for one failure is never used for the next one.
 - **A worker needs a decision.** Its question appears in the run's dialog, and its task's time stops while it waits. The other tasks carry on.
 - **A worker takes too long.** After the **minutes a task may take** that you chose when starting the run (45 unless you changed it, between 5 and 240; the Run panel and the lead's AI are told the number), not counting time it waited for your answer, its session is stopped and the task is held for you, with its folder kept. **Give it out again** starts a new session on it.
@@ -255,17 +324,38 @@ Both commands are part of the preview, and say so and do nothing while it is off
 
 **Your side of it** is the run's dialog (the session's menu › **Engineering run** › **Manage this run…**) and the **Run** panel beside the lead's terminal: answer questions, decide on failures, **Pause**, **Carry on**, **Stop run**. Each of those is for the run the dialog was showing: if that run finished meanwhile, it is refused and the dialog says so, and a run that is over is never marked stopped or paused afterwards. A worker's permission prompts are answered in its own session, which the dialog opens. The decisions are made in the dialog; the [Run panel](panels.md#the-run-panel) shows where the run stands.
 
-**The lead's side of it.** The lead's AI plans, watches and reports; it decides nothing that is yours. Once the run is over it can still read it (`engineering_status`, and `engineering_read` for what the checks printed) and can change nothing: every other tool answers that the run is over. It is told what the result is called in the words you see, and to report it in those terms. No other session can read a finished run.
+**The lead's side of it.** The lead's AI plans, watches and reports; it decides nothing that is yours. Once the run is over it can still read it (`engineering_status`, and `engineering_read` for what the checks printed) and, when you want one, ask for a review of what would land (`engineering_review_landing`). It can change nothing else: every other tool answers that the run is over. It is told what the result is called in the words you see, and to report it in those terms. No other session can read a finished run.
+
+**Between the workers.** Whoever has one task can ask whoever has another, without the lead taking part: *which error code does the API return for a duplicate booking?* The worker's AI asks with `engineering_ask_peer`, naming the other task as the run names it. Whoever has that task is told, and answers with `engineering_decide`, once. Whoever asked can take the request back with `engineering_withdraw`. You see each under **Asked between tasks** in the run's dialog and in the Run panel: who asked whom, the question, where it stands (*waiting for an answer*, *answered*, *withdrawn*, *answered too late, and the answer not taken*, *passed to the lead*, *passed to you*) and what was decided. The record holds them too.
+
+- **A decision is words.** It changes nothing about what either task may change: that stays what the plan says.
+- **What isn't a peer's to settle is passed on.** A request that would change what a task covers or who has it goes to the lead, to settle through the plan. One where what is wanted isn't clear goes to you, as a question in the run's dialog. Whoever asks can mark it so, and whoever is asked can pass it on that way instead of answering.
+- **An answer is for the task as it was when it was asked.** One that comes after the plan changed, the run was stopped or the task went to someone else is not taken, and a request whose plan or owners changed is withdrawn, with why.
+- **Limits.** A question or an answer can be up to 4,000 characters, a task can have five requests waiting at once, and a request that would leave two tasks each waiting on the other is refused.
+
+**Keeping the reviews independent.** Two reviewers of one candidate are always kept apart: nothing passes between them, by a message or by a request, until every review of it is in. A run can also keep its reviews independent of everyone else: while a review of the candidate is still to come in, nothing goes to a reviewer from the lead or from anyone who wrote. The run's dialog then says "Reviews are kept independent", and the record says so. That option is off unless a run is started with it, and the start dialog has no box for it yet, so a run started there keeps only its two reviewers apart.
 
 **Afterwards.** Each go at a task leaves a worktree and a branch (`team/eng-…`). **Engineering run** › **Clear up after finished runs…** lists them, and removes the ones you tick. Before a folder goes, anything in it that was never handed in is kept as a commit; files Git ignores are kept nowhere, so a folder that has any goes only when you tick that too. A folder that is no longer on the run's branch is left alone.
 
-The dialog's last line gives **the run in numbers**: how long it took, how many minutes agents were at work, what was done twice, and how many decisions were yours. To compare a run with one AI working alone, give both the same commit, goal and checks. It also gives **what the run used in tokens**: how many were sent to the models, how many of those were read from cache, and how many the models wrote. LlamaTree adds this up from each agent's own record of its conversation, when work is handed in and once more when the run ends. Claude Code, Codex and Antigravity keep such a record; a session of an agent that doesn't (Grok, OpenCode) is named as *not counted* rather than counted as nothing. The writers' and reviewers' sessions are counted from their first word. The lead's session was there before the run, so it's counted from when the run began. What it cost isn't worked out, since that depends on your plan. The run's record holds the same numbers, for each session.
+The dialog's last line gives **the run in numbers**:
+
+- how long it took by the clock, and how many minutes agents were at work, added up over everyone (more than the first when work went on side by side), in how many sessions and how many goes at tasks;
+- how many tasks are done, how many were given out again, how often the result was mended and the plan changed;
+- how often the checks were run, with the goes no result rests on counted apart: on the starting commit, to compare a failure with, with a file broken on purpose, again on the same tree, and on your branch as it stood;
+- how many decisions were yours, how long the run waited for you (on questions, and on decisions), and how long its checks waited for something shared. A time the run didn't keep reads "unknown", never nothing.
+
+To compare a run with one AI working alone, give both the same commit, goal and checks.
+
+It also gives **what the run used in tokens**: the total, and how many of those were read from cache. LlamaTree adds this up from each agent's own record of its conversation, read when the run starts, after each hand-in is frozen, and once more when the run ends. Claude Code, Codex and Antigravity keep such a record; a session of an agent that doesn't (Grok, OpenCode) is named as *not counted (unknown)* rather than counted as nothing, and while no session is counted the line reads "tokens used: unknown". A later reading that is lower than the one before, with nothing to say whether the conversation began again, isn't added: it is kept apart as an estimate, shown as "perhaps … more". The writers' and reviewers' sessions are counted from their first word. The lead's session was there before the run, so it's counted from when the run began. What it cost isn't worked out, since that depends on your plan. The run's record holds the same numbers, and for each session how many tokens were sent to its model, read from cache and written by it.
 
 ### How sessions are used
 
 - **A writer keeps its session for the whole run.** When it hands a task in, its folder is frozen, and recorded once it confirms what was frozen. Its next task is typed into the same session, with the folder put at the commit that task starts from. Anything it wrote after handing in is kept as a commit and isn't carried over. All the sessions are stopped when the run ends.
 - **Writers take their next task themselves**, if you tick that when starting. A free writer is told when a task is ready and takes it with `engineering_claim`. A task nobody takes in ten minutes is given out by LlamaTree, and so is each writer's first task, and every review.
-- **A reviewer gets a new session for each review.** Claude's is started without its file-editing tools, and Codex's in its read-only sandbox, and the task's row says "can't change files". Another AI's reviewer is only told to change nothing. Whatever the AI, a review is counted only if its folder is exactly as it was given: when the review is handed in, LlamaTree compares the folder with the candidate, and a reviewer that changed, added or removed a file has its review refused, with the files named and the folder kept. Files Git is told to ignore, such as what a build leaves, don't count.
+- **A reviewer gets a new session for each review, held to reading where its AI can be.** Claude's is started without its file-editing tools (`--disallowedTools Edit,Write,NotebookEdit`; a shell command that writes still goes by Claude's own permission settings), and Codex's in its read-only sandbox (`--sandbox read-only`; it asks you in its own session before anything that writes). Neither is added to a command that already picks its own tools, sandbox, approvals or profile, or that isn't the agent's interactive interface. LlamaTree has seen no way of holding Antigravity, Grok or OpenCode to reading, so a reviewer of theirs is only told to change nothing.
+- **The guard counts only once it has been seen.** After a reviewer's session starts, LlamaTree reads the command it was started with. Only when that carries what was asked does the task's row say "can't change files". Until then, when the session was started without it, and when the command couldn't be read, the row says **Required guard missing**, with why: what isn't known to have been given isn't counted as given. A review that found nothing without its guard is not a clean review. It is yours to **Accept as it is…**, with a reason, and the result is then *accepted as it is*, never verified.
+- **Which AI fills a role.** Only the AIs you chose for the run are used. A role's own is used when it can give what the role needs: for a reviewer, a session that can be held to reading; for a writer, a command that doesn't itself keep it from changing files (as Claude's plan mode and Codex's read-only sandbox do). When it can't, or can't be started here now, and another of the run's AIs can, that one is started in its place and the task's row says **Fallback**, with which and why. When none can, the role's own is started all the same, and what the role requires is kept as missing.
+- **A review's folder must be as it was given.** Whatever the AI, a review is counted only if its folder is exactly as it was given: when the review is handed in, LlamaTree compares the folder with the candidate, and a reviewer that changed, added or removed a file has its review refused, with the files named and the folder kept. Files Git is told to ignore, such as what a build leaves, don't count.
 - **With no window open, a run goes on.** Checks run. A worker whose AI is a program LlamaTree starts directly with its task (Claude's usually is) starts and works unseen, and its terminal shows what it wrote when you open a window. One whose first prompt has to be typed once it's up (an AI started through a script, as Codex usually is) waits for a window: its task says so, and its time doesn't run meanwhile. **Quit** still stops everything.
 - **How many at once.** A run has as many sessions with a task at the same time as you chose under **At once in this run** when starting it (1 to 4, and 2 unless you changed it), reviewers included; the writers at work at once are the lower of that and the writer pool. All the runs of a profile together have four; `"maxSessions"` in `engineering.json` changes that (1 to 16), and is read when LlamaTree starts. A task that is waiting for you holds no session.
 
@@ -286,7 +376,7 @@ The dialog's last line gives **the run in numbers**: how long it took, how many 
   - **build**: the result was built from the copy;
   - **tests ran**;
   - **code loaded**: the application code the tests loaded is the result's;
-  - **behaviour**: the behaviour asked for was covered. No examples of it are held against a check yet, so this reads "not applicable".
+  - **behaviour**: the examples you gave for the run hold on the very files this check ran on (see *Examples of your own*, above). For a run without examples this reads "not applicable".
 
   Each is **shown**, **not shown**, **contradicted** or **not applicable**. "Not shown" means nothing observed says either way; it is never taken for shown. Together they give the check's grade:
   - **strict**: built from the copy, tests ran, and the application code the test process loaded is that very build, compared by content. This is observed, not inferred: LlamaTree has the .NET runtime write down which assemblies each process loads, and changes nothing in your project. Only `dotnet test` and `dotnet vstest` can be strict.
@@ -307,3 +397,105 @@ The dialog's last line gives **the run in numbers**: how long it took, how many 
 - **A pass without a test the starting commit ran isn't taken as a pass.** Deleting or skipping the tests that fail is the cheapest way to make them pass, so it's yours to settle: accept it with the reason if the tests were meant to go, or have it mended. Where tests are known by name the missing ones are named; where only by number, fewer is noticed, and a swap is only where the work's own changes show it touched its tests (above). If the checks couldn't be tried on the starting commit, or couldn't be run to their end there (out of time, a tool missing), there is nothing to hold the result against, and it can't end as a pass until they have been: **Run the checks again** tries them there again first.
 - **A pass given by an earlier LlamaTree is marked "Passed, by earlier rules"**: nothing was kept of what each check did, so what it rests on isn't known. A run that was still under way has those checks run again when it is opened; one that was already over keeps its result, with the mark. A run this LlamaTree saved isn't opened by an earlier one.
 - Separate worktrees keep the workers out of each other's files by arrangement, not by force: they all run as you.
+
+### Turning it off and going back
+
+Nothing here is done for you, and nothing is deleted or downgraded by itself: no run, record, kept commit or branch is removed when the preview is turned off, when LlamaTree is updated, or when you go back to an earlier one. No command below deletes anything.
+
+**Turning the preview off.** Delete `engineering.json` from the data folder, or change it to `{ "preview": false }` (see *Turning it off*, above). No restart is needed. What is refused from then on: starting a run, the suggestion of checks for a repository in the start dialog, and the three command-line options (`--engineering-demo`, `--engineering-replay`, `--engineering-share`), which print that the preview is off and end with exit code 3. Everything else goes on: runs that are there run to their end, their tools answer, and you can decide, take a result, stop a run, write its record and clear up after it. Turning it on again is the same file with `true`.
+
+**Where earlier runs are kept.** Turning the preview off, or going back, leaves all of this where it is:
+
+- **In the data folder**, `engineering/<run id>/`: the run itself (`run.json`, and `run.json.bak`, the copy saved before it), what its checks printed (`artifacts`), your examples (`acceptance/v1`, `v2`, …), and its record once written (`record.md`, `record.json`, and `record.shared.md` and `record.shared.json` if you made a copy to share).
+- **In the repository**, under `refs/llamatree/engineering/<run id>/`: every commit the run keeps (results, what was combined, what a check against your branch combined, what was in hand at a budget). These are refs, not branches, so `git branch` doesn't list them, and Git doesn't collect what they hold. To see them:
+
+  ```
+  git for-each-ref refs/llamatree/engineering
+  git for-each-ref "refs/llamatree/engineering/<run id>"
+  git log --oneline -1 <commit>
+  ```
+
+- **Beside the repository**: each writer's worktree, on a branch named `team/eng-<run id>-<attempt id>`, until you clear up (**Engineering run** › **Clear up after finished runs…**, which removes only what you tick there). To see them: `git worktree list` and `git branch --list "team/eng-*"`.
+
+**Back up the data folder before going back to an earlier LlamaTree**, and before trying a newer one on runs you care about. Quit LlamaTree first with the version menu's *Quit and stop all sessions*, so nothing is writing there. The folder is the one `LLAMATREE_DATA` names, or else the one given under [Moving or resetting your data](troubleshooting.md#moving-or-resetting-your-data).
+
+Windows (PowerShell):
+
+```powershell
+$data = if ($env:LLAMATREE_DATA) { $env:LLAMATREE_DATA } else { "$env:APPDATA\LlamaTree" }
+$data
+Copy-Item -Recurse -LiteralPath $data -Destination "$data-backup-$(Get-Date -Format yyyyMMdd-HHmmss)"
+```
+
+Linux (on macOS the folder is `"$HOME/Library/Application Support/LlamaTree"`):
+
+```sh
+data="${LLAMATREE_DATA:-${XDG_CONFIG_HOME:-$HOME/.config}/LlamaTree}"
+echo "$data"
+cp -a "$data" "$data-backup-$(date +%Y%m%d-%H%M%S)"
+```
+
+The kept commits are in the repository, not in the data folder: a copy of the data folder doesn't hold them, and nothing about going back touches them.
+
+**What an earlier LlamaTree does with a newer run.** A run's file says which format it was saved in (`"schemaVersion"` in `run.json`; this LlamaTree writes 4). A LlamaTree that reads only earlier formats doesn't open such a run, doesn't show it and doesn't write over it: the file stays as it is, and [the log](troubleshooting.md#the-log) says "was saved by a newer LlamaTree". The run is shown again by the newer LlamaTree. The same holds for the LlamaTree this work began from, which wrote format 2.
+
+**What this LlamaTree does with an earlier run.** It opens it, and promotes nothing: what the earlier format didn't note reads as unknown, and its passes are marked as given by earlier rules (below). The first time it saves such a run, it first copies the file as it was beside it, as `run.v2.json` or `run.v3.json`, once, and never writes that copy again. From that save on, an earlier LlamaTree no longer opens the run; to have it there as it was, use your backup.
+
+**Going back to where this work began.** The work is on the local branch `feature/engineering-trust`, which isn't merged or pushed. It began from commit `d3d9cbc`, the tip of `feature/engineering-scheduler`. With the data folder backed up and LlamaTree quit:
+
+```
+git status --short
+git switch feature/engineering-scheduler
+```
+
+Look at what `git status` lists first: `git switch` carries uncommitted changes along where it can, and refuses where it would lose them. The branch you left stays as it is, and `git switch feature/engineering-trust` brings you back to it. Then build and run as usual ([Building](building.md)).
+
+**Which rules a result was read under.** What counts as a pass has a version number, which goes up whenever the rules become stricter. This LlamaTree's is 3: 1 is everything from before results said which rules they were read under, 2 the first rules that said so, and 3 the rules about where a check's tests took their code from.
+
+- In `run.json`, every go at the checks (`evidence`) and every trying of the starting commit (`preflight`) has a `policyVersion`.
+- In `record.json`, `policy.rules` is the rules number of the LlamaTree that wrote the record, `decision.policyVersion` the lowest number among the goes the result rests on, and each of `goes` that passed under earlier rules has `earlierRules`, in words.
+- In the window, such a pass reads **Passed, by earlier rules**, and the result then **Checks passed, not verified**.
+
+**When a rule turns out to be wrong.** This is what happens once a LlamaTree with stricter rules, and so a higher number, opens the runs: every pass with a lower number is marked as above, a run still under way has those checks run again, and a run that was over keeps its result with the mark. Nothing is deleted, no record is rewritten, and nothing that was marked is promoted again. Until there is such a LlamaTree, there is no command that marks evidence by hand. You can list what a rules number touched and treat those results as not settled. With `$data` set as above, for rules number 3:
+
+```powershell
+Select-String -Path "$data\engineering\*\run.json" -Pattern '"policyVersion": 3' -List | Select-Object -ExpandProperty Path
+```
+
+```sh
+grep -l '"policyVersion": 3' "$data"/engineering/*/run.json
+```
+
+For a record you were sent, look at `policy.rules` and `decision.policyVersion` in its `record.json`. A run that is still open can have **Run the checks again**; a result you already took is yours to check again.
+
+### Testing it yourself
+
+From the top of the repository. The three groups of tests the work was held to:
+
+```
+dotnet test tests/LlamaTree.Tests --filter "FullyQualifiedName~EngineeringVerificationTests|FullyQualifiedName~EngineeringCheckTests|FullyQualifiedName~EngineeringGitTests"
+dotnet test tests/LlamaTree.Tests --filter "FullyQualifiedName~EngineeringSchedulerTests|FullyQualifiedName~EngineeringDispatchTests|FullyQualifiedName~EngineeringStrandedRunTests|FullyQualifiedName~EngineeringStoreTests"
+dotnet test tests/LlamaTree.Tests --filter "FullyQualifiedName~EngineeringToolTests|FullyQualifiedName~EngineeringBoardTests|FullyQualifiedName~RelayTests|FullyQualifiedName~SessionControlTests|FullyQualifiedName~TeamTests|FullyQualifiedName~TokenTotalsTests"
+```
+
+All of them, which takes longer: `dotnet test tests/LlamaTree.Tests --logger "console;verbosity=normal"`.
+
+The window's own checks of the start dialog, and the evaluation's reports, are Node tests, and `dotnet test` doesn't run them:
+
+```
+node --test tests/web/engineering-checks.test.js
+node --test tests/evaluation/reports.test.cjs
+```
+
+The evaluation scenarios and their runner are described in [Evaluation tools](evaluation.md#running-them). They are scripted: they show how a run is judged, not how any AI compares with another.
+
+With the preview on, the demonstration and a replay need no AI (both are described above):
+
+```
+LlamaTree --engineering-demo
+LlamaTree --engineering-demo --dotnet
+LlamaTree --engineering-replay <record.json> --repo <folder>
+LlamaTree --engineering-replay <record.json> --repo <folder> --run
+```
+
+**What its authors have not run.** Engineering runs were written and tested on Windows. Nothing of them was run on Linux or macOS, their Python paths were not run, and nothing in the window (the start dialog, the run's dialog, the Run panel) was tried in a real window.

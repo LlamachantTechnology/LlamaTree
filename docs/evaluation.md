@@ -121,7 +121,7 @@ A run's record (**Write this run's record…**, see [Workflows and collaborators
 
 What the row leaves out is read from the record:
 
-- `ready`: `ready` when the record's decision is **verified** or **checks passed**; `notReady` when you accepted the result as it is (LlamaTree didn't say it was ready; you did) or the run had no result. A record never says a run timed out: write `"ready": "timedOut", "graded": "timeout"` in the row when it did.
+- `ready`: `ready` when the record's decision is **verified**, or is **checks passed** with the checks passed by the rules as they are now and your examples not contradicted. `notReady` when the checks passed only by the rules of an earlier LlamaTree, when no checks were agreed or the record doesn't say its checks passed, when an example you gave was contradicted, when you accepted the result as it is (LlamaTree didn't say it was ready; you did), or when the run had no result. The row's note says which. A record never says a run timed out: write `"ready": "timedOut", "graded": "timeout"` in the row when it did.
 - `elapsedSeconds`: the run's minutes.
 - `humanInterventions`: the decisions you made in the run.
 - `spend`: the tokens its sessions used, in `tokens`, and only when every session is counted. When any session isn't, the total is less than the run used, so the spend is unknown and the row's note says how many sessions are missing. A record gives no cost in money.
