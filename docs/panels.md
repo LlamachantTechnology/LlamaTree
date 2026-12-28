@@ -53,6 +53,23 @@ Right-click any side panel tab › *Example panel skill…* shows a ready-made `
 - **Where a panel shows:** with the session that made it, by default. Its ⋯ menu shows it with every session of that project, or with every session, instead. The tabs follow the selected session.
 - **Panels stay** until you close them (middle-click the tab, or ⋯ › *Close panel*; both ask first) or remove their session, including across restarts. A panel closed by mistake can be brought back while the app runs: right-click any tab › *Reopen a closed panel*. Panels are kept in `panels.json` next to `sessions.json`.
 
+### The Run panel
+
+With the [engineering runs](teams.md#engineering-runs-preview) preview on, the lead session of a run gets a **Run** panel that LlamaTree fills itself and keeps current. It is for reading: what there is to decide is decided in the run's dialog (the session's menu › **Engineering run** › **Manage this run…**).
+
+The tab's badge says where the run stands:
+
+- **n working**: that many tasks are under way.
+- **Your decision**: a question is waiting for your answer, or something failed or was found that is yours to settle.
+- **Verified**: the checks passed with every test known by name, and every review asked for is clean, each of the result as it is.
+- **Checks passed**: the checks passed and something keeps it short of verified. The panel's first item says what: no review was requested, tests known only by number, or commands none of which runs tests.
+- **Accepted as it is**: you accepted a failed check or a finding, and the result is not verified.
+- **Held**: LlamaTree couldn't save the run when it opened it again. Nothing is given out, taken or decided until it can; **Try again** is in the run's dialog.
+
+The first item is the run itself. Its details hold the goal, who takes part, the checks and how each is judged, what the checks came to on the starting commit, and any question asked of you. Once the run is over they hold **The result**: what it is called, the checks and each review as they stand, what you accepted and why, the commit, and the one command that takes it. That is the same decision the dialog, the lead's AI and the run's record carry. When nothing can be taken for now (the result is being checked against your branch, the last such check came to nothing, or what it came to couldn't be saved) it says **Nothing is offered to take now** and why, and gives no command. After a check against your branch it says what that came to, and gives that check's command only while it is the latest one and LlamaTree has seen your branch is still where the check found it.
+
+Then an item for each task, with where it stands: **Waiting**, **Working**, **Handed in, not yet recorded** (a writer's folder is frozen or being frozen, and isn't its result until the writer confirms it), **Handed in**, **Done**, **Needs your answer**, **Failed**, **Interrupted**, **Stopped**, **Found something** (a review with a finding) and **Accepted as it is**, with your reason. Last, an item for each of the latest goes at the checks: **Passed**, **Failed** or **Not a pass**, the commit it ran on, and under **Details** each command for itself, with its exit code and where the two disagree.
+
 ## Messages between sessions
 
 Agent sessions can message each other, through the same `llamatree` MCP server that shows panels, so neither needs a connection of its own. Ask an agent to "ask the api session what it changed in the parser", and it sends the question to that session and waits for the answer.
@@ -66,7 +83,7 @@ The tools agents get are:
 
 Agents can also start and drive sessions of their own: see [Helper sessions](helpers.md).
 
-With the [engineering runs](teams.md#engineering-runs-preview) preview on, sessions also get the run's own tools: `engineering_status`, `engineering_plan` and `engineering_read` for a run's lead, `engineering_submit`, `engineering_question` and `engineering_claim` for a worker, and `engineering_wait` for both. A session that isn't in a run is told so. While a run is under way nobody prompts, answers for, stops or closes one of its workers through the session tools, its lead included, and two reviewers of one candidate can't message each other until both reviews are in.
+With the [engineering runs](teams.md#engineering-runs-preview) preview on, sessions also get the run's own tools: `engineering_status`, `engineering_plan` and `engineering_read` for a run's lead, `engineering_submit`, `engineering_brief`, `engineering_question` and `engineering_claim` for a worker, and `engineering_wait` for both. The lead of a run that is over can still read it with `engineering_status` and `engineering_read`, and change nothing. A session that isn't in a run is told so. While a run is under way nobody prompts, answers for, stops or closes one of its workers through the session tools, its lead included, and two reviewers of one candidate can't message each other until both reviews are in.
 
 ### You decide who may message whom
 

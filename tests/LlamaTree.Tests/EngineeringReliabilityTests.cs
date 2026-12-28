@@ -1,0 +1,627 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LlamaTree.Panels;
+using LlamaTree.Teams;
+using LlamaTree.Teams.Engineering;
+using Fixture = LlamaTree.Tests.EngineeringVerificationTests.Fixture;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// One run taken through everything that can go wrong with it in turn, with the real pieces joined up: the runs of a
+/// profile kept on disk, the rules, what carries out the run's work, real Git in a folder of the test's own, a real
+/// check command, and the tools as the lead's and the workers' agents call them. Only the agents are played. After
+/// each step the run is read four ways (the run itself, the window's page, what the lead's tool answers, and the
+/// record) and the four must say the same, and say what <see cref="ResultDecision"/> says. Beside it, the same run
+/// with nothing going wrong. Where two things must happen in an order a barrier holds one back; nothing here waits
+/// for time to pass.
+/// </summary>
+public class EngineeringReliabilityTests
+{
+    private static readonly TimeSpan Patience = TimeSpan.FromMinutes(1);
+
+    /// <summary>A place where something is held until the test lets it go: never a wait for time to pass.</summary>
+    private sealed class Barrier
+    {
+        private readonly TaskCompletionSource reached = new(TaskCreationOptions.RunContinuationsAsynchronously), open = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Called by what is held: says it has got here, and goes on once the barrier is opened.</summary>
+        public async Task HoldAsync()
+        {
+            reached.TrySetResult();
+            await open.Task;
+        }
+
+        /// <summary>Once something is held here.</summary>
+        public Task ReachedAsync() => reached.Task.WaitAsync(Patience);
+        public void Open() => open.TrySetResult();
+    }
+
+    // ---------------------------------------------------------------- the project the run works on
+
+    /// <summary>A JUnit report of three tests, the third failed or not.</summary>
+    private static string Junit(bool cFails)
+    {
+        static string Case(string name, bool failed) => $"<testcase name=\"{name}\" classname=\"suite\">{(failed ? "<failure/>" : "")}</testcase>";
+        return $"<testsuites><testsuite name=\"suite\" tests=\"3\">{Case("A", false)}{Case("B", false)}{Case("C", cFails)}</testsuite></testsuites>\n";
+    }
+
+    /// <summary>
+    /// The starting commit. Its check is a command that hides how its tests ended: it writes a JUnit report and ends
+    /// with 0 whatever the report says. The report lists a failed test when a.flag and b.flag are both there (each
+    /// alone is fine: the pieces pass apart and fail together). It stops when lib.py isn't code, so it is seen to
+    /// read the copy it is given.
+    /// </summary>
+    private static (string, string)[] Project =>
+    [
+        ("lib.py", "x = 1\n"), ("c.txt", "1\n"), ("report.junit.src", Junit(cFails: false)), ("bad.junit.src", Junit(cFails: true)),
+        .. Fixture.Script("wrapper",
+            "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\nset R=report\nif exist a.flag if exist b.flag set R=bad\nif not exist out mkdir out\ntype !R!.junit.src > out\\report.junit\necho wrote it\nexit /b 0",
+            "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nR=report; if [ -f a.flag ] && [ -f b.flag ]; then R=bad; fi\nmkdir -p out && cat $R.junit.src > out/report.junit && echo wrote it\nexit 0"),
+    ];
+
+    /// <summary>The run's checks: one required step, judged by the report it writes.</summary>
+    private static CheckProfile Checks()
+    {
+        var plain = Fixture.Step("wrapper", tests: false);
+        return Fixture.Profile(new CheckStep { Executable = plain.Executable, Arguments = [.. plain.Arguments], TimeoutSeconds = 60, Tests = true, Report = TestReports.JUnit, ReportPath = "out/report.junit" });
+    }
+
+    // ---------------------------------------------------------------- the run, read four ways
+
+    /// <summary>A run as it was read at one moment, every way it is shown: the run itself, the window's page, what the lead's tool answered, and the record as data and as text.</summary>
+    private sealed record Shown(EngineeringRun Run, ResultDecision Decision, JsonObject Page, JsonNode View, JsonObject Record, string Text)
+    {
+        /// <summary>Everything that is shown, as text: for what must be, or must not be, anywhere in it.</summary>
+        public string[] All => [Page.ToJsonString(), View.ToJsonString(), Record.ToJsonString(), Text];
+
+        /// <summary>What the window is shown a task as, and so sends back with a decision about it.</summary>
+        public JsonNode Seen(EngineeringTask task) => Page["tasks"]!.AsArray().Single(t => t!["id"]!.GetValue<string>() == task.Id)!["seen"]!.DeepClone();
+    }
+
+    /// <summary>A run of one profile, kept on disk, with its tools called as its agents call them and only the agents played.</summary>
+    private sealed class Bench : IAsyncDisposable
+    {
+        public readonly TempRepo Repo = new();
+        public readonly TempFolder Data = new();
+        public readonly EngineeringDispatchTests.Sessions Sessions = new();
+        public EngineeringRuns Runs = null!;
+        public PanelMcp Mcp = null!;
+        public EngineeringDispatch Dispatch = null!;
+        public string RunId = "";
+        /// <summary>Where a hand-in's commit is held once it is made and before the run is told it is frozen; null holds nothing.</summary>
+        public Barrier? Kept;
+        /// <summary>Which saves of the run fail, as a full disk fails them; null: none.</summary>
+        public Func<EngineeringRun, bool>? Refuse;
+        private readonly List<Barrier> barriers = [];
+        private int calls;
+
+        /// <summary>A barrier of this bench's: opened when the bench is done with, whatever became of the test.</summary>
+        public Barrier Barrier()
+        {
+            var made = new Barrier();
+            barriers.Add(made);
+            return made;
+        }
+
+        public static async Task<Bench> StartAsync()
+        {
+            var b = new Bench();
+            b.Repo.Commit(Project);
+            File.WriteAllText(b.Data.File(EngineeringFeature.FileName), """{ "preview": true }""");
+            b.Open();
+            b.RunId = (await b.Runs.StartAsync("lead", b.Repo.Root, new EngineeringStart("Change the library, and flag what was changed.",
+                [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 2 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
+                [Checks()], new EngineeringLimits { FixRounds = 0 }, Constraints: ["Keep the report's three tests."], WorkersChoose: true))).RunId;
+            return b;
+        }
+
+        private async Task SaveAsync(EngineeringRun run)
+        {
+            if (Refuse?.Invoke(run) == true) throw new IOException("There is not enough space on the disk.");
+            await Runs.Store.SaveAsync(run);
+        }
+
+        private void Open()
+        {
+            Runs = new EngineeringRuns(Data.Path, null, c =>
+            {
+                Sessions.Coordinator = c;
+                Dispatch = new EngineeringDispatch(c, Sessions, new GitWorkspaces(), new TeamSnapshots(), new CheckRunner(Runs.Store));
+                Dispatch.BeforeFrozenKept = (_, _) => Kept?.HoldAsync() ?? System.Threading.Tasks.Task.CompletedTask;
+                Dispatch.Attach();
+            }, save: SaveAsync);
+            Mcp = new PanelMcp(new PanelStore(Data.File("panels-" + Guid.NewGuid().ToString("N")[..8] + ".json")), engineering: Runs);
+        }
+
+        /// <summary>LlamaTree closes as it is, and starts again: the run is read back as it was last saved.</summary>
+        public async Task ReopenAsync()
+        {
+            await UntilAsync(() => Dispatch.Idle, "the run to come to rest");
+            await Coordinator.DisposeAsync();
+            Open();
+            Assert.Empty(await Runs.OpenAsync());
+        }
+
+        public EngineeringCoordinator Coordinator => Runs.Of(RunId)!;
+        public EngineeringRun Run => Coordinator.Run;
+        public EngineeringTask Task(string key) => Run.Tasks.Single(t => t.Key == key);
+        public EngineeringTask Kind(string kind) => Run.Tasks.Single(t => t.Kind == kind);
+        public EngineeringAttempt Attempt(EngineeringTask task) => Run.Attempt(Run.TaskOf(task.Id)!.CurrentAttemptId)!;
+        public EngineeringAttempt Attempt(string key) => Attempt(Task(key));
+        public string Head() => Repo.Git("rev-parse", "HEAD").Trim();
+        public string Show(string commit, string file) => Repo.Git("show", $"{commit}:{file}").Trim();
+        public string TreeOf(string commit) => Repo.Git("rev-parse", commit + "^{tree}").Trim();
+        public string[] Files(string commit) => Repo.Git("ls-tree", "-r", "--name-only", commit).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        /// <summary>The commit the run keeps for an attempt, if it keeps one.</summary>
+        public string? Pinned(string attemptId)
+        {
+            var at = Repo.Git("for-each-ref", "--format=%(objectname)", CandidateBuilder.RefOf(RunId, attemptId)).Trim();
+            return at.Length > 0 ? at : null;
+        }
+
+        public async Task UntilAsync(Func<bool> so, string what)
+        {
+            for (var until = DateTime.UtcNow.Add(Patience); !so(); await System.Threading.Tasks.Task.Delay(20))
+                if (DateTime.UtcNow > until)
+                    throw new TimeoutException($"Waited for: {what}. Tasks: {string.Join(", ", Run.Tasks.Select(t => $"{t.Kind}/{t.Key}={t.Status} {t.Note}"))}");
+        }
+
+        /// <summary>A tool call from <paramref name="session"/>: whether it was refused, and what it answered.</summary>
+        public async Task<(bool Refused, string Text)> CallAsync(string session, string tool, object args)
+        {
+            var message = new JsonObject
+            {
+                ["jsonrpc"] = "2.0", ["id"] = Interlocked.Increment(ref calls), ["method"] = "tools/call",
+                ["params"] = new JsonObject { ["name"] = tool, ["arguments"] = JsonSerializer.SerializeToNode(args) },
+            };
+            var reply = (await Mcp.HandleAsync(session, JsonDocument.Parse(message.ToJsonString()).RootElement, default))!;
+            return (reply["result"]!["isError"]!.GetValue<bool>(), reply["result"]!["content"]![0]!["text"]!.GetValue<string>());
+        }
+
+        public async Task<JsonNode> OkAsync(string session, string tool, object args)
+        {
+            var (refused, text) = await CallAsync(session, tool, args);
+            Assert.False(refused, text);
+            return JsonNode.Parse(text)!;
+        }
+
+        /// <summary>
+        /// The lead's plan, given through its tool: a (the library and its flag), b (a file of its own) and c, which
+        /// builds on a. LlamaTree gives a and b out and starts their sessions; c waits for whoever is free to take it.
+        /// </summary>
+        public async Task PlanAsync(string bWrites)
+        {
+            object Planned(string key, string[] scopes, params string[] after) =>
+                new { key, title = "Change " + key, allowedRoleIds = new[] { "writer" }, dependsOn = after, writeScopes = scopes, acceptance = new[] { key + " is done" } };
+            await OkAsync("lead", "engineering_plan", new
+            {
+                requestId = "plan-1", expectedPlanRevision = 0,
+                tasks = new[] { Planned("a", ["lib.py", "a.flag"]), Planned("b", [bWrites]), Planned("c", ["c.txt", "late.txt"], "a") },
+            });
+            await UntilAsync(() => new[] { "a", "b" }.All(k => Attempt(k) is { SessionId: not null, Worktree: not null }) && Dispatch.Idle, "the writers' sessions");
+        }
+
+        /// <summary>What a worker sends to hand in: the first call.</summary>
+        public static object HandIn(EngineeringAttempt a, string request, int wait) =>
+            new { requestId = request, taskId = a.TaskId, attemptId = a.AttemptId, handoffId = a.HandoffId, summary = "Done as asked.", waitSeconds = wait };
+
+        /// <summary>What a worker sends to confirm what was frozen: the same ids, and the token.</summary>
+        public static object Confirm(EngineeringAttempt a, string request, string token) =>
+            new { requestId = request, taskId = a.TaskId, attemptId = a.AttemptId, handoffId = a.HandoffId, captureToken = token };
+
+        /// <summary>A hand-in with nothing in its way, both steps: the folder frozen, and what was frozen confirmed with its token. The commit recorded.</summary>
+        public async Task<string> HandInAsync(EngineeringTask task, string request)
+        {
+            var a = Attempt(task);
+            var receipt = await OkAsync(a.SessionId!, "engineering_submit", HandIn(a, request, wait: 50));
+            Assert.Equal((false, "frozen"), (receipt["recorded"]!.GetValue<bool>(), receipt["state"]!.GetValue<string>()));
+            var done = await OkAsync(a.SessionId!, "engineering_submit", Confirm(a, request, receipt["captureToken"]!.GetValue<string>()));
+            Assert.Equal((true, receipt["frozenCommit"]!.GetValue<string>()), (done["recorded"]!.GetValue<bool>(), done["outputCommit"]!.GetValue<string>()));
+            return done["outputCommit"]!.GetValue<string>();
+        }
+
+        /// <summary>The reviewer says what it found of the result it was given, in the one call a review is.</summary>
+        public async Task ReviewAsync(string verdict, string request)
+        {
+            var a = Attempt(Kind(TaskKind.Review));
+            await OkAsync(a.SessionId!, "engineering_submit", new { requestId = request, taskId = a.TaskId, attemptId = a.AttemptId, handoffId = a.HandoffId, summary = verdict == EngineeringScheduler.Clean ? "Read all of it." : "The flag is set and nothing reads it.", verdict });
+            await UntilAsync(() => Kind(TaskKind.Review).Status == WorkStatus.Accepted && Attempt(Kind(TaskKind.Review)).AttemptId == a.AttemptId && Dispatch.Idle, "the review to be recorded");
+        }
+
+        /// <summary>The window's message for a decision about a task as it was shown (what <c>engineering.decide</c> is sent), made into its command as the app makes it.</summary>
+        public EngineeringCommand Decision(string action, EngineeringTask task, JsonNode seen, string? text = null)
+        {
+            var msg = new JsonObject { ["run"] = RunId, ["action"] = action, ["task"] = task.Id, ["seen"] = seen.DeepClone() };
+            if (text != null) msg["text"] = text;
+            return AppHost.EngineeringDecision(JsonDocument.Parse(msg.ToJsonString()).RootElement);
+        }
+
+        /// <summary>Checks the result against the person's branch as it is now, as the window's button does, to its end.</summary>
+        public Task LandAsync() => Runs.Land(RunId, Repo.Root, new CheckRunner(Runs.Store));
+
+        /// <summary>
+        /// The one comparison made after every step. The run is read as it is, as the window's page, as the lead's tool
+        /// answers and as the record, all of the same version, and the four must agree with each other and with
+        /// <see cref="ResultDecision.Of"/> the run: its state, what its result is called, each task, each go at the
+        /// checks, the result, and what is offered to take it with. Every disagreement is listed, not the first alone.
+        /// </summary>
+        /// <param name="status">What the run's state must be now (a <see cref="RunStatus"/>).</param>
+        /// <param name="landing">The command of the check against the branch that must be the one to take now; null when none must be.</param>
+        /// <param name="withheld">Words that must be in the reason nothing is offered; null when nothing may be withheld.</param>
+        public async Task<Shown> AgreeAsync(string step, string status, string? landing = null, string? withheld = null)
+        {
+            EngineeringRun run;
+            JsonNode view;
+            for (var until = DateTime.UtcNow.Add(Patience); ; await System.Threading.Tasks.Task.Delay(20))
+            {
+                run = Run;
+                var (refused, answer) = await CallAsync("lead", "engineering_status", new { });
+                Assert.False(refused, step + ": the lead's engineering_status was refused: " + answer);
+                view = JsonNode.Parse(answer)!;
+                // All four of one version of the run: read again if it moved on while the lead's tool was answering.
+                if (Run.Version == run.Version && view["version"]!.GetValue<int>() == run.Version) break;
+                if (DateTime.UtcNow > until) throw new TimeoutException(step + ": the run never came to rest to be read.");
+            }
+            var (page, record, decision) = (Runs.PageOf(run), Runs.RecordOf(run, DateTime.UtcNow), ResultDecision.Of(run));
+            var text = EngineeringRecord.Text(record);
+            var shown = new Shown(run, decision, page, view, record, text);
+            var wrong = new List<string>();
+            void Same(string what, string? expected, params (string Where, string? Actual)[] seen)
+            {
+                foreach (var (where, actual) in seen)
+                    if (actual != expected) wrong.Add($"{what}: {where} has {actual ?? "(nothing)"}, expected {expected ?? "(nothing)"}");
+            }
+            static string? S(JsonNode? node) => node?.GetValue<string>();
+            static string Lines(IEnumerable<string> lines) => string.Join("\n", lines);
+
+            // The run's state, and what its result is called: the one decision, carried whole.
+            var actual = EngineeringScheduler.Status(run);
+            Same("state", status, ("the run", actual), ("the page", S(page["status"])), ("the lead's tool", S(view["status"])), ("the record", S(record["status"])));
+            Same("decision", decision.ToJson().ToJsonString(), ("the page", page["decision"]?.ToJsonString()), ("the lead's tool", view["decision"]?.ToJsonString()), ("the record", record["decision"]?.ToJsonString()));
+            Same("version", run.Version.ToString(), ("the page", page["version"]?.ToJsonString()), ("the lead's tool", view["version"]?.ToJsonString()));
+            Same("verified", decision.Label == ResultLabel.Verified ? "true" : "false", ("the record", record["verified"]?.ToJsonString()));
+            if (!text.Contains("**Came to:** " + decision.Text + "\n")) wrong.Add($"headline: the record's text doesn't say it came to \"{decision.Text}\"");
+            var over = RunStatus.Over(actual);
+            if (over && !S(view["next"])!.StartsWith(decision.Text + ". This run is over.", StringComparison.Ordinal)) wrong.Add($"headline: the lead is told \"{S(view["next"])}\", not \"{decision.Text}\"");
+            if (over != (view["readOnly"]?.GetValue<bool>() == true)) wrong.Add($"the lead's tool says readOnly {view["readOnly"]?.ToJsonString() ?? "(nothing)"} of a run that is {(over ? "over" : "under way")}");
+            Same("over", over ? "true" : "false", ("the page", page["over"]?.ToJsonString()));
+            var place = decision.Label switch { ResultLabel.Verified => "verified", ResultLabel.Accepted => "accepted as it is", _ => null };
+            if (over && place != null) Same("place", place, ("the page", S(page["place"])));
+
+            // Each task: where it stands, what its reviewer said, and what was accepted of it.
+            Same("tasks", Lines(run.Tasks.Select(t => $"{t.Id} {t.Kind} {t.Status} {run.Attempt(t.CurrentAttemptId)?.Verdict} {t.Exception}")),
+                ("the page", Lines(page["tasks"]!.AsArray().Select(t => $"{S(t!["id"])} {S(t["kind"])} {S(t["status"])} {S(t["verdict"])} {S(t["exception"])}"))),
+                ("the lead's tool", Lines(view["tasks"]!.AsArray().Select(t => $"{S(t!["id"])} {S(t["kind"])} {S(t["status"])} {S(t["verdict"])} {S(t["acceptedAsItIsBecause"])}"))));
+            Same("accepted as it is", Lines(run.Tasks.Where(t => t.Exception != null).Select(t => $"{t.Title}: {t.Exception} (for {t.ExceptionFor?.Candidate})")),
+                ("the record", Lines(record["accepted"]!.AsArray().Select(a => $"{S(a!["what"])}: {S(a["reason"])} (for {S(a["for"]?["candidate"])})"))));
+            Same("reviews", Lines(run.Tasks.Where(t => t.Kind == TaskKind.Review).Select(t => $"{t.Status} {run.Attempt(t.CurrentAttemptId)?.Verdict} of {run.Attempt(t.CurrentAttemptId)?.StartCommit}")),
+                ("the record", Lines(record["reviews"]!.AsArray().Select(r => $"{S(r!["status"])} {S(r["verdict"])} of {S(r["of"])}"))));
+
+            // Each go at the checks: on which commit, what it came to, and whether it was of the result or of a landing.
+            static string For(EngineeringEvidence e) => e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? "landing" : "result";
+            Same("checks", Lines(run.Evidence.Select(e => $"{e.EvidenceId} {e.CandidateCommit} {e.Outcome} {For(e)} {e.Note}")),
+                ("the page", Lines(page["evidence"]!.AsArray().Select(e => $"{S(e!["id"])} {S(e["candidate"])} {S(e["outcome"])} {S(e["for"])} {S(e["note"])}"))),
+                ("the lead's tool", Lines(view["evidence"]!.AsArray().Select(e => $"{S(e!["id"])} {S(e["candidate"])} {S(e["outcome"])} {S(e["for"])} {S(e["note"])}"))),
+                ("the record", Lines(record["goes"]!.AsArray().Select(e => $"{S(e!["id"])} {S(e["commit"])} {S(e["outcome"])} {(S(e["for"]) == "the result" ? "result" : "landing")} {S(e["note"])}"))));
+            foreach (var (e, i) in run.Evidence.Select((e, i) => (e, i)))
+                Same($"steps of the checks' go {e.EvidenceId}", EngineeringBoard.Steps(e)?.ToJsonString(), ("the page", page["evidence"]![i]!["steps"]?.ToJsonString()), ("the lead's tool", view["evidence"]![i]!["steps"]?.ToJsonString()));
+
+            // The result: the commit, and the files the checks ran on.
+            var candidate = run.CandidateTask() is { Status: WorkStatus.Accepted } built ? built.OutputCommit : null;
+            Same("candidate", run.CandidateTask()?.OutputCommit, ("the page", S(page["candidate"])));
+            Same("result", over ? candidate : null, ("the decision", decision.Commit), ("the record", S(record["result"]?["commit"])));
+            if (!over && page["take"] != null) wrong.Add("the page offers something to take from a run that isn't over");
+            if (!over && (view["landing"] != null || view["landingWithheld"] != null)) wrong.Add("the lead's tool speaks of taking a result from a run that isn't over");
+
+            // What is offered to take it with: one command or none, the same everywhere, and never one the run itself doesn't hold as current.
+            var (last, sight) = (run.Landings.LastOrDefault(), Runs.Sight(run.RunId));
+            var kept = last is { State: EngineeringLanding.Done, Takeable: true } && sight.Current == last.Id && sight.Unoffered == null && !sight.Preparing && sight.Held == null ? EngineeringBoard.Take(last.Commit!) : null;
+            Same("the command of the check against the branch", landing, ("the run", kept), ("the page", S(page["take"]?["landing"]?["command"])), ("the lead's tool", S(view["landing"]?["command"])),
+                ("the record", record["landings"]!.AsArray().Where(l => l!["current"]!.GetValue<bool>()).Select(l => S(l!["take"])).SingleOrDefault()));
+            if (record["landings"]!.AsArray().Count(l => l!["take"] != null) > (landing == null ? 0 : 1)) wrong.Add("the record gives a command for more than the one check against the branch that is current");
+            if (landing != null && !text.Contains(landing)) wrong.Add("the record's text doesn't give the command that is current: " + landing);
+            var held = S(page["take"]?["withheld"]);
+            Same("why nothing is offered", held, ("the lead's tool", S(view["landingWithheld"])), ("the record", S(record["result"]?["takeWithheld"])));
+            if (withheld == null ? held != null : held?.Contains(withheld) != true) wrong.Add($"why nothing is offered: {held ?? "(nothing)"}, expected {(withheld == null ? "(nothing)" : "\"" + withheld + "\" in it")}");
+            if (withheld != null && kept != null) wrong.Add("the run holds a check against the branch as current while nothing is to be offered");
+            // The result's own command (a merge that can only fast-forward to the result itself) goes when anything is withheld.
+            Same("the result's own command", over && candidate != null && held == null ? EngineeringBoard.Take(candidate) : null, ("the page", S(page["take"]?["command"])), ("the record", S(record["result"]?["take"])));
+            if (held != null && over && !S(view["next"])!.Contains("Give them no command to take it with for now: " + held)) wrong.Add("the lead isn't told to pass on no command while nothing is offered");
+
+            Assert.True(wrong.Count == 0, $"After {step}, what the run is and what is shown of it disagree:\n- " + string.Join("\n- ", wrong));
+            return shown;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Kept = null;
+            foreach (var barrier in barriers) barrier.Open();
+            await UntilAsync(() => Dispatch.Idle, "the run to come to rest");
+            await Coordinator.DisposeAsync();
+            foreach (var worktree in Directory.EnumerateDirectories(Path.GetDirectoryName(Repo.Root)!, Path.GetFileName(Repo.Root) + "-eng-*"))
+                try { FileSystemFixtures.DeleteTree(worktree); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            Repo.Dispose();
+            Data.Dispose();
+        }
+    }
+
+    private static void Offers(Shown shown, string command) => Assert.All(shown.All, t => Assert.Contains(command, t));
+    private static void DoesntOffer(Shown shown, string command) => Assert.All(shown.All, t => Assert.DoesNotContain(command, t));
+
+    // ---------------------------------------------------------------- everything going wrong, in turn
+
+    [Fact]
+    public async Task One_run_through_a_lost_reply_a_late_write_a_hidden_failure_a_repair_a_stale_approval_a_moved_branch_and_a_failed_save_is_shown_the_same_everywhere()
+    {
+        await using var b = await Bench.StartAsync();
+        await b.PlanAsync(bWrites: "b.flag");
+        await b.AgreeAsync("the plan", RunStatus.Active);
+
+        // To begin with, a is done and handed in: its worker is free, with its session, and c (which builds on a) is there to take.
+        var first = b.Attempt("a");
+        File.WriteAllText(Path.Combine(first.Worktree!, "lib.py"), "x = 2\n");
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.flag"), "on\n");
+        var pieceA = await b.HandInAsync(b.Task("a"), "hand-a");
+        await b.UntilAsync(() => b.Task("c").Status == WorkStatus.Ready && b.Dispatch.Idle, "c to be ready to take");
+
+        // ---- a. A claim whose reply is lost, and which is sent again.
+        var free = first.SessionId!;
+        var ready = Assert.Single((await b.OkAsync(free, "engineering_status", new { }))["ready"]!.AsArray())!;
+        Assert.Equal(b.Task("c").Id, ready["taskId"]!.GetValue<string>());
+        var claim = new { requestId = "claim-c", taskId = ready["taskId"]!.GetValue<string>(), expectedTaskVersion = ready["taskVersion"]!.GetValue<int>() };
+        var taken = await b.OkAsync(free, "engineering_claim", claim);   // the worker never sees this answer
+        await b.UntilAsync(() => b.Attempt("c") is { SessionId: not null, Worktree: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "c to be under way in its worker's session");
+        var claimed = b.Attempt("c");
+        var (version, launches) = (b.Run.Version, b.Run.Operations.Count(o => o.Kind == EngineeringOperation.Launch && o.AttemptId == claimed.AttemptId));
+        // Sent again, it is answered as before, and nothing is claimed, given out or started a second time.
+        Assert.Equal(taken.ToJsonString(), (await b.OkAsync(free, "engineering_claim", claim)).ToJsonString());
+        Assert.Equal((claimed.AttemptId, free), (taken["attemptId"]!.GetValue<string>(), claimed.SessionId));
+        Assert.Equal((version, claimed.AttemptId, 1), (b.Run.Version, b.Attempt("c").AttemptId, launches));
+        Assert.Single(b.Run.Attempts, x => x.TaskId == b.Task("c").Id);
+        Assert.Equal(launches, b.Run.Operations.Count(o => o.Kind == EngineeringOperation.Launch && o.AttemptId == claimed.AttemptId));
+        var afterClaim = await b.AgreeAsync("a (the claim sent twice)", RunStatus.Active);
+        Assert.Equal(version, afterClaim.Run.Version);
+
+        // ---- b. A hand-in that is frozen, written to since, and then confirmed with its token.
+        File.WriteAllText(Path.Combine(claimed.Worktree!, "c.txt"), "2\n");
+        var kept = b.Kept = b.Barrier();
+        var noted = await b.OkAsync(free, "engineering_submit", Bench.HandIn(claimed, "hand-c", wait: 0));
+        await kept.ReachedAsync();   // the folder has been read and its commit made; the run hasn't been told yet
+        Assert.Equal((false, "capturePending"), (noted["recorded"]!.GetValue<bool>(), noted["state"]!.GetValue<string>()));
+        File.WriteAllText(Path.Combine(claimed.Worktree!, "late.txt"), "written after the folder was frozen\n");   // a file the task may change: only when it was written keeps it out
+        File.WriteAllText(Path.Combine(claimed.Worktree!, "c.txt"), "9\n");
+        b.Kept = null;
+        kept.Open();
+        var receipt = await b.OkAsync(free, "engineering_submit", Bench.HandIn(claimed, "hand-c", wait: 50));
+        Assert.Equal((false, "frozen"), (receipt["recorded"]!.GetValue<bool>(), receipt["state"]!.GetValue<string>()));
+        var frozen = receipt["frozenCommit"]!.GetValue<string>();
+        // Retained: the run keeps that commit, and the receipt names it and its tree. Nothing is the task's result yet.
+        Assert.Equal((b.Pinned(claimed.AttemptId), b.TreeOf(frozen)), (frozen, receipt["frozenTree"]!.GetValue<string>()));
+        Assert.Equal(["c.txt"], receipt["changed"]!.AsArray().Select(f => f!.GetValue<string>()));
+        Assert.Null(b.Task("c").OutputCommit);
+        var whileFrozen = await b.AgreeAsync("b (frozen, not confirmed)", RunStatus.Active);
+        Assert.Equal("frozen", whileFrozen.Page["tasks"]!.AsArray().Single(t => t!["id"]!.GetValue<string>() == b.Task("c").Id)!["handIn"]!.GetValue<string>());
+        Assert.Contains("frozen as commit " + frozen, whileFrozen.View["tasks"]!.AsArray().Single(t => t!["id"]!.GetValue<string>() == b.Task("c").Id)!["handIn"]!.GetValue<string>());
+        // Confirmed with its token, the result is that commit and tree: the later write is named, and is not in it.
+        var done = await b.OkAsync(free, "engineering_submit", Bench.Confirm(claimed, "hand-c", receipt["captureToken"]!.GetValue<string>()));
+        Assert.Equal((true, frozen, b.TreeOf(frozen)), (done["recorded"]!.GetValue<bool>(), done["outputCommit"]!.GetValue<string>(), done["outputTree"]!.GetValue<string>()));
+        Assert.Equal(["c.txt", "late.txt"], done["writtenSinceFrozen"]!.AsArray().Select(f => f!.GetValue<string>()));
+        Assert.DoesNotContain("late.txt", b.Files(frozen));
+        Assert.Equal("2", b.Show(frozen, "c.txt"));
+        Assert.Equal((WorkStatus.Accepted, frozen), (b.Task("c").Status, b.Task("c").OutputCommit));
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        await b.AgreeAsync("b (confirmed)", RunStatus.Active);
+
+        // ---- c. The last piece comes in; the check's report lists a failed test, and its command ends with 0.
+        var second = b.Attempt("b");
+        File.WriteAllText(Path.Combine(second.Worktree!, "b.flag"), "on\n");
+        var pieceB = await b.HandInAsync(b.Task("b"), "hand-b");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Failed && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to fail and the reviewer to start");
+        var candidateA = b.Kind(TaskKind.Integration).OutputCommit!;
+        var failure = Assert.Single(b.Run.Evidence);
+        Assert.True(failure.Outcome == CheckOutcome.Failed, failure.Note);
+        Assert.Equal((candidateA, 0, StepOutcome.Failed), (failure.CandidateCommit, failure.Steps![0].ExitCode, failure.Steps[0].Outcome));
+        Assert.Contains("ended with exit code 0", failure.Steps[0].Conflict);
+        Assert.Contains("its report lists a test that failed", failure.Note);
+        var failing = await b.AgreeAsync("c (the checks failed, the review under way)", RunStatus.Verifying);
+        Assert.Equal((CheckFact.Failed, ResultLabel.None, ReviewFact.Pending), (failing.Decision.Checks, failing.Decision.Label, failing.Decision.Reviews));
+        // A clean review doesn't outvote it: the run waits for the person, with the failure to decide on.
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        var failed = await b.AgreeAsync("c (the checks failed, the review clean)", RunStatus.NeedsDecision);
+        Assert.Equal((CheckFact.Failed, ResultLabel.None, ReviewFact.Clean, "No result yet"), (failed.Decision.Checks, failed.Decision.Label, failed.Decision.Reviews, failed.Decision.Text));
+        Assert.Equal((true, true), (failed.Page["needsYou"]!.GetValue<bool>(), failed.Page["canFix"]!.GetValue<bool>()));
+        Assert.Null(failed.Page["take"]);
+        var checks = b.Kind(TaskKind.Verification);
+        // The person begins to write an approval of this failure, and doesn't send it.
+        var draftedFor = failed.Seen(checks);
+        Assert.Equal(candidateA, draftedFor["candidate"]!.GetValue<string>());
+
+        // ---- d. Instead they have it mended: the repair is asked for on that failure, and the pieces keep their commits.
+        string[] Pieces() => [.. new[] { "a", "b", "c" }.Select(k => $"{k} {b.Task(k).Status} {b.Task(k).OutputCommit} {b.Task(k).CurrentAttemptId} {b.Run.Attempts.Count(x => x.TaskId == b.Task(k).Id)}")];
+        var before = Pieces();
+        Assert.Equal([$"a accepted {pieceA} {first.AttemptId} 1", $"b accepted {pieceB} {second.AttemptId} 1", $"c accepted {frozen} {claimed.AttemptId} 1"], before);
+        var asked = await b.Coordinator.SendAsync(b.Decision("fix", checks, draftedFor));
+        Assert.True(asked.Ok, asked.Code + ": " + asked.Message);
+        var fix = b.Kind(TaskKind.Fix);
+        Assert.Equal(asked.TaskId, fix.Id);
+        var mender = second.SessionId!;
+        await b.UntilAsync(() => b.Kind(TaskKind.Fix).Status == WorkStatus.Ready && b.Dispatch.Idle, "the repair to be there to take");
+        var open = Assert.Single((await b.OkAsync(mender, "engineering_status", new { }))["ready"]!.AsArray())!;
+        Assert.Equal(fix.Id, open["taskId"]!.GetValue<string>());
+        await b.OkAsync(mender, "engineering_claim", new { requestId = "claim-fix", taskId = fix.Id, expectedTaskVersion = open["taskVersion"]!.GetValue<int>() });
+        await b.UntilAsync(() => b.Attempt(b.Kind(TaskKind.Fix)) is { SessionId: not null, Worktree: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the repair to be under way");
+        var mending = b.Attempt(b.Kind(TaskKind.Fix));
+        Assert.Equal((candidateA, mender), (mending.StartCommit, mending.SessionId));   // from the result as it is, by one worker
+        await b.AgreeAsync("d (the repair under way)", RunStatus.Verifying);
+        File.Delete(Path.Combine(mending.Worktree!, "b.flag"));
+        var candidateB = await b.HandInAsync(b.Kind(TaskKind.Fix), "hand-fix");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } again && again.StartCommit == candidateB && b.Dispatch.Idle,
+            "the checks to pass on the mended result and its review to start");
+        Assert.Equal(before, Pieces());   // nobody else's work was done again, and no commit of theirs replaced
+        Assert.NotEqual(candidateA, candidateB);
+        Assert.Equal(candidateA, b.Repo.Git("rev-parse", candidateB + "^").Trim());   // built on the result that failed, not on the pieces again
+        Assert.Equal(candidateB, b.Run.CandidateTask()!.OutputCommit);
+        Assert.Equal([(candidateA, CheckOutcome.Failed), (candidateB, CheckOutcome.Passed)], b.Run.Evidence.Select(e => (e.CandidateCommit, e.Outcome)));
+        var mended = await b.AgreeAsync("d (mended, the checks passed, the review under way)", RunStatus.Verifying);
+        Assert.Equal((CheckFact.Passed, TestCoverage.Identities, ReviewFact.Pending, ResultLabel.None), (mended.Decision.Checks, mended.Decision.Coverage, mended.Decision.Reviews, mended.Decision.Label));
+
+        // ---- e. The approval written for the first failure is sent now. It is refused as out of date, and changes nothing.
+        var kept2 = b.Run.Version;
+        var stale = await b.Coordinator.SendAsync(b.Decision("accept", checks, draftedFor, "The C test is known to fail on Fridays."));
+        Assert.Equal((false, EngineeringScheduler.StaleDecision), (stale.Ok, stale.Code));
+        Assert.True(AppHost.StaleDecision(stale));   // the window is sent the page again, not an error to click away
+        Assert.Equal(candidateB, stale.Current?.Candidate);
+        Assert.Equal((kept2, null), (b.Run.Version, b.Kind(TaskKind.Verification).Exception));
+        var afterStale = await b.AgreeAsync("e (the stale approval refused)", RunStatus.Verifying);
+        Assert.Equal(mended.Decision.ToJson().ToJsonString(), afterStale.Decision.ToJson().ToJsonString());
+        Assert.Empty(afterStale.Decision.Exceptions);
+        // The reviewer of the mended result finds something; that is decided on as it is shown now, and taken.
+        await b.ReviewAsync(EngineeringScheduler.Findings, "review-2");
+        var found = await b.AgreeAsync("e (the review found something)", RunStatus.NeedsDecision);
+        Assert.Equal((ReviewFact.Findings, ResultLabel.None), (found.Decision.Reviews, found.Decision.Label));
+        var review = b.Kind(TaskKind.Review);
+        var fresh = await b.Coordinator.SendAsync(b.Decision("accept", review, found.Seen(review), "Nothing reads the flag yet; that is the next change."));
+        Assert.True(fresh.Ok, fresh.Code + ": " + fresh.Message);
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var accepted = await b.AgreeAsync("e (the finding accepted as it is)", RunStatus.AcceptedWithException);
+        Assert.Equal((ResultLabel.Accepted, CheckFact.Passed, ReviewFact.Waived, candidateB, b.TreeOf(candidateB), "Not verified: accepted as it is"),
+            (accepted.Decision.Label, accepted.Decision.Checks, accepted.Decision.Reviews, accepted.Decision.Commit, accepted.Decision.Tree, accepted.Decision.Text));
+        var exception = Assert.Single(accepted.Decision.Exceptions);
+        Assert.Equal((review.Id, candidateB, "Nothing reads the flag yet; that is the next change."), (exception.TaskId, exception.For?.Candidate, exception.Reason));
+        Assert.Null(b.Kind(TaskKind.Verification).Exception);   // the failure that was mended was never accepted
+
+        // ---- f. The person's branch moves before the result is taken.
+        b.Repo.Commit(("moved.txt", "1\n"));
+        await b.LandAsync();
+        var landed = Assert.Single(b.Run.Landings);
+        Assert.True(landed.Outcome == LandingOutcome.Passed, landed.Note);
+        Assert.Equal((EngineeringLanding.Done, b.Head(), candidateB), (landed.State, landed.Tip, landed.Result));
+        // Its own checks, on exactly what would land; and nobody has reviewed the two together, which is said.
+        Assert.Equal((CheckFact.Passed, ReviewFact.Pending, false), (landed.Checks, landed.Reviews, landed.Reviewed));
+        var landingChecks = Assert.Single(b.Run.Evidence, e => e.AttemptId == "landing:" + landed.Id);
+        Assert.Equal((landed.Commit, landed.Tree, CheckOutcome.Passed), (landingChecks.CandidateCommit, landingChecks.TreeId, landingChecks.Outcome));
+        Assert.Equal(new[] { b.Head(), candidateB }.Order(), b.Repo.Git("rev-list", "--parents", "-n", "1", landed.Commit!).Trim().Split(' ').Skip(1).Order());   // the branch and the result, combined
+        var old = EngineeringBoard.Take(landed.Commit!);
+        var moved = await b.AgreeAsync("f (the branch moved, checked against it)", RunStatus.AcceptedWithException, landing: old);
+        Offers(moved, old);
+        Assert.Equal(accepted.Decision.ToJson().ToJsonString(), moved.Decision.ToJson().ToJsonString());   // the run's own result is called what it was
+        Assert.Contains("git rev-parse HEAD", moved.Page["take"]!["landing"]!["confirm"]!.GetValue<string>());
+        Assert.Contains("nobody has reviewed them together", landed.Note);
+
+        // ---- g. The branch moves again, and what the next check comes to can't be saved.
+        b.Repo.Commit(("moved-again.txt", "1\n"));
+        b.Refuse = r => r.Landings.Count == 2 && r.Landings[^1].State != EngineeringLanding.Pending;   // that it began is kept; nothing of how it ended
+        await b.LandAsync();
+        Assert.Equal((2, EngineeringLanding.Pending), (b.Run.Landings.Count, b.Run.Landings[^1].State));
+        var unsaved = await b.AgreeAsync("g (what the check came to couldn't be saved)", RunStatus.AcceptedWithException, withheld: "not enough space on the disk");
+        DoesntOffer(unsaved, old);
+        Assert.All(unsaved.All, t => Assert.DoesNotContain("git merge --ff-only", t));   // no command at all, the result's own included
+        Assert.Equal(accepted.Decision.ToJson().ToJsonString(), unsaved.Decision.ToJson().ToJsonString());
+
+        // LlamaTree starts again, the disk well by now. The go that was begun came to nothing, and nothing is offered, before the branch is looked at again or after.
+        b.Refuse = null;
+        await b.ReopenAsync();
+        var reopened = await b.AgreeAsync("g (opened again)", RunStatus.AcceptedWithException, withheld: "came to nothing");
+        DoesntOffer(reopened, old);
+        await b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        DoesntOffer(await b.AgreeAsync("g (the branch looked at again)", RunStatus.AcceptedWithException, withheld: "came to nothing"), old);
+
+        // Tried again with a save that works, the new check's command is the one to take, and the first is an earlier look with nothing to run.
+        await b.LandAsync();
+        var last = b.Run.Landings[^1];
+        Assert.True(last.Outcome == LandingOutcome.Passed, last.Note);
+        Assert.Equal((3, EngineeringLanding.Done, b.Head()), (b.Run.Landings.Count, last.State, last.Tip));
+        Assert.NotEqual(landed.Commit, last.Commit);
+        var now = await b.AgreeAsync("g (tried again, saved)", RunStatus.AcceptedWithException, landing: EngineeringBoard.Take(last.Commit!));
+        Offers(now, EngineeringBoard.Take(last.Commit!));
+        DoesntOffer(now, old);
+        Assert.Equal(last.Tree, now.Page["take"]!["landing"]!["tree"]!.GetValue<string>());
+        Assert.All(now.Page["take"]!["earlier"]!.AsArray(), l => Assert.Equal((false, true, null), (l!["current"]!.GetValue<bool>(), l["historical"]!.GetValue<bool>(), l["command"])));
+        Assert.Equal(2, now.Page["take"]!["earlier"]!.AsArray().Count);
+        Assert.Equal(accepted.Decision.ToJson().ToJsonString(), now.Decision.ToJson().ToJsonString());
+
+        // Taken with that command, the branch is at the commit and the files that were checked, as the person is told to see for themselves.
+        b.Repo.Git("merge", "-q", "--ff-only", last.Commit!);
+        Assert.Equal((last.Commit, last.Tree), (b.Head(), b.TreeOf("HEAD")));
+        Assert.Equal(("2", "2"), (b.Show("HEAD", "c.txt"), b.Show("HEAD", "lib.py").Replace("x = ", "")));
+        Assert.DoesNotContain("b.flag", b.Files("HEAD"));
+        Assert.DoesNotContain("late.txt", b.Files("HEAD"));
+    }
+
+    // ---------------------------------------------------------------- the same run with nothing going wrong
+
+    [Fact]
+    public async Task The_same_run_with_nothing_going_wrong_is_verified_and_offers_its_result_the_same_everywhere()
+    {
+        await using var b = await Bench.StartAsync();
+        await b.PlanAsync(bWrites: "b.note");
+        await b.AgreeAsync("the plan", RunStatus.Active);
+
+        var first = b.Attempt("a");
+        File.WriteAllText(Path.Combine(first.Worktree!, "lib.py"), "x = 2\n");
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.flag"), "on\n");
+        await b.HandInAsync(b.Task("a"), "hand-a");
+        await b.UntilAsync(() => b.Task("c").Status == WorkStatus.Ready && b.Dispatch.Idle, "c to be ready to take");
+
+        // Claimed once, and answered.
+        var ready = Assert.Single((await b.OkAsync(first.SessionId!, "engineering_status", new { }))["ready"]!.AsArray())!;
+        await b.OkAsync(first.SessionId!, "engineering_claim", new { requestId = "claim-c", taskId = ready["taskId"]!.GetValue<string>(), expectedTaskVersion = ready["taskVersion"]!.GetValue<int>() });
+        await b.UntilAsync(() => b.Attempt("c") is { SessionId: not null, Worktree: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "c to be under way in its worker's session");
+        await b.AgreeAsync("the claim", RunStatus.Active);
+
+        // Handed in with nothing written since: what was frozen is the folder as it is.
+        File.WriteAllText(Path.Combine(b.Attempt("c").Worktree!, "c.txt"), "2\n");
+        var pieceC = await b.HandInAsync(b.Task("c"), "hand-c");
+        Assert.Equal("2", b.Show(pieceC, "c.txt"));
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        await b.AgreeAsync("c handed in", RunStatus.Active);
+
+        // The last piece: the report lists no failure, and the checks pass on the pieces together.
+        File.WriteAllText(Path.Combine(b.Attempt("b").Worktree!, "b.note"), "on\n");
+        await b.HandInAsync(b.Task("b"), "hand-b");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the reviewer to start");
+        var candidate = b.Kind(TaskKind.Integration).OutputCommit!;
+        var passed = Assert.Single(b.Run.Evidence);
+        Assert.True(passed.Outcome == CheckOutcome.Passed, passed.Note);
+        Assert.Equal((0, StepOutcome.Passed, null), (passed.Steps![0].ExitCode, passed.Steps[0].Outcome, passed.Steps[0].Conflict));
+        var checkedNow = await b.AgreeAsync("the checks passed, the review under way", RunStatus.Verifying);
+        Assert.Equal((CheckFact.Passed, TestCoverage.Identities, ReviewFact.Pending, ResultLabel.None), (checkedNow.Decision.Checks, checkedNow.Decision.Coverage, checkedNow.Decision.Reviews, checkedNow.Decision.Label));
+
+        // Reviewed clean: verified, with nothing accepted and nothing mended.
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var verified = await b.AgreeAsync("reviewed clean", RunStatus.Verified);
+        Assert.Equal((ResultLabel.Verified, "Verified", candidate, b.TreeOf(candidate)), (verified.Decision.Label, verified.Decision.Text, verified.Decision.Commit, verified.Decision.Tree));
+        Assert.Empty(verified.Decision.Exceptions);
+        Assert.DoesNotContain(b.Run.Tasks, t => t.Kind == TaskKind.Fix);
+        Assert.Equal(0, b.Run.Interventions);
+        // The result's own command, a merge that can only fast-forward, is the window's and the record's to give. The lead's
+        // tool names the commit and gives no command until the result has been checked against the branch.
+        Assert.Equal((EngineeringBoard.Take(candidate), EngineeringBoard.Take(candidate)), (verified.Page["take"]!["command"]!.GetValue<string>(), verified.Record["result"]!["take"]!.GetValue<string>()));
+        Assert.Contains(EngineeringBoard.Take(candidate), verified.Text);
+        Assert.DoesNotContain("git merge", verified.View.ToJsonString());
+
+        // Checked against the branch, which hasn't moved: the result itself is what lands, as verified as it was.
+        await b.LandAsync();
+        var landed = Assert.Single(b.Run.Landings);
+        Assert.Equal((EngineeringLanding.Done, LandingOutcome.AsItIs, candidate, b.Head()), (landed.State, landed.Outcome, landed.Commit, landed.Tip));
+        Assert.Equal((CheckFact.Passed, ReviewFact.Clean, true, ResultLabel.Verified), (landed.Checks, landed.Reviews, landed.Reviewed, landed.Label));
+        Assert.Single(b.Run.Evidence);   // nothing was run again for a commit that is the result itself
+        var offered = await b.AgreeAsync("checked against the branch", RunStatus.Verified, landing: EngineeringBoard.Take(candidate));
+        Offers(offered, EngineeringBoard.Take(candidate));
+        Assert.Equal(verified.Decision.ToJson().ToJsonString(), offered.Decision.ToJson().ToJsonString());
+        Assert.Empty(offered.Page["take"]!["earlier"]!.AsArray());
+
+        // Taken, the branch holds the commit and the files that were checked. Asked again, it is said to be there already, and nothing is offered twice.
+        b.Repo.Git("merge", "-q", "--ff-only", candidate);
+        Assert.Equal((candidate, verified.Decision.Tree), (b.Head(), b.TreeOf("HEAD")));
+        await b.LandAsync();
+        var there = b.Run.Landings[^1];
+        Assert.Equal((2, EngineeringLanding.Done, LandingOutcome.Taken, false), (b.Run.Landings.Count, there.State, there.Outcome, there.Takeable));
+        var after = await b.AgreeAsync("taken, and asked again", RunStatus.Verified);
+        Assert.True(after.Page["take"]!["landing"]!["contained"]!.GetValue<bool>());
+        Assert.Null(after.Page["take"]!["landing"]!["command"]);
+    }
+}
