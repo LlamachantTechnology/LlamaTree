@@ -418,6 +418,37 @@ public class EngineeringExamplesRunTests
         Offers(shown, "git merge --ff-only " + candidate);
     }
 
+    /// <summary>
+    /// The branch moves by a commit that changes no file, so what would land has the result's very files under
+    /// another commit, and the examples are applied to it too. What there is to read of the examples on the result is
+    /// still what the evaluator printed on the result's own commit: never the later go's on the other commit.
+    /// </summary>
+    [Fact]
+    public async Task What_the_evaluator_printed_for_the_result_is_of_the_results_own_commit_though_another_commit_has_the_same_files()
+    {
+        await using var b = await Bench.StartAsync(Start(AcceptanceKind.BugFix), Project("&lt;=", Asserts));
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        Write(b.Attempt("fix"), "booking.proj", Booking("&lt;"));
+        var candidate = await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var own = b.Run.Behaviour.Single(e => e.Commit == candidate);
+        Assert.Equal((own.Commit, own.LogRef), (EngineeringBehaviour.About(b.Run)!.Commit, EngineeringBehaviour.About(b.Run)!.LogRef));
+
+        b.Repo.Git("commit", "-q", "--allow-empty", "-m", "Nothing changed");
+        await b.LandAsync();
+        var landed = b.Run.Landings[^1];
+        await b.UntilAsync(() => b.Run.Behaviour.Any(e => e.Commit == landed.Commit) && b.Dispatch.Idle, "the examples to be applied to what would land");
+        var later = b.Run.Behaviour.Last(e => e.Commit == landed.Commit);
+        // The control: another commit, the same files, applied later and with a log of its own.
+        Assert.True(landed.Commit != candidate && later.Tree == own.Tree && later.LogRef != own.LogRef && b.Run.Behaviour.IndexOf(later) > b.Run.Behaviour.IndexOf(own), landed.Note);
+
+        var about = EngineeringBehaviour.About(b.Run)!;
+        Assert.Equal((candidate, own.LogRef), (about.Commit, about.LogRef));
+    }
+
     private static string? ExamplesLog(Bench b, BehaviourEvidence e) => b.Runs.Store.ReadArtifact(b.RunId, e.LogRef!);
     private static void Offers(EngineeringReliabilityTests.Shown shown, string command) => Assert.All(shown.All, t => Assert.Contains(command, t));
 

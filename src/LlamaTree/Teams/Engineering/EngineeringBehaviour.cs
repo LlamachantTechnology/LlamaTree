@@ -65,7 +65,9 @@ internal static class EngineeringBehaviour
         if (Current(run) is not { } set || run.CandidateTask() is not { Status: WorkStatus.Accepted, OutputCommit: { } candidate } || TreeOf(run, candidate) is not { Length: > 0 } tree) return null;
         bool Counts(BehaviourEvidence e) => AcceptanceRules.Counts(set, e);
         var onBase = run.Behaviour.LastOrDefault(e => Counts(e) && e.Commit == set.BaseCommit);
-        var onTree = run.Behaviour.LastOrDefault(e => Counts(e) && e.Tree == tree && e.Commit != set.BaseCommit) ?? run.Behaviour.LastOrDefault(e => Counts(e) && e.Tree == tree);
+        // Of the result's own commit and tree: another commit of the run with the same files (what a look at the
+        // branch combined, when the branch moved by nothing) has a go and a log of its own, which isn't this one's.
+        var onTree = run.Behaviour.LastOrDefault(e => Counts(e) && e.Tree == tree && e.Commit == candidate);
         if (AcceptanceRules.Judge(set, run.Behaviour, tree, RoleOf(run)).State == OriginState.Contradicted) return onTree;
         if (set.Kind != AcceptanceKind.Feature)
         {
