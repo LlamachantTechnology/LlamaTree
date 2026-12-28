@@ -297,7 +297,7 @@ public class EngineeringBudgetTests
         Ok(WriterHandIn.Record(s, run, a.AttemptId, "commit-a", T0));
         Ok(s.Apply(run, new Capture(run.Attempt(run.Tasks.Single(t => t.Kind == TaskKind.Integration).CurrentAttemptId)!.AttemptId, "commit-a"), T0));
         var checks = run.Attempt(run.Tasks.Single(t => t.Kind == TaskKind.Verification).CurrentAttemptId)!;
-        Ok(s.Apply(run, new RecordChecks(checks.AttemptId, [new EngineeringEvidence { EvidenceId = Id(), ProfileId = "tests", ProfileVersion = 2, CandidateCommit = checks.InputCommits[0], TreeId = "tree-of-commit-a", PlanRevision = run.PlanRevision, EnvironmentId = "here", Outcome = CheckOutcome.Passed }]), T0));
+        Ok(s.Apply(run, new RecordChecks(checks.AttemptId, [new EngineeringEvidence { EvidenceId = Id(), RunId = run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "tests", ProfileVersion = 2, CandidateCommit = checks.InputCommits[0], TreeId = "tree-of-commit-a", PlanRevision = run.PlanRevision, EnvironmentId = "here", Outcome = CheckOutcome.Passed }]), T0));
         var review = run.Tasks.Single(t => t.Kind == TaskKind.Review);
         Assert.Equal((RunStatus.Verifying, true), (EngineeringScheduler.Status(run), AttemptStatus.Active(run.Attempt(review.CurrentAttemptId)!.Status)));
         return (s, run, review);

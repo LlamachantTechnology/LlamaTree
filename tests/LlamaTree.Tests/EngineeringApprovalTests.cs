@@ -73,7 +73,7 @@ public class EngineeringApprovalTests
         var go = Now(run, Kind(run, TaskKind.Verification));
         var e = new EngineeringEvidence
         {
-            EvidenceId = id, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = go.InputCommits[0], TreeId = EngineeringBehaviour.TreeOf(run, go.InputCommits[0]) ?? "tree-" + go.InputCommits[0], PlanRevision = run.PlanRevision,
+            EvidenceId = id, RunId = run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = go.InputCommits[0], TreeId = EngineeringBehaviour.TreeOf(run, go.InputCommits[0]) ?? "tree-" + go.InputCommits[0], PlanRevision = run.PlanRevision,
             Outcome = outcome, Note = outcome == CheckOutcome.Passed ? null : "1 test failed (" + id + ").", BaselineId = "pre1", At = T0,
             Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = outcome == CheckOutcome.Passed ? 0 : 1, Executed = 3, Passed = outcome == CheckOutcome.Passed ? 3 : 2, Failed = outcome == CheckOutcome.Passed ? 0 : 1,
                 Counted = Counting.Report, NamesRef = "names-" + id, Outcome = outcome == CheckOutcome.Passed ? StepOutcome.Passed : StepOutcome.Failed, Origin = outcome == CheckOutcome.Passed ? SeenStrictly.Origin() : null }],
@@ -284,7 +284,7 @@ public class EngineeringApprovalTests
         // The checks are run again and fail again while the form for A is open: A's message is refused, in its turn.
         Assert.True((await coordinator.SendAsync(AppHost.EngineeringDecision(Decide("retry", Task_(), shownA)))).Ok);
         var go = Now(Run(), Task_());
-        Assert.True((await coordinator.SendAsync(new RecordChecks(go.AttemptId, [new EngineeringEvidence { EvidenceId = "eA2", ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidateA", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed.", At = T0 }]))).Ok);
+        Assert.True((await coordinator.SendAsync(new RecordChecks(go.AttemptId, [new EngineeringEvidence { EvidenceId = "eA2", RunId = Run().RunId, Purpose = CheckPurpose.Candidate, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidateA", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed.", At = T0 }]))).Ok);
         var held = Run();
         var late = await coordinator.SendAsync(accept);
         Assert.Equal((false, EngineeringScheduler.StaleDecision), (late.Ok, late.Code));
@@ -366,7 +366,9 @@ public class EngineeringApprovalTests
         HandIn(s, run, run.Tasks.Single(t => t.Key == "a"), candidate);
         Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, candidate, OutputTree: f.Repo.Git("rev-parse", candidate + "^{tree}").Trim()), T0));
         var checks = Kind(run, TaskKind.Verification);
-        var e = await verifier.CandidateAsync(run, profile, candidate, before, null, [], default);
+        EngineeringEvidence e;
+        // As the run asks for them: whoever asks for the checks says what the go is for, and the result carries it.
+        using (CheckRunner.Begin(CheckPurpose.Candidate)) e = await verifier.CandidateAsync(run, profile, candidate, before, null, [], default);
         e.BaselineId = "pre1";
         if (kind == "strict") foreach (var ran in e.Steps!.Where(x => x.Tests)) ran.Origin = SeenStrictly.Origin(ran.Step);
         Ok(s.Apply(run, new RecordChecks(Now(run, checks).AttemptId, [e]), T0));
@@ -379,7 +381,10 @@ public class EngineeringApprovalTests
         // Taken onto the person's branch, as it is or moved on since.
         if (moved) f.Repo.Commit(("tests/D.t", "ok\n"));
         Ok(s.Apply(run, new OfferLanding("l1", candidate, "main", f.Head()), T0));
-        var (landing, evidence) = await EngineeringLandings.PrepareAsync(run, candidate, f.Repo.Root, f.Runner, "l1", T0);
+        EngineeringLanding landing;
+        List<EngineeringEvidence> evidence;
+        // As the run asks for them: the branch as it stands first, then what would land.
+        using (CheckRunner.Begin(CheckPurpose.Landing, CheckPurpose.Target)) (landing, evidence) = await EngineeringLandings.PrepareAsync(run, candidate, f.Repo.Root, f.Runner, "l1", T0);
         Ok(s.Apply(run, new RecordLanding(landing, evidence), T0));
         Assert.Equal((EngineeringLanding.Done, run.PlanRevision), (Assert.Single(run.Landings).State, run.Landings[0].PlanRevision));
 
@@ -545,7 +550,7 @@ public class EngineeringApprovalTests
         var go = Now(run, Kind(run, TaskKind.Verification));
         Ok(s.Apply(run, new RecordChecks(go.AttemptId, [new EngineeringEvidence
         {
-            EvidenceId = "e1", ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidateA", TreeId = "treeA", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "dotnet test failed.", At = T0,
+            EvidenceId = "e1", RunId = run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidateA", TreeId = "treeA", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "dotnet test failed.", At = T0,
             Steps =
             [
                 new StepEvidence { Step = 0, Command = "dotnet build", Ran = true, ExitCode = 0, Outcome = StepOutcome.Passed },

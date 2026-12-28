@@ -994,6 +994,10 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             // holds now, the judgment is about something else: decided here, where nothing else can change in between.
             if (e.Outcome == CheckOutcome.Passed && run.Checks.First(p => p.Id == e.ProfileId).Steps.Any(s => s.Tests) && (e.BaselineId == null || e.BaselineId != run.Preflight?.Id))
                 (e.Outcome, e.Note) = (CheckOutcome.Incomplete, "The checks ended well, and what they were to be held against (the same checks on the commit the run started from) isn't what the run holds now. Run them again.");
+            // A pass says what each of its steps did. One that comes in with a list of them that has none, or other steps than
+            // the checks have, shows nothing of them. (One with no list at all is a pass by earlier rules, never verified: EngineeringBoard.Earlier.)
+            if (e.Outcome == CheckOutcome.Passed && run.Checks.First(p => p.Id == e.ProfileId) is { Steps.Count: > 0 } its && e.Steps != null && e.Steps.Count != its.Steps.Count)
+                (e.Outcome, e.Note) = (CheckOutcome.Incomplete, "The checks are said to have passed, and what each of their steps did didn't come with that, so nothing can be said of them. Run them again.");
         }
         run.Evidence.AddRange(c.Evidence);
         // And each go that was made for them, with what it was for: kept where the results are, and not where they are refused.
@@ -1483,8 +1487,14 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         {
             var unshown = c.Landing.Commit == null || c.Landing.Tree == null || c.Landing.Commit == c.Landing.Result ? "it offers no combined commit with its files"
                 : run.Checks.Count == 0 ? "the run has no checks that could have passed on it"
-                : run.Checks.FirstOrDefault(p => !c.Evidence.Any(e => e.ProfileId == p.Id && e.ProfileVersion == p.Version && e.Outcome == CheckOutcome.Passed && e.Steps != null && e.TreeId == c.Landing.Tree)) is { } unrun
-                    ? $"it brings no pass of \"{unrun.Name}\" on the commit it offers" : null;
+                // For each set of checks as it is now, the last result it brings decides, and it is a pass with what every
+                // step did, on these very files: a result with no steps shows nothing of any of them.
+                : run.Checks.FirstOrDefault(p => c.Evidence.LastOrDefault(e => e.ProfileId == p.Id && e.ProfileVersion == p.Version) is not { Outcome: CheckOutcome.Passed, Steps: { Count: > 0 } steps } last
+                    || steps.Count != p.Steps.Count || last.TreeId != c.Landing.Tree) is { } unrun
+                    ? $"it brings no pass of \"{unrun.Name}\" on the commit it offers"
+                // And nothing it brings for them on that commit failed or couldn't say: a pass beside a failure of the same checks is not a pass.
+                : run.Checks.FirstOrDefault(p => c.Evidence.Any(e => e.ProfileId == p.Id && e.ProfileVersion == p.Version && e.Outcome != CheckOutcome.Passed)) is { } failed
+                    ? $"it brings a result of \"{failed.Name}\" on the commit it offers that isn't a pass, beside one that is" : null;
             if (unshown != null) return No(UnsupportedLanding, $"That check against the branch says the combination passed, and {unshown}: nothing shows that it did, so it isn't kept as passed. Check the result against your branch again.");
         }
         else if (c.Landing.Outcome == LandingOutcome.AsItIs)
@@ -1515,12 +1525,17 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// Why <paramref name="e"/> is something else than a result made by this run for <paramref name="purpose"/>
     /// (the candidate's own checks, or what would land), for the go named: another run's, one made for another
     /// purpose (a diagnosis, a copy with a file broken, the starting commit, the branch as it was), one already
-    /// another go's, or one of other files than <paramref name="tree"/> (null: the run doesn't know them). What a
-    /// result doesn't say (kept before it was noted) isn't held against it. Null when it is this run's own; else why not, in words.
+    /// another go's, or one of other files than <paramref name="tree"/> (null: the run doesn't know them). A result
+    /// that comes in now says which run made it and what for (<see cref="CheckRunner"/> always does): one that
+    /// doesn't is not known to be this go's, and what isn't known to be its own isn't kept as its own. (A result in a
+    /// run kept before these were noted is read from its file as it is, and never comes this way.) Null when it is
+    /// this run's own; else why not, in words.
     /// </summary>
     private static string? Foreign(EngineeringRun run, EngineeringEvidence e, string purpose, string go, string? tree) =>
-        e.RunId != null && e.RunId != run.RunId ? "it was made for another run."
-        : e.Purpose is not (null or CheckPurpose.Unknown) && e.Purpose != purpose ? $"it was made for something else ({e.Purpose}), and is never a result of {(purpose == CheckPurpose.Landing ? "what would land" : "the candidate's checks")}."
+        e.RunId == null ? "it doesn't say which run made it."
+        : e.RunId != run.RunId ? "it was made for another run."
+        : e.Purpose is null or CheckPurpose.Unknown ? $"it doesn't say what it was made for, so it isn't known to be a result of {(purpose == CheckPurpose.Landing ? "what would land" : "the candidate's checks")}."
+        : e.Purpose != purpose ? $"it was made for something else ({e.Purpose}), and is never a result of {(purpose == CheckPurpose.Landing ? "what would land" : "the candidate's checks")}."
         : e.AttemptId != null && e.AttemptId != go ? "it is already kept as another go's."
         : tree != null && e.TreeId.Length > 0 && e.TreeId != tree ? "it is of other files than this commit's."
         : tree != null && e.TreeId.Length == 0 && e.Outcome == CheckOutcome.Passed ? "it says it passed and doesn't say on which files."

@@ -265,7 +265,7 @@ public class EngineeringToolTests : IAsyncLifetime
         var broken = runs.Store.WriteArtifact(Run.RunId, "what the checks printed with a.txt broken on purpose\n");
         var checks = Run.Attempts.Single(x => Run.TaskOf(x.TaskId)!.Kind == TaskKind.Verification);
         Assert.True((await Coordinator.SendAsync(new RecordChecks(checks.AttemptId,
-            [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed.", LogRef = log,
+            [new EngineeringEvidence { EvidenceId = "e1", RunId = Run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed.", LogRef = log,
                 Probes = [new EngineeringProbe { Id = "p1", Number = 1, File = "a.txt", Commit = "candidate", Outcome = CheckOutcome.Failed, LogRef = broken }] }]))).Ok);
 
         var board = await OkAsync("lead", "engineering_status");
@@ -362,7 +362,7 @@ public class EngineeringToolTests : IAsyncLifetime
         await Do(new SubmitResult("s-a", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Raised."));
         Assert.True((await WriterHandIn.RecordAsync(Coordinator, a.AttemptId, "commit-a")).Ok);
         await Do(new Capture(Of(TaskKind.Integration).AttemptId, "candidate"));
-        await Do(new RecordChecks(Of(TaskKind.Verification).AttemptId, [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree1", PlanRevision = 1, Outcome = CheckOutcome.Passed, LogRef = log }]));
+        await Do(new RecordChecks(Of(TaskKind.Verification).AttemptId, [new EngineeringEvidence { EvidenceId = "e1", RunId = Run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree1", PlanRevision = 1, Outcome = CheckOutcome.Passed, LogRef = log }]));
         var r = Of(TaskKind.Review);
         await Do(new OperationDone(Run.Operations.Single(o => o.Kind == EngineeringOperation.Launch && o.AttemptId == r.AttemptId).OperationId, "session-review"));
         await Do(new SubmitResult("s-r", r.WorkerId, r.TaskId, r.AttemptId, r.HandoffId, "Read all of it.", "clean"));

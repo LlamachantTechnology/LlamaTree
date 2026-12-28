@@ -42,7 +42,7 @@ public class EngineeringFinishedRunTests
         Ok(s.Apply(run, new Capture(r.AttemptId, null, Unchanged: true), T0));
         Assert.Equal(RunStatus.Verifying, EngineeringScheduler.Status(run));
         var last = new RecordChecks(Of(run, TaskKind.Verification).AttemptId,
-            [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree-candidate", PlanRevision = 1, Outcome = CheckOutcome.Passed, At = T0 }]);
+            [new EngineeringEvidence { EvidenceId = "e1", RunId = run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree-candidate", PlanRevision = 1, Outcome = CheckOutcome.Passed, At = T0 }]);
         return (s, run, last);
     }
 

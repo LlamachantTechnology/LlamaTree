@@ -437,7 +437,7 @@ public class EngineeringModeTests
             var checks = run.Attempt(run.Tasks.Single(t => t.Kind == TaskKind.Verification).CurrentAttemptId)!;
             Ok(s.Apply(run, new RecordChecks(checks.AttemptId, [new EngineeringEvidence
             {
-                EvidenceId = "e-" + (mode ?? "none"), ProfileId = "tests", ProfileVersion = 2, CandidateCommit = "candidate", TreeId = "tree", PlanRevision = run.PlanRevision, EnvironmentId = "here", Outcome = CheckOutcome.Passed,
+                EvidenceId = "e-" + (mode ?? "none"), RunId = run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "tests", ProfileVersion = 2, CandidateCommit = "candidate", TreeId = "tree", PlanRevision = run.PlanRevision, EnvironmentId = "here", Outcome = CheckOutcome.Passed,
             }]), T0));
             var review = run.Tasks.Single(t => t.Kind == TaskKind.Review);
             var reading = run.Attempt(review.CurrentAttemptId)!;

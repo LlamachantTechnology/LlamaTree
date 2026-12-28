@@ -81,6 +81,10 @@ public class EngineeringProvenanceTests
         { "other files", "it is of other files than this commit's" },
         { "no files", "it says it passed and doesn't say on which files" },
         { "another go", "it is already kept as another go's" },
+        // It doesn't say whose it is or what it was made for: the runner always does, so one that doesn't isn't known to be this go's.
+        { "no run", "it doesn't say which run made it" },
+        { "no purpose", "it doesn't say what it was made for, so it isn't known to be a result of the candidate's checks" },
+        { "purpose not known", "it doesn't say what it was made for, so it isn't known to be a result of the candidate's checks" },
     };
 
     [Theory]
@@ -95,6 +99,9 @@ public class EngineeringProvenanceTests
             case "other files": e.TreeId = "tree-of-something-else"; break;
             case "no files": e.TreeId = ""; break;
             case "another go": e.AttemptId = "a-go-before"; break;
+            case "no run": e.RunId = null; break;
+            case "no purpose": e.Purpose = null; break;
+            case "purpose not known": e.Purpose = CheckPurpose.Unknown; break;
             default: e.Purpose = what; break;
         }
 
@@ -115,15 +122,50 @@ public class EngineeringProvenanceTests
         Assert.Equal((WorkStatus.Accepted, go.AttemptId, CheckPurpose.Candidate), (Kind(run, TaskKind.Verification).Status, Assert.Single(run.Evidence).AttemptId, run.Evidence[0].Purpose));
     }
 
+    // Changed by the third review. This test held that a result with neither its run nor its purpose was recorded
+    // when it came in, "as before these were noted". Nothing that comes in now is from before: the runner says both of
+    // every go it makes. So what the test holds on to is where such results really are, in a run kept before these
+    // were noted: read from its file they stand as they were kept. Coming in through the command, they are refused
+    // (the theory above).
     [Fact]
-    public void A_result_that_doesnt_say_what_it_was_made_for_or_by_which_run_is_kept_as_before_these_were_noted()
+    public void A_result_that_doesnt_say_what_it_was_made_for_or_by_which_run_stands_in_a_run_kept_before_these_were_noted_and_isnt_recorded_when_it_comes_in_now()
     {
-        // As a result was handed in before its run and its purpose were kept with it: held to the candidate, the plan, the checks and the files, as ever.
+        using var temp = new TempFolder();
         var (s, run, go) = AtChecks();
         var e = Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate");
-        (e.RunId, e.Purpose) = (null, null);
         Ok(s.Apply(run, new RecordChecks(go.AttemptId, [e]), T0));
         Assert.Equal(WorkStatus.Accepted, Kind(run, TaskKind.Verification).Status);
+        // As a run kept it before a result's run and purpose were kept with it.
+        (e.RunId, e.Purpose) = (null, null);
+        var store = new EngineeringStore(temp.Path);
+        store.Save(run);
+        var kept = Assert.Single(store.Load().Runs);
+        var read = Assert.Single(kept.Evidence);
+        Assert.Equal((null, null, CheckOutcome.Passed, go.AttemptId), (read.RunId, read.Purpose, read.Outcome, read.AttemptId));
+        Assert.Equal(WorkStatus.Accepted, Kind(kept, TaskKind.Verification).Status);
+        // And it goes on to its review and its end as any run does, with its checks counted as they were kept.
+        var (review, r) = (Kind(kept, TaskKind.Review), Now(kept, Kind(kept, TaskKind.Review)));
+        Ok(s.Apply(kept, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
+        Ok(s.Apply(kept, new Capture(r.AttemptId, null, Unchanged: true), T0));
+        Assert.Equal((CheckFact.Passed, ResultLabel.Verified), (ResultDecision.Of(kept).Checks, ResultDecision.Of(kept).Label));
+
+        // A pass that comes in with a list of steps that has none in it shows nothing of the checks: not a pass.
+        // (With no list at all it is a pass by earlier rules, as it was, and never verified.)
+        {
+            var (s3, run3, go3) = AtChecks();
+            var bare = Made(run3, CheckPurpose.Candidate, "candidate", "tree-candidate");
+            bare.Steps = [];
+            Ok(s3.Apply(run3, new RecordChecks(go3.AttemptId, [bare]), T0));
+            Assert.Equal((WorkStatus.Failed, CheckOutcome.Incomplete), (Kind(run3, TaskKind.Verification).Status, Assert.Single(run3.Evidence).Outcome));
+            Assert.Contains("what each of their steps did didn't come with that", run3.Evidence[0].Note);
+            Assert.NotEqual(ResultLabel.Verified, ResultDecision.Of(run3).Label);
+            var (s4, run4, go4) = AtChecks();
+            var older = Made(run4, CheckPurpose.Candidate, "candidate", "tree-candidate");
+            older.Steps = null;
+            Ok(s4.Apply(run4, new RecordChecks(go4.AttemptId, [older]), T0));
+            Assert.True(EngineeringBoard.Earlier(run4, run4.Evidence[0]));
+            Assert.Equal(CheckFact.EarlierRules, ResultDecision.Of(run4).Checks);
+        }
 
         // And where the run was never told the candidate's files (a kept run from before they were), the result's own word for them stands.
         var (s2, run2, go2) = AtChecks();
@@ -159,6 +201,15 @@ public class EngineeringProvenanceTests
         { "a failed result", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
         { "an earlier version of the checks", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
         { "no steps", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
+        // A list of steps with nothing in it says no more than none: nothing shows what any step did.
+        { "empty steps", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
+        // Two results of one set of checks on that commit, one a pass and one not: the last decides, and a failure beside a pass is never a pass.
+        { "a pass and then a failure", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
+        { "a failure and then a pass", EngineeringScheduler.UnsupportedLanding, "it brings a result of \"Checks\" on the commit it offers that isn't a pass, beside one that is" },
+        { "a go that couldn't say and then a pass", EngineeringScheduler.UnsupportedLanding, "it brings a result of \"Checks\" on the commit it offers that isn't a pass, beside one that is" },
+        // It doesn't say whose it is, or what it was made for.
+        { "no run named", EngineeringScheduler.ForeignEvidence, "it doesn't say which run made it" },
+        { "no purpose named", EngineeringScheduler.ForeignEvidence, "it doesn't say what it was made for, so it isn't known to be a result of what would land" },
         { "one set of two", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"More\" on the commit it offers" },
         { "no commit", EngineeringScheduler.UnsupportedLanding, "it offers no combined commit with its files" },
         // What it brings isn't its own.
@@ -178,12 +229,24 @@ public class EngineeringProvenanceTests
         var landing = Combined();
         var own = Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-landed");
         List<EngineeringEvidence> brought = [own];
+        EngineeringEvidence Not(string outcome)
+        {
+            var other = Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-other");
+            (other.Outcome, other.Steps![0].Failed, other.Steps[0].Passed) = (outcome, outcome == CheckOutcome.Failed ? 1 : 0, 2);
+            return other;
+        }
         switch (what)
         {
             case "no results": brought = []; break;
             case "a failed result": (own.Outcome, own.Steps![0].Failed, own.Steps[0].Passed) = (CheckOutcome.Failed, 1, 2); break;
             case "an earlier version of the checks": own.ProfileVersion = 0; break;
             case "no steps": own.Steps = null; break;
+            case "empty steps": own.Steps = []; break;
+            case "a pass and then a failure": brought = [own, Not(CheckOutcome.Failed)]; break;
+            case "a failure and then a pass": brought = [Not(CheckOutcome.Failed), own]; break;
+            case "a go that couldn't say and then a pass": brought = [Not(CheckOutcome.Incomplete), own]; break;
+            case "no run named": own.RunId = null; break;
+            case "no purpose named": own.Purpose = null; break;
             case "one set of two": break;
             case "no commit": (landing.Commit, landing.Tree) = (null, null); brought = []; break;
             case "the candidate's own result": own.Purpose = CheckPurpose.Candidate; break;
@@ -347,6 +410,45 @@ public class EngineeringProvenanceTests
         Assert.Equal(carries ? ReviewFact.Clean : ReviewFact.GuardMissing, ResultDecision.Of(run).Reviews);
         Assert.Equal(carries ? ResultLabel.Verified : ResultLabel.ChecksPassed, ResultDecision.Of(run).Label);
         if (!carries) Assert.Contains(started.Length > 0 ? $"its session was started as `{started}`, without it" : "without it", go.Launch.MissingWhy);
+    }
+
+    [Fact]
+    public void What_would_land_isnt_verified_on_a_kept_pass_with_no_steps_in_it_or_beside_a_failure_of_the_same_checks_on_that_commit()
+    {
+        EngineeringLanding Reviewed(Action<EngineeringRun> kept)
+        {
+            var (s, run) = AtLanding();
+            Ok(s.Apply(run, new RecordLanding(Combined(), [Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-landed")]), T0));
+            var landing = run.Landings[^1];
+            run.Tasks.Add(new EngineeringTask { Id = "cr", Kind = TaskKind.CombinedReview, Title = "Review combined result", Status = WorkStatus.Accepted, CurrentAttemptId = "cr1", LandingId = landing.Id });
+            run.Attempts.Add(new EngineeringAttempt { AttemptId = "cr1", TaskId = "cr", Status = AttemptStatus.Accepted, Verdict = EngineeringScheduler.Clean, SessionId = "fresh", InputCommits = ["landed"], FolderUnchanged = true });
+            landing.Confirmed = "cr1";
+            kept(run);
+            EngineeringCombined.Sync(run);
+            return landing;
+        }
+        EngineeringEvidence Not(EngineeringRun run, string outcome, string commit = "landed", int version = 1)
+        {
+            var other = Made(run, CheckPurpose.Landing, commit, "tree-landed", "e-other");
+            (other.Outcome, other.AttemptId, other.ProfileVersion) = (outcome, "landing:" + run.Landings[^1].Id, version);
+            return other;
+        }
+
+        // As it was recorded: verified (the control).
+        Assert.Equal((true, ResultLabel.Verified), (Reviewed(_ => { }).Reviewed, Reviewed(_ => { }).Label));
+        // Kept (by a LlamaTree that took it) with a list of steps that has none: nothing shows what any step did.
+        var bare = Reviewed(run => run.Evidence.Single(e => e.EvidenceId == "e-landed").Steps = []);
+        Assert.Equal((true, null), (bare.Reviewed, bare.Label));
+        Assert.Contains("don't show a pass of each of the run's sets of checks", EngineeringCombined.Text(bare));
+        // Kept beside a failure, or a go that couldn't say, of the same checks on that very commit, whichever came first.
+        foreach (var outcome in new[] { CheckOutcome.Failed, CheckOutcome.Incomplete })
+        {
+            Assert.Null(Reviewed(run => run.Evidence.Add(Not(run, outcome))).Label);
+            Assert.Null(Reviewed(run => run.Evidence.Insert(0, Not(run, outcome))).Label);
+        }
+        // A failure for another commit, or by an earlier version of the checks, says nothing of this one.
+        Assert.Equal(ResultLabel.Verified, Reviewed(run => run.Evidence.Add(Not(run, CheckOutcome.Failed, commit: "another"))).Label);
+        Assert.Equal(ResultLabel.Verified, Reviewed(run => run.Evidence.Add(Not(run, CheckOutcome.Failed, version: 0))).Label);
     }
 
     [Fact]

@@ -55,7 +55,7 @@ public class EngineeringSchedulerTests
     /// <summary>What the "Tests" checks came to on the candidate a go at the checks was given.</summary>
     private static EngineeringEvidence Evidence(EngineeringRun run, EngineeringAttempt checks, string outcome = CheckOutcome.Passed, string? note = null) => new()
     {
-        EvidenceId = Id(), ProfileId = "tests", ProfileVersion = 2, CandidateCommit = checks.InputCommits[0], TreeId = "tree-of-" + checks.InputCommits[0],
+        EvidenceId = Id(), RunId = run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "tests", ProfileVersion = 2, CandidateCommit = checks.InputCommits[0], TreeId = "tree-of-" + checks.InputCommits[0],
         PlanRevision = run.PlanRevision, EnvironmentId = "here", Outcome = outcome, Note = note,
     };
 

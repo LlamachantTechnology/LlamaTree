@@ -1158,7 +1158,7 @@ public class EngineeringReliabilityTests
         Do(new SubmitResult("s-a", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "Done."));
         { var recorded = WriterHandIn.Record(s, run, a.AttemptId, "commit-a", at); Assert.True(recorded.Ok, recorded.Code + ": " + recorded.Message); }
         Do(new Capture(Of(TaskKind.Integration).AttemptId, "candidate"));
-        Do(new RecordChecks(Of(TaskKind.Verification).AttemptId, [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree1", PlanRevision = 1, Outcome = CheckOutcome.Passed }]));
+        Do(new RecordChecks(Of(TaskKind.Verification).AttemptId, [new EngineeringEvidence { EvidenceId = "e1", RunId = run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree1", PlanRevision = 1, Outcome = CheckOutcome.Passed }]));
         var r1 = Of(TaskKind.Review);
         Do(new SubmitResult("s-r", r1.WorkerId, r1.TaskId, r1.AttemptId, r1.HandoffId, "Read all of it.", EngineeringScheduler.Clean));
         Do(new Capture(r1.AttemptId, null, Unchanged: true));

@@ -153,7 +153,10 @@ internal static class EngineeringCombined
         if (l.Checks != CheckFact.Passed) return "its own checks aren't kept as passed.";
         if (l.Behaviour is not (null or OriginState.Shown or OriginState.NotApplicable)) return "the examples you gave for this run aren't shown to hold on it" + (l.BehaviourWhy is { Length: > 0 } why ? ": " + why : ".");
         var own = run.Checks.Select(p => run.Evidence.LastOrDefault(e => e.AttemptId == "landing:" + l.Id && e.ProfileId == p.Id && e.ProfileVersion == p.Version && e.CandidateCommit == l.Commit && e.TreeId == l.Tree)).ToList();
-        if (own.Count == 0 || own.Any(e => e is not { Outcome: CheckOutcome.Passed, Steps: not null }) || own.Any(e => EngineeringBoard.Earlier(run, e!)))
+        // The last go kept for each set decides, with what every step did; and no go kept for it on this very commit, by the checks as they are, failed or couldn't say.
+        if (own.Count == 0 || own.Any(e => e is not { Outcome: CheckOutcome.Passed, Steps.Count: > 0 }) || own.Any(e => EngineeringBoard.Earlier(run, e!))
+            || run.Checks.Zip(own).Any(x => x.Second!.Steps!.Count != x.First.Steps.Count)
+            || run.Evidence.Any(e => e.AttemptId == "landing:" + l.Id && e.CandidateCommit == l.Commit && e.Outcome != CheckOutcome.Passed && run.Checks.Any(p => p.Id == e.ProfileId && p.Version == e.ProfileVersion)))
             return "the checks kept for this very commit don't show a pass of each of the run's sets of checks by the rules as they are.";
         var (coverage, origin, originWhy) = ResultDecision.Shown(run.Checks, [.. own.Select(e => e!)]);
         if (coverage != TestCoverage.Identities) return coverage == TestCoverage.Commands ? "its checks are commands that ended well, none of them there to run tests." : "its tests are known by how many ran, not which.";

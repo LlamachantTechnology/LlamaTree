@@ -124,7 +124,7 @@ public class EngineeringBoardTests
         Assert.True((await WriterHandIn.RecordAsync(coordinator, a.AttemptId, "commit-a")).Ok);
         await Ok(new Capture(Now().Attempts.Single(x => Now().TaskOf(x.TaskId)!.Kind == TaskKind.Integration).AttemptId, "candidate"));
         await Ok(new RecordChecks(Now().Attempts.Single(x => Now().TaskOf(x.TaskId)!.Kind == TaskKind.Verification).AttemptId,
-            [new EngineeringEvidence { EvidenceId = "e", ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed.", LogRef = "log1", At = DateTime.UtcNow }]));
+            [new EngineeringEvidence { EvidenceId = "e", RunId = Now().RunId, Purpose = CheckPurpose.Candidate, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed.", LogRef = "log1", At = DateTime.UtcNow }]));
         Assert.Equal(("retry", true), (Task_("verification")["again"]!.GetValue<string>(), Task_("verification")["canAccept"]!.GetValue<bool>()));
         Assert.Equal(1, EngineeringBoard.Page(Now())["tasks"]!.AsArray().Count(t => t!["canAccept"]!.GetValue<bool>()));
         Assert.Equal("log1", EngineeringBoard.Page(Now())["evidence"]![0]!["output"]!.GetValue<string>());

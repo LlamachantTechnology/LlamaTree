@@ -70,7 +70,7 @@ public class EngineeringLandingTests
         var go = Now(run, Kind(run, TaskKind.Verification));
         Ok(s.Apply(run, new RecordChecks(go.AttemptId, [new EngineeringEvidence
         {
-            EvidenceId = "e1", ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree-candidate", PlanRevision = run.PlanRevision, Outcome = CheckOutcome.Passed, BaselineId = "pre1", At = T0,
+            EvidenceId = "e1", RunId = run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree-candidate", PlanRevision = run.PlanRevision, Outcome = CheckOutcome.Passed, BaselineId = "pre1", At = T0,
             Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names-e1", Outcome = StepOutcome.Passed, Origin = SeenStrictly.Origin() }],
         }]), T0));
         Review(s, run);
@@ -87,7 +87,7 @@ public class EngineeringLandingTests
 
     internal static EngineeringEvidence Checked(string id) => new()
     {
-        EvidenceId = "e-" + id, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "landed-" + id, TreeId = "tree-landed-" + id, PlanRevision = 1, Outcome = CheckOutcome.Passed, At = T0,
+        EvidenceId = "e-" + id, RunId = "run1", Purpose = CheckPurpose.Landing, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "landed-" + id, TreeId = "tree-landed-" + id, PlanRevision = 1, Outcome = CheckOutcome.Passed, At = T0,
         Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names-" + id, Outcome = StepOutcome.Passed, Origin = SeenStrictly.Origin() }],
     };
 
@@ -147,7 +147,9 @@ public class EngineeringLandingTests
         Ok(s.Apply(run, new RecordPreflight(new EngineeringPreflight { Id = "pre1", PlanRevision = 1, At = T0, Checks = [before] }), T0));
         HandIn(s, run, run.Tasks.Single(t => t.Key == "a"), candidate);
         Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, candidate, OutputTree: f.Repo.Git("rev-parse", candidate + "^{tree}").Trim()), T0));
-        var e = await verifier.CandidateAsync(run, profile, candidate, before, null, [], default);
+        EngineeringEvidence e;
+        // As the run asks for them: whoever asks for the checks says what the go is for, and the result carries it.
+        using (CheckRunner.Begin(CheckPurpose.Candidate)) e = await verifier.CandidateAsync(run, profile, candidate, before, null, [], default);
         e.BaselineId = "pre1";
         Assert.True(e.Outcome == CheckOutcome.Passed, e.Note);
         Ok(s.Apply(run, new RecordChecks(Now(run, Kind(run, TaskKind.Verification)).AttemptId, [e]), T0));

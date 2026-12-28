@@ -47,7 +47,7 @@ public class EngineeringStrandedRunTests
     /// <summary>What the "Tests" checks came to on the candidate a go at them was given, stamped as <see cref="CheckRunner"/> stamps it: with the plan the checks began under.</summary>
     private static EngineeringEvidence Evidence(EngineeringRun began, EngineeringAttempt checks, string outcome = CheckOutcome.Passed, string? note = null) => new()
     {
-        EvidenceId = Id(), ProfileId = "tests", ProfileVersion = 2, CandidateCommit = checks.InputCommits[0], TreeId = "tree-of-" + checks.InputCommits[0],
+        EvidenceId = Id(), RunId = began.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "tests", ProfileVersion = 2, CandidateCommit = checks.InputCommits[0], TreeId = "tree-of-" + checks.InputCommits[0],
         PlanRevision = began.PlanRevision, EnvironmentId = "here", Outcome = outcome, Note = note,
     };
 
@@ -326,7 +326,7 @@ public class EngineeringStrandedRunTests
         Assert.Equal(ResultLabel.Verified, ResultDecision.Of(run).Label);
         Ok(s.Apply(run, new OfferLanding("l1", "candidate", "main", "tip"), T0));
         Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l1", Tip = "tip", Result = "candidate", Commit = "landed", Tree = "tree-landed", Outcome = LandingOutcome.Passed, Note = "Passes.", At = T0 },
-            [new EngineeringEvidence { EvidenceId = Id(), ProfileId = "tests", ProfileVersion = 2, CandidateCommit = "landed", TreeId = "tree-landed", PlanRevision = run.PlanRevision, Outcome = CheckOutcome.Passed, Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names2" }] }]), T0));
+            [new EngineeringEvidence { EvidenceId = Id(), RunId = run.RunId, Purpose = CheckPurpose.Landing, ProfileId = "tests", ProfileVersion = 2, CandidateCommit = "landed", TreeId = "tree-landed", PlanRevision = run.PlanRevision, Outcome = CheckOutcome.Passed, Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names2" }] }]), T0));
         // While that is the one to take, the record holds its tree, and says what it is called as a label. (Called verified here as a review of it would have had it.)
         run.Landings[0].Label = ResultLabel.Verified;
         var offered = System.Text.Json.Nodes.JsonNode.Parse(EngineeringRecord.Build(run, _ => null, T0).ToJsonString())!;

@@ -1026,7 +1026,7 @@ public class EngineeringSubmissionTests
         Assert.True(s.Apply(run, new Capture(combining.AttemptId, "candidate"), T0).Ok);
         var checks = run.Attempts.Single(a => run.TaskOf(a.TaskId)!.Kind == TaskKind.Verification);
         var failed = s.Apply(run, new RecordChecks(checks.AttemptId,
-            [new EngineeringEvidence { EvidenceId = "e1", ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed." }]), T0);
+            [new EngineeringEvidence { EvidenceId = "e1", RunId = run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", PlanRevision = 1, Outcome = CheckOutcome.Failed, Note = "1 test failed." }]), T0);
         Assert.True(failed.Ok, failed.Message);
         // Before anyone mends it, LlamaTree looks for the tasks the failure comes from. Here that comes to nothing
         // (it couldn't be run), so nobody is named and the whole candidate is mended, as it was before there was a search.
