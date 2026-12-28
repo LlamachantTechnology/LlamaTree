@@ -43,7 +43,8 @@ internal static class ReviewFact
     /// <summary>For the run as a whole: nobody was asked to review.</summary>
     public const string NotRequested = "notRequested";
     /// <summary>
-    /// It found nothing, and its session didn't have the guard its role requires (<see cref="LaunchRecord.Missing"/>):
+    /// It found nothing, and its session didn't have the guard its role requires, or isn't known to have had it
+    /// (<see cref="LaunchRecord.Unguarded"/>: missing, or asked for and never seen):
     /// not a pass and not a finding. The result isn't verified on it; the person can accept it as it is, with a reason.
     /// </summary>
     public const string GuardMissing = "guardMissing";
@@ -178,12 +179,12 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
             var state = t.Status != WorkStatus.Accepted || a == null ? ReviewFact.Pending
                 : candidate != null && given != candidate ? ReviewFact.Stale
                 // Nothing found, by a session without the guard its role requires: its own state, never clean.
-                : a.Verdict == EngineeringScheduler.Clean && a.Launch is { Missing: true, Required: RoleNeed.ReadOnly } ? (t.Exception != null ? ReviewFact.GuardWaived : ReviewFact.GuardMissing)
+                : a.Verdict == EngineeringScheduler.Clean && a.Launch is { Unguarded: true } ? (t.Exception != null ? ReviewFact.GuardWaived : ReviewFact.GuardMissing)
                 : a.Verdict == EngineeringScheduler.Clean ? ReviewFact.Clean
                 : t.Exception != null ? ReviewFact.Waived
                 : a.Verdict == EngineeringScheduler.Findings ? ReviewFact.Findings
                 : ReviewFact.Pending;   // handed in without a verdict can't be: it is never taken for clean
-            review.Add(new ReviewDecision(t.Id, a?.AttemptId, run.Role(a?.RoleId ?? t.AllowedRoleIds.FirstOrDefault() ?? "")?.Title ?? "Reviewer", state, given, a?.Guard, a?.FolderUnchanged ?? false, state is ReviewFact.Waived or ReviewFact.GuardWaived ? t.Exception : null, a?.Launch));
+            review.Add(new ReviewDecision(t.Id, a?.AttemptId, run.Role(a?.RoleId ?? t.AllowedRoleIds.FirstOrDefault() ?? "")?.Title ?? "Reviewer", state, given, a?.Launch is { Unguarded: true } ? null : a?.Guard, a?.FolderUnchanged ?? false, state is ReviewFact.Waived or ReviewFact.GuardWaived ? t.Exception : null, a?.Launch));
         }
         var reviews = review.Count == 0 ? ReviewFact.NotRequested
             : review.Any(r => r.State == ReviewFact.Stale) ? ReviewFact.Stale
@@ -263,7 +264,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
         {
             ["task"] = r.TaskId, ["attempt"] = r.AttemptId, ["role"] = r.Role, ["state"] = r.State, ["reviewed"] = r.Reviewed, ["guard"] = r.Guard, ["folderUnchanged"] = r.FolderUnchanged, ["reason"] = r.Reason, ["stateText"] = ReviewText(r.State),
             // What its role required and what its session had: a missing guard is said here, and a fallback to another AI.
-            ["guardMissing"] = r.Launch is { Missing: true }, ["launch"] = r.Launch?.ToJson(),
+            ["guardMissing"] = r.Launch is { Missing: true } or { NeverSeen: true }, ["launch"] = r.Launch?.ToJson(),
         })]),
         ["exceptions"] = new JsonArray([.. Exceptions.Select(x => (JsonNode)new JsonObject
         {

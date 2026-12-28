@@ -62,9 +62,69 @@ internal sealed class LaunchRecord
     /// <summary>The fallback in a sentence; null when the role's own AI was used.</summary>
     public string? FallbackText => FallbackTo == null ? null : $"{FallbackTo} was started in place of {FallbackFrom}: {FallbackWhy}";
 
-    /// <summary>That the required guard is missing, in a sentence; null when it isn't.</summary>
-    public string? MissingText => !Missing ? null : Required == RoleNeed.ReadOnly
-        ? $"The guard its role requires is missing: {MissingWhy} It was told to change no files, and nothing {(Confirmed == false && Ran == null ? "LlamaTree has seen " : "")}in how it was started keeps it from doing so."
+    /// <summary>
+    /// Whether a guard was asked for, written down as given, and never seen: a launch kept before LlamaTree looked at
+    /// what a session was started with (<see cref="Confirmed"/> null), also where reading the command had run out of
+    /// time. Nothing shows the session had it, and what isn't known to have been given isn't counted as given.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool NeverSeen => Required == RoleNeed.ReadOnly && !Missing && Asked != null && Confirmed != true;
+
+    /// <summary>
+    /// Whether the guard a reviewing role requires isn't counted for this launch: it is missing, or it was never seen
+    /// (<see cref="NeverSeen"/>). The one place that says so: a review by such a session that found nothing is not a
+    /// clean one, for the run's result and for what would land alike.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Unguarded => Required == RoleNeed.ReadOnly && (Missing || NeverSeen);
+
+    /// <summary>Why it isn't counted where the launch was kept as given and never seen.</summary>
+    public static string NotNoted(string provider, string asked) => $"{provider} was to be started with `{asked}`, and nothing kept with this run says its session was seen to have been (it was kept before LlamaTree looked at what a session was started with), so LlamaTree doesn't know that it was: what isn't known to have been given isn't counted as given.";
+
+    /// <summary>Why the guard isn't counted, in words; null when it is, or nothing was required.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? UnguardedWhy => MissingWhy ?? (NeverSeen ? NotNoted(Provider, Asked!) : null);
+
+    /// <summary>
+    /// A command line as its program and arguments: split at spaces, with "double" or 'single' quotes keeping a part
+    /// together (a quoted part is one argument, whatever it holds).
+    /// </summary>
+    public static List<string> Arguments(string command)
+    {
+        var (parts, part, quote, any) = (new List<string>(), new System.Text.StringBuilder(), '\0', false);
+        foreach (var c in command)
+        {
+            if (quote != '\0') { if (c == quote) quote = '\0'; else part.Append(c); }
+            else if (c is '"' or '\'') (quote, any) = (c, true);
+            else if (char.IsWhiteSpace(c)) { if (any) parts.Add(part.ToString()); part.Clear(); any = false; }
+            else { part.Append(c); any = true; }
+        }
+        if (any) parts.Add(part.ToString());
+        return parts;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="command"/>, the command a session was started with, carries <paramref name="asked"/>
+    /// as arguments: each of its parts an argument of its own, to the letter, one after the other, after the program's
+    /// name and before anything that ends the options ("--"). The same text inside another argument, or in quoted
+    /// text, is not that. And an option given a second time is not what was asked: the later one may undo it.
+    /// </summary>
+    public static bool Carries(string? command, string asked)
+    {
+        if (command == null) return false;
+        var (had, want) = (Arguments(command), Arguments(asked));
+        if (want.Count == 0 || had.Count <= want.Count) return false;
+        var end = had.IndexOf("--") is >= 0 and var at ? at : had.Count;
+        var found = Enumerable.Range(1, Math.Max(0, end - want.Count)).Where(i => want.Select((w, j) => had[i + j] == w).All(same => same)).ToList();
+        if (found.Count != 1) return false;
+        // An option of the same name anywhere else (as "--name value" or "--name=value") is a second saying of it.
+        return !want[0].StartsWith('-') || had.Skip(1).Take(end - 1).Count(a => a == want[0] || a.StartsWith(want[0] + "=", StringComparison.Ordinal)) == 1;
+    }
+
+    /// <summary>That the required guard is missing or was never seen, in a sentence; null when it is counted.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? MissingText => !Missing && !NeverSeen ? null : Required == RoleNeed.ReadOnly
+        ? $"The guard its role requires is missing: {UnguardedWhy} It was told to change no files, and nothing {((Confirmed == false || NeverSeen) && Ran == null ? "LlamaTree has seen " : "")}in how it was started keeps it from doing so."
             // What it was sent said more than that, before the launch could be seen: said here, since it can't be unsaid there.
             + (ToldGuarded ? Ran != null ? " The brief it was sent said its session was started so that it can't change files: that was not true for this go." : " The brief it was sent said its session was started so that it can't change files: LlamaTree hasn't seen that to be true for this go." : "")
         : $"What its role requires is missing: {MissingWhy}";
@@ -73,7 +133,8 @@ internal sealed class LaunchRecord
     public JsonObject ToJson() => new()
     {
         ["required"] = Required, ["requiredText"] = RoleNeed.Words(Required), ["provider"] = Provider, ["command"] = Command, ["asked"] = Asked, ["given"] = Given,
-        ["missing"] = Missing, ["missingWhy"] = MissingWhy, ["missingText"] = MissingText, ["confirmed"] = Confirmed, ["startedAs"] = Ran, ["briefSaidGuarded"] = ToldGuarded,
+        // Missing, or asked for and never seen: either way not counted, and said as that.
+        ["missing"] = Missing || NeverSeen, ["missingWhy"] = UnguardedWhy, ["missingText"] = MissingText, ["neverSeen"] = NeverSeen, ["confirmed"] = Confirmed, ["startedAs"] = Ran, ["briefSaidGuarded"] = ToldGuarded,
         ["fallback"] = FallbackTo == null ? null : new JsonObject { ["from"] = FallbackFrom, ["to"] = FallbackTo, ["why"] = FallbackWhy, ["text"] = FallbackText },
     };
 }
@@ -145,7 +206,7 @@ internal static class ProviderChoice
     /// guard its role requires: not a pass and not a finding, and the person's to accept as it is, with a reason.
     /// </summary>
     public static bool Unguarded(EngineeringRun run, EngineeringTask t) =>
-        t is { Kind: TaskKind.Review, Status: WorkStatus.Accepted, Exception: null } && run.Attempt(t.CurrentAttemptId) is { Verdict: EngineeringScheduler.Clean, Launch: { Missing: true, Required: RoleNeed.ReadOnly } };
+        t is { Kind: TaskKind.Review, Status: WorkStatus.Accepted, Exception: null } && run.Attempt(t.CurrentAttemptId) is { Verdict: EngineeringScheduler.Clean, Launch: { Unguarded: true } };
 
     /// <summary>
     /// The record of a launch as it is kept before the session is started (<paramref name="picked"/>, from

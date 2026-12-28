@@ -301,6 +301,85 @@ public class EngineeringProvenanceTests
         Assert.Null(EngineeringBoard.Offer(run)!.Command);
     }
 
+    // ---------------------------------------------------------------- a reviewer's guard: seen, by its arguments, or not counted
+
+    private const string Asked = "--disallowedTools Edit,Write,NotebookEdit", Words = "its file-editing tools are off";
+
+    /// <summary>A reviewer's launch as a LlamaTree kept it before it looked at what a session was started with: asked, taken as given, and never seen.</summary>
+    private static LaunchRecord NeverSeen() => new() { Required = RoleNeed.ReadOnly, Provider = "Claude", Command = "claude", Asked = Asked, Given = Words, Missing = false, Confirmed = null };
+
+    public static TheoryData<string, bool> Launched => new()
+    {
+        // As it is started: the arguments that were asked, as arguments.
+        { "claude " + Asked, true },
+        { "claude   --model  opus   --disallowedTools   Edit,Write,NotebookEdit", true },
+        { "\"C:\\Program Files\\claude\\claude.exe\" --disallowedTools \"Edit,Write,NotebookEdit\" --resume abc", true },
+        // The same text inside another argument, or as quoted text: not arguments of the session.
+        { "claude -p \"" + Asked + "\"", false },
+        { "claude --append-system-prompt 'never run " + Asked + "'", false },
+        { "claude --x" + Asked, false },
+        { "claude --disallowedTools Edit,Write,NotebookEdit,Bash", false },
+        { "claude --disallowedTools Edit,Write,NotebookEditor", false },
+        { "claude --disallowedTools Edit", false },
+        { "claude --disallowedTools --model Edit,Write,NotebookEdit", false },
+        { "claude Edit,Write,NotebookEdit --disallowedTools", false },
+        // After the end of the options it is a prompt, and given twice the later one decides: neither is what was asked.
+        { "claude -- " + Asked, false },
+        { "claude " + Asked + " --disallowedTools none", false },
+        { "claude " + Asked + " --disallowedTools=", false },
+        // The program's own name isn't an argument.
+        { Asked, false },
+        { "claude", false },
+        { "", false },
+    };
+
+    [Theory]
+    [MemberData(nameof(Launched))]
+    public void A_reviewers_guard_is_counted_when_the_arguments_asked_for_are_arguments_of_the_command_its_session_was_started_with(string started, bool carries)
+    {
+        var (s, run) = AtLanding();
+        var go = Now(run, Kind(run, TaskKind.Review));
+        go.Launch = ProviderChoice.BeforeLaunch(new LaunchRecord { Required = RoleNeed.ReadOnly, Provider = "Claude", Command = "claude", Asked = Asked, Given = Words });
+        Assert.Equal((true, false, ReviewFact.GuardMissing), (go.Launch.Missing, go.Launch.Confirmed, ResultDecision.Of(run).Reviews));
+
+        s.Apply(run, new StartedWithout(go.AttemptId, started), T0);
+        Assert.Equal((!carries, carries, carries ? Words : null), (go.Launch.Missing, go.Launch.Confirmed, go.Guard));
+        Assert.Equal(carries ? ReviewFact.Clean : ReviewFact.GuardMissing, ResultDecision.Of(run).Reviews);
+        Assert.Equal(carries ? ResultLabel.Verified : ResultLabel.ChecksPassed, ResultDecision.Of(run).Label);
+        if (!carries) Assert.Contains(started.Length > 0 ? $"its session was started as `{started}`, without it" : "without it", go.Launch.MissingWhy);
+    }
+
+    [Fact]
+    public void A_review_of_what_would_land_by_a_session_whose_guard_was_never_seen_isnt_a_clean_one()
+    {
+        var (s, run) = AtLanding();
+        Ok(s.Apply(run, new RecordLanding(Combined(), [Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-landed")]), T0));
+        var landing = run.Landings[^1];
+        landing.Note = EngineeringLandings.Combined(landing);   // as a go at landing writes it
+        // A fresh session read that very commit for the branch as it is, and found nothing.
+        run.Tasks.Add(new EngineeringTask { Id = "cr", Kind = TaskKind.CombinedReview, Title = "Review combined result", Status = WorkStatus.Accepted, CurrentAttemptId = "cr1", LandingId = landing.Id });
+        var go = new EngineeringAttempt { AttemptId = "cr1", TaskId = "cr", Status = AttemptStatus.Accepted, Verdict = EngineeringScheduler.Clean, SessionId = "fresh", InputCommits = ["landed"], Guard = Words, FolderUnchanged = true };
+        run.Attempts.Add(go);
+        landing.Confirmed = go.AttemptId;
+
+        // Its guard seen: clean, and what would land is verified (the control).
+        go.Launch = NeverSeen();
+        go.Launch.Confirmed = true;
+        EngineeringCombined.Sync(run);
+        Assert.Equal((CombinedReviewState.Valid, ReviewFact.Clean, true, ResultLabel.Verified), (landing.Combined, landing.Reviews, landing.Reviewed, landing.Label));
+        Assert.Contains("That combination is verified: reviewed as it would land", landing.Note);
+
+        // Kept as given and never seen: found nothing, and not counted as clean. Not reviewed, not verified, and said so.
+        go.Launch = NeverSeen();
+        EngineeringCombined.Sync(run);
+        Assert.Equal((CombinedReviewState.Valid, ReviewFact.GuardMissing, false, null), (landing.Combined, landing.Reviews, landing.Reviewed, landing.Label));
+        Assert.Contains("required guard missing", EngineeringBoard.LandingReviews(landing));
+        Assert.Contains("That combination is checked, not verified", landing.Note);
+        var record = EngineeringRecord.Build(run, _ => null, T0);
+        Assert.All(new[] { EngineeringBoard.Page(run).ToJsonString(), LlamaTree.Panels.EngineeringTools.View(run, "lead").ToJsonString(), record.ToJsonString(), EngineeringRecord.Text(record) }, t => Assert.Contains("required guard missing", t));
+        Assert.Null(record["landings"]![0]!["label"]);
+    }
+
     [Fact]
     public void A_new_version_of_the_examples_with_the_same_contents_says_nothing_until_it_has_been_applied_itself()
     {

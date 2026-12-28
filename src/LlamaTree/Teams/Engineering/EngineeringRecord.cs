@@ -130,9 +130,9 @@ internal static class EngineeringRecord
                     ["reviewer"] = role?.Title ?? "Reviewer", ["agent"] = role?.Command, ["of"] = a?.StartCommit, ["verdict"] = a?.Verdict, ["status"] = t.Status,
                     // Where it stands for the result as it is (pending, clean, findings, waived, stale), and the commit it was given.
                     ["state"] = stands?.State, ["reviewed"] = stands?.Reviewed, ["waivedBecause"] = stands?.Reason,
-                    ["startedSoItCouldntWrite"] = a?.Guard, ["folderComparedAfterwards"] = t.Status == WorkStatus.Accepted && a?.FolderUnchanged == true,
+                    ["startedSoItCouldntWrite"] = a?.Launch is { Unguarded: true } ? null : a?.Guard, ["folderComparedAfterwards"] = t.Status == WorkStatus.Accepted && a?.FolderUnchanged == true,
                     // What its role required of its session, what was asked and what the launch gave; a guard that is missing; another AI used than the role's own.
-                    ["requiredGuardMissing"] = a?.Launch is { Missing: true }, ["guardMissingText"] = a?.Launch?.MissingText, ["fallback"] = a?.Launch?.FallbackText, ["launch"] = a?.Launch?.ToJson(),
+                    ["requiredGuardMissing"] = a?.Launch is { Missing: true } or { NeverSeen: true }, ["guardMissingText"] = a?.Launch?.MissingText, ["fallback"] = a?.Launch?.FallbackText, ["launch"] = a?.Launch?.ToJson(),
                 };
             })]),
             ["landings"] = new JsonArray([.. run.Landings.Select(l => (JsonNode)new JsonObject

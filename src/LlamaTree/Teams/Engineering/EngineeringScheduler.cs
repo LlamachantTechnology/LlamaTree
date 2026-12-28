@@ -1241,21 +1241,23 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
     /// <summary>
     /// What was seen of a session's launch (<see cref="StartedWithout"/>). The guard a go's role requires is credited
-    /// here and nowhere else: when the command the session was started with carries what was asked. A command that
+    /// here and nowhere else: when the command the session was started with carries what was asked, as arguments
+    /// (<see cref="LaunchRecord.Carries"/>: the same text inside another argument or in quoted text is not that). A command that
     /// doesn't, and one that couldn't be read, leave it missing, with why. It is a fact about the launch, so it is
     /// kept whenever it comes: a review handed in before it isn't clean until then, and is as soon as it is.
     /// </summary>
     private static EngineeringResult Unguarded(EngineeringRun run, StartedWithout c)
     {
         if (run.Attempt(c.AttemptId) is not { Launch: { Asked: { } asked } launch } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run, or nothing was asked of its session.");
-        var carries = c.Command?.Contains(asked, StringComparison.Ordinal) == true;
-        // A launch kept before this was noted was credited when it was made: only a command seen without what was asked takes that back.
-        if (launch.Confirmed == null && (carries || c.Command == null)) return new EngineeringResult { Replayed = true };
+        var carries = LaunchRecord.Carries(c.Command, asked);
+        // A launch kept before this was noted, and still not seen: it stays as it is, which is not counted (LaunchRecord.NeverSeen).
+        if (launch.Confirmed == null && c.Command == null) return new EngineeringResult { Replayed = true };
         if (launch.Confirmed == true && carries) return new EngineeringResult { Replayed = true };
         if (carries)
-            (a.Guard, launch.Given, launch.Missing, launch.MissingWhy, launch.Confirmed, launch.Ran) = (launch.Offers, launch.Offers, false, null, true, c.Command);
+            (a.Guard, launch.Given, launch.Missing, launch.MissingWhy, launch.Confirmed, launch.Ran) = (launch.Offers ?? launch.Given, launch.Offers ?? launch.Given, false, null, true, c.Command);
         else
         {
+            launch.Offers ??= launch.Given;   // what it would give, were it seen: kept, for a launch from before that was noted apart
             (a.Guard, launch.Given, launch.Missing, launch.Confirmed, launch.Ran) = (null, null, true, launch.Confirmed == null ? null : false, c.Command);
             launch.MissingWhy = c.Command != null ? $"{launch.Provider} was to be started with `{asked}`, and its session was started as `{c.Command}`, without it." : LaunchRecord.NotRead(launch.Provider, asked);
         }

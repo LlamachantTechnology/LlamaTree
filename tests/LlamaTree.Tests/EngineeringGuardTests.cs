@@ -87,7 +87,13 @@ public class EngineeringGuardTests
         Assert.Equal("claude --disallowedTools Edit,Write,NotebookEdit", claude.Launch);
         Assert.Equal((RoleNeed.ReadOnly, "Claude", "claude", "--disallowedTools Edit,Write,NotebookEdit", false), (claude.Record.Required, claude.Record.Provider, claude.Record.Command, claude.Record.Asked, claude.Record.Missing));
         Assert.Equal(LlamaTree.Sessions.Agents.For("claude")!.ReadOnlyWords, claude.Record.Given);
-        Assert.Null(claude.Record.FallbackTo ?? claude.Record.FallbackText ?? claude.Record.MissingText);
+        Assert.Null(claude.Record.FallbackTo ?? claude.Record.FallbackText);
+        // As picked, nothing has been seen of a session yet, so the guard isn't counted on the pick's word (it read "nothing
+        // missing" here before the third review, when a launch nobody had seen still counted). In a run it is kept as
+        // not seen yet from before the session starts, in those words, and counted once the launch is seen.
+        Assert.True(claude.Record is { NeverSeen: true, Unguarded: true, Confirmed: null });
+        var before = ProviderChoice.BeforeLaunch(Pick(Run("codex", "claude"), "reviewer", reads: true)!.Record);
+        Assert.Equal((true, false, false, LaunchRecord.NotSeenYet("Claude", "--disallowedTools Edit,Write,NotebookEdit")), (before.Missing, before.Confirmed, before.NeverSeen, before.MissingWhy));
 
         var codex = Pick(Run("claude", "codex --model gpt-5"), "reviewer", reads: true)!;
         Assert.Equal(("codex --model gpt-5 --sandbox read-only", "--sandbox read-only", false), (codex.Launch, codex.Record.Asked, codex.Record.Missing));

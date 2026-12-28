@@ -417,6 +417,52 @@ public class EngineeringDecisionTests
     }
 
     [Fact]
+    public void A_clean_review_whose_guard_was_kept_as_given_and_never_seen_isnt_counted_as_clean_when_the_run_is_opened_again()
+    {
+        using var temp = new TempFolder();
+        const string Asked = "--disallowedTools Edit,Write,NotebookEdit", Words = "its file-editing tools are off";
+        // Everything a verified result has, strictly seen. Its reviewer's launch is as a LlamaTree kept it before it
+        // looked at what a session was started with: the guard was asked for, written down as given, and never seen
+        // (also where reading the command had run out of time).
+        EngineeringRun Kept(bool? confirmed, bool launch = true)
+        {
+            var run = Finished(reviewers: 1);
+            var go = run.Attempt(run.Tasks.Single(t => t.Kind == TaskKind.Review).CurrentAttemptId)!;
+            go.Guard = Words;
+            go.Launch = launch ? new LaunchRecord { Required = RoleNeed.ReadOnly, Provider = "Claude", Command = "claude", Asked = Asked, Given = Words, Missing = false, Confirmed = confirmed } : null;
+            run.Landings.Add(KeptAsVerified(run));
+            var store = new EngineeringStore(Path.Combine(temp.Path, Guid.NewGuid().ToString("N")));
+            store.Save(run);
+            return Assert.Single(store.Load().Runs);
+        }
+
+        var run = Kept(confirmed: null);
+        var d = ResultDecision.Of(run);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.Passed, TestCoverage.Identities, OriginGrade.Strict, ReviewFact.GuardMissing), (d.Label, d.Checks, d.Coverage, d.Origin, d.Reviews));
+        var review = Assert.Single(d.Review);
+        Assert.Equal((ReviewFact.GuardMissing, null), (review.State, review.Guard));
+        var why = Assert.Single(d.Notes, n => n.Contains("isn't counted as clean"));
+        Assert.Contains("Claude was to be started with `" + Asked + "`, and nothing kept with this run says its session was seen to have been", why);
+        Assert.Contains("You can accept it as it is, with a reason.", why);
+        // Said in every place, with nothing calling the result or what would land verified; and the person can accept it as it is.
+        NowhereVerified(run);
+        var record = EngineeringRecord.Build(run, _ => null, T0);
+        Assert.Equal((true, null, ReviewFact.GuardMissing), (record["reviews"]![0]!["requiredGuardMissing"]!.GetValue<bool>(), record["reviews"]![0]!["startedSoItCouldntWrite"], record["reviews"]![0]!["state"]!.GetValue<string>()));
+        Assert.Contains("REQUIRED GUARD MISSING", EngineeringRecord.Text(record));
+        Assert.DoesNotContain("Started so that it couldn't change files", EngineeringRecord.Text(record));
+        Assert.All(new[] { EngineeringBoard.Page(run).ToJsonString(), LlamaTree.Panels.EngineeringTools.View(run, "lead").ToJsonString(), record.ToJsonString(), EngineeringRecord.Text(record) },
+            t => Assert.Contains("nothing kept with this run says its session was seen to have been", t));
+        var task = run.Tasks.Single(t => t.Kind == TaskKind.Review);
+        Assert.True(ProviderChoice.Unguarded(run, task));
+        Assert.True(EngineeringBoard.CanAccept(run, task));
+
+        // The controls: seen to have been started with it, the same run is verified; and a review kept before launches
+        // were noted at all says nothing of what was asked, and counts as it did.
+        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean), (ResultDecision.Of(Kept(confirmed: true)).Label, ResultDecision.Of(Kept(confirmed: true)).Reviews));
+        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean), (ResultDecision.Of(Kept(confirmed: null, launch: false)).Label, ResultDecision.Of(Kept(confirmed: null, launch: false)).Reviews));
+    }
+
+    [Fact]
     public void A_pass_given_by_the_rules_of_version_2_is_kept_as_it_was_and_treated_as_every_earlier_one_is()
     {
         using var temp = new TempFolder();

@@ -398,7 +398,7 @@ internal static partial class EngineeringBoard
     private static string Worker(EngineeringRun run, EngineeringTask t) =>
         run.Attempt(t.CurrentAttemptId) is not { } a ? ""
         : a.WorkerId == EngineeringScheduler.Host ? "LlamaTree"
-        : (run.Role(a.RoleId ?? "")?.Title ?? a.RoleId ?? "") + (a.Guard != null ? " (can't change files)" : a.Launch is { Missing: true, Required: RoleNeed.ReadOnly } ? " (required guard missing)" : "")
+        : (run.Role(a.RoleId ?? "")?.Title ?? a.RoleId ?? "") + (a.Launch is { Unguarded: true } ? " (required guard missing)" : a.Guard != null ? " (can't change files)" : "")
           + (a.Launch?.FallbackTo is { } to ? $" ({to} in place of {a.Launch.FallbackFrom})" : "");
 
     /// <summary>
@@ -421,7 +421,7 @@ internal static partial class EngineeringBoard
     {
         var l = a.Launch!;
         var said = $"\"{run.TaskOf(a.TaskId)?.Title}\" ({run.Role(a.RoleId ?? "")?.Title ?? a.RoleId}): required {RoleNeed.Words(l.Required)}; started with {l.Provider}"
-            + (l.Required != RoleNeed.ReadOnly ? "." : l.Missing ? ". REQUIRED GUARD MISSING." : $", asked `{l.Asked}`, which gives: {l.Given}.");
+            + (l.Required != RoleNeed.ReadOnly ? "." : l.Unguarded ? ". REQUIRED GUARD MISSING." : $", asked `{l.Asked}`, which gives: {l.Given}.");
         if (l.FallbackText is { } fallback) said += " Fallback: " + fallback;
         if (l.MissingText is { } missing) said += " " + missing + (l.Required == RoleNeed.ReadOnly ? (a.FolderUnchanged ? " Its folder was compared with what it was given afterwards and found the same (run and compared afterwards, not held to reading)." : " Its folder is compared with what it was given when it hands in (run and compared afterwards, not held to reading).") : "");
         return said;
@@ -463,7 +463,7 @@ internal static partial class EngineeringBoard
                     ["session"] = a == null ? null : run.SessionOf(a), ["summary"] = a?.Summary, ["verdict"] = a?.Verdict, ["commit"] = t.OutputCommit,
                     ["again"] = Again(run, t), ["canAccept"] = CanAccept(run, t),
                     // Started without the guard its role requires (a review), or by another AI than its role's own: said on the task itself.
-                    ["guardMissing"] = a?.Launch is { Missing: true }, ["guardMissingText"] = a?.Launch?.MissingText, ["fallback"] = a?.Launch?.FallbackText,
+                    ["guardMissing"] = a?.Launch is { Missing: true } or { NeverSeen: true }, ["guardMissingText"] = a?.Launch?.MissingText, ["fallback"] = a?.Launch?.FallbackText,
                     // What it is shown as: sent back with any decision about it, which is taken only while the task is still exactly this.
                     ["seen"] = DecisionBinding.Of(run, t).ToJson(), ["handIn"] = HandIn(run, t),
                 };
@@ -686,7 +686,7 @@ internal static partial class EngineeringBoard
                 WorkStatus.Accepted when t.Exception != null => ("Accepted as it is", "warning"),
                 WorkStatus.Accepted when TaskKind.Reads(t.Kind) && a?.Verdict == EngineeringScheduler.Findings => ("Found something", "warning"),
                 // Nothing found, by a session without the guard its role requires: never shown as done.
-                WorkStatus.Accepted when TaskKind.Reads(t.Kind) && a?.Launch is { Missing: true, Required: RoleNeed.ReadOnly } => ("Required guard missing", "warning"),
+                WorkStatus.Accepted when TaskKind.Reads(t.Kind) && a?.Launch is { Unguarded: true } => ("Required guard missing", "warning"),
                 WorkStatus.Accepted => ("Done", "success"),
                 WorkStatus.Running or WorkStatus.Reserved => ("Working", "info"),
                 // Handed in by someone who writes is not recorded: its folder is to be frozen, and its worker to confirm what was.
