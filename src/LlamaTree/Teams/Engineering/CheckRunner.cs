@@ -121,7 +121,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         var log = new StringBuilder();
         var evidence = new EngineeringEvidence
         {
-            EvidenceId = Guid.NewGuid().ToString("N")[..12], ProfileId = profile.Id, ProfileVersion = profile.Version, CandidateCommit = candidate,
+            EvidenceId = Guid.NewGuid().ToString("N")[..12], RunId = run.RunId, ProfileId = profile.Id, ProfileVersion = profile.Version, CandidateCommit = candidate,
             PlanRevision = run.PlanRevision, EnvironmentId = EnvironmentOf(profile), At = time.GetUtcNow().UtcDateTime,
         };
         var once = await OnceAsync(repo, profile, candidate, log, everyStep, ct, origin, waited);

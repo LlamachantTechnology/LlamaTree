@@ -251,10 +251,10 @@ public class EngineeringStoreTests
         {
             // One go was prepared and kept; the branch moved, and a second was begun.
             Ok(await coordinator.SendAsync(new OfferLanding("l1", "candidate", "main", "tip1")));
-            Ok(await coordinator.SendAsync(new RecordLanding(EngineeringLandingTests.Made("l1", "tip1"), [])));
+            Ok(await coordinator.SendAsync(new RecordLanding(EngineeringLandingTests.Made("l1", "tip1"), [EngineeringLandingTests.Checked("l1")])));
             Ok(await coordinator.SendAsync(new OfferLanding("l2", "candidate", "main", "tip2")));
             // LlamaTree closes with it still out; or, beside that, once it was kept too.
-            if (finished) Ok(await coordinator.SendAsync(new RecordLanding(EngineeringLandingTests.Made("l2", "tip2"), [])));
+            if (finished) Ok(await coordinator.SendAsync(new RecordLanding(EngineeringLandingTests.Made("l2", "tip2"), [EngineeringLandingTests.Checked("l2")])));
         }
 
         var (found, problems) = store.Load();

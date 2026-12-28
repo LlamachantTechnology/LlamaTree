@@ -1,0 +1,290 @@
+using LlamaTree.Teams.Engineering;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// What the run keeps as the result of a go at its checks, or of a check against the branch, is only what was made
+/// for that: by this run, for that purpose, for that go, of that commit's own files. A result made to look into a
+/// failure, on a copy with a file broken, for another run or of other files is refused where it comes in, and
+/// nothing is recorded; and a check against the branch that says the combination passed is kept as that only with a
+/// pass of each of the run's sets of checks on the commit it offers. By the rules alone (no Git, no processes), each
+/// refusal beside the same thing as it really comes in, which is kept.
+/// </summary>
+public class EngineeringProvenanceTests
+{
+    private static readonly DateTime T0 = new(2026, 12, 28, 9, 0, 0, DateTimeKind.Utc);
+
+    private static EngineeringScheduler Scheduler()
+    {
+        var (n, h) = (0, 0);
+        return new EngineeringScheduler(() => "t" + ++n, () => "h" + ++h);
+    }
+
+    private static EngineeringResult Ok(EngineeringResult r)
+    {
+        Assert.True(r.Ok, r.Code + ": " + r.Message);
+        return r;
+    }
+
+    private static EngineeringTask Kind(EngineeringRun run, string kind) => run.Tasks.Last(t => t.Kind == kind);
+    private static EngineeringAttempt Now(EngineeringRun run, EngineeringTask task) => run.Attempt(task.CurrentAttemptId)!;
+    private static int request;
+    private static string Id() => "pv" + Interlocked.Increment(ref request);
+
+    /// <summary>A run whose one piece was combined into the commit "candidate" (files "tree-candidate"), with its checks under way.</summary>
+    /// <param name="two">Whether the run has a second set of checks ("More") beside the first.</param>
+    private static (EngineeringScheduler S, EngineeringRun Run, EngineeringAttempt Checks) AtChecks(bool two = false)
+    {
+        var s = Scheduler();
+        var run = new EngineeringRun
+        {
+            RunId = "run1", LeadSessionId = "lead", BaseCommit = "base", Goal = "Do a.", Limits = new EngineeringLimits { FixRounds = 0 },
+            Checks = [new CheckProfile { Id = "checks", Name = "Checks", Steps = [new CheckStep { Id = "c1", Executable = "dotnet", Arguments = ["test"], Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/*.trx" }] }],
+            Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
+            Preflight = new EngineeringPreflight { Id = "pre1", Checks = [new PreflightCheck { ProfileId = "checks", ProfileVersion = 1, Outcome = CheckOutcome.Passed }] },
+        };
+        if (two)
+        {
+            run.Checks.Add(new CheckProfile { Id = "more", Name = "More", Steps = [new CheckStep { Id = "m1", Executable = "dotnet", Arguments = ["test", "more"], Tests = true, Report = TestReports.Trx, ReportPath = "More/*.trx" }] });
+            run.Preflight.Checks.Add(new PreflightCheck { ProfileId = "more", ProfileVersion = 1, Outcome = CheckOutcome.Passed });
+        }
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, new PlanProposal { Tasks = [new PlannedTask { Key = "a", Title = "Do a", AllowedRoleIds = ["writer"], Acceptance = ["a works"] }] }), T0));
+        var a = Now(run, run.Tasks.Single(t => t.Key == "a"));
+        Ok(s.Apply(run, new SubmitResult(Id(), a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done"), T0));
+        Ok(WriterHandIn.Record(s, run, a.AttemptId, "piece", T0));
+        Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, "candidate", OutputTree: "tree-candidate"), T0));
+        return (s, run, Now(run, Kind(run, TaskKind.Verification)));
+    }
+
+    /// <summary>A go at the run's checks as the runner makes it: by this run, for <paramref name="purpose"/>, of <paramref name="commit"/> and its files, passed with every test by name.</summary>
+    private static EngineeringEvidence Made(EngineeringRun run, string purpose, string commit, string tree, string id = "e1", string profile = "checks") => new()
+    {
+        EvidenceId = id, RunId = run.RunId, Purpose = purpose, ProfileId = profile, ProfileVersion = 1, CandidateCommit = commit, TreeId = tree, PlanRevision = run.PlanRevision,
+        Outcome = CheckOutcome.Passed, BaselineId = "pre1", At = T0,
+        Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names-" + id, Outcome = StepOutcome.Passed, Origin = SeenStrictly.Origin() }],
+    };
+
+    // ---------------------------------------------------------------- the candidate's checks
+
+    public static TheoryData<string, string> NotItsOwn => new()
+    {
+        // Made to see whether a failure is steady, or where it comes from: never evidence.
+        { "diagnostic", "it was made for something else (diagnostic)" },
+        // On a copy with a file broken on purpose.
+        { "probe", "it was made for something else (probe)" },
+        // Of the starting commit, of the branch as it was, of what would land.
+        { "baseline", "it was made for something else (baseline)" },
+        { "comparison", "it was made for something else (comparison)" },
+        { "target", "it was made for something else (target)" },
+        { "landing", "it was made for something else (landing)" },
+        { "another run", "it was made for another run" },
+        { "other files", "it is of other files than this commit's" },
+        { "no files", "it says it passed and doesn't say on which files" },
+        { "another go", "it is already kept as another go's" },
+    };
+
+    [Theory]
+    [MemberData(nameof(NotItsOwn))]
+    public void A_result_that_wasnt_made_for_this_go_at_this_runs_checks_isnt_recorded_as_the_candidates(string what, string why)
+    {
+        var (s, run, go) = AtChecks();
+        var e = Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate");
+        switch (what)
+        {
+            case "another run": e.RunId = "run2"; break;
+            case "other files": e.TreeId = "tree-of-something-else"; break;
+            case "no files": e.TreeId = ""; break;
+            case "another go": e.AttemptId = "a-go-before"; break;
+            default: e.Purpose = what; break;
+        }
+
+        var refused = s.Apply(run, new RecordChecks(go.AttemptId, [e]), T0);
+        Assert.Equal(EngineeringScheduler.ForeignEvidence, refused.Code);
+        Assert.Contains(why, refused.Message);
+        Assert.Contains("(e1)", refused.Message);
+        // Nothing of it was recorded: no result, the go still under way, and what it said of itself as it was.
+        Assert.Empty(run.Evidence);
+        Assert.Equal((WorkStatus.Running, AttemptStatus.Running), (Kind(run, TaskKind.Verification).Status, go.Status));
+        if (what == "another go") Assert.Equal("a-go-before", e.AttemptId);
+        // Among others that are the go's own, it refuses all of them.
+        Assert.Equal(EngineeringScheduler.ForeignEvidence, s.Apply(run, new RecordChecks(go.AttemptId, [Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate", "e0"), e]), T0).Code);
+        Assert.Empty(run.Evidence);
+
+        // The control: the same go's own result is kept, and the checks pass on it.
+        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate", "e2")]), T0));
+        Assert.Equal((WorkStatus.Accepted, go.AttemptId, CheckPurpose.Candidate), (Kind(run, TaskKind.Verification).Status, Assert.Single(run.Evidence).AttemptId, run.Evidence[0].Purpose));
+    }
+
+    [Fact]
+    public void A_result_that_doesnt_say_what_it_was_made_for_or_by_which_run_is_kept_as_before_these_were_noted()
+    {
+        // As a result was handed in before its run and its purpose were kept with it: held to the candidate, the plan, the checks and the files, as ever.
+        var (s, run, go) = AtChecks();
+        var e = Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate");
+        (e.RunId, e.Purpose) = (null, null);
+        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [e]), T0));
+        Assert.Equal(WorkStatus.Accepted, Kind(run, TaskKind.Verification).Status);
+
+        // And where the run was never told the candidate's files (a kept run from before they were), the result's own word for them stands.
+        var (s2, run2, go2) = AtChecks();
+        foreach (var a in run2.Attempts) a.OutputTree = null;
+        Ok(s2.Apply(run2, new RecordChecks(go2.AttemptId, [Made(run2, CheckPurpose.Candidate, "candidate", "whatever-it-says")]), T0));
+    }
+
+    // ---------------------------------------------------------------- what would land
+
+    /// <summary>The run over, checked and reviewed clean, with a check against the branch begun as "l1".</summary>
+    private static (EngineeringScheduler S, EngineeringRun Run) AtLanding(bool two = false)
+    {
+        var (s, run, go) = AtChecks(two);
+        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [.. run.Checks.Select(p => Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate", "e-" + p.Id, p.Id))]), T0));
+        var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
+        Ok(s.Apply(run, new Capture(r.AttemptId, null, Unchanged: true), T0));
+        Assert.Equal(ResultLabel.Verified, ResultDecision.Of(run).Label);
+        Ok(s.Apply(run, new OfferLanding("l1", "candidate", "main", "tip1"), T0));
+        return (s, run);
+    }
+
+    private static EngineeringLanding Combined(string outcome = LandingOutcome.Passed) => new()
+    {
+        Id = "l1", Tip = "tip1", Branch = "main", Result = "candidate", ResultTree = "tree-candidate", Commit = "landed", Tree = "tree-landed", Outcome = outcome,
+        Note = "The result combined with your branch passes the run's checks.", At = T0, Reviewed = false, Reviews = ReviewFact.Pending, Checks = CheckFact.Passed,
+    };
+
+    public static TheoryData<string, string, string> Unshown => new()
+    {
+        // It says the combination passed, and brings nothing that shows it.
+        { "no results", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
+        { "a failed result", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
+        { "an earlier version of the checks", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
+        { "no steps", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
+        { "one set of two", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"More\" on the commit it offers" },
+        { "no commit", EngineeringScheduler.UnsupportedLanding, "it offers no combined commit with its files" },
+        // What it brings isn't its own.
+        { "the candidate's own result", EngineeringScheduler.ForeignEvidence, "it was made for something else (candidate)" },
+        { "a diagnostic result", EngineeringScheduler.ForeignEvidence, "it was made for something else (diagnostic)" },
+        { "another run's", EngineeringScheduler.ForeignEvidence, "it was made for another run" },
+        { "other files", EngineeringScheduler.ForeignEvidence, "it is of other files than this commit's" },
+        { "another commit", EngineeringScheduler.ForeignEvidence, "of another commit or plan than it offers" },
+        { "another go's", EngineeringScheduler.ForeignEvidence, "it is already kept as another go's" },
+    };
+
+    [Theory]
+    [MemberData(nameof(Unshown))]
+    public void A_check_against_the_branch_is_kept_as_passed_only_with_its_own_pass_of_each_set_of_checks_on_the_commit_it_offers(string what, string code, string why)
+    {
+        var (s, run) = AtLanding(two: what == "one set of two");
+        var landing = Combined();
+        var own = Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-landed");
+        List<EngineeringEvidence> brought = [own];
+        switch (what)
+        {
+            case "no results": brought = []; break;
+            case "a failed result": (own.Outcome, own.Steps![0].Failed, own.Steps[0].Passed) = (CheckOutcome.Failed, 1, 2); break;
+            case "an earlier version of the checks": own.ProfileVersion = 0; break;
+            case "no steps": own.Steps = null; break;
+            case "one set of two": break;
+            case "no commit": (landing.Commit, landing.Tree) = (null, null); brought = []; break;
+            case "the candidate's own result": own.Purpose = CheckPurpose.Candidate; break;
+            case "a diagnostic result": own.Purpose = CheckPurpose.Diagnostic; break;
+            case "another run's": own.RunId = "run2"; break;
+            case "other files": own.TreeId = "tree-candidate"; break;
+            case "another commit": own.CandidateCommit = "candidate"; break;
+            case "another go's": own.AttemptId = "landing:l0"; break;
+        }
+        var before = run.Evidence.Count;
+
+        var refused = s.Apply(run, new RecordLanding(landing, brought), T0);
+        Assert.Equal(code, refused.Code);
+        Assert.Contains(why, refused.Message);
+        // Nothing was kept of it: the go is still the one begun, no result was added, and nothing is offered on its word.
+        Assert.Equal((EngineeringLanding.Pending, before), (run.Landings[^1].State, run.Evidence.Count));
+        Assert.Null(run.Landings[^1].Commit);
+        Assert.NotEqual(EngineeringBoard.Take("landed"), EngineeringBoard.Offer(run)?.Command);
+
+        // The control: the same go with its own pass of every set on that commit is kept, and is the one to take.
+        var all = run.Checks.Select(p => Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-ok-" + p.Id, p.Id)).ToList();
+        Ok(s.Apply(run, new RecordLanding(Combined(), all), T0));
+        Assert.Equal((EngineeringLanding.Done, "landed", LandingOutcome.Passed), (run.Landings[^1].State, run.Landings[^1].Commit, run.Landings[^1].Outcome));
+        Assert.All(run.Evidence.Skip(before), e => Assert.Equal("landing:l1", e.AttemptId));
+        Assert.Equal(EngineeringBoard.Take("landed"), EngineeringBoard.Offer(run)?.Command);
+    }
+
+    [Fact]
+    public void A_check_against_the_branch_that_says_the_result_itself_would_land_is_called_what_the_run_shows_of_the_result_and_is_of_the_result()
+    {
+        // The result is checked and reviewed clean with its tests known by number only: checks passed, not verified.
+        var (s, run, go) = AtChecks();
+        var counted = Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate");
+        (counted.Steps![0].NamesRef, counted.Steps[0].Counted, counted.CountOnly) = (null, Counting.Count, true);
+        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [counted]), T0));
+        var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
+        Ok(s.Apply(run, new Capture(r.AttemptId, null, Unchanged: true), T0));
+        Assert.Equal(ResultLabel.ChecksPassed, ResultDecision.Of(run).Label);
+        Ok(s.Apply(run, new OfferLanding("l1", "candidate", "main", "tip1"), T0));
+
+        // Of another commit than the result: it isn't the result itself, whatever it says.
+        var other = new EngineeringLanding { Id = "l1", Tip = "tip1", Branch = "main", Result = "candidate", Commit = "something-else", Tree = "tree-else", Outcome = LandingOutcome.AsItIs, Label = ResultLabel.Verified, Checks = CheckFact.Passed, Reviews = ReviewFact.Clean, Reviewed = true, At = T0 };
+        Assert.Equal(EngineeringScheduler.UnsupportedLanding, s.Apply(run, new RecordLanding(other, []), T0).Code);
+        Assert.Equal(EngineeringLanding.Pending, run.Landings[^1].State);
+
+        // Of the result, and saying more of it than the run shows (verified): kept, and called what the run shows.
+        var itself = new EngineeringLanding { Id = "l1", Tip = "tip1", Branch = "main", Result = "candidate", ResultTree = "tree-candidate", Commit = "candidate", Tree = "tree-candidate", Outcome = LandingOutcome.AsItIs, Label = ResultLabel.Verified, Checks = CheckFact.Passed, Reviews = ReviewFact.Clean, Reviewed = true, At = T0 };
+        Ok(s.Apply(run, new RecordLanding(itself, []), T0));
+        var kept = run.Landings[^1];
+        Assert.Equal((EngineeringLanding.Done, ResultLabel.ChecksPassed, CheckFact.Passed, ReviewFact.Clean, true), (kept.State, kept.Label, kept.Checks, kept.Reviews, kept.Reviewed));
+    }
+
+    // ---------------------------------------------------------------- examples given, or changed, after a result was offered
+
+    private static AcceptanceSet Examples(int version, string examples) => new(version, AcceptanceKind.Feature, "base", new EvaluatorCommand("dotnet", ["msbuild", "{evaluator}/acceptance.proj"]),
+        [new AcceptanceExample("adjacent", "9-10 and 10-11 don't overlap")], [], new string('e', 64), examples.PadRight(64, '0'), T0);
+
+    private static BehaviourEvidence Applied(AcceptanceSet set, string outcome) =>
+        new(set.Version, set.Identity, "candidate", "tree-candidate", BehaviourRole.Candidate, outcome, outcome == BehaviourOutcome.Passed ? 0 : 1, outcome == BehaviourOutcome.Passed ? null : "adjacent", outcome == BehaviourOutcome.Passed ? null : "adjacent", "log", T0);
+
+    [Fact]
+    public void Examples_given_after_a_result_was_offered_take_back_what_it_was_called_and_one_it_fails_takes_back_the_offer_until_a_version_holds_on_it()
+    {
+        // Over, verified, checked against a branch that hasn't moved: the result itself is offered, called verified.
+        var (s, run) = AtLanding();
+        Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l1", Tip = "tip1", Branch = "main", Result = "candidate", ResultTree = "tree-candidate", Commit = "candidate", Tree = "tree-candidate", Outcome = LandingOutcome.AsItIs, At = T0 }, []), T0));
+        var take = EngineeringBoard.Take("candidate");
+        string?[] Called() => [run.Landings[^1].Label, EngineeringBoard.Page(run)["take"]?["landing"]?["label"]?.GetValue<string>(), EngineeringRecord.Build(run, _ => null, T0)["landings"]![0]!["label"]?.GetValue<string>()];
+        string[] Shown() => [EngineeringBoard.Page(run).ToJsonString(), LlamaTree.Panels.EngineeringTools.View(run, "lead").ToJsonString(), EngineeringRecord.Build(run, _ => null, T0).ToJsonString(), EngineeringRecord.Text(EngineeringRecord.Build(run, _ => null, T0)), EngineeringBoard.Panel(run).ToJsonString()];
+        Assert.All(Called(), l => Assert.Equal(ResultLabel.Verified, l));
+        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
+
+        // The person gives examples for the run. Nothing shows yet that they hold on the result: it isn't called
+        // verified any more, in the run or in what was kept of the check against the branch. Nothing fails either, so it can still be taken.
+        var first = Examples(1, "x1");
+        Ok(s.Apply(run, new KeepAcceptance(first), T0));
+        Assert.Equal((ResultLabel.ChecksPassed, OriginState.NotShown), (ResultDecision.Of(run).Label, ResultDecision.Of(run).Behaviour));
+        Assert.All(Called(), l => Assert.Equal(ResultLabel.ChecksPassed, l));
+        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
+
+        // Applied, the result fails one: a known failure. Nothing is offered, with the reason, in every place.
+        Ok(s.Apply(run, new RecordBehaviour([Applied(first, BehaviourOutcome.FailedExpectation)]), T0));
+        Assert.Equal(OriginState.Contradicted, ResultDecision.Of(run).Behaviour);
+        var offer = EngineeringBoard.Offer(run)!;
+        Assert.Null(offer.Command);
+        Assert.Contains("Version 1 of the examples you gave for this run doesn't hold on the result: The example \"adjacent\" doesn't hold on this tree.", offer.Withheld);
+        Assert.All(Shown(), t => Assert.DoesNotContain("git merge --ff-only", t));
+        Assert.All(Shown(), t => Assert.Contains("Version 1 of the examples you gave for this run doesn", t));
+        Assert.All(Called(), l => Assert.NotEqual(ResultLabel.Verified, l));
+        Assert.False(run.Landings[^1].Takeable && EngineeringBoard.Offer(run)!.Current);
+
+        // A new version that holds on it (the control): offered again by the same command, and verified again, since everything else still stands.
+        var second = Examples(2, "x2");
+        Ok(s.Apply(run, new KeepAcceptance(second), T0));
+        Assert.Equal(OriginState.NotShown, ResultDecision.Of(run).Behaviour);   // the failure was under version 1: it says nothing of version 2
+        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
+        Ok(s.Apply(run, new RecordBehaviour([Applied(second, BehaviourOutcome.Passed)]), T0));
+        Assert.Equal((ResultLabel.Verified, OriginState.Shown), (ResultDecision.Of(run).Label, ResultDecision.Of(run).Behaviour));
+        Assert.All(Called(), l => Assert.Equal(ResultLabel.Verified, l));
+        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
+        Assert.All(Shown(), t => Assert.Contains(take, t));
+    }
+}

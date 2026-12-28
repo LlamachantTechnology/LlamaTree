@@ -969,6 +969,12 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         foreach (var e in c.Evidence)
             if (e.CandidateCommit != candidate || e.PlanRevision != run.PlanRevision || run.Checks.FirstOrDefault(p => p.Id == e.ProfileId) is not { } profile || profile.Version != e.ProfileVersion)
                 return No("stale_evidence", "Those results are for another candidate, plan or version of the checks, so they say nothing about this one.");
+        // And made for this: by this run, for a go at the candidate's own checks (not to look into a failure, not on a
+        // copy with a file broken, not for the branch), for this very go or none yet, and on the candidate's own files
+        // where the run knows them. Anything else is another go's result under this one's name, and isn't kept.
+        var tree = candidate == null ? null : run.Attempts.LastOrDefault(o => o.OutputCommit == candidate && o.OutputTree is { Length: > 0 })?.OutputTree;
+        if (c.Evidence.FirstOrDefault(e => Foreign(run, e, CheckPurpose.Candidate, a.AttemptId, tree) != null) is { } foreign)
+            return No(ForeignEvidence, $"A result among those ({(foreign.EvidenceId.Length > 0 ? foreign.EvidenceId : "without an id")}) wasn't made for this go at this run's checks: {Foreign(run, foreign, CheckPurpose.Candidate, a.AttemptId, tree)} Nothing was recorded.");
         foreach (var e in c.Evidence)
         {
             e.AttemptId = a.AttemptId;
@@ -1423,7 +1429,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// <summary>
     /// Kept only for the go that is still the current one, in its place, and only while the run's result, plan and
     /// checks are what that go was begun for: anything else is late or stale, and is dropped with its evidence. Its
-    /// evidence is about the landing commit, and is noted as such: it settles nothing about the candidate.
+    /// evidence is about the landing commit, and is noted as such: it settles nothing about the candidate. What it
+    /// brings must be its own, and must show what it says (<see cref="Foreign"/>, <see cref="UnsupportedLanding"/>).
     /// </summary>
     private static EngineeringResult Landed(EngineeringRun run, RecordLanding c)
     {
@@ -1441,7 +1448,30 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException) || run.CandidateTask()?.OutputCommit is not { } candidate) return No("no_result", "This run has no result to take.");
         if (candidate != begun.Result || c.Landing.Result != begun.Result || begun.PlanRevision != run.PlanRevision || !Profiles(run).SequenceEqual(begun.Profiles))
             return No(StaleLanding, "The run's result, its plan or its checks changed while that was being prepared, so what was prepared isn't kept.");
-        foreach (var e in c.Evidence) e.AttemptId = "landing:" + c.Landing.Id;
+        // What it says must be what it brings. Its results are this run's, made for what would land, of the very commit
+        // and files it offers; and one that says the combination passed brings a pass of each of the run's sets of checks
+        // on them. Without that nothing was shown to pass, whatever it is called, and it isn't kept as it is.
+        var go = "landing:" + c.Landing.Id;
+        if (c.Evidence.FirstOrDefault(e => Foreign(run, e, CheckPurpose.Landing, go, c.Landing.Tree) != null) is { } foreign)
+            return No(ForeignEvidence, $"A result that came with that check against the branch ({(foreign.EvidenceId.Length > 0 ? foreign.EvidenceId : "without an id")}) wasn't made for it: {Foreign(run, foreign, CheckPurpose.Landing, go, c.Landing.Tree)} Nothing was kept.");
+        if (c.Evidence.Any(e => e.PlanRevision != run.PlanRevision || (c.Landing.Commit != null && e.CandidateCommit != c.Landing.Commit)))
+            return No(ForeignEvidence, "A result that came with that check against the branch is of another commit or plan than it offers, so nothing was kept.");
+        if (c.Landing.Outcome == LandingOutcome.Passed)
+        {
+            var unshown = c.Landing.Commit == null || c.Landing.Tree == null || c.Landing.Commit == c.Landing.Result ? "it offers no combined commit with its files"
+                : run.Checks.Count == 0 ? "the run has no checks that could have passed on it"
+                : run.Checks.FirstOrDefault(p => !c.Evidence.Any(e => e.ProfileId == p.Id && e.ProfileVersion == p.Version && e.Outcome == CheckOutcome.Passed && e.Steps != null && e.TreeId == c.Landing.Tree)) is { } unrun
+                    ? $"it brings no pass of \"{unrun.Name}\" on the commit it offers" : null;
+            if (unshown != null) return No(UnsupportedLanding, $"That check against the branch says the combination passed, and {unshown}: nothing shows that it did, so it isn't kept as passed. Check the result against your branch again.");
+        }
+        else if (c.Landing.Outcome == LandingOutcome.AsItIs)
+        {
+            // The result itself, unchanged: what it is called is what the run shows of it, here, and not what was said of it on the way.
+            if (c.Landing.Commit != candidate) return No(UnsupportedLanding, "That check against the branch says the result itself would land, and offers another commit: it isn't kept. Check the result against your branch again.");
+            var decision = ResultDecision.Of(run);
+            (c.Landing.Reviews, c.Landing.Checks, c.Landing.Label, c.Landing.Reviewed) = (decision.Reviews, decision.Checks, decision.Label, decision.Reviews is ReviewFact.Clean or ReviewFact.Waived);
+        }
+        foreach (var e in c.Evidence) e.AttemptId = go;
         run.Evidence.AddRange(c.Evidence);
         if (c.Goes != null) run.CheckGoes.AddRange(c.Goes);
         // The kept examples as they were applied to what would land: kept with the run's other applications.
@@ -1455,6 +1485,23 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         EngineeringBehaviour.Stamp(run);
         return new EngineeringResult();
     }
+
+    public const string ForeignEvidence = "foreign_evidence", UnsupportedLanding = "unsupported_landing";
+
+    /// <summary>
+    /// Why <paramref name="e"/> is something else than a result made by this run for <paramref name="purpose"/>
+    /// (the candidate's own checks, or what would land), for the go named: another run's, one made for another
+    /// purpose (a diagnosis, a copy with a file broken, the starting commit, the branch as it was), one already
+    /// another go's, or one of other files than <paramref name="tree"/> (null: the run doesn't know them). What a
+    /// result doesn't say (kept before it was noted) isn't held against it. Null when it is this run's own; else why not, in words.
+    /// </summary>
+    private static string? Foreign(EngineeringRun run, EngineeringEvidence e, string purpose, string go, string? tree) =>
+        e.RunId != null && e.RunId != run.RunId ? "it was made for another run."
+        : e.Purpose is not (null or CheckPurpose.Unknown) && e.Purpose != purpose ? $"it was made for something else ({e.Purpose}), and is never a result of {(purpose == CheckPurpose.Landing ? "what would land" : "the candidate's checks")}."
+        : e.AttemptId != null && e.AttemptId != go ? "it is already kept as another go's."
+        : tree != null && e.TreeId.Length > 0 && e.TreeId != tree ? "it is of other files than this commit's."
+        : tree != null && e.TreeId.Length == 0 && e.Outcome == CheckOutcome.Passed ? "it says it passed and doesn't say on which files."
+        : null;
 
     public const string StaleDiagnosis = "stale_diagnosis";
 

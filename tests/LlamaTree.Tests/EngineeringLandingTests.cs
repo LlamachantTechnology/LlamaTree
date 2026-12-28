@@ -71,7 +71,7 @@ public class EngineeringLandingTests
         Ok(s.Apply(run, new RecordChecks(go.AttemptId, [new EngineeringEvidence
         {
             EvidenceId = "e1", ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree-candidate", PlanRevision = run.PlanRevision, Outcome = CheckOutcome.Passed, BaselineId = "pre1", At = T0,
-            Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names-e1", Outcome = StepOutcome.Passed }],
+            Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names-e1", Outcome = StepOutcome.Passed, Origin = SeenStrictly.Origin() }],
         }]), T0));
         Review(s, run);
         Assert.Equal(ResultLabel.Verified, ResultDecision.Of(run).Label);
@@ -85,9 +85,10 @@ public class EngineeringLandingTests
         Note = "The result combined with your branch passes the run's checks.", At = T0, Reviewed = false, Reviews = ReviewFact.Pending, Checks = CheckFact.Passed,
     };
 
-    private static EngineeringEvidence Checked(string id) => new()
+    internal static EngineeringEvidence Checked(string id) => new()
     {
         EvidenceId = "e-" + id, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = "landed-" + id, TreeId = "tree-landed-" + id, PlanRevision = 1, Outcome = CheckOutcome.Passed, At = T0,
+        Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Report, NamesRef = "names-" + id, Outcome = StepOutcome.Passed, Origin = SeenStrictly.Origin() }],
     };
 
     /// <summary>Everything a run is shown as: the window's page, the lead's panel, what the lead's own tool answers, and the record as data and as text.</summary>
@@ -145,13 +146,14 @@ public class EngineeringLandingTests
         var before = await verifier.BaselineAsync(run, profile, [], null, default);
         Ok(s.Apply(run, new RecordPreflight(new EngineeringPreflight { Id = "pre1", PlanRevision = 1, At = T0, Checks = [before] }), T0));
         HandIn(s, run, run.Tasks.Single(t => t.Key == "a"), candidate);
-        Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, candidate), T0));
+        Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, candidate, OutputTree: f.Repo.Git("rev-parse", candidate + "^{tree}").Trim()), T0));
         var e = await verifier.CandidateAsync(run, profile, candidate, before, null, [], default);
         e.BaselineId = "pre1";
         Assert.True(e.Outcome == CheckOutcome.Passed, e.Note);
         Ok(s.Apply(run, new RecordChecks(Now(run, Kind(run, TaskKind.Verification)).AttemptId, [e]), T0));
         Review(s, run);
-        Assert.Equal(ResultLabel.Verified, ResultDecision.Of(run).Label);
+        // Checked and reviewed clean, and not verified: its checks are a script, and nothing watched which code its tests loaded.
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.Clean, OriginGrade.Noticed), (ResultDecision.Of(run).Label, ResultDecision.Of(run).Reviews, ResultDecision.Of(run).Origin));
         f.Store.Save(run);
         return candidate;
     }
