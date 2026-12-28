@@ -298,7 +298,8 @@ internal sealed partial class AppHost
         {
             // Decided on something that is no longer what the run holds: the window is sent the run as it is now, so
             // what it shows, and what a new decision would be made on, is that.
-            if (StaleDecision(result)) Post(EngineeringMessage());
+            // So too when the run it was asked of had finished meanwhile: the window is sent the run as it ended.
+            if (StaleDecision(result) || result.Code == EngineeringScheduler.RunOver) Post(EngineeringMessage());
             throw new ArgumentException(result.Message);
         }
         return null;
@@ -350,9 +351,10 @@ internal sealed partial class AppHost
             "fix" => words.Length <= EngineeringBoard.MaxReason ? new RequestFix(words.Length > 0 ? words : null, seen)
                 : throw new ArgumentException($"What you add for whoever mends it can be up to {EngineeringBoard.MaxReason} characters."),
             "release" => new Release(Str(msg, "task"), seen),
-            "pause" => new Pause(),
-            "resume" => new Resume(),
-            "stop" => new Cancel(),
+            // For the run that was on show when it was asked: taken only by that run, and only while it is under way.
+            "pause" => new Pause(OptStr(msg, "run")),
+            "resume" => new Resume(OptStr(msg, "run")),
+            "stop" => new Cancel(OptStr(msg, "run")),
             _ => throw new ArgumentException("LlamaTree doesn't know that decision."),
         };
     }

@@ -109,9 +109,13 @@ internal sealed record OfferLanding(string LandingId, string Result, string? Bra
 internal sealed record RecordLanding(EngineeringLanding Landing, IReadOnlyList<EngineeringEvidence> Evidence) : EngineeringCommand;
 /// <summary>LlamaTree has started again: what was under way when it closed is held until someone has looked.</summary>
 internal sealed record Restarted : EngineeringCommand;
-internal sealed record Pause : EngineeringCommand;
-internal sealed record Resume : EngineeringCommand;
-internal sealed record Cancel : EngineeringCommand;
+/// <summary>The person pauses the run, has it carry on, or stops it. Only for a run still under way: one that is over stays as it ended.</summary>
+/// <param name="RunId">The run the person was looking at when they asked, as the window sends it: taken only by that run. Null from a caller that doesn't say.</param>
+internal sealed record Pause(string? RunId = null) : EngineeringCommand;
+/// <inheritdoc cref="Pause"/>
+internal sealed record Resume(string? RunId = null) : EngineeringCommand;
+/// <inheritdoc cref="Pause"/>
+internal sealed record Cancel(string? RunId = null) : EngineeringCommand;
 /// <summary>Time has passed: anything overdue is to be looked into.</summary>
 internal sealed record Tick : EngineeringCommand;
 
@@ -153,6 +157,12 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// that kind of step comes to, or the step was done before.
     /// </summary>
     public const string ConfirmRequired = "confirm_required", WrongOperation = "wrong_operation", OperationOver = "operation_over";
+
+    /// <summary>
+    /// Why stopping, pausing or carrying on is refused: the run is over (verified, accepted as it is, or stopped), and
+    /// stays as it ended; or the request was made for another run than this one.
+    /// </summary>
+    public const string RunOver = "run_over", WrongRun = "wrong_run";
 
     private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
     private readonly Func<string> newSecret = newSecret ?? (() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)).ToLowerInvariant());
@@ -254,9 +264,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Hold c => Held(run, c, now),
             Unhold c => Unheld(run, c, now),
             SessionGone c => Gone(run, c),
-            Pause => Phase(run, RunPhase.Active, RunPhase.Paused),
-            Resume => Phase(run, RunPhase.Paused, RunPhase.Active),
-            Cancel => Cancelled(run),
+            Pause c => NotUnderWay(run, c.RunId, "paused") ?? Phase(run, RunPhase.Active, RunPhase.Paused),
+            Resume c => NotUnderWay(run, c.RunId, "carried on") ?? Phase(run, RunPhase.Paused, RunPhase.Active),
+            Cancel c => NotUnderWay(run, c.RunId, "stopped", stopping: true) ?? Cancelled(run),
             Restarted => Reopened(run, now),
             OfferLanding c => Offered(run, c, now),
             RecordLanding c => Landed(run, c),
@@ -985,6 +995,22 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     }
 
     // ---------------------------------------------------------------- the run as a whole
+
+    /// <summary>
+    /// Why the person's stopping, pausing or carrying on isn't taken: it was asked of another run, or this run is over
+    /// (its last check or review came in, or it was stopped, perhaps while the window still showed it under way).
+    /// A run that is over stays exactly as it ended: stopping it would hide its result, and pausing it would make it
+    /// one that is under way again. Null when the run is under way. Decided here, in the run's turn, where nothing
+    /// can end the run in between.
+    /// </summary>
+    private static EngineeringResult? NotUnderWay(EngineeringRun run, string? asked, string what, bool stopping = false)
+    {
+        if (asked != null && asked != run.RunId) return No(WrongRun, $"That was asked of the run {asked}, and this is {run.RunId}: nothing was changed.");
+        var status = Status(run);
+        if (!RunStatus.Over(status) || (stopping && status == RunStatus.Cancelled)) return null;   // stopping a stopped run is said by its own rule
+        return No(RunOver, status == RunStatus.Cancelled ? $"This run is over: it was stopped, so it can't be {what}. Nothing was changed."
+            : $"This run is over: it finished while that was being asked, and its result stands as it is, so it wasn't {what}. Nothing was changed.");
+    }
 
     private static EngineeringResult Phase(EngineeringRun run, string from, string to)
     {

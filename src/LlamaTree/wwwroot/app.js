@@ -6197,7 +6197,10 @@ function showRunDialog(s) {
   let output = null;          // { title, text, next, artifact, what, state, note }: what a check printed, when shown
   let stale = false;
 
-  const decide = (payload) => request('engineering.decide', { run: state.runs.get(s.id)?.runId, ...payload }).catch((e) => toast(e.message, true));
+  // Each decision is sent for the run that was on show when its button was drawn, by that run's id: never for whichever
+  // run the session has by the time the button is pressed or a question about it is confirmed. A run that finished
+  // meanwhile refuses it, and says so.
+  const decide = (runId, payload) => request('engineering.decide', { run: runId, ...payload }).catch((e) => toast(e.message, true));
   const box = (key, placeholder, max) => {
     const t = h('textarea', { class: 'first-prompt run-box', spellcheck: 'false', maxlength: String(max), placeholder });
     t.value = drafts.get(key) ?? '';
@@ -6226,6 +6229,7 @@ function showRunDialog(s) {
     stale = false;
     const run = state.runs.get(s.id);
     if (!run) { fill(body, h('div', { class: 'help' }, 'This run was stopped.')); fill(foot, h('button', { class: 'btn primary', onclick: closeModal }, 'Close')); return; }
+    const act = (payload) => decide(run.runId, payload);   // for the run drawn here
     if (output) {
       fill(body, h('div', { class: 'run-section' }, output.title),
         output.what && h('div', { class: 'help' }, output.what[0].toUpperCase() + output.what.slice(1) + '.'),
@@ -6248,15 +6252,15 @@ function showRunDialog(s) {
         (t.again || t.canAccept || owner) && h('div', { class: 'inline run-actions' },
           owner && h('button', { class: 'btn', title: `Open ${owner.name}`, onclick: () => { closeModal(); expand(owner.id); } }, 'Open its session'),
           // Each decision goes with what the task was shown as (seen): the run takes it only while the task is still exactly that.
-          t.again && h('button', { class: 'btn', onclick: () => decide({ action: t.again, task: t.id, seen: t.seen }) }, t.kind === 'verification' ? 'Run the checks again' : t.kind === 'integration' ? 'Combine again' : 'Give it out again'),
-          t.canAccept && run.canFix && h('button', { class: 'btn', title: 'Someone who writes is given what failed or was found, starting from the result as it is; the checks and the reviews are then done again', onclick: () => decide({ action: 'fix', task: t.id, seen: t.seen }) }, 'Have it mended'),
+          t.again && h('button', { class: 'btn', onclick: () => act({ action: t.again, task: t.id, seen: t.seen }) }, t.kind === 'verification' ? 'Run the checks again' : t.kind === 'integration' ? 'Combine again' : 'Give it out again'),
+          t.canAccept && run.canFix && h('button', { class: 'btn', title: 'Someone who writes is given what failed or was found, starting from the result as it is; the checks and the reviews are then done again', onclick: () => act({ action: 'fix', task: t.id, seen: t.seen }) }, 'Have it mended'),
           t.canAccept && accepting !== shownAs(t) && h('button', { class: 'btn', onclick: () => { accepting = shownAs(t); render(); } }, 'Accept as it is…')),
         t.canAccept && accepting === shownAs(t) && h('div', { class: 'run-accept' },
           h('div', { class: 'help' }, `You are accepting ${shownWhat(t)}, as shown here. If it is mended or done again meanwhile, this is not taken for what comes after: you decide on that anew.`),
           box(key, 'Why it’s accepted with this not passing. The reason is kept with the run, with what it was given for.', state.runLimits?.reason ?? 2000),
           h('div', { class: 'inline' },
             h('button', { class: 'btn', onclick: () => { accepting = null; render(); } }, 'Cancel'),
-            h('button', { class: 'btn primary', onclick: async () => { await decide({ action: 'accept', task: t.id, seen: t.seen, text: drafts.get(key) ?? '' }); } }, 'Accept as it is'))));
+            h('button', { class: 'btn primary', onclick: async () => { await act({ action: 'accept', task: t.id, seen: t.seen, text: drafts.get(key) ?? '' }); } }, 'Accept as it is'))));
     };
     fill(body,
       // Green only for a result that was verified (run.decision): a run is also over, with state "verified", when nobody was asked to review.
@@ -6272,7 +6276,7 @@ function showRunDialog(s) {
           h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, 'Question'), h('span', { class: 'run-title' }, q.task ?? ''), liveTime(q.askedAt)),
           h('div', { class: 'run-summary' }, q.text),
           box('answer:' + q.id, 'Your answer. The worker carries on with it.', state.runLimits?.answer ?? 4000),
-          h('div', { class: 'inline' }, h('button', { class: 'btn primary', onclick: () => decide({ action: 'answer', question: q.id, text: drafts.get('answer:' + q.id) ?? '' }) }, 'Answer')))),
+          h('div', { class: 'inline' }, h('button', { class: 'btn primary', onclick: () => act({ action: 'answer', question: q.id, text: drafts.get('answer:' + q.id) ?? '' }) }, 'Answer')))),
       ],
       h('div', { class: 'run-section' }, run.tasks.length ? 'Tasks' : 'No plan yet'),
       run.tasks.length ? run.tasks.map(taskRow) : h('div', { class: 'help' }, `“${s.name}” has been asked for the plan. Its tasks appear here once it gives one.`),
@@ -6345,8 +6349,8 @@ function showRunDialog(s) {
       (run.constraints ?? []).length > 0 && h('div', { class: 'help' }, 'Constraints: ', run.constraints.map((c) => h('div', {}, c))),
       run.summary && h('div', { class: 'help', title: 'For comparing one run with another, or with one agent doing the same task alone from the same commit with the same checks. What the agents used (tokens, cost) isn’t known to LlamaTree.' }, runNumbers(run)));
     fill(foot,
-      !run.over && !run.quarantined && h('button', { class: 'btn danger', onclick: () => confirmDialog('Stop this run?', 'Its workers’ sessions are stopped and nothing more is started. What they committed so far is kept in the repository; their worktrees stay for you to look at or remove.', 'Stop run', true, () => decide({ action: 'stop' })) }, 'Stop run'),
-      !run.over && !run.quarantined && h('button', { class: 'btn', onclick: () => decide({ action: run.paused ? 'resume' : 'pause' }) }, run.paused ? 'Carry on' : 'Pause'),
+      !run.over && !run.quarantined && h('button', { class: 'btn danger', onclick: () => confirmDialog('Stop this run?', 'Its workers’ sessions are stopped and nothing more is started. What they committed so far is kept in the repository; their worktrees stay for you to look at or remove.', 'Stop run', true, () => act({ action: 'stop' })) }, 'Stop run'),
+      !run.over && !run.quarantined && h('button', { class: 'btn', onclick: () => act({ action: run.paused ? 'resume' : 'pause' }) }, run.paused ? 'Carry on' : 'Pause'),
       h('button', { class: 'btn primary', onclick: closeModal }, 'Close'));
   }
 
