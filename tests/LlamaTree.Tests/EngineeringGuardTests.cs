@@ -453,6 +453,120 @@ public class EngineeringGuardTests
         Assert.Equal((false, true), (b.Attempt(b.Kind(TaskKind.Review)).Launch!.Seen, b.Attempt(b.Kind(TaskKind.Review)).Launch!.Missing));
     }
 
+    /// <summary>
+    /// The session was started again without its guard, and hands in. That its guard is lost and that its review is
+    /// in are one saved change: when the disk refuses it, neither is kept, the call is refused saying so, and the
+    /// review is never in under the guard of the process before. Sent again, both are kept together.
+    /// </summary>
+    [Fact]
+    public async Task A_guard_seen_lost_at_the_hand_in_is_saved_with_the_hand_in_so_a_save_that_fails_leaves_no_review_in_under_the_guard_of_the_process_before()
+    {
+        await using var b = await StartAsync("codex", "claude");
+        b.Dispatch.LookAgainAfter = TimeSpan.FromMilliseconds(1);
+        await ToReviewAsync(b);
+        var a = b.Attempt(b.Kind(TaskKind.Review));
+        Assert.True(a.Launch!.Seen);
+        b.Sessions.Restart(a.SessionId!, "claude");
+        // The disk is full for the first save that would keep the guard as lost, and for no other.
+        var refused = 0;
+        b.Refuse = run => run.Attempt(a.AttemptId) is { Launch.Missing: true } && Interlocked.Increment(ref refused) == 1;
+        var hand = new { requestId = "review-1", taskId = a.TaskId, attemptId = a.AttemptId, handoffId = a.HandoffId, summary = "Read all of it.", verdict = EngineeringScheduler.Clean };
+        var first = await b.CallAsync(a.SessionId!, "engineering_submit", hand);
+        Assert.Equal(1, refused);
+        var kept = b.Run.Attempt(a.AttemptId)!;
+        Assert.False(kept is { Verdict: EngineeringScheduler.Clean, Launch.Seen: true }, "The review is in as clean under the guard of the process before the one that handed it in.");
+        // Nothing of it was kept, and the worker is told so.
+        Assert.True(first.Refused, first.Text);
+        Assert.StartsWith("not_saved:", first.Text);
+        Assert.Equal((AttemptStatus.Running, null), (kept.Status, kept.Verdict));
+        Assert.True(kept.Launch!.Seen);   // and nothing of the guard either: the run is as it was
+
+        // A hand-in the run refuses (a review with no verdict) still leaves kept what was seen of its session, in that
+        // one save: so starting it with the guard again before the hand-in that is taken gives nothing back.
+        var none = await b.CallAsync(a.SessionId!, "engineering_submit", new { requestId = "review-0", taskId = a.TaskId, attemptId = a.AttemptId, handoffId = a.HandoffId, summary = "Read all of it." });
+        Assert.StartsWith("verdict_required:", none.Text);
+        kept = b.Run.Attempt(a.AttemptId)!;
+        Assert.Equal((AttemptStatus.Running, null, true, true), (kept.Status, kept.Verdict, kept.Launch!.Missing, kept.Launch.LostAtHandIn));
+        b.Sessions.Restart(a.SessionId!, "claude --disallowedTools Edit,Write,NotebookEdit");
+
+        // The first call again, with the disk as it should be: the review is in, and without its guard.
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var done = await b.AgreeAsync("a review handed in again after the save of its lost guard failed", RunStatus.Verified);
+        a = b.Attempt(b.Kind(TaskKind.Review));
+        Assert.Equal((false, true, null, "claude"), (a.Launch!.Seen, a.Launch.Missing, a.Guard, a.Launch.Ran));
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (done.Decision.Label, done.Decision.Reviews));
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (SeenStrictly.IfStrict(done.Run).Label, SeenStrictly.IfStrict(done.Run).Reviews));
+    }
+
+    // ---------------------------------------------------------------- a session that ran without its guard at any time before handing in (closing review)
+
+    /// <summary>
+    /// The person starts the reviewer's session again without its guard, and then again with it, before it hands in.
+    /// The process that hands in has the guard; the one between had not, and had the chance to write. LlamaTree
+    /// starts every process of a session itself, so it sees each start as it happens: the guard is lost at the start
+    /// without it, for good. Also when that can't be saved at the time: the hand-in then carries it, in its own save.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]   // the disk is full when the start without the guard is noted
+    public async Task A_reviewers_session_started_without_its_guard_and_then_with_it_again_before_handing_in_has_lost_the_guard_for_good(bool unsaved)
+    {
+        await using var b = await StartAsync("codex", "claude");
+        b.Dispatch.LookAgainAfter = TimeSpan.FromMilliseconds(1);
+        await ToReviewAsync(b);
+        var a = b.Attempt(b.Kind(TaskKind.Review));
+        const string Guarded = "claude --disallowedTools Edit,Write,NotebookEdit";
+        Assert.Equal((true, Guarded), (a.Launch!.Seen, a.Launch.Ran));
+        var full = unsaved;
+        b.Refuse = run => Volatile.Read(ref full) && run.Attempt(a.AttemptId) is { Launch.Missing: true };
+
+        // Started again as plain claude: seen as it starts.
+        b.Sessions.Restart(a.SessionId!, "claude");
+        var noted = b.Runs.StartedAsync(a.SessionId!, b.Sessions.StartOf(a.SessionId!)!);
+        if (!unsaved)
+        {
+            await noted;
+            var lost = b.Run.Attempt(a.AttemptId)!;
+            Assert.Equal((false, true, null, "claude", true), (lost.Launch!.Seen, lost.Launch.Missing, lost.Guard, lost.Launch.Ran, lost.Launch.LostAtRestart));
+            Assert.Contains("Before its review was handed in, its session was started as `claude`", lost.Launch.MissingWhy);
+        }
+        // And again with the guard, as it was first started: the process that hands in is held to reading.
+        b.Sessions.Restart(a.SessionId!, Guarded);
+        await b.Runs.StartedAsync(a.SessionId!, b.Sessions.StartOf(a.SessionId!)!);
+        Assert.Equal(Guarded, b.Sessions.StartOf(a.SessionId!)!.Command);
+
+        if (unsaved)
+        {
+            // The start without the guard is still not kept. The hand-in carries it, so it is refused with it while the disk is full.
+            var first = await b.CallAsync(a.SessionId!, "engineering_submit", new { requestId = "review-1", taskId = a.TaskId, attemptId = a.AttemptId, handoffId = a.HandoffId, summary = "Read all of it.", verdict = EngineeringScheduler.Clean });
+            var kept = b.Run.Attempt(a.AttemptId)!;
+            Assert.False(kept is { Verdict: EngineeringScheduler.Clean, Launch.Seen: true }, "The review is in as clean under a guard its session was seen to be without before it handed in.");
+            Assert.True(first.Refused, first.Text);
+            Assert.StartsWith("not_saved:", first.Text);
+            Assert.Equal((AttemptStatus.Running, null), (kept.Status, kept.Verdict));
+            Volatile.Write(ref full, false);
+        }
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await noted;
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var done = await b.AgreeAsync("a review handed in by a session that ran without its guard in between", RunStatus.Verified);
+        a = b.Attempt(b.Kind(TaskKind.Review));
+        Assert.True(a.FolderUnchanged);
+        Assert.Equal((false, true, null, null, "claude", true), (a.Launch!.Seen, a.Launch.Missing, a.Guard, a.Launch.Given, a.Launch.Ran, a.Launch.LostAtRestart));
+        Assert.Contains("Before its review was handed in, its session was started as `claude`", a.Launch.MissingWhy);
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (done.Decision.Label, done.Decision.Reviews));
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (SeenStrictly.IfStrict(done.Run).Label, SeenStrictly.IfStrict(done.Run).Reviews));
+        Assert.All(done.All, t => Assert.Contains("The guard its role requires is missing", t));
+        Assert.All(done.All, t => Assert.Contains("Before its review was handed in, its session was started as ", t));
+        Assert.All(done.All, t => Assert.DoesNotContain("\"status\":\"verified\"", t));
+
+        // And it stays so, whatever is told of its launch afterwards.
+        Assert.True((await b.Coordinator.SendAsync(new StartedWithout(a.AttemptId, Guarded))).Ok);
+        Assert.True((await b.Coordinator.SendAsync(new StartedWithout(a.AttemptId, Guarded, "start 3", HandIn: true))).Ok);
+        Assert.Equal((false, true), (b.Attempt(b.Kind(TaskKind.Review)).Launch!.Seen, b.Attempt(b.Kind(TaskKind.Review)).Launch!.Missing));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

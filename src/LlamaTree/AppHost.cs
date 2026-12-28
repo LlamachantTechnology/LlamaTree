@@ -873,6 +873,9 @@ internal sealed partial class AppHost
         {
             if (before != (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation) && sessions.ContainsKey(s.Id)) SaveSessions();
         }
+        // Every process of a session is started here. A run whose reviewer this is counts on what it is started with,
+        // each time: told now, so a start without its guard is known of even if the next one has it again.
+        if (s.Info.Run != null && engineering is { } runs) _ = runs.StartedAsync(s.Id, WorkerSessions.Of(s));
     }
 
     private async Task<bool> PanelsReady(TerminalSession s)

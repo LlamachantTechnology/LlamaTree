@@ -58,9 +58,12 @@ internal sealed partial class AppHost
         /// </summary>
         public SessionStart? StartOf(string session)
         {
-            try { return Found(session) is { } s ? new SessionStart(s.StartedCommand ?? s.Info.Command, $"{s.Generation} {s.StartedUtc.Ticks}") : null; }
+            try { return Found(session) is { } s ? Of(s) : null; }
             catch (TimeoutException) { return null; }
         }
+
+        /// <summary>The process <paramref name="s"/> has now, as <see cref="StartOf"/> gives it and as a run is told of it when it starts (<see cref="AppHost.StartProcess"/>).</summary>
+        public static SessionStart Of(TerminalSession s) => new(s.StartedCommand ?? s.Info.Command, $"{s.Generation} {s.StartedUtc.Ticks}");
 
         public bool Running(string session) => control.Find(session) is { Running: true };
 

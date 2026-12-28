@@ -56,6 +56,13 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
     /// </summary>
     public Func<Task>? Sample { get; set; }
 
+    /// <summary>
+    /// Told that a process of one of the run's sessions was started, and with what, where something carries out the
+    /// run's work (<see cref="EngineeringDispatch.StartedAsync"/>): a reviewer's session started without its guard
+    /// loses it then, and not only if it is still without it when it hands in. Null where nothing does.
+    /// </summary>
+    public Func<string, SessionStart, Task>? Started { get; set; }
+
     /// <summary>The run as last committed. It's replaced, never changed: whoever holds it may read it freely.</summary>
     public EngineeringRun Run => Volatile.Read(ref current);
 

@@ -26,6 +26,15 @@ internal sealed record AnswerQuestion(string QuestionId, string Text) : Engineer
 /// </summary>
 internal sealed record SubmitResult(string RequestId, string WorkerId, string TaskId, string AttemptId, string HandoffId, string Summary, string? Verdict = null) : EngineeringCommand(RequestId);
 /// <summary>
+/// A worker's hand-in (<paramref name="Hand"/>) together with what LlamaTree read of its session's process as it
+/// handed in (<paramref name="Seen"/>), where the go's guard is counted: one change, saved once. So a guard seen to be
+/// lost then is never kept apart from the review it is lost for: when the save fails neither is kept, and the
+/// hand-in is refused. It is answered, and kept to be answered again, as the hand-in alone is: what was read is
+/// LlamaTree's own, and no part of what the worker asked. A hand-in that is refused by the worker it is from still
+/// leaves what was seen of its session kept.
+/// </summary>
+internal sealed record HandedIn(SubmitResult Hand, StartedWithout Seen) : EngineeringCommand;
+/// <summary>
 /// The app has recorded what an attempt came to, so what depends on it can start: its own combining, with the commit
 /// it made, or a review once it was handed in. Never the work of someone who writes: that is recorded only by its
 /// worker's confirmation of what was frozen (<see cref="ConfirmResult"/>), and a capture for it is refused.
@@ -108,8 +117,11 @@ internal sealed record Provisioned(string AttemptId, string Worktree, string Sta
 /// <paramref name="Stamp"/> says which start of the session that was (<see cref="SessionStart"/>).
 /// With <paramref name="HandIn"/>, it is what was read of the session as it handed its work in: a guard that was
 /// counted stays counted only if the process that hands in was started with it, and one lost then stays lost.
+/// With <paramref name="Restart"/>, it is a process of the session as LlamaTree started it, told when it is started
+/// and not read afterwards: one started without the guard loses it for the go, for good, whether or not the launch
+/// had been seen by then; one started with it changes nothing.
 /// </summary>
-internal sealed record StartedWithout(string AttemptId, string? Command, string? Stamp = null, bool HandIn = false) : EngineeringCommand;
+internal sealed record StartedWithout(string AttemptId, string? Command, string? Stamp = null, bool HandIn = false, bool Restart = false) : EngineeringCommand;
 /// <summary>An attempt's session can't be started until LlamaTree's window is open: its time stands still meanwhile, and its task says why.</summary>
 internal sealed record Hold(string AttemptId, string Note) : EngineeringCommand;
 /// <summary>What an attempt was held for is over: its time runs again.</summary>
@@ -329,6 +341,10 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// </summary>
     public EngineeringResult Apply(EngineeringRun run, EngineeringCommand command, DateTime now)
     {
+        // A hand-in that comes with what was read of its session then is the hand-in, for whom it is from and what is
+        // answered again; what was read is applied with it, below, in the same change.
+        var seen = (command as HandedIn)?.Seen;
+        if (command is HandedIn both) command = both.Hand;
         // A request sent again is known by who sent it, its id and what it asked, before anything of the run as it is
         // now is looked at: the run has moved on since the first time, and the answer is the one given then.
         var body = Body(command);
@@ -356,7 +372,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Acknowledge c => Started(run, c, now),
             AskQuestion c => Ask(run, c, now),
             AnswerQuestion c => Answer(run, c, now),
-            SubmitResult c => Submit(run, c, now),
+            SubmitResult c => Submit(run, c, now, seen),
             ConfirmResult c => Confirm(run, c, now),
             Prepared c => Bound(run, c),
             HandInAgain c => Unhanded(run, c, now),
@@ -831,7 +847,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         foreach (var q in run.Questions.Where(q => q.AttemptId == attemptId && q.Status == EngineeringQuestion.Open)) q.Status = EngineeringQuestion.Withdrawn;
     }
 
-    private EngineeringResult Submit(EngineeringRun run, SubmitResult c, DateTime now)
+    /// <param name="seen">What was read of the session's process as it handed in, where the go's guard is counted (<see cref="HandedIn"/>); null: nothing was.</param>
+    private EngineeringResult Submit(EngineeringRun run, SubmitResult c, DateTime now, StartedWithout? seen = null)
     {
         var (a, t, refused) = Own(run, c.WorkerId, c.AttemptId);
         if (refused != null) return refused;
@@ -839,6 +856,18 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // Only whoever was given the hand-off knows its id: a result without it isn't that worker's.
         if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(c.HandoffId ?? ""), System.Text.Encoding.UTF8.GetBytes(a!.HandoffId)))
             return No("wrong_handoff", "That isn't the hand-off id this attempt was given.");
+        // The go's own worker is handing in: what was read of its session's process then is kept in this same change,
+        // whatever becomes of the hand-in. A hand-in refused from here on (no verdict, in already) still leaves it
+        // kept: a session seen without its guard has been without it, whatever it sends next.
+        var noted = seen != null && seen.AttemptId == a.AttemptId && AttemptStatus.Active(a.Status) && Unguarded(run, seen) is { Ok: true, Replayed: false };
+        var result = Handed(run, c, now, a, t);
+        if (noted && !result.Ok) result.Changed = true;
+        return result;
+    }
+
+    /// <summary>The hand-in itself, once it is known to be from the go's own worker (<see cref="Submit"/>).</summary>
+    private EngineeringResult Handed(EngineeringRun run, SubmitResult c, DateTime now, EngineeringAttempt a, EngineeringTask t)
+    {
         if (a.Status == AttemptStatus.Accepted || (a.Status == AttemptStatus.Submitted && TaskKind.Reads(t.Kind))) return No("already_submitted", "This attempt's result is in already.");
         if (string.IsNullOrWhiteSpace(c.Summary)) return No("empty", "Say what you did or found (summary).");
         // Handed in already and not yet confirmed: the same hand-in, asked for again. Nothing is changed and nothing is
@@ -1278,6 +1307,19 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     {
         if (run.Attempt(c.AttemptId) is not { Launch: { Asked: { } asked } launch } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run, or nothing was asked of its session.");
         var carries = LaunchRecord.Carries(c.Command, asked, launch.Command);
+        if (c.Restart)
+        {
+            // A process of the session as it was started, whenever before the hand-in that was and whatever came of the
+            // launch so far. Started with the guard, it says nothing here: the guard is credited where the launch is
+            // looked at, and checked again at the hand-in. Started without it, the session has run without its guard
+            // and had the chance to write: the guard is lost for this go, and no later start gives it back.
+            if (carries || c.Command == null || launch.LostAtRestart) return new EngineeringResult { Replayed = true };
+            launch.Offers ??= launch.Given;
+            launch.MissingWhy = LaunchRecord.NotCarriedAtRestart(launch.Provider, asked, c.Command, LaunchRecord.WhyNotCarried(c.Command, asked, launch.Command)!);
+            (a.Guard, launch.Given, launch.Missing, launch.Confirmed, launch.Ran, launch.Started, launch.LostAtRestart) = (null, null, true, false, c.Command, c.Stamp, true);
+            t.TaskVersion++;
+            return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
+        }
         if (c.HandIn)
         {
             // The session as it hands its work in. The person can edit a session's command and start it again in the
@@ -1301,8 +1343,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             t.TaskVersion++;
             return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
         }
-        // What handed the review in was seen not to have the guard: what an earlier process of the session was started with doesn't give it back.
-        if (launch.LostAtHandIn) return new EngineeringResult { Replayed = true };
+        // What handed the review in, or a process of the session before it, was seen not to have the guard: what another process of the session was started with doesn't give it back.
+        if (launch.LostAtHandIn || launch.LostAtRestart) return new EngineeringResult { Replayed = true };
         // A launch kept before this was noted, and still not seen: it stays as it is, which is not counted (LaunchRecord.NeverSeen).
         if (launch.Confirmed == null && c.Command == null) return new EngineeringResult { Replayed = true };
         if (launch.Confirmed == true && carries) return new EngineeringResult { Replayed = true };

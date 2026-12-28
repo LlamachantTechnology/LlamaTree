@@ -527,6 +527,14 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
             }
     }
 
+    /// <summary>
+    /// LlamaTree has started a process of <paramref name="session"/>: its first, or one more after the person started
+    /// it again. Told to the run the session has a task of under way, whose go may count on what its session is
+    /// started with (<see cref="EngineeringDispatch.StartedAsync"/>). A session with no task under way is nobody's to tell.
+    /// </summary>
+    public Task StartedAsync(string session, SessionStart start) =>
+        runs.Values.FirstOrDefault(c => c.Run.ActiveIn(session) != null)?.Started?.Invoke(session, start) ?? Task.CompletedTask;
+
     /// <summary>Whether the session has a task of a run under way.</summary>
     public bool Working(string session) => runs.Values.Any(c => c.Run.ActiveIn(session) != null);
 

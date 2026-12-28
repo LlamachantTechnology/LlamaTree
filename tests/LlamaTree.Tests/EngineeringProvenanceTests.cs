@@ -549,6 +549,39 @@ public class EngineeringProvenanceTests
         if (!carries) Assert.Contains($"its session was started as `{started}`, which LlamaTree doesn't count as started with it: ", go.Launch.MissingWhy);
     }
 
+    [Fact]
+    public void A_start_without_the_guard_loses_it_for_good_whenever_it_is_told_and_a_start_with_it_gives_nothing()
+    {
+        // Told before the launch was first looked at (the session was started again at once): what is then read of an earlier process doesn't give the guard.
+        var (s, run) = AtLanding();
+        var go = Now(run, Kind(run, TaskKind.Review));
+        go.Launch = ProviderChoice.BeforeLaunch(new LaunchRecord { Required = RoleNeed.ReadOnly, Provider = "Claude", Command = "claude", Asked = Asked, Given = Words });
+        // A start with the guard is no sight of the launch: it is credited where the launch is looked at, and nowhere else.
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude " + Asked, "1", Restart: true), T0);
+        Assert.Equal((true, false, false), (go.Launch.Missing, go.Launch.Confirmed, go.Launch.LostAtRestart));
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude", "2", Restart: true), T0);
+        Assert.Equal((true, true, "claude", ReviewFact.GuardMissing), (go.Launch.Missing, go.Launch.LostAtRestart, go.Launch.Ran, ResultDecision.Of(run).Reviews));
+        Assert.Contains("Before its review was handed in, its session was started as `claude`, which LlamaTree doesn't count as started with it: `--disallowedTools` isn't among its options.", go.Launch.MissingWhy);
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude " + Asked, "1"), T0);
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude " + Asked, "3", Restart: true), T0);
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude " + Asked, "3", HandIn: true), T0);
+        Assert.Equal((true, false, null, "claude", ReviewFact.GuardMissing, ResultLabel.ChecksPassed), (go.Launch.Missing, go.Launch.Seen, go.Guard, go.Launch.Ran, ResultDecision.Of(run).Reviews, ResultDecision.Of(run).Label));
+
+        // Told after the guard was seen and counted: lost then, and for good.
+        (s, run) = AtLanding();
+        go = Now(run, Kind(run, TaskKind.Review));
+        go.Launch = ProviderChoice.BeforeLaunch(new LaunchRecord { Required = RoleNeed.ReadOnly, Provider = "Claude", Command = "claude", Asked = Asked, Given = Words });
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude " + Asked, "1"), T0);
+        Assert.Equal((true, ReviewFact.Clean), (go.Launch.Seen, ResultDecision.Of(run).Reviews));
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude " + Asked, "2", Restart: true), T0);
+        Assert.Equal((true, ReviewFact.Clean), (go.Launch.Seen, ResultDecision.Of(run).Reviews));
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude --disallowedTools Edit", "3", Restart: true), T0);
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude " + Asked, "4", Restart: true), T0);
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude " + Asked, "4", HandIn: true), T0);
+        s.Apply(run, new StartedWithout(go.AttemptId, "claude " + Asked, "4"), T0);
+        Assert.Equal((false, true, true, null, ReviewFact.GuardMissing, ResultLabel.ChecksPassed), (go.Launch.Seen, go.Launch.Missing, go.Launch.LostAtRestart, go.Guard, ResultDecision.Of(run).Reviews, ResultDecision.Of(run).Label));
+    }
+
     private const string Sandbox = "--sandbox read-only";
 
     /// <summary>The run's command for the reviewer, what its session was started as, and whether that carries the guard.</summary>

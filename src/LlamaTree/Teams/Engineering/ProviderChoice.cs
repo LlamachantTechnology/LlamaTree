@@ -55,6 +55,12 @@ internal sealed class LaunchRecord
     /// couldn't be read then. For good: nothing seen of an earlier process of the session gives it back.
     /// </summary>
     public bool LostAtHandIn { get; set; }
+    /// <summary>
+    /// Whether a process of the session was started without the guard before the work was handed in, as LlamaTree saw
+    /// when it started it: the session then ran without its guard, whatever it was started with before or after. For
+    /// good, as <see cref="LostAtHandIn"/> is: a later start with the guard doesn't give it back.
+    /// </summary>
+    public bool LostAtRestart { get; set; }
     /// <summary>Whether the brief the session was sent said it was started so that it can't change files: sent before the launch could be seen, so said whether or not it turned out true.</summary>
     public bool ToldGuarded { get; set; }
 
@@ -64,6 +70,9 @@ internal sealed class LaunchRecord
     /// <summary>The same, where what the session was started with couldn't be read at the hand-in.</summary>
     public static string NotReadAtHandIn(string provider, string asked) =>
         $"{provider} was to be started with `{asked}`, and its session was first seen to have been. The command its session was started with couldn't be read when its review was handed in, so LlamaTree doesn't know that the process that handed it in was: what isn't known to have been given isn't counted as given.";
+    /// <summary>Why a guard isn't counted, and won't be: a process of the session was started without it before the work was handed in.</summary>
+    public static string NotCarriedAtRestart(string provider, string asked, string command, string why) =>
+        $"{provider} was to be started with `{asked}`. Before its review was handed in, its session was started as `{command}`, which LlamaTree doesn't count as started with it: {why}. A session that ran without its guard at any time before it handed in has had the chance to change files, so the guard isn't counted for its review, whatever it was started with before or afterwards.";
 
     /// <summary>Why a guard that was asked for isn't counted before the launch has been seen.</summary>
     public static string NotSeenYet(string provider, string asked) => $"{provider} was to be started with `{asked}`, and LlamaTree hasn't yet seen what its session was started with: until it has, the guard isn't counted as given.";

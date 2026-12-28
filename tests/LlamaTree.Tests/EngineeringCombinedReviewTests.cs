@@ -439,6 +439,59 @@ public class EngineeringCombinedReviewTests
         Assert.All(shown.All, t => Assert.Contains(take, t));   // still the person's to take, as checked
     }
 
+    /// <summary>
+    /// The session that reviews what would land was seen started with its guard, and is then started again without it
+    /// before it hands in. Handing in as that process while the disk refuses the save that keeps the guard as lost
+    /// ("save"), or started once more with the guard before handing in ("between"): either way its review, which
+    /// found nothing, is never one that makes what would land verified.
+    /// </summary>
+    [Theory]
+    [InlineData("save")]
+    [InlineData("between")]
+    public async Task A_review_of_what_would_land_by_a_session_that_ran_without_its_guard_before_handing_in_never_makes_it_verified(string how)
+    {
+        var (b, _) = await OverAsync(strict: true);
+        await using var __ = b;
+        b.Repo.Commit(("moved.txt", "1\n"));
+        var landed = await LandedAsync(b);
+        b.Dispatch.LookAgainAfter = TimeSpan.FromMilliseconds(1);
+        await b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root);
+        var (task, reviewing) = await ReviewingAsync(b, landed);
+        const string Guarded = "claude --disallowedTools Edit,Write,NotebookEdit";
+        Assert.Equal((true, Guarded), (reviewing.Launch!.Seen, reviewing.Launch.Ran));
+        var session = reviewing.SessionId!;
+
+        b.Sessions.Restart(session, "claude");
+        if (how == "between")
+        {
+            // Seen as it starts, and then started with the guard again: the process that hands in has it.
+            await b.Runs.StartedAsync(session, b.Sessions.StartOf(session)!);
+            b.Sessions.Restart(session, Guarded);
+            await b.Runs.StartedAsync(session, b.Sessions.StartOf(session)!);
+        }
+        // "save": the disk is full for the first save that would keep the guard as lost, and for no other.
+        var refused = 0;
+        b.Refuse = run => how == "save" && run.Attempt(reviewing.AttemptId) is { Launch.Missing: true } && Interlocked.Increment(ref refused) == 1;
+        var first = await b.CallAsync(session, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Nothing to fix."));
+        Assert.False(b.Run.Attempt(reviewing.AttemptId) is { Verdict: EngineeringScheduler.Clean, Launch.Seen: true }, "The review of what would land is in as clean under a guard its session was without before it handed in.");
+        if (how == "save")
+        {
+            Assert.True(first.Refused, first.Text);
+            Assert.StartsWith("not_saved:", first.Text);
+            Assert.Equal((AttemptStatus.Running, null), (b.Run.Attempt(reviewing.AttemptId)!.Status, b.Run.Attempt(reviewing.AttemptId)!.Verdict));
+            await b.OkAsync(session, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Nothing to fix."));
+        }
+        else Assert.False(first.Refused, first.Text);
+        await b.UntilAsync(() => b.Run.TaskOf(task.Id)!.Status == WorkStatus.Accepted && b.Run.Landings[^1].Combined == CombinedReviewState.Valid && b.Dispatch.Idle, "the review of the combined result to be recorded and the branch read");
+        var shown = await b.AgreeAsync("what would land, read by a session that ran without its guard (" + how + ")", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
+        var (now, a) = (b.Run.Landings[^1], b.Run.Attempt(reviewing.AttemptId)!);
+        Assert.Equal((false, true, null, "claude"), (a.Launch!.Seen, a.Launch.Missing, a.Guard, a.Launch.Ran));
+        Assert.Equal((CombinedReviewState.Valid, EngineeringScheduler.Clean, ReviewFact.GuardMissing, false, null), (now.Combined, now.CombinedVerdict, now.Reviews, now.Reviewed, now.Label));
+        Assert.All(shown.All, t => Assert.Contains("required guard missing, so it isn", t));
+        Assert.All(shown.All, t => Assert.Contains(how == "save" ? "When its review was handed in, its session was restarted as " : "Before its review was handed in, its session was started as ", t));
+        Assert.All(shown.All, t => Assert.DoesNotContain("a fresh session read the combined result itself, for your branch as it was checked, and found nothing to fix", t));
+    }
+
     // ---------------------------------------------------------------- whoever reviews what would land is a reviewer, though the run is over (review 2)
 
     [Theory]

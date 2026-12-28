@@ -270,6 +270,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         // A worker's call to hand in comes through here, so its folder is read inside that call (HandInAsync).
         coordinator.HandIn = HandInAsync;
         coordinator.Sample = SampleAsync;
+        coordinator.Started = StartedAsync;
         _ = Task.Run(PumpAsync);
     }
 
@@ -969,17 +970,58 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     }
 
     /// <summary>
-    /// Before a hand-in is taken: where the go's guard is counted, what its session's process was started with is read
-    /// again and told to the run (<see cref="StartedWithout.HandIn"/>). The session that calls is the one handing in,
-    /// so what is read is of the process that hands in: a session the person started again with another command in
-    /// the window since its guard was seen doesn't hand in under the guard of the process before it.
+    /// A hand-in as it is sent to the run: where the go's guard is counted, with what its session's process was
+    /// started with, read again now (<see cref="StartedWithout.HandIn"/>), as one change with the hand-in
+    /// (<see cref="HandedIn"/>). The session that calls is the one handing in, so what is read is of the process that
+    /// hands in: a session the person started again with another command in the window since its guard was seen
+    /// doesn't hand in under the guard of the process before it. One change, so that a guard seen to be lost is never
+    /// left unkept beside a hand-in that was kept: when it can't be saved the hand-in is refused (not_saved), and the
+    /// worker sends it again. A start without the guard that was seen as it happened and couldn't be kept yet
+    /// (<see cref="StartedAsync"/>) goes with the hand-in in the same way, in place of what is read now.
     /// </summary>
-    private async Task SeenAtHandInAsync(SubmitResult hand)
+    private async Task<EngineeringCommand> AsSeenAsync(SubmitResult hand)
     {
         var run = coordinator.Run;
-        if (run.Attempt(hand.AttemptId) is not { Launch.Seen: true } a || a.WorkerId != hand.WorkerId || a.HandoffId != hand.HandoffId || !AttemptStatus.Active(a.Status) || run.SessionOf(a) is not { } session) return;
+        if (run.Attempt(hand.AttemptId) is not { Launch.Asked: not null } a || a.WorkerId != hand.WorkerId || a.HandoffId != hand.HandoffId || !AttemptStatus.Active(a.Status)) return hand;
+        if (unkept.TryGetValue(a.AttemptId, out var lost)) return new HandedIn(hand, lost);
+        if (!a.Launch.Seen || run.SessionOf(a) is not { } session) return hand;
         var now = await StartOfAsync(session);
-        await Send(new StartedWithout(a.AttemptId, now?.Command, now?.Stamp, HandIn: true));
+        // Started without it meanwhile, and seen as it started: that, which is for good, and not what the process is now.
+        return new HandedIn(hand, unkept.TryGetValue(a.AttemptId, out lost) ? lost : new StartedWithout(a.AttemptId, now?.Command, now?.Stamp, HandIn: true));
+    }
+
+    /// <summary>Starts of a session without the guard its go counts on, seen as they happened and not yet kept by the run: by attempt.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, StartedWithout> unkept = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// LlamaTree has started a process of <paramref name="session"/> (<see cref="EngineeringCoordinator.Started"/>):
+    /// every process of a session is started by LlamaTree itself, the first and each one after the person starts the
+    /// session again, so each is seen here as it starts and none has to be looked for. Where the go the session has
+    /// under way counts on a guard and this process wasn't started with it, the run is told now
+    /// (<see cref="StartedWithout.Restart"/>): the session has run without its guard, and a later start with it, before
+    /// it hands in, doesn't give the guard back. Given again until it is kept, as a step's result is
+    /// (<see cref="FinishAsync"/>); and a hand-in that comes before it is kept carries it (<see cref="AsSeenAsync"/>).
+    /// A start with the guard says nothing here: the launch is looked at where it is credited, and again at the hand-in.
+    /// </summary>
+    internal async Task StartedAsync(string session, SessionStart start)
+    {
+        if (coordinator.Run.ActiveIn(session) is not { Launch: { Asked: { } asked } launch } a || LaunchRecord.Carries(start.Command, asked, launch.Command)) return;
+        var seen = new StartedWithout(a.AttemptId, start.Command, start.Stamp, Restart: true);
+        unkept[a.AttemptId] = seen;
+        lock (gate) running++;
+        try
+        {
+            for (var again = 0; ; again++)
+            {
+                var answer = await Send(seen);
+                // A run that is held takes nothing until it is recovered: the hand-in, which it then takes, carries this.
+                if (answer.Code == EngineeringCoordinator.Quarantined) return;
+                if (answer.Code != "not_saved") break;
+                await Task.Delay(SaveAgainAfter[Math.Min(again, SaveAgainAfter.Count - 1)]);
+            }
+            unkept.TryRemove(new KeyValuePair<string, StartedWithout>(a.AttemptId, seen));
+        }
+        finally { lock (gate) running--; }
     }
 
     private async Task LaunchAsync(EngineeringRun run, EngineeringOperation op, EngineeringTask task, EngineeringAttempt attempt)
@@ -1127,9 +1169,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 && r.TaskOf(attempt.TaskId) is { Kind: TaskKind.Implementation or TaskKind.Fix } task && task.CurrentAttemptId == attempt.AttemptId
                 && !string.IsNullOrWhiteSpace(hand.Summary) && r.Receipt(EngineeringScheduler.Actor(hand), hand.RequestId) == null;
         }
-        await SeenAtHandInAsync(hand);
         var run = coordinator.Run;
-        if (!First(run, out _)) return await Send(hand);
+        if (!First(run, out _)) return await Send(await AsSeenAsync(hand));
         var turn = Freezing.GetOrAdd(run.RepoIdentity + "\n" + run.RunId + "\n" + hand.AttemptId, _ => new SemaphoreSlim(1, 1));
         await turn.WaitAsync();
         try
