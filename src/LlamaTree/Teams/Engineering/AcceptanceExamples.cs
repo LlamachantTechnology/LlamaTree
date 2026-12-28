@@ -301,7 +301,18 @@ internal static class AcceptanceRules
         BehaviourVerdict Not(string state, string why, params string[] needed) => new(state, why + stale, needed, invalid);
         string Said(BehaviourEvidence e) => e.Message is { Length: > 0 } m ? $" (\"{m}\")" : "";
 
-        // The starting commit first: what the examples are worth is decided there.
+        // A known failure first, whatever the starting commit shows: an example that doesn't hold on this tree is
+        // contradicted behaviour, with the reason, also where the examples held on the starting commit (so that they
+        // show no bug there), where the evaluator got nowhere there, or where they weren't applied there at all.
+        // What the starting commit shows decides only whether a pass here shows anything.
+        // (One thing isn't a failure of this tree's: a refactor's example that fails here exactly as it fails on the
+        // starting commit describes no behaviour to keep, and is said as that below.)
+        if (onTree?.Outcome == BehaviourOutcome.FailedExpectation && !(current.Kind == AcceptanceKind.Refactor && onBase is { Outcome: BehaviourOutcome.FailedExpectation } && onBase.Example == onTree.Example))
+            return Not(OriginState.Contradicted, $"The example \"{onTree.Example}\" doesn't hold on this tree."
+                + (current.Kind == AcceptanceKind.Feature || onBase == null ? "" : onBase.Outcome == BehaviourOutcome.Passed ? " It held on the commit the run started from."
+                    : onBase.Outcome == BehaviourOutcome.Broken ? " On the commit the run started from the evaluator didn't get as far as an example." : ""),
+                current.Kind != AcceptanceKind.Feature && onBase == null ? [BehaviourRole.Base] : []);
+        // Then the starting commit: what the examples are worth is decided there.
         if (current.Kind != AcceptanceKind.Feature)
         {
             if (onBase == null)
@@ -316,8 +327,6 @@ internal static class AcceptanceRules
                 return Not(OriginState.NotShown, $"The example \"{onBase.Example}\" doesn't hold on the commit the run started from, so it doesn't describe behaviour to keep. Change the examples (a new version), or call the work a bug fix.");
         }
         if (onTree == null) return Not(OriginState.NotShown, $"Version {current.Version} of the examples hasn't been applied to this tree.", role);
-        if (onTree.Outcome == BehaviourOutcome.FailedExpectation)
-            return Not(OriginState.Contradicted, $"The example \"{onTree.Example}\" doesn't hold on this tree.");
         if (onTree.Outcome == BehaviourOutcome.Broken)
             return Not(OriginState.NotShown, $"On this tree the evaluator didn't get as far as an example{Said(onTree)}.");
 

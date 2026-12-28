@@ -96,6 +96,41 @@ internal static class EngineeringBehaviour
         }
         foreach (var l in run.Landings.Where(l => l is { Commit: not null, Tree: not null }))
             if (Verdict(run, l.Tree, l.Commit == l.Result ? RoleOf(run) : BehaviourRole.Landing) is { } v) (l.Behaviour, l.BehaviourWhy) = (v.State, v.Why);
+        // The result itself, offered unchanged: what it is called is what the run's result is called now, never what
+        // it was called when the examples were others or showed something else.
+        if (run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } candidate } && run.Landings.Any(l => l.Label != null && l.Commit == l.Result && l.Result == candidate)
+            && ResultDecision.Of(run) is { Label: not ResultLabel.None } now)
+            foreach (var l in run.Landings.Where(l => l.Label != null && l.Commit == l.Result && l.Result == candidate)) l.Label = now.Label;
+    }
+
+    /// <summary>
+    /// What a decision about the run's result is bound to of the examples: the version the result is held to, its
+    /// identity (the evaluator and the examples, by their hashes) and what they show of the result as it is. Null for
+    /// a run that keeps none. A decision drafted under one of these is not taken under another.
+    /// </summary>
+    public static string? Binding(EngineeringRun run) => Current(run) is { } set ? $"v{set.Version}:{set.Identity}:{Result(run)?.State ?? "none"}" : null;
+
+    /// <summary>
+    /// Whether the person accepted, as it is, the very thing the examples show of the result now: their reason was
+    /// given on a go at the checks, for the examples as they are and what they show (<see cref="DecisionBinding.Examples"/>).
+    /// One accepted before that was noted counts only while the run has held no other version since.
+    /// </summary>
+    public static bool Accepted(EngineeringRun run) => run.Tasks.FirstOrDefault(t => t.Kind == TaskKind.Verification) is { Exception: not null } checks
+        && (checks.ExceptionFor?.Examples is { } bound ? bound == Binding(run) : run.Acceptance.Count <= 1);
+
+    /// <summary>
+    /// Why nothing is offered to take on account of the examples: they are contradicted, as they are now, on the
+    /// result or on what <paramref name="latest"/> (the current go at landing, if any) would land, and the person
+    /// hasn't accepted that. Null when they don't keep anything from being offered. A known failure, said with its reason.
+    /// </summary>
+    public static string? Unheld(EngineeringRun run, EngineeringLanding? latest)
+    {
+        if (Current(run) is not { } set) return null;
+        const string Do = " Nothing is offered to take. If what is asked has changed, give the examples a new version; else have the result mended in a new run. The commits are kept, and listed here as what they were.";
+        if (latest is { Commit: { } landed, Behaviour: OriginState.Contradicted } && landed != latest.Result)
+            return $"Version {set.Version} of the examples you gave for this run doesn't hold on what would land on your branch ({landed[..Math.Min(10, landed.Length)]}): {latest.BehaviourWhy}" + Do;
+        return Result(run) is { State: OriginState.Contradicted } shown && !Accepted(run)
+            ? $"Version {set.Version} of the examples you gave for this run doesn't hold on the result: {shown.Why}" + Do : null;
     }
 
     /// <summary>

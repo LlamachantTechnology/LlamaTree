@@ -281,6 +281,50 @@ public class EngineeringBehaviourTests
     }
 
     [Fact]
+    public void An_example_that_doesnt_hold_on_the_result_is_a_known_failure_whatever_the_starting_commit_shows()
+    {
+        var bug = Set(AcceptanceKind.BugFix);
+        var fails = On(bug, BehaviourRole.Candidate, BehaviourOutcome.FailedExpectation, "adjacent");
+
+        // The examples held on the starting commit, which for a bug fix shows no bug. The result fails one of them:
+        // that is a failure of the result's, with its reason, and not "nothing shown".
+        var broke = AcceptanceRules.Judge(bug, [On(bug, BehaviourRole.Base, BehaviourOutcome.Passed), fails], TreeA);
+        Assert.Equal(OriginState.Contradicted, broke.State);
+        Assert.Contains("The example \"adjacent\" doesn't hold on this tree. It held on the commit the run started from.", broke.Why);
+        Assert.Empty(broke.Needed);
+        // The evaluator got nowhere on the starting commit, and the result fails an example.
+        var unbuilt = AcceptanceRules.Judge(bug, [On(bug, BehaviourRole.Base, BehaviourOutcome.Broken, message: "ModuleNotFoundError"), fails], TreeA);
+        Assert.Equal(OriginState.Contradicted, unbuilt.State);
+        Assert.Contains("On the commit the run started from the evaluator didn't get as far as an example.", unbuilt.Why);
+        // Not applied to the starting commit yet: the failure is known already, and the starting commit is still to be tried.
+        var untried = AcceptanceRules.Judge(bug, [fails], TreeA);
+        Assert.Equal((OriginState.Contradicted, BehaviourRole.Base), (untried.State, Assert.Single(untried.Needed)));
+        // The same of what would land.
+        var landing = AcceptanceRules.Judge(bug, [On(bug, BehaviourRole.Base, BehaviourOutcome.Passed), On(bug, BehaviourRole.Landing, BehaviourOutcome.FailedExpectation, "contained", "cccc")], "cccc", BehaviourRole.Landing);
+        Assert.Equal(OriginState.Contradicted, landing.State);
+
+        // A refactor whose starting commit the evaluator can't run, or fails another example than the result does: the result's failure is one.
+        var refactor = Set(AcceptanceKind.Refactor);
+        var breaks = On(refactor, BehaviourRole.Candidate, BehaviourOutcome.FailedExpectation, "contained");
+        Assert.Equal(OriginState.Contradicted, AcceptanceRules.Judge(refactor, [On(refactor, BehaviourRole.Base, BehaviourOutcome.Broken), breaks], TreeA).State);
+        Assert.Equal(OriginState.Contradicted, AcceptanceRules.Judge(refactor, [On(refactor, BehaviourRole.Base, BehaviourOutcome.FailedExpectation, "adjacent"), breaks], TreeA).State);
+        // Failing exactly as the starting commit does is no failure of the result's: the example describes no behaviour to keep, as before.
+        var same = AcceptanceRules.Judge(refactor, [On(refactor, BehaviourRole.Base, BehaviourOutcome.FailedExpectation, "contained"), breaks], TreeA);
+        Assert.Equal(OriginState.NotShown, same.State);
+        Assert.Contains("doesn't describe behaviour to keep", same.Why);
+
+        // The controls. A result that passes on an unsuitable starting commit is still only "not shown", never contradicted and never shown;
+        var passes = On(bug, BehaviourRole.Candidate, BehaviourOutcome.Passed);
+        Assert.Equal(OriginState.NotShown, AcceptanceRules.Judge(bug, [On(bug, BehaviourRole.Base, BehaviourOutcome.Passed), passes], TreeA).State);
+        Assert.Equal(OriginState.NotShown, AcceptanceRules.Judge(bug, [On(bug, BehaviourRole.Base, BehaviourOutcome.Broken), passes], TreeA).State);
+        // one the evaluator can't run isn't said to fail an example;
+        Assert.Equal(OriginState.NotShown, AcceptanceRules.Judge(bug, [On(bug, BehaviourRole.Base, BehaviourOutcome.Passed), On(bug, BehaviourRole.Candidate, BehaviourOutcome.Broken)], TreeA).State);
+        // and a failure under other examples or another evaluator than the current ones says nothing of these.
+        var next = Set(AcceptanceKind.BugFix, examples: "x2", version: 2);
+        Assert.Equal(OriginState.NotShown, AcceptanceRules.Judge(next, [On(bug, BehaviourRole.Base, BehaviourOutcome.Passed), fails], TreeA).State);
+    }
+
+    [Fact]
     public void A_refactor_must_keep_the_behaviour_on_both_sides_and_a_feature_is_judged_by_its_own_examples()
     {
         var refactor = Set(AcceptanceKind.Refactor);
