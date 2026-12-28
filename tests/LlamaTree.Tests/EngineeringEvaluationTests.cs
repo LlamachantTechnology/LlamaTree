@@ -256,7 +256,7 @@ public class EngineeringEvaluationTests(ITestOutputHelper output)
         var old = EvaluationImport.FromRecord(new JsonObject { ["format"] = 2, ["verified"] = true });
         Assert.Equal((ReadyDecision.Ready, null, null, null), (old.Ready, old.ElapsedSeconds, old.HumanInterventions, old.Spend));
         Assert.Contains("Its record has no numbers: time, the person's part and spend are unknown.", old.Notes);
-        Assert.Contains(EvaluationImport.FromRecord(new JsonObject { ["format"] = 99 }).Notes, n => n.Contains("later than the format 3 this reads", StringComparison.Ordinal));
+        Assert.Contains(EvaluationImport.FromRecord(new JsonObject { ["format"] = 99 }).Notes, n => n.Contains("later than the format 4 this reads", StringComparison.Ordinal));
     }
 
     [Fact]

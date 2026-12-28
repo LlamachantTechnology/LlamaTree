@@ -41,7 +41,7 @@ public class EngineeringExamplesRunTests
 
         """;
 
-    private const string Asserts = "'@(Adjacent)' == 'false'", Weakened = "'true' == 'true'";
+    internal const string Asserts = "'@(Adjacent)' == 'false'", Weakened = "'true' == 'true'";
 
     /// <summary>The evaluator, kept outside the repository: the person's four examples, each named, against the checkout it is given.</summary>
     private const string Evaluator = """
@@ -73,7 +73,7 @@ public class EngineeringExamplesRunTests
     /// name, the third failed when that test fails; with lib.py not code it ends badly too, which is how the checks
     /// are seen to read the copy they are given (as in <see cref="EngineeringReliabilityTests"/>).
     /// </summary>
-    private static (string, string)[] Project(string? rule, string asserts) =>
+    internal static (string, string)[] Project(string? rule, string asserts) =>
     [
         ("booking.proj", Booking(rule)), ("tests/suite.proj", Suite(asserts)), ("notes.txt", "1\n"), ("lib.py", "x = 1\n"),
         ("report.junit.src", EngineeringReliabilityTests.Junit(cFails: false)), ("bad.junit.src", EngineeringReliabilityTests.Junit(cFails: true)),
@@ -83,13 +83,13 @@ public class EngineeringExamplesRunTests
     ];
 
     /// <summary>A run whose one check is the project's own test, with the person's examples of <paramref name="kind"/> (null: a run with none).</summary>
-    private static EngineeringStart Start(string? kind) => new("Let bookings that only touch stand side by side.",
+    internal static EngineeringStart Start(string? kind) => new("Let bookings that only touch stand side by side.",
         [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 1 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
         [EngineeringReliabilityTests.Checks()],
         Acceptance: kind == null ? null : new AcceptanceStart(kind, Command, Examples, Evaluator: [("acceptance.proj", Evaluator)]));
 
     /// <summary>The lead's plan: one task, which may change the rule, its test and the notes.</summary>
-    private static async Task PlanAsync(Bench b) => await b.OkAsync("lead", "engineering_plan", new
+    internal static async Task PlanAsync(Bench b) => await b.OkAsync("lead", "engineering_plan", new
     {
         requestId = "plan-1", expectedPlanRevision = 0,
         tasks = new[] { new { key = "fix", title = "Fix the rule", allowedRoleIds = new[] { "writer" }, dependsOn = Array.Empty<string>(), writeScopes = new[] { "booking.proj", "tests/suite.proj", "notes.txt" }, acceptance = new[] { "bookings that touch don't overlap" } } },
@@ -117,7 +117,7 @@ public class EngineeringExamplesRunTests
         return seen;
     }
 
-    private static void Write(EngineeringAttempt a, string file, string text) => File.WriteAllText(Path.Combine([a.Worktree!, .. file.Split('/')]), text);
+    internal static void Write(EngineeringAttempt a, string file, string text) => File.WriteAllText(Path.Combine([a.Worktree!, .. file.Split('/')]), text);
 
     private static string ExamplesFile(Bench b, int version) => Path.Combine(new AcceptanceStore(b.Runs.Store).FolderOf(b.RunId, version), "acceptance.proj");
 

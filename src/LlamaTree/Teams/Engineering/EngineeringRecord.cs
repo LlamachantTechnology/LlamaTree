@@ -16,7 +16,13 @@ namespace LlamaTree.Teams.Engineering;
 internal static class EngineeringRecord
 {
     // 3: what the result is said to be is the run's one decision, carried whole; "verified" is true only for that label.
-    public const int Format = 3;
+    // 4: each test before and after, the rules in force, what is missing, each acceptance by number, every go at every
+    //    task, the branch and the tree the reviews read, and each command in its parts. In a record of an earlier format
+    //    none of these is there, which says nothing either way; in this one an empty list means none was found.
+    public const int Format = 4;
+
+    /// <summary>What every record says of itself, in data and in text: what it is, and what it isn't.</summary>
+    public const string Observations = "These are observations LlamaTree made on one computer, of the commands and commits named here, at the times given. They are not a guarantee that the code is correct, that the checks test what matters, or that the same commands come to the same elsewhere. The record isn't signed.";
 
     /// <param name="output">What a go at the checks printed, by its reference; null when it's no longer kept.</param>
     /// <param name="sight">What is known of the run where it is shown and isn't in the run itself (see <see cref="RunSight"/>): what the record offers to take is what the window offers at that moment. Null: nothing.</param>
@@ -39,6 +45,8 @@ internal static class EngineeringRecord
         return new JsonObject
         {
             ["format"] = Format, ["madeBy"] = "LlamaTree engineering run", ["madeAt"] = now.ToString("o"),
+            // Kept on this computer unless the person asks for a copy to share (RecordRedaction.Shared), which says so here.
+            ["observations"] = Observations, ["shared"] = false,
             ["run"] = run.RunId, ["goal"] = run.Goal, ["status"] = status,
             // The run's state says when it was over; what its result was shown to be is the decision, and only that says verified.
             ["verified"] = decision.Label == ResultLabel.Verified,
@@ -64,7 +72,10 @@ internal static class EngineeringRecord
                 ["id"] = c.Id, ["name"] = c.Name, ["version"] = c.Version,
                 ["commands"] = new JsonArray([.. c.Steps.Select(s => (JsonNode)new JsonObject
                 {
-                    ["id"] = s.Id, ["command"] = EngineeringBoard.Line(s), ["mustRunTests"] = s.Tests, ["atLeast"] = s.Tests ? Math.Max(1, s.MinTests) : null, ["judged"] = EngineeringBoard.Judged(s),
+                    ["id"] = s.Id, ["command"] = EngineeringBoard.Line(s),
+                    // The command in its parts, as it was started: what a replay runs, with nothing read back out of a line.
+                    ["executable"] = s.Executable, ["arguments"] = new JsonArray([.. s.Arguments.Select(a => (JsonNode)a)]), ["seconds"] = s.TimeoutSeconds, ["originModule"] = s.OriginModule,
+                    ["mustRunTests"] = s.Tests, ["atLeast"] = s.Tests ? Math.Max(1, s.MinTests) : null, ["judged"] = EngineeringBoard.Judged(s),
                     ["report"] = s.Report, ["reportAt"] = s.ReportPath, ["countPattern"] = s.CountPattern, ["namePattern"] = s.NamePattern, ["minutes"] = Math.Round(s.TimeoutSeconds / 60.0, 1),
                 })]),
                 ["cannotShare"] = new JsonArray([.. c.Resources.Select(r => (JsonNode)r)]),
@@ -145,6 +156,10 @@ internal static class EngineeringRecord
             // How many writers worked at once: the mode, what it came to when this was written and why, and each time that changed.
             ["mode"] = EngineeringBoard.Mode(run), ["launches"] = EngineeringBoard.Launches(run), ["budget"] = RunBudget.Json(run),
             ["numbers"] = EngineeringBoard.Summary(run, now),
+            // Since format 4 (RecordParts): each test before and after, the rules in force, what is missing, each
+            // acceptance by number, every go at every task, and the branch with the tree the reviews read.
+            ["cases"] = RecordParts.Cases(run, output), ["policy"] = RecordParts.Policy(run), ["missingEvidence"] = RecordParts.Missing(run, decision, output),
+            ["approvals"] = RecordParts.Approvals(run), ["attempts"] = RecordParts.Attempts(run), ["target"] = RecordParts.Target(run, decision, offer),
         };
     }
 
@@ -181,6 +196,9 @@ internal static class EngineeringRecord
             foreach (var t in of["probes"]?.AsArray() ?? []) to.Append($"  - {S(t!["said"])}{Output(t, "Its output")}\n");
         }
         var text = new StringBuilder($"# Engineering run {S(record["run"])}\n\n{S(record["goal"])}\n\n");
+        // What it is and isn't, before anything it says; and for a copy made to share, what was taken out of it.
+        if (record["observations"] != null) text.Append($"> {S(record["observations"])}\n\n");
+        if (record["shared"]?.GetValue<bool>() == true) text.Append($"> {S(record["redacted"]?["text"])}\n\n");
         // What it came to is the decision, in its own words: the run's state says only when it was over.
         if (record["decision"] is { } decision)
         {
@@ -273,6 +291,7 @@ internal static class EngineeringRecord
             text.Append("\n## What each session was started with\n\n");
             foreach (var l in launches) text.Append($"- {S(l!["text"])}\n");
         }
+        RecordParts.Text(text, record);
         text.Append($"\n## In numbers\n\n```json\n{record["numbers"]?.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })}\n```\n\nWritten by LlamaTree from what it saw. It isn't signed.\n");
         return text.ToString();
     }

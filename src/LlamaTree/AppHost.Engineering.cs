@@ -291,9 +291,13 @@ internal sealed partial class AppHost
             var run = coordinator.Run;
             await runs.RevalidateAsync(run.RunId, LandingFolder(run));
             var record = runs.RecordOf(run, DateTime.UtcNow);
+            // "shared": the copy to give to someone else, with what is this computer's and what looks like a secret taken out.
+            // Written beside the full record, which stays as it is; neither is sent anywhere.
+            var shared = msg.TryGetProperty("shared", out var asked) && asked.ValueKind == JsonValueKind.True;
+            if (shared) record = RecordRedaction.Shared(record);
             try
             {
-                var path = runs.Store.WriteRecord(run.RunId, record.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), EngineeringRecord.Text(record));
+                var path = runs.Store.WriteRecord(run.RunId, record.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), EngineeringRecord.Text(record), shared);
                 ShowInFolder(path);
                 return new { path };
             }

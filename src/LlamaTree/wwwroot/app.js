@@ -6523,7 +6523,10 @@ function showRunDialog(s) {
             onclick: () => request('engineering.reviewLanding', { run: run.runId }).catch((e) => toast(e.message, true)) }, 'Review combined result'))),
       run.over && h('div', { class: 'inline run-actions' },
         h('button', { class: 'btn', title: 'Writes what this run was asked, what it came to, the exact files its checks ran on, each command and each result, who reviewed, and what you accepted and why: as record.md and record.json, on this computer. With it and the repository, anyone can check a branch against the run without LlamaTree. Nothing is sent anywhere.',
-          onclick: () => request('engineering.record', { run: run.runId }).then((r) => toast('The record is in ' + r.path)).catch((e) => toast(e.message, true)) }, 'Write this run’s record…')),
+          onclick: () => request('engineering.record', { run: run.runId }).then((r) => toast('The record is in ' + r.path)).catch((e) => toast(e.message, true)) }, 'Write this run’s record…'),
+        // The copy to give to someone else: beside the full record, which stays as it is. Nothing is sent anywhere by this either.
+        h('button', { class: 'btn', title: 'Writes a copy of the record to share, as record.shared.md and record.shared.json beside the full one: arguments that look like secrets, tokens, and this computer’s account, folders and name are replaced. That is done by rule, so read it before you send it. A command with a redacted argument can’t be replayed from the copy. Nothing is sent anywhere.',
+          onclick: () => request('engineering.record', { run: run.runId, shared: true }).then((r) => toast('The copy to share is in ' + r.path)).catch((e) => toast(e.message, true)) }, 'Write a copy to share…')),
       // Each check as it was set, a row each: two with the same command are two, told apart by what was set for them.
       h('div', { class: 'help' }, 'Checks: ', (run.checkRows ?? []).length === 0 ? 'none.' : run.checkRows.map((r) => h('div', { title: r.judged }, h('code', {}, r.line),
         r.tests ? ` · required tests, at least ${r.atLeast}${r.report ? `, known from the ${r.report === 'trx' ? 'TRX' : 'JUnit'} report at ${r.reportAt}` : r.namePattern ? ', known by the names it prints' : ', counted from what it prints'}` : ' · command'))),

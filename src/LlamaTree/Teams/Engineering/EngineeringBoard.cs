@@ -58,7 +58,7 @@ internal static partial class EngineeringBoard
     public static EngineeringRun? Shown(IEnumerable<EngineeringRun> runs, string lead) =>
         runs.Where(r => r.LeadSessionId == lead && r.Phase != RunPhase.Cancelled).OrderByDescending(r => r.StartedAt ?? DateTime.MinValue).FirstOrDefault();
 
-    private static string Clip(string? s, int max) => s == null ? "" : s.Length <= max ? s : s[..(max - 1)] + "…";
+    internal static string Clip(string? s, int max) => s == null ? "" : s.Length <= max ? s : s[..(max - 1)] + "…";
 
     /// <summary>Whether the person can accept <paramref name="t"/> as it is: its checks failed, or its reviewer found something (as the scheduler takes it).</summary>
     public static bool CanAccept(EngineeringRun run, EngineeringTask t) =>

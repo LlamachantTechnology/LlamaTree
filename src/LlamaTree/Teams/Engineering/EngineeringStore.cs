@@ -162,11 +162,13 @@ internal sealed partial class EngineeringStore(string dataFolder)
     }
 
     /// <summary>Writes the run's record beside the run (record.json and record.md), replacing an earlier one, and gives the readable one's path.</summary>
-    public string WriteRecord(string runId, string json, string text)
+    /// <param name="shared">The copy made to give to someone else (<see cref="RecordRedaction.Shared"/>): written beside the full one under a name of its own (record.shared.json and record.shared.md), which it never replaces.</param>
+    public string WriteRecord(string runId, string json, string text, bool shared = false)
     {
         MakeFolder(Folder(runId));
-        File.WriteAllText(Path.Combine(Folder(runId), "record.json"), json, new UTF8Encoding(false));
-        var readable = Path.Combine(Folder(runId), "record.md");
+        var name = shared ? "record.shared" : "record";
+        File.WriteAllText(Path.Combine(Folder(runId), name + ".json"), json, new UTF8Encoding(false));
+        var readable = Path.Combine(Folder(runId), name + ".md");
         File.WriteAllText(readable, text, new UTF8Encoding(false));
         return readable;
     }

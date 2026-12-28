@@ -38,6 +38,12 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     private static readonly string[] Prefixes = ["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "GEMINI_", "XAI_", "GROK_", "OPENCODE_", "OPENROUTER_", "LLAMATREE_"];
     private static readonly HashSet<string> Names = new(StringComparer.OrdinalIgnoreCase) { "GOOGLE_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN" };
 
+    /// <summary>The variables no check is given, in words: said where a check's access is shown before it runs, and in a run's record.</summary>
+    internal static string WithheldText => "those whose names begin " + string.Join(", ", Prefixes) + ", and " + string.Join(", ", Names.Order(StringComparer.Ordinal));
+
+    /// <summary>Where <paramref name="executable"/> would be started from on this computer, as a check finds it; null when it isn't found.</summary>
+    internal static string? Where(string executable) => Find(executable);
+
     /// <summary>A short fingerprint of this machine as a place to run <paramref name="profile"/>: its system, and where each of the profile's programs is found.</summary>
     /// <summary>
     /// The folder <paramref name="repo"/> as <paramref name="output"/> names it (itself or something inside it), or null:
