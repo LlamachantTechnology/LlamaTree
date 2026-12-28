@@ -547,7 +547,8 @@ internal static class TestReports
         // A failure any other summary or set of totals says of the run is known of, though it isn't the one read below.
         if (summaries.Count > 1 || totals.Count > 1)
             known = Math.Max(known, Math.Max(summaries.Any(s => ((string?)s.Attribute("outcome") ?? "").ToLowerInvariant() is "failed" or "error") ? 1 : 0,
-                totals.Max(t => t.Attributes().Sum(a => FailedKinds.Contains(a.Name.LocalName.ToLowerInvariant()) && int.TryParse(a.Value, out var n) && n > 0 ? n : 0))));
+                // (Summaries may give no totals at all: then none of them counts one.)
+                totals.Select(t => t.Attributes().Sum(a => FailedKinds.Contains(a.Name.LocalName.ToLowerInvariant()) && int.TryParse(a.Value, out var n) && n > 0 ? n : 0)).DefaultIfEmpty(0).Max()));
 
         // Its own totals must be what it lists: a run cut short leaves a file that lists less.
         if (summary == null) problem ??= "it has no summary of the run, so the run may not have finished.";
@@ -559,7 +560,17 @@ internal static class TestReports
             foreach (var a in counters.Attributes().Where(a => !a.IsNamespaceDeclaration))
             {
                 var number = int.TryParse(a.Value, out var n) && n >= 0;
-                said[a.Name.LocalName.ToLowerInvariant()] = number ? n : -1;
+                var kind = a.Name.LocalName.ToLowerInvariant();
+                // XML tells "failed" from "Failed", and the totals are read by name whatever the case: the same total
+                // given twice is two answers to one question, whether or not they agree. Neither is dropped for the
+                // other: the larger is kept, so a failure one of them counts is still known of.
+                if (said.TryGetValue(kind, out var already))
+                {
+                    var first = counters.Attributes().First(b => !b.IsNamespaceDeclaration && b.Name.LocalName.ToLowerInvariant() == kind).Name.LocalName;
+                    problem ??= $"its totals give \"{kind}\" twice (as \"{first}\" and as \"{a.Name.LocalName}\"): which of them is the run's isn't known.";
+                    said[kind] = !number || already < 0 ? -1 : Math.Max(already, n);
+                }
+                else said[kind] = number ? n : -1;
                 if (!number) problem ??= $"its total \"{a.Name.LocalName}\" isn't a number.";
             }
             int? Said(params string[] kinds) => kinds.Any(said.ContainsKey) ? kinds.Sum(k => Math.Max(0, said.GetValueOrDefault(k))) : null;

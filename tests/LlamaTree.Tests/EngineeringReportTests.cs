@@ -648,6 +648,44 @@ public class EngineeringReportTests
         Assert.Contains("it has 2 summaries of the run", Read(Trx(AllPass).Replace("<Results>", "<Results><ResultSummary outcome=\"Aborted\"/>")).Problem);
     }
 
+    /// <summary>
+    /// XML tells "failed" from "Failed", and a file may give both. They are one total, said twice: a file that says
+    /// one failed and none failed isn't relied on, and the failure it counts is known of. And two summaries that give
+    /// no totals at all are a problem to say, not something to fall over.
+    /// </summary>
+    [Fact]
+    public void A_total_given_twice_under_names_that_differ_only_by_case_and_two_summaries_with_no_totals_leave_the_report_not_relied_on()
+    {
+        using var folder = new TempFolder();
+        TestCount Read(string text) => TestReports.ReadTrx(Write(folder, Guid.NewGuid().ToString("N") + ".trx", text), folder.Path);
+        static string One(string counters) => "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results>"
+            + $"<UnitTestResult testId=\"A\" testName=\"suite.A\" outcome=\"Passed\"/></Results><ResultSummary outcome=\"Completed\"><Counters {counters}/></ResultSummary></TestRun>";
+
+        // The control.
+        var clean = Read(One("total=\"1\" executed=\"1\" passed=\"1\" failed=\"0\""));
+        Assert.Equal((null, 1, 1), (clean.Problem, clean.Executed, clean.Passed));
+
+        // One failed, and none failed: the later of the two was the one read, and the failure was gone.
+        foreach (var counters in new[] { "total=\"1\" executed=\"1\" passed=\"1\" failed=\"1\" Failed=\"0\"", "total=\"1\" executed=\"1\" passed=\"1\" Failed=\"0\" failed=\"1\"" })
+        {
+            var twice = Read(One(counters));
+            Assert.Contains("its totals give \"failed\" twice", twice.Problem);
+            Assert.Equal((null, null), (twice.Executed, twice.Names));
+            Assert.True(twice.Failed >= 1, "the failure one of them counts is known of");
+            var step = new CheckStep { Executable = "dotnet", Tests = true, Report = TestReports.Trx, ReportPath = "r.trx" };
+            Assert.NotEqual(StepOutcome.Passed, CheckPolicy.Step(step, new StepEvidence { Ran = true, ExitCode = 0, Executed = twice.Executed, Failed = twice.Failed, Counted = twice.Counted, Problem = twice.Problem }).Outcome);
+        }
+        // The same number twice is still a total given twice.
+        Assert.Contains("its totals give \"passed\" twice", Read(One("total=\"1\" executed=\"1\" passed=\"1\" Passed=\"1\" failed=\"0\"")).Problem);
+
+        // Two summaries, neither with totals.
+        var bare = Read(One("total=\"1\"").Replace("<Counters total=\"1\"/>", "").Replace("</TestRun>", "<ResultSummary outcome=\"Completed\"/></TestRun>"));
+        Assert.Contains("it has 2 summaries of the run", bare.Problem);
+        Assert.Equal((null, null), (bare.Executed, bare.Names));
+        // And where one of them says the run failed, that failure is known of.
+        Assert.True(Read(One("total=\"1\"").Replace("<Counters total=\"1\"/>", "").Replace("</TestRun>", "<ResultSummary outcome=\"Failed\"/></TestRun>")).Failed >= 1);
+    }
+
     [Fact]
     public void An_error_the_summary_reports_of_the_run_stands_beside_xUnits_line_for_a_test_that_failed()
     {
