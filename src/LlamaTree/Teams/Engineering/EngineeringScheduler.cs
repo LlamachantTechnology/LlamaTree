@@ -90,7 +90,18 @@ internal sealed record RecordPreflight(EngineeringPreflight Preflight) : Enginee
 internal sealed record UsageSample(string Session, string Role, string? Agent, bool Lead, long Sent, long Cached, long Written);
 /// <summary>What the run's sessions have used, read again: kept as the run's numbers, and nothing else about the run changes.</summary>
 internal sealed record RecordUsage(IReadOnlyList<UsageSample> Samples) : EngineeringCommand;
-/// <summary>What was prepared to land on the person's branch, with the evidence of the checks run on it.</summary>
+/// <summary>
+/// A go at preparing what would land on the person's branch is about to begin, and is noted before any of its work:
+/// for the run's result <paramref name="Result"/>, under the plan and the checks as they stand, with the branch as it
+/// was seen (<paramref name="Branch"/> at <paramref name="Tip"/>). From then on it is the current go, and nothing
+/// offered before it is.
+/// </summary>
+internal sealed record OfferLanding(string LandingId, string Result, string? Branch = null, string Tip = "") : EngineeringCommand;
+/// <summary>
+/// What the go <see cref="EngineeringLanding.Id"/> came to, with the evidence of the checks run on it: kept only for
+/// the go that is still the current one, begun by <see cref="OfferLanding"/>. With the landing's state
+/// <see cref="EngineeringLanding.Failed"/> it only ends that go, saying why.
+/// </summary>
 internal sealed record RecordLanding(EngineeringLanding Landing, IReadOnlyList<EngineeringEvidence> Evidence) : EngineeringCommand;
 /// <summary>LlamaTree has started again: what was under way when it closed is held until someone has looked.</summary>
 internal sealed record Restarted : EngineeringCommand;
@@ -125,6 +136,12 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     /// decision doesn't say what they were shown. Either way nothing is changed, and they decide again on what is there now.
     /// </summary>
     public const string StaleDecision = "stale_decision", UnboundDecision = "unbound_decision";
+
+    /// <summary>
+    /// Why what a go at landing came to isn't kept: it isn't the current go any more (another was begun since, or it
+    /// was ended when LlamaTree started again), or the run's result, plan or checks aren't what it was begun for.
+    /// </summary>
+    public const string LateLanding = "late_landing", StaleLanding = "stale_landing";
 
     private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
     private readonly Func<string> newSecret = newSecret ?? (() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)).ToLowerInvariant());
@@ -230,6 +247,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Resume => Phase(run, RunPhase.Paused, RunPhase.Active),
             Cancel => Cancelled(run),
             Restarted => Reopened(run, now),
+            OfferLanding c => Offered(run, c, now),
             RecordLanding c => Landed(run, c),
             RecordPreflight c => Preflown(run, c),
             RecordUsage c => Used(run, c, now),
@@ -999,19 +1017,65 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         return new EngineeringResult();
     }
 
-    /// <summary>Kept only for a run that has a result to take. Its evidence is about the landing commit, and is noted as such: it settles nothing about the candidate.</summary>
+    /// <summary>The run's checks as a go at landing is bound to them: each by its id and version.</summary>
+    private static List<string> Profiles(EngineeringRun run) => [.. run.Checks.Select(c => $"{c.Id}@{c.Version}")];
+
+    /// <summary>
+    /// Notes a go at landing as begun, for a run that has a result to take. Whatever go was still out is ended: there
+    /// is one current go, the last begun.
+    /// </summary>
+    private static EngineeringResult Offered(EngineeringRun run, OfferLanding c, DateTime now)
+    {
+        if (Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException) || run.CandidateTask()?.OutputCommit is not { } candidate) return No("no_result", "This run has no result to take.");
+        if (c.Result != candidate) return No(StaleLanding, "The run's result isn't the commit this was to be prepared for any more.");
+        if (c.LandingId.Length == 0 || run.Landings.Any(l => l.Id == c.LandingId)) return No("landing_exists", "A check against the branch was begun under that id before.");
+        foreach (var open in run.Landings.Where(l => l.State == EngineeringLanding.Pending))
+            open.Abandon("Another check against your branch was begun before this one had finished, so this one came to nothing.");
+        run.Landings.Add(new EngineeringLanding
+        {
+            Id = c.LandingId, State = EngineeringLanding.Pending, PlanRevision = run.PlanRevision, Profiles = Profiles(run), Result = candidate, Tip = c.Tip, Branch = c.Branch, At = now,
+            Note = "This check against your branch has begun, and hasn't come to anything yet.",
+        });
+        if (run.Landings.Count > 20) run.Landings.RemoveRange(0, run.Landings.Count - 20);
+        return new EngineeringResult();
+    }
+
+    /// <summary>
+    /// Kept only for the go that is still the current one, in its place, and only while the run's result, plan and
+    /// checks are what that go was begun for: anything else is late or stale, and is dropped with its evidence. Its
+    /// evidence is about the landing commit, and is noted as such: it settles nothing about the candidate.
+    /// </summary>
     private static EngineeringResult Landed(EngineeringRun run, RecordLanding c)
     {
-        if (Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException)) return No("no_result", "This run has no result to take.");
+        var at = run.Landings.Count - 1;
+        if (at < 0 || run.Landings[at] is not { State: EngineeringLanding.Pending } begun || begun.Id != c.Landing.Id)
+            return No(LateLanding, "That was prepared for a check against the branch that isn't the current one any more, so it isn't kept.");
+        if (c.Landing.State == EngineeringLanding.Failed)
+        {
+            // That it came to nothing is kept whatever has become of the run: it offers nothing, and ends the go.
+            begun.Abandon(c.Landing.Note.Length > 0 ? c.Landing.Note : "This check against your branch came to nothing.");
+            if (c.Landing.Tip.Length > 0) (begun.Tip, begun.Branch) = (c.Landing.Tip, c.Landing.Branch);
+            return new EngineeringResult();
+        }
+        if (Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException) || run.CandidateTask()?.OutputCommit is not { } candidate) return No("no_result", "This run has no result to take.");
+        if (candidate != begun.Result || c.Landing.Result != begun.Result || begun.PlanRevision != run.PlanRevision || !Profiles(run).SequenceEqual(begun.Profiles))
+            return No(StaleLanding, "The run's result, its plan or its checks changed while that was being prepared, so what was prepared isn't kept.");
         foreach (var e in c.Evidence) e.AttemptId = "landing:" + c.Landing.Id;
         run.Evidence.AddRange(c.Evidence);
-        run.Landings.Add(c.Landing);
-        if (run.Landings.Count > 20) run.Landings.RemoveRange(0, run.Landings.Count - 20);
+        (c.Landing.PlanRevision, c.Landing.Profiles) = (begun.PlanRevision, begun.Profiles);
+        // Over, with something to say; one that couldn't be prepared at all failed, and offers nothing.
+        if (c.Landing.Outcome == LandingOutcome.Unknown) c.Landing.Abandon(c.Landing.Note);
+        else c.Landing.State = EngineeringLanding.Done;
+        run.Landings[at] = c.Landing;
         return new EngineeringResult();
     }
 
     private static EngineeringResult Reopened(EngineeringRun run, DateTime now)
     {
+        // A go at landing that was out when LlamaTree closed came to nothing, and says so before anything is offered:
+        // whoever was preparing it is gone, and what it would have come to is late if it ever arrives.
+        foreach (var l in run.Landings.Where(l => l.State == EngineeringLanding.Pending))
+            l.Abandon("LlamaTree closed while this was being checked against your branch, so it came to nothing. Check it against your branch again.");
         if (run.Phase == RunPhase.Cancelled) return new EngineeringResult();
         foreach (var a in run.Attempts.Where(a => a.WorkerId != Host && a.Status is AttemptStatus.Reserved or AttemptStatus.Running or AttemptStatus.Blocked))
         {

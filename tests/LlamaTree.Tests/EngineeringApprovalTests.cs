@@ -373,8 +373,10 @@ public class EngineeringApprovalTests
 
         // Taken onto the person's branch, as it is or moved on since.
         if (moved) f.Repo.Commit(("tests/D.t", "ok\n"));
+        Ok(s.Apply(run, new OfferLanding("l1", candidate, "main", f.Head()), T0));
         var (landing, evidence) = await EngineeringLandings.PrepareAsync(run, candidate, f.Repo.Root, f.Runner, "l1", T0);
         Ok(s.Apply(run, new RecordLanding(landing, evidence), T0));
+        Assert.Equal((EngineeringLanding.Done, run.PlanRevision), (Assert.Single(run.Landings).State, run.Landings[0].PlanRevision));
 
         var (label, reviews, checked_, place) = kind switch
         {
@@ -464,6 +466,10 @@ public class EngineeringApprovalTests
         Assert.All(new[] { shown, told, kept }, n => Assert.Equal((landing.Reviews, landing.Checks), (n["reviews"]!.GetValue<string>(), n["checks"]!.GetValue<string>())));
         Assert.Equal((landing.Outcome, landing.Outcome), (told["outcome"]!.GetValue<string>(), kept["outcome"]!.GetValue<string>()));
         Assert.Equal(shown["reviewsText"]!.GetValue<string>(), kept["reviewScope"]!.GetValue<string>());
+        // It is the go that counts, the same on each: its command is there exactly where something is offered.
+        Assert.All(new[] { shown, told, kept }, n => Assert.Equal(("l1", EngineeringLanding.Done, landing.Takeable), (n["id"]!.GetValue<string>(), n["state"]!.GetValue<string>(), n["current"]!.GetValue<bool>())));
+        Assert.Equal(landing.Takeable ? "git merge --ff-only " + landing.Commit : null, kept["take"]?.GetValue<string>());
+        Assert.Null(page["take"]!["withheld"]);
         // Taking the result itself is still offered as before, with what must be true afterwards.
         Assert.Equal("git merge --ff-only " + candidate, page["take"]!["command"]!.GetValue<string>());
         Assert.Contains("git rev-parse HEAD", page["take"]!["confirm"]!.GetValue<string>());

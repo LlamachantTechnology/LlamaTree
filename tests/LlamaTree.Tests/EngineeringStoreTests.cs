@@ -239,6 +239,87 @@ public class EngineeringStoreTests
         Assert.Equal((2, 2), (saves, told));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_go_at_landing_left_unfinished_when_llamatree_closed_is_failed_with_the_reason_before_anything_is_offered(bool finished)
+    {
+        using var temp = new TempFolder();
+        var store = new EngineeringStore(temp.Path);
+        var (s, run) = EngineeringLandingTests.Verified();
+        await using (var coordinator = new EngineeringCoordinator(run, s, save: store.SaveAsync))
+        {
+            // One go was prepared and kept; the branch moved, and a second was begun.
+            Ok(await coordinator.SendAsync(new OfferLanding("l1", "candidate", "main", "tip1")));
+            Ok(await coordinator.SendAsync(new RecordLanding(EngineeringLandingTests.Made("l1", "tip1"), [])));
+            Ok(await coordinator.SendAsync(new OfferLanding("l2", "candidate", "main", "tip2")));
+            // LlamaTree closes with it still out; or, beside that, once it was kept too.
+            if (finished) Ok(await coordinator.SendAsync(new RecordLanding(EngineeringLandingTests.Made("l2", "tip2"), [])));
+        }
+
+        var (found, problems) = store.Load();
+        Assert.Empty(problems);
+        var loaded = Assert.Single(found);
+        // As it is read, before anyone has told it that LlamaTree started again: nothing of the first go is offered either way.
+        Assert.DoesNotContain("landed-l1", EngineeringBoard.Page(loaded)["take"]!["landing"]!.ToJsonString());
+        Assert.Equal(finished, EngineeringBoard.Page(loaded)["take"]!["withheld"] == null);
+
+        var reopened = await ReopenAsync(store, 100);
+        var now = reopened.Run;
+        var page = EngineeringBoard.Page(now);
+        var record = EngineeringRecord.Build(now, _ => null, T0);
+        var surfaces = new[] { page.ToJsonString(), EngineeringBoard.Panel(now).ToJsonString(), LlamaTree.Panels.EngineeringTools.View(now, "lead").ToJsonString(), record.ToJsonString(), EngineeringRecord.Text(record) };
+        Assert.All(surfaces, t => Assert.DoesNotContain(EngineeringBoard.Take("landed-l1"), t));
+        if (finished)
+        {
+            Assert.Equal(EngineeringLanding.Done, now.Landings[^1].State);
+            Assert.All(surfaces, t => Assert.Contains(EngineeringBoard.Take("landed-l2"), t));
+            Assert.Null(page["take"]!["withheld"]);
+        }
+        else
+        {
+            Assert.Equal((EngineeringLanding.Failed, null), (now.Landings[^1].State, now.Landings[^1].Commit));
+            Assert.Contains("LlamaTree closed", now.Landings[^1].Note);
+            Assert.Null(page["take"]!["command"]);
+            Assert.NotNull(page["take"]!["withheld"]);
+            Assert.Contains("LlamaTree closed", page["take"]!["landing"]!["note"]!.GetValue<string>());
+            // And a result that comes in for it after all is late.
+            Assert.Equal("late_landing", (await reopened.SendAsync(new RecordLanding(EngineeringLandingTests.Made("l2", "tip2"), []))).Code);
+        }
+        // Told once more that it started again, nothing more changes.
+        var version = reopened.Run.Landings.Count;
+        Ok(await reopened.SendAsync(new Restarted()));
+        Assert.Equal((version, now.Landings[^1].State), (reopened.Run.Landings.Count, reopened.Run.Landings[^1].State));
+        await reopened.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task A_run_a_newer_llamatree_saved_while_this_one_was_opening_it_is_held_and_left_exactly_as_it_is()
+    {
+        using var temp = new TempFolder();
+        var store = new EngineeringStore(temp.Path);
+        var (_, run) = EngineeringLandingTests.Verified();
+        store.Save(run);
+        var path = store.PathOf("run1");
+        // Read by this LlamaTree; then a newer one writes it in its own format, before this one has saved anything.
+        var written = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
+        written["schemaVersion"] = EngineeringRun.CurrentSchema + 1;
+        var theirs = written.ToJsonString();
+        var attached = 0;
+        var runs = new EngineeringRuns(temp.Path, attach: _ => attached++, save: r =>
+        {
+            File.WriteAllText(path, theirs);
+            return store.SaveAsync(r);
+        });
+
+        Assert.Contains("newer LlamaTree", Assert.Single(await runs.OpenAsync()));
+        Assert.Contains("newer LlamaTree", runs.HeldOf("run1"));
+        Assert.Contains("newer LlamaTree", await runs.RecoverAsync("run1"));
+        Assert.Equal((0, false), (attached, (await runs.Of("run1")!.SendAsync(new Pause())).Ok));
+        Assert.Equal(theirs, File.ReadAllText(path));   // theirs, to the letter
+        Assert.Equal("run1", Assert.Single(runs.All).RunId);   // and still known here, as held
+    }
+
     [Fact]
     public void A_run_from_a_newer_llamatree_is_left_exactly_as_it_is()
     {

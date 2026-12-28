@@ -93,7 +93,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         switch (tool)
         {
             case "engineering_status":
-                return View(coordinator.Run, session).ToJsonString();
+                return View(coordinator.Run, session, runs.Sight(run.RunId)).ToJsonString();
 
             case "engineering_wait":
             {
@@ -110,7 +110,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 }
                 finally { runs.Changed -= On; }
                 var now = coordinator.Run;
-                return now.Version > after ? View(now, session).ToJsonString()
+                return now.Version > after ? View(now, session, runs.Sight(run.RunId)).ToJsonString()
                     : new JsonObject { ["timedOut"] = true, ["version"] = now.Version, ["next"] = "Nothing has changed. Wait again, or go back to the person: the run carries on without you." }.ToJsonString();
             }
 
@@ -300,7 +300,19 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
     /// is said to be (<see cref="ResultDecision"/>, the same decision the window and the record carry); a worker its own
     /// task and nothing of anyone else's.
     /// </summary>
-    internal static JsonObject View(EngineeringRun run, string session)
+    /// <param name="sight">What is known of the run where it is shown and isn't in the run itself (see <see cref="RunSight"/>). Null: nothing.</param>
+    internal static JsonObject View(EngineeringRun run, string session, RunSight? sight = null)
+    {
+        var view = Seen(run, session, sight);
+        if (sight?.Held is not { } held) return view;
+        // Held: nothing is given out, taken or decided until the run can be saved, and its agents are told so in place of what to do next.
+        view["held"] = held;
+        view["next"] = "This run is held: LlamaTree couldn't save it when it opened it again, so no task is given out, nothing handed in is taken and nothing about it can be changed until it can be saved. "
+            + (run.LeadSessionId == session ? "Tell the person, who can have it tried again in LlamaTree's window: " : "Leave your folder as it is and wait; the person has been told: ") + held;
+        return view;
+    }
+
+    private static JsonObject Seen(EngineeringRun run, string session, RunSight? sight)
     {
         var status = EngineeringScheduler.Status(run);
         var view = new JsonObject { ["runId"] = run.RunId, ["version"] = run.Version, ["planRevision"] = run.PlanRevision, ["status"] = status };
@@ -344,7 +356,14 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             // What the result is said to be, worked out in one place: report it in these terms and no others.
             var decision = ResultDecision.Of(run);
             view["decision"] = decision.ToJson();
-            if (EngineeringBoard.LandingOf(run) is { } landing) view["landing"] = EngineeringBoard.Landing(landing);
+            // What would land on the person's branch: the latest go at it, with a command only when it is the one to take
+            // now. While nothing is offered, landingWithheld says why, and no command from before is to be passed on.
+            if (EngineeringBoard.Offer(run, sight) is { } offer)
+            {
+                if (EngineeringBoard.Latest(offer) is { } landing) view["landing"] = landing;
+                if (offer.Withheld != null) view["landingWithheld"] = offer.Withheld;
+                if (offer.Earlier.Count > 0) view["earlierLandings"] = EngineeringBoard.EarlierGoes(offer);
+            }
             if (RunStatus.Over(status)) view["readOnly"] = true;
             var open = run.Questions.Where(q => q.Status == EngineeringQuestion.Open).ToList();
             if (open.Count > 0) view["waitingForThePerson"] = new JsonArray([.. open.Select(q => (JsonNode)q.Text)]);
@@ -360,7 +379,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 RunStatus.Verified or RunStatus.AcceptedWithException =>
                     $"{decision.Text}. This run is over. Checks: {decision.ChecksText}. Reviews: {decision.ReviewsText}."
                     + string.Concat(decision.Notes.Select(n => " " + n))
-                    + " Report it to the person in exactly these terms, adding nothing the decision doesn't say. The result isn't on any branch of theirs until they put it there.",
+                    + " Report it to the person in exactly these terms, adding nothing the decision doesn't say. The result isn't on any branch of theirs until they put it there."
+                    + (EngineeringBoard.Offer(run, sight) is { Withheld: { } withheld } ? " Give them no command to take it with for now: " + withheld : ""),
                 _ => "The run was stopped.",
             };
             return view;

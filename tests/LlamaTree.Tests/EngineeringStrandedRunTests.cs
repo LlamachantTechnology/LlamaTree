@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LlamaTree.Panels;
 using LlamaTree.Relay;
 using LlamaTree.Teams;
 using LlamaTree.Teams.Engineering;
@@ -169,6 +172,123 @@ public class EngineeringStrandedRunTests
         Assert.Equal(AttemptStatus.Running, Now(run2, Kind(run2, TaskKind.Verification)).Status);
     }
 
+    // ---------------------------------------------------------------- a run that can't be saved when it is opened again
+
+    /// <summary>
+    /// LlamaTree starts again and can't save that it has (or, beside it, can): the run is held as it was kept, with its
+    /// sessions still its own, nothing to decide and nothing given out, until saving works; then it is opened as any
+    /// run is, and what carries out its work is attached to it once, however many asked.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_run_whose_reopening_cant_be_saved_is_held_with_its_sessions_still_its_own_until_it_can_be(bool fails)
+    {
+        using var data = new TempFolder();
+        File.WriteAllText(data.File(EngineeringFeature.FileName), """{ "preview": true }""");
+        var store = new EngineeringStore(data.Path);
+        // As LlamaTree closed: one task at work in a session, the other failed and waiting for the person.
+        var s = Scheduler();
+        var run = new EngineeringRun
+        {
+            RunId = "run1", LeadSessionId = "lead", BaseCommit = "base", Limits = new EngineeringLimits { MaxActive = 2, FixRounds = 0 },
+            Checks = [new CheckProfile { Id = "tests", Name = "Tests", Version = 2 }],
+            Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 2 }],
+        };
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, Plan(Planned("a"), Planned("b"))), T0));
+        foreach (var op in run.Operations.Where(o => o.Kind == EngineeringOperation.Launch).ToList())
+            Ok(s.Apply(run, new OperationDone(op.OperationId, "session-" + run.TaskOf(run.Attempt(op.AttemptId)!.TaskId)!.Key), T0));
+        var (a, b) = (run.Tasks.Single(t => t.Key == "a"), run.Tasks.Single(t => t.Key == "b"));
+        Ok(s.Apply(run, new Acknowledge(Now(run, a).AttemptId), T0));
+        Ok(s.Apply(run, new Acknowledge(Now(run, b).AttemptId), T0));
+        Ok(s.Apply(run, new Fail(Now(run, b).AttemptId, "Its session ended."), T0));
+        Assert.Equal((WorkStatus.Running, WorkStatus.Failed), (a.Status, b.Status));
+        store.Save(run);
+        var kept = File.ReadAllText(store.PathOf("run1"));
+
+        var refuse = fails;
+        var attached = new ConcurrentQueue<string>();
+        var runs = new EngineeringRuns(data.Path, attach: c => attached.Enqueue(c.Run.RunId),
+            save: r => refuse ? Task.FromException(new IOException("The disk is full.")) : store.SaveAsync(r));
+        var problems = await runs.OpenAsync();
+        var coordinator = runs.Of("run1")!;
+        JsonNode Row(JsonObject page, string id) => page["tasks"]!.AsArray().Single(t => t!["id"]!.GetValue<string>() == id)!;
+
+        if (!fails)
+        {
+            // The same run with a save that works: opened, what was at work held for the person, and each control there.
+            Assert.Empty(problems);
+            Assert.Null(runs.HeldOf("run1"));
+            Assert.Equal(["run1"], attached);
+            var open = runs.PageOf(coordinator.Run);
+            Assert.Null(open["quarantined"]);
+            Assert.Equal(("release", "retry"), (Row(open, a.Id)["again"]!.GetValue<string>(), Row(open, b.Id)["again"]!.GetValue<string>()));
+            Ok(await coordinator.SendAsync(new Pause()));
+            return;
+        }
+
+        // Said, where the app's log and the person will see it.
+        Assert.Contains("The disk is full.", Assert.Single(problems));
+        Assert.Contains("The disk is full.", runs.HeldOf("run1"));
+        Assert.Empty(attached);   // nothing carries out its work
+        // Its sessions are still its own: not free for another team, and not anyone's to drive.
+        Assert.Equal(("run1", "run1"), (runs.RunOf("session-a")?.RunId, runs.RunOf("lead")?.RunId));
+        Assert.True(runs.Working("session-a"));
+        Assert.NotNull(runs.Refusal("someone", "send_prompt", "session-a"));
+        Assert.Contains("leading an engineering run", runs.WhyNotWorkflow("lead"));
+        // Shown with the problem and with nothing to press: what it shows of its tasks is as it was kept, which nobody has looked at.
+        var page = runs.PageOf(coordinator.Run);
+        Assert.Contains("The disk is full.", page["quarantined"]!.GetValue<string>());
+        Assert.All(page["tasks"]!.AsArray(), t => Assert.Equal((null, false), (t!["again"]?.GetValue<string>(), t["canAccept"]!.GetValue<bool>())));
+        Assert.Equal((false, false), (page["canFix"]!.GetValue<bool>(), page["needsYou"]!.GetValue<bool>()));
+        Assert.Null(page["take"]);
+        var panel = runs.PanelOf(coordinator.Run);
+        Assert.Contains("The disk is full.", panel.ToJsonString());
+        Assert.Equal("Held", panel["badge"]!["text"]!.GetValue<string>());
+
+        // Nothing is given out and nothing decided, also once the disk is well: not until the run has been opened properly.
+        refuse = false;
+        var free = coordinator.Run.Workers.First(w => w.SessionId == "session-b");
+        foreach (var command in new EngineeringCommand[] { new Pause(), new Cancel(), new Tick(), new Retry(b.Id, DecisionBinding.Of(coordinator.Run, coordinator.Run.TaskOf(b.Id)!)), new ClaimTask("c1", free.Id, b.Id) })
+            Assert.Equal((false, EngineeringCoordinator.Quarantined), ((await coordinator.SendAsync(command)).Ok, (await coordinator.SendAsync(command)).Code));
+        var mcp = new PanelMcp(new PanelStore(data.File("panels.json")), engineering: runs);
+        async Task<(bool Refused, string Text)> CallAsync(string session, string tool, object args)
+        {
+            var message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 1, ["method"] = "tools/call", ["params"] = new JsonObject { ["name"] = tool, ["arguments"] = JsonSerializer.SerializeToNode(args) } };
+            var reply = (await mcp.HandleAsync(session, JsonDocument.Parse(message.ToJsonString()).RootElement, default))!;
+            return (reply["result"]!["isError"]!.GetValue<bool>(), reply["result"]!["content"]![0]!["text"]!.GetValue<string>());
+        }
+        var told = JsonNode.Parse((await CallAsync("lead", "engineering_status", new { })).Text)!;
+        Assert.Contains("The disk is full.", told["held"]!.GetValue<string>());
+        Assert.Contains("held", told["next"]!.GetValue<string>());
+        var at = Now(coordinator.Run, coordinator.Run.TaskOf(a.Id)!);
+        var handIn = await CallAsync("session-a", "engineering_submit", new { requestId = "s1", taskId = a.Id, attemptId = at.AttemptId, handoffId = at.HandoffId, summary = "Done." });
+        Assert.True(handIn.Refused);
+        Assert.StartsWith(EngineeringCoordinator.Quarantined, handIn.Text);
+        Assert.Equal(kept, File.ReadAllText(store.PathOf("run1")));   // the run on disk: exactly as it was kept
+        Assert.Equal(AttemptStatus.Running, Now(coordinator.Run, coordinator.Run.TaskOf(a.Id)!).Status);
+
+        // Tried again while saving still fails: held still, and said why.
+        refuse = true;
+        Assert.Contains("The disk is full.", await runs.RecoverAsync("run1"));
+        Assert.Empty(attached);
+        Assert.NotNull(runs.HeldOf("run1"));
+
+        // Saving works again, and it is tried from several sides at once (the person, and the clock): opened once.
+        refuse = false;
+        var tries = await Task.WhenAll(Task.Run(() => runs.RecoverAsync("run1")), Task.Run(() => runs.RecoverAsync("run1")), Task.Run(async () => { await runs.TickAsync(T0); return (string?)null; }));
+        Assert.All(tries, Assert.Null);
+        Assert.Null(await runs.RecoverAsync("run1"));
+        Assert.Equal(["run1"], attached);
+        Assert.Null(runs.HeldOf("run1"));
+        // And it is as any run opened again: what was at work is held for the person, who has each control back.
+        var opened = runs.PageOf(coordinator.Run);
+        Assert.Null(opened["quarantined"]);
+        Assert.Equal(("release", "retry"), (Row(opened, a.Id)["again"]!.GetValue<string>(), Row(opened, b.Id)["again"]!.GetValue<string>()));
+        Assert.Equal(AttemptStatus.Interrupted, Now(coordinator.Run, coordinator.Run.TaskOf(a.Id)!).Status);
+        Ok(await coordinator.SendAsync(new Pause()));
+    }
+
     // ---------------------------------------------------------------- what the person is given to take
 
     [Fact]
@@ -204,8 +324,10 @@ public class EngineeringStrandedRunTests
         Ok(s.Apply(run, new RecordChecks(go.AttemptId, [passed]), T0));
         Review(s, run, "clean");
         Assert.Equal(ResultLabel.Verified, ResultDecision.Of(run).Label);
-        Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l1", Tip = "tip", Commit = "landed", Tree = "tree-landed", Outcome = LandingOutcome.Passed, Note = "Passes.", At = T0 }, []), T0));
-        Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l2", Tip = "tip2", Commit = "landed2", Tree = "tree-bad", Outcome = LandingOutcome.NotPassed, Note = "Fails.", At = T0 }, []), T0));
+        Ok(s.Apply(run, new OfferLanding("l1", "candidate", "main", "tip"), T0));
+        Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l1", Tip = "tip", Result = "candidate", Commit = "landed", Tree = "tree-landed", Outcome = LandingOutcome.Passed, Note = "Passes.", At = T0 }, []), T0));
+        Ok(s.Apply(run, new OfferLanding("l2", "candidate", "main", "tip2"), T0));
+        Ok(s.Apply(run, new RecordLanding(new EngineeringLanding { Id = "l2", Tip = "tip2", Result = "candidate", Commit = "landed2", Tree = "tree-bad", Outcome = LandingOutcome.NotPassed, Note = "Fails.", At = T0 }, []), T0));
 
         var record = EngineeringRecord.Build(run, reference => reference == "log1" ? "sum 10\n" : null, T0);
         Assert.Equal((true, "candidate", "tree-of-candidate", "base"),

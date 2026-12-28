@@ -72,6 +72,13 @@ internal sealed partial class AppHost
             Post(EngineeringMessage(runs));
         });
         foreach (var lead in runs.All.Select(r => r.LeadSessionId).Distinct().ToList()) ShowRunPanel(runs, lead);
+        // What a run kept as ready to take was checked for the branch as it was before LlamaTree closed: each is
+        // offered again only once its branch is seen to be there still. Read in the background; it changes nothing kept.
+        foreach (var run in runs.All.Where(r => EngineeringBoard.Result(r) != null).ToList())
+        {
+            var (id, folder) = (run.RunId, LandingFolder(run));
+            _ = Task.Run(() => runs.RevalidateAsync(id, folder));
+        }
         runs.KeepTime();
         return runs;
     }
@@ -150,6 +157,9 @@ internal sealed partial class AppHost
         _ = Task.Delay(700).ContinueWith(_ => RunOnUi(() => { if (s.IsRunning) s.Write("\r"); }), TaskScheduler.Default);
     }
 
+    /// <summary>The folder whose branch a run's result would be taken onto: its lead's, or the repository's when that session is gone.</summary>
+    private string LandingFolder(EngineeringRun run) => sessions.TryGetValue(run.LeadSessionId, out var led) ? led.Info.Directory : run.RepoIdentity;
+
     /// <summary>The runs as the page shows them: one for each lead (its latest that wasn't stopped), and whether a new one can be started.</summary>
     private object EngineeringMessage() => EngineeringMessage(engineering);
 
@@ -157,13 +167,7 @@ internal sealed partial class AppHost
     {
         type = "engineering",
         enabled = runs?.Enabled == true,
-        runs = (runs?.All ?? []).Select(r => r.LeadSessionId).Distinct().Select(lead => EngineeringBoard.Shown(runs!.All, lead)).OfType<EngineeringRun>().Select(r =>
-        {
-            var page = EngineeringBoard.Page(r);
-            if (runs!.TroubleOf(r.RunId) is { } trouble) page["trouble"] = trouble;
-            if (runs.Landing(r.RunId)) page["landing"] = true;
-            return page;
-        }),
+        runs = (runs?.All ?? []).Select(r => r.LeadSessionId).Distinct().Select(lead => EngineeringBoard.Shown(runs!.All, lead)).OfType<EngineeringRun>().Select(r => runs!.PageOf(r)),
         // The sessions with a run that's over, stopped ones included: what it left behind can be cleared up from their menu.
         finished = (runs?.All ?? []).Where(r => RunStatus.Over(EngineeringScheduler.Status(r))).Select(r => r.LeadSessionId).Distinct(),
         limits = new
@@ -180,7 +184,7 @@ internal sealed partial class AppHost
         try
         {
             if (EngineeringBoard.Shown(runs.All, lead) is not { } run) { panelStore.Close(lead, EngineeringBoard.PanelId); return; }
-            using var doc = JsonDocument.Parse(EngineeringBoard.Panel(run).ToJsonString());
+            using var doc = JsonDocument.Parse(runs.PanelOf(run).ToJsonString());
             panelStore.Show(lead, doc.RootElement);
         }
         catch (PanelException ex)
@@ -257,7 +261,7 @@ internal sealed partial class AppHost
         {
             // The run written down to be checked again without LlamaTree; shown in its folder, sent nowhere.
             var run = coordinator.Run;
-            var record = EngineeringRecord.Build(run, reference => runs.Store.ReadArtifact(run.RunId, reference), DateTime.UtcNow);
+            var record = runs.RecordOf(run, DateTime.UtcNow);
             try
             {
                 var path = runs.Store.WriteRecord(run.RunId, record.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), EngineeringRecord.Text(record));
@@ -273,9 +277,22 @@ internal sealed partial class AppHost
         if (type == "engineering.land")
         {
             // What would land on the lead's branch as it is now: the result, or the result combined with it and checked.
-            var lead = coordinator.Run.LeadSessionId;
-            var folder = sessions.TryGetValue(lead, out var led) ? led.Info.Directory : coordinator.Run.RepoIdentity;
-            runs.Land(coordinator.Run.RunId, folder, new CheckRunner(runs.Store));
+            _ = runs.Land(coordinator.Run.RunId, LandingFolder(coordinator.Run), new CheckRunner(runs.Store));
+            return null;
+        }
+
+        if (type == "engineering.target")
+        {
+            // The run is about to be shown to be acted on: its branch is looked at again, and what was checked for it
+            // as it was is offered only if it is still there. Nothing is changed; the page is sent again if that differs.
+            await runs.RevalidateAsync(coordinator.Run.RunId, LandingFolder(coordinator.Run));
+            return null;
+        }
+
+        if (type == "engineering.recover")
+        {
+            // A run held because it couldn't be saved when LlamaTree opened it again: tried once more.
+            if (await runs.RecoverAsync(coordinator.Run.RunId) is { } still) throw new ArgumentException(still);
             return null;
         }
 

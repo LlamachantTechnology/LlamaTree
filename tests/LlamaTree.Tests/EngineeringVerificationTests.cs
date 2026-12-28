@@ -556,6 +556,31 @@ public class EngineeringVerificationTests
         Assert.Empty(taken.Missing);
     }
 
+    [Fact]
+    public async Task G6_a_branch_that_is_at_the_result_already_is_said_to_hold_it_and_isnt_offered_it_again()
+    {
+        using var f = new Fixture();
+        f.Start(Project);
+        var profile = Fixture.Profile(Named("reads"));
+        var candidate = f.Branch("work", ("tests/C.t", "ok\n"), ("lib.py", "x = 2\n"));
+        await ResultAsync(f, profile, candidate);
+
+        // Not taken yet: the result itself is what would land, with the one command that takes it.
+        var (before, _) = await EngineeringLandings.PrepareAsync(f.Run, candidate, f.Repo.Root, f.Runner, "l1", DateTime.UtcNow);
+        Assert.Equal((LandingOutcome.AsItIs, candidate, true), (before.Outcome, before.Commit, before.Takeable));
+
+        // The person takes it, as they were told to. Asked again, the branch is said to hold it: there is nothing to apply.
+        f.Repo.Git("merge", "-q", "--ff-only", candidate);
+        Assert.Equal(candidate, f.Head());
+        var (after, evidence) = await EngineeringLandings.PrepareAsync(f.Run, candidate, f.Repo.Root, f.Runner, "l2", DateTime.UtcNow);
+        Assert.Equal((LandingOutcome.Taken, null, false), (after.Outcome, after.Commit, after.Takeable));
+        Assert.Contains("already holds the result", after.Note);
+        Assert.Contains("exactly the result", after.Note);
+        Assert.Empty(evidence);
+        Assert.Null(EngineeringBoard.Landing(after, current: false, historical: false)["command"]);
+        Assert.True(EngineeringBoard.Landing(after, current: false, historical: false)["contained"]!.GetValue<bool>());
+    }
+
     // ---------------------------------------------------------------- the one policy
 
     /// <summary>A go that ended well, as the runner leaves it: a build, then a step that ran <paramref name="ran"/> tests.</summary>

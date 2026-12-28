@@ -36,7 +36,9 @@ internal sealed class EngineeringLanding
     public string? State { get; set; }
     /// <summary>The plan it was prepared under. Null: not noted.</summary>
     public int? PlanRevision { get; set; }
-    /// <summary>The commit the person's branch was at.</summary>
+    /// <summary>The run's checks as they stood when this go began, each as "id@version": what it came to is kept only while they are still that. Empty: not noted.</summary>
+    public List<string> Profiles { get; set; } = [];
+    /// <summary>The commit the person's branch was at: as seen when the go began, then as it was when what is offered was checked.</summary>
     public string Tip { get; set; } = "";
     public string? Branch { get; set; }
     /// <summary>The commit to take, when there is one.</summary>
@@ -83,11 +85,29 @@ internal sealed class EngineeringLanding
 
     /// <summary>Whether <see cref="Commit"/> can be taken as checked.</summary>
     public bool Takeable => Commit != null && Outcome is LandingOutcome.AsItIs or LandingOutcome.Passed;
+
+    /// <summary>
+    /// Where the go stands, for one kept before that was noted too: such a one was kept only once it was over, and
+    /// had failed when it couldn't be prepared at all.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string Stands => State ?? (Outcome == LandingOutcome.Unknown ? Failed : Done);
+
+    /// <summary>Ends a go that came to nothing: it offers no commit, and says why.</summary>
+    public void Abandon(string why) => (State, Outcome, Commit, Tree, Reviewed, Reviews, Checks, Label, Note) = (Failed, LandingOutcome.Unknown, null, null, null, null, null, null, why);
 }
 
 /// <summary>Prepares an <see cref="EngineeringLanding"/>: all in Git's object store, so nobody's folder, index or branch is touched.</summary>
 internal static class EngineeringLandings
 {
+    /// <summary>Where the person's branch is now: the commit <paramref name="folder"/> is at and the branch checked out there. Null for what can't be read (no commit yet, no branch checked out).</summary>
+    public static async Task<(string? Tip, string? Branch)> WhereAsync(string folder, CancellationToken ct = default)
+    {
+        var head = await GitService.RunAsync(folder, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], ct: ct);
+        var on = await GitService.RunAsync(folder, ["symbolic-ref", "-q", "--short", "HEAD"], ct: ct);
+        return (head.Ok && head.Text.Trim() is { Length: >= 40 } at ? at : null, on.Ok && on.Text.Trim().Length > 0 ? on.Text.Trim() : null);
+    }
+
     /// <summary>
     /// What would land if the result <paramref name="candidate"/> of <paramref name="run"/> were taken onto the branch
     /// checked out in <paramref name="folder"/> as it is now, with the evidence of the checks run for it (none when the
@@ -105,12 +125,7 @@ internal static class EngineeringLandings
         }
 
         var verifier = new Verifier(checks);
-        async Task<(string? Tip, string? Branch)> WhereAsync()
-        {
-            var head = await GitService.RunAsync(folder, ["rev-parse", "--verify", "-q", "HEAD^{commit}"], ct: ct);
-            var on = await GitService.RunAsync(folder, ["symbolic-ref", "-q", "--short", "HEAD"], ct: ct);
-            return (head.Ok && head.Text.Trim() is { Length: >= 40 } at ? at : null, on.Ok && on.Text.Trim().Length > 0 ? on.Text.Trim() : null);
-        }
+        Task<(string? Tip, string? Branch)> WhereAsync() => EngineeringLandings.WhereAsync(folder, ct);
         async Task<string?> TreeAsync(string commit) =>
             await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct) is { Ok: true } t && t.Text.Trim().Length >= 40 ? t.Text.Trim() : null;
 
@@ -132,6 +147,16 @@ internal static class EngineeringLandings
             return As(LandingOutcome.Unknown, "The result couldn't be combined with your branch: " + combined.Error);
         (landing.Commit, landing.Tree) = (commit, combined.Tree);
 
+        // The branch holds the result already, so taking it would apply nothing: said as that, and told apart from a
+        // branch the result still has to be put on. Looked at first, since a branch that is at the very commit of
+        // the result is both, and nothing is to be offered for it.
+        if (commit == tip)
+        {
+            landing.Commit = null;
+            return As(LandingOutcome.Taken, tip == candidate
+                ? "Your branch already holds the result: it is at exactly the result's commit, so there is nothing to take."
+                : "Your branch already holds the result. If it holds more besides, that as a whole is yours to check.");
+        }
         if (commit == candidate)
         {
             // The same commit: that shows it is unchanged, and nothing else. What its checks and its reviews came to is
@@ -145,11 +170,6 @@ internal static class EngineeringLandings
             }
             return As(LandingOutcome.AsItIs, "Your branch hasn't moved from what the result builds on, so the result itself is what lands, unchanged. That it is the same commit says only that: "
                 + (decision.Commit == candidate ? $"what the run showed of it stands as it was. {decision.Text}. Checks: {decision.ChecksText}. Reviews: {decision.ReviewsText}." : "what the run showed of it isn't known here."));
-        }
-        if (commit == tip)
-        {
-            landing.Commit = null;
-            return As(LandingOutcome.Taken, "Your branch already holds the result. If it holds more besides, that as a whole is yours to check.");
         }
 
         // The branch moved. What would land is the two together, which nobody has checked yet: kept, then checked by

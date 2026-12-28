@@ -2,6 +2,9 @@ using System.Collections.Concurrent;
 
 namespace LlamaTree.Teams.Engineering;
 
+/// <summary>Prepares what would land for a run's result <paramref name="candidate"/>, as the go with the id <paramref name="id"/>.</summary>
+internal delegate Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> LandingWork(EngineeringRun run, string candidate, string id, CancellationToken ct);
+
 /// <summary>What the person chose for a new run: its goal, who takes part, its limits and its checks. None of it comes from an agent.</summary>
 /// <param name="WorkersChoose">Whether someone who writes and is free takes their next task themselves, rather than being given it.</param>
 internal sealed record EngineeringStart(string Goal, IReadOnlyList<EngineeringRole> Roles, IReadOnlyList<CheckProfile> Checks, EngineeringLimits? Limits = null,
@@ -15,7 +18,8 @@ internal sealed record EngineeringStart(string Goal, IReadOnlyList<EngineeringRo
 /// </summary>
 /// <param name="teams">The fixed workflows' teams, so a session leading or working in one can't lead a run. Null: none (tests).</param>
 /// <param name="attach">Called for each run as it's opened or started, to carry out what it needs done (<see cref="EngineeringDispatch"/>).</param>
-internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null, Action<EngineeringCoordinator>? attach = null, Func<string>? newId = null)
+/// <param name="save">Keeps a run in place of the store, for a test to refuse a save. Null: the store's own.</param>
+internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null, Action<EngineeringCoordinator>? attach = null, Func<string>? newId = null, Func<EngineeringRun, Task>? save = null)
 {
     private readonly ConcurrentDictionary<string, EngineeringCoordinator> runs = new(StringComparer.Ordinal);
     private readonly Func<string> newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
@@ -44,41 +48,126 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     public EngineeringStore Store { get; } = new(dataFolder);
 
     private readonly ConcurrentDictionary<string, CancellationTokenSource> landing = new(StringComparer.Ordinal);
+    // By run, and never kept: the go at landing that was prepared (or seen to still hold for the branch) since
+    // LlamaTree started, and why nothing is offered when what a go came to couldn't be kept.
+    private readonly ConcurrentDictionary<string, string> offered = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> unoffered = new(StringComparer.Ordinal);
 
     /// <summary>Whether what would land on the person's branch is being prepared for this run now.</summary>
     public bool Landing(string runId) => landing.ContainsKey(runId);
 
+    /// <summary>What is known of a run here and isn't in the run itself: every place that shows the run shows it with this (see <see cref="RunSight"/>).</summary>
+    public RunSight Sight(string runId) => new(offered.GetValueOrDefault(runId), unoffered.GetValueOrDefault(runId), Landing(runId), HeldOf(runId));
+
     /// <summary>
     /// Prepares what would land if the run's result were taken onto the branch checked out in <paramref name="folder"/>
     /// (see <see cref="EngineeringLandings"/>), in the background: its checks can take as long as the run's own. One at
-    /// a time for a run. Throws <see cref="ArgumentException"/> in words for the person when it can't begin.
+    /// a time for a run. From the moment it is asked for, nothing offered before is offered any more: the go is noted
+    /// in the run as begun before any of its work, and what it comes to is kept only as that go's. When something of
+    /// that can't be kept, the person is still told (<see cref="RunSight.Unoffered"/>), and is offered nothing until
+    /// they try again. Throws <see cref="ArgumentException"/> in words for the person when it can't begin. The task
+    /// ends when the go is over, however it came out; it doesn't fail.
     /// </summary>
-    public void Land(string runId, string folder, CheckRunner checks)
+    /// <param name="prepare">Does the preparing, in place of <see cref="EngineeringLandings.PrepareAsync"/> (tests).</param>
+    public Task Land(string runId, string folder, CheckRunner checks, LandingWork? prepare = null)
     {
         var coordinator = Of(runId) ?? throw new ArgumentException("That run isn't here any more.");
-        var run = coordinator.Run;
-        if (EngineeringBoard.Result(run) is not { } result) throw new ArgumentException("This run has no result to take yet.");
+        if (HeldOf(runId) != null) throw new ArgumentException("This run is held until it can be saved, so nothing is prepared for it.");
+        if (EngineeringBoard.Result(coordinator.Run) is not { } result) throw new ArgumentException("This run has no result to take yet.");
+        prepare ??= (r, candidate, id, ct) => EngineeringLandings.PrepareAsync(r, candidate, folder, checks, id, DateTime.UtcNow, ct);
         var stop = new CancellationTokenSource();
-        if (!landing.TryAdd(runId, stop)) throw new ArgumentException("That is already being prepared.");
-        Changed?.Invoke(run);
-        _ = Task.Run(async () =>
+        if (!landing.TryAdd(runId, stop))
         {
+            stop.Dispose();
+            throw new ArgumentException("That is already being prepared.");
+        }
+        // Asked for again, so the branch may not be where it was: what was offered for it is not offered from here on.
+        offered.TryRemove(runId, out _);
+        unoffered.TryRemove(runId, out _);
+        Changed?.Invoke(coordinator.Run);
+        return Task.Run(async () =>
+        {
+            string? untold = null;
             try
             {
-                var (made, evidence) = await EngineeringLandings.PrepareAsync(run, result.Commit, folder, checks, newId(), DateTime.UtcNow, stop.Token);
-                await coordinator.SendAsync(new RecordLanding(made, evidence));
+                untold = await LandAsync(coordinator, result.Commit, folder, newId(), prepare, stop.Token);
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                await coordinator.SendAsync(new RecordLanding(new EngineeringLanding { Id = newId(), At = DateTime.UtcNow, Note = "It couldn't be prepared: " + ex.Message }, []));
+                untold = "The result couldn't be checked against your branch, so nothing is offered to take: " + ex.Message + " Try again.";
             }
             finally
             {
+                if (untold != null) unoffered[runId] = untold;
                 landing.TryRemove(runId, out _);
                 stop.Dispose();
                 Changed?.Invoke(coordinator.Run);
             }
         });
+    }
+
+    /// <summary>
+    /// One go at landing, from noting it as begun to keeping what it came to. Null when the run itself says how it came
+    /// out; else what the person is to be told because the run couldn't be made to say it.
+    /// </summary>
+    private async Task<string?> LandAsync(EngineeringCoordinator coordinator, string candidate, string folder, string id, LandingWork prepare, CancellationToken ct)
+    {
+        var runId = coordinator.Run.RunId;
+        var (tip, branch) = await EngineeringLandings.WhereAsync(folder, ct);
+        var begun = await coordinator.SendAsync(new OfferLanding(id, candidate, branch, tip ?? ""));
+        if (!begun.Ok)
+            return $"LlamaTree couldn't note that it was about to check the result against your branch, so it didn't begin, and nothing is offered to take: {begun.Message} Try again once that is put right.";
+
+        string failure;
+        try
+        {
+            var (made, evidence) = await prepare(coordinator.Run, candidate, id, ct);
+            made.Id = id;
+            // The branch once more, before anything is offered for it: what was prepared is for the branch as it was read then.
+            var (now, on) = made.Takeable ? await EngineeringLandings.WhereAsync(folder, ct) : (made.Tip, made.Branch);
+            if (now != made.Tip || on != made.Branch)
+                failure = $"Your branch moved while this was being prepared (it was at {Short(made.Tip)} and is at {Short(now)} now), so what was prepared isn't offered. Check it against your branch again.";
+            else
+            {
+                var kept = await coordinator.SendAsync(new RecordLanding(made, evidence));
+                if (kept.Ok)
+                {
+                    if (coordinator.Run.Landings.LastOrDefault() is { State: EngineeringLanding.Done } last && last.Id == id) offered[runId] = id;
+                    return null;
+                }
+                failure = (made.Outcome == LandingOutcome.Unknown ? made.Note + " " : "") + "What this check against your branch came to couldn't be kept, so it isn't offered: " + kept.Message;
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            failure = "It couldn't be prepared: " + ex.Message;
+        }
+        // It failed, or what it came to wasn't kept. That much is kept when it can be, so that the run itself says
+        // nothing is offered; when even that can't be, the person is told all the same.
+        var ended = await coordinator.SendAsync(new RecordLanding(new EngineeringLanding { Id = id, State = EngineeringLanding.Failed, At = DateTime.UtcNow, Note = failure }, []));
+        return ended.Ok ? null : $"{failure} That couldn't be kept with the run either, so nothing is offered to take until it is tried again: {ended.Message}";
+    }
+
+    private static string Short(string? commit) => commit is { Length: > 0 } ? commit[..Math.Min(10, commit.Length)] : "no commit LlamaTree could read";
+
+    /// <summary>
+    /// Looks at the person's branch again for a go at landing that was kept as done: it is the one to take only once
+    /// it is seen that the branch in <paramref name="folder"/> is still where that go checked it. Called when LlamaTree
+    /// has started again and whenever the run is about to be shown to be acted on. It reads, and changes nothing kept.
+    /// </summary>
+    public async Task RevalidateAsync(string runId, string folder)
+    {
+        if (Of(runId) is not { } coordinator || Landing(runId) || HeldOf(runId) != null) return;
+        if (EngineeringBoard.Offer(coordinator.Run) is not { Latest: { Takeable: true, Stands: EngineeringLanding.Done } latest }) return;
+        (string? Tip, string? Branch) where;
+        try { where = await EngineeringLandings.WhereAsync(folder); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return; }   // not seen: it stays as it was
+        if (Landing(runId)) return;
+        var was = offered.GetValueOrDefault(runId);
+        var holds = where.Tip == latest.Tip && where.Branch == latest.Branch;
+        if (holds) offered[runId] = latest.Id;
+        else if (was == latest.Id) offered.TryRemove(runId, out _);
+        if (offered.GetValueOrDefault(runId) != was) Changed?.Invoke(coordinator.Run);
     }
 
     private readonly ConcurrentDictionary<string, string> trouble = new(StringComparer.Ordinal);
@@ -97,6 +186,73 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// <summary>Whether the preview is on for this profile. Off, no run is started; those there already can still be read and stopped.</summary>
     public bool Enabled => EngineeringFeature.Enabled(dataFolder);
 
+    /// <summary>The run as the window shows it: all of it, with what is known of it here and not in the run itself.</summary>
+    public System.Text.Json.Nodes.JsonObject PageOf(EngineeringRun run)
+    {
+        var page = EngineeringBoard.Page(run, Sight(run.RunId));
+        if (TroubleOf(run.RunId) is { } trouble) page["trouble"] = trouble;
+        if (Landing(run.RunId)) page["landing"] = true;
+        return page;
+    }
+
+    /// <summary>The lead's Run panel for the run, as <see cref="PageOf"/> is its page.</summary>
+    public System.Text.Json.Nodes.JsonObject PanelOf(EngineeringRun run) => EngineeringBoard.Panel(run, Sight(run.RunId));
+
+    /// <summary>The run's record, as <see cref="PageOf"/> is its page.</summary>
+    public System.Text.Json.Nodes.JsonObject RecordOf(EngineeringRun run, DateTime now) => EngineeringRecord.Build(run, reference => Store.ReadArtifact(run.RunId, reference), now, Sight(run.RunId));
+
+    // ---------------------------------------------------------------- a run that couldn't be saved when it was opened
+
+    private readonly ConcurrentDictionary<string, string> held = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim recovering = new(1, 1);
+
+    /// <summary>
+    /// Why a run is held, in words for the person; null when it isn't. A run is held when LlamaTree read it and then
+    /// couldn't save that it had started again (<see cref="Restarted"/>): it stays known here exactly as it was kept,
+    /// so its sessions are still its own and nobody else's, and it takes no command, has nothing carrying out its
+    /// work and shows nothing to decide, until <see cref="RecoverAsync"/> gets it saved.
+    /// </summary>
+    public string? HeldOf(string runId) => held.GetValueOrDefault(runId);
+
+    private void Hold(EngineeringCoordinator coordinator, string? why)
+    {
+        var text = "LlamaTree couldn't save this run when it opened it again, so it is held as it was kept: nothing is given out, nothing handed in is taken and nothing can be decided or taken from it until it can be saved. "
+            + (why ?? "") + " Nothing of it was changed or lost. Once that is put right, have it tried again.";
+        held[coordinator.Run.RunId] = text;
+        coordinator.Hold(text);
+    }
+
+    /// <summary>
+    /// Tries again to open a run that is held: once it can be saved it is opened as any run is, and what carries out
+    /// its work is attached to it, once, however many ask at the same moment and however often it was tried before.
+    /// Null when the run is open (now, or already); else why it is still held, in words for the person.
+    /// </summary>
+    public async Task<string?> RecoverAsync(string runId)
+    {
+        if (Of(runId) is not { } coordinator) return "That run isn't here any more.";
+        await recovering.WaitAsync();
+        try
+        {
+            if (HeldOf(runId) == null) return null;   // opened meanwhile: nothing is attached a second time
+            var opened = await coordinator.SendAsync(new Restarted());
+            if (!opened.Ok)
+            {
+                Hold(coordinator, opened.Message);
+                Changed?.Invoke(coordinator.Run);
+                return HeldOf(runId);
+            }
+            held.TryRemove(runId, out _);
+            coordinator.Hold(null);
+            attach?.Invoke(coordinator);
+        }
+        finally
+        {
+            recovering.Release();
+        }
+        Changed?.Invoke(coordinator.Run);
+        return null;
+    }
+
     public IReadOnlyList<EngineeringRun> All => [.. runs.Values.Select(c => c.Run)];
 
     public EngineeringCoordinator? Of(string runId) => runs.GetValueOrDefault(runId);
@@ -106,7 +262,8 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
 
     /// <summary>
     /// Opens every run kept on disk. Call once, before any agent's call is taken: until then nobody is known to be in
-    /// a run. What couldn't be opened, in words for the person.
+    /// a run. What couldn't be opened, in words for the person. A run that was read and then couldn't be saved is
+    /// among them, and is held (<see cref="HeldOf"/>).
     /// </summary>
     public async Task<List<string>> OpenAsync()
     {
@@ -114,10 +271,20 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         foreach (var run in found)
         {
             var coordinator = Add(run);
+            // It takes nothing from anyone until it has been told that LlamaTree started again, and that was saved.
+            coordinator.Hold("LlamaTree is still opening this run.");
             // Whatever was under way when LlamaTree closed is held until someone has looked: nothing starts twice.
-            var held = await coordinator.SendAsync(new Restarted());
-            if (!held.Ok) problems.Add($"The engineering run {run.RunId} couldn't be reopened: {held.Message}");
-            else attach?.Invoke(coordinator);
+            var opened = await coordinator.SendAsync(new Restarted());
+            if (opened.Ok)
+            {
+                coordinator.Hold(null);
+                attach?.Invoke(coordinator);
+                continue;
+            }
+            // Not saved, so not opened: it stays here as it was kept (its sessions are still its own), held, with
+            // nothing attached to carry out its work, until it can be saved (RecoverAsync).
+            Hold(coordinator, opened.Message);
+            problems.Add($"The engineering run {run.RunId} couldn't be reopened: {opened.Message}");
         }
         return problems;
     }
@@ -142,6 +309,12 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         foreach (var c in runs.Values.ToList())
         {
             var run = c.Run;
+            // A run held because it couldn't be saved is tried again by the clock too: a file another program had open is free again soon.
+            if (HeldOf(run.RunId) != null)
+            {
+                await RecoverAsync(run.RunId);
+                continue;
+            }
             if (run.Phase == RunPhase.Cancelled) continue;
             var late = run.Attempts.Any(a => AttemptStatus.Active(a.Status) && !a.Overdue && a.Deadline is { } due && due <= at);
             // A task left for a free worker to take, which nobody took: given out after all.
@@ -173,7 +346,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     {
         var id = run.RunId;
         var scheduler = new EngineeringScheduler(elsewhere: _ => (runs.Values.Where(c => c.Run.RunId != id).Sum(c => EngineeringScheduler.AtWork(c.Run)), MaxSessions));
-        var coordinator = new EngineeringCoordinator(run, scheduler, save: Store.SaveAsync, turn: turn);
+        var coordinator = new EngineeringCoordinator(run, scheduler, save: save ?? Store.SaveAsync, turn: turn);
         lastBusy[id] = EngineeringScheduler.AtWork(run);
         coordinator.Committed += r =>
         {

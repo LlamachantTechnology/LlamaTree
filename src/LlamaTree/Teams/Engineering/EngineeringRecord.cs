@@ -19,8 +19,10 @@ internal static class EngineeringRecord
     public const int Format = 3;
 
     /// <param name="output">What a go at the checks printed, by its reference; null when it's no longer kept.</param>
-    public static JsonObject Build(EngineeringRun run, Func<string, string?> output, DateTime now)
+    /// <param name="sight">What is known of the run where it is shown and isn't in the run itself (see <see cref="RunSight"/>): what the record offers to take is what the window offers at that moment. Null: nothing.</param>
+    public static JsonObject Build(EngineeringRun run, Func<string, string?> output, DateTime now, RunSight? sight = null)
     {
+        var offer = EngineeringBoard.Offer(run, sight);
         var status = EngineeringScheduler.Status(run);
         var result = EngineeringBoard.Result(run);
         var decision = ResultDecision.Of(run);
@@ -33,7 +35,8 @@ internal static class EngineeringRecord
             ["verified"] = decision.Label == ResultLabel.Verified,
             ["decision"] = decision.ToJson(),
             ["startedFrom"] = run.BaseCommit,
-            ["result"] = result is { } r ? new JsonObject { ["commit"] = r.Commit, ["tree"] = r.Tree, ["take"] = EngineeringBoard.Take(r.Commit) } : null,
+            // "take" is the command as it stood when this was written; null with "takeWithheld" saying why when nothing was offered then.
+            ["result"] = result is { } r ? new JsonObject { ["commit"] = r.Commit, ["tree"] = r.Tree, ["take"] = offer?.Withheld == null ? EngineeringBoard.Take(r.Commit) : null, ["takeWithheld"] = offer?.Withheld } : null,
             ["accepted"] = new JsonArray([.. run.Tasks.Where(t => t.Exception != null).Select(t => (JsonNode)new JsonObject
             {
                 // What exactly the reason was given for, as the person was shown it. Null where a run was kept before this was noted.
@@ -86,12 +89,14 @@ internal static class EngineeringRecord
             })]),
             ["landings"] = new JsonArray([.. run.Landings.Select(l => (JsonNode)new JsonObject
             {
+                // Each go at it, oldest first. Only the one that was current when this was written has a command; the others are what was looked at before.
+                ["id"] = l.Id, ["state"] = l.Stands, ["current"] = offer != null && offer.Current && l == offer.Latest, ["planRevision"] = l.PlanRevision,
                 ["branchWasAt"] = l.Tip, ["branchTree"] = l.TipTree, ["branch"] = l.Branch, ["commit"] = l.Commit, ["tree"] = l.Tree, ["outcome"] = l.Outcome, ["note"] = l.Note, ["at"] = l.At.ToString("o"),
                 ["result"] = l.Result, ["resultTree"] = l.ResultTree,
                 // What the reviews and the checks say of this very tree, from the reviews there were: a combination is checked on its own, and reviewed by nobody.
                 ["reviewed"] = l.Reviewed, ["reviews"] = l.Reviews, ["checks"] = l.Checks, ["label"] = l.Label, ["reviewScope"] = EngineeringBoard.LandingReviews(l),
                 ["heldAgainst"] = new JsonArray([.. l.Compared.Select(c => (JsonNode)c)]), ["missingTests"] = new JsonArray([.. l.Missing.Select(m => (JsonNode)m)]),
-                ["take"] = l.Takeable ? EngineeringBoard.Take(l.Commit!) : null,
+                ["take"] = offer != null && offer.Current && l == offer.Latest ? EngineeringBoard.Take(l.Commit!) : null,
             })]),
             ["numbers"] = EngineeringBoard.Summary(run, now),
         };
@@ -128,7 +133,8 @@ internal static class EngineeringRecord
         else text.Append($"- **Came to:** {S(record["status"])}{(record["verified"]?.GetValue<bool>() == true ? "" : " (not verified)")}\n");
         text.Append($"- **Started from:** `{S(record["startedFrom"])}`\n");
         if (record["result"] is { } result)
-            text.Append($"- **Result:** commit `{S(result["commit"])}`\n- **Files the checks ran on (tree):** `{S(result["tree"])}`\n- **To take it:** `{S(result["take"])}`\n");
+            text.Append($"- **Result:** commit `{S(result["commit"])}`\n- **Files the checks ran on (tree):** `{S(result["tree"])}`\n"
+                + (result["take"] != null ? $"- **To take it:** `{S(result["take"])}`\n" : result["takeWithheld"] != null ? $"- **To take it:** nothing was offered when this was written. {S(result["takeWithheld"])}\n" : ""));
         foreach (var a in record["accepted"]!.AsArray())
             text.Append($"- **Accepted as it is:** {S(a!["what"])}: {S(a["reason"])}"
                 + (a["for"] is { } seen ? $" (accepted for commit `{S(seen["candidate"])}`{(seen["evidence"] != null ? $", the checks' results {S(seen["evidence"])}" : "")}{(seen["reviewAttempt"] != null ? $", the review {S(seen["reviewAttempt"])}" : "")}{(a["at"] != null ? ", at " + S(a["at"]) : "")})" : "") + "\n");
@@ -156,10 +162,12 @@ internal static class EngineeringRecord
         if (record["landings"]!.AsArray().Count > 0) text.Append("\n## Against the branch as it had become\n\n");
         foreach (var l in record["landings"]!.AsArray())
         {
-            text.Append($"- {S(l!["at"])}: branch at `{S(l["branchWasAt"])}`: **{S(l["outcome"])}**{(l["commit"] != null ? $", commit `{S(l["commit"])}` (tree `{S(l["tree"])}`)" : "")}. {S(l["note"])}\n");
+            var stood = l!["state"] == null ? "" : l["current"]?.GetValue<bool>() == true ? " (the one to take when this was written)"
+                : S(l["state"]) == EngineeringLanding.Pending ? " (begun, and not finished)" : S(l["state"]) == EngineeringLanding.Failed ? " (came to nothing)" : " (an earlier look, not what to take)";
+            text.Append($"- {S(l["at"])}: branch at `{S(l["branchWasAt"])}`: **{S(l["outcome"])}**{stood}{(l["commit"] != null ? $", commit `{S(l["commit"])}` (tree `{S(l["tree"])}`)" : "")}. {S(l["note"])}\n");
             if (l["reviewScope"] != null) text.Append($"  - Reviews: {S(l["reviewScope"])}.\n");
             foreach (var held in l["heldAgainst"]?.AsArray() ?? []) text.Append($"  - {S(held)}\n");
-            if (l["take"] != null) text.Append($"  - To take it: `{S(l["take"])}`, then `git rev-parse HEAD` must print that commit.\n");
+            if (l["take"] != null) text.Append($"  - To take it: `{S(l["take"])}`, then `git rev-parse HEAD` must print that commit{(l["tree"] != null ? " and `git rev-parse HEAD^{tree}` that tree" : "")}.\n");
         }
         text.Append($"\n## In numbers\n\n```json\n{record["numbers"]?.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })}\n```\n\nWritten by LlamaTree from what it saw. It isn't signed.\n");
         return text.ToString();

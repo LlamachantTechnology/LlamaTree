@@ -7,6 +7,23 @@ using LlamaTree.Sessions;
 namespace LlamaTree.Teams.Engineering;
 
 /// <summary>
+/// What is known of a run where it is shown and isn't in the run as it is kept: all of it is lost when LlamaTree
+/// closes, and so none of it is ever what makes something offered that the run itself doesn't hold.
+/// </summary>
+/// <param name="Current">The go at landing that was prepared, or seen to still hold for the branch as it is, since LlamaTree started. Null: none was.</param>
+/// <param name="Unoffered">Why nothing is offered to take though the run as kept doesn't say so: what a go came to couldn't be kept. In words for the person.</param>
+/// <param name="Preparing">Whether a go at landing is under way now.</param>
+/// <param name="Held">Why the run is held as it was kept (it couldn't be saved when LlamaTree opened it again), in words for the person; null when it isn't.</param>
+internal sealed record RunSight(string? Current = null, string? Unoffered = null, bool Preparing = false, string? Held = null);
+
+/// <summary>What a run offers to take now (see <see cref="EngineeringBoard.Offer"/>).</summary>
+/// <param name="Latest">The latest go at landing for the run's result as it is; null when there was none.</param>
+/// <param name="Current">Whether <paramref name="Latest"/> is the one to take now.</param>
+/// <param name="Withheld">Why nothing at all is offered now, in words for the person; null when the result's own command stands.</param>
+/// <param name="Earlier">Every other go, oldest first: what was looked at before, and never what to take.</param>
+internal sealed record LandingOffer(EngineeringLanding? Latest, bool Current, string? Withheld, IReadOnlyList<EngineeringLanding> Earlier);
+
+/// <summary>
 /// An engineering run as the person sees it, and what they chose for a new one as the window sends it. The person sees
 /// everything, and which decisions are open to them; no agent is shown this (see EngineeringTools.View for theirs).
 /// </summary>
@@ -89,7 +106,9 @@ internal static class EngineeringBoard
     /// How to see that taking a result did take it: Git also says all is well when the branch is already ahead of the
     /// commit, having moved nothing.
     /// </summary>
-    public static string Taken(string commit) => $"Then `git rev-parse HEAD` must print `{commit}`. Git also reports success when your branch is already ahead of that commit, and then nothing was taken.";
+    /// <param name="tree">The files that were checked, when that is known: what the branch must hold afterwards.</param>
+    public static string Taken(string commit, string? tree = null) => $"Then `git rev-parse HEAD` must print `{commit}`. Git also reports success when your branch is already ahead of that commit, and then nothing was taken."
+        + (tree is { Length: > 0 } ? $" And `git rev-parse HEAD^{{tree}}` must print `{tree}`, the files that were checked." : "");
 
     public static string Place(EngineeringRun run) => EngineeringScheduler.Status(run) switch
     {
@@ -172,19 +191,61 @@ internal static class EngineeringBoard
         var other => other,
     };
 
-    /// <summary>A landing as the window and the lead's tools carry it.</summary>
-    public static JsonObject Landing(EngineeringLanding landing) => new()
+    /// <summary>
+    /// A go at landing as the window and the lead's tools carry it. It has a command only when it is the one to take
+    /// now (<paramref name="current"/>): an earlier go, one that failed, one still under way and one not seen to hold
+    /// for the branch as it is are all shown as what they were, with the commit they came to and nothing to run.
+    /// </summary>
+    /// <param name="historical">Whether it offered something once and is no longer what to take: shown as an earlier look, clearly not the current one.</param>
+    public static JsonObject Landing(EngineeringLanding landing, bool current, bool historical) => new()
     {
-        ["outcome"] = landing.Outcome, ["note"] = landing.Note, ["tip"] = landing.Tip, ["branch"] = landing.Branch, ["tree"] = landing.Tree,
-        ["command"] = landing.Takeable ? Take(landing.Commit!) : null, ["confirm"] = landing.Takeable ? Taken(landing.Commit!) : null, ["at"] = landing.At.ToString("o"),
+        ["id"] = landing.Id, ["state"] = landing.Stands, ["current"] = current, ["historical"] = historical, ["planRevision"] = landing.PlanRevision,
+        ["outcome"] = landing.Outcome, ["note"] = landing.Note, ["tip"] = landing.Tip, ["branch"] = landing.Branch, ["commit"] = landing.Commit, ["tree"] = landing.Tree,
+        // The branch holds the result already: nothing is applied by taking it, and so nothing is offered.
+        ["contained"] = landing.Outcome == LandingOutcome.Taken,
+        ["command"] = current ? Take(landing.Commit!) : null, ["confirm"] = current ? Taken(landing.Commit!, landing.Tree) : null, ["at"] = landing.At.ToString("o"),
         ["reviewed"] = landing.Reviewed, ["reviews"] = landing.Reviews, ["reviewsText"] = LandingReviews(landing), ["checks"] = landing.Checks, ["label"] = landing.Label,
         ["result"] = landing.Result, ["resultTree"] = landing.ResultTree, ["tipTree"] = landing.TipTree, ["movedAgain"] = landing.MovedAgain,
         ["compared"] = new JsonArray([.. landing.Compared.Select(c => (JsonNode)Clip(c, 600))]), ["missing"] = new JsonArray([.. landing.Missing.Select(m => (JsonNode)m)]),
     };
 
-    /// <summary>The landing that counts for the run's result as it is: the last one prepared for it. Null when none was, or the run has no result.</summary>
-    public static EngineeringLanding? LandingOf(EngineeringRun run) =>
-        Result(run) is { } result ? run.Landings.LastOrDefault(l => l.Result == result.Commit || (l.Result == null && !l.Takeable)) : null;
+    /// <summary>
+    /// What a run offers the person to take onto their branch now, the same wherever it is shown (the window, the
+    /// lead's panel, the lead's tools, the record). Only the latest go at landing can be the one to take, and only
+    /// when it is over and came to something: while a go is under way, when the latest failed, when what it came to
+    /// couldn't be kept (<see cref="RunSight.Unoffered"/>) and while the run is held, nothing at all is offered, the
+    /// result's own command included, since whatever was offered before was for the branch as it was then. Every
+    /// earlier go stays, as what it was. Null when the run has no result.
+    /// </summary>
+    /// <param name="sight">What is known where the run is shown and isn't in the run. Null: the run as it is kept is all there is.</param>
+    public static LandingOffer? Offer(EngineeringRun run, RunSight? sight = null)
+    {
+        if (Result(run) is not { } result) return null;
+        var latest = run.Landings.LastOrDefault() is { } last && (last.Result == result.Commit || (last.Result == null && !last.Takeable))
+            && (last.PlanRevision == null || last.PlanRevision == run.PlanRevision) ? last : null;
+        var before = "What was offered before was for your branch as it was then.";
+        var withheld = sight?.Held ?? sight?.Unoffered
+            ?? (sight?.Preparing == true ? $"The result is being checked against your branch as it is now, and nothing is offered to take until that is done. {before}"
+            : latest?.Stands switch
+            {
+                EngineeringLanding.Pending => $"A check of the result against your branch was begun and hasn't finished, so nothing is offered to take. {before} Check it against your branch again.",
+                EngineeringLanding.Failed => $"The last check of the result against your branch came to nothing, so nothing is offered to take. {before} Check it against your branch again.",
+                _ => null,
+            });
+        // Kept as done isn't enough where the branch can be looked at: it is the one to take once it was prepared, or
+        // seen to hold for the branch as it is, since LlamaTree started.
+        var current = withheld == null && latest is { Takeable: true } && (sight == null || sight.Current == latest.Id);
+        return new LandingOffer(latest, current, withheld, [.. run.Landings.Where(l => l != latest)]);
+    }
+
+    /// <summary>The latest go of <paramref name="offer"/> as it is carried (see <see cref="Landing"/>); null when there is none.</summary>
+    public static JsonObject? Latest(LandingOffer offer) => offer.Latest is { } l ? Landing(l, offer.Current, l.Takeable && !offer.Current) : null;
+
+    /// <summary>The goes before the latest, each as an earlier look with nothing to run.</summary>
+    public static JsonArray EarlierGoes(LandingOffer offer) => new([.. offer.Earlier.Select(l => (JsonNode)Landing(l, current: false, historical: true))]);
+
+    /// <summary>What to say of a go that offered something and isn't the one to take, though nothing went wrong with it.</summary>
+    public const string LookAgain = "This was checked for your branch as it was then, and LlamaTree hasn't seen since that your branch is still there: check it against your branch again for what to take now.";
 
     /// <summary>Whether the run is waiting for the person: a question nobody has answered, or something only they can settle.</summary>
     public static bool NeedsPerson(EngineeringRun run) =>
@@ -197,10 +258,12 @@ internal static class EngineeringBoard
         : (run.Role(a.RoleId ?? "")?.Title ?? a.RoleId ?? "") + (a.Guard != null ? " (can't change files)" : "");
 
     /// <summary>The run for the window: all of it, with what the person can do about each task.</summary>
-    public static JsonObject Page(EngineeringRun run)
+    /// <param name="sight">What is known of the run where it is shown and isn't in the run itself. Null: nothing.</param>
+    public static JsonObject Page(EngineeringRun run, RunSight? sight = null)
     {
         var status = EngineeringScheduler.Status(run);
-        return new JsonObject
+        var offer = Offer(run, sight);
+        var page = new JsonObject
         {
             ["runId"] = run.RunId, ["lead"] = run.LeadSessionId, ["status"] = status, ["place"] = Place(run), ["over"] = RunStatus.Over(status), ["paused"] = run.Phase == RunPhase.Paused,
             ["needsYou"] = NeedsPerson(run), ["goal"] = run.Goal, ["version"] = run.Version, ["repo"] = run.RepoIdentity, ["base"] = run.BaseCommit, ["startedAt"] = run.StartedAt?.ToString("o"),
@@ -235,16 +298,25 @@ internal static class EngineeringBoard
             ["preflight"] = new JsonArray([.. Preflight(run).Select(p => (JsonNode)new JsonObject { ["text"] = p.Text, ["tone"] = p.Tone, ["checks"] = p.Checks, ["output"] = p.LogRef })]),
             ["candidate"] = run.CandidateTask()?.OutputCommit,
             ["decision"] = ResultDecision.Of(run).ToJson(),
-            ["take"] = Result(run) is { } result ? new JsonObject
+            ["take"] = Result(run) is { } result && offer != null ? new JsonObject
             {
-                ["command"] = Take(result.Commit), ["confirm"] = Taken(result.Commit), ["tree"] = result.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
-                ["landing"] = LandingOf(run) is { } landing ? Landing(landing) : null,
+                // Null with "withheld" saying why: nothing is offered then, and what was shown before is not left standing.
+                ["command"] = offer.Withheld == null ? Take(result.Commit) : null, ["confirm"] = offer.Withheld == null ? Taken(result.Commit) : null, ["withheld"] = offer.Withheld,
+                ["tree"] = result.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
+                ["landing"] = Latest(offer), ["earlier"] = EarlierGoes(offer),
             } : null,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
             ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds,
             ["planChanges"] = Math.Max(0, run.PlanRevision - 1), ["planChangesAllowed"] = run.Limits.Replans, ["workersChoose"] = !run.AutoAssign,
             ["summary"] = Summary(run, DateTime.UtcNow),
         };
+        if (sight?.Held is not { } held) return page;
+        // Held: it is shown as it was kept, which LlamaTree couldn't bring up to date, so nothing about it is offered
+        // to be decided or taken. What it holds stays to be read.
+        page["quarantined"] = held;
+        (page["needsYou"], page["canFix"], page["take"]) = (false, false, null);
+        foreach (var t in page["tasks"]!.AsArray()) (t!["again"], t["canAccept"]) = (null, false);
+        return page;
     }
 
     /// <summary>
@@ -311,12 +383,14 @@ internal static class EngineeringBoard
     }
 
     /// <summary>The lead's Run panel: where the run stands, then each task with who has it and what came of it, then what the checks came to.</summary>
-    public static JsonObject Panel(EngineeringRun run)
+    /// <param name="sight">As for <see cref="Page"/>.</param>
+    public static JsonObject Panel(EngineeringRun run, RunSight? sight = null)
     {
         var status = EngineeringScheduler.Status(run);
         var place = Place(run);
-        var needs = NeedsPerson(run);
-        var details = new StringBuilder("**The goal**\n\n" + Clip(run.Goal, 3000));
+        var held = sight?.Held;
+        var needs = held == null && NeedsPerson(run);
+        var details = new StringBuilder((held != null ? "**This run is held**\n\n" + Clip(held, 1500) + "\n\n" : "") + "**The goal**\n\n" + Clip(run.Goal, 3000));
         details.Append("\n\n**Who takes part**\n\n" + string.Join("\n", run.Roles.Select(r => $"- {r.Title} ({r.Command}){(r.Max > 1 ? $", up to {r.Max} at once" : "")}: {(r.Reviews ? "reviews, changes no files" : "writes, in a worktree of its own")}")));
         details.Append("\n\n**The checks LlamaTree runs**\n\n" + (run.Checks.Sum(c => c.Steps.Count) == 0 ? "None." : string.Join("\n", run.Checks.SelectMany(c => c.Steps).Select(s => $"- `{Line(s)}`: {Judged(s)}")))
             + (run.Checks.SelectMany(c => c.Resources).ToList() is { Count: > 0 } shared ? $"\n\nA go at them waits its turn for: {string.Join(", ", shared)}." : ""));
@@ -325,27 +399,34 @@ internal static class EngineeringBoard
         foreach (var q in run.Questions.Where(q => q.Status == EngineeringQuestion.Open))
             details.Append($"\n\n**Asked of you** ({run.TaskOf(run.Attempt(q.AttemptId)?.TaskId)?.Title})\n\n{Clip(q.Text, 2000)}");
         var decision = ResultDecision.Of(run);
-        if (Result(run) is { } result)
+        if (Result(run) is { } result && Offer(run, sight) is { } offer)
             // What the result was shown to be: the one decision, with each fact for itself and what keeps it short of verified.
             details.Append($"\n\n**The result**\n\n{decision.Text}.\n\n- Checks: {decision.ChecksText}.\n- Reviews: {decision.ReviewsText}."
                 + string.Concat(decision.Review.Select(r => $"\n- {r.Role}: {ResultDecision.ReviewText(r.State)}{(r.Reason != null ? ", because: " + Clip(r.Reason, 300) : "")}."))
                 + string.Concat(decision.Notes.Select(n => "\n- " + Clip(n, 500)))
-                + $"\n\nCommit `{result.Commit}`, kept in this repository and on no branch of yours. To take it, on the branch the run started from: `{Take(result.Commit)}`."
-                + " " + Taken(result.Commit) + " If Git refuses, the branch has moved since the run began, and what a merge would make was never checked."
-                + (result.Tree != null ? $" Afterwards `git rev-parse HEAD^{{tree}}` prints `{result.Tree}`, the files the checks ran on." : "")
-                + (LandingOf(run) is { } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
+                + $"\n\nCommit `{result.Commit}`, kept in this repository and on no branch of yours."
+                // One command or none: while nothing is offered, none is left standing from before.
+                + (offer.Withheld != null ? $"\n\n**Nothing is offered to take now.** {Clip(offer.Withheld, 1500)}"
+                    : $" To take it, on the branch the run started from: `{Take(result.Commit)}`."
+                    + " " + Taken(result.Commit) + " If Git refuses, the branch has moved since the run began, and what a merge would make was never checked."
+                    + (result.Tree != null ? $" Afterwards `git rev-parse HEAD^{{tree}}` prints `{result.Tree}`, the files the checks ran on." : ""))
+                + (offer.Latest is { Stands: not EngineeringLanding.Pending } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
                     + (LandingReviews(landing) is { } reviews ? $"\n\nReviews of what would land: {reviews}." : "")
                     + (landing.Compared.Count > 0 ? "\n\n" + string.Join("\n", landing.Compared.Select(c => "- " + Clip(c, 400))) : "")
-                    + (landing is { Takeable: true, Outcome: LandingOutcome.Passed } ? $"\n\nTo take that: `{Take(landing.Commit!)}`. {Taken(landing.Commit!)}" : "") : ""));
+                    + (offer.Current && landing.Outcome == LandingOutcome.Passed ? $"\n\nTo take that: `{Take(landing.Commit!)}`. {Taken(landing.Commit!, landing.Tree)}"
+                        : landing.Takeable && !offer.Current && offer.Withheld == null ? "\n\n" + LookAgain : "") : "")
+                + (offer.Earlier.Count > 0 ? $"\n\nEarlier checks against your branch ({offer.Earlier.Count}) are kept with the run and in its record. None of them is what to take now." : ""));
 
         var first = new JsonObject
         {
             ["key"] = "Run",
             ["title"] = Clip(run.Goal.Split('\n')[0], 120),
-            ["subtitle"] = char.ToUpperInvariant(place[0]) + place[1..] + (needs ? ". Open Engineering run › Manage in this session's menu." : "."),
+            ["subtitle"] = held != null ? "Held: LlamaTree couldn't save it when it opened it again. Open Engineering run › Manage in this session's menu."
+                : char.ToUpperInvariant(place[0]) + place[1..] + (needs ? ". Open Engineering run › Manage in this session's menu." : "."),
             ["details"] = Clip(details.ToString(), PanelSpec.MaxDetails),
         };
         if (needs) first["badges"] = new JsonArray(new JsonObject { ["text"] = "Your decision", ["tone"] = "warning" });
+        if (held != null) first["badges"] = new JsonArray(new JsonObject { ["text"] = "Held", ["tone"] = "danger" });
         var items = new JsonArray { first };
         foreach (var t in run.Tasks.Take(PanelSpec.MaxItems - 20))
         {
@@ -395,7 +476,8 @@ internal static class EngineeringBoard
             ["id"] = PanelId,
             ["title"] = "Run",
             ["subtitle"] = Clip($"Engineering run · {place}", 120),
-            ["badge"] = needs ? new JsonObject { ["text"] = "Your decision", ["tone"] = "warning" }
+            ["badge"] = held != null ? new JsonObject { ["text"] = "Held", ["tone"] = "danger" }
+                : needs ? new JsonObject { ["text"] = "Your decision", ["tone"] = "warning" }
                 // "Verified" only for a result that was: checks by name and clean reviews of that very commit.
                 : decision.Label == ResultLabel.Verified ? new JsonObject { ["text"] = "Verified", ["tone"] = "success" }
                 : decision.Label == ResultLabel.ChecksPassed ? new JsonObject { ["text"] = "Checks passed", ["tone"] = "info" }

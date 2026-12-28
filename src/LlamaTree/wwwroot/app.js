@@ -5906,10 +5906,11 @@ function runMark(s) {
   if (!r) return null;
   return r.lead
     ? h('button', {
-      class: 'chip team-mark run-mark' + (r.run.needsYou ? ' asking' : ''),
-      title: `Leads an engineering run: ${r.run.place}.\n${r.run.needsYou ? 'Something is waiting for you. ' : ''}Click to manage it.`,
+      class: 'chip team-mark run-mark' + (r.run.needsYou || r.run.quarantined ? ' asking' : ''),
+      title: r.run.quarantined ? 'Leads an engineering run that is held: LlamaTree couldn’t save it when it opened it again. Click to see why and have it tried again.'
+        : `Leads an engineering run: ${r.run.place}.\n${r.run.needsYou ? 'Something is waiting for you. ' : ''}Click to manage it.`,
       onclick: (e) => { e.stopPropagation(); showRunDialog(s); },
-    }, iconEl('agent'), `Run: ${r.run.place}`)
+    }, iconEl('agent'), `Run: ${r.run.quarantined ? 'held' : r.run.place}`)
     : h('span', { class: 'chip team-mark', title: `Works on a task of an engineering run as ${r.role.toLowerCase()}. LlamaTree gives it its task and records what it hands in.` }, r.role);
 }
 
@@ -6179,7 +6180,11 @@ function showRunDialog(s) {
       // Green only for a result that was verified (run.decision): a run is also over, with state "verified", when nobody was asked to review.
       h('div', { class: 'run-status' }, badge(run.place[0].toUpperCase() + run.place.slice(1), run.needsYou ? 'warning' : run.decision?.label === 'verified' ? 'success' : run.decision?.label === 'acceptedWithException' ? 'warning' : 'info'), h('span', { class: 'run-goal' }, run.goal)),
       run.trouble && h('div', { class: 'run-result accepted' }, run.trouble),
-      run.questions.length > 0 && [
+      // Held: LlamaTree read the run and couldn't save that it had started again. It is shown as it was kept, with nothing
+      // to decide or take, and the one thing to do about it: have it tried again once what stopped the save is put right.
+      run.quarantined && h('div', { class: 'run-result accepted' }, badge('Held', 'danger'), ' ', run.quarantined,
+        h('div', { class: 'inline run-actions' }, h('button', { class: 'btn primary', onclick: () => request('engineering.recover', { run: run.runId }).then(() => toast('The run is open again.')).catch((e) => toast(e.message, true)) }, 'Try again'))),
+      run.questions.length > 0 && !run.quarantined && [
         h('div', { class: 'run-section' }, 'Asked of you'),
         ...run.questions.map((q) => h('div', { class: 'run-task' },
           h('div', { class: 'run-task-head' }, h('span', { class: 'run-kind' }, 'Question'), h('span', { class: 'run-title' }, q.task ?? ''), liveTime(q.askedAt)),
@@ -6217,20 +6222,29 @@ function showRunDialog(s) {
         run.decision.exceptions.map((x) => h('div', { class: 'help' }, `Accepted as it is: ${x.title}: ${x.reason}`,
           x.for && ` (accepted for ${short(x.for.candidate)}${x.for.evidence ? ', the checks’ results ' + x.for.evidence : ''}${x.for.reviewAttempt ? ', the review ' + x.for.reviewAttempt : ''})`)),
         run.decision.notes.filter((n) => !n.startsWith('Accepted as it is:')).map((n) => h('div', { class: 'help' }, n)),
-        'The result is commit ', h('code', {}, run.candidate.slice(0, 12)), ', kept in this repository and on no branch of yours. To take it, on the branch the run started from: ',
-        h('code', {}, run.take.command),
-        h('div', { class: 'help' }, 'If Git refuses, the branch has moved since the run began, and what a merge would make was never checked.',
-          run.take.tree && [' Afterwards ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' prints ', h('code', {}, run.take.tree), ', the files the checks ran on.'],
-          ' And ', h('code', {}, 'git rev-parse HEAD'), ' must print the result’s commit: Git also reports success when your branch is already ahead of it, and then nothing was taken.'),
-        run.take.landing && h('div', { class: 'run-landing' },
+        'The result is commit ', h('code', {}, run.candidate.slice(0, 12)), ', kept in this repository and on no branch of yours.',
+        // One command or none. While a check against the branch is under way, after one failed, and when what one came to
+        // couldn't be kept, nothing is offered (run.take.withheld says why): what was shown before was for the branch as it was.
+        run.take.command ? [' To take it, on the branch the run started from: ',
+          h('code', {}, run.take.command),
+          h('div', { class: 'help' }, 'If Git refuses, the branch has moved since the run began, and what a merge would make was never checked.',
+            run.take.tree && [' Afterwards ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' prints ', h('code', {}, run.take.tree), ', the files the checks ran on.'],
+            ' And ', h('code', {}, 'git rev-parse HEAD'), ' must print the result’s commit: Git also reports success when your branch is already ahead of it, and then nothing was taken.')]
+          : h('div', { class: 'run-landing' }, badge('Nothing is offered to take now', 'danger'), ' ', run.take.withheld),
+        run.take.landing && run.take.landing.state !== 'pending' && h('div', { class: 'run-landing' },
           // The result itself on a branch that hasn't moved is the same commit, and no more is said of it than the run showed.
-          h('div', {}, badge(run.take.landing.outcome === 'passed' ? 'Checked for your branch, not reviewed' : run.take.landing.outcome === 'asItIs' ? 'The result itself, unchanged' : run.take.landing.outcome === 'taken' ? 'Already there' : 'Not offered',
-            run.take.landing.outcome === 'passed' ? 'success' : run.take.landing.outcome === 'asItIs' ? (run.take.landing.label === 'verified' ? 'success' : run.take.landing.label === 'acceptedWithException' ? 'warning' : 'info') : run.take.landing.outcome === 'taken' ? 'info' : 'danger'),
+          // A go that offered something and isn't the one to take now is shown as an earlier look, with nothing to run.
+          h('div', {}, badge(run.take.landing.historical ? 'An earlier look' : run.take.landing.state === 'failed' ? 'Came to nothing' : run.take.landing.outcome === 'passed' ? 'Checked for your branch, not reviewed' : run.take.landing.outcome === 'asItIs' ? 'The result itself, unchanged' : run.take.landing.outcome === 'taken' ? 'Already there' : 'Not offered',
+            run.take.landing.historical ? 'neutral' : run.take.landing.outcome === 'passed' ? 'success' : run.take.landing.outcome === 'asItIs' ? (run.take.landing.label === 'verified' ? 'success' : run.take.landing.label === 'acceptedWithException' ? 'warning' : 'info') : run.take.landing.outcome === 'taken' ? 'info' : 'danger'),
             ' ', run.take.landing.note, ' ', h('span', { class: 'help' }, liveTime(run.take.landing.at))),
           run.take.landing.reviewsText && h('div', { class: 'help' }, `Reviews of what would land: ${run.take.landing.reviewsText}.`),
           (run.take.landing.compared ?? []).map((c) => h('div', { class: 'help' }, c)),
-          run.take.landing.outcome === 'passed' && h('div', {}, 'To take that: ', h('code', {}, run.take.landing.command),
-            h('div', { class: 'help' }, 'Then ', h('code', {}, 'git rev-parse HEAD'), ' must print that commit: Git also reports success when your branch is already ahead of it, and then nothing was taken.'))),
+          run.take.landing.current && run.take.landing.outcome === 'passed' && h('div', {}, 'To take that: ', h('code', {}, run.take.landing.command),
+            h('div', { class: 'help' }, 'Then ', h('code', {}, 'git rev-parse HEAD'), ' must print that commit',
+              run.take.landing.tree && [' and ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' must print ', h('code', {}, run.take.landing.tree), ', the files that were checked'],
+              ': Git also reports success when your branch is already ahead of it, and then nothing was taken.')),
+          run.take.landing.historical && !run.take.withheld && h('div', { class: 'help' }, 'This was checked for your branch as it was then, and LlamaTree hasn’t seen since that your branch is still there. Check it against your branch again for what to take now.')),
+        (run.take.earlier ?? []).length > 0 && h('div', { class: 'help' }, `Earlier checks against your branch, none of them what to take now: ${run.take.earlier.map((l) => `${l.state === 'failed' ? 'came to nothing' : l.outcome === 'passed' || l.outcome === 'asItIs' ? 'offered ' + short(l.commit) : l.outcome === 'taken' ? 'already there' : 'not offered'} (branch at ${short(l.tip)})`).join('; ')}.`),
         h('div', { class: 'inline run-actions' },
           h('button', { class: 'btn', disabled: !!run.landing, title: 'Looks at your branch as it is now. If it has moved since the run began, the result is combined with it in Git’s own store, the run’s checks are run on exactly that, and you are offered it only if they pass. Nothing in your folder is touched.',
             onclick: () => request('engineering.land', { run: run.runId }).catch((e) => toast(e.message, true)) }, run.landing ? 'Checking it against your branch…' : 'Check it against my branch as it is now'))),
@@ -6240,8 +6254,8 @@ function showRunDialog(s) {
       h('div', { class: 'help' }, `Checks: ${run.checks.join(' · ') || 'none'}. Takes part: ${run.roles.map((r) => `${r.title} (${r.command}${r.max > 1 ? ` ×${r.max}` : ''})`).join(', ')}.`),
       run.summary && h('div', { class: 'help', title: 'For comparing one run with another, or with one agent doing the same task alone from the same commit with the same checks. What the agents used (tokens, cost) isn’t known to LlamaTree.' }, runNumbers(run)));
     fill(foot,
-      !run.over && h('button', { class: 'btn danger', onclick: () => confirmDialog('Stop this run?', 'Its workers’ sessions are stopped and nothing more is started. What they committed so far is kept in the repository; their worktrees stay for you to look at or remove.', 'Stop run', true, () => decide({ action: 'stop' })) }, 'Stop run'),
-      !run.over && h('button', { class: 'btn', onclick: () => decide({ action: run.paused ? 'resume' : 'pause' }) }, run.paused ? 'Carry on' : 'Pause'),
+      !run.over && !run.quarantined && h('button', { class: 'btn danger', onclick: () => confirmDialog('Stop this run?', 'Its workers’ sessions are stopped and nothing more is started. What they committed so far is kept in the repository; their worktrees stay for you to look at or remove.', 'Stop run', true, () => decide({ action: 'stop' })) }, 'Stop run'),
+      !run.over && !run.quarantined && h('button', { class: 'btn', onclick: () => decide({ action: run.paused ? 'resume' : 'pause' }) }, run.paused ? 'Carry on' : 'Pause'),
       h('button', { class: 'btn primary', onclick: closeModal }, 'Close'));
   }
 
@@ -6257,6 +6271,9 @@ function showRunDialog(s) {
   document.addEventListener('engineering', onChange);
   onModalClose = () => document.removeEventListener('engineering', onChange);
   render();
+  // About to be acted on: the branch is looked at again, and a command checked for it as it was is offered only if it is still there.
+  const shown = state.runs.get(s.id);
+  if (shown?.take) request('engineering.target', { run: shown.runId }).catch(() => {});
 }
 
 // ---- the designer
