@@ -180,7 +180,7 @@ internal static class EngineeringPrompts
             if (writes) b.Append(task.WriteScopes.Count == 0 ? "You may change files anywhere in the repository.\n" : "You may change files only under: " + given[0] + outside);
             if (cut) b.Append(shortened);
             // In the whole brief only: what this go at the task asked another task or was asked by one, as a peer may see it.
-            if (max == null && run.Decisions.Where(d => d.FromAttemptId == attempt.AttemptId || d.ToAttemptId == attempt.AttemptId).Select(TaskDecisions.View).ToList() is { Count: > 0 } requests)
+            if (max == null && TaskDecisions.Of(run.Decisions, run, attempt) is { Count: > 0 } requests)
                 b.Append("Requests between your task and others (answer one put to yours with engineering_decide; none of them changes what a task may change):\n")
                     .Append(string.Concat(requests.Select(r => $"- Request {r.RequestId}: \"{r.From}\" asked \"{r.To}\" ({EngineeringBoard.RequestText(r)}): {r.Question}{(r.Decision != null ? " Decided: " + r.Decision : "")}{(r.Note != null ? " " + r.Note : "")}\n")));
             b.Append(tail);

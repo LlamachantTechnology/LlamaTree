@@ -624,8 +624,10 @@ internal static class EngineeringPolicy
             return meant.Select(to => ReviewContact.Refusal(runs, caller, to, run => run.Limits.IndependentReview)).FirstOrDefault(why => why != null);
         }
         if (!Drives.Contains(tool)) return null;
-        foreach (var run in runs.Where(EngineeringFeature.Live))
-            if (run.Workers.Any(w => w.SessionId != null && meant.Contains(w.SessionId)))
+        // A run's workers while it is live; and, when it is over, whoever is reviewing what would land for it, until that review is in or taken back.
+        foreach (var run in runs)
+            if (EngineeringFeature.Live(run) ? run.Workers.Any(w => w.SessionId != null && meant.Contains(w.SessionId))
+                : run.Phase == RunPhase.Active && run.Attempts.Any(a => a.SessionId != null && meant.Contains(a.SessionId) && AttemptStatus.Active(a.Status) && run.TaskOf(a.TaskId)?.Kind == TaskKind.CombinedReview))
                 return tool == "answer_prompt"
                     ? "That session is working on a task of an engineering run, and what it's allowed is the person's to decide: they answer its prompt in its own session."
                     : "That session is working on a task of an engineering run. LlamaTree gives it its work and stops it; to ask it something, send it a message (send_message).";

@@ -567,9 +567,9 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             if (requests.Any(r => r.State == DecisionState.Open && r.To == TaskDecisions.Alias(run, task)))
                 view["requestsNext"] = "A request under requests waits for your answer: answer it with engineering_decide (requestId, decision). A message in reply doesn't settle it.";
         }
-        var peers = run.Tasks.Where(t => t.Id != task.Id && !TaskKind.ByHost(t.Kind) && WorkStatus.Held(t.Status) && run.Attempt(t.CurrentAttemptId) is { } theirs && AttemptStatus.Active(theirs.Status)).ToList();
-        if (peers.Count > 0)
-            view["peers"] = new JsonArray([.. peers.Select(t => (JsonNode)TaskDecisions.Alias(run, t))]);
+        // Not a task whose owner this one is kept apart from (another reviewer of the same candidate, with a session yet or not).
+        if (TaskDecisions.Peers(run, attempt) is { Count: > 0 } peers)
+            view["peers"] = new JsonArray([.. peers.Select(alias => (JsonNode)alias)]);
         view["next"] = attempt.Status switch
         {
             AttemptStatus.Blocked => "You're waiting for the person's answer. Wait with engineering_wait (afterVersion: this version); the answer appears under questions.",

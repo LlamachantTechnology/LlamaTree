@@ -460,14 +460,15 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         switch (command)
         {
             case AskPeer c:
-                if (c.Kind == DecisionKind.Peer && TaskDecisions.Named(run, c.ToTask) is { } to && run.Attempt(to.CurrentAttemptId) is { SessionId: { } theirs } &&
-                    ReviewContact.Refusal(run, c.Session, theirs, independent) == null && ReviewContact.Refusal(run, theirs, c.Session, independent) != null)
+                // By the two goes, so it holds before whoever would answer has a session too.
+                if (c.Kind == DecisionKind.Peer && TaskDecisions.Named(run, c.ToTask) is { } to && run.Attempt(to.CurrentAttemptId) is { } theirs && run.ActiveIn(c.Session) is { } asking &&
+                    ReviewContact.Between(run, asking, theirs, independent) == null && ReviewContact.Between(run, theirs, asking, independent) != null)
                     return No(KeptApart, "You are reviewing this run's candidate, and this run keeps its reviews independent: an answer from whoever has that task couldn't come to you until every review of the candidate is in. Say what you found in your review; if you can't review without it settled, ask the person with engineering_question.");
                 asked = new OpenDecision(DecisionIdOf(run, Actor(c), c.RequestId!), c.Session, c.ToTask, c.Question, c.Kind);
                 break;
             case AnswerPeer c:
-                if (run.Decisions.FirstOrDefault(d => d.RequestId == c.DecisionId) is { State: DecisionState.Open } open && run.Attempt(open.ToAttemptId)?.SessionId == c.Session &&
-                    run.Attempt(open.FromAttemptId)?.SessionId is { } asker && ReviewContact.Refusal(run, c.Session, asker, independent) is { } apart)
+                if (run.Decisions.FirstOrDefault(d => d.RequestId == c.DecisionId) is { State: DecisionState.Open } open && run.Attempt(open.ToAttemptId) is { } answering && answering.SessionId == c.Session &&
+                    run.Attempt(open.FromAttemptId) is { } asker && (ReviewContact.Between(run, answering, asker, independent) ?? (asker.SessionId is { } theirSession ? ReviewContact.Refusal(run, c.Session, theirSession, independent) : null)) is { } apart)
                     return No(KeptApart, apart);
                 asked = new ResolveDecision(c.DecisionId, c.Session, c.Decision, c.Kind);
                 break;

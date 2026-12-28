@@ -184,7 +184,29 @@ internal static class TaskDecisions
 
     /// <summary>The requests the go <paramref name="session"/> is at work on asked or was asked, as a peer may see them.</summary>
     public static IReadOnlyList<PeerDecision> For(IReadOnlyList<TaskDecision> decisions, EngineeringRun run, string session) =>
-        run.ActiveIn(session) is { } mine ? [.. decisions.Where(d => d.FromAttemptId == mine.AttemptId || d.ToAttemptId == mine.AttemptId).Select(View)] : [];
+        run.ActiveIn(session) is { } mine ? Of(decisions, run, mine) : [];
+
+    /// <summary>
+    /// The requests the go <paramref name="mine"/> asked or was asked, as a peer may see them: what its status and its
+    /// brief show it. One put to it by a go it is kept apart from (<see cref="ReviewContact.Between"/>) isn't among
+    /// them while that lasts, whatever state it is in and however it came to be kept: what a reviewer may not be sent
+    /// it may not read here either.
+    /// </summary>
+    public static IReadOnlyList<PeerDecision> Of(IReadOnlyList<TaskDecision> decisions, EngineeringRun run, EngineeringAttempt mine) =>
+        [.. decisions.Where(d => d.FromAttemptId == mine.AttemptId || (d.ToAttemptId == mine.AttemptId && Apart(run, d) == null)).Select(View)];
+
+    /// <summary>Why whoever was asked <paramref name="d"/> may not have it from whoever asked, as the run stands; null when nothing is against it.</summary>
+    private static string? Apart(EngineeringRun run, TaskDecision d) =>
+        run.Attempt(d.FromAttemptId) is { } from && run.Attempt(d.ToAttemptId) is { } to ? ReviewContact.Between(run, from, to, run.Limits.IndependentReview) : null;
+
+    /// <summary>
+    /// The other tasks someone has now, by their names in the run: who there is for the go <paramref name="mine"/> to
+    /// ask. A task whose owner it is kept apart from, either way, isn't among them, with a session or before it has one.
+    /// </summary>
+    public static IReadOnlyList<string> Peers(EngineeringRun run, EngineeringAttempt mine) =>
+        [.. run.Tasks.Where(t => t.Id != mine.TaskId && !TaskKind.ByHost(t.Kind) && WorkStatus.Held(t.Status) && run.Attempt(t.CurrentAttemptId) is { } theirs && AttemptStatus.Active(theirs.Status)
+            && ReviewContact.Between(run, mine, theirs, run.Limits.IndependentReview) == null && ReviewContact.Between(run, theirs, mine, run.Limits.IndependentReview) == null)
+            .Select(t => Alias(run, t))];
 
     // ---------------------------------------------------------------- commands
 
@@ -231,7 +253,8 @@ internal static class TaskDecisions
         if (TaskKind.ByHost(to.Kind)) return No(decisions, "no_owner", $"LlamaTree does \"{Alias(run, to)}\" itself: there is nobody to ask.");
         if (!WorkStatus.Held(to.Status) || run.Attempt(to.CurrentAttemptId) is not { } theirs || !AttemptStatus.Active(theirs.Status))
             return No(decisions, "no_owner", $"Nobody has the task \"{Alias(run, to)}\" now. If your task can't go on without it settled, say so to the lead.");
-        if (theirs.SessionId is { } session && ReviewContact.Refusal(run, c.CallerSession, session, independentReview) is { } apart)
+        // By the two goes and what each is there to do, so before whoever was asked has a session as much as after; and by the sessions, as a message is.
+        if ((ReviewContact.Between(run, mine, theirs, independentReview) ?? (theirs.SessionId is { } session ? ReviewContact.Refusal(run, c.CallerSession, session, independentReview) : null)) is { } apart)
             return No(decisions, "kept_apart", apart);
         if (decisions.Count(d => d.State == DecisionState.Open && d.FromAttemptId == mine.AttemptId) >= MaxOpen)
             return No(decisions, "too_many", $"This task has {MaxOpen} requests waiting already: wait for one to be settled, or take one back.");
@@ -352,6 +375,9 @@ internal static class TaskDecisions
             var there = AskerHas(run, d) && RunMoved(run, d) == null;
             if ((d.State == DecisionState.Open || (d.State == DecisionState.Escalated && d.NotifyPending)) && Obsolete(run, d) is { } why)
                 now = d with { State = DecisionState.Withdrawn, SettledAt = at, NotifyPending = false, OutcomePending = there, Note = why };
+            // One that waits on someone it may not reach (kept by something that didn't look, or asked before the other was there to review) would wait for good: taken back, with why.
+            else if (d.State == DecisionState.Open && Apart(run, d) is { } apart)
+                now = d with { State = DecisionState.Withdrawn, SettledAt = at, NotifyPending = false, OutcomePending = there, Note = "It wasn't passed on. " + apart };
             else if (d.OutcomePending && !there)
                 now = d with { OutcomePending = false };
             changed |= !ReferenceEquals(now, d);
@@ -372,7 +398,7 @@ internal static class TaskDecisions
         foreach (var d in decisions)
         {
             var askerSession = AskerHas(run, d) && RunMoved(run, d) == null ? run.Attempt(d.FromAttemptId)?.SessionId : null;
-            if (d.NotifyPending && d.State == DecisionState.Open && Obsolete(run, d) == null && run.Attempt(d.ToAttemptId)?.SessionId is { } to)
+            if (d.NotifyPending && d.State == DecisionState.Open && Obsolete(run, d) == null && Apart(run, d) == null && run.Attempt(d.ToAttemptId)?.SessionId is { } to)
                 notices.Add(new DecisionNotice(d.RequestId, DecisionNotice.Request, DecisionTarget.Peer, to, askerSession, d.ToAttemptId,
                     $"Request {d.RequestId} from the task \"{d.FromAlias}\" to yours (\"{d.ToAlias}\"): {d.Question}\n" +
                     $"Answer it with engineering_decide (requestId {d.RequestId}, and your decision): a message in reply does not settle it. " +
@@ -445,8 +471,43 @@ internal static class ReviewContact
     /// <summary>Whether a review of the run's candidate is still to come in.</summary>
     public static bool Outstanding(EngineeringRun run) => run.Tasks.Any(t => t.Kind == TaskKind.Review && t.Status != WorkStatus.Accepted);
 
+    /// <summary>
+    /// Whether a review of what would land (<see cref="TaskKind.CombinedReview"/>) is still to come in: asked for, and
+    /// neither in nor taken back. Such a review is made when the run is over, so it is looked for whether or not the run is live.
+    /// </summary>
+    public static bool CombinedOutstanding(EngineeringRun run) =>
+        run.Phase == RunPhase.Active && run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && (WorkStatus.Held(t.Status) || t.Status is WorkStatus.Ready or WorkStatus.Pending));
+
     private static bool Is(EngineeringRun run, string session, Func<EngineeringRole, bool> role) =>
         run.Workers.Any(w => w.SessionId == session && run.Role(w.RoleId) is { } r && role(r));
+
+    /// <summary>Whether a go is there to review: its task is a review (of the candidate, or of what would land), or its role reviews.</summary>
+    private static bool Reviews(EngineeringRun run, EngineeringAttempt a) => run.TaskOf(a.TaskId)?.Kind is TaskKind.Review or TaskKind.CombinedReview || run.Role(a.RoleId ?? "")?.Reviews == true;
+
+    /// <summary>Whether <paramref name="session"/> reviews in the run: its place in the run is a reviewer's, or a go at a review was made in it.</summary>
+    private static bool Reviewer(EngineeringRun run, string session) =>
+        Is(run, session, r => r.Reviews) || run.Attempts.Any(a => a.SessionId == session && run.TaskOf(a.TaskId)?.Kind is TaskKind.Review or TaskKind.CombinedReview);
+
+    /// <summary>Whether <paramref name="session"/> is where a review that is still to come in is being made, or will be read from: a reviewer of the candidate while the run is live, whoever has a review of what would land.</summary>
+    private static bool Reviewing(EngineeringRun run, string session) =>
+        (EngineeringFeature.Live(run) && Outstanding(run) && Is(run, session, r => r.Reviews))
+        || (CombinedOutstanding(run) && run.Attempts.Any(a => a.SessionId == session && AttemptStatus.Active(a.Status) && run.TaskOf(a.TaskId)?.Kind == TaskKind.CombinedReview));
+
+    /// <summary>
+    /// The same rule as <see cref="Refusal(EngineeringRun, string, string, bool)"/>, by the two goes and what each is
+    /// there to do instead of by their sessions: why nothing from the go <paramref name="from"/> may reach the go
+    /// <paramref name="to"/>, or null. It holds from the moment a go is given out, so before a reviewer's session is
+    /// started as much as after: what a request between tasks is opened, shown and told by.
+    /// </summary>
+    public static string? Between(EngineeringRun run, EngineeringAttempt from, EngineeringAttempt to, bool independent)
+    {
+        if (from.AttemptId == to.AttemptId || !Reviews(run, to)) return null;
+        var review = run.TaskOf(to.TaskId)?.Kind == TaskKind.CombinedReview ? CombinedOutstanding(run) : EngineeringFeature.Live(run) && Outstanding(run);
+        if (!review) return null;
+        if (Reviews(run, from)) return Reviewers;
+        if (!independent) return null;
+        return run.Role(from.RoleId ?? "")?.Writes == true ? Author : null;
+    }
 
     /// <summary>
     /// Why a message from the session <paramref name="from"/> to the session <paramref name="to"/> isn't carried, as
@@ -455,8 +516,8 @@ internal static class ReviewContact
     /// </summary>
     public static string? Refusal(EngineeringRun run, string from, string to, bool independent)
     {
-        if (from == to || !EngineeringFeature.Live(run) || !Outstanding(run) || !Is(run, to, r => r.Reviews)) return null;
-        if (Is(run, from, r => r.Reviews)) return Reviewers;
+        if (from == to || !Reviewing(run, to)) return null;
+        if (Reviewer(run, from)) return Reviewers;
         if (!independent) return null;
         return from == run.LeadSessionId ? Lead : Is(run, from, r => r.Writes) ? Author : null;
     }

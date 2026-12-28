@@ -26,11 +26,11 @@ public class EngineeringCombinedReviewTests
     /// nothing watched which code its tests loaded. With <paramref name="strict"/>, of a real .NET application whose
     /// tests are run by "dotnet test" and seen to load the candidate's own build: verified with a reviewer.
     /// </summary>
-    private static async Task<(Bench Bench, string Result)> OverAsync(bool reviewer = true, bool strict = false)
+    private static async Task<(Bench Bench, string Result)> OverAsync(bool reviewer = true, bool strict = false, bool independent = false)
     {
         var b = await Bench.StartAsync(new EngineeringStart(strict ? "Change the rule." : "Change the library.",
             [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 1 }, .. reviewer ? new[] { new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true } } : []],
-            [strict ? DotNetChecks() : EngineeringReliabilityTests.Checks()]), strict ? DotNetProject.Files("<") : EngineeringReliabilityTests.Project);
+            [strict ? DotNetChecks() : EngineeringReliabilityTests.Checks()], independent ? new EngineeringLimits { IndependentReview = true } : null), strict ? DotNetProject.Files("<") : EngineeringReliabilityTests.Project);
         var file = strict ? "src/App/Booking.cs" : "lib.py";
         await b.OkAsync("lead", "engineering_plan", new
         {
@@ -316,9 +316,9 @@ public class EngineeringCombinedReviewTests
     // ---------------------------------------------------------------- the branch as it is when the review comes in (review 2)
 
     /// <summary>A run that is over, its result combined with a branch that moved, and a reviewer at work on exactly that; with what every change of the run made of that landing, in order.</summary>
-    private static async Task<(Bench Bench, EngineeringLanding Landed, EngineeringTask Task, EngineeringAttempt Reviewing, System.Collections.Concurrent.ConcurrentQueue<(string? Label, string? Combined, bool? Reviewed)> Shown)> UnderReviewAsync()
+    private static async Task<(Bench Bench, EngineeringLanding Landed, EngineeringTask Task, EngineeringAttempt Reviewing, System.Collections.Concurrent.ConcurrentQueue<(string? Label, string? Combined, bool? Reviewed)> Shown)> UnderReviewAsync(bool independent = false)
     {
-        var (b, _) = await OverAsync();
+        var (b, _) = await OverAsync(independent: independent);
         b.Repo.Commit(("moved.txt", "1\n"));
         var landed = await LandedAsync(b);
         await b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root);
@@ -379,6 +379,44 @@ public class EngineeringCombinedReviewTests
             await b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
             Assert.Equal((CombinedReviewState.Invalidated, null), (b.Run.Landings[^1].Combined, b.Run.Landings[^1].Label));
         }
+    }
+
+    // ---------------------------------------------------------------- whoever reviews what would land is a reviewer, though the run is over (review 2)
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Whoever_reviews_what_would_land_is_kept_apart_as_any_reviewer_is_and_is_driven_by_nobody_until_that_review_is_in_though_the_run_itself_is_over(bool independent)
+    {
+        var (b, landed, task, reviewing, _) = await UnderReviewAsync(independent);
+        await using var __ = b;
+        Assert.False(EngineeringFeature.Live(b.Run));   // the run is over: only this review is still to come in
+        var (reviewer, writer, earlier) = (reviewing.SessionId!, b.Attempt("a").SessionId!, b.Attempt(b.Kind(TaskKind.Review)).SessionId!);
+        Assert.Equal(3, new[] { reviewer, writer, earlier }.Distinct().Count());
+
+        // The session that reviewed the result alone, to the one reading what would land: never, whatever the option says.
+        Assert.Equal(ReviewContact.Reviewers, b.Runs.Contact(earlier, reviewer));
+        // An author and the lead: only where the run keeps its reviews independent, as for any review.
+        Assert.Equal(independent ? ReviewContact.Author : null, b.Runs.Contact(writer, reviewer));
+        Assert.Equal(independent ? ReviewContact.Lead : null, b.Runs.Contact("lead", reviewer));
+        Assert.Equal(independent ? ReviewContact.Lead : null, b.Runs.Refusal("lead", "send_message", reviewer));
+        Assert.Equal(ReviewContact.Reviewers, b.Runs.Refusal(earlier, "send_message", reviewer));
+        // From the reviewer outwards nothing is closed, and nobody outside the run is concerned.
+        Assert.Null(b.Runs.Contact(reviewer, "lead"));
+        Assert.Null(b.Runs.Contact("someone", reviewer));
+        // And nobody prompts, answers for or stops it by another way while it reads: LlamaTree gives it its work.
+        foreach (var tool in new[] { "send_prompt", "answer_prompt", "interrupt_session", "stop_session", "close_session" })
+            Assert.Contains("engineering run", b.Runs.Refusal("lead", tool, reviewer));
+        Assert.Null(b.Runs.Refusal("lead", "send_prompt", writer));   // the run is over: its other sessions are nobody's any more
+
+        // Its review in: nothing is kept apart any more, and the session is as any other.
+        await b.OkAsync(reviewer, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Nothing to fix."));
+        await b.UntilAsync(() => b.Run.TaskOf(task.Id)!.Status == WorkStatus.Accepted && b.Dispatch.Idle, "the review of the combined result to be recorded");
+        Assert.Null(b.Runs.Contact(earlier, reviewer));
+        Assert.Null(b.Runs.Contact("lead", reviewer));
+        Assert.Null(b.Runs.Contact(writer, reviewer));
+        Assert.Null(b.Runs.Refusal("lead", "send_prompt", reviewer));
+        Assert.Equal(landed.Id, b.Run.Landings[^1].Id);
     }
 
     [Fact]

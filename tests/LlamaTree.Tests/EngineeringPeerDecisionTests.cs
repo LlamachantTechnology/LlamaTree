@@ -473,6 +473,70 @@ public class EngineeringPeerDecisionTests
         Ok(s.Apply(run, new Capture(a.AttemptId, null), T0));
     }
 
+    // ---------------------------------------------------------------- a reviewer whose session isn't there yet (review 2)
+
+    [Fact]
+    public void Two_reviewers_of_one_candidate_are_kept_apart_from_the_moment_each_is_given_its_review_before_the_second_has_a_session_on_asking_on_reading_and_on_telling()
+    {
+        // The first reviewer is at work; the second has its review and no session yet.
+        var (s, run, reviews) = UnderReview(started: 1);
+        var (first, second) = (run.ActiveIn("review-0")!, run.Attempt(reviews[1].CurrentAttemptId)!);
+        Assert.Equal((AttemptStatus.Reserved, null), (second.Status, second.SessionId));
+        var other = TaskDecisions.Alias(run, reviews[1]);
+
+        // Who there is to ask doesn't name the other review, and asking it is refused, by the scheduler and by the rule itself.
+        Assert.DoesNotContain(other, TaskDecisions.Peers(run, first));
+        Assert.DoesNotContain(TaskDecisions.Alias(run, reviews[0]), TaskDecisions.Peers(run, second));
+        var asked = s.Apply(run, new AskPeer("r1", first.WorkerId, "review-0", other, "What did you find in lib.py?"), T0);
+        Assert.Equal((EngineeringScheduler.KeptApart, ReviewContact.Reviewers), (asked.Code, asked.Message));
+        var opened = TaskDecisions.Open([], run, new OpenDecision("q1", "review-0", other, "What did you find in lib.py?"), T0);
+        Assert.Equal(("kept_apart", ReviewContact.Reviewers), (opened.Code, opened.Message));
+        Assert.Empty(run.Decisions);
+        Assert.Equal(ReviewContact.Reviewers, ReviewContact.Between(run, first, second, independent: false));
+        Assert.Equal(ReviewContact.Reviewers, ReviewContact.Between(run, second, first, independent: false));
+
+        // One that was kept all the same (by a LlamaTree that looked only once the session was known): when the second
+        // reviewer's session is there, it can't read it in its status or its brief, and it isn't told of it.
+        Started(s, run, reviews[1], "review-1");
+        second = run.ActiveIn("review-1")!;
+        var kept = new TaskDecision
+        {
+            RequestId = "q-kept", FromTaskId = reviews[0].Id, FromAttemptId = first.AttemptId, FromAlias = TaskDecisions.Alias(run, reviews[0]), ToTaskId = reviews[1].Id, ToAttemptId = second.AttemptId, ToAlias = other,
+            PlanRevision = run.PlanRevision, InputRevision = TaskDecisions.InputOf(second), FromInputRevision = TaskDecisions.InputOf(first), Question = "What did you find in lib.py?", AskedAt = T0, NotifyPending = true,
+        };
+        Assert.Null(TaskDecisions.Obsolete(run, kept));   // nothing else is wrong with it
+        Assert.Empty(TaskDecisions.For([kept], run, "review-1"));
+        Assert.Empty(TaskDecisions.Of([kept], run, second));
+        Assert.Single(TaskDecisions.For([kept], run, "review-0"));   // whoever asked still sees what they asked
+        Assert.DoesNotContain(TaskDecisions.Notices([kept], run), n => n.ToSession == "review-1");
+        run.Decisions = [kept];
+        Assert.DoesNotContain("What did you find in lib.py?", EngineeringPrompts.Whole(run, reviews[1], second));
+        // And it doesn't wait for good: at the run's next change it is taken back, and whoever asked is told why.
+        var taken = TaskDecisions.Reconcile([kept], run, T0);
+        Assert.True(taken.Changed);
+        Assert.Equal((DecisionState.Withdrawn, "It wasn't passed on. " + ReviewContact.Reviewers), (taken.Decisions[0].State, taken.Decisions[0].Note));
+        var told = Assert.Single(TaskDecisions.Notices(taken.Decisions, run));
+        Assert.Equal((DecisionNotice.Outcome, "review-0", null), (told.What, told.ToSession, told.FromSession));
+        Assert.Empty(TaskDecisions.For(taken.Decisions, run, "review-1"));   // taken back, and still not the other reviewer's to read
+
+        // Beside it, a request nothing is against: someone who wrote and is at work again asks a reviewer, in a run that
+        // doesn't keep its reviews independent. It is opened, read by whoever was asked, and told to them.
+        run.Decisions = [];
+        var writing = run.Tasks.Single(t => t.Key == "a");
+        var go = run.Attempt(writing.CurrentAttemptId)!;
+        (writing.Status, go.Status) = (WorkStatus.Running, AttemptStatus.Running);
+        var plain = s.Apply(run, new AskPeer("r2", go.WorkerId, "writer-1", other, "Is the naming all right?"), T0);
+        Assert.True(plain.Ok, plain.Message);
+        Assert.Single(TaskDecisions.For(run.Decisions, run, "review-1"));
+        Assert.Contains("Is the naming all right?", EngineeringPrompts.Whole(run, reviews[1], run.ActiveIn("review-1")!));
+        Assert.Contains(TaskDecisions.Notices(run.Decisions, run), n => n.ToSession == "review-1" && n.What == DecisionNotice.Request);
+        Assert.Contains("a", TaskDecisions.Peers(run, run.ActiveIn("review-1")!));
+        Assert.Contains(other, TaskDecisions.Peers(run, go));
+        // With the option on, that one too is kept from the reviewer before its session is there as after.
+        Assert.Equal(ReviewContact.Author, ReviewContact.Between(run, go, second, independent: true));
+        Assert.Null(ReviewContact.Between(run, go, second, independent: false));
+    }
+
     private static readonly string[] Everyone = ["lead", "writer-1", "review-0", "review-1", "someone-else"];
 
     /// <summary>With the option off, the answer for every pair is the one a run gives today.</summary>
