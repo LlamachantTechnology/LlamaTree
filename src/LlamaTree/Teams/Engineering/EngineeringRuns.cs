@@ -55,12 +55,16 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     // LlamaTree started, and why nothing is offered when what a go came to couldn't be kept.
     private readonly ConcurrentDictionary<string, string> offered = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> unoffered = new(StringComparer.Ordinal);
+    // By run, and never kept: why the latest go isn't seen to hold for the branch as it is (read, and moved or not
+    // readable), and the folder whose branch the run's result was last checked against or looked at in.
+    private readonly ConcurrentDictionary<string, string> unseen = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> targets = new(StringComparer.Ordinal);
 
     /// <summary>Whether what would land on the person's branch is being prepared for this run now.</summary>
     public bool Landing(string runId) => landing.ContainsKey(runId);
 
     /// <summary>What is known of a run here and isn't in the run itself: every place that shows the run shows it with this (see <see cref="RunSight"/>).</summary>
-    public RunSight Sight(string runId) => new(offered.GetValueOrDefault(runId), unoffered.GetValueOrDefault(runId), Landing(runId), HeldOf(runId));
+    public RunSight Sight(string runId) => new(offered.GetValueOrDefault(runId), unoffered.GetValueOrDefault(runId), Landing(runId), HeldOf(runId), unseen.GetValueOrDefault(runId));
 
     /// <summary>
     /// Prepares what would land if the run's result were taken onto the branch checked out in <paramref name="folder"/>
@@ -87,6 +91,8 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         // Asked for again, so the branch may not be where it was: what was offered for it is not offered from here on.
         offered.TryRemove(runId, out _);
         unoffered.TryRemove(runId, out _);
+        unseen.TryRemove(runId, out _);
+        targets[runId] = folder;
         Changed?.Invoke(coordinator.Run);
         return Task.Run(async () =>
         {
@@ -135,7 +141,11 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
                 var kept = await coordinator.SendAsync(new RecordLanding(made, evidence));
                 if (kept.Ok)
                 {
-                    if (coordinator.Run.Landings.LastOrDefault() is { State: EngineeringLanding.Done } last && last.Id == id) offered[runId] = id;
+                    // Kept. The branch is looked at once more, now that nothing is left to be done for this go: it was
+                    // last read before the save, which takes its time, and a command is given only for a branch seen
+                    // where it was checked after that. Moved meanwhile or not readable: kept as what it came to, and not offered.
+                    if (made.Takeable && coordinator.Run.Landings.LastOrDefault() is { State: EngineeringLanding.Done } last && last.Id == id)
+                        await SeeAsync(runId, last, folder, own: true);
                     return null;
                 }
                 failure = (made.Outcome == LandingOutcome.Unknown ? made.Note + " " : "") + "What this check against your branch came to couldn't be kept, so it isn't offered: " + kept.Message;
@@ -160,17 +170,49 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// </summary>
     public async Task RevalidateAsync(string runId, string folder)
     {
+        targets[runId] = folder;
         if (Of(runId) is not { } coordinator || Landing(runId) || HeldOf(runId) != null) return;
         if (EngineeringBoard.Offer(coordinator.Run) is not { Latest: { Takeable: true, Stands: EngineeringLanding.Done } latest }) return;
+        var (was, why) = (offered.GetValueOrDefault(runId), unseen.GetValueOrDefault(runId));
+        await SeeAsync(runId, latest, folder);
+        if (offered.GetValueOrDefault(runId) != was || unseen.GetValueOrDefault(runId) != why) Changed?.Invoke(coordinator.Run);
+    }
+
+    /// <summary>
+    /// The same look, at the branch the run's result was last checked against or looked at in: for whoever is about to
+    /// say what there is to take without the window having asked (the lead's tool, the record). What was seen of the
+    /// branch some time ago is never what they pass on.
+    /// </summary>
+    public Task RevalidateAsync(string runId) => targets.TryGetValue(runId, out var folder) ? RevalidateAsync(runId, folder) : Task.CompletedTask;
+
+    /// <summary>
+    /// Reads the branch in <paramref name="folder"/> and notes whether <paramref name="latest"/> holds for it as it is:
+    /// the one to take when the branch is where that go checked it, and otherwise not, with why (it has moved, or it
+    /// couldn't be read). A read that fails never leaves what was seen before standing.
+    /// </summary>
+    /// <param name="own">Whether this is the go itself looking, at its end; any other look gives way to a go that is under way.</param>
+    private async Task SeeAsync(string runId, EngineeringLanding latest, string folder, bool own = false)
+    {
         (string? Tip, string? Branch) where;
-        try { where = await EngineeringLandings.WhereAsync(folder); }
-        catch (Exception ex) when (ex is not OutOfMemoryException) { return; }   // not seen: it stays as it was
-        if (Landing(runId)) return;
-        var was = offered.GetValueOrDefault(runId);
-        var holds = where.Tip == latest.Tip && where.Branch == latest.Branch;
-        if (holds) offered[runId] = latest.Id;
-        else if (was == latest.Id) offered.TryRemove(runId, out _);
-        if (offered.GetValueOrDefault(runId) != was) Changed?.Invoke(coordinator.Run);
+        string? trouble = null;
+        try
+        {
+            // A folder that isn't there any more has no branch to read: said, not left to Git to say or not.
+            if (!Directory.Exists(folder)) throw new DirectoryNotFoundException($"The folder {folder} isn't there.");
+            where = await EngineeringLandings.WhereAsync(folder);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { (where, trouble) = ((null, null), ex.Message); }
+        if (!own && Landing(runId)) return;   // asked for anew meanwhile: that go decides
+        if (trouble == null && where.Tip == latest.Tip && where.Branch == latest.Branch)
+        {
+            offered[runId] = latest.Id;
+            unseen.TryRemove(runId, out _);
+            return;
+        }
+        offered.TryRemove(runId, out _);
+        unseen[runId] = trouble != null
+            ? $"LlamaTree couldn't read your branch just now ({trouble}), so what was checked for it as it was at {Short(latest.Tip)} isn't offered. Check it against your branch again."
+            : $"Your branch has moved since the result was checked against it (it was at {Short(latest.Tip)}{(latest.Branch != null ? " on " + latest.Branch : "")}, and is at {Short(where.Tip)}{(where.Branch != null ? " on " + where.Branch : "")} now), so what was checked for it as it was isn't offered. Check it against your branch again.";
     }
 
     private readonly ConcurrentDictionary<string, string> trouble = new(StringComparer.Ordinal);
@@ -202,6 +244,14 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
 
     /// <summary>The lead's Run panel for the run, as <see cref="PageOf"/> is its page.</summary>
     public System.Text.Json.Nodes.JsonObject PanelOf(EngineeringRun run) => EngineeringBoard.Panel(run, Sight(run.RunId));
+
+    /// <summary>The run's record as it is to be written down: the branch is looked at first, so what the record says there was to take is not what was last seen some time ago.</summary>
+    public async Task<System.Text.Json.Nodes.JsonObject> RecordAsync(string runId, DateTime now)
+    {
+        var coordinator = Of(runId) ?? throw new ArgumentException("That run isn't here any more.");
+        await RevalidateAsync(runId);
+        return RecordOf(coordinator.Run, now);
+    }
 
     /// <summary>The run's record, as <see cref="PageOf"/> is its page.</summary>
     public System.Text.Json.Nodes.JsonObject RecordOf(EngineeringRun run, DateTime now) => EngineeringRecord.Build(run, reference => Store.ReadArtifact(run.RunId, reference), now, Sight(run.RunId));

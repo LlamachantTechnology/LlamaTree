@@ -271,6 +271,154 @@ public class EngineeringLandingTests
         }
     }
 
+    // ---------------------------------------------------------------- one command or none, and only for a branch seen after the last save
+
+    /// <summary>Every command to take something with that <paramref name="text"/> holds, each once.</summary>
+    private static string[] Commands(string text) => [.. System.Text.RegularExpressions.Regex.Matches(text, "git merge --ff-only [0-9a-f]{40}").Select(m => m.Value).Distinct()];
+
+    private static void NoCommand(Shown shown, string after)
+    {
+        var where = new[] { "the page", "the Run panel", "the lead's tool", "the record", "the record's text" };
+        var found = shown.All.Select((t, i) => (Where: where[i], Commands: Commands(t))).Where(s => s.Commands.Length > 0).ToList();
+        Assert.True(found.Count == 0, $"{after}, a command is still given to take something with: " + string.Join("; ", found.Select(s => $"{s.Where} has {string.Join(" and ", s.Commands)}")));
+        // And each says that nothing is offered, and why, in the same words.
+        var why = shown.Page["take"]!["withheld"]?.GetValue<string>();
+        Assert.False(string.IsNullOrWhiteSpace(why), after + ", the page gives no command and no reason.");
+        Assert.Equal((why, why), (shown.View["landingWithheld"]?.GetValue<string>(), shown.Record["result"]!["takeWithheld"]?.GetValue<string>()));
+        Assert.Contains("Nothing is offered to take now", shown.Panel.ToJsonString());
+        Assert.Null(shown.Page["take"]!["command"]);
+    }
+
+    private static void OneCommand(Shown shown, string command, string after)
+    {
+        var where = new[] { "the page", "the Run panel", "the lead's tool", "the record", "the record's text" };
+        var seen = shown.All.Select((t, i) => where[i] + ": " + (Commands(t) is { Length: > 0 } c ? string.Join(" and ", c) : "none")).ToList();
+        Assert.True(shown.All.All(t => Commands(t) is [var only] && only == command), $"{after}, each place should give exactly {command}, and nothing else to take with. " + string.Join("; ", seen));
+        Assert.Null(shown.Withheld);
+    }
+
+    /// <summary>
+    /// The branch moves while what a go at landing came to is being saved: the last look at the branch was before
+    /// the save, so the command would be for a branch that is no longer there. Beside it, the same with a branch that
+    /// stays: one command, the same in every place.
+    /// </summary>
+    [Theory]
+    [InlineData("moves")]
+    [InlineData("stays")]
+    [InlineData("stays where the run began")]
+    public async Task A_command_is_given_only_for_a_branch_seen_where_it_was_checked_after_the_last_save(string branch)
+    {
+        using var f = new Fixture();
+        var candidate = await OverAsync(f);
+        var hold = false;
+        var (entered, release) = (Barrier(), Barrier());
+        var runs = new EngineeringRuns(f.Data.Path, save: async r =>
+        {
+            // The last save of a go: the one that keeps what it came to.
+            if (hold && r.Landings.LastOrDefault() is { State: EngineeringLanding.Done })
+            {
+                entered.TrySetResult();
+                await release.Task;
+            }
+            await f.Store.SaveAsync(r);
+        });
+        Assert.Empty(await runs.OpenAsync());
+        // Before any go at landing: the result's own command, and no other.
+        OneCommand(await ShownAsync(runs, f.Data.Path), EngineeringBoard.Take(candidate), "Before the result was ever checked against the branch");
+
+        if (branch != "stays where the run began") f.Repo.Commit(("tests/D.t", "ok\n"));   // moved since the run began: what would land is a combination
+        hold = true;
+        var going = runs.Land("run1", f.Repo.Root, f.Runner);
+        await entered.Task.WaitAsync(TimeSpan.FromMinutes(2));
+        if (branch == "moves") f.Repo.Commit(("tests/E.t", "ok\n"));
+        hold = false;
+        release.SetResult();
+        await going;
+
+        var last = runs.Of("run1")!.Run.Landings[^1];
+        Assert.True(last is { State: EngineeringLanding.Done, Takeable: true }, last.Note);
+        // The window and the Run panel first, as the go itself left them: nobody has asked for the branch to be looked at since.
+        var (page, panel) = (runs.PageOf(runs.Of("run1")!.Run), runs.PanelOf(runs.Of("run1")!.Run).ToJsonString());
+        Assert.Equal(branch == "moves" ? null : EngineeringBoard.Take(last.Commit!), page["take"]!["command"]?.GetValue<string>());
+        Assert.Equal(branch == "moves" ? [] : new[] { EngineeringBoard.Take(last.Commit!) }, Commands(page.ToJsonString()));
+        Assert.Equal(branch == "moves" ? [] : new[] { EngineeringBoard.Take(last.Commit!) }, Commands(panel));
+        var shown = await ShownAsync(runs, f.Data.Path);
+        if (branch == "moves")
+        {
+            NoCommand(shown, "The branch moved while what the check against it came to was being saved");
+            Assert.Contains("moved", shown.Withheld);
+            return;
+        }
+        // One command: what was checked for the branch as it is (the result itself where the branch never moved), and not the result's own beside it.
+        Assert.Equal(branch == "stays" ? LandingOutcome.Passed : LandingOutcome.AsItIs, last.Outcome);
+        OneCommand(shown, EngineeringBoard.Take(last.Commit!), "With the branch where it was checked");
+        Assert.Equal(EngineeringBoard.Take(last.Commit!), shown.Page["take"]!["command"]!.GetValue<string>());
+    }
+
+    /// <summary>
+    /// Once the result was checked against the branch, what that came to decides what there is to take: the result's
+    /// own command is the very thing just ruled out when the branch already holds the result, when the two change
+    /// the same lines, when the branch has moved on from where a command was checked for it, and when the branch
+    /// couldn't be read. And the lead's status and the record look at the branch themselves, not at what was last seen.
+    /// </summary>
+    [Theory]
+    [InlineData("already there")]
+    [InlineData("conflict")]
+    [InlineData("moved, and the lead asks")]
+    [InlineData("moved, and the record is written")]
+    [InlineData("can't be read")]
+    public async Task After_a_check_against_the_branch_the_results_own_command_is_not_left_standing_and_each_place_looks_at_the_branch_itself(string what)
+    {
+        using var f = new Fixture();
+        var candidate = await OverAsync(f);
+        var runs = new EngineeringRuns(f.Data.Path, save: f.Store.SaveAsync);
+        Assert.Empty(await runs.OpenAsync());
+        if (what == "already there") f.Repo.Git("merge", "-q", "--ff-only", candidate);
+        if (what == "conflict") f.Repo.Commit(("lib.py", "x = 3\n"));
+        await runs.Land("run1", f.Repo.Root, f.Runner);
+        var last = runs.Of("run1")!.Run.Landings[^1];
+
+        if (what is "already there" or "conflict")
+        {
+            Assert.Equal(what == "conflict" ? LandingOutcome.Conflict : LandingOutcome.Taken, last.Outcome);
+            NoCommand(await ShownAsync(runs, f.Data.Path), $"The check against the branch came to \"{last.Outcome}\"");
+            return;
+        }
+        Assert.Equal(LandingOutcome.AsItIs, last.Outcome);
+        var command = EngineeringBoard.Take(last.Commit!);
+        OneCommand(await ShownAsync(runs, f.Data.Path), command, "With the branch where it was checked");
+
+        if (what == "can't be read")
+        {
+            // The branch can't be looked at (its folder is gone): what was seen before is not left as the offer.
+            await runs.RevalidateAsync("run1", Path.Combine(f.Data.Path, "no-such-folder"));
+            NoCommand(await ShownAsync(runs, f.Data.Path), "The branch couldn't be read");
+            // Seen again where it was checked, the command is back.
+            await runs.RevalidateAsync("run1", f.Repo.Root);
+            OneCommand(await ShownAsync(runs, f.Data.Path), command, "With the branch read again, where it was checked");
+            return;
+        }
+
+        // The branch moves, and nobody opens the window. Whoever asks next is told nothing of the old command.
+        f.Repo.Commit(("tests/D.t", "ok\n"));
+        if (what == "moved, and the lead asks")
+        {
+            var mcp = new PanelMcp(new PanelStore(Path.Combine(f.Data.Path, "panels-lead.json")), engineering: runs);
+            var message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 1, ["method"] = "tools/call", ["params"] = new JsonObject { ["name"] = "engineering_status", ["arguments"] = new JsonObject() } };
+            var told = (await mcp.HandleAsync("lead", JsonDocument.Parse(message.ToJsonString()).RootElement, default))!["result"]!["content"]![0]!["text"]!.GetValue<string>();
+            Assert.True(Commands(told).Length == 0, "The lead asked after the branch had moved, and was still given: " + string.Join(" and ", Commands(told)));
+            Assert.Contains("moved", JsonNode.Parse(told)!["landingWithheld"]!.GetValue<string>());
+        }
+        else
+        {
+            var record = await runs.RecordAsync("run1", T0);
+            Assert.True(Commands(record.ToJsonString()).Length == 0 && Commands(EngineeringRecord.Text(record)).Length == 0,
+                "The record was written after the branch had moved, and still gives: " + string.Join(" and ", Commands(record.ToJsonString())));
+            Assert.Contains("moved", record["result"]!["takeWithheld"]!.GetValue<string>());
+        }
+        NoCommand(await ShownAsync(runs, f.Data.Path), "The branch moved after a command was checked for it");
+    }
+
     // ---------------------------------------------------------------- results that come in for a go that isn't the current one
 
     [Theory]

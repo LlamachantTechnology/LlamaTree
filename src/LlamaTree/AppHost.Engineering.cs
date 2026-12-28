@@ -257,7 +257,9 @@ internal sealed partial class AppHost
         if (type == "engineering.record")
         {
             // The run written down to be checked again without LlamaTree; shown in its folder, sent nowhere.
+            // The branch is looked at first: what the record says there was to take is what there is now, not what was last seen.
             var run = coordinator.Run;
+            await runs.RevalidateAsync(run.RunId, LandingFolder(run));
             var record = runs.RecordOf(run, DateTime.UtcNow);
             try
             {

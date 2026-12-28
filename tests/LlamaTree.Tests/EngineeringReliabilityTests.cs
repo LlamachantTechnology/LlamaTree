@@ -328,8 +328,17 @@ public class EngineeringReliabilityTests
             Same("why nothing is offered", held, ("the lead's tool", S(view["landingWithheld"])), ("the record", S(record["result"]?["takeWithheld"])));
             if (withheld == null ? held != null : held?.Contains(withheld) != true) wrong.Add($"why nothing is offered: {held ?? "(nothing)"}, expected {(withheld == null ? "(nothing)" : "\"" + withheld + "\" in it")}");
             if (withheld != null && kept != null) wrong.Add("the run holds a check against the branch as current while nothing is to be offered");
-            // The result's own command (a merge that can only fast-forward to the result itself) goes when anything is withheld.
-            Same("the result's own command", over && candidate != null && held == null ? EngineeringBoard.Take(candidate) : null, ("the page", S(page["take"]?["command"])), ("the record", S(record["result"]?["take"])));
+            // The one command there is to run, the same in every place: the result's own (a merge that can only fast-forward to
+            // the result itself) only while the result has never been checked against the branch, what the current check came
+            // to after that, and none when anything is withheld.
+            var one = over && candidate != null && held == null ? kept ?? (last == null ? EngineeringBoard.Take(candidate) : null) : null;
+            Same("the one command to take the result with", one, ("the page", S(page["take"]?["command"])), ("the lead's tool", S(view["take"]?["command"])), ("the record", S(record["result"]?["take"])));
+            if (over && candidate != null && held == null && one == null) wrong.Add("nothing is offered to take, and no reason is given");
+            foreach (var (where, all) in new[] { ("the page", page.ToJsonString()), ("the Run panel", Runs.PanelOf(run).ToJsonString()), ("the lead's tool", view.ToJsonString()), ("the record", record.ToJsonString()), ("the record's text", text) })
+            {
+                var given = System.Text.RegularExpressions.Regex.Matches(all, "git merge --ff-only [0-9a-f]{40}").Select(m => m.Value).Distinct().ToList();
+                if (!given.SequenceEqual(one == null ? [] : new[] { one })) wrong.Add($"commands: {where} gives {(given.Count == 0 ? "none" : string.Join(" and ", given))}, expected {one ?? "none"}");
+            }
             if (held != null && over && !S(view["next"])!.Contains("Give them no command to take it with for now: " + held)) wrong.Add("the lead isn't told to pass on no command while nothing is offered");
 
             Assert.True(wrong.Count == 0, $"After {step}, what the run is and what is shown of it disagree:\n- " + string.Join("\n- ", wrong));
@@ -599,11 +608,11 @@ public class EngineeringReliabilityTests
         Assert.Empty(verified.Decision.Exceptions);
         Assert.DoesNotContain(b.Run.Tasks, t => t.Kind == TaskKind.Fix);
         Assert.Equal(0, b.Run.Interventions);
-        // The result's own command, a merge that can only fast-forward, is the window's and the record's to give. The lead's
-        // tool names the commit and gives no command until the result has been checked against the branch.
-        Assert.Equal((EngineeringBoard.Take(candidate), EngineeringBoard.Take(candidate)), (verified.Page["take"]!["command"]!.GetValue<string>(), verified.Record["result"]!["take"]!.GetValue<string>()));
+        // The result's own command, a merge that can only fast-forward, is the one there is while the result has never been
+        // checked against the branch: the same in the window, the record and the lead's tool.
+        Assert.Equal((EngineeringBoard.Take(candidate), EngineeringBoard.Take(candidate), EngineeringBoard.Take(candidate)),
+            (verified.Page["take"]!["command"]!.GetValue<string>(), verified.Record["result"]!["take"]!.GetValue<string>(), verified.View["take"]!["command"]!.GetValue<string>()));
         Assert.Contains(EngineeringBoard.Take(candidate), verified.Text);
-        Assert.DoesNotContain("git merge", verified.View.ToJsonString());
 
         // Checked against the branch, which hasn't moved: the result itself is what lands, as verified as it was.
         await b.LandAsync();
@@ -622,7 +631,8 @@ public class EngineeringReliabilityTests
         await b.LandAsync();
         var there = b.Run.Landings[^1];
         Assert.Equal((2, EngineeringLanding.Done, LandingOutcome.Taken, false), (b.Run.Landings.Count, there.State, there.Outcome, there.Takeable));
-        var after = await b.AgreeAsync("taken, and asked again", RunStatus.Verified);
+        var after = await b.AgreeAsync("taken, and asked again", RunStatus.Verified, withheld: "already holds the result");
+        Assert.All(after.All, t => Assert.DoesNotContain("git merge --ff-only", t));   // the result's own command included: there is nothing left to take
         Assert.True(after.Page["take"]!["landing"]!["contained"]!.GetValue<bool>());
         Assert.Null(after.Page["take"]!["landing"]!["command"]);
     }

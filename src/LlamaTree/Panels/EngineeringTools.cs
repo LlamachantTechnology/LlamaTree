@@ -95,6 +95,9 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
         switch (tool)
         {
             case "engineering_status":
+                // The lead is about to be told what there is to take, and may pass it on: the branch is looked at first,
+                // so it is never told of a command for a branch as it was some time ago.
+                if (lead) await runs.RevalidateAsync(run.RunId);
                 return View(coordinator.Run, session, runs.Sight(run.RunId)).ToJsonString();
 
             case "engineering_wait":
@@ -111,6 +114,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                     cancel.ThrowIfCancellationRequested();   // the wait was given up: the run goes on
                 }
                 finally { runs.Changed -= On; }
+                if (lead) await runs.RevalidateAsync(run.RunId);
                 var now = coordinator.Run;
                 return now.Version > after ? View(now, session, runs.Sight(run.RunId)).ToJsonString()
                     : new JsonObject { ["timedOut"] = true, ["version"] = now.Version, ["next"] = "Nothing has changed. Wait again, or go back to the person: the run carries on without you." }.ToJsonString();
@@ -386,6 +390,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             // now. While nothing is offered, landingWithheld says why, and no command from before is to be passed on.
             if (EngineeringBoard.Offer(run, sight) is { } offer)
             {
+                // The one command there is to take the result with, as every other place has it; none while landingWithheld says why.
+                if (offer.Command != null) view["take"] = new JsonObject { ["command"] = offer.Command, ["commit"] = offer.Commit, ["confirm"] = offer.Confirm, ["combinedWithTheBranch"] = offer.Combined };
                 if (EngineeringBoard.Latest(offer) is { } landing) view["landing"] = landing;
                 if (offer.Withheld != null) view["landingWithheld"] = offer.Withheld;
                 if (offer.Earlier.Count > 0) view["earlierLandings"] = EngineeringBoard.EarlierGoes(offer);
@@ -406,7 +412,8 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                     $"{decision.Text}. This run is over. Checks: {decision.ChecksText}. Reviews: {decision.ReviewsText}."
                     + string.Concat(decision.Notes.Select(n => " " + n))
                     + " Report it to the person in exactly these terms, adding nothing the decision doesn't say. The result isn't on any branch of theirs until they put it there."
-                    + (EngineeringBoard.Offer(run, sight) is { Withheld: { } withheld } ? " Give them no command to take it with for now: " + withheld : ""),
+                    + (EngineeringBoard.Offer(run, sight) is { Withheld: { } withheld } ? " Give them no command to take it with for now: " + withheld
+                        : EngineeringBoard.Offer(run, sight) is { Command: { } command } ? $" The one command to take it with is under take ({command}): give them that one and no other, and ask again (engineering_status) before you repeat it later, since it stands only while their branch stays where it was looked at." : ""),
                 _ => "The run was stopped.",
             };
             return view;

@@ -44,8 +44,10 @@ internal static class EngineeringRecord
             ["verified"] = decision.Label == ResultLabel.Verified,
             ["decision"] = decision.ToJson(),
             ["startedFrom"] = run.BaseCommit,
-            // "take" is the command as it stood when this was written; null with "takeWithheld" saying why when nothing was offered then.
-            ["result"] = result is { } r ? new JsonObject { ["commit"] = r.Commit, ["tree"] = r.Tree, ["take"] = offer?.Withheld == null ? EngineeringBoard.Take(r.Commit) : null, ["takeWithheld"] = offer?.Withheld } : null,
+            // "take" is the one command there was when this was written (EngineeringBoard.Offer), for the commit "takes": the
+            // result's own while it had never been checked against the branch, what the latest check came to after that.
+            // Null with "takeWithheld" saying why when nothing was offered then.
+            ["result"] = result is { } r ? new JsonObject { ["commit"] = r.Commit, ["tree"] = r.Tree, ["take"] = offer?.Command, ["takes"] = offer?.Commit, ["takeWithheld"] = offer?.Withheld } : null,
             ["accepted"] = new JsonArray([.. run.Tasks.Where(t => t.Exception != null).Select(t => (JsonNode)new JsonObject
             {
                 // What exactly the reason was given for, as the person was shown it. Null where a run was kept before this was noted.
@@ -120,7 +122,7 @@ internal static class EngineeringRecord
                 // What the reviews and the checks say of this very tree, from the reviews there were: a combination is checked on its own, and reviewed by nobody.
                 ["reviewed"] = l.Reviewed, ["reviews"] = l.Reviews, ["checks"] = l.Checks, ["label"] = l.Label, ["reviewScope"] = EngineeringBoard.LandingReviews(l),
                 ["heldAgainst"] = new JsonArray([.. l.Compared.Select(c => (JsonNode)c)]), ["missingTests"] = new JsonArray([.. l.Missing.Select(m => (JsonNode)m)]),
-                ["take"] = offer != null && offer.Current && l == offer.Latest ? EngineeringBoard.Take(l.Commit!) : null,
+                ["take"] = offer != null && offer.Current && l == offer.Latest ? offer.Command : null,
             })]),
             ["numbers"] = EngineeringBoard.Summary(run, now),
         };
@@ -169,7 +171,7 @@ internal static class EngineeringRecord
         text.Append($"- **Started from:** `{S(record["startedFrom"])}`\n");
         if (record["result"] is { } result)
             text.Append($"- **Result:** commit `{S(result["commit"])}`\n- **Files the checks ran on (tree):** `{S(result["tree"])}`\n"
-                + (result["take"] != null ? $"- **To take it:** `{S(result["take"])}`\n" : result["takeWithheld"] != null ? $"- **To take it:** nothing was offered when this was written. {S(result["takeWithheld"])}\n" : ""));
+                + (result["take"] != null ? $"- **To take it:** `{S(result["take"])}`{(result["takes"] != null && S(result["takes"]) != S(result["commit"]) ? " (the result combined with the branch as it had become: the check against the branch below that was the one to take)" : "")}\n" : result["takeWithheld"] != null ? $"- **To take it:** nothing was offered when this was written. {S(result["takeWithheld"])}\n" : ""));
         foreach (var a in record["accepted"]!.AsArray())
             text.Append($"- **Accepted as it is:** {S(a!["what"])}: {S(a["reason"])}"
                 + (a["for"] is { } seen ? $" (accepted for commit `{S(seen["candidate"])}`{(seen["evidence"] != null ? $", the checks' results {S(seen["evidence"])}" : "")}{(seen["reviewAttempt"] != null ? $", the review {S(seen["reviewAttempt"])}" : "")}{(a["at"] != null ? ", at " + S(a["at"]) : "")})" : "") + "\n");

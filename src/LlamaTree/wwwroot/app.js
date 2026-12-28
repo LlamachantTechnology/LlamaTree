@@ -6196,6 +6196,13 @@ function showRunDialog(s) {
   let accepting = null;       // what the "accept as it is" reason being written is for: a task as it is shown (shownAs)
   let output = null;          // { title, text, next, artifact, what, state, note }: what a check printed, when shown
   let stale = false;
+  // Whether the host has looked at the branch for this dialog: 'looking' until it answers, then 'seen', or why it couldn't.
+  // No command is drawn before that: what the page held when the dialog opened was for the branch as it was last seen.
+  let target = null;
+  const look = (runId) => {
+    target = 'looking';
+    request('engineering.target', { run: runId }).then(() => { target = 'seen'; }, (e) => { target = { failed: e.message }; }).then(() => render());
+  };
 
   // Each decision is sent for the run that was on show when its button was drawn, by that run's id: never for whichever
   // run the session has by the time the button is pressed or a question about it is confirmed. A run that finished
@@ -6230,6 +6237,9 @@ function showRunDialog(s) {
     const run = state.runs.get(s.id);
     if (!run) { fill(body, h('div', { class: 'help' }, 'This run was stopped.')); fill(foot, h('button', { class: 'btn primary', onclick: closeModal }, 'Close')); return; }
     const act = (payload) => decide(run.runId, payload);   // for the run drawn here
+    // About to be acted on: the first time there is something to take, the branch is looked at, and the command for it is
+    // drawn only once that has come back (it draws this again). A command checked for the branch as it was is then offered only if it is still there.
+    if (run.take && target === null) look(run.runId);
     if (output) {
       fill(body, h('div', { class: 'run-section' }, output.title),
         output.what && h('div', { class: 'help' }, output.what[0].toUpperCase() + output.what.slice(1) + '.'),
@@ -6314,7 +6324,18 @@ function showRunDialog(s) {
         'The result is commit ', h('code', {}, run.candidate.slice(0, 12)), ', kept in this repository and on no branch of yours.',
         // One command or none. While a check against the branch is under way, after one failed, and when what one came to
         // couldn't be kept, nothing is offered (run.take.withheld says why): what was shown before was for the branch as it was.
-        run.take.command ? [' To take it, on the branch the run started from: ',
+        // The one command there is (run.take.command, the same the Run panel, the lead’s AI and the record have), and only
+        // once the host has looked at the branch for this dialog.
+        run.take.command && target !== 'seen'
+          ? h('div', { class: 'run-landing' }, target?.failed
+            ? [badge('Nothing is offered to take now', 'danger'), ` LlamaTree couldn’t look at your branch just now, so nothing is offered: ${target.failed}`]
+            : h('span', { class: 'help' }, 'Looking at your branch before anything is offered to take…'))
+          : run.take.command && run.take.combined ? [' To take what was checked for your branch as it is now (the result combined with it, below): ',
+            h('code', {}, run.take.command),
+            h('div', { class: 'help' }, 'Then ', h('code', {}, 'git rev-parse HEAD'), ' must print that commit',
+              run.take.takesTree && [' and ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' must print ', h('code', {}, run.take.takesTree), ', the files that were checked'],
+              ': Git also reports success when your branch is already ahead of it, and then nothing was taken.')]
+          : run.take.command ? [' To take it, on the branch the run started from: ',
           h('code', {}, run.take.command),
           h('div', { class: 'help' }, 'If Git refuses, the branch has moved since the run began, and what a merge would make was never checked.',
             run.take.tree && [' Afterwards ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' prints ', h('code', {}, run.take.tree), ', the files the checks ran on.'],
@@ -6328,11 +6349,7 @@ function showRunDialog(s) {
             ' ', run.take.landing.note, ' ', h('span', { class: 'help' }, liveTime(run.take.landing.at))),
           run.take.landing.reviewsText && h('div', { class: 'help' }, `Reviews of what would land: ${run.take.landing.reviewsText}.`),
           (run.take.landing.compared ?? []).map((c) => h('div', { class: 'help' }, c)),
-          run.take.landing.current && run.take.landing.outcome === 'passed' && h('div', {}, 'To take that: ', h('code', {}, run.take.landing.command),
-            h('div', { class: 'help' }, 'Then ', h('code', {}, 'git rev-parse HEAD'), ' must print that commit',
-              run.take.landing.tree && [' and ', h('code', {}, 'git rev-parse HEAD^{tree}'), ' must print ', h('code', {}, run.take.landing.tree), ', the files that were checked'],
-              ': Git also reports success when your branch is already ahead of it, and then nothing was taken.')),
-          run.take.landing.historical && !run.take.withheld && h('div', { class: 'help' }, 'This was checked for your branch as it was then, and LlamaTree hasn’t seen since that your branch is still there. Check it against your branch again for what to take now.')),
+          ),
         (run.take.earlier ?? []).length > 0 && h('div', { class: 'help' }, `Earlier checks against your branch, none of them what to take now: ${run.take.earlier.map((l) => `${l.state === 'failed' ? 'came to nothing' : l.outcome === 'passed' || l.outcome === 'asItIs' ? 'offered ' + short(l.commit) : l.outcome === 'taken' ? 'already there' : 'not offered'} (branch at ${short(l.tip)})`).join('; ')}.`),
         h('div', { class: 'inline run-actions' },
           h('button', { class: 'btn', disabled: !!run.landing, title: 'Looks at your branch as it is now. If it has moved since the run began, the result is combined with it in Git’s own store, the run’s checks are run on exactly that, and you are offered it only if they pass. Nothing in your folder is touched.',
@@ -6366,9 +6383,6 @@ function showRunDialog(s) {
   document.addEventListener('engineering', onChange);
   onModalClose = () => document.removeEventListener('engineering', onChange);
   render();
-  // About to be acted on: the branch is looked at again, and a command checked for it as it was is offered only if it is still there.
-  const shown = state.runs.get(s.id);
-  if (shown?.take) request('engineering.target', { run: shown.runId }).catch(() => {});
 }
 
 // ---- the designer

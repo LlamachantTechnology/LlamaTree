@@ -14,14 +14,31 @@ namespace LlamaTree.Teams.Engineering;
 /// <param name="Unoffered">Why nothing is offered to take though the run as kept doesn't say so: what a go came to couldn't be kept. In words for the person.</param>
 /// <param name="Preparing">Whether a go at landing is under way now.</param>
 /// <param name="Held">Why the run is held as it was kept (it couldn't be saved when LlamaTree opened it again), in words for the person; null when it isn't.</param>
-internal sealed record RunSight(string? Current = null, string? Unoffered = null, bool Preparing = false, string? Held = null);
+/// <param name="Unseen">Why the latest go isn't seen to hold for the branch as it is, when that is known (the branch was read and has moved, or couldn't be read), in words for the person. Null: it holds, or the branch hasn't been looked at since LlamaTree started.</param>
+internal sealed record RunSight(string? Current = null, string? Unoffered = null, bool Preparing = false, string? Held = null, string? Unseen = null);
 
 /// <summary>What a run offers to take now (see <see cref="EngineeringBoard.Offer"/>).</summary>
 /// <param name="Latest">The latest go at landing for the run's result as it is; null when there was none.</param>
 /// <param name="Current">Whether <paramref name="Latest"/> is the one to take now.</param>
-/// <param name="Withheld">Why nothing at all is offered now, in words for the person; null when the result's own command stands.</param>
+/// <param name="Withheld">Why nothing at all is offered now, in words for the person; null when there is something to take (<paramref name="Commit"/>).</param>
 /// <param name="Earlier">Every other go, oldest first: what was looked at before, and never what to take.</param>
-internal sealed record LandingOffer(EngineeringLanding? Latest, bool Current, string? Withheld, IReadOnlyList<EngineeringLanding> Earlier);
+/// <param name="Commit">
+/// The one commit to take now, with the one command there is for it (<see cref="Command"/>): what the latest go came
+/// to when that is the one to take, or the result itself while it has never been checked against the branch. Null
+/// exactly when <paramref name="Withheld"/> says why. Every place that shows the run gives this command and no other.
+/// </param>
+/// <param name="Tree">The files <paramref name="Commit"/> holds, as they were checked.</param>
+internal sealed record LandingOffer(EngineeringLanding? Latest, bool Current, string? Withheld, IReadOnlyList<EngineeringLanding> Earlier, string? Commit = null, string? Tree = null)
+{
+    /// <summary>The one command to take the result with now; null when nothing is offered.</summary>
+    public string? Command => Commit == null ? null : EngineeringBoard.Take(Commit);
+
+    /// <summary>How to see that taking it did take it; null when nothing is offered.</summary>
+    public string? Confirm => Commit == null ? null : EngineeringBoard.Taken(Commit, Combined ? Tree : null);
+
+    /// <summary>Whether what is offered is the result combined with the branch as it had become, and not the result itself.</summary>
+    public bool Combined => Current && Latest is { } l && l.Commit != l.Result && l.Result != null;
+}
 
 /// <summary>
 /// An engineering run as the person sees it, and what they chose for a new one as the window sends it. The person sees
@@ -280,6 +297,14 @@ internal static partial class EngineeringBoard
     /// result's own command included, since whatever was offered before was for the branch as it was then. Every
     /// earlier go stays, as what it was. Null when the run has no result.
     /// </summary>
+    /// <remarks>
+    /// This is the one place that decides what there is to run (<see cref="LandingOffer.Commit"/>): one command or
+    /// none, with why. The result's own command is offered only while the result has never been checked against the
+    /// branch. Once it has, what that came to decides: a go that found the branch already holds the result, that the
+    /// two change the same lines or that the combination doesn't pass has ruled the result's own command out, and a
+    /// go that came to something to take is offered only where the branch was seen, after that go was kept, to be
+    /// where it was checked (<see cref="RunSight.Current"/>). Not seen, seen to have moved or not readable: nothing.
+    /// </remarks>
     /// <param name="sight">What is known where the run is shown and isn't in the run. Null: the run as it is kept is all there is.</param>
     public static LandingOffer? Offer(EngineeringRun run, RunSight? sight = null)
     {
@@ -298,8 +323,16 @@ internal static partial class EngineeringBoard
         // Kept as done isn't enough where the branch can be looked at: it is the one to take once it was prepared, or
         // seen to hold for the branch as it is, since LlamaTree started.
         var current = withheld == null && latest is { Takeable: true } && (sight == null || sight.Current == latest.Id);
-        return new LandingOffer(latest, current, withheld, [.. run.Landings.Where(l => l != latest)]);
+        // A go that is over and isn't the one to take leaves nothing to take: what it found is why.
+        if (withheld == null && latest != null && !current)
+            withheld = latest.Takeable ? sight?.Unseen ?? LookAgain
+                : latest.Outcome == LandingOutcome.Taken ? $"Your branch already holds the result (it was at {Short(latest.Tip)} when that was looked at), so there is nothing to take."
+                : $"Checked against your branch as it was at {Short(latest.Tip)}, the result can't be taken as it is, so nothing is offered to take: {latest.Note}";
+        var (commit, tree) = withheld != null ? (null, null) : current ? (latest!.Commit, latest.Tree) : (result.Commit, result.Tree);
+        return new LandingOffer(latest, current, withheld, [.. run.Landings.Where(l => l != latest)], commit, tree);
     }
+
+    private static string Short(string? commit) => commit is { Length: > 0 } ? commit[..Math.Min(10, commit.Length)] : "no commit LlamaTree could read";
 
     /// <summary>The latest go of <paramref name="offer"/> as it is carried (see <see cref="Landing"/>); null when there is none.</summary>
     public static JsonObject? Latest(LandingOffer offer) => offer.Latest is { } l ? Landing(l, offer.Current, l.Takeable && !offer.Current) : null;
@@ -379,8 +412,9 @@ internal static partial class EngineeringBoard
             ["take"] = Result(run) is { } result && offer != null ? new JsonObject
             {
                 // Null with "withheld" saying why: nothing is offered then, and what was shown before is not left standing.
-                ["command"] = offer.Withheld == null ? Take(result.Commit) : null, ["confirm"] = offer.Withheld == null ? Taken(result.Commit) : null, ["withheld"] = offer.Withheld,
-                ["tree"] = result.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
+                // The one command there is (LandingOffer.Commit): the result's own before any check against the branch, what the latest check came to after.
+                ["command"] = offer.Command, ["confirm"] = offer.Confirm, ["withheld"] = offer.Withheld, ["combined"] = offer.Combined,
+                ["tree"] = result.Tree, ["takes"] = offer.Commit, ["takesTree"] = offer.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
                 ["landing"] = Latest(offer), ["earlier"] = EarlierGoes(offer),
             } : null,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
@@ -488,14 +522,14 @@ internal static partial class EngineeringBoard
                 + $"\n\nCommit `{result.Commit}`, kept in this repository and on no branch of yours."
                 // One command or none: while nothing is offered, none is left standing from before.
                 + (offer.Withheld != null ? $"\n\n**Nothing is offered to take now.** {Clip(offer.Withheld, 1500)}"
-                    : $" To take it, on the branch the run started from: `{Take(result.Commit)}`."
+                    : offer.Combined ? $" To take what was checked for your branch as it is now (the result combined with it, below): `{offer.Command}`. {offer.Confirm}"
+                    : $" To take it, on the branch the run started from: `{offer.Command}`."
                     + " " + Taken(result.Commit) + " If Git refuses, the branch has moved since the run began, and what a merge would make was never checked."
                     + (result.Tree != null ? $" Afterwards `git rev-parse HEAD^{{tree}}` prints `{result.Tree}`, the files the checks ran on." : ""))
                 + (offer.Latest is { Stands: not EngineeringLanding.Pending } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
                     + (LandingReviews(landing) is { } reviews ? $"\n\nReviews of what would land: {reviews}." : "")
                     + (landing.Compared.Count > 0 ? "\n\n" + string.Join("\n", landing.Compared.Select(c => "- " + Clip(c, 400))) : "")
-                    + (offer.Current && landing.Outcome == LandingOutcome.Passed ? $"\n\nTo take that: `{Take(landing.Commit!)}`. {Taken(landing.Commit!, landing.Tree)}"
-                        : landing.Takeable && !offer.Current && offer.Withheld == null ? "\n\n" + LookAgain : "") : "")
+                    : "")
                 + (offer.Earlier.Count > 0 ? $"\n\nEarlier checks against your branch ({offer.Earlier.Count}) are kept with the run and in its record. None of them is what to take now." : ""));
 
         var first = new JsonObject
