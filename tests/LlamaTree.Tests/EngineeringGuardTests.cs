@@ -365,6 +365,8 @@ public class EngineeringGuardTests
             // Its tasks are all done, so the run is over; its result isn't called verified, and its state isn't shown as "verified" anywhere.
             var done = await b.AgreeAsync("a review whose launch couldn't be read, clean", RunStatus.Verified);
             Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (done.Decision.Label, done.Decision.Reviews));
+            // And it is the guard that keeps it from that, whatever else does: with its tests seen strictly it still isn't verified.
+            Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (SeenStrictly.IfStrict(done.Run).Label, SeenStrictly.IfStrict(done.Run).Reviews));
             Assert.Equal((RunStatus.NotVerified, RunStatus.NotVerified, RunStatus.NotVerified, false), (done.Page["status"]!.GetValue<string>(), done.View["status"]!.GetValue<string>(), done.Record["status"]!.GetValue<string>(), done.Record["verified"]!.GetValue<bool>()));
             Assert.Equal("checks passed, not verified", done.Page["place"]!.GetValue<string>());
             Assert.All(done.All, t => Assert.DoesNotContain("\"status\":\"verified\"", t));
@@ -374,8 +376,11 @@ public class EngineeringGuardTests
         await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
         await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
         var counted = await b.AgreeAsync("a review whose launch was seen to give the guard, clean", RunStatus.Verified);
-        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean, RunStatus.Verified), (counted.Decision.Label, counted.Decision.Reviews, counted.Page["status"]!.GetValue<string>()));
-        Assert.Equal((RunStatus.Verified, RunStatus.Verified, true), (counted.View["status"]!.GetValue<string>(), counted.Record["status"]!.GetValue<string>(), counted.Record["verified"]!.GetValue<bool>()));
+        // The review is clean, guard and all. This project's check is a script, so the result is short of verified by that
+        // one thing and nothing of the review: seen strictly it is verified, which the launch that couldn't be read is not.
+        SeenStrictly.ShortByOriginOnly(counted.Decision);
+        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean), (SeenStrictly.IfStrict(counted.Run).Label, SeenStrictly.IfStrict(counted.Run).Reviews));
+        Assert.Equal((RunStatus.NotVerified, RunStatus.NotVerified, RunStatus.NotVerified, false), (counted.Page["status"]!.GetValue<string>(), counted.View["status"]!.GetValue<string>(), counted.Record["status"]!.GetValue<string>(), counted.Record["verified"]!.GetValue<bool>()));
         Assert.All(counted.All, t => Assert.DoesNotContain("The brief it was sent said", t));
     }
 
@@ -421,7 +426,9 @@ public class EngineeringGuardTests
         {
             Assert.Equal((a.Launch!.Offers, false, true), (a.Guard, a.Launch.Missing, a.Launch.Confirmed));
             var done = await b.AgreeAsync("the launch seen to have given the guard, after the review", RunStatus.Verified);
-            Assert.Equal((ResultLabel.Verified, ReviewFact.Clean, RunStatus.Verified), (done.Decision.Label, done.Decision.Reviews, done.Page["status"]!.GetValue<string>()));
+            // Clean now. Short of verified only by the check being a script; seen strictly it is verified.
+            SeenStrictly.ShortByOriginOnly(done.Decision);
+            Assert.Equal(ResultLabel.Verified, SeenStrictly.IfStrict(done.Run).Label);
         }
         else
         {
@@ -430,6 +437,7 @@ public class EngineeringGuardTests
             Assert.Contains("The brief it was sent said its session was started so that it can't change files: that was not true for this go.", a.Launch.MissingText);
             var done = await b.AgreeAsync("the launch seen not to have given the guard, after the review", RunStatus.Verified);
             Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing, RunStatus.NotVerified), (done.Decision.Label, done.Decision.Reviews, done.Page["status"]!.GetValue<string>()));
+            Assert.Equal(ResultLabel.ChecksPassed, SeenStrictly.IfStrict(done.Run).Label);   // and not for the script's sake: seen strictly it still isn't
             Assert.All(done.All, t => Assert.Contains("that was not true for this go", t));
         }
     }

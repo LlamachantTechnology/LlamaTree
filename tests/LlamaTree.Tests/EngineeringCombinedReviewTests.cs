@@ -317,9 +317,9 @@ public class EngineeringCombinedReviewTests
     // ---------------------------------------------------------------- the branch as it is when the review comes in (review 2)
 
     /// <summary>A run that is over, its result combined with a branch that moved, and a reviewer at work on exactly that; with what every change of the run made of that landing, in order.</summary>
-    private static async Task<(Bench Bench, EngineeringLanding Landed, EngineeringTask Task, EngineeringAttempt Reviewing, System.Collections.Concurrent.ConcurrentQueue<(string? Label, string? Combined, bool? Reviewed)> Shown)> UnderReviewAsync(bool independent = false)
+    private static async Task<(Bench Bench, EngineeringLanding Landed, EngineeringTask Task, EngineeringAttempt Reviewing, System.Collections.Concurrent.ConcurrentQueue<(string? Label, string? Combined, bool? Reviewed)> Shown)> UnderReviewAsync(bool independent = false, bool strict = false)
     {
-        var (b, _) = await OverAsync(independent: independent);
+        var (b, _) = await OverAsync(strict: strict, independent: independent);
         b.Repo.Commit(("moved.txt", "1\n"));
         var landed = await LandedAsync(b);
         await b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root);
@@ -364,7 +364,13 @@ public class EngineeringCombinedReviewTests
             // Readable again, and where it was: seen at the next look, and only then is it what the review says.
             b.Runs.Where = EngineeringLandings.WhereAsync;
             var seen = await b.AgreeAsync("readable again", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
-            Assert.Equal((CombinedReviewState.Valid, ResultLabel.Verified, true, null), (seen.Run.Landings[^1].Combined, seen.Run.Landings[^1].Label, seen.Run.Landings[^1].Reviewed, seen.Run.Landings[^1].Unread));
+            // It counts now: valid and reviewed. It isn't called verified, and for one reason, which is not the review: this
+            // project's check is a script, so nothing watched which code its tests loaded. (With checks seen strictly a
+            // review that counts makes it verified: the test of a branch that is still where it was, below.)
+            var counted = seen.Run.Landings[^1];
+            Assert.Equal((CombinedReviewState.Valid, ReviewFact.Clean, true, null, null), (counted.Combined, counted.Reviews, counted.Reviewed, counted.Unread, counted.Label));
+            Assert.Equal(EngineeringCombined.Unverified(seen.Run, counted), counted.NotVerifiedWhy);
+            Assert.Contains("which application code they loaded", counted.NotVerifiedWhy);
             return;
         }
         Assert.Equal((ReviewFact.Stale, b.Head()), (was.Reviews, was.MovedTo));
@@ -389,7 +395,8 @@ public class EngineeringCombinedReviewTests
     [InlineData(null)]       // what it was started with can't be read
     public async Task A_review_of_what_would_land_that_found_nothing_without_its_required_guard_is_its_own_state_and_never_makes_it_verified(string? startedAs)
     {
-        var (b, _) = await OverAsync();
+        // A real .NET project, its tests seen to load the candidate's build: with a guarded review what would land here is verified (the test of a branch that is still where it was), so the guard is the one thing missing.
+        var (b, _) = await OverAsync(strict: true);
         await using var __ = b;
         b.Repo.Commit(("moved.txt", "1\n"));
         var landed = await LandedAsync(b);
@@ -409,6 +416,9 @@ public class EngineeringCombinedReviewTests
         // In, of exactly this commit for the branch as it is, and found nothing: and not a clean review, so not verified.
         Assert.Equal((CombinedReviewState.Valid, EngineeringScheduler.Clean, ReviewFact.GuardMissing, false, null), (now.Combined, now.CombinedVerdict, now.Reviews, now.Reviewed, now.Label));
         Assert.Equal(ResultLabel.Verified, shown.Decision.Label);   // the run's own result is what it was
+        // Nothing else keeps it from verified: its own checks are strict and by name, and the run's result is verified. Only the review isn't clean.
+        Assert.Null(now.NotVerifiedWhy);
+        Assert.Null(EngineeringCombined.Unverified(b.Run, now));
         foreach (var where in new[] { shown.Page["take"]!["landing"]!, shown.View["landing"]!, shown.Record["landings"]!.AsArray().Single(l => l!["current"]!.GetValue<bool>())! })
             Assert.Equal((null, CombinedReviewState.Valid, ReviewFact.GuardMissing), (where["label"]?.GetValue<string>(), where["combinedReview"]!.GetValue<string>(), where["reviews"]!.GetValue<string>()));
         Assert.All(shown.All, t => Assert.Contains("required guard missing, so it isn", t));
@@ -460,7 +470,8 @@ public class EngineeringCombinedReviewTests
     [Fact]
     public async Task A_clean_review_for_a_branch_that_is_still_where_it_was_counts_once_LlamaTree_has_read_the_branch_after_it_came_in_and_the_record_is_of_the_run_as_it_is_after_that_look()
     {
-        var (b, landed, task, reviewing, shown) = await UnderReviewAsync();
+        // Of a real .NET project whose tests are seen to load the candidate's build: the only run whose landing can be called verified, so that the look is seen to be what it waits for.
+        var (b, landed, task, reviewing, shown) = await UnderReviewAsync(strict: true);
         await using var _ = b;
         await b.OkAsync(reviewing.SessionId!, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Nothing to fix."));
         // Nobody asks: the look is LlamaTree's own, made because the review came in.
@@ -494,7 +505,8 @@ public class EngineeringCombinedReviewTests
         var (b, landed, task, reviewing, _) = await UnderReviewAsync();
         await using var __ = b;
         await b.OkAsync(reviewing.SessionId!, "engineering_submit", Verdict(reviewing, "combined-1", EngineeringScheduler.Clean, "Nothing to fix."));
-        await b.UntilAsync(() => b.Run.Landings[^1].Label == ResultLabel.Verified && b.Dispatch.Idle, "the review to count");
+        // Counted, which is all that offering it needs: what it is called (not verified here, the check being a script) changes nothing of what there is to take.
+        await b.UntilAsync(() => b.Run.Landings[^1] is { Combined: CombinedReviewState.Valid, Reviewed: true } && b.Dispatch.Idle, "the review to count");
         var take = EngineeringBoard.Take(landed.Commit!);
 
         // Every place a command could be: the page, the lead's tool, the record (as data and as text) and the Run panel, each read for the run with what is known of it here.
