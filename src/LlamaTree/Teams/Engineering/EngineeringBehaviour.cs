@@ -50,9 +50,26 @@ internal static class EngineeringBehaviour
         : tree is { Length: > 0 } ? AcceptanceRules.Judge(set, run.Behaviour, tree, role)
         : new BehaviourVerdict(OriginState.NotShown, $"Version {set.Version} of the examples hasn't been applied to this tree.", [role], []);
 
+    /// <summary>
+    /// What they show of <paramref name="commit"/>, whose files are <paramref name="tree"/>: what they show of those
+    /// files, under whichever commit they were applied to them, since two commits with the same files behave the
+    /// same. But not where they were applied to this very commit and the last go at that never got to its files
+    /// (<see cref="Unread"/>): that is still owed to it, and that the examples held under another commit with the
+    /// same files is not given in its place as shown of this one. (That an example doesn't hold on those files, or
+    /// that nothing is shown of them, is said of this commit as of any with them.) Null when the run keeps none.
+    /// </summary>
+    public static BehaviourVerdict? Verdict(EngineeringRun run, string commit, string? tree, string role)
+    {
+        if (Current(run) is not { } set) return null;
+        var files = Verdict(run, tree, role);
+        if (files is not { State: OriginState.Shown } || run.Behaviour.LastOrDefault(e => AcceptanceRules.Counts(set, e) && e.Commit == commit) is not { } last || !Unread(last)) return files;
+        return new BehaviourVerdict(OriginState.NotShown, GivenUp(run, commit) is { } why ? $"Version {set.Version} of the examples couldn't be applied to this commit: {why}"
+            : $"Version {set.Version} of the examples hasn't been applied to this commit: the last go at it didn't get to its files, and it is tried again.", [role], [.. run.Behaviour.Where(e => !AcceptanceRules.Counts(set, e))]);
+    }
+
     /// <summary>What they show of the run's candidate as it is; null when the run keeps none, or has no candidate yet.</summary>
     public static BehaviourVerdict? Result(EngineeringRun run) =>
-        run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } candidate } ? Verdict(run, TreeOf(run, candidate), RoleOf(run)) : null;
+        run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } candidate } ? Verdict(run, candidate, TreeOf(run, candidate), RoleOf(run)) : null;
 
     /// <summary>
     /// The one application of the examples that what they show of the run's result rests on, as <see cref="AcceptanceRules.Judge"/>
@@ -65,6 +82,7 @@ internal static class EngineeringBehaviour
         if (Current(run) is not { } set || run.CandidateTask() is not { Status: WorkStatus.Accepted, OutputCommit: { } candidate } || TreeOf(run, candidate) is not { Length: > 0 } tree) return null;
         bool Counts(BehaviourEvidence e) => AcceptanceRules.Counts(set, e);
         var onBase = run.Behaviour.LastOrDefault(e => Counts(e) && e.Commit == set.BaseCommit);
+        if (onBase != null && Unread(onBase)) onBase = null;   // a go that never got to the starting commit's files shows nothing of it
         // Of the result's own commit and tree: another commit of the run with the same files (what a look at the
         // branch combined, when the branch moved by nothing) has a go and a log of its own, which isn't this one's.
         var onTree = run.Behaviour.LastOrDefault(e => Counts(e) && e.Tree == tree && e.Commit == candidate);
@@ -144,7 +162,7 @@ internal static class EngineeringBehaviour
             foreach (var s in e.Steps!.Where(s => s.Origin != null)) s.Origin = s.Origin! with { Behaviour = fact };
         }
         foreach (var l in run.Landings.Where(l => l is { Commit: not null, Tree: not null }))
-            if (Verdict(run, l.Tree, l.Commit == l.Result ? RoleOf(run) : BehaviourRole.Landing) is { } v) (l.Behaviour, l.BehaviourWhy) = (v.State, v.Why);
+            if (Verdict(run, l.Commit!, l.Tree, l.Commit == l.Result ? RoleOf(run) : BehaviourRole.Landing) is { } v) (l.Behaviour, l.BehaviourWhy) = (v.State, v.Why);
         // The result itself, offered unchanged: what it is called is what the run's result is called now, never what
         // it was called when the examples were others or showed something else.
         if (run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } candidate } && run.Landings.Any(l => l.Label != null && l.Commit == l.Result && l.Result == candidate)
@@ -187,25 +205,41 @@ internal static class EngineeringBehaviour
     }
 
     /// <summary>
-    /// Why nothing is offered to take while the examples as they are now haven't been applied to what would be taken:
-    /// the result, or what <paramref name="latest"/> combined it into, and with it the commit the run started from
-    /// where the kind of work compares the two. What is offered is held to the newest version, and until that version
-    /// has been applied nothing is known of it under it: what an earlier version showed, also one with the same
-    /// contents, isn't said of this one. Null when nothing is waited for; a run with no examples waits for nothing.
+    /// Whether the examples as they are now are still owed to <paramref name="commit"/>, whose files are
+    /// <paramref name="tree"/> (null: not known): the last go at applying them to it never got to its files
+    /// (<see cref="Unread"/>), or they were never applied to it, nor to those files under another commit. Asked of
+    /// the commit itself and of what is kept of applying them, never of what a verdict says is missing.
+    /// </summary>
+    private static bool Owed(EngineeringRun run, AcceptanceSet set, string commit, string? tree) =>
+        run.Behaviour.LastOrDefault(e => AcceptanceRules.Counts(set, e) && e.Commit == commit) is { } last ? Unread(last)
+            : tree is not { Length: > 0 } || !run.Behaviour.Any(e => AcceptanceRules.Counts(set, e) && e.Tree == tree);
+
+    /// <summary>
+    /// Why nothing is offered to take while the examples as they are now haven't been applied to every commit that
+    /// what would be taken is shown by: the result, or what <paramref name="latest"/> combined it into, and with it
+    /// the commit the run started from where the kind of work compares the two. That holds while one of them is
+    /// still being tried, and for good once it was given up (<see cref="GivenUp"/>), each said as what it is. What
+    /// is offered is held to the newest version, and until that version has been applied nothing is known of it
+    /// under it: what an earlier version showed, also one with the same contents, isn't said of this one. Null when
+    /// nothing is waited for; a run with no examples waits for nothing.
     /// </summary>
     public static string? Waiting(EngineeringRun run, EngineeringLanding? latest)
     {
-        if (Current(run) is not { } set) return null;
+        if (Current(run) is not { } set || run.CandidateTask() is not { Status: WorkStatus.Accepted, OutputCommit: { } candidate }) return null;
         var combined = latest is { Takeable: true, Commit: { } landed, Tree: not null } && landed != latest.Result ? latest : null;
-        var shown = combined != null ? Verdict(run, combined.Tree, BehaviourRole.Landing) : Result(run);
-        if (shown is not { State: OriginState.NotShown, Needed.Count: > 0 }) return null;
-        var what = combined != null ? $"what would land on your branch ({combined.Commit![..Math.Min(10, combined.Commit.Length)]})" : "the result";
-        // Tried as often as it is, and the commit's files were never got to: not waited for any longer, and said as what it is.
-        if ((combined?.Commit ?? run.CandidateTask()?.OutputCommit) is { } commit && GivenUp(run, commit) is { } why)
-            return $"Version {set.Version} of the examples you gave for this run couldn't be applied to {what}: {why} LlamaTree tried {Tries} times and doesn't try again by itself, so nothing is offered to take. "
-                + "Check that the repository can be read, then give the examples a new version to have them applied again.";
-        return $"Version {set.Version} of the examples you gave for this run hasn't been applied to {what} yet, so nothing is offered to take until it has: what is offered is held to the examples as they are now. "
-            + "LlamaTree applies it by itself: look at the run again in a moment.";
+        var owed = new List<(string Commit, string? Tree, string What)>
+        {
+            combined != null ? (combined.Commit!, combined.Tree, $"what would land on your branch ({combined.Commit![..Math.Min(10, combined.Commit.Length)]})") : (candidate, TreeOf(run, candidate), "the result"),
+        };
+        if (set.Kind != AcceptanceKind.Feature) owed.Add((set.BaseCommit, null, "the commit the run started from"));
+        foreach (var (commit, _, what) in owed.Where(o => Owed(run, set, o.Commit, o.Tree)))
+            // Tried as often as it is, and the commit's files were never got to: not waited for any longer, and said as what it is.
+            return GivenUp(run, commit) is { } why
+                ? $"Version {set.Version} of the examples you gave for this run couldn't be applied to {what}: {why} LlamaTree tried {Tries} times and doesn't try again by itself, so nothing is offered to take. "
+                    + "Check that the repository can be read, then give the examples a new version to have them applied again."
+                : $"Version {set.Version} of the examples you gave for this run hasn't been applied to {what} yet, so nothing is offered to take until it has: what is offered is held to the examples as they are now. "
+                    + "LlamaTree applies it by itself: look at the run again in a moment.";
+        return null;
     }
 
     /// <summary>
@@ -239,7 +273,8 @@ internal static class EngineeringBehaviour
     {
         BehaviourOutcome.Passed => "every example held",
         BehaviourOutcome.FailedExpectation => $"the example \"{e.Example}\" didn't hold",
-        _ => "the evaluator didn't get as far as an example" + (e.Message is { Length: > 0 } m ? $" ({m.TrimEnd('.')})" : ""),
+        // A go that never got to the commit's files ran no evaluator: said as that.
+        _ => (Unread(e) ? "the examples couldn't be applied" : "the evaluator didn't get as far as an example") + (e.Message is { Length: > 0 } m ? $" ({m.TrimEnd('.')})" : ""),
     };
 
     /// <summary>One application in a line, for the person.</summary>

@@ -492,6 +492,71 @@ public class EngineeringBehaviourTests
         Assert.True(EngineeringBehaviour.Unread(not));
     }
 
+    /// <summary>
+    /// What is offered rests on each commit the examples are owed to, asked of that commit: the result or what would
+    /// land, and for anything but a new feature the commit the run started from. A commit the examples were never
+    /// tried on is shown by what they showed of its files under another commit; one they couldn't be applied to is
+    /// not, though the files are the same, as when the copy for a check against the branch couldn't be made after
+    /// that check's own commands passed.
+    /// </summary>
+    [Fact]
+    public void A_go_that_never_got_to_a_commits_files_is_owed_to_that_commit_whatever_the_same_files_showed_under_another()
+    {
+        const string Candidate = "2222222222222222222222222222222222222222", Landed = "3333333333333333333333333333333333333333";
+        BehaviourEvidence Not(AcceptanceSet set, string commit, string role) => new(set.Version, set.Identity, commit, "", role, BehaviourOutcome.Broken, null, null, "That commit couldn't be read.", null, set.At);
+        (EngineeringRun Run, EngineeringLanding Landing) Run(AcceptanceSet set, params BehaviourEvidence[] applied)
+        {
+            var landing = new EngineeringLanding { Id = "l1", Outcome = LandingOutcome.Passed, State = EngineeringLanding.Done, Result = Candidate, Commit = Landed, Tree = TreeA };
+            return (new EngineeringRun
+            {
+                RunId = "run1", BaseCommit = Base, Acceptance = [set], Behaviour = [.. applied], Landings = [landing],
+                Tasks = [new EngineeringTask { Id = "work", Status = WorkStatus.Accepted, OutputCommit = Candidate }, new EngineeringTask { Id = "checks", Kind = TaskKind.Verification, Status = WorkStatus.Accepted, DependsOn = ["work"] }],
+            }, landing);
+        }
+        var fix = Set(AcceptanceKind.BugFix);
+        var (onBase, onResult) = (On(fix, BehaviourRole.Base, BehaviourOutcome.FailedExpectation, "adjacent"), On(fix, BehaviourRole.Candidate, BehaviourOutcome.Passed));
+
+        // Never tried on what would land, which has the result's files: what they showed of those files stands for it.
+        var (untried, landing) = Run(fix, onBase, onResult);
+        EngineeringBehaviour.Stamp(untried);
+        Assert.Equal((OriginState.Shown, null), (landing.Behaviour, EngineeringBehaviour.Unheld(untried, landing)));
+
+        // Tried on it, and its files were never got to: owed to it, tried again, and after the third go said, with nothing offered meanwhile or after.
+        var (failed, later) = Run(fix, onBase, onResult, Not(fix, Landed, BehaviourRole.Landing));
+        EngineeringBehaviour.Stamp(failed);
+        Assert.Equal(OriginState.NotShown, later.Behaviour);
+        Assert.Contains("hasn't been applied to this commit", later.BehaviourWhy);
+        Assert.Contains("hasn't been applied to what would land on your branch (3333333333) yet", EngineeringBehaviour.Unheld(failed, later));
+        Assert.Equal([(Landed, BehaviourRole.Landing)], EngineeringBehaviour.Needed(failed));
+        Assert.Equal(OriginState.Shown, EngineeringBehaviour.Result(failed)!.State);   // the control: of the result itself nothing changed
+        failed.Behaviour.AddRange([Not(fix, Landed, BehaviourRole.Landing), Not(fix, Landed, BehaviourRole.Landing)]);
+        EngineeringBehaviour.Stamp(failed);
+        Assert.Contains("couldn't be applied to this commit: That commit couldn't be read.", later.BehaviourWhy);
+        Assert.Contains("couldn't be applied to what would land on your branch (3333333333): That commit couldn't be read. LlamaTree tried 3 times", EngineeringBehaviour.Unheld(failed, later));
+        Assert.Empty(EngineeringBehaviour.Needed(failed));
+        // Applied to it after all (a new look, or a new version): shown, and nothing withheld.
+        failed.Behaviour.Add(On(fix, BehaviourRole.Landing, BehaviourOutcome.Passed) with { Commit = Landed });
+        EngineeringBehaviour.Stamp(failed);
+        Assert.Equal((OriginState.Shown, null), (later.Behaviour, EngineeringBehaviour.Unheld(failed, later)));
+
+        // The commit the run started from, for a bug fix: a go that never got to its files isn't the evaluator getting nowhere there.
+        var (unread, _) = Run(fix, Not(fix, Base, BehaviourRole.Base), onResult);
+        var shown = EngineeringBehaviour.Result(unread)!;
+        Assert.Equal((OriginState.NotShown, "Version 1 of the examples hasn't been applied to the commit the run started from."), (shown.State, shown.Why));
+        Assert.Contains("hasn't been applied to the commit the run started from yet", EngineeringBehaviour.Unheld(unread, null));
+        unread.Behaviour.AddRange([Not(fix, Base, BehaviourRole.Base), Not(fix, Base, BehaviourRole.Base)]);
+        Assert.Contains("couldn't be applied to the commit the run started from: That commit couldn't be read. LlamaTree tried 3 times", EngineeringBehaviour.Unheld(unread, null));
+        // The control: where the evaluator ran there and got nowhere, nothing is owed, as before.
+        var (unbuilt, _) = Run(fix, On(fix, BehaviourRole.Base, BehaviourOutcome.Broken, message: "error CS1002"), onResult);
+        Assert.Null(EngineeringBehaviour.Unheld(unbuilt, null));
+        Assert.Contains("the evaluator didn't get as far as an example", EngineeringBehaviour.Result(unbuilt)!.Why);
+
+        // A new feature is judged by its own examples: the starting commit decides nothing, and nothing waits for it.
+        var feature = Set(AcceptanceKind.Feature);
+        var (added, _) = Run(feature, Not(feature, Base, BehaviourRole.Base), On(feature, BehaviourRole.Candidate, BehaviourOutcome.Passed));
+        Assert.Equal((OriginState.Shown, null), (EngineeringBehaviour.Result(added)!.State, EngineeringBehaviour.Unheld(added, null)));
+    }
+
     [Fact]
     public void The_examples_are_never_kept_inside_a_folder_the_work_is_done_in()
     {

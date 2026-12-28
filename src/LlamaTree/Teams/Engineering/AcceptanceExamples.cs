@@ -304,6 +304,8 @@ internal static class AcceptanceRules
         var made = invalid.All(e => e.Identity == current.Identity) ? "made under another version of the examples" : "made with other examples or another evaluator";
         var stale = invalid.Count > 0 ? $" {(invalid.Count == 1 ? "An earlier result was" : $"{invalid.Count} earlier results were")} {made} and {(invalid.Count == 1 ? "isn't" : "aren't")} counted." : "";
         var onBase = evidence.LastOrDefault(e => Counts(e) && e.Commit == current.BaseCommit);
+        // A go that never got to the starting commit's files isn't the evaluator getting nowhere there: nothing was applied, and it is still to be.
+        if (onBase != null && EngineeringBehaviour.Unread(onBase)) onBase = null;
         var onTree = evidence.LastOrDefault(e => Counts(e) && e.Tree == tree && e.Commit != current.BaseCommit) ?? evidence.LastOrDefault(e => Counts(e) && e.Tree == tree);
         BehaviourVerdict Not(string state, string why, params string[] needed) => new(state, why + stale, needed, invalid);
         string Said(BehaviourEvidence e) => e.Message is { Length: > 0 } m ? $" (\"{m}\")" : "";

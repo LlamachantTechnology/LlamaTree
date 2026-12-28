@@ -590,6 +590,15 @@ public class EngineeringReliabilityTests
                 && ((EngineeringBehaviour.Result(run)?.State == OriginState.Contradicted
                         && (excepted == null || (excepted.ExceptionFor?.Examples is { } acceptedFor ? acceptedFor != $"v{held0.Version}:{held0.Identity}:{OriginState.Contradicted}" : run.Acceptance.Count > 1)))
                     || (last is { Behaviour: OriginState.Contradicted, Commit: not null } && last.Commit != last.Result));
+            // Nor one while those examples, as they are now, are still owed to a commit that what would be taken is shown
+            // by: what would land, and for anything but a new feature the commit the run started from. Owed: the last go
+            // at applying them to it never got to its files, or they were never applied to it nor to its files (worked
+            // out here from what is kept of applying them, whatever is said of what they show).
+            bool Owed(AcceptanceSet set, string commit, string? tree) => run.Behaviour.LastOrDefault(e => e.Version == set.Version && e.Identity == set.Identity && e.Commit == commit) is { } go
+                ? go.Outcome == BehaviourOutcome.Broken && go.Tree.Length == 0
+                : tree == null || !run.Behaviour.Any(e => e.Version == set.Version && e.Identity == set.Identity && e.Tree == tree);
+            if (EngineeringBehaviour.Current(run) is { } owing && last is { Takeable: true, Commit: { } wouldLand, Tree: not null } && wouldLand != last.Result)
+                failing |= Owed(owing, wouldLand, last.Tree) || (owing.Kind != AcceptanceKind.Feature && Owed(owing, owing.BaseCommit, null));
             var kept = !failing && last is { State: EngineeringLanding.Done, Takeable: true } && sight.Current == last.Id && sight.Unoffered == null && !sight.Preparing && sight.Held == null ? EngineeringBoard.Take(last.Commit!) : null;
             Same("the command of the check against the branch", landing, ("the run", kept), ("the page", S(page["take"]?["landing"]?["command"])), ("the lead's tool", S(view["landing"]?["command"])),
                 ("the record", record["landings"]!.AsArray().Where(l => l!["current"]!.GetValue<bool>()).Select(l => S(l!["take"])).SingleOrDefault()));

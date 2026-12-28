@@ -631,6 +631,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
     private Task examples = Task.CompletedTask;   // the applying of the kept examples that is under way, or the last one
     private string? examplesFor;                  // what that was started for: not started for the same again by itself
     private CancellationTokenSource? applying;
+    private bool underWay;                        // whether that applying is still under way: until it says itself, as it ends, that it isn't
 
     /// <summary>For a test to hold the kept examples back at the moment they are about to be applied outside a go at the checks, and let them go when it chooses.</summary>
     internal Func<IReadOnlyList<(string Commit, string Role)>, Task>? BeforeExamples { get; set; }
@@ -648,7 +649,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         {
             if (run.Phase == RunPhase.Cancelled) { applying?.Cancel(); return examples; }
             if (run.Acceptance.Count == 0) return Task.CompletedTask;
-            if (!examples.IsCompleted) return examples;
+            if (underWay) return examples;
             var changed = behaviour.Changed(run);
             var needed = EngineeringBehaviour.Needed(run, changed);
             if (needed.Count == 0) return Task.CompletedTask;
@@ -661,9 +662,11 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             examplesFor = wanted;
             applying = new CancellationTokenSource();
             running++;   // under way like any step, so a run isn't taken to be at rest in the middle of it
+            underWay = true;
             var stop = applying.Token;
             return examples = Task.Run(async () =>
             {
+                var again = false;
                 try
                 {
                     if (BeforeExamples is { } hold) await hold(needed).WaitAsync(stop);
@@ -672,7 +675,10 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                     // What couldn't be kept isn't in the run, so it wasn't done: not noted as done for these, and
                     // applied again the next time the run is looked at here.
                     if (await coordinator.SendAsync(new RecordBehaviour(applied)) is { Ok: false, Code: "not_saved" or "failed" })
+                    {
                         lock (gate) if (examplesFor == wanted) examplesFor = null;
+                    }
+                    else again = true;
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
@@ -682,7 +688,18 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 }
                 finally
                 {
-                    lock (gate) running--;
+                    lock (gate)
+                    {
+                        underWay = false;
+                        // What is still to be applied is looked at here, as this ends. The look at the run that
+                        // followed the keeping came while this was still under way and started nothing, so a commit
+                        // to be tried again, or a version kept meanwhile, would wait for whatever happens next in
+                        // the run. Begun before this one is counted as over: the run isn't at rest between the two.
+                        // (Not after a result that couldn't be kept: that is for the next look at the run.)
+                        try { if (again) _ = EnsureExamples(coordinator.Run); }
+                        catch (Exception ex) when (ex is not OutOfMemoryException) { /* left for the next look at the run */ }
+                        finally { running--; }
+                    }
                 }
             }, CancellationToken.None);
         }

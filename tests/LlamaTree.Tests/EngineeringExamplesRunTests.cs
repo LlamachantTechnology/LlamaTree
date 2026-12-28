@@ -413,6 +413,150 @@ public class EngineeringExamplesRunTests
     }
 
     /// <summary>
+    /// A finished bug fix is given its examples again, and this time the files of the commit the run started from
+    /// can't be read, while the result's can and the examples hold on it. A bug fix is shown by the two together, so
+    /// the examples are owed to the starting commit as they are to the result: nothing is offered while that is tried
+    /// again, and where it fails every time every place says the examples couldn't be applied there and why. (The
+    /// go with no tree was read as the evaluator getting nowhere on the starting commit, which waits for nothing: the
+    /// result stayed offered to take.)
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Examples_that_couldnt_be_applied_to_the_starting_commit_leave_nothing_offered_though_they_hold_on_the_result(bool forGood)
+    {
+        await using var b = await Bench.StartAsync(Start(AcceptanceKind.BugFix), Project("&lt;=", Asserts));
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        Write(b.Attempt("fix"), "booking.proj", Booking("&lt;"));
+        var candidate = await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Run.Behaviour.Any(e => e.Commit == candidate && e.Outcome == BehaviourOutcome.Passed) && b.Dispatch.Idle, "the examples to hold on the result");
+        Offers(await b.AgreeAsync("the examples applied", RunStatus.Verified), "git merge --ff-only " + candidate);
+
+        var fails = 0;
+        b.Dispatch.Behaviour.Unread = commit => commit == b.Run.BaseCommit && (forGood || Interlocked.Increment(ref fails) == 1);
+        var newer = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => new AcceptanceStart(current!.Kind, current.Command, current.Examples, Evaluator: [("acceptance.proj", Evaluator)], Why: "Asked again as it was."));
+        List<BehaviourEvidence> On(string commit) => [.. b.Run.Behaviour.Where(e => e.Version == newer.Version && e.Commit == commit)];
+        if (!forGood)
+        {
+            await b.UntilAsync(() => On(b.Run.BaseCommit).Any(e => e.Tree.Length > 0) && On(candidate).Count > 0 && b.Dispatch.Idle, "the examples to be applied to the starting commit again");
+            Assert.Equal([BehaviourOutcome.Broken, BehaviourOutcome.FailedExpectation], On(b.Run.BaseCommit).Select(e => e.Outcome));
+            var applied = await b.AgreeAsync("the examples applied to the starting commit at the second go", RunStatus.Verified);
+            Assert.Equal(OriginState.Shown, applied.Decision.Behaviour);
+            Offers(applied, "git merge --ff-only " + candidate);
+            return;
+        }
+        await b.UntilAsync(() => On(b.Run.BaseCommit).Count == EngineeringBehaviour.Tries && On(candidate).Count > 0 && b.Dispatch.Idle, "the examples to be given up on the starting commit");
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal(EngineeringBehaviour.Tries, On(b.Run.BaseCommit).Count);   // and no more, however often the run is looked at
+        Assert.Equal(BehaviourOutcome.Passed, Assert.Single(On(candidate)).Outcome);   // the control: they hold on the result, and were applied to it once
+        Assert.Contains("the commit the run started from", EngineeringBehaviour.Unheld(b.Run, null));
+        var given = await b.AgreeAsync("the examples given up on the starting commit", RunStatus.Verified, withheld: "LlamaTree tried 3 times");
+        Assert.Equal(OriginState.NotShown, given.Decision.Behaviour);
+        Assert.All(given.All, t => Assert.Contains("be applied to the commit the run started from", t));
+        Assert.All(given.All, t => Assert.Contains("That commit isn", t));   // why
+        Assert.All(given.All, t => Assert.DoesNotContain("didn't get as far as an example", t.Replace("\\u0027", "'")));   // no evaluator ran there
+        Assert.All(given.All, t => Assert.DoesNotContain("git merge --ff-only", t));
+    }
+
+    /// <summary>
+    /// The branch moved by a commit that changes no file, so what would land has the result's very files under a
+    /// commit of its own, and the examples held on both. The examples are given again: they hold on the result, and
+    /// the files of what would land can't be read. That the files are the same doesn't make the result's pass a pass
+    /// of what would land: the examples were to be applied to that commit, and that failed. It is tried again a set
+    /// number of times, then said, and nothing is offered. (What the examples showed of a commit was read by its
+    /// files alone, so the result's pass was taken for what would land, and the command to take it stayed.)
+    /// </summary>
+    [Fact]
+    public async Task A_pass_on_the_result_isnt_taken_for_what_would_land_when_the_examples_couldnt_be_applied_to_that_though_its_files_are_the_same()
+    {
+        await using var b = await Bench.StartAsync(Start(AcceptanceKind.BugFix), Project("&lt;=", Asserts));
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        Write(b.Attempt("fix"), "booking.proj", Booking("&lt;"));
+        var candidate = await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Run.Behaviour.Any(e => e.Commit == candidate && e.Outcome == BehaviourOutcome.Passed) && b.Dispatch.Idle, "the examples to hold on the result");
+        b.Repo.Git("commit", "-q", "--allow-empty", "-m", "Nothing changed");
+        await b.LandAsync();
+        var landed = b.Run.Landings[^1];
+        Assert.True(landed.Outcome == LandingOutcome.Passed && landed.Commit != candidate && landed.Tree == b.TreeOf(candidate), landed.Note);   // the control: another commit, the same files
+        await b.UntilAsync(() => b.Run.Behaviour.Any(e => e.Commit == landed.Commit && e.Outcome == BehaviourOutcome.Passed) && b.Dispatch.Idle, "the examples to hold on what would land");
+        var take = EngineeringBoard.Take(landed.Commit!);
+        Offers(await b.AgreeAsync("the branch moved by nothing", RunStatus.Verified, landing: take), take);
+
+        b.Dispatch.Behaviour.Unread = commit => commit == landed.Commit;
+        var newer = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => new AcceptanceStart(current!.Kind, current.Command, current.Examples, Evaluator: [("acceptance.proj", Evaluator)], Why: "Asked again as it was."));
+        List<BehaviourEvidence> On(string commit) => [.. b.Run.Behaviour.Where(e => e.Version == newer.Version && e.Commit == commit)];
+        await b.UntilAsync(() => On(landed.Commit!).Count == EngineeringBehaviour.Tries && On(candidate).Count > 0 && On(b.Run.BaseCommit).Count > 0 && b.Dispatch.Idle, "the examples to be given up on what would land");
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal(EngineeringBehaviour.Tries, On(landed.Commit!).Count);
+        Assert.All(On(landed.Commit!), e => Assert.True(EngineeringBehaviour.Unread(e), e.Message));
+        Assert.Equal((BehaviourOutcome.Passed, landed.Tree), Assert.Single(On(candidate)) is { } held ? (held.Outcome, held.Tree) : default);   // the control: the same files, and the examples hold on them under the result's commit
+        var now = b.Run.Landings[^1];
+        Assert.True(now.Behaviour == OriginState.NotShown, $"what would land is said to be {now.Behaviour}: {now.BehaviourWhy}");
+        var given = await b.AgreeAsync("the examples given up on what would land", RunStatus.Verified, withheld: "LlamaTree tried 3 times");
+        Assert.All(given.All, t => Assert.Contains("be applied to what would land on your branch", t));
+        Assert.All(given.All, t => Assert.DoesNotContain("git merge --ff-only", t));
+    }
+
+    /// <summary>
+    /// The look at the run that follows the keeping of a go with no tree comes while the applying that made it is
+    /// still ending, as it does whenever the run's change is told before the one who sent it is answered. That look
+    /// finds an applying under way and starts none; the applying then looks itself as it ends, so the examples are
+    /// applied again then and not at whatever happens next in the run. Here nothing else happens: the run is looked at
+    /// only when a go at the examples is kept, and at that very moment.
+    /// </summary>
+    [Fact]
+    public async Task Examples_to_be_applied_again_are_applied_when_the_applying_before_ends_though_the_run_was_looked_at_while_it_was_ending()
+    {
+        using var repo = new TempRepo();
+        using var data = new TempFolder();
+        using var scratch = new TempFolder();
+        repo.Commit(Project("&lt;=", Asserts));
+        File.WriteAllText(data.File(EngineeringFeature.FileName), """{ "preview": true }""");
+        EngineeringDispatch dispatch = null!;
+        EngineeringRuns runs = null!;
+        var (kept, looked) = (0, 0);
+        runs = new EngineeringRuns(data.Path, null, c =>
+        {
+            // Not attached: this run is looked at when the test says, and at no other time.
+            dispatch = new EngineeringDispatch(c, new EngineeringDispatchTests.Sessions { Coordinator = c }, new GitWorkspaces(), new LlamaTree.Teams.TeamSnapshots(), new CheckRunner(runs.Store, temp: scratch.Path));
+            dispatch.Behaviour.Unread = _ => true;
+            c.Committed += run =>
+            {
+                // Told of the change before whoever sent it is answered: the applying that sent this is still under way.
+                if (run.Behaviour.Count == kept) return;
+                kept = run.Behaviour.Count;
+                var look = dispatch.PumpAsync();
+                looked++;
+                GC.KeepAlive(look);
+            };
+        });
+        var id = (await runs.StartAsync("lead", repo.Root, Start(AcceptanceKind.BugFix))).RunId;
+        var coordinator = runs.Of(id)!;
+        try
+        {
+            await dispatch.PumpAsync();   // the run is this dispatcher's: the examples are applied to the commit it started from
+            for (var until = DateTime.UtcNow.AddMinutes(2); !(coordinator.Run.Behaviour.Count > 0 && dispatch.Idle); await Task.Delay(20))
+                Assert.True(DateTime.UtcNow < until, "the examples were never applied");
+            Assert.All(coordinator.Run.Behaviour, e => Assert.True(EngineeringBehaviour.Unread(e) && e.Commit == coordinator.Run.BaseCommit, e.Message));
+            Assert.True(coordinator.Run.Behaviour.Count == EngineeringBehaviour.Tries, $"the run is at rest with the examples applied {coordinator.Run.Behaviour.Count} time(s) and still to be applied to {EngineeringBehaviour.Needed(coordinator.Run).Count} commit(s)");
+            Assert.Equal(EngineeringBehaviour.Tries, looked);   // the control: it was looked at as each go was kept, and only then
+            Assert.Empty(EngineeringBehaviour.Needed(coordinator.Run));
+        }
+        finally
+        {
+            await coordinator.DisposeAsync();
+        }
+    }
+
+    /// <summary>
     /// What applying the examples came to couldn't be kept (the disk was full at that moment). Nothing of it is in
     /// the run, so it isn't done: the next time the run is looked at the examples are applied again.
     /// </summary>
