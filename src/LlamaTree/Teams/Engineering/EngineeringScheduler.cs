@@ -100,6 +100,12 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
     private static EngineeringResult No(string code, string message) => EngineeringResult.Refused(code, message);
 
+    /// <summary>Notes something for the app to do for <paramref name="a"/>, with what it is noted for: the plan as it stands, the task, and the one commit the attempt starts from.</summary>
+    private void Note(EngineeringRun run, string kind, EngineeringAttempt a) => run.Operations.Add(new EngineeringOperation
+    {
+        OperationId = newId(), Kind = kind, AttemptId = a.AttemptId, PlanRevision = run.PlanRevision, TaskId = a.TaskId, InputCommit = a.InputCommits.Count == 1 ? a.InputCommits[0] : null,
+    });
+
     /// <summary>
     /// Applies <paramref name="command"/> to <paramref name="run"/> at <paramref name="now"/>, then makes ready what its
     /// dependencies allow and hands out what can be. A refused command may leave the run half changed: keep the run only
@@ -244,7 +250,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Withdraw(run, a.AttemptId);
             (a.Status, a.Deadline, a.Error) = (AttemptStatus.Revoked, null, "The plan was changed, and this task with it.");
             foreach (var op in run.Operations.Where(o => o.AttemptId == a.AttemptId && o.State == EngineeringOperation.PendingState)) op.State = EngineeringOperation.Done;
-            if (a.WorkerId != Host) run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Stop, AttemptId = a.AttemptId });
+            if (a.WorkerId != Host) Note(run, EngineeringOperation.Stop, a);
         }
         run.PlanRevision++;
         return new EngineeringResult { TaskIds = ids.ToDictionary(p => p.Key, p => keptAs.GetValueOrDefault(p.Value, p.Value)) };
@@ -301,7 +307,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             var a = Attempt(run, t, Host, null, now);
             (a.Status, a.StartedAt, a.Deadline) = (AttemptStatus.Running, now, null);
             Set(t, WorkStatus.Running);
-            run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = t.Kind == TaskKind.Integration ? EngineeringOperation.Integrate : EngineeringOperation.Verify, AttemptId = a.AttemptId });
+            Note(run, t.Kind == TaskKind.Integration ? EngineeringOperation.Integrate : EngineeringOperation.Verify, a);
         }
         for (var given = true; given;)
         {
@@ -358,7 +364,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         var a = Attempt(run, t, worker.Id, worker.RoleId, now);
         a.Deadline = now.AddMinutes(run.Limits.LaunchMinutes);
         Set(t, WorkStatus.Reserved);
-        run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Launch, AttemptId = a.AttemptId });
+        Note(run, EngineeringOperation.Launch, a);
         return null;
     }
 
@@ -468,7 +474,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         a.SubmittedAt = now;
         Set(t, WorkStatus.Submitted);
         // What it produced is the app's to record, not the worker's to state.
-        run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Capture, AttemptId = a.AttemptId });
+        Note(run, EngineeringOperation.Capture, a);
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };
     }
 
@@ -656,7 +662,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         t is { Kind: TaskKind.Verification, Status: WorkStatus.Accepted, Exception: null }
         // By the evidence of its current go; evidence from before goes were noted on it counts for the candidate it names.
         && run.Evidence.Any(e => EngineeringBoard.Earlier(run, e) && (e.AttemptId == t.CurrentAttemptId || (e.AttemptId == null && run.Attempt(t.CurrentAttemptId)?.InputCommits.Contains(e.CandidateCommit) == true)))
-        && !run.Evidence.Any(e => e.AttemptId == t.CurrentAttemptId && e.Outcome == CheckOutcome.Passed && e.Steps != null);
+        && !run.Evidence.Any(e => e.AttemptId == t.CurrentAttemptId && e.Outcome == CheckOutcome.Passed && e.Steps != null && e.PolicyVersion >= CheckPolicy.Version);
 
     private static EngineeringResult Rechecked(EngineeringRun run, string taskId, DateTime now)
     {
@@ -757,7 +763,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         {
             Withdraw(run, a.AttemptId);
             (a.Status, a.Deadline) = (AttemptStatus.Revoked, null);
-            if (a.WorkerId != Host) run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Stop, AttemptId = a.AttemptId });
+            if (a.WorkerId != Host) Note(run, EngineeringOperation.Stop, a);
         }
         foreach (var t in run.Tasks.Where(t => t.Status != WorkStatus.Accepted)) Set(t, WorkStatus.Cancelled);
         return new EngineeringResult();
@@ -845,7 +851,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         foreach (var a in run.Attempts.Where(a => AttemptStatus.Active(a.Status) && !a.Overdue && a.Deadline is { } due && due <= now))
         {
             a.Overdue = true;
-            run.Operations.Add(new EngineeringOperation { OperationId = newId(), Kind = EngineeringOperation.Reconcile, AttemptId = a.AttemptId });
+            Note(run, EngineeringOperation.Reconcile, a);
         }
         return new EngineeringResult();
     }

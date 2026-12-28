@@ -21,6 +21,13 @@ internal sealed record Expected(string Where, string? Unavailable, IReadOnlyList
 /// </remarks>
 internal static class CheckPolicy
 {
+    /// <summary>
+    /// Which rules these are, kept with every result they judge (<see cref="EngineeringEvidence.PolicyVersion"/>).
+    /// 1: before results said which rules gave them. 2: the first that do. It goes up whenever what counts as a pass
+    /// becomes stricter, so a pass given under fewer rules can be told from one given under these.
+    /// </summary>
+    public const int Version = 2;
+
     private static string Tests(int n) => n == 1 ? "1 test" : n + " tests";
     private static string List(IReadOnlyList<string> names) => string.Join(", ", names.Take(5)) + (names.Count > 5 ? $", and {names.Count - 5} more" : "");
 

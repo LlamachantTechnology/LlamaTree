@@ -165,6 +165,61 @@ public class EngineeringStoreTests
     }
 
     [Fact]
+    public async Task A_save_that_fails_just_before_the_change_is_published_lets_no_success_out()
+    {
+        using var temp = new TempFolder();
+        var store = new EngineeringStore(temp.Path);
+        var fail = false;
+        var published = new List<int>();
+        await using var coordinator = new EngineeringCoordinator(NewRun(), Scheduler(), save: run => fail ? throw new IOException("disk full") : store.SaveAsync(run));
+        coordinator.Committed += run => published.Add(run.Version);
+        Ok(await coordinator.SendAsync(new SubmitPlan("p1", 0, Plan("a"))));
+        var a = coordinator.Run.Attempt(Of(coordinator.Run, "a").CurrentAttemptId)!;
+        var before = coordinator.Run;
+
+        fail = true;
+        var refused = await coordinator.SendAsync(new SubmitResult("s1", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done"));
+
+        // Refused, nobody was told it happened, the run is the very one it was, and nothing was noted to be done for it.
+        Assert.Equal((false, "not_saved"), (refused.Ok, refused.Code));
+        Assert.Equal([1], published);
+        Assert.Same(before, coordinator.Run);
+        Assert.DoesNotContain(coordinator.Run.Operations, o => o.Kind == EngineeringOperation.Capture);
+        Assert.DoesNotContain("s1", coordinator.Run.Receipts.Keys);
+        Assert.Equal(WorkStatus.Reserved, Of(Assert.Single(store.Load().Runs), "a").Status);
+
+        // The same request once the disk allows it is taken as new: the failure left no answer behind to be given again.
+        fail = false;
+        Ok(await coordinator.SendAsync(new SubmitResult("s1", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done")));
+        Assert.Equal([1, 2], published);
+        Assert.Single(coordinator.Run.Operations, o => o.Kind == EngineeringOperation.Capture && o.State == EngineeringOperation.PendingState);
+    }
+
+    [Fact]
+    public async Task Opened_twice_over_what_is_still_to_be_done_is_there_once()
+    {
+        using var temp = new TempFolder();
+        var store = new EngineeringStore(temp.Path);
+        await using (var first = new EngineeringCoordinator(NewRun(), Scheduler(), save: store.SaveAsync))
+        {
+            Ok(await first.SendAsync(new SubmitPlan("p1", 0, Plan("a"))));
+            var a = first.Run.Attempt(Of(first.Run, "a").CurrentAttemptId)!;
+            Ok(await first.SendAsync(new OperationDone(first.Run.Operations.Single(o => o.Kind == EngineeringOperation.Launch).OperationId, "session-a")));
+            Ok(await first.SendAsync(new SubmitResult("s1", a.WorkerId, a.TaskId, a.AttemptId, a.HandoffId, "done")));
+        }
+
+        // LlamaTree closes and opens twice with a's result handed in and not yet recorded.
+        await using (await ReopenAsync(store, 100)) { }
+        await using var coordinator = await ReopenAsync(store, 200);
+
+        var pending = Assert.Single(coordinator.Run.Operations, o => o.State == EngineeringOperation.PendingState);
+        var task = Of(coordinator.Run, "a");
+        Assert.Equal((EngineeringOperation.Capture, task.CurrentAttemptId, task.Id, 1), (pending.Kind, pending.AttemptId, pending.TaskId, pending.PlanRevision));
+        Assert.Equal(WorkStatus.Submitted, task.Status);
+        Assert.Single(coordinator.Run.Attempts);
+    }
+
+    [Fact]
     public void A_run_from_a_newer_llamatree_is_left_exactly_as_it_is()
     {
         using var temp = new TempFolder();

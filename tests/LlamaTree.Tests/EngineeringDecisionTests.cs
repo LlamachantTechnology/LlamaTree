@@ -1,0 +1,263 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// What a run's result is said to be, worked out in one place (<see cref="ResultDecision"/>), and what a run kept in an
+/// earlier format becomes when this LlamaTree opens it: nothing it settled is settled again, nothing it never noted is
+/// taken as shown, and the file as it was left is kept beside the new one.
+/// </summary>
+public class EngineeringDecisionTests
+{
+    private static readonly DateTime T0 = new(2026, 12, 28, 9, 0, 0, DateTimeKind.Utc);
+
+    private static EngineeringScheduler Scheduler()
+    {
+        var (n, h) = (0, 0);
+        return new EngineeringScheduler(() => "t" + ++n, () => "h" + ++h);
+    }
+
+    private static CheckProfile Profile(bool tests = true) => new()
+    {
+        Id = "checks", Name = "Checks",
+        Steps = [new CheckStep { Id = "c1", Executable = "dotnet", Arguments = ["test"], Tests = tests, Report = tests ? TestReports.Trx : null, ReportPath = tests ? "TestResults/*.trx" : null }],
+    };
+
+    private static EngineeringResult Ok(EngineeringResult r)
+    {
+        Assert.True(r.Ok, r.Code + ": " + r.Message);
+        return r;
+    }
+
+    private static EngineeringEvidence Passed(EngineeringRun run, string candidate, bool named = true, bool tests = true) => new()
+    {
+        EvidenceId = "e-" + candidate, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = candidate, TreeId = "tree-" + candidate, PlanRevision = run.PlanRevision,
+        Outcome = CheckOutcome.Passed, BaselineId = run.Preflight?.Id,
+        Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = tests, Ran = true, ExitCode = 0, Executed = tests ? 3 : null, Passed = tests ? 3 : null, Failed = tests ? 0 : null,
+            Counted = !tests ? null : named ? Counting.Report : Counting.Count, NamesRef = tests && named ? "names1" : null }],
+        CountOnly = tests && !named ? true : null,
+    };
+
+    /// <summary>A run taken to its end: one piece, combined, checked (<paramref name="evidence"/>), and each reviewer's verdict in.</summary>
+    private static EngineeringRun Finished(int reviewers, Func<EngineeringRun, string, EngineeringEvidence>? evidence = null, string verdict = EngineeringScheduler.Clean, bool tests = true)
+    {
+        var s = Scheduler();
+        var run = new EngineeringRun
+        {
+            RunId = "run1", LeadSessionId = "lead", BaseCommit = "base", Checks = [Profile(tests)],
+            Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Writes = true }, .. Enumerable.Range(1, reviewers).Select(i => new EngineeringRole { Id = "reviewer" + i, Title = "Reviewer " + i, Reviews = true })],
+            Preflight = new EngineeringPreflight { Id = "pre1", Checks = [new PreflightCheck { ProfileId = "checks", ProfileVersion = 1, Outcome = CheckOutcome.Passed }] },
+        };
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, new PlanProposal { Tasks = [new PlannedTask { Key = "a", Title = "Do a", AllowedRoleIds = ["writer"], Acceptance = ["a works"] }] }), T0));
+        // Whatever is under way is taken to its end, until nothing is: the piece, the combining, the checks, the reviews.
+        for (var round = 0; round < 20; round++)
+        {
+            var a = run.Attempts.FirstOrDefault(x => AttemptStatus.Active(x.Status) && x.Status != AttemptStatus.Submitted);
+            var handedIn = run.Attempts.FirstOrDefault(x => x.Status == AttemptStatus.Submitted);
+            if (handedIn != null) { Ok(s.Apply(run, new Capture(handedIn.AttemptId, run.TaskOf(handedIn.TaskId)!.Kind == TaskKind.Review ? null : "commit-" + handedIn.AttemptId, Unchanged: true), T0)); continue; }
+            if (a == null) break;
+            var t = run.TaskOf(a.TaskId)!;
+            if (t.Kind == TaskKind.Integration) Ok(s.Apply(run, new Capture(a.AttemptId, "candidate1"), T0));
+            else if (t.Kind == TaskKind.Verification) Ok(s.Apply(run, new RecordChecks(a.AttemptId, [(evidence ?? ((r, c) => Passed(r, c, tests: tests)))(run, a.InputCommits[0])]), T0));
+            else Ok(s.Apply(run, new SubmitResult("s" + round, a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done", t.Kind == TaskKind.Review ? verdict : null), T0));
+        }
+        return run;
+    }
+
+    [Fact]
+    public void Checks_that_pass_with_nobody_asked_to_review_are_checks_passed_and_not_verified()
+    {
+        var run = Finished(reviewers: 0);
+        var d = ResultDecision.Of(run);
+
+        // The run is over as before (its sessions are free, its result can be taken): what it is called is the difference.
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(run));
+        Assert.True(RunStatus.Over(d.Status));
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.Passed, TestCoverage.Identities, ReviewFact.NotRequested), (d.Label, d.Checks, d.Coverage, d.Reviews));
+        Assert.Equal("Checks passed. No review requested", d.Text);
+        Assert.Contains(d.Notes, n => n.StartsWith("No review requested"));
+        Assert.Equal(("candidate1", "tree-candidate1"), (d.Commit, d.Tree));
+        Assert.Equal(["e-candidate1"], d.Evidence);
+        Assert.Equal(CheckPolicy.Version, d.PolicyVersion);
+    }
+
+    [Fact]
+    public void Checks_by_name_and_a_clean_review_of_that_very_commit_are_verified()
+    {
+        var run = Finished(reviewers: 2);
+        var d = ResultDecision.Of(run);
+
+        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean, "Verified"), (d.Label, d.Reviews, d.Text));
+        Assert.Equal(2, d.Review.Count);
+        Assert.All(d.Review, r => Assert.Equal((ReviewFact.Clean, "candidate1", true), (r.State, r.Reviewed, r.FolderUnchanged)));
+        Assert.Empty(d.Exceptions);
+    }
+
+    [Fact]
+    public void Tests_known_by_number_only_or_commands_only_are_said_to_be_that()
+    {
+        var counted = ResultDecision.Of(Finished(reviewers: 1, (r, c) => Passed(r, c, named: false)));
+        Assert.Equal((ResultLabel.ChecksPassed, TestCoverage.Counts, ReviewFact.Clean), (counted.Label, counted.Coverage, counted.Reviews));
+        Assert.Equal("Checks passed, not verified", counted.Text);
+        Assert.Contains(counted.Notes, n => n.Contains("how many ran, not which"));
+
+        var commands = ResultDecision.Of(Finished(reviewers: 1, tests: false));
+        Assert.Equal((ResultLabel.ChecksPassed, TestCoverage.Commands), (commands.Label, commands.Coverage));
+        Assert.Contains(commands.Notes, n => n.Contains("commands that ended well"));
+    }
+
+    [Fact]
+    public void A_finding_the_person_accepted_stays_a_finding_that_was_waived_with_its_reason()
+    {
+        var run = Finished(reviewers: 1, verdict: EngineeringScheduler.Findings);
+        // Mending is tried first, twice, by the run's own limit; each mended candidate is found wanting again.
+        Assert.Equal(RunStatus.NeedsDecision, EngineeringScheduler.Status(run));
+        Assert.Equal((ResultLabel.None, ReviewFact.Findings), (ResultDecision.Of(run).Label, ResultDecision.Of(run).Reviews));
+
+        var review = run.Tasks.Single(t => t.Kind == TaskKind.Review);
+        Ok(Scheduler().Apply(run, new AcceptException(review.Id, "A naming matter, for later."), T0));
+        var d = ResultDecision.Of(run);
+
+        Assert.Equal((ResultLabel.Accepted, ReviewFact.Waived, CheckFact.Passed), (d.Label, d.Reviews, d.Checks));
+        Assert.Equal("Not verified: accepted as it is", d.Text);
+        Assert.Equal("A naming matter, for later.", Assert.Single(d.Exceptions).Reason);
+        Assert.Equal((ReviewFact.Waived, "A naming matter, for later."), (d.Review[0].State, d.Review[0].Reason));
+    }
+
+    [Fact]
+    public void A_failed_check_the_person_accepted_is_still_shown_as_failed()
+    {
+        var run = Finished(reviewers: 0, (r, c) => { var e = Passed(r, c); (e.Outcome, e.Note) = (CheckOutcome.ExistingFailure, "fails as before"); return e; });
+        var checks = run.Tasks.Single(t => t.Kind == TaskKind.Verification);
+        Assert.Equal(WorkStatus.Failed, checks.Status);
+        Ok(Scheduler().Apply(run, new AcceptException(checks.Id, "Known, tracked elsewhere."), T0));
+
+        var d = ResultDecision.Of(run);
+        Assert.Equal(RunStatus.AcceptedWithException, d.Status);
+        Assert.Equal((ResultLabel.Accepted, CheckFact.Failed), (d.Label, d.Checks));
+        Assert.Equal(TaskKind.Verification, Assert.Single(d.Exceptions).Kind);
+    }
+
+    [Fact]
+    public void A_review_of_another_commit_than_the_result_is_stale_and_not_clean()
+    {
+        var run = Finished(reviewers: 1);
+        run.Attempt(run.Tasks.Single(t => t.Kind == TaskKind.Review).CurrentAttemptId)!.InputCommits = ["an-earlier-candidate"];
+
+        var d = ResultDecision.Of(run);
+        Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.Stale), (d.Label, d.Reviews));
+        Assert.Contains(d.Notes, n => n.Contains("earlier commit"));
+    }
+
+    [Fact]
+    public void The_window_is_given_the_same_decision()
+    {
+        var run = Finished(reviewers: 0);
+        var page = EngineeringBoard.Page(run)["decision"]!.AsObject();
+        Assert.Equal(ResultDecision.Of(run).ToJson().ToJsonString(), page.ToJsonString());
+        Assert.Equal("checksPassed", (string?)page["label"]);
+    }
+
+    // ---------------------------------------------------------------- a run kept in an earlier format
+
+    /// <summary>A finished run as a LlamaTree writing format 2 left it on disk.</summary>
+    private static (EngineeringStore Store, string Path, string Was) Kept(TempFolder temp, EngineeringRun run)
+    {
+        var store = new EngineeringStore(temp.Path);
+        var node = JsonSerializer.SerializeToNode(run, EngineeringRun.Json)!.AsObject();
+        node["schemaVersion"] = 2;
+        node.Remove("upgradedFrom");
+        foreach (var e in node["evidence"]!.AsArray()) e!.AsObject().Remove("policyVersion");
+        foreach (var o in node["operations"]!.AsArray()) foreach (var gone in new[] { "planRevision", "taskId", "inputCommit" }) o!.AsObject().Remove(gone);
+        var path = store.PathOf(run.RunId);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var was = node.ToJsonString();
+        File.WriteAllText(path, was);
+        return (store, path, was);
+    }
+
+    [Fact]
+    public void A_finished_run_in_the_format_before_keeps_its_history_and_its_pass_is_said_to_be_by_earlier_rules()
+    {
+        using var temp = new TempFolder();
+        var (store, path, was) = Kept(temp, Finished(reviewers: 1));
+
+        var (runs, problems) = store.Load();
+        var run = Assert.Single(runs);
+        Assert.Empty(problems);
+
+        // Opening it writes nothing, and what it settled stands: over, its result takeable, its tasks as they were.
+        Assert.Equal(was, File.ReadAllText(path));
+        Assert.Equal((2, 2), (run.SchemaVersion, run.UpgradedFrom));
+        Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(run));
+        Assert.All(run.Tasks, t => Assert.Equal(WorkStatus.Accepted, t.Status));
+        // Its pass isn't taken as one by today's rules, and isn't thrown away either.
+        Assert.Equal(1, Assert.Single(run.Evidence).PolicyVersion);
+        var d = ResultDecision.Of(run);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.EarlierRules, TestCoverage.Unknown, 1), (d.Label, d.Checks, d.Coverage, d.PolicyVersion));
+        Assert.Contains(EngineeringBoard.EarlierNote, d.Notes);
+        Assert.Contains(d.Notes, n => n.Contains("format 2"));
+        // A run that is over isn't checked again by itself: its result stands as it was given.
+        Assert.Equal("over", new EngineeringScheduler().Apply(run, new Recheck(run.Tasks.Single(t => t.Kind == TaskKind.Verification).Id), T0).Code);
+    }
+
+    [Fact]
+    public void The_first_save_in_this_format_puts_the_file_as_it_was_beside_it_once()
+    {
+        using var temp = new TempFolder();
+        var (store, path, was) = Kept(temp, Finished(reviewers: 1));
+        var aside = Path.Combine(Path.GetDirectoryName(path)!, "run.v2.json");
+        var run = Assert.Single(store.Load().Runs);
+
+        store.Save(run);
+        Assert.Equal(was, File.ReadAllText(aside));
+        Assert.Equal(EngineeringRun.CurrentSchema, JsonNode.Parse(File.ReadAllText(path))!["schemaVersion"]!.GetValue<int>());
+
+        // Opened and saved again: it is still marked as begun in format 2, its pass still by earlier rules, and the copy as it was.
+        var again = Assert.Single(store.Load().Runs);
+        Assert.Equal((EngineeringRun.CurrentSchema, 2, 1), (again.SchemaVersion, again.UpgradedFrom, again.Evidence[0].PolicyVersion));
+        again.Goal = "changed";
+        store.Save(again);
+        Assert.Equal(was, File.ReadAllText(aside));
+        Assert.Equal(CheckFact.EarlierRules, ResultDecision.Of(Assert.Single(store.Load().Runs)).Checks);
+    }
+
+    [Fact]
+    public void Unfinished_checks_that_passed_by_earlier_rules_are_to_be_run_again()
+    {
+        using var temp = new TempFolder();
+        // Checks passed, a review still to come: the run isn't over.
+        var live = Finished(reviewers: 1);
+        var review = live.Tasks.Single(t => t.Kind == TaskKind.Review);
+        (review.Status, live.Attempt(review.CurrentAttemptId)!.Status) = (WorkStatus.Running, AttemptStatus.Running);
+        var (store, _, _) = Kept(temp, live);
+        var run = Assert.Single(store.Load().Runs);
+        var checks = run.Tasks.Single(t => t.Kind == TaskKind.Verification);
+
+        Assert.True(EngineeringScheduler.OnEarlierRules(run, checks));
+        Ok(Scheduler().Apply(run, new Recheck(checks.Id), T0));
+        // Run again by today's rules, on the same candidate; the earlier result is kept, as what it was.
+        Assert.Equal(WorkStatus.Running, checks.Status);
+        Assert.Equal(1, Assert.Single(run.Evidence).PolicyVersion);
+        var op = Assert.Single(run.Operations, o => o.State == EngineeringOperation.PendingState && o.Kind == EngineeringOperation.Verify && o.AttemptId == checks.CurrentAttemptId);
+        Assert.Equal((run.PlanRevision, checks.Id, "candidate1"), (op.PlanRevision, op.TaskId, op.InputCommit));
+
+        // A pass by today's rules is not one to run again.
+        var today = Finished(reviewers: 1);
+        Assert.False(EngineeringScheduler.OnEarlierRules(today, today.Tasks.Single(t => t.Kind == TaskKind.Verification)));
+    }
+
+    [Fact]
+    public void What_is_noted_to_be_done_says_what_it_was_noted_for()
+    {
+        var s = Scheduler();
+        var run = new EngineeringRun { RunId = "run1", LeadSessionId = "lead", BaseCommit = "base", Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Writes = true }] };
+        Ok(s.Apply(run, new SubmitPlan("p1", 0, new PlanProposal { Tasks = [new PlannedTask { Key = "a", Title = "Do a", AllowedRoleIds = ["writer"], Acceptance = ["a works"] }] }), T0));
+
+        var op = Assert.Single(run.Operations);
+        var a = Assert.Single(run.Attempts);
+        Assert.Equal((EngineeringOperation.Launch, a.AttemptId, 1, a.TaskId, "base"), (op.Kind, op.AttemptId, op.PlanRevision, op.TaskId, op.InputCommit));
+    }
+}

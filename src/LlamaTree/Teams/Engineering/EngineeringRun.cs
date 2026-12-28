@@ -185,6 +185,8 @@ internal sealed class EngineeringAttempt
     /// <summary>A review's verdict: clean or findings. Never assumed.</summary>
     public string? Verdict { get; set; }
     public string? OutputCommit { get; set; }
+    /// <summary>The tree of <see cref="OutputCommit"/>: the files themselves, whatever commit holds them. Null when not noted (a run kept before it was, or a review).</summary>
+    public string? OutputTree { get; set; }
     public string Status { get; set; } = AttemptStatus.Reserved;
     public string? Error { get; set; }
 }
@@ -338,6 +340,11 @@ internal sealed class EngineeringPreflight
 /// <summary>One command of a check: the program and its arguments apart, never a line for a shell to read.</summary>
 internal sealed class CheckStep
 {
+    /// <summary>
+    /// Its own id among the run's checks, which stays the same whatever its command says and wherever it stands in the
+    /// list: two rows with the same command are two checks. Null in a run kept before rows had ids.
+    /// </summary>
+    public string? Id { get; set; }
     public string Executable { get; set; } = "";
     public List<string> Arguments { get; set; } = [];
     public int TimeoutSeconds { get; set; } = 600;
@@ -435,6 +442,11 @@ internal sealed class EngineeringEvidence
     public string? AttemptId { get; set; }
     /// <summary>The machine and tools it ran with, as a short fingerprint.</summary>
     public string EnvironmentId { get; set; } = "";
+    /// <summary>
+    /// The version of the rules it was judged by (<see cref="CheckPolicy.Version"/>). A run kept by a LlamaTree that
+    /// didn't note this is given 1 when it is opened: a pass under older rules is said to be one, and never promoted.
+    /// </summary>
+    public int PolicyVersion { get; set; } = CheckPolicy.Version;
     public string Outcome { get; set; } = CheckOutcome.Incomplete;
     /// <summary>The exit code of the step that decided it; null when none ran to its end.</summary>
     public int? ExitCode { get; set; }
@@ -481,6 +493,14 @@ internal sealed class EngineeringOperation
     public string Kind { get; set; } = "";
     public string AttemptId { get; set; } = "";
     public string State { get; set; } = PendingState;
+    /// <summary>
+    /// What it was noted for: the plan as it stood, the task, and the one commit the attempt started from (when it is
+    /// one). Whoever carries it out hands these back with what came of it, and a result for anything else is dropped.
+    /// Null in a run kept before these were noted.
+    /// </summary>
+    public int? PlanRevision { get; set; }
+    public string? TaskId { get; set; }
+    public string? InputCommit { get; set; }
 }
 
 /// <summary>What a request was answered, kept so the same request sent again (a dropped connection) gets the same answer and changes nothing.</summary>
@@ -488,6 +508,8 @@ internal sealed class EngineeringReceipt
 {
     /// <summary>What was asked, as text: the same id with another body is refused.</summary>
     public string Body { get; set; } = "";
+    /// <summary>Who asked (a worker's id, or the lead), as LlamaTree knows them from their session. Null: kept before this was noted, and not known.</summary>
+    public string? Actor { get; set; }
     public EngineeringResult Result { get; set; } = new();
 }
 
@@ -515,11 +537,19 @@ internal sealed class EngineeringResult
 /// <summary>A run: the goal, who may take part, the plan as a graph of tasks, every attempt at them, and what's left for the app to do.</summary>
 internal sealed class EngineeringRun
 {
-    public const int CurrentSchema = 2;   // 2: a pass rests on what each step did, which a LlamaTree writing 1 doesn't know to keep
+    // 2: a pass rests on what each step did, which a LlamaTree writing 1 doesn't know to keep.
+    // 3: checks have ids of their own, a pass says which rules gave it, what is still to be done says what it was
+    //    noted for, and an answer already given says who asked: a LlamaTree writing 2 would drop all of these.
+    public const int CurrentSchema = 3;
 
     public static readonly JsonSerializerOptions Json = Workflow.Json;
 
     public int SchemaVersion { get; set; } = CurrentSchema;
+    /// <summary>
+    /// The format the run was in when this LlamaTree first opened it, when that was an earlier one: what such a run
+    /// never noted is unknown, and is shown as unknown. Null for a run begun in this format.
+    /// </summary>
+    public int? UpgradedFrom { get; set; }
     public string RunId { get; set; } = "";
     public string LeadSessionId { get; set; } = "";
     /// <summary>The repository it works in, and the commit everything starts from, in full.</summary>

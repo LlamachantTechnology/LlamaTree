@@ -26,7 +26,16 @@ internal static class LandingOutcome
 /// </summary>
 internal sealed class EngineeringLanding
 {
+    public const string Pending = "pending", Done = "done", Failed = "failed";
+
     public string Id { get; set; } = "";
+    /// <summary>
+    /// Where this go at preparing it stands: <see cref="Pending"/> from before the work starts, then <see cref="Done"/>
+    /// or <see cref="Failed"/>. Null in a run kept before this was noted, which kept one only once it was done.
+    /// </summary>
+    public string? State { get; set; }
+    /// <summary>The plan it was prepared under. Null: not noted.</summary>
+    public int? PlanRevision { get; set; }
     /// <summary>The commit the person's branch was at.</summary>
     public string Tip { get; set; } = "";
     public string? Branch { get; set; }

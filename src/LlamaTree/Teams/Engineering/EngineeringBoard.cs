@@ -150,6 +150,7 @@ internal static class EngineeringBoard
             })]),
             ["preflight"] = new JsonArray([.. Preflight(run).Select(p => (JsonNode)new JsonObject { ["text"] = p.Text, ["tone"] = p.Tone, ["checks"] = p.Checks, ["output"] = p.LogRef })]),
             ["candidate"] = run.CandidateTask()?.OutputCommit,
+            ["decision"] = ResultDecision.Of(run).ToJson(),
             ["take"] = Result(run) is { } result ? new JsonObject
             {
                 ["command"] = Take(result.Commit), ["confirm"] = Taken(result.Commit), ["tree"] = result.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
@@ -349,9 +350,9 @@ internal static class EngineeringBoard
     /// given, and what it rests on (tests seen to run, held against the starting commit, the copy seen to be read) isn't known.
     /// </summary>
     public static bool Earlier(EngineeringRun run, EngineeringEvidence e) =>
-        e is { Outcome: CheckOutcome.Passed, Steps: null } && run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Steps.Any(s => s.Tests) == true;
+        e.Outcome == CheckOutcome.Passed && (e.Steps == null || e.PolicyVersion < CheckPolicy.Version) && run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Steps.Any(s => s.Tests) == true;
 
-    public const string EarlierNote = "Passed by the rules of an earlier LlamaTree: what each step did wasn't kept, so whether tests were seen to run, held against the starting commit, and seen to read the copy isn't known.";
+    public const string EarlierNote = "Passed by the rules of an earlier LlamaTree, which asked less of a pass or kept less of what each step did: whether tests were seen to run with none of them failing, held against the starting commit, and seen to read the copy isn't known.";
 
     /// <summary>How a step is judged, in a sentence for the person: shown before they start a run, and in its record.</summary>
     public static string Judged(CheckStep s) => !s.Tests

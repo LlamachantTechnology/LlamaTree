@@ -45,6 +45,10 @@ internal sealed partial class EngineeringStore(string dataFolder)
         if (Newer(path) is { } theirs)
             throw new InvalidOperationException($"This run was saved by a newer LlamaTree (format {theirs}; this one writes {EngineeringRun.CurrentSchema}), so it's left as it is.");
         MakeFolder(Path.GetDirectoryName(path)!);
+        // The first time a run kept in an earlier format is written in this one, the file as that LlamaTree left it is
+        // put beside it (run.v2.json), once and never written again: going back to that LlamaTree means putting it back.
+        if (Format(path) is { } was && was < EngineeringRun.CurrentSchema && Path.Combine(Path.GetDirectoryName(path)!, $"run.v{was}.json") is var aside && !File.Exists(aside))
+            File.Copy(path, aside);
         run.SchemaVersion = EngineeringRun.CurrentSchema;
         JsonFile.Write(path, JsonSerializer.Serialize(run, EngineeringRun.Json));
     }
@@ -85,6 +89,7 @@ internal sealed partial class EngineeringStore(string dataFolder)
                     problems.Add($"The engineering run {id} couldn't be read, and its earlier copy isn't one this LlamaTree can use.");
                     continue;
                 }
+                Upgrade(run);
                 runs.Add(run);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
@@ -95,17 +100,34 @@ internal sealed partial class EngineeringStore(string dataFolder)
         return (runs, problems);
     }
 
+    /// <summary>
+    /// Marks a run kept in an earlier format as one, in memory only (it is written in this format the next time it
+    /// changes): what it never noted stays unknown. Its passes say they were given by the rules of before, since
+    /// nothing in it says which; nothing that was settled is settled again, and nothing is promoted. Doing it twice
+    /// changes nothing more.
+    /// </summary>
+    internal static void Upgrade(EngineeringRun run)
+    {
+        if (run.SchemaVersion >= EngineeringRun.CurrentSchema) return;
+        run.UpgradedFrom ??= run.SchemaVersion;
+        // Format 3 is the first to say which rules judged a result: read from an older file, the number is this
+        // LlamaTree's own default, which would be a claim nobody made.
+        if (run.SchemaVersion < 3) foreach (var e in run.Evidence) e.PolicyVersion = 1;
+    }
+
     /// <summary>The format of the run kept at <paramref name="path"/>, when it's newer than this LlamaTree writes; else null (also when there's no file, or it can't be parsed).</summary>
-    private static int? Newer(string path)
+    private static int? Newer(string path) => Format(path) is { } n && n > EngineeringRun.CurrentSchema ? n : null;
+
+    /// <summary>The format the file at <paramref name="path"/> says it is in; null when there's no file, it can't be parsed, or it doesn't say.</summary>
+    private static int? Format(string path)
     {
         if (!File.Exists(path)) return null;
         try
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
-            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("schemaVersion", out var v) && v.TryGetInt32(out var n) && n > EngineeringRun.CurrentSchema
-                ? n : null;
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("schemaVersion", out var v) && v.TryGetInt32(out var n) ? n : null;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
             return null;
         }
