@@ -1,0 +1,849 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace LlamaTree.Teams.Engineering;
+
+// Where a step's tests took their code from, as evidence: what was built, whether tests ran, which application code
+// the test process loaded, and whether the behaviour asked for was covered. Four facts, each kept apart, because each
+// can be true without the next: a command can build the copy and test another folder; a test file inside the copy
+// can load an application assembly from outside it; a build that stops before any test says nothing of the tests.
+
+/// <summary>How far one fact about a step is known.</summary>
+internal static class OriginState
+{
+    /// <summary>Something observed shows it.</summary>
+    public const string Shown = "shown";
+    /// <summary>Nothing observed shows it either way. Not a failure, and never taken for <see cref="Shown"/>.</summary>
+    public const string NotShown = "not-shown";
+    /// <summary>Something observed shows the opposite (code loaded from another folder, or with other contents than were built).</summary>
+    public const string Contradicted = "contradicted";
+    /// <summary>The question doesn't arise for this kind of step (nothing is built for a language that runs from source).</summary>
+    public const string NotApplicable = "not-applicable";
+}
+
+/// <summary>One fact about a step, and what it rests on, as a sentence.</summary>
+internal sealed record OriginFact(string State, string Why)
+{
+    public static OriginFact Shown(string why) => new(OriginState.Shown, why);
+    public static OriginFact NotShown(string why) => new(OriginState.NotShown, why);
+    public static OriginFact Contradicted(string why) => new(OriginState.Contradicted, why);
+    public static OriginFact NotApplicable(string why) => new(OriginState.NotApplicable, why);
+}
+
+/// <summary>What the four facts come to together (<see cref="OriginRules.Grade"/>).</summary>
+internal static class OriginGrade
+{
+    /// <summary>Built from the copy, tests ran, and the application code they loaded is that build, by content: observed, not inferred.</summary>
+    public const string Strict = "strict";
+    /// <summary>As <see cref="Strict"/>, from a probe that is still a preview (Python, Node): where a module resolves from, not what was loaded.</summary>
+    public const string Preview = "preview";
+    /// <summary>A file broken in the copy made the tests themselves come out differently: they read the copy. Which files they loaded wasn't observed.</summary>
+    public const string Noticed = "noticed";
+    /// <summary>Nothing shows where the tests took their code from.</summary>
+    public const string Unproven = "unproven";
+    /// <summary>The tests used code that isn't the candidate's: from another folder, or with other contents than were built.</summary>
+    public const string NotCandidate = "not-candidate";
+}
+
+/// <summary>An assembly or module the test process used, held against the copy and its build.</summary>
+/// <param name="Hash">SHA-256 of the file's contents, lower-case hex; null when it couldn't be read.</param>
+/// <param name="InCopy">Whether its path is inside the copy the step ran in.</param>
+/// <param name="Matches">Whether its contents are those of the build recorded for the copy.</param>
+internal sealed record ModuleSeen(string Name, string Path, string? Hash, bool InCopy, bool Matches);
+
+/// <summary>One file broken in a copy to see whether a step notices, and what came of it for that step.</summary>
+/// <param name="Noticed">Whether the step stopped ending well, or ran fewer tests; null when it didn't run.</param>
+/// <param name="BeforeTests">Whether it stopped with no test run: the command read the copy, and its tests were never reached.</param>
+internal sealed record ProbeTried(string File, bool? Noticed, bool BeforeTests, string? LogRef = null);
+
+/// <summary>
+/// The origin of one required step: four facts, the way they were established, and what was looked at. Made to be kept
+/// in the run as it is (it holds only text, numbers and lists).
+/// </summary>
+/// <param name="Adapter">How it was established: "dotnet" (loaded assemblies observed), "python" or "node" (where a module resolves), "probe" (a file broken in a copy), "none".</param>
+/// <param name="Preview">Whether the adapter is a preview: its result is shown, and never called strict.</param>
+/// <param name="Build">Whether the candidate was built from the copy.</param>
+/// <param name="Tests">Whether tests ran.</param>
+/// <param name="Loaded">Whether the application code the tests loaded is the candidate's.</param>
+/// <param name="Behaviour">Whether the behaviour asked for was covered (<see cref="AcceptanceRules"/>): filled in from the kept examples, not from the step.</param>
+internal sealed record StepOrigin(int Step, string Adapter, bool Preview, OriginFact Build, OriginFact Tests, OriginFact Loaded, OriginFact Behaviour,
+    IReadOnlyList<ModuleSeen>? Modules = null, IReadOnlyList<ProbeTried>? Probed = null)
+{
+    /// <summary>Said of <see cref="Behaviour"/> until the kept examples have been applied to the same tree.</summary>
+    public static readonly OriginFact NoBehaviour = OriginFact.NotShown("The kept examples haven't been applied to this tree.");
+}
+
+/// <summary>What <see cref="OriginRules.Assess"/> makes of a step that ended well.</summary>
+/// <param name="Outcome">A <see cref="CheckOutcome"/>: passed, or incomplete.</param>
+/// <param name="Grade">An <see cref="OriginGrade"/>.</param>
+internal sealed record OriginVerdict(string Outcome, string Grade, string Note);
+
+/// <summary>
+/// The rules that turn a step's four facts into a grade, and say whether a step that ended well may count as a pass.
+/// They are stricter than <see cref="CheckPolicy"/> version 2 in two ways, each a change of policy: a step that
+/// stopped before any test ran, with a file broken in the copy, has shown that the command builds the copy and nothing
+/// about where its tests take their code from; and a test file named inside the copy doesn't say which application
+/// code it loaded.
+/// </summary>
+internal static class OriginRules
+{
+    /// <summary>The version <see cref="CheckPolicy.Version"/> becomes when these rules decide a pass.</summary>
+    public const int PolicyVersion = 3;
+
+    public static string Grade(StepOrigin o)
+    {
+        if (o.Loaded.State == OriginState.Contradicted || o.Build.State == OriginState.Contradicted) return OriginGrade.NotCandidate;
+        if (o.Tests.State != OriginState.Shown || o.Loaded.State != OriginState.Shown) return OriginGrade.Unproven;
+        if (o.Adapter == "probe") return OriginGrade.Noticed;
+        if (o.Build.State is not (OriginState.Shown or OriginState.NotApplicable)) return OriginGrade.Unproven;
+        return o.Preview ? OriginGrade.Preview : OriginGrade.Strict;
+    }
+
+    /// <summary>
+    /// Whether a step that ended well, with <paramref name="o"/> known of it, counts as a pass, and the sentence that
+    /// says why. <paramref name="line"/> is the step's command as the board shows it.
+    /// </summary>
+    public static OriginVerdict Assess(string line, StepOrigin o)
+    {
+        var grade = Grade(o);
+        return grade switch
+        {
+            OriginGrade.NotCandidate => new(CheckOutcome.Incomplete, grade, $"\"{line}\" didn't test this candidate: {(o.Loaded.State == OriginState.Contradicted ? o.Loaded.Why : o.Build.Why)} "
+                + "Change the command so that it builds and tests the folder it runs in."),
+            OriginGrade.Strict => new(CheckOutcome.Passed, grade, $"\"{line}\" tested this candidate: {o.Loaded.Why}"),
+            OriginGrade.Preview => new(CheckOutcome.Passed, grade, $"\"{line}\": {o.Loaded.Why} This is a preview: it says where the code is found from, not what was loaded."),
+            OriginGrade.Noticed => new(CheckOutcome.Passed, grade, $"\"{line}\": {o.Loaded.Why}"),
+            _ when o.Tests.State != OriginState.Shown => new(CheckOutcome.Incomplete, grade, $"\"{line}\": {o.Tests.Why} Nothing can be said of where its tests take their code from."),
+            _ when o.Build.State == OriginState.Shown => new(CheckOutcome.Incomplete, grade, $"\"{line}\" builds the copy it is given ({o.Build.Why.TrimEnd('.')}), and nothing shows that its tests use what it built: {o.Loaded.Why} "
+                + "A pass from it isn't taken as one. Accept it as it is with the reason, or give checks whose tests can be seen to use the copy."),
+            _ => new(CheckOutcome.Incomplete, grade, $"Nothing shows that \"{line}\" tests the copy it's given: {o.Loaded.Why} Accept it as it is with the reason, or give checks that can be seen to read the copy."),
+        };
+    }
+
+    /// <summary>
+    /// A step whose tests are known by number only, and no fewer than before: whether that may stand. It may while the
+    /// work left the tests it had alone, since then none was swapped for another. Once the work removed or changed a
+    /// test (<paramref name="flags"/>, from <see cref="PatchFlags"/>), the same number can be other tests, and it
+    /// isn't a pass: null when it stands, else the sentence that says why not.
+    /// </summary>
+    public static string? CountOnly(string line, IReadOnlyList<PatchFlag> flags)
+    {
+        var touched = flags.Where(f => f.Kind is PatchFlagKind.TestRemoved or PatchFlagKind.AssertionChanged or PatchFlagKind.TestSkipped or PatchFlagKind.FilterChanged).ToList();
+        if (touched.Count == 0) return null;
+        return $"\"{line}\" ran as many tests as before, and only how many is known, not which, while the work itself {touched[0].What} ({touched[0].Path})"
+            + (touched.Count > 1 ? $" and {touched.Count - 1} more of the kind" : "") + ": the same number can be other tests. Have the step name its tests (a report file), or accept it as it is with the reason.";
+    }
+}
+
+/// <summary>Paths held against the copy's folder, the same way on every system.</summary>
+internal static class OriginPaths
+{
+    /// <summary>
+    /// <paramref name="path"/> with one kind of separator, without "." and ".." and a closing separator; on macOS without
+    /// the /private that the temporary folders' real names begin with. <paramref name="windows"/>: whether it is a
+    /// Windows path (this system's kind when not given).
+    /// </summary>
+    public static string Normal(string path, bool? windows = null)
+    {
+        var w = windows ?? OperatingSystem.IsWindows();
+        var p = path.Trim();
+        if (w)
+        {
+            p = p.Replace('\\', '/');
+            if (p.StartsWith("//?/UNC/", StringComparison.OrdinalIgnoreCase)) p = "//" + p[8..];
+            else if (p.StartsWith("//?/", StringComparison.Ordinal)) p = p[4..];
+        }
+        var lead = p.StartsWith("//", StringComparison.Ordinal) ? "//" : p.StartsWith('/') ? "/" : "";
+        var parts = new List<string>();
+        foreach (var s in p.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (s == ".") continue;
+            if (s == "..") { if (parts.Count > 0) parts.RemoveAt(parts.Count - 1); }
+            else parts.Add(s);
+        }
+        var full = lead + string.Join('/', parts);
+        if (!w)
+            foreach (var real in new[] { "/private/var", "/private/tmp", "/private/etc" })
+                if (full == real || full.StartsWith(real + "/", StringComparison.Ordinal)) full = full["/private".Length..];
+        return full;
+    }
+
+    /// <summary>Whether <paramref name="path"/> is <paramref name="folder"/> or inside it. Without regard to case on Windows, to the letter elsewhere.</summary>
+    public static bool Inside(string path, string folder, bool? windows = null)
+    {
+        var w = windows ?? OperatingSystem.IsWindows();
+        var (p, f) = (Normal(path, w), Normal(folder, w));
+        var how = w ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return f.Length > 0 && (p.Equals(f, how) || p.StartsWith(f + "/", how));
+    }
+
+    /// <summary>The last part of <paramref name="path"/>, whichever separator it uses.</summary>
+    public static string NameOf(string path) => path[(path.LastIndexOfAny(['/', '\\']) + 1)..];
+
+    /// <summary>SHA-256 of a file's contents as lower-case hex; null when it can't be read.</summary>
+    public static string? HashOf(string file)
+    {
+        try
+        {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return null; }
+    }
+
+    public static string HashOf(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+}
+
+/// <summary>
+/// A file broken in a copy, as origin evidence for one step: what it shows, and what it doesn't. Used where no adapter
+/// observes what the tests loaded.
+/// </summary>
+internal static class ProbeOrigin
+{
+    /// <param name="executed">How many tests the step ran on the candidate as it is; null when nothing says.</param>
+    /// <param name="tried">Each file broken, in the order tried, with what this step did.</param>
+    public static StepOrigin Decide(int step, int? executed, IReadOnlyList<ProbeTried> tried)
+    {
+        var tests = executed > 0 ? OriginFact.Shown($"{executed} test{(executed == 1 ? "" : "s")} ran.") : OriginFact.NotShown(executed == 0 ? "No test ran." : "Nothing says any test ran.");
+        var list = string.Join(", then ", tried.Select(t => t.File));
+        OriginFact build, loaded;
+        if (tried.FirstOrDefault(t => t.Noticed == true && !t.BeforeTests) is { } changed)
+        {
+            build = OriginFact.Shown($"It stopped ending well when {changed.File} was broken in a copy.");
+            loaded = OriginFact.Shown($"With {changed.File} broken in a copy its tests ran and came out differently: they read the copy. Which files they loaded wasn't observed.");
+        }
+        else if (tried.FirstOrDefault(t => t.Noticed == true) is { } stopped)
+        {
+            build = OriginFact.Shown($"It stopped when {stopped.File} was broken in a copy, before any test ran");
+            loaded = OriginFact.NotShown($"With {stopped.File} broken it stopped before any test ran, as a command that builds first does. That is evidence of the build, and none of where the tests take their code from.");
+        }
+        else if (tried.Any(t => t.Noticed == false))
+        {
+            build = OriginFact.NotShown($"It went on passing with {list} broken on purpose in a copy.");
+            loaded = OriginFact.NotShown($"It went on passing with {list} broken on purpose in a copy: either it doesn't cover {(tried.Count == 1 ? "that file" : "those files")}, or it tests some other folder; nothing shows which.");
+        }
+        else
+        {
+            build = OriginFact.NotShown("No file was broken in a copy to see whether it notices.");
+            loaded = OriginFact.NotShown("No file could be broken in a copy to see whether it notices.");
+        }
+        return new StepOrigin(step, "probe", false, build, tests, loaded, StepOrigin.NoBehaviour, Probed: tried);
+    }
+}
+
+// ---------------------------------------------------------------- .NET: the assemblies the test process loaded
+
+/// <summary>An assembly a project in the copy builds, with the contents of each build of it found in the copy.</summary>
+/// <param name="Name">The file's name ("App.dll").</param>
+/// <param name="Test">Whether its project is a test project: the tests themselves, not the code they are there to test.</param>
+/// <param name="Hashes">SHA-256 of each intermediate output the compiler wrote for it in the copy (one for each target framework and configuration built). None: it wasn't built there.</param>
+internal sealed record BuiltAssembly(string Name, bool Test, IReadOnlyList<string> Hashes);
+
+/// <summary>What was built in the copy at <paramref name="Folder"/>, by content.</summary>
+internal sealed record BuildManifest(string Folder, IReadOnlyList<BuiltAssembly> Assemblies);
+
+/// <summary>A file one process loaded, as the runtime named it, with its contents' hash (null when it couldn't be read).</summary>
+internal sealed record LoadedModule(string Path, string? Hash);
+
+/// <summary>What one process loaded, of the assemblies asked about.</summary>
+/// <param name="Process">The trace it was read from ("load-1234.nettrace").</param>
+internal sealed record ProcessLoads(string Process, IReadOnlyList<LoadedModule> Modules);
+
+/// <summary>
+/// For a step that runs "dotnet test": which application assembly the process that ran the tests loaded, held against
+/// what was built in the copy by content.
+/// </summary>
+/// <remarks>
+/// <para>How it is observed. The step is given three environment variables that make every .NET process it starts
+/// write a trace of the assemblies it loads (the runtime's own event stream, EventPipe, with the loader's events
+/// only), each to a file of its own in a folder outside the copy. Nothing in the person's project changes: no package,
+/// no setting, no file. The process that ran the tests is the one that loaded a test assembly; what it loaded of the
+/// copy's projects is hashed where the runtime says it was loaded from and compared with what the compiler wrote in
+/// the copy (the intermediate output under obj, which nothing but a build in the copy puts there).</para>
+/// <para>Why this and not something else. A startup hook would report the same from inside the process, and needs a
+/// compiled assembly that every target framework can load, which this machine may be unable to build without the
+/// network. Reading the test project's .deps.json and its output folder says what would be loaded, and not what was.
+/// The trace is what the runtime itself says it loaded.</para>
+/// <para>What it can't see. A process on .NET Framework, or one built to ignore these variables, writes no trace:
+/// then nothing is shown, and the step stays unproven. An assembly loaded from memory has no path. The hash is taken
+/// after the step ends, so a file replaced between its loading and the end of the step is seen as replaced. And a
+/// process that means to deceive can write what it likes into the copy: this tells a wrong setup from a right one,
+/// not an attacker from a colleague.</para>
+/// </remarks>
+internal static partial class DotNetOrigin
+{
+    /// <summary>The most of one trace that is read. A trace of the loader's events alone is far smaller.</summary>
+    public const int MaxTrace = 128 << 20;
+
+    /// <summary>Whether <paramref name="step"/> is one this adapter observes: "dotnet test" or "dotnet vstest".</summary>
+    public static bool Applies(CheckStep step) =>
+        Path.GetFileNameWithoutExtension(step.Executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+        && step.Arguments.FirstOrDefault()?.ToLowerInvariant() is "test" or "vstest";
+
+    /// <summary>
+    /// What a step is given beside its own environment so that the processes it starts say what they load, into
+    /// <paramref name="traceFolder"/> (outside the copy). The last three keep the build's helper processes from staying
+    /// behind with the trace still open; they change how fast a build is, and not what it builds.
+    /// </summary>
+    public static IReadOnlyDictionary<string, string> Environment(string traceFolder) => new Dictionary<string, string>
+    {
+        ["DOTNET_EnableEventPipe"] = "1",
+        // The runtime's own provider, the loader's events only (keyword 8), at the level that includes them (4).
+        ["DOTNET_EventPipeConfig"] = "Microsoft-Windows-DotNETRuntime:8:4",
+        ["DOTNET_EventPipeOutputPath"] = Path.Combine(traceFolder, "load-{pid}.nettrace"),
+        // Without the list of every method the runtime would add as each process ends: the loads are all that is read.
+        ["DOTNET_EventPipeRundown"] = "0",
+        ["MSBUILDDISABLENODEREUSE"] = "1",
+        ["DOTNET_CLI_USE_MSBUILD_SERVER"] = "0",
+        ["UseSharedCompilation"] = "false",
+    };
+
+    [GeneratedRegex(@"<AssemblyName>\s*([^<$\s][^<$]*?)\s*</AssemblyName>", RegexOptions.CultureInvariant)]
+    private static partial Regex AssemblyName();
+
+    [GeneratedRegex(@"Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true|MSTest|xunit|NUnit|TUnit|Microsoft\.Testing\.Platform", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex TestProject();
+
+    /// <summary>
+    /// What the projects in the copy at <paramref name="folder"/> build, and each build of it found there: the
+    /// compiler's own output under a folder named obj (reference assemblies left out). A file the commit itself holds
+    /// (<paramref name="tracked"/>, by its path from the copy's top with forward slashes) is not a build, wherever it is.
+    /// </summary>
+    public static BuildManifest Manifest(string folder, Func<string, bool>? tracked = null)
+    {
+        var projects = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);   // file name → whether a test project
+        var built = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var dlls = new List<string>();
+        void Walk(string dir, bool inObj)
+        {
+            IEnumerable<string> files, dirs;
+            try { (files, dirs) = (Directory.GetFiles(dir), Directory.GetDirectories(dir)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; }
+            foreach (var f in files)
+            {
+                var ext = Path.GetExtension(f).ToLowerInvariant();
+                if (!inObj && ext is ".csproj" or ".fsproj" or ".vbproj")
+                {
+                    string text;
+                    try { text = File.ReadAllText(f); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+                    var name = AssemblyName().Match(text) is { Success: true } m ? m.Groups[1].Value : Path.GetFileNameWithoutExtension(f);
+                    projects[name + ".dll"] = TestProject().IsMatch(text) || (projects.TryGetValue(name + ".dll", out var was) && was);
+                }
+                else if (inObj && ext == ".dll") dlls.Add(f);
+            }
+            foreach (var d in dirs)
+            {
+                var name = Path.GetFileName(d);
+                if (name is ".git" or "node_modules" || (inObj && name is "ref" or "refint")) continue;
+                Walk(d, inObj || name.Equals("obj", StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        Walk(folder, false);
+        foreach (var dll in dlls)
+        {
+            if (!projects.ContainsKey(Path.GetFileName(dll))) continue;
+            if (tracked != null && tracked(Path.GetRelativePath(folder, dll).Replace('\\', '/'))) continue;
+            if (OriginPaths.HashOf(dll) is not { } hash) continue;
+            if (!built.TryGetValue(Path.GetFileName(dll), out var hashes)) built[Path.GetFileName(dll)] = hashes = [];
+            if (!hashes.Contains(hash)) hashes.Add(hash);
+        }
+        return new BuildManifest(folder, [.. projects.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => new BuiltAssembly(p.Key, p.Value, built.TryGetValue(p.Key, out var h) ? h : []))]);
+    }
+
+    [GeneratedRegex(@"(?:[A-Za-z]:[\\/]|\\\\|/)[^\u0000-\u001f""<>|*?]*\.(?:dll|exe)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ModulePath();
+
+    /// <summary>
+    /// The files a trace names as loaded. The loader's events carry each file's full path as text (two bytes a
+    /// character, ended by a zero); those are picked out of the stream as they are, at either alignment, without
+    /// reading the rest of the format, which changes between versions of the runtime while the paths stay text.
+    /// </summary>
+    internal static IReadOnlyList<string> ModulePaths(ReadOnlySpan<byte> trace)
+    {
+        var found = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var offset in new[] { 0, 1 })
+        {
+            if (trace.Length <= offset) continue;
+            var text = Encoding.Unicode.GetString(trace[offset..(trace.Length - ((trace.Length - offset) & 1))]);
+            for (var at = 0; at < text.Length;)
+            {
+                var end = at;
+                while (end < text.Length && text[end] >= ' ') end++;
+                // Long enough to be a path, and short enough to be one: whatever else is in the stream isn't looked at.
+                if (end - at is >= 5 and <= 4096 && text[end - 1] is 'l' or 'L' or 'e' or 'E' && ModulePath().Match(text, at, end - at) is { Success: true } m && seen.Add(m.Value)) found.Add(m.Value);
+                at = end + 1;
+            }
+        }
+        return found;
+    }
+
+    /// <summary>
+    /// What each process that wrote a trace into <paramref name="traceFolder"/> loaded, of the files named in
+    /// <paramref name="names"/> ("App.dll"): each with the hash of the file where the runtime found it.
+    /// </summary>
+    public static IReadOnlyList<ProcessLoads> Loads(string traceFolder, IReadOnlyCollection<string> names)
+    {
+        var wanted = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+        var all = new List<ProcessLoads>();
+        string[] traces;
+        try { traces = Directory.Exists(traceFolder) ? Directory.GetFiles(traceFolder, "*.nettrace") : []; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return all; }
+        foreach (var trace in traces.OrderBy(t => t, StringComparer.Ordinal))
+        {
+            byte[] bytes;
+            try
+            {
+                // A process that outlived the step may still hold its trace open: what it wrote so far is read.
+                using var stream = new FileStream(trace, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                bytes = new byte[Math.Min(stream.Length, MaxTrace)];
+                stream.ReadExactly(bytes);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            var modules = ModulePaths(bytes).Where(p => wanted.Contains(OriginPaths.NameOf(p))).Select(p => new LoadedModule(p, OriginPaths.HashOf(p))).ToList();
+            if (modules.Count > 0) all.Add(new ProcessLoads(Path.GetFileName(trace), modules));
+        }
+        return all;
+    }
+
+    /// <summary>
+    /// The origin of a "dotnet test" step, from what was built in the copy, what each traced process loaded, the files
+    /// the runner said it tested ("Test run for …") and how many tests ran. Nothing here touches a disk or a process.
+    /// </summary>
+    /// <remarks>
+    /// The process that ran the tests is each one that loaded a test assembly (a test project's, or a file the runner
+    /// named). In it, every assembly that a project in the copy builds is held against that project's build in the
+    /// copy by content: the same contents are the candidate's wherever the file lies (a runner may copy what it tests
+    /// to a folder of its own first); other contents are not, inside the copy (a build left over, or one brought in
+    /// from elsewhere) or outside it (another checkout). The code under test is the projects that aren't test
+    /// projects; where there are none, the test projects themselves.
+    /// </remarks>
+    public static StepOrigin Decide(int step, BuildManifest build, IReadOnlyList<ProcessLoads> processes, IReadOnlyList<string> tested, int? executed, bool? windows = null)
+    {
+        var how = StringComparer.OrdinalIgnoreCase;
+        var byName = build.Assemblies.ToDictionary(a => a.Name, how);
+        var app = build.Assemblies.Where(a => !a.Test).ToList();
+        var under = (app.Count > 0 ? app : [.. build.Assemblies]).Select(a => a.Name).ToHashSet(how);
+        var testNames = build.Assemblies.Where(a => a.Test).Select(a => a.Name).Concat(tested.Select(OriginPaths.NameOf)).ToHashSet(how);
+        string Short(string? hash) => hash is { Length: >= 12 } ? hash[..12] : hash ?? "unreadable";
+
+        var tests = executed > 0 ? OriginFact.Shown($"{executed} test{(executed == 1 ? "" : "s")} ran.") : OriginFact.NotShown(executed == 0 ? "No test ran." : "Nothing says any test ran.");
+        var builtUnder = build.Assemblies.Where(a => under.Contains(a.Name) && a.Hashes.Count > 0).ToList();
+        var buildFact = builtUnder.Count > 0
+            ? OriginFact.Shown($"{string.Join(", ", builtUnder.Select(a => $"{a.Name} ({Short(a.Hashes[0])}{(a.Hashes.Count > 1 ? $" and {a.Hashes.Count - 1} more" : "")})"))} {(builtUnder.Count == 1 ? "was" : "were")} built in the copy.")
+            : OriginFact.NotShown(build.Assemblies.Count == 0 ? "No project was found in the copy." : $"No build of {string.Join(", ", under.Order(StringComparer.Ordinal))} was found in the copy.");
+
+        var seen = new List<ModuleSeen>();
+        foreach (var p in processes.Where(p => p.Modules.Any(m => testNames.Contains(OriginPaths.NameOf(m.Path)))))
+            foreach (var m in p.Modules)
+            {
+                var name = OriginPaths.NameOf(m.Path);
+                var known = byName.TryGetValue(name, out var a);
+                if (!known && !testNames.Contains(name)) continue;
+                var one = new ModuleSeen(name, m.Path, m.Hash, OriginPaths.Inside(m.Path, build.Folder, windows), known && m.Hash != null && a!.Hashes.Contains(m.Hash, how));
+                if (!seen.Contains(one)) seen.Add(one);
+            }
+
+        OriginFact loaded;
+        // Other contents than the build: stale inside the copy, another checkout outside it. A file the runner named
+        // that no project here builds is the candidate's only inside the copy.
+        var wrong = seen.Where(m => byName.ContainsKey(m.Name) ? !m.Matches && m.Hash != null : !m.InCopy).ToList();
+        var unread = seen.Where(m => byName.ContainsKey(m.Name) && m.Hash == null).ToList();
+        var good = seen.Where(m => m.Matches && under.Contains(m.Name)).ToList();
+        if (wrong.Count > 0)
+        {
+            var w = wrong.FirstOrDefault(m => under.Contains(m.Name)) ?? wrong[0];
+            var builtAs = byName.TryGetValue(w.Name, out var b) && b.Hashes.Count > 0 ? $"the copy's build of it is {Short(b.Hashes[0])}" : "nothing in the copy built it";
+            loaded = OriginFact.Contradicted(w.InCopy
+                ? $"The test process loaded {w.Path} ({Short(w.Hash)}), which is inside the copy and isn't what was built there ({builtAs}): a build left over, or one brought in."
+                : $"The test process loaded {w.Path} ({Short(w.Hash)}), which is outside the copy LlamaTree gave it and isn't what was built there ({builtAs}).");
+        }
+        else if (seen.Count == 0)
+            loaded = OriginFact.NotShown(processes.Count == 0
+                ? tested.Count > 0 && tested.All(t => OriginPaths.Inside(t, build.Folder, windows))
+                    ? "The runner names a test file inside the copy, and no process said what it loaded: where a test file is doesn't say which application assembly it used."
+                    : "No process said what it loaded."
+                : "None of the processes that said what they loaded had loaded a test assembly.");
+        else if (unread.Count > 0)
+            loaded = OriginFact.NotShown($"The test process loaded {unread[0].Path}, which couldn't be read afterwards to compare with the build.");
+        else if (good.Count == 0)
+            loaded = OriginFact.NotShown($"The test process loaded none of {string.Join(", ", under.Order(StringComparer.Ordinal))}: its tests ran without the code they are there to test.");
+        else
+        {
+            var copies = good.Count(m => !m.InCopy);
+            loaded = OriginFact.Shown($"The test process loaded {string.Join(", ", good.Select(m => $"{m.Name} ({Short(m.Hash)})").Distinct())}, the same contents as the build in the copy"
+                + (copies > 0 ? $"; {(copies == good.Count ? "from" : "some from")} a copy of it elsewhere ({good.First(m => !m.InCopy).Path}), which is the same code." : "."));
+        }
+        return new StepOrigin(step, "dotnet", false, buildFact, tests, loaded, StepOrigin.NoBehaviour, seen);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="step"/> in <paramref name="folder"/> as a check is run, with the loading of assemblies
+    /// traced into <paramref name="traceFolder"/> (made here; outside the copy), and gives what it printed and the
+    /// step's origin. The traces are removed afterwards.
+    /// </summary>
+    public static async Task<(ProcessRan Ran, StepOrigin Origin)> ObserveAsync(CheckStep step, int index, string folder, string traceFolder, Func<string, bool>? tracked = null, CancellationToken ct = default)
+    {
+        Directory.CreateDirectory(traceFolder);
+        try
+        {
+            var ran = await KeptProcess.RunAsync(step.Executable, step.Arguments, folder, Environment(traceFolder), step.TimeoutSeconds, ct);
+            var executed = ran.Missing || ran.TimedOut ? null : TestReports.Read(step, ran.Output, folder, null, null, ran.Truncated).Executed;
+            var build = Manifest(folder, tracked);
+            var tested = TestReports.Tested(ran.Output);
+            var loads = Loads(traceFolder, [.. build.Assemblies.Select(a => a.Name), .. tested.Select(OriginPaths.NameOf)]);
+            return (ran, Decide(index, build, loads, tested, executed));
+        }
+        finally
+        {
+            try { Directory.Delete(traceFolder, recursive: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Python and Node: where the application module resolves from (preview)
+
+/// <summary>A command that asks an interpreter where it finds a module.</summary>
+/// <param name="Kind">"python" or "node".</param>
+internal sealed record ProbeCommand(string Kind, string Executable, IReadOnlyList<string> Arguments);
+
+/// <summary>
+/// For Python and Node, a preview: a short script run by the same interpreter as the step, from the same folder, that
+/// says where the application's module is found from. It is held against the copy's folder.
+/// </summary>
+/// <remarks>
+/// A preview because it asks a second process what the first would have found, and doesn't watch the tests load it: a
+/// test runner that changes the search path itself (a conftest, a loader, a transform) can find the module somewhere
+/// else than this says. Its result is marked as a preview wherever it is kept and is never called strict. The script
+/// doesn't run the module: Python is asked for the module's place without importing it (packages above it are
+/// imported, as Python must), and Node only resolves the name.
+/// </remarks>
+internal static class ModuleProbe
+{
+    /// <summary>The line the scripts print their answer on.</summary>
+    public const string Marker = "LLAMATREE-ORIGIN ";
+
+    public const string PythonScript =
+        "import importlib.util, json, sys\n" +
+        "out = {'module': sys.argv[1], 'file': None, 'python': sys.executable, 'error': None}\n" +
+        "try:\n" +
+        "    spec = importlib.util.find_spec(sys.argv[1])\n" +
+        "    out['file'] = spec.origin if spec is not None and spec.has_location else None\n" +
+        "    out['error'] = None if spec is not None else 'not found'\n" +
+        "except Exception as e:\n" +
+        "    out['error'] = type(e).__name__ + ': ' + str(e)\n" +
+        "print('" + Marker + "' + json.dumps(out))\n";
+
+    public const string NodeScript =
+        "import { createRequire } from 'node:module'; import { pathToFileURL, fileURLToPath } from 'node:url'; import { realpathSync } from 'node:fs';" +
+        "const spec = process.argv[process.argv.length - 1]; const out = { module: spec, node: process.execPath, cjs: null, esm: null, errors: [] };" +
+        "const real = p => { try { return realpathSync(p); } catch { return p; } };" +
+        "try { out.cjs = real(createRequire(pathToFileURL(process.cwd() + '/')).resolve(spec)); } catch (e) { out.errors.push('require: ' + (e.code || e.message)); }" +
+        "try { const u = import.meta.resolve(spec); out.esm = u.startsWith('file:') ? real(fileURLToPath(u)) : u; } catch (e) { out.errors.push('import: ' + (e.code || e.message)); }" +
+        "console.log('" + Marker + "' + JSON.stringify(out));";
+
+    /// <summary>
+    /// The command that asks <paramref name="step"/>'s own interpreter where <paramref name="module"/> is found: the
+    /// same program, with the same words before the interpreter where a tool starts it ("uv run"). Null when the
+    /// step's interpreter can't be told from its command (a console script such as "pytest" names none).
+    /// </summary>
+    public static ProbeCommand? For(CheckStep step, string module)
+    {
+        var program = Path.GetFileNameWithoutExtension(step.Executable).ToLowerInvariant();
+        string? Arg(int i) => step.Arguments.Count > i ? step.Arguments[i] : null;
+        switch (program)
+        {
+            case "python" or "python3":
+                return new ProbeCommand("python", step.Executable, ["-c", PythonScript, module]);
+            case "py":
+                // The launcher's own choice of version comes first ("py -3.12 -m pytest").
+                return new ProbeCommand("python", step.Executable, [.. step.Arguments.TakeWhile(a => a.Length > 1 && a[0] == '-' && char.IsDigit(a[1])), "-c", PythonScript, module]);
+            case "uv" or "poetry" or "pipenv" or "hatch" when Arg(0) == "run":
+                return new ProbeCommand("python", step.Executable, ["run", "python", "-c", PythonScript, module]);
+            case "node":
+                return new ProbeCommand("node", step.Executable, ["--input-type=module", "-e", NodeScript, module]);
+            case "npm" or "npx" or "pnpm" or "yarn" or "jest" or "vitest" or "mocha":
+                // These start the node that is first on the path, as this does.
+                return new ProbeCommand("node", "node", ["--input-type=module", "-e", NodeScript, module]);
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>Runs <paramref name="probe"/> in <paramref name="folder"/>, as the step is run, and gives what it printed.</summary>
+    public static Task<ProcessRan> RunAsync(ProbeCommand probe, string folder, CancellationToken ct = default) =>
+        KeptProcess.RunAsync(probe.Executable, probe.Arguments, folder, null, 60, ct);
+
+    /// <summary>
+    /// The origin of a step from what its interpreter's probe printed (<paramref name="output"/>), held against the
+    /// copy at <paramref name="folder"/>. Always a preview. Nothing here touches a disk or a process.
+    /// </summary>
+    public static StepOrigin Decide(int step, string kind, string output, string folder, int? executed, bool? windows = null)
+    {
+        var tests = executed > 0 ? OriginFact.Shown($"{executed} test{(executed == 1 ? "" : "s")} ran.") : OriginFact.NotShown(executed == 0 ? "No test ran." : "Nothing says any test ran.");
+        var build = OriginFact.NotApplicable(kind == "python" ? "Python runs from source: nothing is built." : "Node runs from source: nothing is built here.");
+        StepOrigin With(OriginFact loaded, List<ModuleSeen>? modules = null) => new(step, kind, true, build, tests, loaded, StepOrigin.NoBehaviour, modules);
+
+        var line = output.Split('\n').Select(l => l.TrimEnd('\r')).LastOrDefault(l => l.StartsWith(Marker, StringComparison.Ordinal));
+        if (line == null) return With(OriginFact.NotShown("The interpreter didn't say where it finds the module."));
+        string? module, error = null;
+        var places = new List<(string How, string Path)>();
+        try
+        {
+            using var doc = JsonDocument.Parse(line[Marker.Length..]);
+            var root = doc.RootElement;
+            string? Text(string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            module = Text("module");
+            if (kind == "python")
+            {
+                if (Text("file") is { } file) places.Add(("imports", file));
+                error = Text("error");
+            }
+            else
+            {
+                if (Text("cjs") is { } cjs) places.Add(("require", cjs));
+                if (Text("esm") is { } esm) places.Add(("import", esm));
+                if (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array) error = string.Join("; ", errors.EnumerateArray().Select(e => e.ToString()));
+            }
+        }
+        catch (JsonException) { return With(OriginFact.NotShown("What the interpreter said about the module couldn't be read.")); }
+
+        // Only a file can be inside or outside the copy: a module built into the interpreter ("node:fs") is neither.
+        var files = places.Where(p => p.Path.StartsWith('/') || p.Path.StartsWith(@"\\", StringComparison.Ordinal) || (p.Path.Length > 2 && char.IsAsciiLetter(p.Path[0]) && p.Path[1] == ':' && p.Path[2] is '\\' or '/')).ToList();
+        var seen = files.Select(p => new ModuleSeen(module ?? "", p.Path, null, OriginPaths.Inside(p.Path, folder, windows), false)).Distinct().ToList();
+        if (seen.FirstOrDefault(m => !m.InCopy) is { } outside)
+            return With(OriginFact.Contradicted($"{module} is found at {outside.Path}, which is outside the copy LlamaTree gave the step: its tests would use that, and not the candidate."), seen);
+        if (seen.Count == 0)
+            return With(OriginFact.NotShown($"{module} isn't found as a file from the folder the step runs in{(string.IsNullOrEmpty(error) ? "" : $" ({error})")}."));
+        return With(OriginFact.Shown($"{module} is found at {string.Join(" and ", seen.Select(m => m.Path).Distinct())}, inside the copy LlamaTree gave the step"
+            + (kind == "node" && files.Count < 2 && !string.IsNullOrEmpty(error) ? $" (one way of loading it didn't find it: {error})." : ".")), seen);
+    }
+}
+
+// ---------------------------------------------------------------- which file to break
+
+/// <summary>How one path differs between the starting commit and the candidate.</summary>
+/// <param name="Kind">Git's letter: "A" added, "M" changed, "D" deleted, "R" renamed.</param>
+/// <param name="From">For a rename: the name it had.</param>
+/// <param name="SameContent">For a rename: whether the contents are the same to the byte.</param>
+internal sealed record ChangedPath(string Path, string Kind, string? From = null, bool SameContent = false);
+
+/// <summary>A source file in the candidate, and its size.</summary>
+internal sealed record SourceFile(string Path, long Size);
+
+/// <summary>What the work changed, by kind (<see cref="ProbeChoice.Plan"/>).</summary>
+internal static class WorkKind
+{
+    public const string Source = "source", TestOnly = "test-only", DeletionOnly = "deletion-only", RenameOnly = "rename-only", SettingsOnly = "settings-only",
+        DocumentationOnly = "documentation-only", DataOnly = "data-only", Nothing = "nothing";
+}
+
+/// <summary>Which files to break in a copy, in order, for a change of one kind, and what that kind of change comes to.</summary>
+/// <param name="Work">A <see cref="WorkKind"/>.</param>
+/// <param name="Files">The files to try, the first first; never more than the bound.</param>
+/// <param name="OwnOnly">Whether only the work's own files may be tried: noticing any other file doesn't make up for not noticing these.</param>
+/// <param name="Outcome">What is done for this kind of change, and why, as sentences.</param>
+internal sealed record ProbePlan(string Work, IReadOnlyList<string> Files, bool OwnOnly, string Outcome);
+
+/// <summary>
+/// Chooses the file to break in a copy to see whether a step's tests read it. Decided from the paths the work changed
+/// and how, what breaking a file on the starting commit showed, the source files there are, and a bound; nothing here
+/// touches a disk.
+/// </summary>
+internal static class ProbeChoice
+{
+    /// <summary>The most files tried for one candidate, when the caller gives no other bound: each is a full go at the checks.</summary>
+    public const int Bound = 3;
+
+    private static readonly HashSet<string> SourceEndings = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".cs", ".fs", ".vb", ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".go", ".rs", ".java", ".kt", ".scala", ".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".swift", ".rb", ".php", ".dart", ".ex", ".exs",
+    };
+
+    private static string Name(string path) => path[(path.LastIndexOf('/') + 1)..];
+    private static string Ending(string path) => Name(path) is var n && n.LastIndexOf('.') is > 0 and var dot ? n[dot..].ToLowerInvariant() : "";
+
+    /// <summary>Whether <paramref name="path"/> is a test, by its name or a folder above it. As <see cref="CandidateBuilder"/> tells them.</summary>
+    public static bool IsTest(string path) => path.Contains("test", StringComparison.OrdinalIgnoreCase) || path.Contains("spec", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsSource(string path) => SourceEndings.Contains(Ending(path));
+
+    /// <summary>Whether <paramref name="path"/> is something written for people to read: breaking it shows nothing of any test.</summary>
+    public static bool IsDocumentation(string path)
+    {
+        var name = Name(path);
+        return Ending(path) is ".md" or ".markdown" or ".rst" or ".adoc" or ".txt" or ".pdf" or ".png" or ".jpg" or ".jpeg" or ".gif" or ".svg"
+            || name.StartsWith("README", StringComparison.OrdinalIgnoreCase) || name.StartsWith("LICENSE", StringComparison.OrdinalIgnoreCase) || name.StartsWith("CHANGELOG", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("NOTICE", StringComparison.OrdinalIgnoreCase) || path.StartsWith("docs/", StringComparison.OrdinalIgnoreCase) || path.StartsWith("doc/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="path"/> says how a project is built or run. Breaking one stops most commands before a
+    /// test is reached: never broken as a probe. The same files <see cref="CandidateBuilder"/> leaves alone.
+    /// </summary>
+    public static bool IsSettings(string path)
+    {
+        var name = Name(path);
+        return name.StartsWith('.') || name.Contains("config", StringComparison.OrdinalIgnoreCase) || name.Contains("lock", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("Makefile", StringComparison.OrdinalIgnoreCase) || name.Equals("justfile", StringComparison.OrdinalIgnoreCase) || name.StartsWith("Dockerfile", StringComparison.OrdinalIgnoreCase)
+            || Ending(path) is ".json" or ".toml" or ".ini" or ".cfg" or ".yml" or ".yaml" or ".xml" or ".props" or ".targets" or ".sln" or ".slnx" or ".gradle" or ".mk" or ".cmake" or ".lock" or ".mod" or ".sum"
+                or ".csproj" or ".fsproj" or ".vbproj" or ".cmd" or ".bat" or ".sh" or ".ps1";
+    }
+
+    /// <summary>The name a test file and the file it tests would share: "BookingTests.cs", "test_booking.py" and "booking.spec.ts" all give "booking".</summary>
+    private static string Stem(string path)
+    {
+        var n = Name(path);
+        n = (n.IndexOf('.') is > 0 and var dot ? n[..dot] : n).ToLowerInvariant();
+        foreach (var word in new[] { "tests", "test", "specs", "spec" }) n = n.Replace(word, "");
+        return n.Trim('_', '-');
+    }
+
+    /// <summary>
+    /// The plan for one candidate.
+    /// </summary>
+    /// <param name="changed">Every path that differs from the starting commit, with how.</param>
+    /// <param name="baseline">Each file broken on the starting commit (or an earlier candidate) and whether the step's tests noticed.</param>
+    /// <param name="sources">The source files in the candidate that aren't tests.</param>
+    /// <param name="bound">The most files to try.</param>
+    public static ProbePlan Plan(IReadOnlyList<ChangedPath> changed, IReadOnlyList<ProbeTried> baseline, IReadOnlyList<SourceFile> sources, int bound = Bound)
+    {
+        bound = Math.Max(1, bound);
+        var gone = changed.Where(c => c.Kind == "D").Select(c => c.Path).Concat(changed.Where(c => c.Kind == "R" && c.From != null).Select(c => c.From!)).ToHashSet(StringComparer.Ordinal);
+        var there = changed.Where(c => c.Kind != "D").ToList();
+        bool Rewritten(ChangedPath c) => c.Kind is "A" or "M" || (c.Kind == "R" && !c.SameContent);
+
+        // Files the work left alone that are likely to matter to the tests, the likeliest first: one whose breaking
+        // changed how the tests came out before; one that stopped the command before its tests; a source file named
+        // as a changed test is; then the largest. One the tests were seen not to notice isn't tried again.
+        List<string> Relevant(int most)
+        {
+            var present = sources.Select(s => s.Path).ToHashSet(StringComparer.Ordinal);
+            bool Can(string f) => !gone.Contains(f) && (present.Count == 0 || present.Contains(f)) && !IsSettings(f);
+            var ignored = baseline.Where(b => b.Noticed == false).Select(b => b.File).ToHashSet(StringComparer.Ordinal);
+            var stems = there.Where(c => IsTest(c.Path)).Select(c => Stem(c.Path)).Where(s => s.Length >= 3).ToList();
+            var order = baseline.Where(b => b.Noticed == true && !b.BeforeTests).Select(b => b.File)
+                .Concat(baseline.Where(b => b.Noticed == true && b.BeforeTests).Select(b => b.File))
+                .Concat(sources.Where(s => stems.Any(stem => Stem(s.Path) == stem)).OrderBy(s => s.Path, StringComparer.Ordinal).Select(s => s.Path))
+                .Concat(sources.OrderByDescending(s => s.Size).ThenBy(s => s.Path, StringComparer.Ordinal).Select(s => s.Path));
+            return [.. order.Where(f => Can(f) && !ignored.Contains(f) && !changed.Any(c => c.Path == f)).Distinct().Take(most)];
+        }
+
+        if (changed.Count == 0)
+            return new ProbePlan(WorkKind.Nothing, Relevant(1), false, "Nothing differs from the starting commit. One file the checks were seen to cover there is tried, to see that they read this copy.");
+
+        // 1. The work changed code: only its own files are tried, as before.
+        var own = there.Where(c => Rewritten(c) && IsSource(c.Path) && !IsTest(c.Path)).Select(c => c.Path).Order(StringComparer.Ordinal).ToList();
+        if (own.Count > 0)
+            return new ProbePlan(WorkKind.Source, [.. own.Take(bound)], true,
+                "The work changed source code, so only files it changed are tried. A step that doesn't notice the work's own code isn't shown to test the work by noticing a file the work left alone, so none such is tried to make up for it.");
+
+        // 2. Nothing of the work is left to break.
+        if (there.Count == 0)
+            return new ProbePlan(WorkKind.DeletionOnly, Relevant(bound), false,
+                "The work only deleted files: none of it is left to break. A file the checks were seen to cover is tried instead, to see that they read this copy; that the deleted files are gone from it is Git's to say, and the checks ran without them.");
+
+        // 3. Files moved and nothing in them changed: the moved code is the work's own, under its new name.
+        if (there.All(c => c.Kind == "R" && c.SameContent))
+        {
+            var moved = there.Where(c => IsSource(c.Path) && !IsTest(c.Path)).Select(c => c.Path).Order(StringComparer.Ordinal).Take(bound).ToList();
+            return moved.Count > 0
+                ? new ProbePlan(WorkKind.RenameOnly, moved, true, "The work only renamed files. A renamed source file is tried under its new name: tests that still find the code under the old name aren't reading this copy.")
+                : new ProbePlan(WorkKind.RenameOnly, Relevant(bound), false, "The work only renamed files, none of them source code that isn't a test. A file the checks were seen to cover is tried instead.");
+        }
+
+        // 4. Written for people only.
+        if (there.All(c => IsDocumentation(c.Path)))
+            return new ProbePlan(WorkKind.DocumentationOnly, Relevant(1), false,
+                "The work only changed documentation, which no test loads: breaking it would show nothing. One file the checks were seen to cover is tried, to see that they read this copy.");
+
+        // 5. How the project is built or run, and nothing else (documentation beside it aside).
+        if (there.All(c => IsSettings(c.Path) || IsDocumentation(c.Path)))
+            return new ProbePlan(WorkKind.SettingsOnly, Relevant(bound), false,
+                "The work only changed settings. A settings file is never broken: that stops a command before its tests and shows nothing of them. A file the checks were seen to cover is tried instead, "
+                + "and the changed settings themselves are flagged for the person to look at where they are a test runner's.");
+
+        // 6. Tests, and nothing they test.
+        if (there.Any(c => IsTest(c.Path)) && there.All(c => IsTest(c.Path) || IsSettings(c.Path) || IsDocumentation(c.Path)))
+            return new ProbePlan(WorkKind.TestOnly, Relevant(bound), false,
+                "The work only changed tests. A file the starting commit showed the tests cover is tried first, then a few that are likely to matter (named as a changed test is, then by size), and each one tried is recorded. "
+                + "A file the tests were seen not to notice there isn't taken as a sign of anything here.");
+
+        // 7. Something else the checks may read (data), that isn't code.
+        var data = there.Where(c => Rewritten(c) && !IsSettings(c.Path) && !IsDocumentation(c.Path) && !IsTest(c.Path)).Select(c => c.Path).Order(StringComparer.Ordinal).ToList();
+        return new ProbePlan(WorkKind.DataOnly, [.. data.Take(1), .. Relevant(Math.Max(1, bound - Math.Min(1, data.Count)))], false,
+            "The work changed files that aren't source code, tests, settings or documentation. One of them is tried first (checks read data too), then a file the checks were seen to cover.");
+    }
+
+    /// <summary>
+    /// The next file of <paramref name="plan"/> to break, given what was <paramref name="tried"/> for the step so far;
+    /// null when there is no more to learn: a file's breaking changed how the tests came out, or every file was tried.
+    /// </summary>
+    public static string? Next(ProbePlan plan, IReadOnlyList<ProbeTried> tried) =>
+        tried.Any(t => t.Noticed == true && !t.BeforeTests) ? null : plan.Files.FirstOrDefault(f => tried.All(t => t.File != f));
+}
+
+// ---------------------------------------------------------------- a process, run as a check is
+
+/// <summary>What a process came to.</summary>
+/// <param name="Missing">The program isn't installed, or isn't on the path.</param>
+/// <param name="Truncated">Whether part of what it printed was dropped or shortened for length.</param>
+internal sealed record ProcessRan(int ExitCode, string Output, bool TimedOut = false, bool Missing = false, bool Truncated = false, long DurationMs = 0);
+
+/// <summary>
+/// Starts a program as <see cref="CheckRunner"/> starts a step: directly with its arguments, without the variables
+/// agents' sign-ins live in (<see cref="CheckRunner.Withheld"/>), its two outputs kept together within the same
+/// limits, nothing to answer on its input, and stopped with everything it started when its time is up.
+/// </summary>
+internal static class KeptProcess
+{
+    public static async Task<ProcessRan> RunAsync(string executable, IReadOnlyList<string> arguments, string folder, IReadOnlyDictionary<string, string>? environment, int timeoutSeconds, CancellationToken ct = default)
+    {
+        var psi = new ProcessStartInfo(executable)
+        {
+            WorkingDirectory = folder, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true,
+            UseShellExecute = false, CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+        };
+        foreach (var a in arguments) psi.ArgumentList.Add(a);
+        foreach (var name in psi.Environment.Keys.Where(CheckRunner.Withheld).ToList()) psi.Environment.Remove(name);
+        (psi.Environment["DOTNET_CLI_UI_LANGUAGE"], psi.Environment["VSLANG"]) = ("en", "1033");
+        foreach (var (name, value) in environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
+
+        var started = Stopwatch.GetTimestamp();
+        long Took() => (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        using var process = new Process { StartInfo = psi };
+        var output = new CheckRunner.Kept();
+        process.OutputDataReceived += (_, e) => output.Add(e.Data);
+        process.ErrorDataReceived += (_, e) => output.Add(e.Data);
+        try
+        {
+            process.Start();
+        }
+        catch (Win32Exception ex)
+        {
+            return new ProcessRan(-1, ex.Message + "\n", Missing: true);
+        }
+        process.StandardInput.Close();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds)));
+        try
+        {
+            await process.WaitForExitAsync(limit.Token);
+            return new ProcessRan(process.ExitCode, output.ToString(), Truncated: output.Dropped || output.Clipped, DurationMs: Took());
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } catch (Win32Exception) { }
+            try { await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); } catch (TimeoutException) { }
+            ct.ThrowIfCancellationRequested();
+            return new ProcessRan(-1, output.ToString(), TimedOut: true, Truncated: output.Dropped || output.Clipped, DurationMs: Took());
+        }
+    }
+}

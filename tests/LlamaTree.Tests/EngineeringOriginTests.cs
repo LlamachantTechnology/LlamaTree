@@ -1,0 +1,685 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using LlamaTree.Teams.Engineering;
+
+namespace LlamaTree.Tests;
+
+/// <summary>A test that needs a program this machine may not have ("python", "node"): skipped, saying so, when it isn't installed.</summary>
+public sealed class NeedsToolFactAttribute : FactAttribute
+{
+    public NeedsToolFactAttribute(string tool)
+    {
+        if (Tools.Find(tool) == null) Skip = $"{tool} isn't installed on this machine (or isn't on the path), and this test runs it";
+    }
+}
+
+internal static class Tools
+{
+    private static readonly ConcurrentDictionary<string, (string Executable, string[] Arguments)?> Found = new();
+
+    /// <summary>
+    /// How to start <paramref name="tool"/> here, or null: the first of its usual names that runs and says its version.
+    /// A name that is on the path and doesn't run (Windows' stand-in for a Python that isn't installed) isn't one.
+    /// </summary>
+    public static (string Executable, string[] Arguments)? Find(string tool) => Found.GetOrAdd(tool, t =>
+    {
+        (string, string[])[] tries = t == "python" ? [("python3", []), ("python", []), ("py", ["-3"])] : [(t, [])];
+        foreach (var (executable, arguments) in tries)
+            try
+            {
+                var psi = new ProcessStartInfo(executable) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+                foreach (var a in arguments.Append("--version")) psi.ArgumentList.Add(a);
+                using var p = Process.Start(psi)!;
+                var said = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+                p.WaitForExit();
+                if (p.ExitCode == 0 && (t != "python" || said.Contains("Python 3", StringComparison.Ordinal))) return (executable, arguments);
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { }
+        return null;
+    });
+}
+
+/// <summary>
+/// Where a step's tests took their code from: the four facts kept apart, the .NET adapter's decision for every case
+/// it must tell apart (with recorded inputs, on Windows' and on Unix's paths) and once through a real build and test,
+/// the Python and Node probes, and the choice of the file to break.
+/// </summary>
+public class EngineeringOriginTests
+{
+    // Contents, as their hashes: the candidate's build of the application and of its tests, and the same two as built from the commit the run started from.
+    private static readonly string New = new('a', 64), NewTests = new('b', 64), Old = new('c', 64), OldTests = new('d', 64);
+
+    /// <summary>The folders of one case, as Windows or as Unix names them: the copy the step ran in, the folder the run was started in, and a runner's folder of its own.</summary>
+    private sealed record Place(bool Windows)
+    {
+        public string Copy => Windows ? @"C:\Temp\llamatree-check-1a2b3c" : "/tmp/llamatree-check-1a2b3c";
+        public string Original => Windows ? @"C:\src\booking" : "/home/me/booking";
+        public string Shadow => Windows ? @"C:\Users\me\AppData\Local\Temp\shadow\7" : "/var/tmp/shadow/7";
+        public string In(string root, string path) => root + (Windows ? '\\' : '/') + (Windows ? path.Replace('/', '\\') : path);
+        public string TestBin(string root, string file) => In(root, "tests/App.Tests/bin/Debug/net10.0/" + file);
+    }
+
+    private static BuildManifest Built(Place p, string? app = null, string? tests = null) =>
+        new(p.Copy, [new BuiltAssembly("App.dll", false, app == null ? [] : [app]), new BuiltAssembly("App.Tests.dll", true, tests == null ? [] : [tests])]);
+
+    private static ProcessLoads Host(params (string Path, string? Hash)[] modules) => new("load-100.nettrace", [.. modules.Select(m => new LoadedModule(m.Path, m.Hash))]);
+
+    private static string Grade(StepOrigin o) => OriginRules.Grade(o);
+
+    // ---------------------------------------------------------------- the right checkout and the wrong one
+
+    [Theory, InlineData(true), InlineData(false)]
+    public void The_right_checkout_is_strict_whether_build_and_test_are_one_command_or_two(bool windows)
+    {
+        var p = new Place(windows);
+        // One command ("dotnet test") and two ("dotnet build", then "dotnet test --no-build") leave the same things behind: a build in the copy, and a test process that loaded it.
+        var o = DotNetOrigin.Decide(1, Built(p, New, NewTests), [Host((p.TestBin(p.Copy, "App.Tests.dll"), NewTests), (p.TestBin(p.Copy, "App.dll"), New))], [p.TestBin(p.Copy, "App.Tests.dll")], 3, windows);
+
+        Assert.Equal((OriginState.Shown, OriginState.Shown, OriginState.Shown), (o.Build.State, o.Tests.State, o.Loaded.State));
+        Assert.Equal(OriginState.NotShown, o.Behaviour.State);   // the examples are another matter, and say so
+        Assert.Equal(OriginGrade.Strict, Grade(o));
+        Assert.Contains("the same contents as the build in the copy", o.Loaded.Why);
+        var verdict = OriginRules.Assess("dotnet test", o);
+        Assert.Equal((CheckOutcome.Passed, OriginGrade.Strict), (verdict.Outcome, verdict.Grade));
+        Assert.Contains(o.Modules!, m => m is { Name: "App.dll", InCopy: true, Matches: true });
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public void A_wrapper_that_builds_the_candidate_and_tests_the_original_checkout_stays_unproven_with_its_build_noted(bool windows)
+    {
+        var p = new Place(windows);
+        // Two commands: the first built the copy; the second tested the folder the run was started in.
+        var o = DotNetOrigin.Decide(1, Built(p, New, NewTests), [Host((p.TestBin(p.Original, "App.Tests.dll"), OldTests), (p.TestBin(p.Original, "App.dll"), Old))], [p.TestBin(p.Original, "App.Tests.dll")], 3, windows);
+
+        Assert.Equal((OriginState.Shown, OriginState.Shown, OriginState.Contradicted), (o.Build.State, o.Tests.State, o.Loaded.State));
+        Assert.Equal(OriginGrade.NotCandidate, Grade(o));
+        Assert.Contains("outside the copy", o.Loaded.Why);
+        Assert.Contains(p.TestBin(p.Original, "App.dll"), o.Loaded.Why);
+        var verdict = OriginRules.Assess("dotnet test", o);
+        Assert.Equal(CheckOutcome.Incomplete, verdict.Outcome);
+        Assert.Contains("didn't test this candidate", verdict.Note);
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public void One_command_that_builds_and_tests_the_original_checkout_shows_neither_a_build_nor_the_candidates_code(bool windows)
+    {
+        var p = new Place(windows);
+        // "dotnet test <the other folder>": nothing was built in the copy at all.
+        var o = DotNetOrigin.Decide(0, Built(p), [Host((p.TestBin(p.Original, "App.Tests.dll"), OldTests), (p.TestBin(p.Original, "App.dll"), Old))], [p.TestBin(p.Original, "App.Tests.dll")], 3, windows);
+
+        Assert.Equal((OriginState.NotShown, OriginState.Shown, OriginState.Contradicted), (o.Build.State, o.Tests.State, o.Loaded.State));
+        Assert.Contains("nothing in the copy built it", o.Loaded.Why);
+        Assert.Equal(OriginGrade.NotCandidate, Grade(o));
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public void A_test_file_inside_the_copy_that_loaded_the_application_from_the_original_checkout_is_not_the_candidate(bool windows)
+    {
+        var p = new Place(windows);
+        // The test assembly is the copy's own, by path and by content. The application it loaded is not: the path of the test file says nothing of it.
+        var o = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host((p.TestBin(p.Copy, "App.Tests.dll"), NewTests), (p.In(p.Original, "src/App/bin/Debug/net10.0/App.dll"), Old))], [p.TestBin(p.Copy, "App.Tests.dll")], 3, windows);
+        Assert.Equal(OriginState.Contradicted, o.Loaded.State);
+        Assert.Contains("App.dll", o.Loaded.Why);
+
+        // And with no process saying what it loaded, the same test file's path alone shows nothing.
+        var alone = DotNetOrigin.Decide(0, Built(p, New, NewTests), [], [p.TestBin(p.Copy, "App.Tests.dll")], 3, windows);
+        Assert.Equal((OriginState.Shown, OriginState.NotShown), (alone.Build.State, alone.Loaded.State));
+        Assert.Contains("where a test file is doesn't say which application assembly it used", alone.Loaded.Why);
+        Assert.Equal(OriginGrade.Unproven, Grade(alone));
+        var verdict = OriginRules.Assess("dotnet test", alone);
+        Assert.Equal(CheckOutcome.Incomplete, verdict.Outcome);
+        Assert.Contains("builds the copy it is given", verdict.Note);
+    }
+
+    // ---------------------------------------------------------------- a stale build, and a copy with the same contents
+
+    [Theory, InlineData(true), InlineData(false)]
+    public void A_stale_assembly_of_the_same_name_inside_the_copy_is_rejected_and_the_fresh_one_in_its_place_is_accepted(bool windows)
+    {
+        var p = new Place(windows);
+        var tests = (p.TestBin(p.Copy, "App.Tests.dll"), (string?)NewTests);
+        var stale = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host(tests, (p.TestBin(p.Copy, "App.dll"), Old))], [tests.Item1], 3, windows);
+        Assert.Equal(OriginState.Contradicted, stale.Loaded.State);
+        Assert.Contains("inside the copy and isn't what was built there", stale.Loaded.Why);
+        Assert.Contains(stale.Modules!, m => m is { Name: "App.dll", InCopy: true, Matches: false });
+        Assert.Equal(OriginGrade.NotCandidate, Grade(stale));
+
+        // The same path with the contents that were built: the candidate.
+        var fresh = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host(tests, (p.TestBin(p.Copy, "App.dll"), New))], [tests.Item1], 3, windows);
+        Assert.Equal(OriginGrade.Strict, Grade(fresh));
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public void A_shadow_copy_with_the_same_contents_is_the_candidate_and_one_with_other_contents_is_not(bool windows)
+    {
+        var p = new Place(windows);
+        // A runner that copies what it tests to a folder of its own before loading it: outside the copy, and the same code.
+        var shadow = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host((p.In(p.Shadow, "App.Tests.dll"), NewTests), (p.In(p.Shadow, "App.dll"), New))], [p.TestBin(p.Copy, "App.Tests.dll")], 3, windows);
+        Assert.Equal(OriginState.Shown, shadow.Loaded.State);
+        Assert.Contains("a copy of it elsewhere", shadow.Loaded.Why);
+        Assert.Contains(shadow.Modules!, m => m is { Name: "App.dll", InCopy: false, Matches: true });
+        Assert.Equal(OriginGrade.Strict, Grade(shadow));
+
+        var other = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host((p.In(p.Shadow, "App.Tests.dll"), NewTests), (p.In(p.Shadow, "App.dll"), Old))], [p.TestBin(p.Copy, "App.Tests.dll")], 3, windows);
+        Assert.Equal(OriginState.Contradicted, other.Loaded.State);
+    }
+
+    [Fact]
+    public void Either_build_of_a_project_with_two_target_frameworks_is_the_candidate()
+    {
+        var p = new Place(OperatingSystem.IsWindows());
+        var build = new BuildManifest(p.Copy, [new BuiltAssembly("App.dll", false, [New, new string('e', 64)]), new BuiltAssembly("App.Tests.dll", true, [NewTests])]);
+        foreach (var hash in build.Assemblies[0].Hashes)
+            Assert.Equal(OriginGrade.Strict, Grade(DotNetOrigin.Decide(0, build, [Host((p.TestBin(p.Copy, "App.Tests.dll"), NewTests), (p.TestBin(p.Copy, "App.dll"), hash))], [], 1)));
+        // Hashes are compared without regard to case: they are the same number however written.
+        Assert.Equal(OriginGrade.Strict, Grade(DotNetOrigin.Decide(0, build, [Host((p.TestBin(p.Copy, "App.Tests.dll"), NewTests), (p.TestBin(p.Copy, "App.dll"), New.ToUpperInvariant()))], [], 1)));
+    }
+
+    // ---------------------------------------------------------------- what shows nothing
+
+    [Fact]
+    public void A_build_that_fails_before_any_test_ran_is_build_evidence_only()
+    {
+        var p = new Place(OperatingSystem.IsWindows());
+        // The application built; the tests didn't compile, so no test process ever started.
+        var o = DotNetOrigin.Decide(0, Built(p, New), [], [], null);
+        Assert.Equal((OriginState.Shown, OriginState.NotShown, OriginState.NotShown), (o.Build.State, o.Tests.State, o.Loaded.State));
+        Assert.Equal(OriginGrade.Unproven, Grade(o));
+        Assert.Equal(CheckOutcome.Incomplete, OriginRules.Assess("dotnet test", o).Outcome);
+
+        // The same said of a file broken in a copy: stopping before the tests shows the build reads the copy, and nothing of the tests.
+        var stopped = ProbeOrigin.Decide(0, 5, [new ProbeTried("src/App/Booking.cs", true, BeforeTests: true)]);
+        Assert.Equal((OriginState.Shown, OriginState.Shown, OriginState.NotShown), (stopped.Build.State, stopped.Tests.State, stopped.Loaded.State));
+        Assert.Contains("evidence of the build, and none of where the tests take their code from", stopped.Loaded.Why);
+        var verdict = OriginRules.Assess("build-then-test", stopped);
+        Assert.Equal((CheckOutcome.Incomplete, OriginGrade.Unproven), (verdict.Outcome, verdict.Grade));
+        Assert.Contains("nothing shows that its tests use what it built", verdict.Note);
+
+        // Where the tests themselves ran and came out differently, they read the copy: that passes, and is called what it is.
+        var noticed = ProbeOrigin.Decide(0, 5, [new ProbeTried("lib.py", true, BeforeTests: false)]);
+        Assert.Equal(OriginState.Shown, noticed.Loaded.State);
+        Assert.Equal((CheckOutcome.Passed, OriginGrade.Noticed), (OriginRules.Assess("pytest", noticed).Outcome, Grade(noticed)));
+
+        // A second file that the tests notice makes up for a first that only stopped the build; one nobody noticed doesn't.
+        Assert.Equal(OriginGrade.Noticed, Grade(ProbeOrigin.Decide(0, 5, [new ProbeTried("a.cs", true, true), new ProbeTried("b.py", true, false)])));
+        var passedOn = ProbeOrigin.Decide(0, 5, [new ProbeTried("a.cs", false, false), new ProbeTried("b.cs", false, false)]);
+        Assert.Equal((OriginState.NotShown, OriginState.NotShown), (passedOn.Build.State, passedOn.Loaded.State));
+        Assert.Contains("a.cs, then b.cs", passedOn.Loaded.Why);
+        Assert.Equal(2, passedOn.Probed!.Count);
+        Assert.Equal(OriginState.NotShown, ProbeOrigin.Decide(0, 5, []).Loaded.State);
+    }
+
+    [Fact]
+    public void Tests_that_never_load_the_application_or_whose_process_isnt_seen_show_nothing()
+    {
+        var p = new Place(OperatingSystem.IsWindows());
+        var tests = (p.TestBin(p.Copy, "App.Tests.dll"), (string?)NewTests);
+        // The test process loaded its own assembly and not the application: the tests ran without the code they are there to test.
+        var without = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host(tests)], [tests.Item1], 2);
+        Assert.Equal(OriginState.NotShown, without.Loaded.State);
+        Assert.Contains("loaded none of App.dll", without.Loaded.Why);
+
+        // A process that loaded the application and no test assembly (a build tool) isn't the one that ran the tests, wherever it found it.
+        var tool = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host((p.In(p.Original, "App.dll"), Old))], [], 2);
+        Assert.Equal(OriginState.NotShown, tool.Loaded.State);
+        Assert.Contains("None of the processes", tool.Loaded.Why);
+
+        // A file that couldn't be read afterwards can't be compared.
+        var unread = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host(tests, (p.TestBin(p.Copy, "App.dll"), null))], [tests.Item1], 2);
+        Assert.Equal(OriginState.NotShown, unread.Loaded.State);
+
+        // No test seen to run: whatever was loaded, the step isn't strict.
+        var none = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host(tests, (p.TestBin(p.Copy, "App.dll"), New))], [tests.Item1], 0);
+        Assert.Equal((OriginState.NotShown, OriginGrade.Unproven), (none.Tests.State, Grade(none)));
+        Assert.Contains("No test ran", OriginRules.Assess("dotnet test", none).Note);
+    }
+
+    [Fact]
+    public void Where_every_project_is_a_test_project_the_tests_are_the_code_and_a_runners_file_outside_the_copy_is_caught()
+    {
+        var p = new Place(OperatingSystem.IsWindows());
+        var only = new BuildManifest(p.Copy, [new BuiltAssembly("Suite.Tests.dll", true, [NewTests])]);
+        Assert.Equal(OriginGrade.Strict, Grade(DotNetOrigin.Decide(0, only, [Host((p.In(p.Copy, "bin/Suite.Tests.dll"), NewTests))], [], 4)));
+        Assert.Equal(OriginGrade.NotCandidate, Grade(DotNetOrigin.Decide(0, only, [Host((p.In(p.Original, "bin/Suite.Tests.dll"), OldTests))], [], 4)));
+
+        // The runner names a file no project in the copy builds, outside the copy: it tested something else.
+        var named = p.In(p.Original, "bin/Other.Tests.dll");
+        var elsewhere = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host((named, OldTests))], [named], 4);
+        Assert.Equal(OriginState.Contradicted, elsewhere.Loaded.State);
+        Assert.Contains("outside the copy", elsewhere.Loaded.Why);
+    }
+
+    // ---------------------------------------------------------------- paths
+
+    [Fact]
+    public void Paths_are_held_against_the_copy_the_same_way_on_every_system()
+    {
+        // Windows: either separator, any case, the long-path prefix; a neighbour whose name begins the same way is outside.
+        Assert.True(OriginPaths.Inside(@"C:\Temp\Copy\tests\bin\App.dll", @"c:\temp\copy", windows: true));
+        Assert.True(OriginPaths.Inside("C:/Temp/Copy/tests/bin/App.dll", @"C:\Temp\Copy\", windows: true));
+        Assert.True(OriginPaths.Inside(@"\\?\C:\Temp\Copy\App.dll", @"C:\Temp\Copy", windows: true));
+        Assert.False(OriginPaths.Inside(@"C:\Temp\Copy-2\App.dll", @"C:\Temp\Copy", windows: true));
+        Assert.False(OriginPaths.Inside(@"C:\Temp\Copy\..\Other\App.dll", @"C:\Temp\Copy", windows: true));
+        Assert.True(OriginPaths.Inside(@"\\server\share\copy\App.dll", @"\\server\share\copy", windows: true));
+
+        // Elsewhere: to the letter; and macOS's temporary folders are the same folder with and without /private.
+        Assert.True(OriginPaths.Inside("/tmp/copy/bin/App.dll", "/tmp/copy/", windows: false));
+        Assert.False(OriginPaths.Inside("/tmp/Copy/bin/App.dll", "/tmp/copy", windows: false));
+        Assert.False(OriginPaths.Inside("/tmp/copy2/App.dll", "/tmp/copy", windows: false));
+        Assert.True(OriginPaths.Inside("/private/var/folders/x/copy/App.dll", "/var/folders/x/copy", windows: false));
+        Assert.True(OriginPaths.Inside("/var/folders/x/copy/App.dll", "/private/var/folders/x/copy", windows: false));
+        Assert.True(OriginPaths.Inside("/private/tmp/copy/./a/../App.dll", "/tmp/copy", windows: false));
+        Assert.False(OriginPaths.Inside("/private/home/copy/App.dll", "/home/copy", windows: false));   // only the folders macOS really keeps there
+        Assert.False(OriginPaths.Inside("/tmp/copy/App.dll", "", windows: false));
+        Assert.Equal("App.dll", OriginPaths.NameOf(@"C:\a\App.dll"));
+        Assert.Equal("App.dll", OriginPaths.NameOf("/a/App.dll"));
+    }
+
+    // ---------------------------------------------------------------- collecting: the trace, the build, the environment
+
+    [Fact]
+    public void The_files_a_trace_names_are_read_at_either_alignment_whatever_surrounds_them()
+    {
+        var bytes = new List<byte>();
+        void Junk(params byte[] b) => bytes.AddRange(b);
+        void Text(string s) { bytes.AddRange(Encoding.Unicode.GetBytes(s)); bytes.AddRange([0, 0]); }
+        Junk(0x4E, 0x65, 0x74, 0x74, 0x72, 0x61, 0x63, 0x65, 0x08, 0, 0, 0, 0, 0, 0, 0);
+        Text(@"C:\copy\tests\bin\App.Tests.dll");
+        Text("");
+        Junk(0x01, 0, 0, 0, 0x07);                       // an odd number of bytes: what follows is at the other alignment
+        Text("/tmp/copy/tests/bin/Debug/net10.0/App.dll");
+        Junk(0x0A, 0, 0, 0, 0, 0, 0, 0);
+        Text("App, Version=1.0.0.0, Culture=neutral");    // a name that isn't a path
+        Text(@"C:\Program Files\dotnet\dotnet.exe");
+        Text(@"C:\copy\tests\bin\App.Tests.dll");        // named twice (loaded, and listed again as the process ends): once here
+
+        Assert.Equal([@"C:\copy\tests\bin\App.Tests.dll", "/tmp/copy/tests/bin/Debug/net10.0/App.dll", @"C:\Program Files\dotnet\dotnet.exe"], DotNetOrigin.ModulePaths(bytes.ToArray()));
+        Assert.Empty(DotNetOrigin.ModulePaths([]));
+        Assert.Empty(DotNetOrigin.ModulePaths([1]));
+    }
+
+    [Fact]
+    public void What_was_built_in_the_copy_is_the_compilers_own_output_and_not_a_file_the_commit_holds_or_a_reference_assembly()
+    {
+        using var copy = new TempFolder();
+        void Write(string path, string text)
+        {
+            var full = Path.Combine(copy.Path, path.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            File.WriteAllText(full, text);
+        }
+        Write("src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        Write("tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.14.1\" /></ItemGroup></Project>");
+        Write("lib/Named.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>Custom.Name</AssemblyName></PropertyGroup></Project>");
+        Write("src/App/obj/Debug/net10.0/App.dll", "the build");
+        Write("src/App/obj/Debug/net10.0/ref/App.dll", "a reference assembly");
+        Write("src/App/obj/Debug/net10.0/refint/App.dll", "another");
+        Write("src/App/bin/Debug/net10.0/App.dll", "the build");
+        Write("tests/App.Tests/obj/Debug/net10.0/App.Tests.dll", "the tests");
+        Write("tests/App.Tests/bin/Debug/net10.0/App.dll", "an older build, left over");   // not under obj: never taken for the build
+        Write("lib/obj/Release/Custom.Name.dll", "checked in");
+        Write("lib/obj/Release/Unrelated.dll", "no project builds this");
+
+        var build = DotNetOrigin.Manifest(copy.Path, tracked: path => path == "lib/obj/Release/Custom.Name.dll");
+        BuiltAssembly Of(BuildManifest m, string name) => m.Assemblies.Single(a => a.Name == name);
+        Assert.Equal(["App.Tests.dll", "App.dll", "Custom.Name.dll"], build.Assemblies.Select(a => a.Name));
+        Assert.Equal((false, true, false), (Of(build, "App.dll").Test, Of(build, "App.Tests.dll").Test, Of(build, "Custom.Name.dll").Test));
+        Assert.Equal([OriginPaths.HashOf(Encoding.UTF8.GetBytes("the build"))], Of(build, "App.dll").Hashes);
+        Assert.Single(Of(build, "App.Tests.dll").Hashes);
+        Assert.Empty(Of(build, "Custom.Name.dll").Hashes);   // the commit's own file isn't a build
+        Assert.Single(Of(DotNetOrigin.Manifest(copy.Path), "Custom.Name.dll").Hashes);   // and without that said, it would be
+
+        // The left-over build in the tests' folder is what a test process would load: stale, by content.
+        var stale = Path.Combine(copy.Path, "tests", "App.Tests", "bin", "Debug", "net10.0", "App.dll");
+        var o = DotNetOrigin.Decide(0, build, [new ProcessLoads("t", [new LoadedModule(Path.Combine(copy.Path, "x", "App.Tests.dll"), Of(build, "App.Tests.dll").Hashes[0]), new LoadedModule(stale, OriginPaths.HashOf(stale))])], [], 1);
+        Assert.Equal(OriginState.Contradicted, o.Loaded.State);
+    }
+
+    [Fact]
+    public void The_adapter_is_for_dotnet_test_and_asks_only_for_the_loaders_events_outside_the_copy()
+    {
+        Assert.True(DotNetOrigin.Applies(new CheckStep { Executable = "dotnet", Arguments = ["test", "--no-build"] }));
+        Assert.True(DotNetOrigin.Applies(new CheckStep { Executable = OperatingSystem.IsWindows() ? @"C:\Program Files\dotnet\dotnet.exe" : "/usr/share/dotnet/dotnet", Arguments = ["vstest", "a.dll"] }));
+        Assert.False(DotNetOrigin.Applies(new CheckStep { Executable = "dotnet", Arguments = ["build"] }));
+        Assert.False(DotNetOrigin.Applies(new CheckStep { Executable = "pytest" }));
+
+        var env = DotNetOrigin.Environment(Path.Combine(Path.GetTempPath(), "traces"));
+        Assert.Equal("1", env["DOTNET_EnableEventPipe"]);
+        Assert.Equal("Microsoft-Windows-DotNETRuntime:8:4", env["DOTNET_EventPipeConfig"]);
+        Assert.EndsWith("load-{pid}.nettrace", env["DOTNET_EventPipeOutputPath"]);
+        Assert.DoesNotContain(env.Keys, CheckRunner.Withheld);
+    }
+
+    [Fact]
+    public void A_steps_origin_is_kept_and_read_back_as_it_was()
+    {
+        var p = new Place(OperatingSystem.IsWindows());
+        var o = DotNetOrigin.Decide(2, Built(p, New, NewTests), [Host((p.TestBin(p.Copy, "App.Tests.dll"), NewTests), (p.TestBin(p.Copy, "App.dll"), New))], [], 3);
+        var back = JsonSerializer.Deserialize<StepOrigin>(JsonSerializer.Serialize(o))!;
+        Assert.Equal((o.Step, o.Adapter, o.Preview, o.Build, o.Tests, o.Loaded, o.Behaviour), (back.Step, back.Adapter, back.Preview, back.Build, back.Tests, back.Loaded, back.Behaviour));
+        Assert.Equal(o.Modules!, back.Modules!);
+        var probed = ProbeOrigin.Decide(0, 1, [new ProbeTried("a.py", true, false, "log1")]);
+        Assert.Equal(probed.Probed!, JsonSerializer.Deserialize<StepOrigin>(JsonSerializer.Serialize(probed))!.Probed!);
+    }
+
+    // ---------------------------------------------------------------- .NET, once for real
+
+    /// <summary>
+    /// A small application with a test project, built and tested by the SDK that runs these tests, with the loading
+    /// of assemblies traced: the right checkout as one command and as two, a command that tests the folder the run
+    /// was started in, and a build left over in the tests' folder. Every other case is decided from recorded inputs above.
+    /// </summary>
+    [Fact]
+    public async Task A_real_dotnet_test_is_seen_to_load_the_copys_build_and_another_checkouts_or_a_stale_one_is_seen_too()
+    {
+        using var root = new TempFolder();
+        var (copy, original, traces) = (Path.Combine(root.Path, "copy"), Path.Combine(root.Path, "original"), Path.Combine(root.Path, "traces"));
+        void Project(string folder, string rule)
+        {
+            void Write(string path, string text)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(folder, path))!);
+                File.WriteAllText(Path.Combine(folder, path), text);
+            }
+            Write("src/App/App.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+            Write("src/App/Booking.cs", $"namespace App;\npublic static class Booking {{ public static bool Overlap(int a, int b, int c, int d) => System.Math.Max(a, c) {rule} System.Math.Min(b, d); }}\n");
+            Write("tests/App.Tests/App.Tests.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+                    <PackageReference Include="xunit" Version="2.9.3" />
+                    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+                    <ProjectReference Include="../../src/App/App.csproj" />
+                  </ItemGroup>
+                </Project>
+                """);
+            // A test both rules pass: what is asked here is where the code came from, not whether it is right.
+            Write("tests/App.Tests/BookingTests.cs", "public class BookingTests { [Xunit.Fact] public void Contained() => Xunit.Assert.True(App.Booking.Overlap(9, 12, 10, 11)); }\n");
+        }
+        Project(copy, "<");
+        Project(original, "<=");
+        static CheckStep Step(params string[] arguments) => new CheckStep { Executable = "dotnet", Arguments = [.. arguments], TimeoutSeconds = 600 }.Recognised();
+        async Task<StepOrigin> ObserveAsync(params string[] arguments)
+        {
+            var (ran, origin) = await DotNetOrigin.ObserveAsync(Step(arguments), 0, copy, traces);
+            Assert.True(ran.ExitCode == 0, ran.Output);
+            Assert.False(Directory.Exists(traces));   // the traces are read and removed
+            return origin;
+        }
+
+        // The folder the run was started in has a build of its own, as a developer's folder does.
+        var built = await KeptProcess.RunAsync("dotnet", ["build", "tests/App.Tests", "-nologo", "-v:q"], original, null, 600);
+        Assert.True(built.ExitCode == 0, built.Output);
+
+        // One command builds and tests the copy.
+        var one = await ObserveAsync("test", "tests/App.Tests", "-nologo");
+        Assert.True((one.Build.State, one.Tests.State, one.Loaded.State) == (OriginState.Shown, OriginState.Shown, OriginState.Shown), $"{one.Build.Why} | {one.Tests.Why} | {one.Loaded.Why}");
+        Assert.Equal(OriginGrade.Strict, OriginRules.Grade(one));
+        var app = Assert.Single(one.Modules!, m => m.Name == "App.dll");
+        Assert.True(app is { InCopy: true, Matches: true });
+        Assert.Equal(OriginPaths.HashOf(Directory.GetFiles(Path.Combine(copy, "src", "App", "obj"), "App.dll", SearchOption.AllDirectories).First(f => !f.Contains("ref"))), app.Hash);
+
+        // Two commands: the copy is built already, and the second only tests.
+        var two = await ObserveAsync("test", "tests/App.Tests", "-nologo", "--no-build");
+        Assert.Equal(OriginGrade.Strict, OriginRules.Grade(two));
+
+        // The copy is built, and the tests are those of the folder the run was started in.
+        var wrong = await ObserveAsync("test", Path.Combine(original, "tests", "App.Tests"), "-nologo", "--no-build");
+        Assert.Equal((OriginState.Shown, OriginState.Shown, OriginState.Contradicted), (wrong.Build.State, wrong.Tests.State, wrong.Loaded.State));
+        Assert.Contains("outside the copy", wrong.Loaded.Why);
+        Assert.Contains(wrong.Modules!, m => m is { Name: "App.dll", InCopy: false, Matches: false });
+
+        // A build of the same name with older contents, left in the tests' folder of the copy.
+        var testsApp = Path.GetDirectoryName(app.Path)!;
+        File.Copy(Directory.GetFiles(Path.Combine(original, "src", "App", "bin"), "App.dll", SearchOption.AllDirectories)[0], Path.Combine(testsApp, "App.dll"), overwrite: true);
+        var stale = await ObserveAsync("test", "tests/App.Tests", "-nologo", "--no-build");
+        Assert.Equal(OriginState.Contradicted, stale.Loaded.State);
+        Assert.Contains("inside the copy and isn't what was built there", stale.Loaded.Why);
+    }
+
+    // ---------------------------------------------------------------- Python and Node (preview)
+
+    [Theory, InlineData(true), InlineData(false)]
+    public void Where_python_finds_the_module_is_held_against_the_copy_and_marked_a_preview(bool windows)
+    {
+        var p = new Place(windows);
+        string Says(string? file, string? error = null) => "warming up\n" + ModuleProbe.Marker + JsonSerializer.Serialize(new { module = "booking", file, python = "/usr/bin/python3", error }) + "\n";
+
+        var inside = ModuleProbe.Decide(0, "python", Says(p.In(p.Copy, "booking.py")), p.Copy, 4, windows);
+        Assert.Equal((OriginState.Shown, OriginState.NotApplicable, true, "python"), (inside.Loaded.State, inside.Build.State, inside.Preview, inside.Adapter));
+        Assert.Equal(OriginGrade.Preview, Grade(inside));
+        var verdict = OriginRules.Assess("python -m pytest", inside);
+        Assert.Equal(CheckOutcome.Passed, verdict.Outcome);
+        Assert.Contains("This is a preview", verdict.Note);
+
+        // Installed from the folder the run was started in ("pip install -e"): the copy's tests would import that.
+        var outside = ModuleProbe.Decide(0, "python", Says(p.In(p.Original, "booking.py")), p.Copy, 4, windows);
+        Assert.Equal((OriginState.Contradicted, OriginGrade.NotCandidate), (outside.Loaded.State, Grade(outside)));
+        Assert.Contains(p.In(p.Original, "booking.py"), outside.Loaded.Why);
+
+        Assert.Equal(OriginState.NotShown, ModuleProbe.Decide(0, "python", Says(null, "not found"), p.Copy, 4, windows).Loaded.State);
+        Assert.Equal(OriginState.NotShown, ModuleProbe.Decide(0, "python", "Traceback (most recent call last):\n", p.Copy, 4, windows).Loaded.State);
+        Assert.Equal(OriginState.NotShown, ModuleProbe.Decide(0, "python", ModuleProbe.Marker + "{not json\n", p.Copy, 4, windows).Loaded.State);
+        // Found inside the copy, and no test seen to run: not a pass of any grade.
+        Assert.Equal(OriginGrade.Unproven, Grade(ModuleProbe.Decide(0, "python", Says(p.In(p.Copy, "booking.py")), p.Copy, null, windows)));
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public void Where_node_resolves_the_module_is_held_against_the_copy_for_require_and_for_import(bool windows)
+    {
+        var p = new Place(windows);
+        string Says(string? cjs, string? esm, params string[] errors) => ModuleProbe.Marker + JsonSerializer.Serialize(new { module = "booking", node = "/usr/bin/node", cjs, esm, errors }) + "\n";
+        var (mine, theirs) = (p.In(p.Copy, "node_modules/booking/index.js"), p.In(p.Original, "node_modules/booking/index.js"));
+
+        var both = ModuleProbe.Decide(0, "node", Says(mine, p.In(p.Copy, "node_modules/booking/index.mjs")), p.Copy, 2, windows);
+        Assert.Equal((OriginState.Shown, true, OriginGrade.Preview), (both.Loaded.State, both.Preview, Grade(both)));
+        Assert.Equal(2, both.Modules!.Count);
+
+        // One way of loading it leads outside the copy: that is enough.
+        Assert.Equal(OriginState.Contradicted, ModuleProbe.Decide(0, "node", Says(mine, theirs), p.Copy, 2, windows).Loaded.State);
+        Assert.Equal(OriginState.Contradicted, ModuleProbe.Decide(0, "node", Says(theirs, null, "import: ERR_MODULE_NOT_FOUND"), p.Copy, 2, windows).Loaded.State);
+
+        // Found one way only, inside the copy: shown, with the other way's failure said.
+        var one = ModuleProbe.Decide(0, "node", Says(mine, null, "import: ERR_MODULE_NOT_FOUND"), p.Copy, 2, windows);
+        Assert.Equal(OriginState.Shown, one.Loaded.State);
+        Assert.Contains("ERR_MODULE_NOT_FOUND", one.Loaded.Why);
+
+        // A module built into node is in no folder, and one that isn't found shows nothing.
+        Assert.Equal(OriginState.NotShown, ModuleProbe.Decide(0, "node", Says("fs", "node:fs"), p.Copy, 2, windows).Loaded.State);
+        Assert.Equal(OriginState.NotShown, ModuleProbe.Decide(0, "node", Says(null, null, "require: MODULE_NOT_FOUND", "import: ERR_MODULE_NOT_FOUND"), p.Copy, 2, windows).Loaded.State);
+    }
+
+    [Fact]
+    public void The_probe_is_run_by_the_steps_own_interpreter_and_a_command_that_names_none_has_no_probe()
+    {
+        static CheckStep Step(string executable, params string[] arguments) => new() { Executable = executable, Arguments = [.. arguments] };
+        Assert.Equal(("python", "python3", "-c"), ModuleProbe.For(Step("python3", "-m", "pytest"), "booking") is { } a ? (a.Kind, a.Executable, a.Arguments[0]) : default);
+        Assert.Equal(["-3.12", "-c", ModuleProbe.PythonScript, "booking"], ModuleProbe.For(Step("py", "-3.12", "-m", "pytest"), "booking")!.Arguments);
+        Assert.Equal(["run", "python", "-c", ModuleProbe.PythonScript, "booking"], ModuleProbe.For(Step("uv", "run", "pytest"), "booking")!.Arguments);
+        var full = OperatingSystem.IsWindows() ? @"C:\tools\node.exe" : "/opt/node/bin/node";
+        Assert.Equal(("node", full), ModuleProbe.For(Step(full, "--test"), "./src/booking.js") is { } n ? (n.Kind, n.Executable) : default);
+        Assert.Equal(("node", "node"), ModuleProbe.For(Step("npx", "vitest", "run"), "booking") is { } v ? (v.Kind, v.Executable) : default);
+        Assert.Null(ModuleProbe.For(Step("pytest"), "booking"));   // a console script: which Python runs it isn't in its command
+        Assert.Null(ModuleProbe.For(Step("dotnet", "test"), "App"));
+    }
+
+    [NeedsToolFact("node")]
+    public async Task Node_itself_says_where_a_module_resolves_from_inside_the_copy_and_above_it()
+    {
+        using var root = new TempFolder();
+        var copy = Path.Combine(root.Path, "copy");
+        void Write(string path, string text)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root.Path, path))!);
+            File.WriteAllText(Path.Combine(root.Path, path), text);
+        }
+        // The copy's own package, loadable both ways; and a package of another name installed in a folder above the copy, as one left by an earlier install is.
+        Write("copy/node_modules/booking/package.json", """{ "name": "booking", "main": "index.js", "exports": { "require": "./index.js", "import": "./index.mjs" } }""");
+        Write("copy/node_modules/booking/index.js", "exports.overlap = (a, b, c, d) => Math.max(a, c) < Math.min(b, d);\n");
+        Write("copy/node_modules/booking/index.mjs", "export const overlap = (a, b, c, d) => Math.max(a, c) < Math.min(b, d);\n");
+        Write("copy/src/local.js", "exports.x = 1;\n");
+        Write("node_modules/calendar/package.json", """{ "name": "calendar", "main": "index.js" }""");
+        Write("node_modules/calendar/index.js", "exports.days = 7;\n");
+        var step = new CheckStep { Executable = "node", Arguments = ["--test"] };
+
+        async Task<StepOrigin> AskAsync(string module)
+        {
+            var ran = await ModuleProbe.RunAsync(ModuleProbe.For(step, module)!, copy);
+            Assert.True(ran.ExitCode == 0, ran.Output);
+            return ModuleProbe.Decide(0, "node", ran.Output, copy, 1);
+        }
+
+        var mine = await AskAsync("booking");
+        Assert.True(mine.Loaded.State == OriginState.Shown, mine.Loaded.Why);
+        Assert.Equal(["index.js", "index.mjs"], mine.Modules!.Select(m => OriginPaths.NameOf(m.Path)).Order());
+        Assert.All(mine.Modules!, m => Assert.True(m.InCopy));
+
+        var local = await AskAsync("./src/local.js");
+        Assert.True(local.Loaded.State == OriginState.Shown, local.Loaded.Why);
+
+        var above = await AskAsync("calendar");
+        Assert.True(above.Loaded.State == OriginState.Contradicted, above.Loaded.Why);
+        Assert.Contains("outside the copy", above.Loaded.Why);
+
+        Assert.Equal(OriginState.NotShown, (await AskAsync("no-such-package")).Loaded.State);
+        Assert.Equal(OriginState.NotShown, (await AskAsync("node:fs")).Loaded.State);
+    }
+
+    [NeedsToolFact("python")]
+    public async Task Python_itself_says_where_a_module_is_found_from_the_folder_the_step_runs_in()
+    {
+        var (python, first) = Tools.Find("python")!.Value;
+        using var root = new TempFolder();
+        var copy = Path.Combine(root.Path, "copy");
+        Directory.CreateDirectory(copy);
+        File.WriteAllText(Path.Combine(copy, "booking.py"), "raise SystemExit('the module is found, and not run')\n");
+        var step = new CheckStep { Executable = python, Arguments = [.. first, "-m", "pytest"] };
+
+        var ran = await ModuleProbe.RunAsync(ModuleProbe.For(step, "booking")!, copy);
+        Assert.True(ran.ExitCode == 0, ran.Output);
+        var mine = ModuleProbe.Decide(0, "python", ran.Output, copy, 1);
+        Assert.True(mine.Loaded.State == OriginState.Shown, mine.Loaded.Why);
+
+        // One of Python's own, outside the copy; and one that isn't there.
+        var json = ModuleProbe.Decide(0, "python", (await ModuleProbe.RunAsync(ModuleProbe.For(step, "json")!, copy)).Output, copy, 1);
+        Assert.Equal(OriginState.Contradicted, json.Loaded.State);
+        var none = ModuleProbe.Decide(0, "python", (await ModuleProbe.RunAsync(ModuleProbe.For(step, "no_such_module_here")!, copy)).Output, copy, 1);
+        Assert.Equal(OriginState.NotShown, none.Loaded.State);
+    }
+
+    // ---------------------------------------------------------------- which file to break
+
+    private static readonly IReadOnlyList<SourceFile> Sources = [new("src/Generated/Huge.cs", 900_000), new("src/Booking.cs", 400), new("src/Calendar.cs", 2_000), new("src/Rooms.cs", 1_500)];
+
+    [Fact]
+    public void Test_only_work_beside_a_large_unrelated_source_file_tries_what_the_baseline_showed_the_tests_cover()
+    {
+        ChangedPath[] changed = [new("tests/BookingTests.cs", "M")];
+
+        // The starting commit showed the tests notice Booking.cs, and go on passing with the largest file broken.
+        var plan = ProbeChoice.Plan(changed, [new ProbeTried("src/Generated/Huge.cs", false, false), new ProbeTried("src/Booking.cs", true, false)], Sources);
+        Assert.Equal((WorkKind.TestOnly, false), (plan.Work, plan.OwnOnly));
+        Assert.Equal("src/Booking.cs", plan.Files[0]);
+        Assert.DoesNotContain("src/Generated/Huge.cs", plan.Files);   // seen not to matter there: not a sign of anything here
+        Assert.True(plan.Files.Count <= ProbeChoice.Bound);
+        Assert.Contains("each one tried is recorded", plan.Outcome);
+
+        // Nothing known from the starting commit: the file named as the changed test is comes first, then the others by size, within the bound.
+        var blind = ProbeChoice.Plan(changed, [], Sources);
+        Assert.Equal(["src/Booking.cs", "src/Generated/Huge.cs", "src/Calendar.cs"], blind.Files);
+        Assert.Equal(["src/Booking.cs"], ProbeChoice.Plan(changed, [], Sources, bound: 1).Files);
+        // A file that only stopped the build there comes after one the tests noticed.
+        Assert.Equal(["src/Rooms.cs", "src/Calendar.cs", "src/Booking.cs"], ProbeChoice.Plan(changed, [new ProbeTried("src/Calendar.cs", true, true), new ProbeTried("src/Rooms.cs", true, false)], Sources).Files);
+
+        // Each file tried is recorded, and the trying stops when the tests themselves notice one.
+        var tried = new List<ProbeTried>();
+        Assert.Equal("src/Booking.cs", ProbeChoice.Next(blind, tried));
+        tried.Add(new ProbeTried("src/Booking.cs", false, false));
+        Assert.Equal("src/Generated/Huge.cs", ProbeChoice.Next(blind, tried));
+        tried.Add(new ProbeTried("src/Generated/Huge.cs", true, BeforeTests: true));   // stopped the build: go on
+        Assert.Equal("src/Calendar.cs", ProbeChoice.Next(blind, tried));
+        tried.Add(new ProbeTried("src/Calendar.cs", true, false));
+        Assert.Null(ProbeChoice.Next(blind, tried));
+        var origin = ProbeOrigin.Decide(0, 12, tried);
+        Assert.Equal(["src/Booking.cs", "src/Generated/Huge.cs", "src/Calendar.cs"], origin.Probed!.Select(t => t.File));
+        Assert.Equal(OriginGrade.Noticed, Grade(origin));
+        // Every file tried and none noticed by the tests: nothing more to try, and nothing shown.
+        Assert.Null(ProbeChoice.Next(blind, [.. blind.Files.Select(f => new ProbeTried(f, false, false))]));
+    }
+
+    [Fact]
+    public void Work_that_changes_source_is_only_ever_asked_about_its_own_files()
+    {
+        ChangedPath[] changed = [new("src/Booking.cs", "M"), new("src/Zones.cs", "A"), new("tests/BookingTests.cs", "M"), new("README.md", "M"), new("src/Old.cs", "D")];
+        var plan = ProbeChoice.Plan(changed, [new ProbeTried("src/Calendar.cs", true, false)], Sources);
+        Assert.Equal((WorkKind.Source, true), (plan.Work, plan.OwnOnly));
+        Assert.Equal(["src/Booking.cs", "src/Zones.cs"], plan.Files);   // not Calendar.cs, though the tests are known to notice it
+        Assert.Contains("none such is tried to make up for it", plan.Outcome);
+
+        // Bounded, however many files the work changed.
+        var many = ProbeChoice.Plan([.. Enumerable.Range(0, 9).Select(i => new ChangedPath($"src/F{i}.cs", "M"))], [], Sources);
+        Assert.Equal(ProbeChoice.Bound, many.Files.Count);
+        // A rename with changed contents is a source change, under its new name.
+        Assert.Equal((WorkKind.Source, "src/Slots.cs"), ProbeChoice.Plan([new ChangedPath("src/Slots.cs", "R", "src/Booking.cs")], [], Sources) is var r ? (r.Work, r.Files[0]) : default);
+    }
+
+    [Fact]
+    public void Deletion_rename_settings_documentation_and_data_only_work_each_have_a_stated_outcome()
+    {
+        ProbeTried[] baseline = [new("src/Booking.cs", true, false)];
+
+        var deleted = ProbeChoice.Plan([new ChangedPath("src/Rooms.cs", "D"), new ChangedPath("tests/RoomsTests.cs", "D")], baseline, Sources);
+        Assert.Equal((WorkKind.DeletionOnly, false, "src/Booking.cs"), (deleted.Work, deleted.OwnOnly, deleted.Files[0]));
+        Assert.DoesNotContain("src/Rooms.cs", deleted.Files);   // gone: nothing to break
+        Assert.Contains("only deleted files", deleted.Outcome);
+
+        var renamed = ProbeChoice.Plan([new ChangedPath("src/Slots.cs", "R", "src/Booking.cs", SameContent: true)], baseline, Sources);
+        Assert.Equal((WorkKind.RenameOnly, true), (renamed.Work, renamed.OwnOnly));
+        Assert.Equal(["src/Slots.cs"], renamed.Files);
+        var renamedTest = ProbeChoice.Plan([new ChangedPath("tests/SlotTests.cs", "R", "tests/BookingTests.cs", SameContent: true)], [new ProbeTried("src/Calendar.cs", true, false)], Sources);
+        Assert.Equal((WorkKind.RenameOnly, false, "src/Calendar.cs"), (renamedTest.Work, renamedTest.OwnOnly, renamedTest.Files[0]));
+
+        var settings = ProbeChoice.Plan([new ChangedPath("Directory.Build.props", "M"), new ChangedPath(".editorconfig", "A"), new ChangedPath("README.md", "M")], baseline, Sources);
+        Assert.Equal((WorkKind.SettingsOnly, "src/Booking.cs"), (settings.Work, settings.Files[0]));
+        Assert.DoesNotContain(settings.Files, ProbeChoice.IsSettings);
+        Assert.Contains("A settings file is never broken", settings.Outcome);
+
+        var docs = ProbeChoice.Plan([new ChangedPath("README.md", "M"), new ChangedPath("docs/guide/booking.html", "A")], baseline, Sources);
+        Assert.Equal(WorkKind.DocumentationOnly, docs.Work);
+        Assert.Equal(["src/Booking.cs"], docs.Files);   // one file, to see the checks read the copy
+        Assert.Contains("which no test loads", docs.Outcome);
+
+        var data = ProbeChoice.Plan([new ChangedPath("data/rooms.csv", "M")], baseline, Sources);
+        Assert.Equal(WorkKind.DataOnly, data.Work);
+        Assert.Equal(["data/rooms.csv", "src/Booking.cs"], data.Files.Take(2));
+
+        var nothing = ProbeChoice.Plan([], baseline, Sources);
+        Assert.Equal((WorkKind.Nothing, "src/Booking.cs"), (nothing.Work, nothing.Files.Single()));
+        // With nothing known and no source file at all, there is nothing to try, and the plan says what kind of work it was all the same.
+        Assert.Empty(ProbeChoice.Plan([new ChangedPath("README.md", "M")], [], []).Files);
+    }
+
+    // ---------------------------------------------------------------- a number that could be other tests
+
+    [Fact]
+    public void As_many_tests_as_before_by_number_only_stands_while_the_work_left_its_tests_alone_and_not_once_it_removed_one()
+    {
+        // The swap: one test file deleted, another added, the same number of tests.
+        var swap = PatchFlags.Classify([new DiffFile("tests/B.t", "D", ["ok"], []), new DiffFile("tests/Z.t", "A", [], ["ok"]), new DiffFile("lib.py", "M", ["x = 1"], ["x = 2"])]);
+        var why = OriginRules.CountOnly("suite", swap);
+        Assert.NotNull(why);
+        Assert.Contains("deleted a test file (tests/B.t)", why);
+        Assert.Contains("the same number can be other tests", why);
+
+        // A test added and none touched: the number stands.
+        Assert.Null(OriginRules.CountOnly("suite", PatchFlags.Classify([new DiffFile("tests/C.t", "A", [], ["ok"]), new DiffFile("lib.py", "M", ["x = 1"], ["x = 4"])])));
+        Assert.Null(OriginRules.CountOnly("suite", []));
+    }
+}
