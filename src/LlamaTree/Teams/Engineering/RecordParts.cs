@@ -69,7 +69,7 @@ internal static class RecordParts
     public static JsonObject Policy(EngineeringRun run) => new()
     {
         ["rules"] = CheckPolicy.Version,
-        ["verifiedMeans"] = "Verified is said only when every required check passed on the result's exact tree (each step that runs tests seen to run them, none gone that ran on the starting commit, and seen to test the copy it was given), every review asked for found nothing in that very commit, any examples given for the run show what was asked, and nothing was accepted as it is.",
+        ["verifiedMeans"] = "A result is short of verified unless every required check passed on its exact tree (each step that runs tests seen to run them, none gone that ran on the starting commit, and seen to test the copy it was given), every review asked for found nothing in that very commit, any examples given for the run show what was asked, and nothing was accepted as it is.",
         ["reviewAsked"] = run.Roles.Any(r => r.Reviews), ["independentReview"] = run.Limits.IndependentReview,
         ["examples"] = run.Acceptance.LastOrDefault() is { } kept ? new JsonObject { ["version"] = kept.Version, ["kind"] = kept.Kind, ["identity"] = kept.Identity } : null,
         ["mode"] = RunMode.Of(run.Limits.Mode), ["mendingsAllowed"] = run.Limits.FixRounds, ["planChangesAllowed"] = run.Limits.Replans, ["givenOutAgainAllowed"] = run.Limits.Retries,

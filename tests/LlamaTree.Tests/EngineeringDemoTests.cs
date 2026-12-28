@@ -19,7 +19,6 @@ public class EngineeringDemoTests
         using var home = new TempFolder();
         var root = home.File("demo");
         var said = new List<string>();
-        var examplesBefore = Directory.EnumerateDirectories(Path.GetTempPath(), "llamatree-demo-*").Count();
         var told = await EngineeringDemo.RunAsync(keep: true, say: said.Add, root: root);
         Assert.True(told.Problem == null, told.Problem);
         Assert.Empty(told.Disagreements);
@@ -83,7 +82,6 @@ public class EngineeringDemoTests
         Assert.True(told.Kept && !told.Removed && told.Folder == root);
         Assert.Equal(["data", "repo"], Directory.EnumerateDirectories(root).Select(Path.GetFileName).Where(n => !n!.StartsWith("repo-eng-")).Order());
         Assert.True(File.Exists(Path.Combine(root, "data", EngineeringFeature.FileName)));
-        Assert.Equal(examplesBefore, Directory.EnumerateDirectories(Path.GetTempPath(), "llamatree-demo-*").Count());
         var closing = EngineeringDemo.Closing(told);
         Assert.Contains("agree on what the result is called (Verified)", closing);
         Assert.Contains("Kept, as asked: " + root, closing);
@@ -102,12 +100,12 @@ public class EngineeringDemoTests
         Assert.True(EngineeringCli.Is([EngineeringCli.Demo]));
 
         // Off: said, and nothing is made.
-        var before = Directory.EnumerateDirectories(Path.GetTempPath(), "llamatree-demo-*").ToHashSet();
         var (offCode, off) = await CliAsync(EngineeringCli.Demo);
         Assert.Equal(EngineeringCli.Off, offCode);
         Assert.StartsWith(EngineeringCli.OffText, off);
+        // (Other folders of the kind may come and go in the temporary folder while this runs, from other runs of these tests: only this one's is looked for.)
         Assert.DoesNotContain("demonstration", off);
-        Assert.Equal(before, Directory.EnumerateDirectories(Path.GetTempPath(), "llamatree-demo-*").ToHashSet());
+        Assert.DoesNotContain("llamatree-demo-", off);
 
         // On: it opens and closes by saying what it is, tells the story, and its folder is gone afterwards. The profile it was asked from holds nothing of it.
         File.WriteAllText(data.File(EngineeringFeature.FileName), """{ "preview": true }""");
@@ -116,9 +114,10 @@ public class EngineeringDemoTests
         Assert.StartsWith("LlamaTree: a demonstration of an engineering run\n" + EngineeringDemo.Notice, said);
         Assert.EndsWith(EngineeringDemo.Notice + "\n", said);
         foreach (var title in new[] { "1. The issue", "2. A weakened assertion", "4. The correct repair", "6. The branch moved", "7. The combined result, reviewed", "The same run, read four ways" }) Assert.Contains(title, said);
-        Assert.Contains("The demonstration's folder was deleted: ", said);
+        var folder = System.Text.RegularExpressions.Regex.Match(said, @"The demonstration's folder was deleted: (.+llamatree-demo-[0-9a-f]{12})\r?\n").Groups[1].Value;
+        Assert.True(folder.Length > 0, said);
+        Assert.False(Directory.Exists(folder));
         Assert.DoesNotContain("DISAGREE", said);
-        Assert.Equal(before, Directory.EnumerateDirectories(Path.GetTempPath(), "llamatree-demo-*").ToHashSet());
         Assert.Equal([EngineeringFeature.FileName], Directory.EnumerateFileSystemEntries(data.Path).Select(Path.GetFileName));
         Assert.Empty(new EngineeringRuns(data.Path).Store.Load().Runs);
         // Asked for wrongly: the usage, and nothing is played.

@@ -201,7 +201,7 @@ internal static class EngineeringRecord
         }
         var text = new StringBuilder($"# Engineering run {S(record["run"])}\n\n{S(record["goal"])}\n\n");
         // What it is and isn't, before anything it says; and for a copy made to share, what was taken out of it.
-        if (S(record["demo"]) is { } demo) text.Append($"> **A demonstration.** {demo}\n\n");
+        if (S(record["demo"]) is { Length: > 0 } demo) text.Append($"> **A demonstration.** {demo}\n\n");
         if (record["observations"] != null) text.Append($"> {S(record["observations"])}\n\n");
         if (record["shared"]?.GetValue<bool>() == true) text.Append($"> {S(record["redacted"]?["text"])}\n\n");
         // What it came to is the decision, in its own words: the run's state says only when it was over.
