@@ -466,6 +466,32 @@ public class EngineeringBehaviourTests
         Assert.Contains("no longer there", f.Sets.Changed(Fixture.Run, set));
     }
 
+    /// <summary>
+    /// The copy of the commit's files can't be made at all (here: where copies are made is a file, not a folder).
+    /// Git gave the commit's tree, and nothing was applied to it: what comes of the go has no tree, as when Git
+    /// couldn't give one, so it is one to be tried again and never one that says something of that tree.
+    /// </summary>
+    [Fact]
+    public async Task A_go_whose_copy_of_the_commits_files_couldnt_be_made_says_nothing_of_the_commits_tree()
+    {
+        using var f = new Fixture();
+        f.Repo.Commit(("booking.proj", Booking("&lt;")));
+        var set = f.Keep(AcceptanceKind.Feature, f.Head());
+        var run = new EngineeringRun { RunId = Fixture.Run, RepoIdentity = f.Repo.Root, BaseCommit = f.Head() };
+        using var temp = new TempFolder();
+
+        // The control: with a folder to make the copy in, the examples are applied to the commit's tree, and the copy is gone again.
+        var applied = await new BehaviourRunner(f.Store, temp.Path).ApplyAsync(run, set, f.Head(), BehaviourRole.Candidate);
+        Assert.True((applied.Outcome, applied.Tree) == (BehaviourOutcome.Passed, f.Tree()), applied.Message);
+        Assert.Empty(Directory.GetFileSystemEntries(temp.Path));
+
+        File.WriteAllText(temp.File("taken"), "");
+        var not = await new BehaviourRunner(f.Store, temp.File("taken")).ApplyAsync(run, set, f.Head(), BehaviourRole.Candidate);
+        Assert.True((not.Outcome, not.Tree, not.LogRef) == (BehaviourOutcome.Broken, "", null), $"{not.Outcome} on \"{not.Tree}\": {not.Message}");
+        Assert.StartsWith("The examples couldn't be applied: ", not.Message);
+        Assert.True(EngineeringBehaviour.Unread(not));
+    }
+
     [Fact]
     public void The_examples_are_never_kept_inside_a_folder_the_work_is_done_in()
     {

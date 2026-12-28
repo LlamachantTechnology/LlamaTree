@@ -362,6 +362,57 @@ public class EngineeringExamplesRunTests
     }
 
     /// <summary>
+    /// Git gives the result's tree and then can't write its files out: a folder's listing can't be read
+    /// ("read-tree"), or a file's contents can't ("checkout-index"). The commit's files never got to the copy, so
+    /// that is the same as its tree not being given: what is kept of the go has no tree, the examples are applied
+    /// again a set number of times and no more, and then every place says they couldn't be applied and why, with
+    /// nothing offered. (It was kept with the tree, as if the evaluator had run on it and got nowhere: not tried
+    /// again, and the result offered to take with the examples never applied to it.)
+    /// </summary>
+    [Theory]
+    [InlineData("tests", "read-tree")]
+    [InlineData("booking.proj", "checkout-index")]
+    public async Task Examples_whose_copy_of_the_commits_files_couldnt_be_written_out_are_applied_again_a_set_number_of_times_and_then_said_not_to_have_been(string lost, string fails)
+    {
+        await using var b = await Bench.StartAsync(Start(AcceptanceKind.BugFix), Project("&lt;=", Asserts));
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        Write(b.Attempt("fix"), "booking.proj", Booking("&lt;"));
+        Write(b.Attempt("fix"), "tests/suite.proj", Suite(Asserts) + "<!-- 9-10 and 10-11 -->\n");   // so that the result's tests folder is its own, and not the starting commit's too
+        var candidate = await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        await b.UntilAsync(() => b.Run.Behaviour.Any(e => e.Commit == candidate && e.Outcome == BehaviourOutcome.Passed) && b.Dispatch.Idle, "the examples to hold on the result");
+        Offers(await b.AgreeAsync("the examples applied, " + fails, RunStatus.Verified), "git merge --ff-only " + candidate);
+
+        // The repository loses one thing only the result has: Git still gives the result's tree, and can't write its files out.
+        var id = b.Repo.Git("rev-parse", "--verify", candidate + ":" + lost).Trim();
+        var kept = Path.Combine(b.Repo.Root, ".git", "objects", id[..2], id[2..]);
+        Assert.True(File.Exists(kept), $"{lost} of the result isn't kept as a file of its own in {b.Repo.Root}");
+        File.SetAttributes(kept, FileAttributes.Normal);
+        File.Delete(kept);
+        Assert.Equal(40, b.Repo.Git("rev-parse", "--verify", candidate + "^{tree}").Trim().Length);   // the control: the tree is still given
+
+        // The person gives the examples again, as a new version: applied to the starting commit, and to the result as far as that goes.
+        var newer = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => new AcceptanceStart(current!.Kind, current.Command, current.Examples, Evaluator: [("acceptance.proj", Evaluator)], Why: "Asked again as it was."));
+        List<BehaviourEvidence> Gone() => [.. b.Run.Behaviour.Where(e => e.Version == newer.Version && e.Commit == candidate)];
+        await b.UntilAsync(() => Gone().Count > 0 && b.Dispatch.Idle, "the new version to be applied to the result");
+        Assert.All(Gone(), e => Assert.True((e.Outcome, e.Tree, e.LogRef) == (BehaviourOutcome.Broken, "", null), $"kept as if the examples had been applied to a tree: {e.Outcome} on \"{e.Tree}\" ({e.Message})"));
+        await b.UntilAsync(() => Gone().Count == EngineeringBehaviour.Tries && b.Dispatch.Idle, "the examples to be given up");
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal(EngineeringBehaviour.Tries, Gone().Count);   // and no more, however often the run is looked at
+        Assert.All(Gone(), e => Assert.True(EngineeringBehaviour.Unread(e) && e.Tree.Length == 0, e.Message));
+        Assert.Equal((BehaviourRole.Base, BehaviourOutcome.FailedExpectation), b.Run.Behaviour.Last(e => e.Version == newer.Version && e.Commit == b.Run.BaseCommit) is { } onBase ? (onBase.Role, onBase.Outcome) : default);   // the control: the copies are made, where the files can be
+        var given = await b.AgreeAsync("the examples given up, " + fails, RunStatus.Verified, withheld: "LlamaTree tried 3 times");
+        Assert.Equal(OriginState.NotShown, given.Decision.Behaviour);
+        Assert.All(given.All, t => Assert.Contains("LlamaTree tried 3 times and doesn", t));
+        Assert.All(given.All, t => Assert.Contains("be written out to apply the examples to", t));   // why
+        Assert.All(given.All, t => Assert.DoesNotContain("look at the run again in a moment", t));
+        Assert.All(given.All, t => Assert.DoesNotContain("git merge --ff-only", t));
+    }
+
+    /// <summary>
     /// What applying the examples came to couldn't be kept (the disk was full at that moment). Nothing of it is in
     /// the run, so it isn't done: the next time the run is looked at the examples are applied again.
     /// </summary>

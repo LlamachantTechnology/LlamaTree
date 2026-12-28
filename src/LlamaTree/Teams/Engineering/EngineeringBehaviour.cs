@@ -83,8 +83,9 @@ internal static class EngineeringBehaviour
 
     /// <summary>
     /// Whether <paramref name="e"/> is of a go that never got as far as the commit's files: Git couldn't give the
-    /// commit's tree, so the result has none. It says nothing of any tree, and isn't the examples applied: they are
-    /// applied to that commit again (<see cref="Needed"/>), <see cref="Tries"/> times in all.
+    /// commit's tree, or gave it and the files couldn't be written out to a copy, so the result has none. It says
+    /// nothing of any tree, and isn't the examples applied: they are applied to that commit again
+    /// (<see cref="Needed"/>), <see cref="Tries"/> times in all.
     /// </summary>
     public static bool Unread(BehaviourEvidence e) => e.Outcome == BehaviourOutcome.Broken && string.IsNullOrEmpty(e.Tree);
 
@@ -380,18 +381,23 @@ internal sealed class BehaviourRunner(EngineeringStore store, string? temp = nul
         var folder = Path.Combine(temp ?? Path.GetTempPath(), "llamatree-examples-" + Guid.NewGuid().ToString("N")[..12]);
         var index = folder + ".index";
         var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
+        // Until the commit's files are in the copy nothing was applied to its tree, and what is kept of the go has
+        // none: it is then tried again like a commit Git couldn't read (EngineeringBehaviour.Unread), and is never
+        // read as what the evaluator made of that tree.
+        var copied = false;
         try
         {
             Directory.CreateDirectory(folder);
             // The commit's files, written out through an index of this go's own, as a go at the checks writes its copy.
             var read = await GitService.RunAsync(repo, ["read-tree", tree], environment: env, ct: ct);
             var written = read.Ok ? await GitService.RunAsync(repo, ["checkout-index", "-a", "-u"], environment: env, timeout: TimeSpan.FromMinutes(10), ct: ct) : read;
-            if (!written.Ok) return Not("The commit's files couldn't be written out to apply the examples to: " + written.Error.Trim(), tree);
+            if (!written.Ok) return Not("The commit's files couldn't be written out to apply the examples to: " + written.Error.Trim().TrimEnd('.') + ".");
+            copied = true;
             return await new EvaluatorRunner(store, Sets).RunAsync(run.RunId, set, folder, commit, tree, role, ct);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return Not("The examples couldn't be applied: " + ex.Message, tree);
+            return Not("The examples couldn't be applied: " + ex.Message, copied ? tree : "");
         }
         finally
         {
