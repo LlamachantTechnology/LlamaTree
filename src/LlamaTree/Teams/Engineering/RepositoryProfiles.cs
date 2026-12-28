@@ -255,7 +255,7 @@ internal static class RepositoryProfiles
         else if (offer.Withheld != null)
             blocks.Add(Block(offer.Withheld, true, CheckAgainstBranch, "Check it against my branch as it is now"));
         // What would land is the result combined with a branch that moved: checked, and read by nobody as a whole until this is asked for.
-        if (EngineeringBoard.ReviewCombined(run) is { } review && last is { Reviewed: not true } && offer.Withheld == null)
+        if (EngineeringBoard.ReviewCombined(run, sight) is { } review && last is { Reviewed: not true } && offer.Withheld == null)
             blocks.Add(Block(review["can"]!.GetValue<bool>()
                     ? "What would land is the result combined with your branch as it has become. It was checked; nobody has read the two together, so it is checked and not verified. You can take it as it is, called what it is."
                     : "What would land is the result combined with your branch as it has become, and it can't be given to a reviewer now: " + review["whyNot"]?.GetValue<string>(),

@@ -541,7 +541,7 @@ public class EngineeringReliabilityTests
             foreach (var (where, one0) in new[] { ("the page", page["take"]?["landing"]), ("the lead's tool", view["landing"]) })
                 if (one0 != null && run.Landings.FirstOrDefault(l => l.Id == S(one0["id"])) is { } its) Same("the review of the latest combined result", CombinedKept(its), (where, Combined(one0)));
             Same("whether a review of the combined result can be asked for", page["take"]?["reviewCombined"]?.ToJsonString(), ("the lead's tool", view["reviewCombined"]?.ToJsonString()));
-            Same("whether a review of the combined result can be asked for", over && page["take"] != null ? EngineeringBoard.ReviewCombined(run)?.ToJsonString() : null, ("the page", page["take"]?["reviewCombined"]?.ToJsonString()));
+            Same("whether a review of the combined result can be asked for", over && page["take"] != null ? EngineeringBoard.ReviewCombined(run, Runs.Sight(run.RunId))?.ToJsonString() : null, ("the page", page["take"]?["reviewCombined"]?.ToJsonString()));
             // A demonstration says it is one everywhere, in the same words; a run that isn't says it nowhere.
             Same("that it is a demonstration", run.Demo, ("the page", S(page["demo"])), ("the lead's tool", S(view["demo"])), ("the record", S(record["demo"])));
             if (run.Demo != null && !(text.Contains(run.Demo) && details.Contains(run.Demo))) wrong.Add("that it is a demonstration: not said in the record's text or the Run panel");

@@ -512,33 +512,36 @@ public class EngineeringCombinedReviewTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Of_two_looks_at_the_branch_at_once_the_one_begun_later_is_what_stands_whichever_of_them_ends_last(bool earlierEndsLast)
+    public async Task Of_two_looks_at_the_branch_the_one_that_read_it_later_is_what_stands_whether_it_was_asked_for_while_the_earlier_was_under_way_or_after_it(bool whileUnderWay)
     {
+        // Two looks used to read the branch at once, and this held each after its read and let them end in either
+        // order. Since review 4 a look reads the branch and says what it found in one turn, so a second can't read
+        // while the first is at it: what is told apart now is whether the second was asked for while the first was
+        // under way, or after it.
         var (b, landed, _, _, _) = await UnderReviewAsync();
         await using var __ = b;
         await b.AgreeAsync("checked against the branch as it is", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
         Assert.Equal(landed.Id, b.Runs.Sight(b.RunId).Current);
 
-        // Each look reads the branch and is then held with what it read: the first with the branch where it was checked, the second with it moved.
-        var (first, second) = (b.Barrier(), b.Barrier());
+        // The first look reads the branch where it was checked and is then held with what it read; the branch moves; the second reads it moved.
+        var first = b.Barrier();
         var looks = 0;
         b.Runs.Where = async (folder, ct) =>
         {
             var n = Interlocked.Increment(ref looks);
             var where = await EngineeringLandings.WhereAsync(folder, ct);
             if (n == 1) await first.HoldAsync();
-            else if (n == 2) await second.HoldAsync();
             return where;
         };
         var earlier = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
         await first.ReachedAsync();
         b.Repo.Commit(("moved-again.txt", "1\n"));
-        var later = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
-        await second.ReachedAsync();
-        if (earlierEndsLast)
+        Task later;
+        if (whileUnderWay)
         {
-            second.Open();
-            await later;
+            later = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+            await Task.WhenAny(later, Task.Delay(TimeSpan.FromSeconds(1)));
+            Assert.Equal((1, false), (looks, later.IsCompleted));   // it waits its turn, and has read nothing
             first.Open();
             await earlier;
         }
@@ -546,9 +549,9 @@ public class EngineeringCombinedReviewTests
         {
             first.Open();
             await earlier;
-            second.Open();
-            await later;
+            later = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
         }
+        await later;
 
         // Nobody has looked since (a third look would put it right, and hide what the two left): the branch has moved, and that is what stands.
         Assert.Equal(2, looks);
@@ -560,6 +563,135 @@ public class EngineeringCombinedReviewTests
         Assert.Contains("Your branch has moved", offer.Withheld);
         Assert.Null(b.Runs.PageOf(b.Run)["take"]?["command"]);
         Assert.Equal((b.Head(), CombinedReviewState.Invalidated), (b.Run.Landings[^1].MovedTo, b.Run.Landings[^1].Combined));
+    }
+
+    // ---------------------------------------------------------------- a look that began first and reads the branch last (review 4)
+
+    [Theory]
+    [InlineData("moved")]
+    [InlineData("unreadable")]
+    public async Task What_stands_of_the_branch_is_what_the_look_that_read_it_last_found_though_that_look_began_first(string what)
+    {
+        var (b, landed, _, _, _) = await UnderReviewAsync();
+        await using var __ = b;
+        await b.AgreeAsync("checked against the branch as it is", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
+        Assert.Equal(landed.Id, b.Runs.Sight(b.RunId).Current);
+
+        // The first look is held after it has begun and before it has read anything; whatever is read, by whichever look, is noted in the order it was read.
+        var first = b.Barrier();
+        var looks = 0;
+        var read = new System.Collections.Concurrent.ConcurrentQueue<string?>();
+        b.Runs.Where = async (folder, ct) =>
+        {
+            if (Interlocked.Increment(ref looks) == 1)
+            {
+                await first.HoldAsync();
+                if (what == "unreadable")
+                {
+                    read.Enqueue(null);
+                    throw new IOException("git couldn't be started");
+                }
+            }
+            var where = await EngineeringLandings.WhereAsync(folder, ct);
+            read.Enqueue(where.Tip);
+            return where;
+        };
+        // The first look is the one a record is written after: what that record offers is what its own look found.
+        var earlier = b.Runs.RecordAsync(b.RunId, b.Repo.Root, DateTime.UtcNow);
+        await first.ReachedAsync();
+        // A second look begins meanwhile. It waits for the first, or (were two to read at once) reads the branch where it was checked: it is given the time to.
+        var later = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        await Task.WhenAny(later, Task.Delay(TimeSpan.FromSeconds(1.5)));
+        if (what == "moved") b.Repo.Commit(("moved-again.txt", "1\n"));
+        first.Open();
+        var record = await earlier;
+        await later;
+
+        Assert.Equal(2, looks);
+        var sight = b.Runs.Sight(b.RunId);
+        if (what == "moved")
+        {
+            // Every read after the branch moved found it moved, and the first look's own record offers nothing: never the command for the branch as it was.
+            Assert.Equal(b.Head(), read.Last());
+            Assert.Null(record["result"]!["take"]);
+            Assert.Contains("Your branch has moved", record["result"]!["takeWithheld"]!.GetValue<string>());
+            Assert.Null(sight.Current);
+            Assert.Contains("Your branch has moved", sight.Unseen);
+            Assert.Null(b.Runs.PageOf(b.Run)["take"]?["command"]);
+            Assert.Equal((b.Head(), CombinedReviewState.Invalidated), (b.Run.Landings[^1].MovedTo, b.Run.Landings[^1].Combined));
+        }
+        else
+        {
+            // What stands is what was read last, whichever look read it: a read that failed last leaves nothing offered, one that found the branch where it was offers it.
+            Assert.Equal(read.Last() == null ? (null, true) : (landed.Id, false), (sight.Current, sight.Unseen?.Contains("couldn't read your branch") == true));
+            // And a read that fails after that takes back what was offered, with why.
+            b.Runs.Where = (_, _) => throw new IOException("git couldn't be started");
+            await b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+            sight = b.Runs.Sight(b.RunId);
+            Assert.Null(sight.Current);
+            Assert.Contains("couldn't read your branch just now (git couldn't be started)", sight.Unseen);
+            Assert.Null(EngineeringBoard.Offer(b.Run, sight)!.Commit);
+        }
+    }
+
+    [Fact]
+    public async Task While_one_look_at_the_branch_is_reading_it_another_waits_and_reads_it_as_it_is_after_that()
+    {
+        var (b, landed, _, _, _) = await UnderReviewAsync();
+        await using var __ = b;
+        Assert.Equal(landed.Id, b.Runs.Sight(b.RunId).Current);
+        var first = b.Barrier();
+        var looks = 0;
+        b.Runs.Where = async (folder, ct) =>
+        {
+            if (Interlocked.Increment(ref looks) == 1) await first.HoldAsync();
+            return await EngineeringLandings.WhereAsync(folder, ct);
+        };
+        var earlier = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        await first.ReachedAsync();
+        var later = b.Runs.RevalidateAsync(b.RunId, b.Repo.Root);
+        await Task.WhenAny(later, Task.Delay(TimeSpan.FromSeconds(1)));
+        // Beginning a look and reading the branch are one step for a run: the second hasn't read anything while the first is at it.
+        Assert.Equal((1, false), (looks, later.IsCompleted));
+        first.Open();
+        await earlier;
+        await later;
+        Assert.Equal((2, landed.Id), (looks, b.Runs.Sight(b.RunId).Current));
+    }
+
+    // ---------------------------------------------------------------- the branch moves before any review of what was combined was asked for (review 4)
+
+    [Theory]
+    [InlineData("moved", false)]
+    [InlineData("moved", true)]
+    [InlineData("unreadable", false)]
+    [InlineData("unreadable", true)]
+    public async Task A_review_of_what_was_combined_is_refused_once_that_is_no_longer_what_is_offered_though_none_was_ever_asked_for_and_the_movement_is_kept(string what, bool byTheLead)
+    {
+        var (b, _) = await OverAsync();
+        await using var __ = b;
+        b.Repo.Commit(("moved.txt", "1\n"));
+        var landed = await LandedAsync(b);
+        await b.AgreeAsync("checked against a branch that moved", RunStatus.Verified, landing: EngineeringBoard.Take(landed.Commit!));
+        // The control: it can be asked for as things are.
+        Assert.Null(EngineeringCombined.WhyNot(b.Run, sight: b.Runs.Sight(b.RunId)));
+
+        if (what == "moved") b.Repo.Commit(("moved-again.txt", "1\n"));
+        else b.Runs.Where = (_, _) => throw new IOException("git couldn't be started");
+        var why = byTheLead ? (await b.CallAsync("lead", "engineering_review_landing", new { })) is (true, var said) ? said : null
+            : (await Assert.ThrowsAsync<ArgumentException>(() => b.Runs.ReviewLandingAsync(b.RunId, b.Repo.Root))).Message;
+
+        Assert.NotNull(why);
+        Assert.Contains(what == "moved" ? "moved" : "couldn't read your branch", why);
+        Assert.DoesNotContain(b.Run.Tasks, t => t.Kind == TaskKind.CombinedReview);
+        // What was seen of the branch is kept with the run, with no review to keep it for: its record says where the branch is, not where it was checked.
+        if (what == "moved")
+        {
+            Assert.Equal(b.Head(), b.Run.Landings[^1].MovedTo);
+            Assert.Equal(b.Head(), b.Runs.RecordOf(b.Run, DateTime.UtcNow)["target"]!["branchWasAt"]!.GetValue<string>());
+        }
+        else Assert.Equal("git couldn't be started", b.Run.Landings[^1].Unread);
+        Assert.Null(EngineeringBoard.Offer(b.Run, b.Runs.Sight(b.RunId))!.Commit);
     }
 
     [Fact]

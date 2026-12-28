@@ -377,8 +377,9 @@ internal static partial class EngineeringBoard
     /// lead's tool are told: the go it would be for, and why not when it can't be. Null when the latest go combined
     /// nothing (the branch hadn't moved, or there is no go): there is then no such review to speak of.
     /// </summary>
-    public static JsonObject? ReviewCombined(EngineeringRun run) => run.Landings.LastOrDefault() is { } latest && EngineeringCombined.Combination(latest)
-        ? new JsonObject { ["landing"] = latest.Id, ["can"] = EngineeringCombined.WhyNot(run) == null, ["whyNot"] = EngineeringCombined.WhyNot(run)?.Why } : null;
+    /// <param name="sight">What is known where the run is shown and isn't in the run: with it, a combination that isn't the one offered to take now can't be given to a reviewer.</param>
+    public static JsonObject? ReviewCombined(EngineeringRun run, RunSight? sight = null) => run.Landings.LastOrDefault() is { } latest && EngineeringCombined.Combination(latest)
+        ? new JsonObject { ["landing"] = latest.Id, ["can"] = EngineeringCombined.WhyNot(run, sight: sight) == null, ["whyNot"] = EngineeringCombined.WhyNot(run, sight: sight)?.Why } : null;
 
     /// <summary>The latest go of <paramref name="offer"/> as it is carried (see <see cref="Landing"/>); null when there is none.</summary>
     public static JsonObject? Latest(LandingOffer offer) => offer.Latest is { } l ? Landing(l, offer.Current, l.Takeable && !offer.Current) : null;
@@ -502,7 +503,7 @@ internal static partial class EngineeringBoard
                 ["tree"] = result.Tree, ["takes"] = offer.Commit, ["takesTree"] = offer.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
                 ["landing"] = Latest(offer), ["earlier"] = EarlierGoes(offer),
                 // "Review combined result": whether it can be asked for now, and why not when it can't. Null when what would land isn't a combination.
-                ["reviewCombined"] = ReviewCombined(run),
+                ["reviewCombined"] = ReviewCombined(run, sight),
             } : null,
             ["canFix"] = run.Phase != RunPhase.Cancelled && EngineeringScheduler.Unsettled(run) != null,
             ["fixRound"] = run.FixRound, ["fixRounds"] = run.Limits.FixRounds, ["diagnosticGoes"] = run.Limits.DiagnosticGoes,

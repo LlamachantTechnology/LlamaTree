@@ -205,10 +205,11 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     internal Func<string, CancellationToken, Task<(string? Tip, string? Branch)>> Where { get; set; } = EngineeringLandings.WhereAsync;
 
     /// <summary>
-    /// The looks at one run's branch, in the order they began. Two can be under way at once (the window asks, the
-    /// lead's tool asks, a review comes in), and the one that began first may be the one that ends last, with the
-    /// branch as it was before the other read it. What stands is what the look that began latest found: a look that
-    /// ends after one begun later has said what it found says nothing.
+    /// The looks at one run's branch. Two can be asked for at once (the window asks, the lead's tool asks, a review
+    /// comes in), and they are made one at a time: a look begins, reads the branch and says what it found before the
+    /// next begins, so the order they are numbered in is the order they read the branch in, and what stands is what
+    /// the look that read it last found. Were a look numbered before it waited its turn, one asked for first could
+    /// read the branch last and have what it read thrown away for what an earlier read had found.
     /// </summary>
     private sealed class Looks
     {
@@ -216,7 +217,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         public long Begun;
         /// <summary>The number of the look whose finding stands now.</summary>
         public long Stands;
-        /// <summary>One look at a time says what it found: what it tells the run and what is offered here are of the same look.</summary>
+        /// <summary>One look at a time, from before it reads the branch until it has said what it found: what it read, what it tells the run and what is offered here are of the same look.</summary>
         public readonly SemaphoreSlim Turn = new(1, 1);
     }
 
@@ -227,20 +228,23 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         (string? Tip, string? Branch) where;
         string? trouble = null;
         var order = looks.GetOrAdd(runId, _ => new Looks());
-        long number;
-        lock (order) number = ++order.Begun;
-        // A review of what this go combined that is in now, before the branch is read: the only one this look can make count.
-        var review = Of(runId)?.Run.Landings.FirstOrDefault(l => l.Id == latest.Id)?.CombinedReviews.LastOrDefault(r => r.Finished)?.AttemptId;
-        try
-        {
-            // A folder that isn't there any more has no branch to read: said, not left to Git to say or not.
-            if (!Directory.Exists(folder)) throw new DirectoryNotFoundException($"The folder {folder} isn't there.");
-            where = await Where(folder, default);
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException) { (where, trouble) = ((null, null), ex.Message); }
+        // One look at a time, from before it reads the branch to after it has said what it found: the look that reads
+        // the branch last is then the one that says so last, whichever was asked for first. The read is short, and is
+        // off the run's own turn.
         await order.Turn.WaitAsync();
         try
         {
+            long number;
+            lock (order) number = ++order.Begun;
+            // A review of what this go combined that is in now, before the branch is read: the only one this look can make count.
+            var review = Of(runId)?.Run.Landings.FirstOrDefault(l => l.Id == latest.Id)?.CombinedReviews.LastOrDefault(r => r.Finished)?.AttemptId;
+            try
+            {
+                // A folder that isn't there any more has no branch to read: said, not left to Git to say or not.
+                if (!Directory.Exists(folder)) throw new DirectoryNotFoundException($"The folder {folder} isn't there.");
+                where = await Where(folder, default);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { (where, trouble) = ((null, null), ex.Message); }
             await SawAsync(runId, latest, own, order, number, where, trouble, review);
         }
         finally
@@ -265,10 +269,11 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         // Asked for anew meanwhile: that go decides, and its own look at its end is not put behind this one.
         if (!own && Landing(runId)) return;
         lock (order) if (!Latest()) return;
-        // With a review of what was combined asked for, what was seen is kept with the run, whatever it was: moved
-        // (to another commit, or to another branch at the same one) the review is of something that won't land; not
-        // readable, it isn't counted while that lasts; where it was, a review that was in before this look counts from here on.
-        var reviewed = Of(runId) is { } c && c.Run.Tasks.Any(t => t.Kind == TaskKind.CombinedReview && t.LandingId == latest.Id) ? c : null;
+        // What was seen is kept with the run, whatever it was and whether or not a review of what was combined was
+        // ever asked for: moved (to another commit, or to another branch at the same one), a review is of something
+        // that won't land, and none is given out for it; not readable, a review isn't counted while that lasts; where
+        // it was, a review that was in before this look counts from here on.
+        var reviewed = Of(runId);
         if (trouble == null && where.Tip == latest.Tip && where.Branch == latest.Branch)
         {
             // The run is told first: until it is offered here nothing more is said than before. A go asked for
@@ -645,7 +650,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         var coordinator = Of(runId) ?? throw new ArgumentException("That run isn't here any more.");
         if (HeldOf(runId) != null) throw new ArgumentException("This run is held until it can be saved, so nothing is asked of it.");
         await RevalidateAsync(runId, folder);
-        if (EngineeringCombined.WhyNot(coordinator.Run) is var (_, why)) throw new ArgumentException(why);
+        if (EngineeringCombined.WhyNot(coordinator.Run, sight: Sight(runId)) is var (_, why)) throw new ArgumentException(why);
         var asked = await coordinator.SendAsync(new RequestLandingReview(coordinator.Run.Landings[^1].Id));
         return asked.Ok ? asked.TaskId! : throw new ArgumentException(asked.Message ?? "The review couldn't be asked for.");
     }

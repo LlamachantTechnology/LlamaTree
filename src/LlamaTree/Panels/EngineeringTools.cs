@@ -244,7 +244,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 // The branch is looked at first, so one isn't asked for of something that no longer would land.
                 if (!lead) throw No("not_lead", "Only the run's lead asks for a review of what would land, and only when the person wants one.");
                 await runs.RevalidateAsync(run.RunId);
-                if (EngineeringCombined.WhyNot(coordinator.Run, Text("landingId")?.Trim() is { Length: > 0 } named0 ? named0 : null) is var (code, why)) throw No(code, why);
+                if (EngineeringCombined.WhyNot(coordinator.Run, Text("landingId")?.Trim() is { Length: > 0 } named0 ? named0 : null, sight: runs.Sight(run.RunId)) is var (code, why)) throw No(code, why);
                 var landing = coordinator.Run.Landings[^1];
                 var asked = await Taken(new RequestLandingReview(landing.Id));
                 (asked["landingId"], asked["commit"]) = (landing.Id, landing.Commit);
@@ -477,7 +477,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
                 if (offer.Withheld != null) view["landingWithheld"] = offer.Withheld;
                 if (offer.Earlier.Count > 0) view["earlierLandings"] = EngineeringBoard.EarlierGoes(offer);
                 // Whether a review of what would land can be asked for (engineering_review_landing), and why not when it can't.
-                if (EngineeringBoard.ReviewCombined(run) is { } reviewCombined) view["reviewCombined"] = reviewCombined;
+                if (EngineeringBoard.ReviewCombined(run, sight) is { } reviewCombined) view["reviewCombined"] = reviewCombined;
             }
             // What stands between the result and its being verified and offered, each with why and what the person can do about it: tell them in these words.
             view["blocks"] = RepositoryProfiles.Blocks(run, sight);

@@ -27,8 +27,9 @@ internal static class EngineeringCombined
     /// Whether a review of the latest go at landing can be asked for now: null when it can, else why not in words.
     /// Said in the same words to the person and to the lead, and what the window's button and the lead's tool go by.
     /// </summary>
+    /// <param name="sight">What is known of the run where it is shown and isn't in the run (the branch as it was last read). With it, only the combination that is offered to take now can be reviewed. Null: the run as it is kept is all that is asked.</param>
     /// <param name="now">The moment it is asked at, where whoever asks has one: the run's budget is then held against it as it is now, noted as reached or not. Null: only a stop that was noted counts.</param>
-    public static (string Code, string Why)? WhyNot(EngineeringRun run, string? landingId = null, DateTime? now = null)
+    public static (string Code, string Why)? WhyNot(EngineeringRun run, string? landingId = null, DateTime? now = null, RunSight? sight = null)
     {
         if (run.Phase == RunPhase.Cancelled) return ("cancelled", "This run was stopped.");
         if (EngineeringScheduler.Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException)) return ("no_result", "This run has no result to take yet, so there is nothing combined with your branch to review.");
@@ -46,6 +47,10 @@ internal static class EngineeringCombined
         if (Open(run, latest) != null) return (EngineeringScheduler.AlreadyAsked, "A review of this combined result has been asked for already, and isn't in yet.");
         if (latest.Combined == Unconfirmed) return (EngineeringScheduler.AlreadyAsked, "A review of this combined result is in already. It isn't counted until LlamaTree has read your branch and found it where the review was given for: look at the run again.");
         if (latest.Combined == CombinedReviewState.Valid) return (EngineeringScheduler.AlreadyAsked, "This combined result has been reviewed already, by a fresh session, for your branch as it is.");
+        // Not what is offered to take as things are seen now (the branch couldn't be read, or what was checked is withheld for
+        // another reason): a review of it would be of something nobody is offered.
+        if (sight != null && (EngineeringBoard.Offer(run, sight) is not { Current: true } offer || offer.Latest != latest))
+            return (EngineeringScheduler.StaleLanding, "What that check against your branch combined isn't what is offered to take now, so it isn't given to a reviewer. " + (EngineeringBoard.Offer(run, sight)?.Withheld ?? "Check the result against your branch again, then ask."));
         return null;
     }
 
