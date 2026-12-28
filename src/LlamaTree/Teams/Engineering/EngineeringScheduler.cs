@@ -122,6 +122,13 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         _ => "app",
     };
 
+    /// <summary>The answer given the first time, marked as given again: nothing was changed for it, so there is nothing to save or to tell anyone.</summary>
+    private static EngineeringResult Replay(EngineeringResult kept)
+    {
+        kept.Replayed = true;   // on the copy of the run this was tried on, which is then dropped: the mark is never kept
+        return kept;
+    }
+
     /// <summary>What <paramref name="command"/> asks, as text: only what the caller sent, and nothing read from the run.</summary>
     private static string Body(EngineeringCommand command) => command.GetType().Name + JsonSerializer.Serialize(command, command.GetType(), EngineeringRun.Json);
 
@@ -158,11 +165,11 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (command.RequestId is { Length: > 0 } asked)
         {
             key = EngineeringRun.ReceiptKey(actor, asked);
-            if (run.Receipt(actor, asked) is { } had) return had.Body == body ? had.Result : Reused(asked);
+            if (run.Receipt(actor, asked) is { } had) return had.Body == body ? Replay(had.Result) : Reused(asked);
             // Kept before who asked was noted, under the bare id (or one that happens to read like this key). What
             // such an answer was given for names its worker, so the very same request is answered again; anything
             // else under that id is refused, since whose it was can't be told and a retry must not be done twice.
-            if (run.Receipts.GetValueOrDefault(asked) is { Actor: null } old) return SameAsBefore(old.Body, body, command) ? old.Result : Reused(asked);
+            if (run.Receipts.GetValueOrDefault(asked) is { Actor: null } old) return SameAsBefore(old.Body, body, command) ? Replay(old.Result) : Reused(asked);
             if (run.Receipts.ContainsKey(key)) return Reused(asked);
         }
 

@@ -220,6 +220,26 @@ public class EngineeringStoreTests
     }
 
     [Fact]
+    public async Task A_request_sent_again_is_answered_as_before_with_nothing_saved_and_nobody_told()
+    {
+        var (saves, told) = (0, 0);
+        await using var coordinator = new EngineeringCoordinator(NewRun(), Scheduler(), save: _ => { saves++; return Task.CompletedTask; });
+        coordinator.Committed += _ => told++;
+        var first = Ok(await coordinator.SendAsync(new SubmitPlan("p1", 0, Plan("a"))));
+        var run = coordinator.Run;
+
+        var again = Ok(await coordinator.SendAsync(new SubmitPlan("p1", 0, Plan("a"))));
+
+        Assert.Equal((1, 1), (saves, told));
+        Assert.Same(run, coordinator.Run);
+        Assert.Equal((first.Version, true, false), (again.Version, again.Replayed, first.Replayed));
+        Assert.Equal(first.TaskIds, again.TaskIds);
+        // A positive control: a request that is new is saved and told as ever.
+        Ok(await coordinator.SendAsync(new Pause()));
+        Assert.Equal((2, 2), (saves, told));
+    }
+
+    [Fact]
     public void A_run_from_a_newer_llamatree_is_left_exactly_as_it_is()
     {
         using var temp = new TempFolder();

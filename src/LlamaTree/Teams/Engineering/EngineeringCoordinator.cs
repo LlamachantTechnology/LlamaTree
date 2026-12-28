@@ -54,7 +54,7 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
                 var next = Run.Copy();
                 result = scheduler.Apply(next, command, time.GetUtcNow().UtcDateTime);
                 applied = true;
-                if (result.Ok)
+                if (result.Ok && !result.Replayed)
                 {
                     // Saved before anyone is told it happened: a result that isn't kept was never accepted.
                     if (save != null) await save(next);
@@ -72,7 +72,7 @@ internal sealed class EngineeringCoordinator(EngineeringRun run, EngineeringSche
             {
                 turn?.Release();
             }
-            if (result.Ok)
+            if (result.Ok && !result.Replayed)
                 try { Committed?.Invoke(Run); }
                 catch (Exception) { /* a listener's trouble isn't the command's */ }
             answer.SetResult(result);

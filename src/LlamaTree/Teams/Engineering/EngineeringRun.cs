@@ -531,6 +531,10 @@ internal sealed class EngineeringResult
     /// <summary>The run's version once the command was applied.</summary>
     public int Version { get; set; }
 
+    /// <summary>Whether this is the answer kept from the first time the same request was sent: the run wasn't changed for it. Never kept.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Replayed { get; set; }
+
     public static EngineeringResult Refused(string code, string message) => new() { Ok = false, Code = code, Message = message };
 }
 
