@@ -412,6 +412,7 @@ public class EngineeringToolTests : IAsyncLifetime
         await Do(new RecordChecks(Of(TaskKind.Verification).AttemptId, [new EngineeringEvidence { EvidenceId = "e1", RunId = Run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "rule", ProfileVersion = 1, CandidateCommit = "candidate", TreeId = "tree1", PlanRevision = 1, Outcome = CheckOutcome.Passed, LogRef = log }]));
         var r = Of(TaskKind.Review);
         await Do(new OperationDone(Run.Operations.Single(o => o.Kind == EngineeringOperation.Launch && o.AttemptId == r.AttemptId).OperationId, "session-review"));
+        SeenStrictly.Held(Of(TaskKind.Review));   // the run's own go, as it is now: its reviewer's session seen held to reading
         await Do(new SubmitResult("s-r", r.WorkerId, r.TaskId, r.AttemptId, r.HandoffId, "Read all of it.", "clean"));
         await Do(new Capture(r.AttemptId, null, Unchanged: true));
         Assert.Equal(RunStatus.Verified, EngineeringScheduler.Status(Run));

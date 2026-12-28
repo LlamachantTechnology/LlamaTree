@@ -323,7 +323,8 @@ public class EngineeringGuardTests
         var a = b.Attempt(b.Kind(TaskKind.Review));
         Assert.Equal("claude --disallowedTools Edit,Write,NotebookEdit", Reviewer(b).Command);
         Assert.Equal(("--disallowedTools Edit,Write,NotebookEdit", null, true, null), (a.Launch!.Asked, a.Launch.Given, a.Launch.Missing, a.Guard));
-        Assert.Contains("was to be started with `--disallowedTools Edit,Write,NotebookEdit`, and its session was started as `claude`, without it", a.Launch.MissingWhy);
+        // (The words were "…, without it" until the fourth review; why it isn't counted is said now, since a command can have the option and still not count.)
+        Assert.Contains("was to be started with `--disallowedTools Edit,Write,NotebookEdit`, and its session was started as `claude`, which LlamaTree doesn't count as started with it: `--disallowedTools` isn't among its options.", a.Launch.MissingWhy);
         await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
         await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
         var done = await b.AgreeAsync("a review whose launch didn't give what was asked", RunStatus.Verified);
@@ -439,7 +440,7 @@ public class EngineeringGuardTests
         else
         {
             Assert.Equal((null, true, false, "claude"), (a.Guard, a.Launch!.Missing, a.Launch.Confirmed, a.Launch.Ran));
-            Assert.Contains("its session was started as `claude`, without it", a.Launch.MissingWhy);
+            Assert.Contains("its session was started as `claude`, which LlamaTree doesn't count as started with it: `--disallowedTools` isn't among its options.", a.Launch.MissingWhy);
             Assert.Contains("The brief it was sent said its session was started so that it can't change files: that was not true for this go.", a.Launch.MissingText);
             var done = await b.AgreeAsync("the launch seen not to have given the guard, after the review", RunStatus.Verified);
             Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing, RunStatus.NotVerified), (done.Decision.Label, done.Decision.Reviews, done.Page["status"]!.GetValue<string>()));
@@ -449,9 +450,12 @@ public class EngineeringGuardTests
     }
 
     [Fact]
-    public void A_review_kept_before_launches_were_noted_counts_as_it_did_and_a_finding_is_a_finding_whatever_the_guard()
+    public void A_review_kept_before_launches_were_noted_reads_as_guard_not_seen_and_a_finding_is_a_finding_whatever_the_guard()
     {
-        // Read from a run that says nothing of launches: no launch on the go, and nothing missing is made up for it.
+        // Changed by the fourth review (the name said "counts as it did"): a review that found nothing, kept with nothing
+        // of its launch, was counted as clean, and a result could be called verified on it though nothing shows its
+        // reviewer was held to reading. It reads as guard not seen now (asserted below); what was kept is read as it was.
+        // Read from a run that says nothing of launches: no launch on the go, and nothing is made up on the record itself.
         var kept = JsonSerializer.Deserialize<EngineeringAttempt>("""{ "attemptId": "a1", "guard": "its file-editing tools are off", "folderUnchanged": true }""", EngineeringRun.Json)!;
         Assert.Null(kept.Launch);
         Assert.Equal("its file-editing tools are off", kept.Guard);
@@ -470,10 +474,20 @@ public class EngineeringGuardTests
         go.Verdict = EngineeringScheduler.Findings;
         Assert.False(ProviderChoice.Unguarded(run, task));   // a finding is a finding: accepted as one, by the rule there was
         Assert.True(EngineeringBoard.CanAccept(run, task));
-        (go.Verdict, launch.Missing) = (EngineeringScheduler.Clean, false);
+        // Counted: seen to have been started with what was asked, the command kept. (This control set "missing" to false
+        // on a launch that asked for nothing and saw nothing, which is no guard anyone saw: it is one that was seen now.)
+        (go.Verdict, go.Launch) = (EngineeringScheduler.Clean, SeenStrictly.Launch());
         Assert.False(ProviderChoice.Unguarded(run, task));
         Assert.False(EngineeringBoard.CanAccept(run, task));
-        (launch.Missing, task.Exception) = (true, "read it myself");
+        // Not missing by its own word, with nothing asked and nothing seen: not counted.
+        (go.Launch, launch.Missing) = (launch, false);
+        Assert.True(ProviderChoice.Unguarded(run, task));
+        // And with nothing kept of its launch at all, as the go read above: guard not seen, the person's to accept.
+        go.Launch = null;
+        Assert.True(ProviderChoice.Unguarded(run, task));
+        Assert.True(EngineeringBoard.CanAccept(run, task));
+        Assert.Equal((ReviewFact.GuardMissing, null), (Assert.Single(ResultDecision.Of(run).Review).State, Assert.Single(ResultDecision.Of(run).Review).Guard));
+        (go.Launch, launch.Missing, task.Exception) = (launch, true, "read it myself");
         Assert.False(ProviderChoice.Unguarded(run, task));   // accepted already
     }
 }

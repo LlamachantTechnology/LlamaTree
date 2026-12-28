@@ -179,12 +179,12 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
             var state = t.Status != WorkStatus.Accepted || a == null ? ReviewFact.Pending
                 : candidate != null && given != candidate ? ReviewFact.Stale
                 // Nothing found, by a session without the guard its role requires: its own state, never clean.
-                : a.Verdict == EngineeringScheduler.Clean && a.Launch is { Unguarded: true } ? (t.Exception != null ? ReviewFact.GuardWaived : ReviewFact.GuardMissing)
+                : a.Verdict == EngineeringScheduler.Clean && LaunchRecord.Uncounted(a.Launch) ? (t.Exception != null ? ReviewFact.GuardWaived : ReviewFact.GuardMissing)
                 : a.Verdict == EngineeringScheduler.Clean ? ReviewFact.Clean
                 : t.Exception != null ? ReviewFact.Waived
                 : a.Verdict == EngineeringScheduler.Findings ? ReviewFact.Findings
                 : ReviewFact.Pending;   // handed in without a verdict can't be: it is never taken for clean
-            review.Add(new ReviewDecision(t.Id, a?.AttemptId, run.Role(a?.RoleId ?? t.AllowedRoleIds.FirstOrDefault() ?? "")?.Title ?? "Reviewer", state, given, a?.Launch is { Unguarded: true } ? null : a?.Guard, a?.FolderUnchanged ?? false, state is ReviewFact.Waived or ReviewFact.GuardWaived ? t.Exception : null, a?.Launch));
+            review.Add(new ReviewDecision(t.Id, a?.AttemptId, run.Role(a?.RoleId ?? t.AllowedRoleIds.FirstOrDefault() ?? "")?.Title ?? "Reviewer", state, given, LaunchRecord.Uncounted(a?.Launch) ? null : a?.Guard, a?.FolderUnchanged ?? false, state is ReviewFact.Waived or ReviewFact.GuardWaived ? t.Exception : null, a?.Launch));
         }
         var reviews = review.Count == 0 ? ReviewFact.NotRequested
             : review.Any(r => r.State == ReviewFact.Stale) ? ReviewFact.Stale
@@ -221,7 +221,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
             foreach (var r in review.Where(r => r.State == ReviewFact.Clean && r.Guard == null && !r.FolderUnchanged))
                 notes.Add($"{r.Role} was told not to change files; nothing kept it from doing so, and its folder wasn't seen to be unchanged afterwards.");
             foreach (var r in review.Where(r => r.State == ReviewFact.GuardMissing))
-                notes.Add($"{r.Role}'s review found nothing, and isn't counted as clean. {r.Launch!.MissingText} {(r.FolderUnchanged ? "Its folder was compared with what it was given afterwards and found the same, which says nothing of anything outside it." : "Its folder wasn't seen to be unchanged afterwards.")} You can accept it as it is, with a reason.");
+                notes.Add($"{r.Role}'s review found nothing, and isn't counted as clean. {LaunchRecord.UncountedText(r.Launch)} {(r.FolderUnchanged ? "Its folder was compared with what it was given afterwards and found the same, which says nothing of anything outside it." : "Its folder wasn't seen to be unchanged afterwards.")} You can accept it as it is, with a reason.");
             foreach (var x in exceptions) notes.Add($"Accepted as it is: {x.Title}: {x.Reason}");
             if (run.UpgradedFrom is { } from) notes.Add($"This run was begun by an earlier LlamaTree (format {from}): what that one didn't note is unknown, and isn't counted as shown.");
         }
@@ -264,7 +264,8 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
         {
             ["task"] = r.TaskId, ["attempt"] = r.AttemptId, ["role"] = r.Role, ["state"] = r.State, ["reviewed"] = r.Reviewed, ["guard"] = r.Guard, ["folderUnchanged"] = r.FolderUnchanged, ["reason"] = r.Reason, ["stateText"] = ReviewText(r.State),
             // What its role required and what its session had: a missing guard is said here, and a fallback to another AI.
-            ["guardMissing"] = r.Launch is { Missing: true } or { NeverSeen: true }, ["launch"] = r.Launch?.ToJson(),
+            ["guardMissing"] = r.State is ReviewFact.GuardMissing or ReviewFact.GuardWaived || r.Launch is { Missing: true } or { NeverSeen: true },
+            ["guardMissingText"] = r.State is ReviewFact.GuardMissing or ReviewFact.GuardWaived ? LaunchRecord.UncountedText(r.Launch) : r.Launch?.MissingText, ["launch"] = r.Launch?.ToJson(),
         })]),
         ["exceptions"] = new JsonArray([.. Exceptions.Select(x => (JsonNode)new JsonObject
         {

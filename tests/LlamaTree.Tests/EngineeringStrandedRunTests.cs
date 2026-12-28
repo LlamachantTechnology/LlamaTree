@@ -94,6 +94,7 @@ public class EngineeringStrandedRunTests
     private static void Review(EngineeringScheduler s, EngineeringRun run, string verdict)
     {
         var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        SeenStrictly.Held(r);
         Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", verdict), T0));
         Ok(s.Apply(run, new Capture(r.AttemptId, null), T0));
     }

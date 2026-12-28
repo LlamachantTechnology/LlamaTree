@@ -1274,7 +1274,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     private static EngineeringResult Unguarded(EngineeringRun run, StartedWithout c)
     {
         if (run.Attempt(c.AttemptId) is not { Launch: { Asked: { } asked } launch } a || run.TaskOf(a.TaskId) is not { } t) return No("unknown_attempt", "There's no such attempt in this run, or nothing was asked of its session.");
-        var carries = LaunchRecord.Carries(c.Command, asked);
+        var carries = LaunchRecord.Carries(c.Command, asked, launch.Command);
         // A launch kept before this was noted, and still not seen: it stays as it is, which is not counted (LaunchRecord.NeverSeen).
         if (launch.Confirmed == null && c.Command == null) return new EngineeringResult { Replayed = true };
         if (launch.Confirmed == true && carries) return new EngineeringResult { Replayed = true };
@@ -1284,7 +1284,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         {
             launch.Offers ??= launch.Given;   // what it would give, were it seen: kept, for a launch from before that was noted apart
             (a.Guard, launch.Given, launch.Missing, launch.Confirmed, launch.Ran) = (null, null, true, launch.Confirmed == null ? null : false, c.Command);
-            launch.MissingWhy = c.Command != null ? $"{launch.Provider} was to be started with `{asked}`, and its session was started as `{c.Command}`, without it." : LaunchRecord.NotRead(launch.Provider, asked);
+            launch.MissingWhy = c.Command != null ? LaunchRecord.NotCarried(launch.Provider, asked, c.Command, LaunchRecord.WhyNotCarried(c.Command, asked, launch.Command)!) : LaunchRecord.NotRead(launch.Provider, asked);
         }
         t.TaskVersion++;
         return new EngineeringResult { TaskId = t.Id, AttemptId = a.AttemptId };

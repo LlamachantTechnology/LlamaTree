@@ -49,6 +49,7 @@ public class EngineeringLandingTests
     private static void Review(EngineeringScheduler s, EngineeringRun run)
     {
         var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        SeenStrictly.Held(r);
         Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
         Ok(s.Apply(run, new Capture(r.AttemptId, null, Unchanged: true), T0));
     }

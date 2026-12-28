@@ -61,7 +61,7 @@ public class EngineeringDecisionTests
             var t = run.TaskOf(a.TaskId)!;
             if (t.Kind == TaskKind.Integration) Ok(s.Apply(run, new Capture(a.AttemptId, "candidate1"), T0));
             else if (t.Kind == TaskKind.Verification) Ok(s.Apply(run, new RecordChecks(a.AttemptId, [(evidence ?? ((r, c) => Passed(r, c, tests: tests)))(run, a.InputCommits[0])]), T0));
-            else Ok(s.Apply(run, new SubmitResult("s" + round, a.WorkerId, t.Id, a.AttemptId, a.HandoffId, "done", t.Kind == TaskKind.Review ? verdict : null), T0));
+            else Ok(s.Apply(run, new SubmitResult("s" + round, a.WorkerId, t.Id, t.Kind == TaskKind.Review ? SeenStrictly.Held(a).AttemptId : a.AttemptId, a.HandoffId, "done", t.Kind == TaskKind.Review ? verdict : null), T0));
         }
         return run;
     }
@@ -424,12 +424,12 @@ public class EngineeringDecisionTests
         // Everything a verified result has, strictly seen. Its reviewer's launch is as a LlamaTree kept it before it
         // looked at what a session was started with: the guard was asked for, written down as given, and never seen
         // (also where reading the command had run out of time).
-        EngineeringRun Kept(bool? confirmed, bool launch = true)
+        EngineeringRun Kept(bool? confirmed, bool launch = true, string? ran = null)
         {
             var run = Finished(reviewers: 1);
             var go = run.Attempt(run.Tasks.Single(t => t.Kind == TaskKind.Review).CurrentAttemptId)!;
             go.Guard = Words;
-            go.Launch = launch ? new LaunchRecord { Required = RoleNeed.ReadOnly, Provider = "Claude", Command = "claude", Asked = Asked, Given = Words, Missing = false, Confirmed = confirmed } : null;
+            go.Launch = launch ? new LaunchRecord { Required = RoleNeed.ReadOnly, Provider = "Claude", Command = "claude", Asked = Asked, Given = Words, Missing = false, Confirmed = confirmed, Ran = ran } : null;
             run.Landings.Add(KeptAsVerified(run));
             var store = new EngineeringStore(Path.Combine(temp.Path, Guid.NewGuid().ToString("N")));
             store.Save(run);
@@ -456,10 +456,20 @@ public class EngineeringDecisionTests
         Assert.True(ProviderChoice.Unguarded(run, task));
         Assert.True(EngineeringBoard.CanAccept(run, task));
 
-        // The controls: seen to have been started with it, the same run is verified; and a review kept before launches
-        // were noted at all says nothing of what was asked, and counts as it did.
-        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean), (ResultDecision.Of(Kept(confirmed: true)).Label, ResultDecision.Of(Kept(confirmed: true)).Reviews));
-        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean), (ResultDecision.Of(Kept(confirmed: null, launch: false)).Label, ResultDecision.Of(Kept(confirmed: null, launch: false)).Reviews));
+        // The control: seen to have been started with it, with the command that was seen kept, the same run is verified.
+        var seen = Kept(confirmed: true, ran: "claude " + Asked);
+        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean), (ResultDecision.Of(seen).Label, ResultDecision.Of(seen).Reviews));
+        // Changed by the fourth review. These two were controls that read verified: a launch written down as seen with
+        // no command kept beside it, and a review kept before launches were noted at all ("counts as it did"). Neither
+        // shows that anything held the reviewer to reading, and a result was called verified on them. Both read as
+        // guard not seen now, with nothing verified anywhere, and are the person's to accept.
+        foreach (var bare in new[] { Kept(confirmed: true), Kept(confirmed: null, launch: false) })
+        {
+            Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing), (ResultDecision.Of(bare).Label, ResultDecision.Of(bare).Reviews));
+            NowhereVerified(bare);
+            Assert.Contains("REQUIRED GUARD MISSING", EngineeringRecord.Text(EngineeringRecord.Build(bare, _ => null, T0)));
+            Assert.True(EngineeringBoard.CanAccept(bare, bare.Tasks.Single(t => t.Kind == TaskKind.Review)));
+        }
     }
 
     [Fact]

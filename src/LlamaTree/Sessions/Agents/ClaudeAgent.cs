@@ -43,9 +43,23 @@ internal sealed class ClaudeAgent(Func<string?, string?>? themeFile = null) : Ag
     public override string? ReadOnlyCommand(string command)
     {
         var parsed = ParsedCommand.Parse(Command, command);
-        return !parsed.IsInteractive || parsed.Has("--disallowedTools", "--disallowed-tools", "--tools") ? null
+        return !parsed.IsInteractive || parsed.Has(Guard.Names.Concat(Guard.Undo)) ? null
             : command.Trim() + " --disallowedTools Edit,Write,NotebookEdit";
     }
+
+    /// <summary>Claude Code's options as its own help lists them (2.1.358). One that prints and ends (-p), runs in the background or only prints help is in none of the lists: that is no session a guard holds.</summary>
+    public override GuardOptions Guard { get; } = new(
+        Names: ["--disallowedTools", "--disallowed-tools"],
+        Undo: ["--tools"],
+        Flags: ["--allow-account-switch", "--allow-dangerously-skip-permissions", "--ax-screen-reader", "--bare", "--brief", "--chrome", "-c", "--continue", "--dangerously-skip-permissions", "--desktop",
+            "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections", "--fork-session", "--forward-subagent-text", "--ide", "--include-hook-events", "--include-partial-messages", "--no-chrome",
+            "--no-session-persistence", "--replay-user-messages", "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux", "--verbose"],
+        Valued: ["--agent", "--agents", "--append-system-prompt", "--autocompact", "--debug-file", "--effort", "--environment", "--fallback-model", "--input-format", "--json-schema", "--max-budget-usd", "--model",
+            "-n", "--name", "--output-format", "--permission-mode", "--permission-prompts", "--plugin-dir", "--plugin-url", "--remote-control-session-name-prefix", "--session-id", "--setting-sources", "--settings",
+            "--system-prompt", "--system-prompt-snapshot"],
+        Several: ["--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--file", "--mcp-config"],
+        Optional: ["--cloud", "-d", "--debug", "--from-pr", "--prompt-suggestions", "--remote-control", "-r", "--resume", "--teleport", "-w", "--worktree"],
+        GuardTakesSeveral: true);
 
     public override string ReadOnlyWords => "its file-editing tools are off; a shell command that writes still goes by its own permission settings";
 

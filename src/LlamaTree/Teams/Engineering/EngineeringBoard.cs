@@ -464,7 +464,7 @@ internal static partial class EngineeringBoard
                     ["session"] = a == null ? null : run.SessionOf(a), ["summary"] = a?.Summary, ["verdict"] = a?.Verdict, ["commit"] = t.OutputCommit,
                     ["again"] = Again(run, t), ["canAccept"] = CanAccept(run, t),
                     // Started without the guard its role requires (a review), or by another AI than its role's own: said on the task itself.
-                    ["guardMissing"] = a?.Launch is { Missing: true } or { NeverSeen: true }, ["guardMissingText"] = a?.Launch?.MissingText, ["fallback"] = a?.Launch?.FallbackText,
+                    ["guardMissing"] = LaunchRecord.UncountedGo(t, a), ["guardMissingText"] = LaunchRecord.UncountedGo(t, a) ? LaunchRecord.UncountedText(a!.Launch) : a?.Launch?.MissingText, ["fallback"] = a?.Launch?.FallbackText,
                     // What it is shown as: sent back with any decision about it, which is taken only while the task is still exactly this.
                     ["seen"] = DecisionBinding.Of(run, t).ToJson(), ["handIn"] = HandIn(run, t),
                 };

@@ -104,7 +104,7 @@ internal static class EngineeringCombined
                 ? (CombinedReviewState.Invalidated, (elsewhere != null ? elsewhere + " " : $"Your branch moved again (to {l.MovedTo[..Math.Min(10, l.MovedTo.Length)]}) ") + "after a review of the combined result was asked for, so what was to be reviewed won't land." + Again, null, null)
                 : (verdict.State, verdict.Why, counted?.Verdict, counted?.Summary);
             // Nothing found, by a session without the guard its role requires: not a clean review of what would land, as it isn't one of the result.
-            var unguarded = counted is { Verdict: EngineeringScheduler.Clean, Launch: { Unguarded: true } };
+            var unguarded = counted is { Verdict: EngineeringScheduler.Clean } && LaunchRecord.Uncounted(counted.Launch);
             var clean = counted?.Verdict == EngineeringScheduler.Clean && !unguarded;
             l.Reviews = l.Combined switch
             {

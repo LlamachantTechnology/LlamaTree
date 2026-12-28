@@ -145,6 +145,7 @@ public class EngineeringProvenanceTests
         Assert.Equal(WorkStatus.Accepted, Kind(kept, TaskKind.Verification).Status);
         // And it goes on to its review and its end as any run does, with its checks counted as they were kept.
         var (review, r) = (Kind(kept, TaskKind.Review), Now(kept, Kind(kept, TaskKind.Review)));
+        SeenStrictly.Held(r);
         Ok(s.Apply(kept, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
         Ok(s.Apply(kept, new Capture(r.AttemptId, null, Unchanged: true), T0));
         // Changed by the fourth review. This held that the result was then verified. The result kept here says it was
@@ -243,6 +244,7 @@ public class EngineeringProvenanceTests
         Ok(s3.Apply(run3, new RecordChecks(go3.AttemptId, [whole]), T0));
         Assert.Equal((WorkStatus.Accepted, CheckOutcome.Passed), (Kind(run3, TaskKind.Verification).Status, Assert.Single(run3.Evidence).Outcome));
         var (review, r) = (Kind(run3, TaskKind.Review), Now(run3, Kind(run3, TaskKind.Review)));
+        SeenStrictly.Held(r);
         Ok(s3.Apply(run3, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
         Ok(s3.Apply(run3, new Capture(r.AttemptId, null, Unchanged: true), T0));
         Assert.Equal((CheckFact.Passed, ResultLabel.Verified), (ResultDecision.Of(run3).Checks, ResultDecision.Of(run3).Label));
@@ -297,6 +299,7 @@ public class EngineeringProvenanceTests
         var (s, run, go) = AtChecks(two);
         Ok(s.Apply(run, new RecordChecks(go.AttemptId, [.. run.Checks.Select(p => Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate", "e-" + p.Id, p.Id))]), T0));
         var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        SeenStrictly.Held(r);
         Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
         Ok(s.Apply(run, new Capture(r.AttemptId, null, Unchanged: true), T0));
         Assert.Equal(ResultLabel.Verified, ResultDecision.Of(run).Label);
@@ -404,6 +407,7 @@ public class EngineeringProvenanceTests
         (counted.Steps![0].NamesRef, counted.Steps[0].Counted, counted.CountOnly) = (null, Counting.Count, true);
         Ok(s.Apply(run, new RecordChecks(go.AttemptId, [counted]), T0));
         var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        SeenStrictly.Held(r);
         Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
         Ok(s.Apply(run, new Capture(r.AttemptId, null, Unchanged: true), T0));
         Assert.Equal(ResultLabel.ChecksPassed, ResultDecision.Of(run).Label);
@@ -443,6 +447,7 @@ public class EngineeringProvenanceTests
         Ok(s.Apply(run, new AcceptException(checks.Id, "That test is known to fail here.", DecisionBinding.Of(run, checks)), T0));
         Assert.Null(checks.ExceptionFor!.Examples);
         var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        SeenStrictly.Held(r);
         Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
         Ok(s.Apply(run, new Capture(r.AttemptId, null, Unchanged: true), T0));
         Assert.Equal((RunStatus.AcceptedWithException, ResultLabel.Accepted), (EngineeringScheduler.Status(run), ResultDecision.Of(run).Label));
@@ -502,7 +507,12 @@ public class EngineeringProvenanceTests
         // As it is started: the arguments that were asked, as arguments.
         { "claude " + Asked, true },
         { "claude   --model  opus   --disallowedTools   Edit,Write,NotebookEdit", true },
-        { "\"C:\\Program Files\\claude\\claude.exe\" --disallowedTools \"Edit,Write,NotebookEdit\" --resume abc", true },
+        { "claude.exe --disallowedTools \"Edit,Write,NotebookEdit\" --resume abc", true },
+        // Changed by the fourth review, which found that any program given these words was taken for a guarded session:
+        // this row held that a path to a claude.exe carried the guard. The program has to be the AI's own as LlamaTree
+        // knows its commands, which is by name (Agents.For: a path is no command LlamaTree starts a reviewer with, and
+        // a file of that name in some folder may be any program), so a path is not counted.
+        { "\"C:\\Program Files\\claude\\claude.exe\" --disallowedTools \"Edit,Write,NotebookEdit\" --resume abc", false },
         // The same text inside another argument, or as quoted text: not arguments of the session.
         { "claude -p \"" + Asked + "\"", false },
         { "claude --append-system-prompt 'never run " + Asked + "'", false },
@@ -535,7 +545,111 @@ public class EngineeringProvenanceTests
         Assert.Equal((!carries, carries, carries ? Words : null), (go.Launch.Missing, go.Launch.Confirmed, go.Guard));
         Assert.Equal(carries ? ReviewFact.Clean : ReviewFact.GuardMissing, ResultDecision.Of(run).Reviews);
         Assert.Equal(carries ? ResultLabel.Verified : ResultLabel.ChecksPassed, ResultDecision.Of(run).Label);
-        if (!carries) Assert.Contains(started.Length > 0 ? $"its session was started as `{started}`, without it" : "without it", go.Launch.MissingWhy);
+        // (The words were "…, without it." until the fourth review: a command that has the option, and isn't counted, isn't without it. Why is said instead.)
+        if (!carries) Assert.Contains($"its session was started as `{started}`, which LlamaTree doesn't count as started with it: ", go.Launch.MissingWhy);
+    }
+
+    private const string Sandbox = "--sandbox read-only";
+
+    /// <summary>The run's command for the reviewer, what its session was started as, and whether that carries the guard.</summary>
+    public static TheoryData<string, string, bool> Started => new()
+    {
+        // The controls: the provider's own program, the guard as an option of it, said once, with nothing that undoes it.
+        { "codex", "codex " + Sandbox, true },
+        { "codex", "codex -m gpt-5 --search " + Sandbox + " -c mcp_servers.llamatree.url=http://127.0.0.1:1/mcp -C \"C:/some where\"", true },
+        { "codex.cmd", "codex.cmd \"read this\" " + Sandbox, true },
+        { "claude", "claude --model opus --dangerously-skip-permissions " + Asked + " --session-id abc -n \"a name\" --resume", true },
+        { "claude.exe", "claude.exe \"read this\" --mcp-config a.json b.json --allowedTools mcp__llamatree " + Asked, true },
+        // Another program than the provider's: anything can be given those words as arguments.
+        { "codex", "echo " + Sandbox, false },
+        { "codex", "claude " + Sandbox, false },
+        { "claude", "codex " + Asked, false },
+        { "claude", "notclaude " + Asked, false },
+        { "claude", "C:\\tools\\claude.exe " + Asked, false },
+        // Said again under its other name, or beside what sets the same thing another way: the later one may undo it.
+        { "codex", "codex " + Sandbox + " -s workspace-write", false },
+        { "codex", "codex -s workspace-write " + Sandbox, false },
+        { "codex", "codex " + Sandbox + " -s=danger-full-access", false },
+        { "codex", "codex " + Sandbox + " --dangerously-bypass-approvals-and-sandbox", false },
+        { "codex", "codex " + Sandbox + " --approve-for-me", false },
+        { "codex", "codex -p loose " + Sandbox, false },
+        { "codex", "codex " + Sandbox + " --profile=loose", false },
+        { "codex", "codex " + Sandbox + " -c sandbox_mode=danger-full-access", false },
+        { "codex", "codex " + Sandbox + " --config=sandbox_workspace_write.network_access=true", false },
+        { "claude", "claude " + Asked + " --disallowed-tools Bash", false },
+        { "claude", "claude --disallowed-tools Edit,Write,NotebookEdit", false },
+        { "claude", "claude " + Asked + " --tools Edit", false },
+        { "claude", "claude --tools=default " + Asked, false },
+        // The value of another option, not an option of its own.
+        { "claude", "claude --append-system-prompt \"--disallowedTools\" Edit,Write,NotebookEdit", false },
+        { "claude", "claude --append-system-prompt --disallowedTools Edit,Write,NotebookEdit", false },
+        { "claude", "claude --model " + Asked, false },
+        { "codex", "codex -m " + Sandbox, false },
+        { "codex", "codex -c --sandbox read-only", false },
+        // An option LlamaTree doesn't know may take what follows as its value, or undo the guard: not known, so not carried.
+        { "codex", "codex --frobnicate " + Sandbox, false },
+        { "codex", "codex " + Sandbox + " --frobnicate", false },
+        { "claude", "claude --frobnicate " + Asked, false },
+        { "claude", "claude -x " + Asked, false },
+        // Not the interactive interface, where the guard is another thing or nothing.
+        { "codex", "codex exec " + Sandbox, false },
+        { "codex", "codex " + Sandbox + " review", false },
+        { "claude", "claude -p " + Asked, false },
+        { "claude", "claude " + Asked + " --print", false },
+        // More given to the option than was asked (it takes several), and quotes that don't close.
+        { "claude", "claude " + Asked + " Bash", false },
+        { "claude", "claude \"read this " + Asked, false },
+        { "claude", "claude \"a \\\" b\" " + Asked, false },
+    };
+
+    [Theory]
+    [MemberData(nameof(Started))]
+    public void A_guard_is_carried_only_by_its_providers_own_program_as_an_option_of_it_said_once_with_nothing_that_undoes_it(string command, string started, bool carries)
+    {
+        var (s, run) = AtLanding();
+        var go = Now(run, Kind(run, TaskKind.Review));
+        var agent = LlamaTree.Sessions.Agents.For(command)!;
+        var asked = agent.Id == LlamaTree.Sessions.Agents.Codex.Id ? Sandbox : Asked;
+        // As ProviderChoice keeps it: what was added to the run's own command for this reviewer.
+        Assert.Equal(command + " " + asked, agent.ReadOnlyCommand(command));
+        go.Launch = ProviderChoice.BeforeLaunch(new LaunchRecord { Required = RoleNeed.ReadOnly, Provider = agent.Name, Command = command, Asked = asked, Given = Words });
+
+        s.Apply(run, new StartedWithout(go.AttemptId, started), T0);
+        Assert.True(carries == (go.Launch.Confirmed == true), started);
+        Assert.Equal((!carries, carries ? Words : null), (go.Launch.Missing, go.Guard));
+        Assert.Equal((carries ? ReviewFact.Clean : ReviewFact.GuardMissing, carries ? ResultLabel.Verified : ResultLabel.ChecksPassed), (ResultDecision.Of(run).Reviews, ResultDecision.Of(run).Label));
+        if (!carries) Assert.Contains($"its session was started as `{started}`, which LlamaTree doesn't count as started with it: ", go.Launch.MissingWhy);
+    }
+
+    [Fact]
+    public void A_review_kept_with_no_record_of_its_launch_or_with_a_guard_written_down_and_no_command_seen_isnt_counted_as_clean()
+    {
+        // A reviewer's guard counts on one thing: the command its session was seen to have been started with, kept, and
+        // read as carrying what was asked. A review kept with less than that (nothing of its launch at all; a guard
+        // written down as given and seen, with no command; a command that doesn't carry it) reads as guard not seen.
+        ResultDecision Kept(LaunchRecord? launch)
+        {
+            var (_, run) = AtLanding();
+            var go = Now(run, Kind(run, TaskKind.Review));
+            (go.Launch, go.Guard) = (launch, Words);
+            return ResultDecision.Of(run);
+        }
+        LaunchRecord Seen(string? ran) => new() { Required = RoleNeed.ReadOnly, Provider = "Claude", Command = "claude", Asked = Asked, Given = Words, Confirmed = true, Ran = ran };
+
+        // The control: seen, kept, and carrying it.
+        var seen = Kept(Seen("claude " + Asked));
+        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean, Words), (seen.Label, seen.Reviews, Assert.Single(seen.Review).Guard));
+        foreach (var d in new[] { Kept(null), Kept(Seen(null)), Kept(Seen("echo " + Asked)), Kept(new LaunchRecord { Required = RoleNeed.ReadOnly, Provider = "Claude", Command = "claude", Given = Words }) })
+        {
+            Assert.Equal((ResultLabel.ChecksPassed, ReviewFact.GuardMissing, null), (d.Label, d.Reviews, Assert.Single(d.Review).Guard));
+            var why = Assert.Single(d.Notes, n => n.Contains("isn't counted as clean"));
+            Assert.Contains("The guard its role requires is missing", why);
+            Assert.Contains("You can accept it as it is, with a reason.", why);
+            Assert.True(d.ToJson()["review"]![0]!["guardMissing"]!.GetValue<bool>());
+        }
+        // A go whose role required no guard of its session is asked for none.
+        var none = Kept(new LaunchRecord { Required = RoleNeed.Edit, Provider = "Claude", Command = "claude" });
+        Assert.Equal((ResultLabel.Verified, ReviewFact.Clean), (none.Label, none.Reviews));
     }
 
     [Fact]
@@ -547,7 +661,7 @@ public class EngineeringProvenanceTests
             Ok(s.Apply(run, new RecordLanding(Combined(), [Made(run, CheckPurpose.Landing, "landed", "tree-landed", "e-landed")]), T0));
             var landing = run.Landings[^1];
             run.Tasks.Add(new EngineeringTask { Id = "cr", Kind = TaskKind.CombinedReview, Title = "Review combined result", Status = WorkStatus.Accepted, CurrentAttemptId = "cr1", LandingId = landing.Id });
-            run.Attempts.Add(new EngineeringAttempt { AttemptId = "cr1", TaskId = "cr", Status = AttemptStatus.Accepted, Verdict = EngineeringScheduler.Clean, SessionId = "fresh", InputCommits = ["landed"], FolderUnchanged = true });
+            run.Attempts.Add(new EngineeringAttempt { AttemptId = "cr1", TaskId = "cr", Status = AttemptStatus.Accepted, Verdict = EngineeringScheduler.Clean, SessionId = "fresh", InputCommits = ["landed"], FolderUnchanged = true, Launch = SeenStrictly.Launch() });
             landing.Confirmed = "cr1";
             kept(run);
             EngineeringCombined.Sync(run);
@@ -592,7 +706,7 @@ public class EngineeringProvenanceTests
 
         // Its guard seen: clean, and what would land is verified (the control).
         go.Launch = NeverSeen();
-        go.Launch.Confirmed = true;
+        (go.Launch.Confirmed, go.Launch.Ran) = (true, "claude " + Asked);
         EngineeringCombined.Sync(run);
         Assert.Equal((CombinedReviewState.Valid, ReviewFact.Clean, true, ResultLabel.Verified), (landing.Combined, landing.Reviews, landing.Reviewed, landing.Label));
         Assert.Contains("That combination is verified: reviewed as it would land", landing.Note);

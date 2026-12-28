@@ -63,12 +63,44 @@ internal sealed class LaunchRecord
     public string? FallbackText => FallbackTo == null ? null : $"{FallbackTo} was started in place of {FallbackFrom}: {FallbackWhy}";
 
     /// <summary>
-    /// Whether a guard was asked for, written down as given, and never seen: a launch kept before LlamaTree looked at
-    /// what a session was started with (<see cref="Confirmed"/> null), also where reading the command had run out of
-    /// time. Nothing shows the session had it, and what isn't known to have been given isn't counted as given.
+    /// Whether the guard is counted: it was asked for, the session was seen to have been started with it, the command
+    /// it was seen to have been started with is kept, and that command carries what was asked as it is read now
+    /// (<see cref="Carries"/>). Each of them: a guard written down as given with no command kept beside it is a claim
+    /// with nothing to hold it against.
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
-    public bool NeverSeen => Required == RoleNeed.ReadOnly && !Missing && Asked != null && Confirmed != true;
+    public bool Seen => Required == RoleNeed.ReadOnly && !Missing && Asked != null && Confirmed == true && Ran != null && Carries(Ran, Asked, Command);
+
+    /// <summary>
+    /// Whether a guard was required, written down as given (or as nothing at all), and isn't <see cref="Seen"/>: a
+    /// launch kept before LlamaTree looked at what a session was started with (<see cref="Confirmed"/> null), also
+    /// where reading the command had run out of time; one kept as seen without the command that was seen; and one
+    /// whose command doesn't carry the guard as it is read now. Nothing shows the session had it, and what isn't known
+    /// to have been given isn't counted as given.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool NeverSeen => Required == RoleNeed.ReadOnly && !Missing && !Seen;
+
+    /// <summary>
+    /// Whether a go that reviews isn't counted as held to reading: nothing was kept of its launch at all (a run kept
+    /// before launches were noted: what its role required and what its session had aren't known), or its launch is
+    /// <see cref="Unguarded"/>. A launch whose role required no guard is asked for none.
+    /// </summary>
+    public static bool Uncounted(LaunchRecord? launch) => launch == null || launch.Unguarded;
+
+    /// <summary>
+    /// The same for a go as it stands on its task, for the places that show every task: a go with a launch kept by what
+    /// that says (missing, or never seen, whatever the task), and a review that is in with nothing kept of its launch.
+    /// A go that hasn't been given a session yet has nothing to say of one.
+    /// </summary>
+    public static bool UncountedGo(EngineeringTask t, EngineeringAttempt? a) =>
+        a != null && (a.Launch != null ? a.Launch.Missing || a.Launch.NeverSeen : t.Kind is TaskKind.Review or TaskKind.CombinedReview && a.Verdict != null);
+
+    /// <summary>Why, in a sentence, as <see cref="MissingText"/> has it; null when it is counted.</summary>
+    public static string? UncountedText(LaunchRecord? launch) => launch == null ? NoRecord : launch.MissingText;
+
+    /// <summary>For a review kept with nothing of its launch.</summary>
+    public const string NoRecord = "The guard its role requires is missing: nothing kept with this run says what its session was started with (it was kept before LlamaTree noted that), so LlamaTree doesn't know that anything kept it from changing files: what isn't known to have been given isn't counted as given. It was told to change no files, and nothing LlamaTree has seen in how it was started keeps it from doing so.";
 
     /// <summary>
     /// Whether the guard a reviewing role requires isn't counted for this launch: it is missing, or it was never seen
@@ -81,9 +113,16 @@ internal sealed class LaunchRecord
     /// <summary>Why it isn't counted where the launch was kept as given and never seen.</summary>
     public static string NotNoted(string provider, string asked) => $"{provider} was to be started with `{asked}`, and nothing kept with this run says its session was seen to have been (it was kept before LlamaTree looked at what a session was started with), so LlamaTree doesn't know that it was: what isn't known to have been given isn't counted as given.";
 
+    /// <summary>Why it isn't counted where the command its session was started with doesn't carry what was asked (<paramref name="why"/>, from <see cref="WhyNotCarried"/>).</summary>
+    public static string NotCarried(string provider, string asked, string command, string why) => $"{provider} was to be started with `{asked}`, and its session was started as `{command}`, which LlamaTree doesn't count as started with it: {why}.";
+
     /// <summary>Why the guard isn't counted, in words; null when it is, or nothing was required.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
-    public string? UnguardedWhy => MissingWhy ?? (NeverSeen ? NotNoted(Provider, Asked!) : null);
+    public string? UnguardedWhy => MissingWhy ?? (!NeverSeen ? null
+        : Asked == null ? $"nothing kept with this run says what {Provider} was started with to hold it to reading, so LlamaTree doesn't know that anything did: what isn't known to have been given isn't counted as given."
+        : Confirmed != true ? NotNoted(Provider, Asked)
+        : Ran == null ? $"{Provider} was to be started with `{Asked}`, and the command its session was seen to have been started with isn't kept with this run, so nothing shows that it was: what isn't known to have been given isn't counted as given."
+        : NotCarried(Provider, Asked, Ran, WhyNotCarried(Ran, Asked, Command) ?? "it isn't read as that"));
 
     /// <summary>
     /// A command line as its program and arguments: split at spaces, with "double" or 'single' quotes keeping a part
@@ -104,21 +143,90 @@ internal sealed class LaunchRecord
     }
 
     /// <summary>
-    /// Whether <paramref name="command"/>, the command a session was started with, carries <paramref name="asked"/>
-    /// as arguments: each of its parts an argument of its own, to the letter, one after the other, after the program's
-    /// name and before anything that ends the options ("--"). The same text inside another argument, or in quoted
-    /// text, is not that. And an option given a second time is not what was asked: the later one may undo it.
+    /// Whether <paramref name="command"/>, the command a session was started with, carries <paramref name="asked"/>,
+    /// the guard of the AI that <paramref name="own"/> (the run's command for it) starts: see <see cref="WhyNotCarried"/>.
     /// </summary>
-    public static bool Carries(string? command, string asked)
+    public static bool Carries(string? command, string asked, string own) => command != null && WhyNotCarried(command, asked, own) == null;
+
+    /// <summary>
+    /// Why <paramref name="command"/> doesn't carry <paramref name="asked"/>, in words that finish "…doesn't count as
+    /// started with it: "; null when it does. It carries it when all of this holds, and anything not known is not
+    /// carried:
+    /// the program is that AI's own, as LlamaTree knows its commands (<see cref="LlamaTree.Sessions.Agents.For"/>), so the
+    /// same words given to any other program are nothing;
+    /// every option before "--" is one LlamaTree knows of that AI (<see cref="LlamaTree.Sessions.GuardOptions"/>), each
+    /// read with the values it takes, so the guard is an option of its own and never the value of another, and an
+    /// option that isn't known (which may take what follows, or undo the guard) leaves it uncounted;
+    /// the guard's option is there once, under the name that was asked, followed by exactly the value that was asked
+    /// and no more, and under no other of its names;
+    /// nothing sets the same thing another way (a profile, a bypass, another list of tools, a setting);
+    /// and the command runs the AI's interactive interface, not a subcommand.
+    /// </summary>
+    public static string? WhyNotCarried(string command, string asked, string own)
     {
-        if (command == null) return false;
-        var (had, want) = (Arguments(command), Arguments(asked));
-        if (want.Count == 0 || had.Count <= want.Count) return false;
-        var end = had.IndexOf("--") is >= 0 and var at ? at : had.Count;
-        var found = Enumerable.Range(1, Math.Max(0, end - want.Count)).Where(i => want.Select((w, j) => had[i + j] == w).All(same => same)).ToList();
-        if (found.Count != 1) return false;
-        // An option of the same name anywhere else (as "--name value" or "--name=value") is a second saying of it.
-        return !want[0].StartsWith('-') || had.Skip(1).Take(end - 1).Count(a => a == want[0] || a.StartsWith(want[0] + "=", StringComparison.Ordinal)) == 1;
+        var agent = LlamaTree.Sessions.Agents.For(own);
+        if (agent?.Guard is not { } options) return "LlamaTree knows no guard of the AI this run's command starts";
+        if (Arguments(asked) is not [var name, var value] || !options.Names.Contains(name)) return "what was asked isn't that AI's guard";
+        if (Exactly(command) is not { Count: > 0 } had) return "its quotes can't be read for certain";
+        if (!agent.Programs.Contains(had[0], StringComparer.OrdinalIgnoreCase)) return $"its program isn't {agent.Name}'s own";
+        var words = agent.Command.Subcommands.Concat(agent.Command.OwnConversationSubcommands).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var found = false;
+        for (var i = 1; i < had.Count && had[i] != "--"; i++)
+        {
+            var part = had[i];
+            if (!part.StartsWith('-'))
+            {
+                if (words.Contains(part)) return $"`{part}` runs something other than {agent.Name}'s interactive interface";
+                continue;   // a prompt
+            }
+            var cut = part.IndexOf('=');
+            var (option, inline) = cut > 0 ? (part[..cut], part[(cut + 1)..]) : (part, null);
+            // The argument after it, where it is there and isn't itself an option.
+            string? Next() => i + 1 < had.Count && !had[i + 1].StartsWith('-') ? had[i + 1] : null;
+            if (options.Names.Contains(option))
+            {
+                if (found) return $"`{option}` is given a second time, and the later one may undo it";
+                if (option != name || inline != null || Next() != value) return $"`{option}` isn't followed by exactly `{value}`, as `{name} {value}` was asked";
+                (found, i) = (true, i + 1);
+                if (options.GuardTakesSeveral && Next() is { } more) return $"`{option}` is given `{more}` besides what was asked";
+            }
+            else if (options.Undo.Contains(option)) return $"`{option}` sets the same thing another way";
+            else if (options.Flags.Contains(option))
+            {
+                if (inline != null) return $"`{part}` gives a value to an option that takes none";
+            }
+            else if (options.Valued.Contains(option) || options.Several.Contains(option))
+            {
+                // Its value is whatever comes next: an option there is its value or a mistake, and isn't told apart.
+                if (inline == null && Next() == null) return $"`{option}` takes what follows it as its value";
+                if (options.UndoneBy?.Invoke(option, inline ?? Next()!) == true) return $"`{option} {inline ?? Next()}` sets the same thing another way";
+                if (inline == null) i++;
+                while (options.Several.Contains(option) && Next() != null) i++;
+            }
+            else if (options.Optional.Contains(option))
+            {
+                if (inline == null && Next() != null) i++;
+            }
+            else return $"`{option}` is an option LlamaTree doesn't know of {agent.Name}: it may take what follows as its value, or undo what was asked";
+        }
+        return found ? null : $"`{name}` isn't among its options";
+    }
+
+    /// <summary>
+    /// <see cref="Arguments"/>, where the command can be read one way only: null when a quote doesn't close, or a
+    /// backslash stands before a quote (which some programs read as the quote itself and some as its end).
+    /// </summary>
+    private static List<string>? Exactly(string command)
+    {
+        var quote = '\0';
+        for (var i = 0; i < command.Length; i++)
+        {
+            var c = command[i];
+            if (c is '"' or '\'' && i > 0 && command[i - 1] == '\\') return null;
+            if (quote != '\0') { if (c == quote) quote = '\0'; }
+            else if (c is '"' or '\'') quote = c;
+        }
+        return quote != '\0' ? null : Arguments(command);
     }
 
     /// <summary>That the required guard is missing or was never seen, in a sentence; null when it is counted.</summary>
@@ -206,7 +314,7 @@ internal static class ProviderChoice
     /// guard its role requires: not a pass and not a finding, and the person's to accept as it is, with a reason.
     /// </summary>
     public static bool Unguarded(EngineeringRun run, EngineeringTask t) =>
-        t is { Kind: TaskKind.Review, Status: WorkStatus.Accepted, Exception: null } && run.Attempt(t.CurrentAttemptId) is { Verdict: EngineeringScheduler.Clean, Launch: { Unguarded: true } };
+        t is { Kind: TaskKind.Review, Status: WorkStatus.Accepted, Exception: null } && run.Attempt(t.CurrentAttemptId) is { Verdict: EngineeringScheduler.Clean } a && LaunchRecord.Uncounted(a.Launch);
 
     /// <summary>
     /// The record of a launch as it is kept before the session is started (<paramref name="picked"/>, from

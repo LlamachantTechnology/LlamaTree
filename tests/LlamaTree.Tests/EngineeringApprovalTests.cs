@@ -86,6 +86,7 @@ public class EngineeringApprovalTests
     private static void Review(EngineeringScheduler s, EngineeringRun run, string verdict)
     {
         var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        SeenStrictly.Held(r);
         Ok(s.Apply(run, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all (" + verdict + ").", verdict), T0));
         Ok(s.Apply(run, new Capture(r.AttemptId, null, Unchanged: true), T0));
     }
@@ -535,6 +536,7 @@ public class EngineeringApprovalTests
         // A review is handed in in one step, with its verdict: nothing of it waits to be confirmed.
         Ok(s.Apply(run, new Capture(Now(run, Kind(run, TaskKind.Integration)).AttemptId, "candidate"), T0));
         var (review, r) = (Kind(run, TaskKind.Review), Now(run, Kind(run, TaskKind.Review)));
+        SeenStrictly.Held(r);
         Ok(s.Apply(run, new SubmitResult("s2", r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it.", EngineeringScheduler.Clean), T0));
         var shown = EngineeringBoard.Page(run)["tasks"]!.AsArray().Single(x => x!["id"]!.GetValue<string>() == review.Id)!;
         Assert.Equal((WorkStatus.Submitted, null), (shown["status"]!.GetValue<string>(), shown["handIn"]?.GetValue<string>()));

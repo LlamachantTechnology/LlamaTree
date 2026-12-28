@@ -17,6 +17,25 @@ internal static class SeenStrictly
         OriginFact.Shown("The tests loaded App.dll (aaaaaaaaaaaa), as it was built in the copy."), StepOrigin.NoBehaviour);
 
     /// <summary>
+    /// The launch of a reviewer held to reading, as a run keeps it once the command its session was started with was
+    /// seen to carry what was asked. Since the fourth review a review counts as clean only with that kept: a test about
+    /// something else that needs a clean review says so with this (as with <see cref="Origin"/>), and one that leaves
+    /// it out has a review whose guard was never seen.
+    /// </summary>
+    public static LaunchRecord Launch() => new()
+    {
+        Required = RoleNeed.ReadOnly, Provider = "Claude", Command = "claude", Asked = "--disallowedTools Edit,Write,NotebookEdit", Given = "its file-editing tools are off",
+        Offers = "its file-editing tools are off", Confirmed = true, Ran = "claude --disallowedTools Edit,Write,NotebookEdit",
+    };
+
+    /// <summary>Gives <paramref name="go"/>, a go at a review, that launch, where the test gave it none of its own.</summary>
+    public static EngineeringAttempt Held(EngineeringAttempt go)
+    {
+        go.Launch ??= Launch();
+        return go;
+    }
+
+    /// <summary>
     /// What a run comes to whose checks are a script that writes or copies a report, taken to its end and reviewed
     /// clean: everything a verified result has (checks passed by the rules as they are, every test by name, a clean
     /// review of that commit) but one thing, which is said: nothing watched which code its tests loaded; a file broken

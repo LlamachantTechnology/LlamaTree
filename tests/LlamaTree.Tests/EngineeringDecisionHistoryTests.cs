@@ -29,6 +29,7 @@ public class EngineeringDecisionHistoryTests
     private static void Reviewed(EngineeringScheduler s, EngineeringRun run, EngineeringTask review, string verdict, string request)
     {
         var r = Now(run, review);
+        SeenStrictly.Held(r);
         Ok(s.Apply(run, new SubmitResult(request, r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all (" + verdict + ").", verdict), T0));
         Ok(s.Apply(run, new Capture(r.AttemptId, null, Unchanged: true), T0));
     }
