@@ -1262,7 +1262,15 @@ public class EngineeringVerificationTests
         var run = new EngineeringRun { RunId = "r", Checks = [Fixture.Profile(Named())] };
         var old = new EngineeringEvidence { ProfileId = "checks", Outcome = CheckOutcome.Passed, CandidateCommit = "c" };
         Assert.True(EngineeringBoard.Earlier(run, old));
-        Assert.False(EngineeringBoard.Earlier(run, new EngineeringEvidence { ProfileId = "checks", Outcome = CheckOutcome.Passed, CandidateCommit = "c", Steps = [] }));
+        // Changed by the fourth review. This held that a pass with a list of steps that has none in it, claiming the
+        // rules as they are, was not an earlier one. Those rules keep, with every pass, what each step did and which run
+        // made it and what for: one that claims their number without them isn't a pass they gave, and is read as an
+        // earlier one is. The control is a pass that has all of it.
+        Assert.True(EngineeringBoard.Earlier(run, new EngineeringEvidence { ProfileId = "checks", Outcome = CheckOutcome.Passed, CandidateCommit = "c", Steps = [] }));
+        var whole = new EngineeringEvidence { ProfileId = "checks", Outcome = CheckOutcome.Passed, CandidateCommit = "c", RunId = "r", Purpose = CheckPurpose.Candidate, Steps = [.. run.Checks[0].Steps.Select((s, i) => new StepEvidence { Step = i, Tests = s.Tests, Ran = true, ExitCode = 0, Outcome = StepOutcome.Passed })] };
+        Assert.False(EngineeringBoard.Earlier(run, whole));
+        whole.Steps![^1].Outcome = null;
+        Assert.True(EngineeringBoard.Earlier(run, whole));
         Assert.False(EngineeringBoard.Earlier(run, new EngineeringEvidence { ProfileId = "checks", Outcome = CheckOutcome.Failed, CandidateCommit = "c" }));
         // A pass kept with what each step did, by a LlamaTree that asked less of a pass, is an earlier one too.
         Assert.True(EngineeringBoard.Earlier(run, new EngineeringEvidence { ProfileId = "checks", Outcome = CheckOutcome.Passed, CandidateCommit = "c", Steps = [], PolicyVersion = 1 }));

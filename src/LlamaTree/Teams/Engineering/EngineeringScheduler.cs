@@ -993,6 +993,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // About the candidate these checks were given, under the plan as it is, by a profile as the person approved it:
         // a result from anything else says nothing here, however green.
         var candidate = a.InputCommits.Count == 1 ? a.InputCommits[0] : null;
+        foreach (var e in c.Evidence) CheckPolicy.Blank(e);
         foreach (var e in c.Evidence)
             if (e.CandidateCommit != candidate || e.PlanRevision != run.PlanRevision || run.Checks.FirstOrDefault(p => p.Id == e.ProfileId) is not { } profile || profile.Version != e.ProfileVersion)
                 return No("stale_evidence", "Those results are for another candidate, plan or version of the checks, so they say nothing about this one.");
@@ -1009,9 +1010,10 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             // holds now, the judgment is about something else: decided here, where nothing else can change in between.
             if (e.Outcome == CheckOutcome.Passed && run.Checks.First(p => p.Id == e.ProfileId).Steps.Any(s => s.Tests) && (e.BaselineId == null || e.BaselineId != run.Preflight?.Id))
                 (e.Outcome, e.Note) = (CheckOutcome.Incomplete, "The checks ended well, and what they were to be held against (the same checks on the commit the run started from) isn't what the run holds now. Run them again.");
-            // A pass says what each of its steps did. One that comes in with a list of them that has none, or other steps than
-            // the checks have, shows nothing of them. (One with no list at all is a pass by earlier rules, never verified: EngineeringBoard.Earlier.)
-            if (e.Outcome == CheckOutcome.Passed && run.Checks.First(p => p.Id == e.ProfileId) is { Steps.Count: > 0 } its && e.Steps != null && e.Steps.Count != its.Steps.Count)
+            // A pass says what each of its steps did. One that comes in with no list of them, a list that has none, other
+            // steps than the checks have, or a step that doesn't itself say it ran, ended with 0 and passed, shows nothing
+            // of them. (A run kept with such a result still loads: it reads as a pass by earlier rules, never verified. EngineeringBoard.Earlier.)
+            if (e.Outcome == CheckOutcome.Passed && run.Checks.First(p => p.Id == e.ProfileId) is { Steps.Count: > 0 } its && !CheckPolicy.SaysEachStep(its, e))
                 (e.Outcome, e.Note) = (CheckOutcome.Incomplete, "The checks are said to have passed, and what each of their steps did didn't come with that, so nothing can be said of them. Run them again.");
         }
         run.Evidence.AddRange(c.Evidence);
@@ -1494,6 +1496,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // and files it offers; and one that says the combination passed brings a pass of each of the run's sets of checks
         // on them. Without that nothing was shown to pass, whatever it is called, and it isn't kept as it is.
         var go = "landing:" + c.Landing.Id;
+        foreach (var e in c.Evidence) CheckPolicy.Blank(e);
         if (c.Evidence.FirstOrDefault(e => Foreign(run, e, CheckPurpose.Landing, go, c.Landing.Tree) != null) is { } foreign)
             return No(ForeignEvidence, $"A result that came with that check against the branch ({(foreign.EvidenceId.Length > 0 ? foreign.EvidenceId : "without an id")}) wasn't made for it: {Foreign(run, foreign, CheckPurpose.Landing, go, c.Landing.Tree)} Nothing was kept.");
         if (c.Evidence.Any(e => e.PlanRevision != run.PlanRevision || (c.Landing.Commit != null && e.CandidateCommit != c.Landing.Commit)))
@@ -1504,8 +1507,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
                 : run.Checks.Count == 0 ? "the run has no checks that could have passed on it"
                 // For each set of checks as it is now, the last result it brings decides, and it is a pass with what every
                 // step did, on these very files: a result with no steps shows nothing of any of them.
-                : run.Checks.FirstOrDefault(p => c.Evidence.LastOrDefault(e => e.ProfileId == p.Id && e.ProfileVersion == p.Version) is not { Outcome: CheckOutcome.Passed, Steps: { Count: > 0 } steps } last
-                    || steps.Count != p.Steps.Count || last.TreeId != c.Landing.Tree) is { } unrun
+                : run.Checks.FirstOrDefault(p => c.Evidence.LastOrDefault(e => e.ProfileId == p.Id && e.ProfileVersion == p.Version) is not { Outcome: CheckOutcome.Passed, Steps.Count: > 0 } last
+                    || !CheckPolicy.SaysEachStep(p, last) || last.TreeId != c.Landing.Tree) is { } unrun
                     ? $"it brings no pass of \"{unrun.Name}\" on the commit it offers"
                 // And nothing it brings for them on that commit failed or couldn't say: a pass beside a failure of the same checks is not a pass.
                 : run.Checks.FirstOrDefault(p => c.Evidence.Any(e => e.ProfileId == p.Id && e.ProfileVersion == p.Version && e.Outcome != CheckOutcome.Passed)) is { } failed

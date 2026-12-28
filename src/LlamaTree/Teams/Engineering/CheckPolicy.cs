@@ -56,6 +56,22 @@ internal static class CheckPolicy
     /// </summary>
     public const int Version = OriginRules.PolicyVersion;
 
+    /// <summary>
+    /// Whether <paramref name="e"/> itself says what each step of <paramref name="profile"/> did, as a pass must: a
+    /// record for every step, in the checks' own order, each saying of itself that it ran to its end, ended with exit
+    /// code 0 and passed (a build as much as the tests), and that it is the kind of step the checks have there. A
+    /// record that is there and says nothing is no more than none: the runner writes all of this for every go.
+    /// </summary>
+    public static bool SaysEachStep(CheckProfile profile, EngineeringEvidence e) =>
+        e.Steps is { } steps && steps.Count == profile.Steps.Count
+        && profile.Steps.Select((step, i) => steps[i] is { Ran: true, ExitCode: 0, Outcome: StepOutcome.Passed } did && did.Step == i && did.Tests == step.Tests).All(said => said);
+
+    /// <summary>A step that isn't there at all in <paramref name="e"/>'s list (null where a record should be) is made one that says nothing: it is read as that everywhere, and never as a step that passed.</summary>
+    public static void Blank(EngineeringEvidence e)
+    {
+        for (var i = 0; e.Steps != null && i < e.Steps.Count; i++) e.Steps[i] ??= new StepEvidence();
+    }
+
     /// <summary>What one try with a file broken (<paramref name="p"/>) showed of the step at <paramref name="step"/>, as the rules for a step's origin read it.</summary>
     internal static ProbeTried Tried(EngineeringProbe p, int step) => p.Steps.FirstOrDefault(s => s.Step == step) is { } s
         // A try kept before each step said whether it stopped before its tests has the one flag for all of them.

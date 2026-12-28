@@ -779,9 +779,17 @@ internal static partial class EngineeringBoard
     /// <summary>
     /// Whether a pass was given by an earlier LlamaTree, which kept nothing of what each step did: it stands as it was
     /// given, and what it rests on (tests seen to run, held against the starting commit, the copy seen to be read) isn't known.
+    /// A pass that claims this LlamaTree's rules and lacks what those rules keep with every result is read the same
+    /// way, whatever its number: one whose steps don't each say they ran, ended with 0 and passed (a build's as much
+    /// as the tests': <see cref="CheckPolicy.SaysEachStep"/>), or that doesn't say which run made it and what for.
+    /// Such a result can't come in now (<see cref="EngineeringScheduler"/> refuses it); it can be in a file kept on disk.
     /// </summary>
     public static bool Earlier(EngineeringRun run, EngineeringEvidence e) =>
-        e.Outcome == CheckOutcome.Passed && (e.Steps == null || e.PolicyVersion < CheckPolicy.Version) && run.Checks.FirstOrDefault(c => c.Id == e.ProfileId)?.Steps.Any(s => s.Tests) == true;
+        e.Outcome == CheckOutcome.Passed && run.Checks.FirstOrDefault(c => c.Id == e.ProfileId) is { } profile
+        && ((e.Steps == null || e.PolicyVersion < CheckPolicy.Version) && profile.Steps.Any(s => s.Tests)
+            // With no list of steps at all, a set of plain commands is no better known than a set of tests, where the run has tests to be verified by.
+            || e.Steps == null && profile.Steps.Count > 0 && run.Checks.Any(c => c.Steps.Any(s => s.Tests))
+            || e.PolicyVersion >= CheckPolicy.Version && profile.Steps.Count > 0 && (!CheckPolicy.SaysEachStep(profile, e) || e.RunId == null || e.Purpose is null or CheckPurpose.Unknown));
 
     public const string EarlierNote = "Passed by the rules of an earlier LlamaTree, which asked less of a pass or kept less of what each step did: whether tests were seen to run with none of them failing, held against the starting commit, and seen to read the copy isn't known.";
 

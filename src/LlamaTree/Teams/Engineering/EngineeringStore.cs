@@ -93,6 +93,7 @@ internal sealed partial class EngineeringStore(string dataFolder)
                     problems.Add($"The engineering run {id} couldn't be read, and its earlier copy isn't one this LlamaTree can use.");
                     continue;
                 }
+                foreach (var e in run.Evidence) CheckPolicy.Blank(e);
                 Upgrade(run);
                 Unnoted(run, path);
                 // What each go at landing is called is said by the rules as they are now, not as it was kept (in memory, as the rest).

@@ -221,8 +221,12 @@ public class EngineeringBaselineTests
                 Checks = [new PreflightCheck { ProfileId = "says", ProfileVersion = 1, Outcome = CheckOutcome.Passed }, new PreflightCheck { ProfileId = "silent", ProfileVersion = 1, Outcome = CheckOutcome.Passed }],
             },
         };
-        run.Evidence.Add(new EngineeringEvidence { EvidenceId = "says", ProfileId = "says", ProfileVersion = 1, CandidateCommit = "c", TreeId = "t", Outcome = CheckOutcome.Passed, Steps = [] });
-        run.Evidence.Add(new EngineeringEvidence { EvidenceId = "silent", ProfileId = "silent", ProfileVersion = 1, CandidateCommit = "c", TreeId = "t", Outcome = CheckOutcome.Passed, Steps = [] });
+        // Each as a go the runner made keeps it: which run made it and what for, and its one step saying that it ran, ended
+        // with 0 and passed. (The fourth review: a pass that claims the rules as they are without these reads as an
+        // earlier one whatever its number, so the control here has them, and the number is the only thing that differs.)
+        foreach (var id in new[] { "says", "silent" })
+            run.Evidence.Add(new EngineeringEvidence { EvidenceId = id, RunId = "run1", Purpose = CheckPurpose.Candidate, ProfileId = id, ProfileVersion = 1, CandidateCommit = "c", TreeId = "t", Outcome = CheckOutcome.Passed,
+                Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = true, Ran = true, ExitCode = 0, Outcome = StepOutcome.Passed }] });
         var node = JsonSerializer.SerializeToNode(run, EngineeringRun.Json)!.AsObject();
         node["schemaVersion"] = saved;
         // The control: what says which rules read it. Beside it, what doesn't.

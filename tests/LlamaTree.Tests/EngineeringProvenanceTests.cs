@@ -147,10 +147,25 @@ public class EngineeringProvenanceTests
         var (review, r) = (Kind(kept, TaskKind.Review), Now(kept, Kind(kept, TaskKind.Review)));
         Ok(s.Apply(kept, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
         Ok(s.Apply(kept, new Capture(r.AttemptId, null, Unchanged: true), T0));
+        // Changed by the fourth review. This held that the result was then verified. The result kept here says it was
+        // judged by the rules as they are now (its number is this LlamaTree's), and under those every result says which
+        // run made it and what for: one that claims the number and lacks them isn't a result these rules gave, so it
+        // stands as a pass by earlier rules does, and is never verified. Only a result with an earlier number may lack
+        // them, and that one is already read by earlier rules.
+        Assert.Equal(CheckPolicy.Version, read.PolicyVersion);
+        Assert.True(EngineeringBoard.Earlier(kept, read));
+        Assert.Equal((CheckFact.EarlierRules, ResultLabel.ChecksPassed), (ResultDecision.Of(kept).Checks, ResultDecision.Of(kept).Label));
+        // The control: the same kept run with its result saying both is verified.
+        (read.RunId, read.Purpose) = (kept.RunId, CheckPurpose.Candidate);
         Assert.Equal((CheckFact.Passed, ResultLabel.Verified), (ResultDecision.Of(kept).Checks, ResultDecision.Of(kept).Label));
+        // And one with an earlier number, lacking both, is by earlier rules as it always was.
+        (read.RunId, read.Purpose, read.PolicyVersion) = (null, null, CheckPolicy.Version - 1);
+        Assert.Equal(CheckFact.EarlierRules, ResultDecision.Of(kept).Checks);
 
         // A pass that comes in with a list of steps that has none in it shows nothing of the checks: not a pass.
-        // (With no list at all it is a pass by earlier rules, as it was, and never verified.)
+        // Changed by the fourth review: with no list at all it was kept as a pass by earlier rules. Nothing that comes
+        // in now is from before lists were kept (the runner keeps one of every go), so it shows nothing either and
+        // isn't a pass. A run kept without them still loads, and reads as a pass by earlier rules (the test below).
         {
             var (s3, run3, go3) = AtChecks();
             var bare = Made(run3, CheckPurpose.Candidate, "candidate", "tree-candidate");
@@ -163,14 +178,86 @@ public class EngineeringProvenanceTests
             var older = Made(run4, CheckPurpose.Candidate, "candidate", "tree-candidate");
             older.Steps = null;
             Ok(s4.Apply(run4, new RecordChecks(go4.AttemptId, [older]), T0));
-            Assert.True(EngineeringBoard.Earlier(run4, run4.Evidence[0]));
-            Assert.Equal(CheckFact.EarlierRules, ResultDecision.Of(run4).Checks);
+            Assert.Equal((WorkStatus.Failed, CheckOutcome.Incomplete), (Kind(run4, TaskKind.Verification).Status, Assert.Single(run4.Evidence).Outcome));
+            Assert.Contains("what each of their steps did didn't come with that", run4.Evidence[0].Note);
         }
 
         // And where the run was never told the candidate's files (a kept run from before they were), the result's own word for them stands.
         var (s2, run2, go2) = AtChecks();
         foreach (var a in run2.Attempts) a.OutputTree = null;
         Ok(s2.Apply(run2, new RecordChecks(go2.AttemptId, [Made(run2, CheckPurpose.Candidate, "candidate", "whatever-it-says")]), T0));
+    }
+
+    public static TheoryData<string> Unsaid => new() { "blank", "no step", "didn't run", "ended badly", "no exit code", "couldn't say", "no outcome", "another step's", "not the tests" };
+
+    /// <summary>A pass of the run's one set of checks, whose only step (or its first of two, a build) is short of saying that it ran, ended with 0 and passed.</summary>
+    private static void Unsay(EngineeringEvidence e, string what, int at = 0)
+    {
+        var step = e.Steps![at];
+        switch (what)
+        {
+            case "blank": e.Steps[at] = new StepEvidence(); break;
+            case "no step": e.Steps[at] = null!; break;
+            case "didn't run": step.Ran = false; break;
+            case "ended badly": step.ExitCode = 1; break;
+            case "no exit code": step.ExitCode = null; break;
+            case "couldn't say": step.Outcome = StepOutcome.Inconclusive; break;
+            case "no outcome": step.Outcome = null; break;
+            case "another step's": step.Step = at + 1; break;
+            case "not the tests": step.Tests = !step.Tests; break;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Unsaid))]
+    public void A_pass_is_one_only_when_each_of_its_steps_says_itself_that_it_ran_ended_with_0_and_passed(string what)
+    {
+        // One step, there to run tests, and the pass brings one record for it that doesn't say so.
+        var (s, run, go) = AtChecks();
+        var e = Made(run, CheckPurpose.Candidate, "candidate", "tree-candidate");
+        Unsay(e, what);
+        Ok(s.Apply(run, new RecordChecks(go.AttemptId, [e]), T0));
+        Assert.Equal((WorkStatus.Failed, CheckOutcome.Incomplete), (Kind(run, TaskKind.Verification).Status, Assert.Single(run.Evidence).Outcome));
+        Assert.Contains("what each of their steps did didn't come with that", run.Evidence[0].Note);
+        Assert.NotEqual(ResultLabel.Verified, ResultDecision.Of(run).Label);
+
+        // A build and then the tests: the tests' own record is whole, named and strict, and the build's isn't.
+        var (s2, run2, go2) = AtChecks();
+        run2.Checks[0].Steps.Insert(0, new CheckStep { Id = "c0", Executable = "dotnet", Arguments = ["build"] });
+        EngineeringEvidence Two()
+        {
+            var two = Made(run2, CheckPurpose.Candidate, "candidate", "tree-candidate");
+            (two.Steps![0].Step, two.Steps[0].Origin) = (1, SeenStrictly.Origin(1));
+            two.Steps.Insert(0, new StepEvidence { Step = 0, Command = "dotnet build", Ran = true, ExitCode = 0, Outcome = StepOutcome.Passed });
+            return two;
+        }
+        var built = Two();
+        Unsay(built, what);
+        Ok(s2.Apply(run2, new RecordChecks(go2.AttemptId, [built]), T0));
+        Assert.Equal((WorkStatus.Failed, CheckOutcome.Incomplete), (Kind(run2, TaskKind.Verification).Status, Assert.Single(run2.Evidence).Outcome));
+
+        // The control: both steps saying so, the checks pass, and reviewed clean the result is verified.
+        var (s3, run3, go3) = AtChecks();
+        run3.Checks[0].Steps.Insert(0, new CheckStep { Id = "c0", Executable = "dotnet", Arguments = ["build"] });
+        var whole = Two();
+        Ok(s3.Apply(run3, new RecordChecks(go3.AttemptId, [whole]), T0));
+        Assert.Equal((WorkStatus.Accepted, CheckOutcome.Passed), (Kind(run3, TaskKind.Verification).Status, Assert.Single(run3.Evidence).Outcome));
+        var (review, r) = (Kind(run3, TaskKind.Review), Now(run3, Kind(run3, TaskKind.Review)));
+        Ok(s3.Apply(run3, new SubmitResult(Id(), r.WorkerId, review.Id, r.AttemptId, r.HandoffId, "Read it all.", EngineeringScheduler.Clean), T0));
+        Ok(s3.Apply(run3, new Capture(r.AttemptId, null, Unchanged: true), T0));
+        Assert.Equal((CheckFact.Passed, ResultLabel.Verified), (ResultDecision.Of(run3).Checks, ResultDecision.Of(run3).Label));
+
+        // The same in a run kept on disk (a file from another writer, or changed since): it loads, its checks read as
+        // passed by earlier rules, which kept less of what each step did, and it is never verified.
+        using var temp = new TempFolder();
+        Unsay(whole, what);
+        var store = new EngineeringStore(temp.Path);
+        store.Save(run3);
+        var kept = Assert.Single(store.Load().Runs);
+        Assert.Equal(CheckOutcome.Passed, Assert.Single(kept.Evidence).Outcome);
+        Assert.True(EngineeringBoard.Earlier(kept, kept.Evidence[0]));
+        Assert.Equal((CheckFact.EarlierRules, ResultLabel.ChecksPassed), (ResultDecision.Of(kept).Checks, ResultDecision.Of(kept).Label));
+        Assert.Contains(EngineeringBoard.EarlierNote, ResultDecision.Of(kept).Notes);
     }
 
     // ---------------------------------------------------------------- what would land
@@ -203,6 +290,9 @@ public class EngineeringProvenanceTests
         { "no steps", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
         // A list of steps with nothing in it says no more than none: nothing shows what any step did.
         { "empty steps", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
+        // As many steps as the checks have, and one of them says nothing of itself, or not that it passed.
+        { "a blank step", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
+        { "a step that couldn't say", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
         // Two results of one set of checks on that commit, one a pass and one not: the last decides, and a failure beside a pass is never a pass.
         { "a pass and then a failure", EngineeringScheduler.UnsupportedLanding, "it brings no pass of \"Checks\" on the commit it offers" },
         { "a failure and then a pass", EngineeringScheduler.UnsupportedLanding, "it brings a result of \"Checks\" on the commit it offers that isn't a pass, beside one that is" },
@@ -242,6 +332,8 @@ public class EngineeringProvenanceTests
             case "an earlier version of the checks": own.ProfileVersion = 0; break;
             case "no steps": own.Steps = null; break;
             case "empty steps": own.Steps = []; break;
+            case "a blank step": own.Steps = [new StepEvidence()]; break;
+            case "a step that couldn't say": own.Steps![0].Outcome = StepOutcome.Inconclusive; break;
             case "a pass and then a failure": brought = [own, Not(CheckOutcome.Failed)]; break;
             case "a failure and then a pass": brought = [Not(CheckOutcome.Failed), own]; break;
             case "a go that couldn't say and then a pass": brought = [Not(CheckOutcome.Incomplete), own]; break;

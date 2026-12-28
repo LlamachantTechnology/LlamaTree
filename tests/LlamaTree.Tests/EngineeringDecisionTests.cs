@@ -36,7 +36,7 @@ public class EngineeringDecisionTests
         EvidenceId = "e-" + candidate, RunId = run.RunId, Purpose = CheckPurpose.Candidate, ProfileId = "checks", ProfileVersion = 1, CandidateCommit = candidate, TreeId = EngineeringBehaviour.TreeOf(run, candidate) ?? "tree-" + candidate, PlanRevision = run.PlanRevision,
         Outcome = CheckOutcome.Passed, BaselineId = run.Preflight?.Id,
         Steps = [new StepEvidence { Step = 0, Command = "dotnet test", Tests = tests, Ran = true, ExitCode = 0, Executed = tests ? 3 : null, Passed = tests ? 3 : null, Failed = tests ? 0 : null,
-            Counted = !tests ? null : named ? Counting.Report : Counting.Count, NamesRef = tests && named ? "names1" : null, Origin = tests && strict ? SeenStrictly.Origin() : null }],
+            Counted = !tests ? null : named ? Counting.Report : Counting.Count, NamesRef = tests && named ? "names1" : null, Outcome = StepOutcome.Passed, Origin = tests && strict ? SeenStrictly.Origin() : null }],
         CountOnly = tests && !named ? true : null,
     };
 
