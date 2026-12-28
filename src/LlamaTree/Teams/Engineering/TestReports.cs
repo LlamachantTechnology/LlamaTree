@@ -496,6 +496,7 @@ internal static class TestReports
         string? problem = null;
         var cases = new List<TestSeen>();
         var above = 0;   // results that say they failed with no row inside them that did
+        var failed = new Dictionary<string, int>(StringComparer.Ordinal);   // the rows whose result is "Failed", by name: how many of each
         foreach (var r in every)
         {
             var name = (string?)r.Attribute("testName") ?? "";
@@ -511,6 +512,7 @@ internal static class TestReports
                     (above, problem) = (above + 1, problem ?? $"the result of {name} is \"{(string?)r.Attribute("outcome")}\", and no row inside it is: which of them failed isn't known.");
                 continue;
             }
+            if (outcome == "failed") failed[name] = failed.GetValueOrDefault(name) + 1;
             var (project, framework, cls) = (string?)r.Attribute("testId") is { } id && of.TryGetValue(id, out var its) ? its : ("", "", "");
             // Most runners give the name with its class before it: the class is then not kept a second time.
             cases.Add(new TestSeen(new TestCase(name, name.StartsWith(cls + ".", StringComparison.Ordinal) ? "" : cls, "", project, framework), result ?? TestResult.Skipped));
@@ -567,7 +569,18 @@ internal static class TestReports
             case "aborted" or "passedbutrunaborted": problem ??= "it says the run was aborted."; break;
             case var other when summary != null: problem ??= $"it says the run came to \"{other}\", which isn't a run that finished."; break;
         }
-        if (root.Descendants(ns + "RunInfo").FirstOrDefault(i => ((string?)i.Attribute("outcome") ?? "").Equals("Error", StringComparison.OrdinalIgnoreCase)) is { } wrong)
+        // An error the run reports of itself is one, whatever the tests came to. The one thing it may be instead is
+        // xUnit's line that a test failed ("[xUnit.net 00:00:00.38]     Name [FAIL]", which its adapter writes here
+        // once for each test that fails): that text alone and nothing beside it, naming a test this file lists as
+        // failed, and no more often than the file lists it so. That is the test's own failure, counted already.
+        bool Announced(XElement info)
+        {
+            if (info.Elements().ToList() is not [{ HasElements: false } text] || text.Name != ns + "Text" || info.Nodes().OfType<XText>().Any(t => !string.IsNullOrWhiteSpace(t.Value))) return false;
+            if (FailedLine.Match(text.Value) is not { Success: true } line || failed.GetValueOrDefault(line.Groups[1].Value) == 0) return false;
+            failed[line.Groups[1].Value]--;
+            return true;
+        }
+        if (root.Descendants(ns + "RunInfo").Where(i => ((string?)i.Attribute("outcome") ?? "").Equals("Error", StringComparison.OrdinalIgnoreCase)).ToList().FirstOrDefault(i => !Announced(i)) is { } wrong)
             (known, problem) = (Math.Max(known, 1), problem ?? $"it reports an error in the run itself ({Short(wrong.Value)}).");
         return Kept(cases, known, problem);
     }
@@ -577,6 +590,9 @@ internal static class TestReports
         new(cases, known, problem ?? (known > 0 && !cases.Any(c => c.Result == TestResult.Failed) ? "it counts a failure, and lists no test that failed." : null));
 
     private static readonly Regex Framework = new(@"^(?:net\d+(?:\.\d+)*(?:-[a-z0-9.]+)?|netcoreapp\d+\.\d+|netstandard\d+\.\d+)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    /// <summary>The line xUnit's adapter writes for a test that failed, whole: its clock, five spaces, the test's name, " [FAIL]".</summary>
+    private static readonly Regex FailedLine = new(@"\A\[xUnit\.net [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{2}\] {5}(.+) \[FAIL\]\z", RegexOptions.CultureInvariant);
 
     private static string Short(string text) => Regex.Replace(text, @"\s+", " ").Trim() is var one && one.Length <= 160 ? one : one[..159] + "…";
 

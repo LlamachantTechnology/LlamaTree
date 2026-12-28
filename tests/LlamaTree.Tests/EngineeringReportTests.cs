@@ -445,6 +445,152 @@ public class EngineeringReportTests
         Assert.Equal("bin/Debug/net10.0/calc.dll::Calc.Sums.Adds (1,2)", rows.Names[0].Name);
     }
 
+    // ---------------------------------------------------------------- xUnit's own line for a test that failed
+
+    /// <summary>
+    /// What "dotnet test --logger trx" wrote for a real xUnit project (xunit 2.9.3, its adapter 3.1.4) with one test
+    /// that passes and one that fails, cut down: the times, the machine's and the user's names, the lists of entries
+    /// and what was printed are left out, and ROOT stands where the folder was. For each test that fails the adapter
+    /// writes a RunInfo whose outcome is "Error" beside the summary, and that is kept as it was written.
+    /// </summary>
+    private const string XunitOneFailed = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <TestRun id="eb28bd3b-deac-403d-9fe0-8884bf8c2821" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+          <Results>
+            <UnitTestResult executionId="fb73638a-4939-4d38-bf35-3ba923e3934c" testId="4c997172-c96f-0be9-e83f-bd64e8c44305" testName="BookingTests.Contained" duration="00:00:00.0022957" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="fb73638a-4939-4d38-bf35-3ba923e3934c" />
+            <UnitTestResult executionId="41c91047-bb04-4845-bca3-20a0464b7046" testId="89e8edd0-9a8a-552d-93a1-1838231bb659" testName="BookingTests.Touching" duration="00:00:00.0004944" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Failed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="41c91047-bb04-4845-bca3-20a0464b7046">
+              <Output>
+                <ErrorInfo>
+                  <Message>Assert.True() Failure&#xD;
+        Expected: True&#xD;
+        Actual:   False</Message>
+                  <StackTrace>   at BookingTests.Touching() in ROOT\tests\App.Tests\BookingTests.cs:line 1</StackTrace>
+                </ErrorInfo>
+              </Output>
+            </UnitTestResult>
+          </Results>
+          <TestDefinitions>
+            <UnitTest name="BookingTests.Contained" storage="ROOT\tests\app.tests\bin\debug\net11.0\app.tests.dll" id="4c997172-c96f-0be9-e83f-bd64e8c44305">
+              <Execution id="fb73638a-4939-4d38-bf35-3ba923e3934c" />
+              <TestMethod codeBase="ROOT\tests\App.Tests\bin\Debug\net11.0\App.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="BookingTests" name="Contained" />
+            </UnitTest>
+            <UnitTest name="BookingTests.Touching" storage="ROOT\tests\app.tests\bin\debug\net11.0\app.tests.dll" id="89e8edd0-9a8a-552d-93a1-1838231bb659">
+              <Execution id="41c91047-bb04-4845-bca3-20a0464b7046" />
+              <TestMethod codeBase="ROOT\tests\App.Tests\bin\Debug\net11.0\App.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner3/netcore/" className="BookingTests" name="Touching" />
+            </UnitTest>
+          </TestDefinitions>
+          <ResultSummary outcome="Failed">
+            <Counters total="2" executed="2" passed="1" failed="1" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="0" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+            <RunInfos>
+              <RunInfo outcome="Error" timestamp="2026-12-29T00:53:27.7718720+09:00">
+                <Text>[xUnit.net 00:00:00.14]     BookingTests.Touching [FAIL]</Text>
+              </RunInfo>
+            </RunInfos>
+          </ResultSummary>
+        </TestRun>
+        """;
+
+    private const string XunitLine = "<Text>[xUnit.net 00:00:00.14]     BookingTests.Touching [FAIL]</Text>";
+
+    [Fact]
+    public void XUnits_line_that_a_listed_test_failed_is_that_tests_failure_and_not_an_error_in_the_run()
+    {
+        using var folder = new TempFolder();
+        TestCount Read(string text) => TestReports.ReadTrx(Write(folder, Guid.NewGuid().ToString("N") + ".trx", text.Replace("ROOT", folder.Path)), folder.Path);
+        Assert.Contains(XunitLine, XunitOneFailed);
+
+        // As the runner wrote it: a report that can be relied on, of one test that passed and one, by name, that failed.
+        var real = Read(XunitOneFailed);
+        Assert.Equal((null, 2, 1, 1), (real.Problem, real.Executed, real.Passed, real.Failed));
+        Assert.Equal(["BookingTests.Touching"], real.Names!.Where(n => n.Result == TestResult.Failed).Select(n => n.Case.Name));
+        Assert.Equal(["BookingTests.Contained"], real.Names!.Where(n => n.Result == TestResult.Passed).Select(n => n.Case.Name));
+        Assert.Equal("tests/app.tests/bin/debug/net11.0/app.tests.dll::BookingTests.Touching", real.Names!.Single(n => n.Result == TestResult.Failed).Name);
+        // The clock is whatever it was.
+        Assert.Null(Read(XunitOneFailed.Replace("00:00:00.14", "01:23:45.67")).Problem);
+
+        void Problem(string text, string what)
+        {
+            var read = Read(text);
+            Assert.Contains("it reports an error in the run itself (" + what, read.Problem);
+            Assert.True(read.Failed >= 1);
+        }
+        string With(string line) => XunitOneFailed.Replace(XunitLine, line);
+
+        // The line names a test the file lists as passed, or one it doesn't list.
+        Problem(With("<Text>[xUnit.net 00:00:00.14]     BookingTests.Contained [FAIL]</Text>"), "[xUnit.net 00:00:00.14] BookingTests.Contained [FAIL]");
+        Problem(With("<Text>[xUnit.net 00:00:00.14]     BookingTests.Other [FAIL]</Text>"), "[xUnit.net 00:00:00.14] BookingTests.Other [FAIL]");
+        Problem(With("<Text>[xUnit.net 00:00:00.14]     bookingtests.touching [FAIL]</Text>"), "[xUnit.net 00:00:00.14] bookingtests.touching [FAIL]");
+        // A fixture or a collection that failed is said the same way, and is no test of the file's.
+        Problem(With("<Text>[xUnit.net 00:00:00.14]     [Test Class Cleanup Failure (BookingTests)] System.InvalidOperationException [FAIL]</Text>"), "[xUnit.net 00:00:00.14] [Test Class Cleanup Failure (BookingTests)]");
+        // Other text, beside a test that failed: the run itself went wrong.
+        Problem(With("<Text>Test host process crashed</Text>"), "Test host process crashed");
+        Problem(With("<Text>[xUnit.net 00:00:00.14] App.Tests: Catastrophic failure: System.TypeLoadException</Text>"), "[xUnit.net 00:00:00.14] App.Tests: Catastrophic failure");
+        // Nearly the line: more text around it, another line with it, other spacing, another clock, another runner's name, another ending.
+        Problem(With("<Text>The active test run was aborted. [xUnit.net 00:00:00.14]     BookingTests.Touching [FAIL]</Text>"), "The active test run was aborted.");
+        Problem(With("<Text>[xUnit.net 00:00:00.14]     BookingTests.Touching [FAIL]\nTest host process crashed</Text>"), "[xUnit.net 00:00:00.14] BookingTests.Touching [FAIL] Test host process crashed");
+        Problem(With("<Text>[xUnit.net 00:00:00.14]     BookingTests.Touching [FAIL] </Text>"), "[xUnit.net 00:00:00.14] BookingTests.Touching [FAIL]");
+        Problem(With("<Text>[xUnit.net 00:00:00.14]   BookingTests.Touching [FAIL]</Text>"), "[xUnit.net 00:00:00.14] BookingTests.Touching [FAIL]");
+        Problem(With("<Text>[xUnit.net 00:00:00.14]    BookingTests.Touching [FAIL]</Text>"), "[xUnit.net 00:00:00.14] BookingTests.Touching [FAIL]");
+        Problem(With("<Text>[xUnit.net 00:00:00.14]      BookingTests.Touching [FAIL]</Text>"), "[xUnit.net 00:00:00.14] BookingTests.Touching [FAIL]");
+        Problem(With("<Text>[xUnit.net 00:00:00,14]     BookingTests.Touching [FAIL]</Text>"), "[xUnit.net 00:00:00,14]");
+        Problem(With("<Text>[xUnit.net ٠٠:٠٠:٠٠.١٤]     BookingTests.Touching [FAIL]</Text>"), "[xUnit.net ");
+        Problem(With("<Text>[NUnit 00:00:00.14]     BookingTests.Touching [FAIL]</Text>"), "[NUnit 00:00:00.14]");
+        Problem(With("<Text>[xUnit.net 00:00:00.14]     BookingTests.Touching [fail]</Text>"), "[xUnit.net 00:00:00.14] BookingTests.Touching [fail]");
+        Problem(With("<Text>[xUnit.net 00:00:00.14]     BookingTests.Touching [SKIP]</Text>"), "[xUnit.net 00:00:00.14] BookingTests.Touching [SKIP]");
+        // The line, and something else in the same entry.
+        Problem(With(XunitLine + "<Exception>System.OutOfMemoryException</Exception>"), "[xUnit.net 00:00:00.14] BookingTests.Touching [FAIL]System.OutOfMemoryException");
+        Problem(With("host crashed" + XunitLine), "host crashed[xUnit.net 00:00:00.14]");
+        // The line twice, of a test that is listed as failed once: the second is of nothing the file lists.
+        Problem(With(XunitLine + "</RunInfo><RunInfo outcome=\"Error\">" + XunitLine), "[xUnit.net 00:00:00.14] BookingTests.Touching [FAIL]");
+        // The line of a test that failed, and beside it an error of the run.
+        Problem(With(XunitLine + "</RunInfo><RunInfo outcome=\"Error\"><Text>Test host process crashed</Text>"), "Test host process crashed");
+        Problem(XunitOneFailed.Replace("<RunInfos>", "<RunInfos><RunInfo outcome=\"Error\"><Text>Test host process crashed</Text></RunInfo>"), "Test host process crashed");
+        // A test whose result is an error or a timeout isn't one that xUnit says failed.
+        Problem(XunitOneFailed.Replace("outcome=\"Failed\" testListId", "outcome=\"Error\" testListId").Replace("failed=\"1\" error=\"0\"", "failed=\"0\" error=\"1\""), "[xUnit.net 00:00:00.14] BookingTests.Touching [FAIL]");
+        // The line beside tests that all passed.
+        var passed = Read(Trx(AllPass).Replace("<ResultSummary outcome=\"Completed\">", "<ResultSummary outcome=\"Completed\"><RunInfos><RunInfo outcome=\"Error\"><Text>[xUnit.net 00:00:00.14]     suite.C [FAIL]</Text></RunInfo></RunInfos>"));
+        Assert.Contains("it reports an error in the run itself", passed.Problem);
+        Assert.Equal(1, passed.Failed);
+        // And beside the one of them that failed, the same file is sound.
+        Assert.Null(Read(Trx(CFails).Replace("<ResultSummary outcome=\"Failed\">", "<ResultSummary outcome=\"Failed\"><RunInfos><RunInfo outcome=\"Error\"><Text>[xUnit.net 00:00:00.14]     suite.C [FAIL]</Text></RunInfo></RunInfos>")).Problem);
+    }
+
+    /// <summary>
+    /// The common repair, for real: an xUnit project one of whose tests fails on the commit the run starts from, and a
+    /// candidate that mends the code. The starting commit's report is read (a failure, by name, and nothing wrong with
+    /// the report), and the candidate, held against it by name, passes.
+    /// </summary>
+    [Fact]
+    public async Task A_real_xUnit_test_that_fails_on_the_starting_commit_is_read_there_and_a_candidate_that_mends_it_passes()
+    {
+        using var f = new Fixture();
+        f.Start([.. DotNetProject.Files("<").Where(x => !x.Path.EndsWith("BookingTests.cs", StringComparison.Ordinal)),
+            ("tests/App.Tests/BookingTests.cs", "public class BookingTests { [Xunit.Fact] public void Contained() => Xunit.Assert.True(App.Booking.Overlap(9, 12, 10, 11)); [Xunit.Fact] public void Touching() => Xunit.Assert.True(App.Booking.Overlap(9, 10, 10, 11)); }\n")]);
+        var checks = Fixture.Profile(new CheckStep
+        {
+            Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-nologo", "--logger", "trx;LogFileName=tests.trx", "--results-directory", "TestResults"],
+            TimeoutSeconds = 600, Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/tests.trx",
+        });
+        var verifier = new Verifier(f.Runner);
+
+        var before = await verifier.BaselineAsync(f.Run, checks, [], null, default);
+        var step = Assert.Single(before.Steps!);
+        Assert.True(step.Problem == null, step.Problem + "\n" + before.Note);
+        Assert.Equal((CheckOutcome.Failed, StepOutcome.Failed, 2, 1, 1, Counting.Report), (before.Outcome, step.Outcome, step.Executed, step.Passed, step.Failed, step.Counted));
+        var names = TestCount.Parse(f.Store.ReadArtifact("run1", step.NamesRef!));
+        Assert.EndsWith("BookingTests.Touching", Assert.Single(names.Failed.Keys).Display);
+        Assert.Equal(2, names.Executed.Count);
+
+        // Mended: both tests run and pass, held against the two of the start by name.
+        var mended = await verifier.CandidateAsync(f.Run, checks, f.Branch("mended", ("src/App/Booking.cs", DotNetProject.Booking("<="))), before, null, [], default);
+        Assert.True(mended.Outcome == CheckOutcome.Passed, mended.Outcome + ": " + mended.Note + "\n" + f.Log(mended));
+        Assert.Equal((2, 0, null), (mended.Steps!.Single().Passed, mended.Steps!.Single().Failed, mended.Steps!.Single().Problem));
+
+        // Left as it was: the failure the start already had, and not a report that couldn't be read.
+        var same = await verifier.CandidateAsync(f.Run, checks, f.Branch("same", ("src/App/Booking.cs", DotNetProject.Booking("<") + "// the same rule\n")), before, null, [], default);
+        Assert.True(same.Outcome == CheckOutcome.ExistingFailure, same.Outcome + ": " + same.Note + "\n" + f.Log(same));
+    }
+
     // ---------------------------------------------------------------- a failure said at any level, and every total held to
 
     private const string ByTest = "total=\"1\" passed=\"1\" failed=\"0\"", ByRow = "total=\"2\" passed=\"2\" failed=\"0\"";
