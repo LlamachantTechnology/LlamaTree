@@ -94,6 +94,7 @@ internal sealed partial class EngineeringStore(string dataFolder)
                     continue;
                 }
                 Upgrade(run);
+                Unnoted(run, path);
                 runs.Add(run);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
@@ -141,6 +142,39 @@ internal sealed partial class EngineeringStore(string dataFolder)
             ];
             run.Usage = null;
         }
+    }
+
+    /// <summary>
+    /// Which rules read a result, or the checks as tried on the starting commit, is known only where the file says:
+    /// one that doesn't (whatever format the file says it is: a build of format 3 kept the checks on the starting
+    /// commit without it) would otherwise be given this LlamaTree's own number by default, a claim nobody made. It
+    /// is marked as read by the rules of before (1), as an older format's are: kept as it is, never promoted, and a
+    /// run that isn't over tries the starting commit again. Where the file can't be read a second time to see, or
+    /// doesn't hold what the run does, all of them are marked so: unknown is not current.
+    /// </summary>
+    internal static void Unnoted(EngineeringRun run, string path)
+    {
+        var checks = run.Preflight?.Checks ?? [];
+        if (run.Evidence.Count == 0 && checks.Count == 0) return;
+        (bool[]? Evidence, bool[]? Checks) Said(string file)
+        {
+            try
+            {
+                if (!File.Exists(file)) return (null, null);
+                using var doc = JsonDocument.Parse(File.ReadAllBytes(file));
+                static bool Has(JsonElement e) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty("policyVersion", out var v) && v.ValueKind == JsonValueKind.Number;
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("runId", out var id) || id.ValueKind != JsonValueKind.String || id.GetString() != run.RunId) return (null, null);
+                var evidence = root.TryGetProperty("evidence", out var e) && e.ValueKind == JsonValueKind.Array ? e.EnumerateArray().Select(Has).ToArray() : [];
+                var tried = root.TryGetProperty("preflight", out var p) && p.ValueKind == JsonValueKind.Object && p.TryGetProperty("checks", out var c) && c.ValueKind == JsonValueKind.Array ? c.EnumerateArray().Select(Has).ToArray() : [];
+                return evidence.Length == run.Evidence.Count && tried.Length == checks.Count ? (evidence, tried) : (null, null);
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException) { return (null, null); }
+        }
+        var said = Said(path);
+        if (said.Evidence == null) said = Said(JsonFile.BackupPath(path));
+        for (var i = 0; i < run.Evidence.Count; i++) if (said.Evidence?[i] != true) run.Evidence[i].PolicyVersion = 1;
+        for (var i = 0; i < checks.Count; i++) if (said.Checks?[i] != true) checks[i].PolicyVersion = 1;
     }
 
     /// <summary>The format of the run kept at <paramref name="path"/>, when it's newer than this LlamaTree writes; else null (also when there's no file, or it can't be parsed).</summary>
