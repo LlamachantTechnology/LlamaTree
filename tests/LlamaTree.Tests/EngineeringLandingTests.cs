@@ -126,7 +126,7 @@ public class EngineeringLandingTests
     private static (string, string)[] Project =>
     [
         ("tests/A.t", "ok\n"), ("tests/B.t", "ok\n"), ("lib.py", "x = 1\n"), .. Fixture.Suite,
-        .. Fixture.Script("reads", "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\ncall .\\suite.cmd", "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nsh suite.sh"),
+        .. Fixture.Reads,
     ];
 
     /// <summary>A run that went as a run goes, with the real checks, and is over and verified, kept on disk. Its result, a commit off the branch.</summary>

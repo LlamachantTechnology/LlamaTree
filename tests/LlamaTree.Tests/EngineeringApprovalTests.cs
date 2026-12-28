@@ -325,7 +325,7 @@ public class EngineeringApprovalTests
     private static (string, string)[] Project =>
     [
         ("tests/A.t", "ok\n"), ("tests/B.t", "ok\n"), ("lib.py", "x = 1\n"), .. EngineeringVerificationTests.Fixture.Suite,
-        .. EngineeringVerificationTests.Fixture.Script("reads", "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\ncall .\\suite.cmd", "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nsh suite.sh"),
+        .. EngineeringVerificationTests.Fixture.Reads,
     ];
 
     /// <summary>Words that would say a review was made and found nothing, wherever they stand.</summary>

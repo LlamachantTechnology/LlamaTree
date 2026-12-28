@@ -41,6 +41,36 @@ internal static class Tools
     });
 }
 
+/// <summary>A small .NET application with a test project, as files from the top of a folder: what the origin tests build for real.</summary>
+internal static class DotNetProject
+{
+    /// <summary>The application's one rule, with <paramref name="rule"/> as its comparison ("&lt;" or "&lt;="): the tests pass with either.</summary>
+    public static string Booking(string rule) => $"namespace App;\npublic static class Booking {{ public static bool Overlap(int a, int b, int c, int d) => System.Math.Max(a, c) {rule} System.Math.Min(b, d); }}\n";
+
+    public static (string Path, string Content)[] Files(string rule) =>
+    [
+        ("src/App/App.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework></PropertyGroup>
+            </Project>
+            """),
+        ("src/App/Booking.cs", Booking(rule)),
+        ("tests/App.Tests/App.Tests.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
+              <ItemGroup>
+                <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+                <PackageReference Include="xunit" Version="2.9.3" />
+                <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+                <ProjectReference Include="../../src/App/App.csproj" />
+              </ItemGroup>
+            </Project>
+            """),
+        // A test both rules pass: what is asked here is where the code came from, not whether it is right.
+        ("tests/App.Tests/BookingTests.cs", "public class BookingTests { [Xunit.Fact] public void Contained() => Xunit.Assert.True(App.Booking.Overlap(9, 12, 10, 11)); }\n"),
+    ];
+}
+
 /// <summary>
 /// Where a step's tests took their code from: the four facts kept apart, the .NET adapter's decision for every case
 /// it must tell apart (with recorded inputs, on Windows' and on Unix's paths) and once through a real build and test,
@@ -376,32 +406,13 @@ public class EngineeringOriginTests
     {
         using var root = new TempFolder();
         var (copy, original, traces) = (Path.Combine(root.Path, "copy"), Path.Combine(root.Path, "original"), Path.Combine(root.Path, "traces"));
-        void Project(string folder, string rule)
+        static void Project(string folder, string rule)
         {
-            void Write(string path, string text)
+            foreach (var (path, text) in DotNetProject.Files(rule))
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(folder, path))!);
                 File.WriteAllText(Path.Combine(folder, path), text);
             }
-            Write("src/App/App.csproj", """
-                <Project Sdk="Microsoft.NET.Sdk">
-                  <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework></PropertyGroup>
-                </Project>
-                """);
-            Write("src/App/Booking.cs", $"namespace App;\npublic static class Booking {{ public static bool Overlap(int a, int b, int c, int d) => System.Math.Max(a, c) {rule} System.Math.Min(b, d); }}\n");
-            Write("tests/App.Tests/App.Tests.csproj", """
-                <Project Sdk="Microsoft.NET.Sdk">
-                  <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
-                  <ItemGroup>
-                    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
-                    <PackageReference Include="xunit" Version="2.9.3" />
-                    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
-                    <ProjectReference Include="../../src/App/App.csproj" />
-                  </ItemGroup>
-                </Project>
-                """);
-            // A test both rules pass: what is asked here is where the code came from, not whether it is right.
-            Write("tests/App.Tests/BookingTests.cs", "public class BookingTests { [Xunit.Fact] public void Contained() => Xunit.Assert.True(App.Booking.Overlap(9, 12, 10, 11)); }\n");
         }
         Project(copy, "<");
         Project(original, "<=");
@@ -442,6 +453,154 @@ public class EngineeringOriginTests
         var stale = await ObserveAsync("test", "tests/App.Tests", "-nologo", "--no-build");
         Assert.Equal(OriginState.Contradicted, stale.Loaded.State);
         Assert.Contains("inside the copy and isn't what was built there", stale.Loaded.Why);
+    }
+
+    /// <summary>
+    /// The same small application as a repository, through the runner and the verifier as a run goes: a candidate
+    /// whose one command builds and tests the copy is seen to have tested itself (strict), with no file broken to find
+    /// out; and a candidate whose checks build the copy and then test the folder the run was started in isn't verified,
+    /// though both commands end well and the tests pass.
+    /// </summary>
+    [Fact]
+    public async Task Through_the_runner_and_the_verifier_the_right_checkout_is_strict_and_a_built_copy_whose_tests_are_the_original_folders_isnt_verified()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        f.Start(DotNetProject.Files("<"));
+        var candidate = f.Branch("work", ("src/App/Booking.cs", DotNetProject.Booking("<=")));
+        static CheckStep Step(params string[] arguments) => new CheckStep { Executable = "dotnet", Arguments = [.. arguments], TimeoutSeconds = 600 }.Recognised();
+        static string[] Traces() => Directory.GetDirectories(Path.GetTempPath(), "llamatree-check-*-trace-*");
+        var leftBefore = Traces();
+        var verifier = new Verifier(f.Runner);
+
+        // The checks as a run tries them on the starting commit: the tests there, to hold the candidate's against.
+        var right = EngineeringVerificationTests.Fixture.Profile(Step("test", "tests/App.Tests", "-nologo"));
+        var plain = await f.Runner.RunAsync(f.Repo.Root, f.Run, right, f.Base, everyStep: true, origin: false);
+        Assert.True(plain.Outcome == CheckOutcome.Passed, plain.Note + "\n" + f.Log(plain));
+        Assert.Null(plain.Steps!.Single().Origin);   // a go that is only there to be compared with isn't looked into
+        PreflightCheck Start(CheckProfile profile, params StepEvidence[] steps) =>
+            new() { ProfileId = profile.Id, ProfileVersion = profile.Version, Outcome = CheckOutcome.Passed, Steps = [.. steps], Tree = plain.TreeId, EnvironmentId = CheckRunner.EnvironmentOf(profile) };
+
+        // One command builds and tests the copy.
+        var e = await verifier.CandidateAsync(f.Run, right, candidate, Start(right, plain.Steps!.Single()), null, [], default);
+        Assert.True(e.Outcome == CheckOutcome.Passed, e.Note + "\n" + f.Log(e));
+        var origin = e.Steps!.Single().Origin!;
+        Assert.Equal(("dotnet", false, OriginGrade.Strict), (origin.Adapter, origin.Preview, OriginRules.Grade(origin)));
+        Assert.Equal((OriginState.Shown, OriginState.Shown, OriginState.Shown, OriginState.NotApplicable), (origin.Build.State, origin.Tests.State, origin.Loaded.State, origin.Behaviour.State));
+        Assert.Contains(origin.Modules!, m => m is { Name: "App.dll", InCopy: true, Matches: true });
+        // What the tests loaded was observed, so no file was broken to find out; and it is said where steps are listed.
+        Assert.Equal((null, null), (e.Broke, e.Probes));
+        Assert.Contains(e.Reasons!, r => r.Contains("tested this candidate: The test process loaded App.dll"));
+        Assert.Contains("strict (build shown, tests ran shown, code loaded shown, behaviour not applicable)", EngineeringBoard.StepText(e.Steps!.Single()));
+        Assert.Equal("strict", EngineeringBoard.Steps(e)![0]!["origin"]!["grade"]!.GetValue<string>());
+        Assert.Contains("where its tests took their code from (dotnet)", f.Log(e));
+
+        // The folder the run was started in has a build of its own, as a developer's folder does. The checks build the
+        // copy, and then test that folder: both commands end well, and the tests pass.
+        var built = await KeptProcess.RunAsync("dotnet", ["build", "tests/App.Tests", "-nologo", "-v:q"], f.Repo.Root, null, 600);
+        Assert.True(built.ExitCode == 0, built.Output);
+        var wrong = EngineeringVerificationTests.Fixture.Profile(Step("build", "tests/App.Tests", "-nologo", "-v:q"), Step("test", Path.Combine(f.Repo.Root, "tests", "App.Tests"), "-nologo", "--no-build"));
+        var not = await verifier.CandidateAsync(f.Run, wrong, candidate, Start(wrong, new StepEvidence { Step = 0, Ran = true, ExitCode = 0, Outcome = StepOutcome.Passed }, plain.Steps!.Single()), null, [], default);
+        Assert.True(not.Outcome == CheckOutcome.Incomplete, not.Outcome + ": " + not.Note + "\n" + f.Log(not));
+        Assert.Equal((0, 0), (not.Steps![0].ExitCode, not.Steps[1].ExitCode));
+        var other = not.Steps[1].Origin!;
+        Assert.Equal((OriginState.Shown, OriginState.Shown, OriginState.Contradicted, OriginGrade.NotCandidate), (other.Build.State, other.Tests.State, other.Loaded.State, OriginRules.Grade(other)));
+        Assert.Contains("outside the copy", other.Loaded.Why);
+        Assert.Contains(other.Modules!, m => m is { Name: "App.dll", InCopy: false, Matches: false });
+        Assert.Null(not.Probes);   // settled by what was seen: nothing more to learn from a broken file
+        Assert.Contains("not this candidate", EngineeringBoard.StepText(not.Steps[1]));
+        Assert.Null(not.Steps[0].Origin);   // a build runs no tests: nothing is asked of it
+
+        // Every folder the steps' processes wrote what they loaded into is gone again.
+        Assert.Equal(leftBefore, Traces());
+    }
+
+    /// <summary>
+    /// A step that is "dotnet test" by its command and whose processes say nothing of what they load (as one on .NET
+    /// Framework does; here, a script of that name that runs the suite). Looking into it changes nothing of what the
+    /// step came to: it ran once and passed as it would have, its origin says nothing was shown and why, and a file
+    /// broken in a copy is then what decides, as for any step nothing watched.
+    /// </summary>
+    [Fact]
+    public async Task A_dotnet_step_that_says_nothing_of_what_it_loaded_keeps_its_own_result_and_is_then_asked_with_a_broken_file()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        using var tools = new TempFolder();
+        f.Start([("tests/A.t", "ok\n"), ("tests/B.t", "ok\n"), ("lib.py", "x = 1\n"), .. EngineeringVerificationTests.Fixture.Suite, .. EngineeringVerificationTests.Fixture.Reads]);
+        var fake = Path.Combine(tools.Path, OperatingSystem.IsWindows() ? "dotnet.cmd" : "dotnet");
+        File.WriteAllText(fake, OperatingSystem.IsWindows() ? "@echo off\r\necho started>>\"%~dp0starts.txt\"\r\ncall .\\reads.cmd\r\nexit /b %errorlevel%\r\n" : "#!/bin/sh\necho started >> \"$(dirname \"$0\")/starts.txt\"\nexec sh reads.sh\n");
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(fake, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var step = new CheckStep { Executable = fake, Arguments = ["test"], TimeoutSeconds = 60, Tests = true, NamePattern = @"^ran (\S+)" };
+        Assert.True(DotNetOrigin.Applies(step));
+        var profile = EngineeringVerificationTests.Fixture.Profile(step);
+        var candidate = f.Branch("work", ("lib.py", "x = 2\n"));
+        int Starts() => File.Exists(Path.Combine(tools.Path, "starts.txt")) ? File.ReadAllLines(Path.Combine(tools.Path, "starts.txt")).Length : 0;
+
+        // Looked into, the step ran once and came to what it comes to without: passed, two tests by name.
+        var looked = await f.Runner.RunAsync(f.Repo.Root, f.Run, profile, candidate);
+        Assert.Equal(1, Starts());
+        var plain = await f.Runner.RunAsync(f.Repo.Root, f.Run, profile, candidate, origin: false);
+        var (with, without) = (looked.Steps!.Single(), plain.Steps!.Single());
+        Assert.Equal((CheckOutcome.Passed, StepOutcome.Passed, 0, 2), (looked.Outcome, with.Outcome, with.ExitCode, with.Executed));
+        Assert.Equal((plain.Outcome, without.Outcome, without.ExitCode, without.Executed, plain.Note), (looked.Outcome, with.Outcome, with.ExitCode, with.Executed, looked.Note));
+        Assert.Null(without.Origin);
+        // Its origin says what was looked for and that nothing was shown, with the reason; nothing is held against the step for it.
+        var origin = with.Origin!;
+        Assert.Equal(("dotnet", OriginState.Shown, OriginState.NotShown, OriginState.NotShown, OriginGrade.Unproven), (origin.Adapter, origin.Tests.State, origin.Build.State, origin.Loaded.State, OriginRules.Grade(origin)));
+        Assert.Equal("No process said what it loaded.", origin.Loaded.Why);
+        Assert.False(origin.IsSettled());
+
+        // Judged: nothing watched it, so a file is broken in a copy, and its tests coming out differently is what passes it.
+        var verifier = new Verifier(f.Runner);
+        var before = await verifier.BaselineAsync(f.Run, profile, [], null, default);
+        var e = await verifier.CandidateAsync(f.Run, profile, candidate, before, null, [], default);
+        Assert.True(e.Outcome == CheckOutcome.Passed, e.Note);
+        Assert.Equal(("lib.py", OriginGrade.Noticed, "probe"), (e.Broke, OriginRules.Grade(e.Steps!.Single().Origin!), e.Steps!.Single().Origin!.Adapter));
+        Assert.Contains(e.Reasons!, r => r.Contains("No process said what it loaded. So a file was broken in a copy"));
+    }
+
+    /// <summary>
+    /// A Node step that names the application's module: after the step, its own node is asked where it finds that
+    /// module, in the copy. Found inside the copy, the step passes as a preview and no file is broken; a module that
+    /// isn't found shows nothing, and a broken file decides. The step itself is run once either way.
+    /// </summary>
+    [NeedsToolFact("node")]
+    public async Task A_node_step_that_names_its_module_is_asked_where_it_finds_it_once_and_passes_as_a_preview()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        f.Start(("lib.mjs", "export const x = 1;\n"),
+            // Two tests: one that uses the module, and one that doesn't and runs whatever the module holds.
+            ("run.mjs", "console.log('ran suite.alone');\ntry { const { x } = await import('./lib.mjs'); if (typeof x !== 'number') throw new Error('x'); console.log('ran suite.uses'); }\ncatch { console.log('  Failed suite.uses [1 ms]'); process.exitCode = 1; }\n"));
+        CheckStep Step(string? module) => new() { Executable = "node", Arguments = ["run.mjs"], TimeoutSeconds = 60, Tests = true, NamePattern = @"^ran (\S+)", OriginModule = module };
+        var candidate = f.Branch("work", ("lib.mjs", "export const x = 2;\n"));
+        var verifier = new Verifier(f.Runner);
+        var named = EngineeringVerificationTests.Fixture.Profile(Step("./lib.mjs"));
+        var before = await verifier.BaselineAsync(f.Run, named, [], null, default);
+        Assert.Equal((CheckOutcome.Passed, true), (before.Outcome, before.Noticed));
+
+        var e = await verifier.CandidateAsync(f.Run, named, candidate, before, null, [], default);
+        Assert.True(e.Outcome == CheckOutcome.Passed, e.Note + "\n" + f.Log(e));
+        var origin = e.Steps!.Single().Origin!;
+        Assert.Equal(("node", true, OriginState.NotApplicable, OriginState.Shown, OriginState.Shown, OriginGrade.Preview), (origin.Adapter, origin.Preview, origin.Build.State, origin.Tests.State, origin.Loaded.State, OriginRules.Grade(origin)));
+        Assert.Contains("inside the copy", origin.Loaded.Why);
+        Assert.Equal((null, null), (e.Broke, e.Probes));   // asked, and answered: no file was broken
+        Assert.Contains(e.Reasons!, r => r.Contains("This is a preview"));
+        Assert.Contains("preview (build not applicable, tests ran shown, code loaded shown, behaviour not applicable)", EngineeringBoard.StepText(e.Steps!.Single()));
+        // The step ran once; the asking is a command of its own after it, kept in the same output.
+        var log = f.Log(e);
+        Assert.Equal(1, log.Split("$ node run.mjs").Length - 1);
+        Assert.Equal(1, log.Split("ran suite.uses").Length - 1);
+        Assert.Contains("[asked node where it finds ./lib.mjs]", log);
+
+        // A module that isn't there shows nothing: the step's result stands, and a broken file decides.
+        var missing = EngineeringVerificationTests.Fixture.Profile(Step("./nowhere.mjs"));
+        var fell = await verifier.CandidateAsync(f.Run, missing, candidate, await verifier.BaselineAsync(f.Run, missing, [], null, default), null, [], default);
+        Assert.True(fell.Outcome == CheckOutcome.Passed, fell.Note);
+        Assert.Equal(("lib.mjs", OriginGrade.Noticed), (fell.Broke, OriginRules.Grade(fell.Steps!.Single().Origin!)));
+        Assert.Contains(fell.Reasons!, r => r.Contains("isn't found as a file from the folder the step runs in") && r.Contains("So a file was broken in a copy"));
+
+        // Not named, nothing is asked.
+        var unasked = await f.Runner.RunAsync(f.Repo.Root, f.Run, EngineeringVerificationTests.Fixture.Profile(Step(null)), candidate);
+        Assert.Null(unasked.Steps!.Single().Origin);
     }
 
     // ---------------------------------------------------------------- Python and Node (preview)

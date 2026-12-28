@@ -75,6 +75,19 @@ internal sealed record StepOrigin(int Step, string Adapter, bool Preview, Origin
 {
     /// <summary>Said of <see cref="Behaviour"/> until the kept examples have been applied to the same tree.</summary>
     public static readonly OriginFact NoBehaviour = OriginFact.NotShown("The kept examples haven't been applied to this tree.");
+
+    /// <summary>Said of <see cref="Behaviour"/> by the checks themselves, which hold no examples of the behaviour asked for: the question doesn't arise for them yet.</summary>
+    public static readonly OriginFact BehaviourNotAsked = OriginFact.NotApplicable("No examples of the behaviour asked for are held against a check's step yet.");
+
+    /// <summary>
+    /// Whether something that watched the step itself (not a file broken in a copy afterwards) says where its tests
+    /// took their code from, one way or the other: then no file needs breaking to find out.
+    /// </summary>
+    public bool IsSettled() => Adapter is not ("probe" or "none") && Loaded.State is OriginState.Shown or OriginState.Contradicted;
+
+    /// <summary>A step whose origin couldn't be looked into, with why: nothing is shown, and nothing is held against the step itself.</summary>
+    public static StepOrigin Unseen(int step, string adapter, bool preview, int? executed, string why) => new(step, adapter, preview, OriginFact.NotShown(why),
+        executed > 0 ? OriginFact.Shown($"{executed} test{(executed == 1 ? "" : "s")} ran.") : OriginFact.NotShown(executed == 0 ? "No test ran." : "Nothing says any test ran."), OriginFact.NotShown(why), BehaviourNotAsked);
 }
 
 /// <summary>What <see cref="OriginRules.Assess"/> makes of a step that ended well.</summary>
@@ -181,6 +194,27 @@ internal static class OriginPaths
         return f.Length > 0 && (p.Equals(f, how) || p.StartsWith(f + "/", how));
     }
 
+    /// <summary>
+    /// <paramref name="folder"/> as the system itself names it. On Windows a folder can be reached by a short form of
+    /// a long name ("RUNNER~1"), which the temporary folder's path often has, while a program asked where a file is
+    /// answers with the long one: each part is put as the folder above it lists it. Elsewhere, and where a part
+    /// can't be listed, as it was given.
+    /// </summary>
+    public static string Listed(string folder)
+    {
+        if (!OperatingSystem.IsWindows()) return folder;
+        try
+        {
+            var full = Path.GetFullPath(folder);
+            var root = Path.GetPathRoot(full) ?? "";
+            var at = root;
+            foreach (var part in full[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+                at = part.Contains('~') && Directory.GetFileSystemEntries(at, part) is [var one] ? one : Path.Combine(at, part);
+            return at;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return folder; }
+    }
+
     /// <summary>The last part of <paramref name="path"/>, whichever separator it uses.</summary>
     public static string NameOf(string path) => path[(path.LastIndexOfAny(['/', '\\']) + 1)..];
 
@@ -225,6 +259,13 @@ internal static class ProbeOrigin
         {
             build = OriginFact.NotShown($"It went on passing with {list} broken on purpose in a copy.");
             loaded = OriginFact.NotShown($"It went on passing with {list} broken on purpose in a copy: either it doesn't cover {(tried.Count == 1 ? "that file" : "those files")}, or it tests some other folder; nothing shows which.");
+        }
+        else if (tried.Count > 0)
+        {
+            // Broken, and the step ended well without showing how many tests it ran in a way that can be relied on (or
+            // didn't run to its end): not seen either way.
+            build = OriginFact.NotShown($"With {list} broken on purpose in a copy, whether it notices couldn't be seen.");
+            loaded = OriginFact.NotShown($"With {list} broken on purpose in a copy it ended well and showed nothing that can be relied on of the tests it ran, so whether it notices isn't known.");
         }
         else
         {
@@ -539,11 +580,13 @@ internal static class ModuleProbe
         "print('" + Marker + "' + json.dumps(out))\n";
 
     public const string NodeScript =
-        "import { createRequire } from 'node:module'; import { pathToFileURL, fileURLToPath } from 'node:url'; import { realpathSync } from 'node:fs';" +
+        "import { createRequire } from 'node:module'; import { pathToFileURL, fileURLToPath } from 'node:url'; import { realpathSync, existsSync } from 'node:fs';" +
         "const spec = process.argv[process.argv.length - 1]; const out = { module: spec, node: process.execPath, cjs: null, esm: null, errors: [] };" +
         "const real = p => { try { return realpathSync(p); } catch { return p; } };" +
         "try { out.cjs = real(createRequire(pathToFileURL(process.cwd() + '/')).resolve(spec)); } catch (e) { out.errors.push('require: ' + (e.code || e.message)); }" +
-        "try { const u = import.meta.resolve(spec); out.esm = u.startsWith('file:') ? real(fileURLToPath(u)) : u; } catch (e) { out.errors.push('import: ' + (e.code || e.message)); }" +
+        // A name that begins with "./" resolves to a place whether or not a file is there: only a file that exists is one found.
+        "try { const u = import.meta.resolve(spec); if (!u.startsWith('file:')) out.esm = u; else if (existsSync(fileURLToPath(u))) out.esm = real(fileURLToPath(u)); else out.errors.push('import: no file at ' + fileURLToPath(u)); }" +
+        " catch (e) { out.errors.push('import: ' + (e.code || e.message)); }" +
         "console.log('" + Marker + "' + JSON.stringify(out));";
 
     /// <summary>
@@ -667,7 +710,7 @@ internal static class ProbeChoice
     private static string Name(string path) => path[(path.LastIndexOf('/') + 1)..];
     private static string Ending(string path) => Name(path) is var n && n.LastIndexOf('.') is > 0 and var dot ? n[dot..].ToLowerInvariant() : "";
 
-    /// <summary>Whether <paramref name="path"/> is a test, by its name or a folder above it. As <see cref="CandidateBuilder"/> tells them.</summary>
+    /// <summary>Whether <paramref name="path"/> is a test, by its name or a folder above it. The one place that says so: <see cref="CandidateBuilder"/> asks here.</summary>
     public static bool IsTest(string path) => path.Contains("test", StringComparison.OrdinalIgnoreCase) || path.Contains("spec", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsSource(string path) => SourceEndings.Contains(Ending(path));
@@ -683,7 +726,8 @@ internal static class ProbeChoice
 
     /// <summary>
     /// Whether <paramref name="path"/> says how a project is built or run. Breaking one stops most commands before a
-    /// test is reached: never broken as a probe. The same files <see cref="CandidateBuilder"/> leaves alone.
+    /// test is reached, which shows that the command read the copy and nothing about where its tests found their
+    /// code: never broken as a probe.
     /// </summary>
     public static bool IsSettings(string path)
     {

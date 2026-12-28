@@ -37,12 +37,17 @@ public class EngineeringReportTests
 
     /// <summary>
     /// A command that hides how its tests ended: it writes the report it is asked for (junit or trx) from a file the
-    /// commit holds, and ends with 0 unless exit.txt says otherwise. It stops when lib.py is broken, so it can be seen
-    /// to read the copy. With a.flag and b.flag both there, it writes the report with a failure instead.
+    /// commit holds, and ends with 0 unless exit.txt says otherwise. With a.flag and b.flag both there, it writes the
+    /// report with a failure instead. With lib.py broken its tests still run and one of them fails (it writes the
+    /// report that says so, and ends badly), so its tests themselves can be seen to read the copy.
     /// </summary>
-    private static (string, string)[] Wrapper => Fixture.Script("wrapper",
-        "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\nset R=report\nif exist a.flag if exist b.flag set R=bad\nif not exist out mkdir out\ntype !R!.%1.src > out\\report.%1\necho wrote it\nset E=0\nif exist exit.txt set /p E=<exit.txt\nexit /b !E!",
-        "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nR=report; if [ -f a.flag ] && [ -f b.flag ]; then R=bad; fi\nmkdir -p out && cat $R.$1.src > out/report.$1 && echo wrote it\nE=0; if [ -f exit.txt ]; then E=$(tr -d '\\r\\n' < exit.txt); fi\nexit $E");
+    private static (string, string)[] Wrapper =>
+    [
+        ("broken.junit.src", Junit(CFails)), ("broken.trx.src", Trx(CFails)),
+        .. Fixture.Script("wrapper",
+            "set R=report\nif exist a.flag if exist b.flag set R=bad\nset E=0\nif exist exit.txt set /p E=<exit.txt\nfindstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code& set R=broken& set E=1)\nif not exist out mkdir out\ntype !R!.%1.src > out\\report.%1\necho wrote it\nexit /b !E!",
+            "R=report; if [ -f a.flag ] && [ -f b.flag ]; then R=bad; fi\nE=0; if [ -f exit.txt ]; then E=$(tr -d '\\r\\n' < exit.txt); fi\nif grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; R=broken; E=1; fi\nmkdir -p out && cat $R.$1.src > out/report.$1 && echo wrote it\nexit $E"),
+    ];
 
     private static (string, string)[] Reports((string, string)[] cases, string? trxSummary = null) =>
         [("report.junit.src", Junit(cases)), ("report.trx.src", Trx(cases, trxSummary))];

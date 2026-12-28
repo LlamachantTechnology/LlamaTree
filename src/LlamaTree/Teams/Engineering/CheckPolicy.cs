@@ -32,19 +32,31 @@ internal sealed record StepVerdict(string Outcome, string Why, string? Conflict)
 /// <remarks>
 /// A go that ended well is still not a pass when: a step's report lists a failure; a step that is there to run tests
 /// wasn't seen to run enough of them; there is nothing to compare it with, so tests that have gone missing couldn't be
-/// told; tests that ran before don't run now (by name where names are known, by number where only a number is); or
-/// nothing shows that a step that runs tests reads the copy it is given and not some other folder. Each is said in
-/// words, with what can be done about it, and is the person's to accept with a reason: that makes the run accepted as
-/// it is, never verified.
+/// told; tests that ran before don't run now (by name where names are known, by number where only a number is, and
+/// by number not at all once the work itself took out or rewrote a test); or nothing shows where a step's tests took
+/// their code from (<see cref="OriginRules"/>): the application code its test process loaded where that is observed,
+/// else a file broken in a copy that made the tests themselves come out differently. A command that only stops
+/// before any test with a file broken shows that it builds the copy, and nothing of its tests; a test file named
+/// inside the copy doesn't say which application code it loaded. Each is said in words, with what can be done about
+/// it, and is the person's to accept with a reason: that makes the run accepted as it is, never verified.
 /// </remarks>
 internal static class CheckPolicy
 {
     /// <summary>
     /// Which rules these are, kept with every result they judge (<see cref="EngineeringEvidence.PolicyVersion"/>).
-    /// 1: before results said which rules gave them. 2: the first that do. It goes up whenever what counts as a pass
-    /// becomes stricter, so a pass given under fewer rules can be told from one given under these.
+    /// 1: before results said which rules gave them. 2: the first that do. 3: where a step's tests took their code
+    /// from is asked as <see cref="OriginRules"/> asks it (a build that stops before any test, or a test file inside
+    /// the copy, no longer settles it), and a count alone doesn't stand once the work touched its own tests. It goes
+    /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
+    /// given under these: every result and every trying of the starting commit below this number is one read by
+    /// earlier rules, whichever number it has.
     /// </summary>
-    public const int Version = 2;
+    public const int Version = OriginRules.PolicyVersion;
+
+    /// <summary>What one try with a file broken (<paramref name="p"/>) showed of the step at <paramref name="step"/>, as the rules for a step's origin read it.</summary>
+    internal static ProbeTried Tried(EngineeringProbe p, int step) => p.Steps.FirstOrDefault(s => s.Step == step) is { } s
+        // A try kept before each step said whether it stopped before its tests has the one flag for all of them.
+        ? new ProbeTried(p.File, s.Noticed, s.Noticed == true && (s.BeforeTests ?? p.BeforeTests), p.LogRef) : new ProbeTried(p.File, null, false, p.LogRef);
 
     private static string Tests(int n) => n == 1 ? "1 test" : n + " tests";
     private static string List(IReadOnlyList<string> names) => string.Join(", ", names.Take(5)) + (names.Count > 5 ? $", and {names.Count - 5} more" : "");
@@ -84,11 +96,19 @@ internal static class CheckPolicy
     /// couldn't be finished already says so.
     /// </summary>
     /// <param name="expected">What it must still run the tests of: one commit for a candidate, two for what would land on a moved branch.</param>
-    /// <param name="noticed">For each step, whether it stopped ending well with a source file broken on purpose (or is known to have run fewer tests); null where that wasn't seen, or isn't known.</param>
+    /// <param name="noticed">
+    /// For each step, whether it stopped ending well with a source file broken on purpose (or is known to have run
+    /// fewer tests); null where that wasn't seen, or isn't known. Read only where <paramref name="e"/> keeps no try
+    /// of its own (<see cref="EngineeringEvidence.Probes"/>): those say the same for each file, and more.
+    /// </param>
     /// <param name="names">The tests kept under a <see cref="StepEvidence.NamesRef"/>: those that ran, and those skipped, with how many times each.</param>
     /// <param name="common">Where two commits are expected: what both started from, so tests each added aren't taken for the same ones.</param>
+    /// <param name="flags">
+    /// What the work does to its own tests (<see cref="PatchFlags"/>): once it took one out or rewrote one, a step
+    /// whose tests are known by number only isn't a pass. Null: not looked at, which is the caller's to answer for.
+    /// </param>
     public static EngineeringEvidence Assess(CheckProfile profile, EngineeringEvidence e, IReadOnlyList<Expected> expected, IReadOnlyList<bool?>? noticed,
-        Func<string, TestNames?> names, IReadOnlyList<StepEvidence>? common = null)
+        Func<string, TestNames?> names, IReadOnlyList<StepEvidence>? common = null, IReadOnlyList<PatchFlag>? flags = null)
     {
         if (e.Outcome != CheckOutcome.Passed) return e;
         var reasons = e.Reasons ??= [];
@@ -101,6 +121,10 @@ internal static class CheckPolicy
 
         if (e.Steps is not { } steps || steps.Count != profile.Steps.Count)
             return Not(CheckOutcome.Incomplete, "What each step of the checks did wasn't recorded, so nothing can be said of them. Run them again.");
+        // Each file broken in a copy, as this step took it: every try the go keeps, else the one the caller says of.
+        IReadOnlyList<ProbeTried> Tries(int i) => e.Probes is { Count: > 0 } all ? [.. all.Select(p => Tried(p, i))]
+            : noticed != null && i < noticed.Count && noticed[i] is { } saw ? [new ProbeTried(e.Broke ?? "a file", saw, saw && e.NoticedBeforeTests == true, e.BrokenLogRef)]
+            : e.Broke != null ? [new ProbeTried(e.Broke, null, false, e.BrokenLogRef)] : [];
 
         for (var i = 0; i < profile.Steps.Count; i++)
         {
@@ -164,6 +188,8 @@ internal static class CheckPolicy
                     (e.CountOnly, numbersOnly) = (true, true);
                     if (ran < was.Executed)
                         return Not(CheckOutcome.FewerTests, $"The checks ended well, having run {Tests(ran)} where {was.Executed} ran on {x.Where}. If tests were meant to go, accept it as it is with the reason; else have it mended.");
+                    // No fewer, by number: that stands only while the work left the tests it had alone.
+                    if (flags != null && OriginRules.CountOnly(line, flags) is { } swapped) return Not(CheckOutcome.Incomplete, swapped);
                     kept.Add($"{Tests(ran)} ran, no fewer than on {x.Where} ({was.Executed})"
                         + (was.ExitCode != 0 || was.Failed > 0 ? "; the step failed there, and that number may leave out tests that failed or were never reached, so one of those gone now wouldn't show" : ""));
                 }
@@ -177,29 +203,25 @@ internal static class CheckPolicy
                 && expected[0].Steps![i].Executed is { } first && expected[1].Steps![i].Executed is { } second && ran < first + second - shared)
                 return Not(CheckOutcome.FewerTests, $"\"{line}\" ran {Tests(ran)}. {expected[0].Where} ran {first} and {expected[1].Where} ran {second}, where what both started from ran {shared}: with each one's own tests there would be {first + second - shared}. "
                     + "Only how many ran is known, not which, so this can't be taken as both sets still running. Have the step name its tests (a report file), or accept it as it is with the reason.");
-            // 3. It tested the copy it was given. What a runner says it loaded settles it; else a file broken on purpose must have stopped it.
+            // 3. It tested the copy it was given. A runner that names a file outside it settles that it didn't. Else where
+            // its tests took their code from is what was observed of the step itself (the application code its test
+            // process loaded), and where nothing settled that, what files broken in a copy showed.
             if (did.Elsewhere != null)
                 return Not(CheckOutcome.Incomplete, $"\"{line}\" tested {did.Elsewhere}, which isn't in the copy LlamaTree gave it: what passed isn't this candidate. Change the command so that it tests the folder it runs in.");
-            var saw = noticed != null && i < noticed.Count ? noticed[i] : null;
-            // Not seen either way is one of two things: no file was broken, or one was and the step ended well without
-            // showing, in a way that can be relied on, how many tests it ran. Neither is taken as having noticed.
-            var unseen = e.Broke == null ? "No file could be broken to see whether it notices."
-                : $"With {e.Broke} broken on purpose in a copy it ended well and showed nothing that can be relied on of the tests it ran, so whether it notices isn't known.";
-            if (saw != true && did.Mentioned != null && !did.InCopy)
-                return Not(CheckOutcome.Incomplete, $"\"{line}\" {(saw == false ? $"went on passing with {(e.Broke ?? "a file")} broken on purpose in a copy" : "couldn't be seen to notice a file broken in a copy")}, and what it printed names {did.Mentioned}, the folder the run was started in. "
+            var tried = Tries(i);
+            var watched = did.Origin is { Adapter: not "probe" } o ? o : null;
+            var origin = watched != null && (watched.IsSettled() || tried.Count == 0) ? watched : ProbeOrigin.Decide(i, ran, tried) with { Behaviour = StepOrigin.BehaviourNotAsked };
+            if (watched != null && origin != watched) reasons.Add($"\"{line}\": {watched.Loaded.Why} So a file was broken in a copy to see whether its tests notice.");
+            did.Origin = origin;
+            var grade = OriginRules.Grade(origin);
+            // What it printed names the folder the run was started in, and no file broken in the copy stopped it: it looks
+            // to be testing that folder. Only the application code seen to be loaded from the copy's own build answers that.
+            if (grade != OriginGrade.Strict && grade != OriginGrade.NotCandidate && !tried.Any(t => t.Noticed == true) && did.Mentioned != null && !did.InCopy)
+                return Not(CheckOutcome.Incomplete, $"\"{line}\" {(tried.Any(t => t.Noticed == false) ? $"went on passing with {(e.Broke ?? "a file")} broken on purpose in a copy" : "couldn't be seen to notice a file broken in a copy")}, and what it printed names {did.Mentioned}, the folder the run was started in. "
                     + "It looks to be testing that folder and not the copy it's given. Change the command so that it tests the folder it runs in, or accept it as it is with the reason.");
-            if (saw == true) reasons.Add($"\"{line}\" stopped passing when {(e.Broke ?? "a file")} was broken in a copy: it reads what it's given."
-                + (e.NoticedBeforeTests == true ? " It stopped before any test ran, as a command that builds first does: that shows the command reads the copy, and doesn't show separately where its tests take their code from." : ""));
-            else if (saw == false && did.InCopy)
-                reasons.Add($"\"{line}\" went on passing with {(e.Broke ?? "a file")} broken on purpose in a copy, so it doesn't cover that file; what it says it tested is inside the copy LlamaTree gave it.");
-            else if (saw == false)
-                return Not(CheckOutcome.Incomplete, $"\"{line}\" went on passing with {(e.Broke ?? "a source file")} broken on purpose in a copy. Either it doesn't cover that file, or it tests some other folder than the copy it's given; nothing shows which. "
-                    + "A pass from it isn't taken as one: change the command so that it tests the folder it runs in, or accept it as it is with the reason.");
-            else if (did.InCopy) reasons.Add($"\"{line}\" names what it tested, inside the copy LlamaTree gave it. {unseen}");
-            else
-                return Not(CheckOutcome.Incomplete, $"Nothing shows that \"{line}\" tests the copy it's given: {(e.Broke == null ? "no source file could be broken to see whether it notices." : char.ToLowerInvariant(unseen[0]) + unseen[1..])} "
-                    + "Accept it as it is with the reason, or give checks that can be seen to read the copy.");
-
+            var from = OriginRules.Assess(line, origin);
+            if (from.Outcome != CheckOutcome.Passed) return Not(CheckOutcome.Incomplete, from.Note);
+            reasons.Add(from.Note);
 
             reasons.Add($"\"{line}\": " + (kept.Count > 0 ? string.Join("; ", kept) + "." : $"{Tests(ran)} ran.")
                 + (numbersOnly && kept.Count > 0 ? " Only how many is known, not which: the same number could be other tests." + (did.CountOnlyWhy != null ? " " + did.CountOnlyWhy : "") : ""));

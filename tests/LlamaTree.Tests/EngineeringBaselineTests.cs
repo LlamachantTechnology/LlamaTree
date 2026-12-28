@@ -19,10 +19,17 @@ public class EngineeringBaselineTests
     private static string Junit(params string[] others) =>
         $"<testsuites><testsuite name=\"suite\" tests=\"2\">{Case("A")}{Case("B")}</testsuite>{string.Concat(others.Select(Case))}</testsuites>\n";
 
-    /// <summary>A command that writes its report from a file the commit holds and ends with 0, and stops when that file or lib.py is broken.</summary>
-    private static (string, string)[] Writes => Fixture.Script("writes",
-        "findstr /c:\"@@@\" lib.py report.junit.src >nul && (echo error: not code & exit /b 1)\nif not exist out mkdir out\ntype report.junit.src > out\\report.junit\necho wrote it\nexit /b 0",
-        "if grep -q '@@@' lib.py report.junit.src; then echo 'error: not code'; exit 1; fi\nmkdir -p out && cat report.junit.src > out/report.junit && echo wrote it");
+    /// <summary>
+    /// A command that writes its report from a file the commit holds and ends with 0. With that file or lib.py broken
+    /// its tests still run and one of them fails: it writes the report that says so, and ends badly.
+    /// </summary>
+    private static (string, string)[] Writes =>
+    [
+        ("broken.junit.src", $"<testsuites><testsuite name=\"suite\" tests=\"2\"><testcase name=\"A\" classname=\"suite\"><failure/></testcase>{Case("B")}</testsuite></testsuites>\n"),
+        .. Fixture.Script("writes",
+            "set R=report\nfindstr /c:\"@@@\" lib.py report.junit.src >nul && (echo error: not code& set R=broken)\nif not exist out mkdir out\ntype !R!.junit.src > out\\report.junit\necho wrote it\nif \"!R!\"==\"broken\" exit /b 1\nexit /b 0",
+            "R=report; if grep -q '@@@' lib.py report.junit.src; then echo 'error: not code'; R=broken; fi\nmkdir -p out && cat $R.junit.src > out/report.junit && echo wrote it\n[ $R = report ]"),
+    ];
 
     private static CheckStep Reported(string script)
     {
@@ -123,6 +130,7 @@ public class EngineeringBaselineTests
 
     [Theory]
     [InlineData(1, false)]                    // read by earlier rules: tried afresh
+    [InlineData(2, false)]                    // the same for the rules just before these: any number below today's is earlier
     [InlineData(CheckPolicy.Version, true)]   // read by the rules as they are: its plain result stands
     public async Task The_checks_as_tried_on_the_starting_commit_stand_again_only_when_they_were_read_by_the_rules_as_they_are(int version, bool stands)
     {
@@ -146,12 +154,13 @@ public class EngineeringBaselineTests
     // ---------------------------------------------------------------- a file broken on purpose: noticed, not noticed, not known
 
     /// <summary>
-    /// A command that writes its report and ends with 0. With lib.py broken it does what mode.txt says: "fail" ends
-    /// badly, "none" ends with 0 and writes no report, "bad" ends with 0 and writes one that isn't whole.
+    /// A command that writes its report and ends with 0. With lib.py broken it does what mode.txt says: "fail" runs
+    /// its tests, one of which fails (failed.src is its report then), and ends badly; "none" ends with 0 and writes
+    /// no report; "bad" ends with 0 and writes one that isn't whole.
     /// </summary>
     private static (string, string)[] Quiet => Fixture.Script("quiet",
-        "set M=fail\nif exist mode.txt set /p M=<mode.txt\nfindstr /c:\"@@@\" lib.py >nul || goto sound\nif \"!M!\"==\"fail\" echo lib.py: error: not code& exit /b 1\nif not exist out mkdir out\nif \"!M!\"==\"bad\" copy /y half.src out\\report.junit >nul\necho ended quietly\nexit /b 0\n:sound\nif not exist out mkdir out\ntype report.junit.src > out\\report.junit\necho wrote it\nexit /b 0",
-        "M=fail; if [ -f mode.txt ]; then M=$(tr -d '\\r\\n' < mode.txt); fi\nif grep -q '@@@' lib.py; then\n  if [ \"$M\" = fail ]; then echo 'lib.py: error: not code'; exit 1; fi\n  mkdir -p out\n  if [ \"$M\" = bad ]; then cat half.src > out/report.junit; fi\n  echo 'ended quietly'; exit 0\nfi\nmkdir -p out && cat report.junit.src > out/report.junit && echo wrote it");
+        "set M=fail\nif exist mode.txt set /p M=<mode.txt\nfindstr /c:\"@@@\" lib.py >nul || goto sound\nif not exist out mkdir out\nif \"!M!\"==\"fail\" copy /y failed.src out\\report.junit >nul& echo lib.py: error: not code& exit /b 1\nif \"!M!\"==\"bad\" copy /y half.src out\\report.junit >nul\necho ended quietly\nexit /b 0\n:sound\nif not exist out mkdir out\ntype report.junit.src > out\\report.junit\necho wrote it\nexit /b 0",
+        "M=fail; if [ -f mode.txt ]; then M=$(tr -d '\\r\\n' < mode.txt); fi\nif grep -q '@@@' lib.py; then\n  mkdir -p out\n  if [ \"$M\" = fail ]; then cat failed.src > out/report.junit; echo 'lib.py: error: not code'; exit 1; fi\n  if [ \"$M\" = bad ]; then cat half.src > out/report.junit; fi\n  echo 'ended quietly'; exit 0\nfi\nmkdir -p out && cat report.junit.src > out/report.junit && echo wrote it");
 
     [Theory]
     [InlineData("fail", true)]    // it stops ending well: it reads the copy
@@ -160,7 +169,8 @@ public class EngineeringBaselineTests
     public async Task A_step_that_ends_well_with_no_report_it_can_be_read_from_isnt_taken_to_have_noticed_the_broken_file(string mode, bool? noticed)
     {
         using var f = new Fixture();
-        f.Start([("lib.py", "x = 1\n"), ("mode.txt", mode + "\n"), ("half.src", "<testsuites><testsuite name=\"suite\" tests=\"2\"><testcase name=\"A\""), ("report.junit.src", Junit("C")), .. Quiet]);
+        f.Start([("lib.py", "x = 1\n"), ("mode.txt", mode + "\n"), ("half.src", "<testsuites><testsuite name=\"suite\" tests=\"2\"><testcase name=\"A\""), ("report.junit.src", Junit("C")),
+            ("failed.src", Junit("C").Replace(Case("A"), "<testcase name=\"A\" classname=\"suite\"><failure/></testcase>")), .. Quiet]);
         var profile = Fixture.Profile(Reported("quiet"));
         var verifier = new Verifier(f.Runner);
 
@@ -174,14 +184,17 @@ public class EngineeringBaselineTests
         Assert.Equal(noticed, e.Probes!.Single().Steps.Single().Noticed);
         if (noticed == true)
         {
+            // Its tests ran with the file broken and one of them failed: they read the copy.
             Assert.True(e.Outcome == CheckOutcome.Passed, e.Note);
-            Assert.Contains(e.Reasons!, r => r.Contains("stopped passing when lib.py was broken in a copy"));
+            Assert.Contains(e.Reasons!, r => r.Contains("With lib.py broken in a copy its tests ran and came out differently"));
+            Assert.Equal((OriginGrade.Noticed, false), (OriginRules.Grade(e.Steps!.Single().Origin!), e.Probes!.Single().Steps.Single().BeforeTests));
             return;
         }
         // Nothing else says where its tests took their code from (no runner names a file), so this is no pass.
         Assert.True(e.Outcome == CheckOutcome.Incomplete, e.Outcome + ": " + e.Note);
         Assert.Contains("Nothing shows that", e.Note);
-        Assert.DoesNotContain(e.Reasons!, r => r.Contains("stopped passing"));
+        Assert.DoesNotContain(e.Reasons!, r => r.Contains("came out differently"));
+        Assert.Equal(OriginGrade.Unproven, OriginRules.Grade(e.Steps!.Single().Origin!));
     }
 
     [Fact]
@@ -189,8 +202,8 @@ public class EngineeringBaselineTests
     {
         // Judged from what a go with a broken file left: said here without running anything.
         static CheckProfile One() => new() { Id = "checks", Name = "Checks", Steps = [new CheckStep { Executable = "runner", Tests = true, Report = TestReports.JUnit, ReportPath = "r.xml" }] };
-        static EngineeringEvidence Judge(bool? noticed, bool inCopy = false) => CheckPolicy.Assess(One(),
-            new EngineeringEvidence { Outcome = CheckOutcome.Passed, Broke = "lib.py", Steps = [new StepEvidence { Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Count, InCopy = inCopy }] },
+        static EngineeringEvidence Judge(bool? noticed, bool inCopy = false, StepOrigin? origin = null) => CheckPolicy.Assess(One(),
+            new EngineeringEvidence { Outcome = CheckOutcome.Passed, Broke = "lib.py", Steps = [new StepEvidence { Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Count, InCopy = inCopy, Origin = origin }] },
             [new Expected(Verifier.Start, null, [new StepEvidence { Tests = true, Ran = true, ExitCode = 0, Executed = 3, Passed = 3, Failed = 0, Counted = Counting.Count }])], [noticed], _ => null);
 
         Assert.Equal(CheckOutcome.Passed, Judge(true).Outcome);
@@ -198,11 +211,17 @@ public class EngineeringBaselineTests
         Assert.Equal(CheckOutcome.Incomplete, unknown.Outcome);
         // Said as what happened: a file was broken, and what the step made of it couldn't be read.
         Assert.Contains("Nothing shows that \"runner\" tests the copy it's given", unknown.Note);
-        Assert.Contains("with lib.py broken on purpose in a copy it ended well and showed nothing that can be relied on of the tests it ran", unknown.Note);
-        Assert.DoesNotContain("no source file could be broken", unknown.Note);
-        // What the runner itself names, inside the copy, still settles it, and the same is said beside it.
+        Assert.Contains("With lib.py broken on purpose in a copy it ended well and showed nothing that can be relied on of the tests it ran", unknown.Note);
+        Assert.DoesNotContain("No file could be broken", unknown.Note);
+        // Rules of version 3, stricter than before: a test file the runner names inside the copy doesn't settle it any
+        // more (it doesn't say which application code was loaded), and the same is said.
         var named = Judge(null, inCopy: true);
-        Assert.Equal(CheckOutcome.Passed, named.Outcome);
-        Assert.Contains(named.Reasons!, r => r.Contains("names what it tested, inside the copy") && r.Contains("showed nothing that can be relied on"));
+        Assert.Equal(CheckOutcome.Incomplete, named.Outcome);
+        Assert.Contains("showed nothing that can be relied on", named.Note);
+        // What settles it is the application code the test process was seen to load, where that is observed.
+        var loaded = Judge(null, inCopy: true, new StepOrigin(0, "dotnet", false, OriginFact.Shown("App.dll (aaaaaaaaaaaa) was built in the copy."), OriginFact.Shown("3 tests ran."),
+            OriginFact.Shown("The test process loaded App.dll (aaaaaaaaaaaa), the same contents as the build in the copy."), StepOrigin.BehaviourNotAsked));
+        Assert.True(loaded.Outcome == CheckOutcome.Passed, loaded.Note);
+        Assert.Contains(loaded.Reasons!, r => r.Contains("tested this candidate: The test process loaded App.dll"));
     }
 }

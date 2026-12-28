@@ -49,15 +49,17 @@ public class EngineeringReliabilityTests
     /// <summary>
     /// The starting commit. Its check is a command that hides how its tests ended: it writes a JUnit report and ends
     /// with 0 whatever the report says. The report lists a failed test when a.flag and b.flag are both there (each
-    /// alone is fine: the pieces pass apart and fail together). It stops when lib.py isn't code, so it is seen to
-    /// read the copy it is given.
+    /// alone is fine: the pieces pass apart and fail together). With lib.py not code its tests still run and one of
+    /// them fails: it writes the report that lists the failure and ends badly. So it is the tests themselves that come
+    /// out differently with the source broken in a copy, which is what shows that they read the copy they are given
+    /// (a command that only stopped before any test would show that it builds the copy, and nothing of its tests).
     /// </summary>
     private static (string, string)[] Project =>
     [
         ("lib.py", "x = 1\n"), ("c.txt", "1\n"), ("report.junit.src", Junit(cFails: false)), ("bad.junit.src", Junit(cFails: true)),
         .. Fixture.Script("wrapper",
-            "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\nset R=report\nif exist a.flag if exist b.flag set R=bad\nif not exist out mkdir out\ntype !R!.junit.src > out\\report.junit\necho wrote it\nexit /b 0",
-            "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nR=report; if [ -f a.flag ] && [ -f b.flag ]; then R=bad; fi\nmkdir -p out && cat $R.junit.src > out/report.junit && echo wrote it\nexit 0"),
+            "set R=report\nif exist a.flag if exist b.flag set R=bad\nset E=0\nfindstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code& set R=bad& set E=1)\nif not exist out mkdir out\ntype !R!.junit.src > out\\report.junit\necho wrote it\nexit /b !E!",
+            "R=report; if [ -f a.flag ] && [ -f b.flag ]; then R=bad; fi\nE=0; if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; R=bad; E=1; fi\nmkdir -p out && cat $R.junit.src > out/report.junit && echo wrote it\nexit $E"),
     ];
 
     /// <summary>The run's checks: one required step, judged by the report it writes.</summary>

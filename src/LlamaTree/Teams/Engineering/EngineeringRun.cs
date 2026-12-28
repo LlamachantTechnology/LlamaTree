@@ -342,6 +342,12 @@ internal sealed class ProbeStep
     public string? Outcome { get; set; }
     /// <summary>Whether it itself stopped ending well, or ran fewer tests: it reads the copy. Null when that couldn't be seen.</summary>
     public bool? Noticed { get; set; }
+    /// <summary>
+    /// Whether it stopped with no test run: it read the copy, and its tests were never reached, so nothing is shown of
+    /// where they take their code from. Null in a run kept before this was noted for each step: then the try's own
+    /// <see cref="EngineeringProbe.BeforeTests"/> is all that is known.
+    /// </summary>
+    public bool? BeforeTests { get; set; }
 }
 
 /// <summary>How a step's tests are known.</summary>
@@ -396,6 +402,12 @@ internal sealed class StepEvidence
     public bool InCopy { get; set; }
     /// <summary>The folder the run was started in, when what the step printed names it; else null.</summary>
     public string? Mentioned { get; set; }
+    /// <summary>
+    /// Where the step's tests took their code from, as four facts kept apart (built, tests ran, code loaded, behaviour
+    /// covered): from what its processes loaded where that is observed, else from files broken in a copy. Null where
+    /// nothing was looked at, and in a run kept before this was noted.
+    /// </summary>
+    public StepOrigin? Origin { get; set; }
 }
 
 /// <summary>
@@ -461,6 +473,11 @@ internal sealed class CheckStep
     public string? Report { get; set; }
     /// <summary>Where it writes it, from the top of the copy; * stands for any part of a file's name. The step must write it itself, each go.</summary>
     public string? ReportPath { get; set; }
+    /// <summary>
+    /// For a step that runs Python or Node tests: the application's module (Python) or specifier (Node) whose place the
+    /// step's own interpreter is asked for (<see cref="ModuleProbe"/>, a preview). Null: not asked.
+    /// </summary>
+    public string? OriginModule { get; set; }
 
     /// <summary>Whether anything says how this step's tests are to be known.</summary>
     public bool Countable => CountPattern != null || NamePattern != null || Report != null;

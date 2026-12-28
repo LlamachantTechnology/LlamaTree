@@ -177,53 +177,57 @@ internal static partial class CandidateBuilder
 
     // ---------------------------------------------------------------- a copy with one file broken
 
-    /// <summary>
-    /// Files that say how a project is built or run. Breaking one stops most commands before a test is reached, which
-    /// shows that the command read the copy and nothing about where its tests found their code: never broken as a probe.
-    /// </summary>
-    private static bool Settings(string path)
-    {
-        var name = Path.GetFileName(path);
-        return name.StartsWith('.') || name.Contains("config", StringComparison.OrdinalIgnoreCase) || name.Contains("lock", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("Makefile", StringComparison.OrdinalIgnoreCase) || name.Equals("justfile", StringComparison.OrdinalIgnoreCase) || name.StartsWith("Dockerfile", StringComparison.OrdinalIgnoreCase)
-            || Path.GetExtension(name).ToLowerInvariant() is ".json" or ".toml" or ".ini" or ".cfg" or ".yml" or ".yaml" or ".xml" or ".props" or ".targets" or ".sln" or ".slnx" or ".gradle" or ".mk" or ".cmake" or ".lock" or ".mod" or ".sum"
-                or ".csproj" or ".fsproj" or ".vbproj" or ".cmd" or ".bat" or ".sh" or ".ps1";
-    }
+    // Which files are source code, tests or settings is said in one place, ProbeChoice (IsSource, IsTest, IsSettings):
+    // what is picked here to break and what the plan for a candidate picks are told apart the same way.
 
-    private static readonly HashSet<string> Source = new(StringComparer.OrdinalIgnoreCase)
+    /// <summary>
+    /// The source files in <paramref name="commit"/> that aren't themselves tests, each with its size; null when Git
+    /// couldn't list them, or there are too many to list.
+    /// </summary>
+    public static async Task<IReadOnlyList<SourceFile>?> SourcesAsync(string repo, string commit)
     {
-        ".cs", ".fs", ".vb", ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".go", ".rs", ".java", ".kt", ".scala", ".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".swift", ".rb", ".php", ".dart", ".ex", ".exs",
-    };
+        var listed = await GitService.RunAsync(repo, ["ls-tree", "-r", "-l", "-z", "--full-tree", commit], maxOutputBytes: 16 << 20);
+        if (!listed.Ok || listed.Truncated) return null;
+        return [.. listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Split('\t', 2)).Where(p => p.Length == 2 && p[0].StartsWith("100", StringComparison.Ordinal))
+            .Select(p => new SourceFile(p[1], long.TryParse(p[0].Split(' ', StringSplitOptions.RemoveEmptyEntries).LastOrDefault(), out var n) ? n : 0))
+            .Where(f => ProbeChoice.IsSource(f.Path) && !ProbeChoice.IsTest(f.Path))];
+    }
 
     /// <summary>
     /// A source file in <paramref name="commit"/> that the plan's tasks may change (<paramref name="scopes"/>; none:
     /// anywhere) and that isn't itself a test, to break in a copy: the largest, as the likeliest to matter. Null when
     /// there's none.
     /// </summary>
-    public static async Task<string?> SourceToBreakAsync(string repo, string commit, IReadOnlyList<string> scopes)
-    {
-        var listed = await GitService.RunAsync(repo, ["ls-tree", "-r", "-l", "-z", "--full-tree", commit], maxOutputBytes: 16 << 20);
-        if (!listed.Ok || listed.Truncated) return null;
-        return listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries)
-            .Select(line => line.Split('\t', 2)).Where(p => p.Length == 2 && p[0].StartsWith("100", StringComparison.Ordinal))
-            .Select(p => (Path: p[1], Size: long.TryParse(p[0].Split(' ', StringSplitOptions.RemoveEmptyEntries).LastOrDefault(), out var n) ? n : 0))
-            .Where(f => Source.Contains(Path.GetExtension(f.Path)) && !f.Path.Contains("test", StringComparison.OrdinalIgnoreCase) && !f.Path.Contains("spec", StringComparison.OrdinalIgnoreCase)
-                && (scopes.Count == 0 || Within(f.Path, scopes)))
+    public static async Task<string?> SourceToBreakAsync(string repo, string commit, IReadOnlyList<string> scopes) =>
+        (await SourcesAsync(repo, commit))?.Where(f => scopes.Count == 0 || Within(f.Path, scopes))
             .OrderByDescending(f => f.Size).ThenBy(f => f.Path, StringComparer.Ordinal).Select(f => f.Path).FirstOrDefault();
-    }
 
     /// <summary>
-    /// A source file that differs between <paramref name="from"/> and <paramref name="to"/>, is still there in the
-    /// latter and isn't itself a test: what the work changed, to break in a copy. Not <paramref name="not"/>. With
-    /// <paramref name="anyKind"/>, a file of any kind will do (the checks may read data as well as code). Null when there's none.
+    /// Every path that differs between <paramref name="from"/> and <paramref name="to"/>, with how: added, changed,
+    /// deleted, or renamed (with the name it had, and whether its contents are the same to the byte). Null when Git
+    /// couldn't say, or it is too much to list.
     /// </summary>
-    public static async Task<string?> ChangedSourceAsync(string repo, string from, string to, string? not = null, bool anyKind = false)
+    public static async Task<IReadOnlyList<ChangedPath>?> ChangesAsync(string repo, string from, string to)
     {
-        var changed = await GitService.RunAsync(repo, ["diff", "--name-only", "-z", "--diff-filter=AM", "--no-renames", from, to, "--"], maxOutputBytes: 4 << 20);
-        if (!changed.Ok || changed.Truncated) return null;
-        return changed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries)
-            .Where(p => p != not && (anyKind ? !Settings(p) : Source.Contains(Path.GetExtension(p))) && !p.Contains("test", StringComparison.OrdinalIgnoreCase) && !p.Contains("spec", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(p => p, StringComparer.Ordinal).FirstOrDefault();
+        var diff = await GitService.RunAsync(repo, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "-M", from, to, "--"], maxOutputBytes: 4 << 20);
+        if (!diff.Ok || diff.Truncated) return null;
+        // "M", path; and for a rename "R087", the old name, the new one.
+        var parts = diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        var changed = new List<ChangedPath>();
+        for (var i = 0; i + 1 < parts.Length; i += 2)
+        {
+            var status = parts[i];
+            if (status.Length > 0 && status[0] is 'R' or 'C' && i + 2 < parts.Length)
+            {
+                // A copy leaves the file it was made from where it was: the new one is a file added.
+                changed.Add(status[0] == 'R' ? new ChangedPath(parts[i + 2], "R", parts[i + 1], status == "R100") : new ChangedPath(parts[i + 2], "A"));
+                i++;
+            }
+            // A file whose kind changed (a link made into a file) is a changed file.
+            else changed.Add(new ChangedPath(parts[i + 1], status.Length > 0 && status[0] is 'A' or 'D' ? status[..1] : "M"));
+        }
+        return changed;
     }
 
     /// <summary>

@@ -32,11 +32,29 @@ public class EngineeringVerificationTests
 
         /// <summary>
         /// A test suite: each file in tests/ is a test, unless only.txt lists the ones to run. It prints "ran NAME" for
-        /// each and how many passed; a test whose file says "fail" fails.
+        /// each and how many passed; a test whose file says "fail" fails. Its first test is the one that uses the
+        /// code under test: when whoever starts the suite found that code broken (BROKEN is set), that test fails and
+        /// the rest run as they do.
         /// </summary>
         public static (string, string)[] Suite => Script("suite",
-            "set N=0\nset BAD=0\nif exist only.txt (\n  for /f \"usebackq delims=\" %%t in (\"only.txt\") do call :one %%t\n) else (\n  for %%f in (tests\\*.t) do call :one %%~nf\n)\necho Passed: !N! tests\nif !BAD! GTR 0 exit /b 1\nexit /b 0\n:one\nset /p BODY=<tests\\%1.t\nif \"!BODY!\"==\"fail\" (\n  echo   Failed suite.%1 [1 ms]\n  set /a BAD+=1 >nul\n) else (\n  echo ran suite.%1\n  set /a N+=1 >nul\n)\nexit /b 0",
-            "N=0; BAD=0\none() { if [ \"$(cat tests/$1.t)\" = fail ]; then echo \"  Failed suite.$1 [1 ms]\"; BAD=$((BAD+1)); else echo \"ran suite.$1\"; N=$((N+1)); fi; }\nif [ -f only.txt ]; then while IFS= read -r t; do [ -n \"$t\" ] && one \"$t\"; done < only.txt; else for f in tests/*.t; do one \"$(basename \"$f\" .t)\"; done; fi\necho \"Passed: $N tests\"\n[ \"$BAD\" -eq 0 ]");
+            "set N=0\nset BAD=0\nif exist only.txt (\n  for /f \"usebackq delims=\" %%t in (\"only.txt\") do call :one %%t\n) else (\n  for %%f in (tests\\*.t) do call :one %%~nf\n)\necho Passed: !N! tests\nif !BAD! GTR 0 exit /b 1\nexit /b 0\n:one\nset /p BODY=<tests\\%1.t\nif defined BROKEN set BODY=fail& set BROKEN=\nif \"!BODY!\"==\"fail\" (\n  echo   Failed suite.%1 [1 ms]\n  set /a BAD+=1 >nul\n) else (\n  echo ran suite.%1\n  set /a N+=1 >nul\n)\nexit /b 0",
+            "N=0; BAD=0\none() { B=$(cat tests/$1.t); if [ -n \"$BROKEN\" ]; then B=fail; BROKEN=; fi; if [ \"$B\" = fail ]; then echo \"  Failed suite.$1 [1 ms]\"; BAD=$((BAD+1)); else echo \"ran suite.$1\"; N=$((N+1)); fi; }\nif [ -f only.txt ]; then while IFS= read -r t; do [ -n \"$t\" ] && one \"$t\"; done < only.txt; else for f in tests/*.t; do one \"$(basename \"$f\" .t)\"; done; fi\necho \"Passed: $N tests\"\n[ \"$BAD\" -eq 0 ]");
+
+        /// <summary>
+        /// The suite, started by a command that reads lib.py from the folder it runs in: with lib.py not code, the
+        /// suite's first test fails and the others still run, as tests that use broken code do. Its tests themselves
+        /// come out differently, which is what shows where they take their code from.
+        /// </summary>
+        public static (string, string)[] Reads => Script("reads",
+            "set BROKEN=\nfindstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code& set BROKEN=1)\ncall .\\suite.cmd",
+            "BROKEN=; if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; BROKEN=1; fi\nexport BROKEN\nsh suite.sh");
+
+        /// <summary>
+        /// The suite behind a build: with lib.py not code the command stops before any test is run, as a compiler
+        /// does. That shows the command reads the copy, and nothing about where its tests take their code from.
+        /// </summary>
+        public static (string, string)[] Builds => Script("builds",
+            "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\ncall .\\suite.cmd", "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nsh suite.sh");
 
         public void Start(params (string Path, string Content)[] files)
         {
@@ -77,12 +95,15 @@ public class EngineeringVerificationTests
         }
     }
 
-    /// <summary>A sum that a "build" copies and a test reads from wherever where.txt says: the copy it's given, or some other folder.</summary>
+    /// <summary>
+    /// A sum that a "build" copies and tests read from wherever where.txt says: the copy it's given, or some other
+    /// folder. Two tests: one that the sum adds, and one that doesn't use it and passes whatever it holds.
+    /// </summary>
     private static (string, string)[] Sum(string calc, string where) =>
     [
         ("calc.py", calc + "\n"), ("where.txt", where + "\n"),
         .. Fixture.Script("build", "findstr /c:\"@@@\" calc.py >nul && (echo calc.py: error: not code & exit /b 1)\necho built", "if grep -q '@@@' calc.py; then echo 'calc.py: error: not code'; exit 1; fi\necho built"),
-        .. Fixture.Script("test", "set /p W=<where.txt\nset /p C=<!W!\nif not \"!C!\"==\"add\" (\n  echo   Failed calc.adds [1 ms]\n  exit /b 1\n)\necho Passed: 1 tests", "C=$(head -n 1 \"$(cat where.txt)\" | tr -d '\\r')\n[ \"$C\" = add ] || { echo '  Failed calc.adds [1 ms]'; exit 1; }\necho 'Passed: 1 tests'"),
+        .. Fixture.Script("test", "set /p W=<where.txt\nset /p C=<!W!\nif not \"!C!\"==\"add\" (\n  echo   Failed calc.adds [1 ms]\n  echo Passed: 1 tests\n  exit /b 1\n)\necho Passed: 2 tests", "C=$(head -n 1 \"$(cat where.txt)\" | tr -d '\\r')\n[ \"$C\" = add ] || { echo '  Failed calc.adds [1 ms]'; echo 'Passed: 1 tests'; exit 1; }\necho 'Passed: 2 tests'"),
     ];
 
     /// <summary>The checks tried on the starting commit, then on the candidate and judged, as a run does it.</summary>
@@ -128,7 +149,9 @@ public class EngineeringVerificationTests
         Assert.True(ok.Outcome == CheckOutcome.Passed, ok.Note + "\n" + f.Log(ok));
         Assert.Equal((CheckOutcome.Passed, "calc.py"), (ok.Outcome, ok.Broke));
         Assert.Equal([true, true], ok.NoticedSteps!);
-        Assert.Contains(ok.Reasons!, r => r.Contains("stopped passing when calc.py was broken"));
+        // Its tests ran with the file broken and one of them failed: that is what says they read the copy, not that the build stopped.
+        Assert.Contains(ok.Reasons!, r => r.Contains("With calc.py broken in a copy its tests ran and came out differently: they read the copy"));
+        Assert.Equal((OriginGrade.Noticed, false), (OriginRules.Grade(ok.Steps![1].Origin!), ok.Probes!.Single().Steps[1].BeforeTests));
     }
 
     [Fact]
@@ -146,11 +169,13 @@ public class EngineeringVerificationTests
         Assert.Equal((true, "calc.py"), (before.Noticed, before.Broke));
         Assert.Equal([true, false], before.NoticedSteps!);   // each step for itself: it was the build that noticed
         Assert.Contains("\"calc.py: error: not code\"".Trim('"'), f.Store.ReadArtifact("run1", before.BrokenLogRef!));
-        Assert.Contains("Passed: 1 tests", f.Store.ReadArtifact("run1", before.BrokenLogRef!));   // the test was run all the same, and passed
+        Assert.Contains("Passed: 2 tests", f.Store.ReadArtifact("run1", before.BrokenLogRef!));   // the tests were run all the same, and passed
 
         // So the candidate isn't verified by it: the step that runs tests was never seen to read the candidate.
         Assert.Equal(CheckOutcome.Incomplete, e.Outcome);
-        Assert.Contains("tests some other folder than the copy it's given", e.Note);
+        Assert.Contains("went on passing with calc.py broken on purpose in a copy", e.Note);
+        Assert.Contains("or it tests some other folder", e.Note);
+        Assert.Equal(OriginGrade.Unproven, OriginRules.Grade(e.Steps![1].Origin!));
     }
 
     [Fact]
@@ -201,10 +226,11 @@ public class EngineeringVerificationTests
     {
         using var f = new Fixture();
         f.Start([("tests/A.t", "ok\n"), ("tests/B.t", "ok\n"), ("lib.py", "x = 1\n"), .. Fixture.Suite,
-            .. Fixture.Script("reads", "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\ncall .\\suite.cmd", "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nsh suite.sh")]);
+            .. Fixture.Reads]);
         f.Repo.Git("switch", "-q", "-c", "swap", "main");
         f.Repo.Git("rm", "-q", "tests/B.t");
-        f.Repo.Commit(("tests/Z.t", "ok\n"), ("lib.py", "x = 2\n"));
+        // Another test, with other contents: a file with B's very contents under a new name is B renamed, to Git and to what flags a deleted test.
+        f.Repo.Commit(("tests/Z.t", "a test of something else\n"), ("lib.py", "x = 2\n"));
         var swapped = f.Head();
         f.Repo.Git("switch", "-q", "main");
 
@@ -215,10 +241,17 @@ public class EngineeringVerificationTests
         Assert.Contains("without a test that ran on the commit the run started from: suite.B", e.Note);
         Assert.Contains("1 test ran that didn't run there, which doesn't make up for it", e.Note);
 
-        // By number only, the same go passes, and says what a number can't show.
+        // By number only, the same go isn't a pass (rules of version 3, stricter than before): the work deleted a test
+        // file, so as many tests as before can be other tests.
         var (_, counted) = await VerifyAsync(f, Fixture.Profile(Fixture.Step("reads")), swapped);
-        Assert.Equal((CheckOutcome.Passed, true), (counted.Outcome, counted.CountOnly));
-        Assert.Contains(counted.Reasons!, r => r.Contains("Only how many is known, not which"));
+        Assert.Equal((CheckOutcome.Incomplete, true), (counted.Outcome, counted.CountOnly));
+        Assert.Contains("the same number can be other tests", counted.Note);
+        Assert.Contains("deleted a test file (tests/B.t)", counted.Note);
+        // Beside it: work that only adds a test, by number only, still passes, and says what a number can't show.
+        var (_, added) = await VerifyAsync(f, Fixture.Profile(Fixture.Step("reads")), f.Branch("added", ("tests/C.t", "ok\n"), ("lib.py", "x = 5\n")));
+        Assert.True(added.Outcome == CheckOutcome.Passed, added.Note);
+        Assert.Equal((true, 3), (added.CountOnly, added.Steps!.Single().Executed));
+        Assert.Contains(added.Reasons!, r => r.Contains("Only how many is known, not which"));
 
         // Fewer by number is caught by number.
         f.Repo.Git("switch", "-q", "-c", "fewer", "main");
@@ -441,7 +474,7 @@ public class EngineeringVerificationTests
     private static (string, string)[] Project =>
     [
         ("tests/A.t", "ok\n"), ("tests/B.t", "ok\n"), ("lib.py", "x = 1\n"), .. Fixture.Suite,
-        .. Fixture.Script("reads", "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\ncall .\\suite.cmd", "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nsh suite.sh"),
+        .. Fixture.Reads,
     ];
 
     [Theory]
@@ -504,7 +537,7 @@ public class EngineeringVerificationTests
         Assert.Equal((CheckOutcome.Passed, 4, landing.Tree), (e.Outcome, e.Tests, e.TreeId));
         Assert.Contains("checked, not verified", landing.Note);
         Assert.Contains(landing.Compared, c => c.Contains("every test that ran on your branch as it was") && c.Contains("every test that ran on the run's result (3) ran here, by name"));
-        Assert.Contains(landing.Compared, c => c.Contains("stopped passing when") && c.Contains("was broken in a copy"));
+        Assert.Contains(landing.Compared, c => c.Contains("With lib.py broken in a copy its tests ran and came out differently"));
         Assert.Equal((candidate, f.Head()), (landing.Result, landing.Tip));
         Assert.Equal(before, f.Repo.Snapshot());   // the person's folder, index and branch: as they were
     }
@@ -650,22 +683,80 @@ public class EngineeringVerificationTests
         var unseen = Judge(Ended(), [Before()], noticed: null);
         Assert.Equal(CheckOutcome.Incomplete, unseen.Outcome);
         Assert.Contains("Nothing shows that \"runner\" tests the copy it's given", unseen.Note);
-        // What the runner names, inside the copy, settles a broken file that went unnoticed (it doesn't cover that file); both are said.
+        // Rules of version 3, stricter than before: a test file the runner names inside the copy no longer settles a
+        // broken file that went unnoticed, or one never tried. Where the test file is doesn't say which application
+        // code it loaded.
         var named = Judge(Ended(inCopy: true), [Before()], noticed: false);
-        Assert.Equal(CheckOutcome.Passed, named.Outcome);
-        Assert.Contains(named.Reasons!, r => r.Contains("went on passing with") && r.Contains("what it says it tested is inside the copy"));
-        Assert.Equal(CheckOutcome.Passed, Judge(Ended(inCopy: true), [Before()], noticed: null).Outcome);
-        // A step with no such word from its runner, whose output names the folder the run was started in: only noticing the broken file will do.
+        Assert.Equal(CheckOutcome.Incomplete, named.Outcome);
+        Assert.Contains("went on passing with", named.Note);
+        Assert.Equal(CheckOutcome.Incomplete, Judge(Ended(inCopy: true), [Before()], noticed: null).Outcome);
+        // What does settle it: the application code the test process was seen to load is the copy's own build. Then
+        // no file needs breaking, and one that went unnoticed only says the tests don't cover that file.
+        (CheckProfile Profile, EngineeringEvidence E) Loaded(string state = OriginState.Shown, bool inCopy = true, bool preview = false)
+        {
+            var go = Ended(inCopy: inCopy);
+            go.E.Steps![1].Origin = new StepOrigin(1, preview ? "python" : "dotnet", preview, preview ? OriginFact.NotApplicable("Python runs from source: nothing is built.") : OriginFact.Shown("App.dll (aaaaaaaaaaaa) was built in the copy."),
+                OriginFact.Shown("10 tests ran."), new OriginFact(state, "The test process loaded App.dll (aaaaaaaaaaaa), the same contents as the build in the copy."), StepOrigin.BehaviourNotAsked);
+            return go;
+        }
+        foreach (var noticed in new bool?[] { false, null, true })
+        {
+            var strict = Judge(Loaded(), [Before()], noticed);
+            Assert.True(strict.Outcome == CheckOutcome.Passed, strict.Note);
+            Assert.Contains(strict.Reasons!, r => r.Contains("tested this candidate: The test process loaded App.dll"));
+            Assert.Equal(OriginGrade.Strict, OriginRules.Grade(strict.Steps![1].Origin!));
+        }
+        // Seen to load other code than was built there: not this candidate, whatever a broken file showed.
+        var other = Judge(Loaded(OriginState.Contradicted), [Before()], noticed: true);
+        Assert.Equal(CheckOutcome.Incomplete, other.Outcome);
+        Assert.Contains("didn't test this candidate", other.Note);
+        // Looked into and not seen (no process said what it loaded): a file broken in the copy decides, as it does without.
+        Assert.Equal(CheckOutcome.Incomplete, Judge(Loaded(OriginState.NotShown), [Before()], noticed: false).Outcome);
+        var fellBack = Judge(Loaded(OriginState.NotShown), [Before()], noticed: true);
+        Assert.Equal((CheckOutcome.Passed, OriginGrade.Noticed), (fellBack.Outcome, OriginRules.Grade(fellBack.Steps![1].Origin!)));
+        // A preview (where a module is found from) passes as a preview, and is never called strict.
+        var preview = Judge(Loaded(preview: true), [Before()], noticed: null);
+        Assert.Equal((CheckOutcome.Passed, OriginGrade.Preview), (preview.Outcome, OriginRules.Grade(preview.Steps![1].Origin!)));
+        Assert.Contains(preview.Reasons!, r => r.Contains("This is a preview"));
+
+        // A file broken in the copy that stopped the command before any test ran is evidence of the build only.
+        var stopped = Ended();
+        (stopped.E.Broke, stopped.E.NoticedBeforeTests) = ("lib.cs", true);
+        var builtOnly = Judge(stopped, [Before()], noticed: true);
+        Assert.Equal(CheckOutcome.Incomplete, builtOnly.Outcome);
+        Assert.Contains("nothing shows that its tests use what it built", builtOnly.Note);
+        Assert.Equal((OriginState.Shown, OriginState.NotShown), (builtOnly.Steps![1].Origin!.Build.State, builtOnly.Steps[1].Origin!.Loaded.State));
+
+        // A step whose output names the folder the run was started in: only noticing the broken file will do.
         var back = Ended();
         back.E.Steps![1].Mentioned = "/home/me/project";
         Assert.Contains("the folder the run was started in", Judge(back, [Before()], noticed: false).Note);
-        // That is a sign and no more: what the runner itself says it tested, inside the copy, outweighs it.
+        // That is a sign and no more. A test file named inside the copy no longer outweighs it (version 3); the
+        // application code seen to be loaded from the copy's own build does.
         var both = Ended(inCopy: true);
         both.E.Steps![1].Mentioned = "/home/me/project";
-        Assert.Equal(CheckOutcome.Passed, Judge(both, [Before()], noticed: false).Outcome);
+        Assert.Equal(CheckOutcome.Incomplete, Judge(both, [Before()], noticed: false).Outcome);
+        var seen = Loaded();
+        seen.E.Steps![1].Mentioned = "/home/me/project";
+        Assert.Equal(CheckOutcome.Passed, Judge(seen, [Before()], noticed: false).Outcome);
+        // A preview doesn't outweigh it: it asked a second process, and didn't watch the tests.
+        var asked = Loaded(inCopy: false, preview: true);
+        asked.E.Steps![1].Mentioned = "/home/me/project";
+        Assert.Contains("the folder the run was started in", Judge(asked, [Before()], noticed: null).Note);
         var again = Ended();
         again.E.Steps![1].Mentioned = "/home/me/project";
         Assert.Equal(CheckOutcome.Passed, Judge(again, [Before()], noticed: true).Outcome);
+
+        // By number only, and the work took out or rewrote a test: as many as before can be other tests.
+        PatchFlag[] took = [new PatchFlag(PatchFlagKind.TestRemoved, "tests/BTests.cs", "deleted a test file")];
+        var sameNumber = CheckPolicy.Assess(Ended().Profile, Ended().E, [Before()], [true, true], Names, flags: took);
+        Assert.Equal(CheckOutcome.Incomplete, sameNumber.Outcome);
+        Assert.Contains("the same number can be other tests", sameNumber.Note);
+        // The same work with its tests known by name passes: each one that ran before is seen to run.
+        var byName = Ended(ran: 2, counted: Counting.Names, names: "ab");
+        Assert.Equal(CheckOutcome.Passed, CheckPolicy.Assess(byName.Profile, byName.E, [Before(ran: 2, names: "ab")], [true, true], Names, flags: took).Outcome);
+        // And by number with work that left its tests alone (a snapshot changed is flagged for the person, and isn't a test gone).
+        Assert.Equal(CheckOutcome.Passed, CheckPolicy.Assess(Ended().Profile, Ended().E, [Before()], [true, true], Names, flags: [new PatchFlag(PatchFlagKind.SnapshotChanged, "a.snap", "changed a snapshot")]).Outcome);
 
         // No tests, too few, or a report that can't be relied on.
         Assert.Equal(CheckOutcome.Incomplete, Judge(Ended(ran: 0), [Before()]).Outcome);
@@ -724,7 +815,7 @@ public class EngineeringVerificationTests
     private static (string, string)[] TenTests =>
     [
         .. Enumerable.Range(1, 10).Select(i => ($"tests/T{i}.t", "ok\n")), .. Fixture.Suite,
-        .. Fixture.Script("reads", "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\ncall .\\suite.cmd", "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nsh suite.sh"),
+        .. Fixture.Reads,
     ];
 
     [Theory]
@@ -1067,23 +1158,32 @@ public class EngineeringVerificationTests
     public async Task Work_that_changes_only_data_the_checks_read_is_still_seen_to_be_what_they_test()
     {
         using var f = new Fixture();
-        f.Start([("tests/A.t", "ok\n"), ("data.txt", "1\n"), .. Fixture.Suite,
-            .. Fixture.Script("data", "findstr /c:\"@@@\" data.txt >nul && (echo data.txt: error: not a number & exit /b 1)\ncall .\\suite.cmd", "if grep -q '@@@' data.txt; then echo 'data.txt: error: not a number'; exit 1; fi\nsh suite.sh")]);
+        // The suite's first test reads the data: with the data not a number it fails, and the other still runs.
+        f.Start([("tests/A.t", "ok\n"), ("tests/B.t", "ok\n"), ("data.csv", "1\n"), ("notes.txt", "what the data is\n"), .. Fixture.Suite,
+            .. Fixture.Script("data", "set BROKEN=\nfindstr /c:\"@@@\" data.csv >nul && (echo data.csv: error: not a number& set BROKEN=1)\ncall .\\suite.cmd", "BROKEN=; if grep -q '@@@' data.csv; then echo 'data.csv: error: not a number'; BROKEN=1; fi\nexport BROKEN\nsh suite.sh")]);
         var profile = Fixture.Profile(Named("data"));
         var verifier = new Verifier(f.Runner);
-        var before = await verifier.BaselineAsync(f.Run, profile, ["data.txt"], null, default);
+        var before = await verifier.BaselineAsync(f.Run, profile, ["data.csv"], null, default);
         Assert.Null(before.Broke);   // no source file the plan may change: nothing to break there
-        var e = await verifier.CandidateAsync(f.Run, profile, f.Branch("work", ("data.txt", "2\n")), before, null, ["data.txt"], default);
+        var e = await verifier.CandidateAsync(f.Run, profile, f.Branch("work", ("data.csv", "2\n")), before, null, ["data.csv"], default);
         Assert.True(e.Outcome == CheckOutcome.Passed, e.Note);
-        Assert.Equal(("data.txt", true), (e.Broke, e.NoticedSteps!.Single()));
+        Assert.Equal(("data.csv", true), (e.Broke, e.NoticedSteps!.Single()));
+        Assert.Equal(OriginGrade.Noticed, OriginRules.Grade(e.Steps!.Single().Origin!));
+        Assert.Contains(e.Reasons!, r => r.Contains("aren't source code, tests, settings or documentation"));
+
+        // Work that only changes something written for people isn't broken to see anything (no test loads it), and
+        // here there is no source file to try in its place: nothing shows where the tests take their code from.
+        var prose = await verifier.CandidateAsync(f.Run, profile, f.Branch("prose", ("notes.txt", "what the data is, at more length\n")), before, null, [], default);
+        Assert.Equal((CheckOutcome.Incomplete, null), (prose.Outcome, prose.Broke));
+        Assert.Contains("No file could be broken in a copy", prose.Note);
     }
 
     [Fact]
     public async Task A_check_that_doesnt_notice_what_the_work_changed_isnt_excused_by_noticing_a_file_it_left_alone()
     {
         using var f = new Fixture();
-        f.Start([("tests/A.t", "ok\n"), ("lib.py", "x = 1\n# the code the suite reads, and the larger file\n"), .. Fixture.Suite,
-            .. Fixture.Script("reads", "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\ncall .\\suite.cmd", "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nsh suite.sh"),
+        f.Start([("tests/A.t", "ok\n"), ("tests/B.t", "ok\n"), ("lib.py", "x = 1\n# the code the suite reads, and the larger file\n"), .. Fixture.Suite,
+            .. Fixture.Reads,
             .. Fixture.Script("deaf", "call .\\suite.cmd", "sh suite.sh")]);
         var verifier = new Verifier(f.Runner);
         var work = f.Branch("work", ("aaa.py", "y = 2\n"));
@@ -1106,8 +1206,10 @@ public class EngineeringVerificationTests
         Assert.Equal(2, both.Probes!.Select(t => t.LogRef).OfType<string>().Distinct().Count());
         Assert.Equal(2, both.Probes!.Select(t => t.Id).Where(id => id.Length > 0).Distinct().Count());
         var (firstTry, secondTry) = (f.Store.ReadArtifact("run1", both.Probes![0].LogRef!)!, f.Store.ReadArtifact("run1", both.Probes![1].LogRef!)!);
-        Assert.Contains("Passed: 1 tests", firstTry);
+        Assert.Contains("Passed: 2 tests", firstTry);
         Assert.DoesNotContain("lib.py: error: not code", firstTry);
+        Assert.Contains("Passed: 1 tests", secondTry);   // with lib.py broken the test that uses it failed, and the other ran
+        Assert.Equal([false, false], both.Probes!.Select(t => t.Steps.Single().BeforeTests == true));
         Assert.Contains("lib.py: error: not code", secondTry);
         Assert.Equal(both.Probes![1].LogRef, both.BrokenLogRef);   // the single field stays what it was: the last try's
         // One file tried is one try, kept the same way; and the checks tried before the work came in keep theirs.
@@ -1289,18 +1391,32 @@ public class EngineeringVerificationTests
         using var f = new Fixture();
         // The suite, run from a copy, says where it found its code: the folder the run was started in.
         var home = f.Repo.Root;
-        f.Start([("tests/A.t", "ok\n"), ("lib.py", "x = 1\n"), .. Fixture.Suite,
+        f.Start([("tests/A.t", "ok\n"), ("tests/B.t", "ok\n"), ("lib.py", "x = 1\n"), .. Fixture.Suite,
             .. Fixture.Script("installed", $"echo imported lib from {home}\\lib.py\ncall .\\suite.cmd", $"echo 'imported lib from {home}/lib.py'\nsh suite.sh"),
-            .. Fixture.Script("reads", "findstr /c:\"@@@\" lib.py >nul && (echo lib.py: error: not code & exit /b 1)\ncall .\\suite.cmd", "if grep -q '@@@' lib.py; then echo 'lib.py: error: not code'; exit 1; fi\nsh suite.sh")]);
+            .. Fixture.Builds, .. Fixture.Reads]);
         var work = f.Branch("work", ("lib.py", "x = 2\n"));
         var (_, e) = await VerifyAsync(f, Fixture.Profile(Named("installed")), work);
         Assert.Equal(CheckOutcome.Incomplete, e.Outcome);
         Assert.Contains("the folder the run was started in", e.Note);
         Assert.Equal(Path.GetFullPath(home), e.Steps!.Single().Mentioned);
 
-        // And a step that notices the broken file by stopping before any test ran passes, with that said beside it.
-        var (_, built) = await VerifyAsync(f, Fixture.Profile(Named("reads")), work);
-        Assert.Equal((CheckOutcome.Passed, true), (built.Outcome, built.NoticedBeforeTests));
-        Assert.Contains(built.Reasons!, r => r.Contains("stopped before any test ran") && r.Contains("doesn't show separately where its tests take their code from"));
+        // A step that notices the broken file by stopping before any test ran isn't a pass (rules of version 3,
+        // stricter than before: it used to pass with that said beside it). That it stops shows that the command
+        // builds the copy, and nothing about where its tests take their code from.
+        var (_, built) = await VerifyAsync(f, Fixture.Profile(Named("builds")), work);
+        Assert.Equal((CheckOutcome.Incomplete, true), (built.Outcome, built.NoticedBeforeTests));
+        Assert.Contains("nothing shows that its tests use what it built", built.Note);
+        Assert.Contains("stopped before any test ran", built.Note);
+        Assert.Equal((true, true), (built.NoticedSteps!.Single(), built.Probes!.Single().Steps.Single().BeforeTests));
+        var origin = built.Steps!.Single().Origin!;
+        Assert.Equal((OriginState.Shown, OriginState.Shown, OriginState.NotShown, OriginGrade.Unproven), (origin.Build.State, origin.Tests.State, origin.Loaded.State, OriginRules.Grade(origin)));
+
+        // Beside it: a suite whose tests themselves fail on the broken file. They ran and came out differently, so
+        // they read the copy: a pass, graded "noticed" (which files they loaded wasn't observed).
+        var (_, read) = await VerifyAsync(f, Fixture.Profile(Named("reads")), work);
+        Assert.True(read.Outcome == CheckOutcome.Passed, read.Note);
+        Assert.Equal((false, OriginGrade.Noticed), (read.NoticedBeforeTests, OriginRules.Grade(read.Steps!.Single().Origin!)));
+        Assert.Contains(read.Reasons!, r => r.Contains("With lib.py broken in a copy its tests ran and came out differently"));
+        Assert.Contains("noticed (build shown, tests ran shown, code loaded shown, behaviour not applicable)", EngineeringBoard.StepText(read.Steps!.Single()));
     }
 }

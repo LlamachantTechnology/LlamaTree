@@ -163,19 +163,53 @@ internal static partial class EngineeringBoard
             line, s.Conflict, s.Problem, s.CountOnlyWhy,
             s.Clipped ? "A line it printed was too long to keep whole, and was shortened." : null,
             s.Truncated ? "Part of what it printed was dropped for length." : null,
+            OriginText(s.Origin),
         }.Where(p => !string.IsNullOrWhiteSpace(p)));
+    }
+
+    private static string State(OriginFact f) => f.State switch
+    {
+        OriginState.Shown => "shown", OriginState.Contradicted => "contradicted", OriginState.NotApplicable => "not applicable", _ => "not shown",
+    };
+
+    /// <summary>A step's grade in a word or two for the person (<see cref="OriginGrade"/>).</summary>
+    public static string GradeText(StepOrigin o) => OriginRules.Grade(o) switch
+    {
+        OriginGrade.Strict => "strict", OriginGrade.Preview => "preview", OriginGrade.Noticed => "noticed", OriginGrade.NotCandidate => "not this candidate", _ => "unproven",
+    };
+
+    /// <summary>
+    /// Where a step's tests took their code from, in a sentence or two: its grade, then the four facts kept apart
+    /// (built from the copy, tests ran, the candidate's code loaded, the behaviour asked for covered), then what the
+    /// third rests on. Null for a step nothing was looked into.
+    /// </summary>
+    public static string? OriginText(StepOrigin? o) => o == null ? null
+        : $"Where its tests took their code from: {GradeText(o)} (build {State(o.Build)}, tests ran {State(o.Tests)}, code loaded {State(o.Loaded)}, behaviour {State(o.Behaviour)}). {o.Loaded.Why}";
+
+    /// <summary>The same as the window, the lead's tools and the record list it: the grade, how it was established, and each fact with what it rests on.</summary>
+    public static JsonObject? Origin(StepOrigin? o)
+    {
+        if (o == null) return null;
+        static JsonObject Fact(OriginFact f) => new() { ["state"] = State(f), ["why"] = f.Why };
+        return new JsonObject
+        {
+            ["grade"] = GradeText(o), ["by"] = o.Adapter, ["preview"] = o.Preview, ["build"] = Fact(o.Build), ["testsRan"] = Fact(o.Tests), ["codeLoaded"] = Fact(o.Loaded), ["behaviour"] = Fact(o.Behaviour),
+            ["text"] = Clip(OriginText(o)!, 900),
+        };
     }
 
     /// <summary>
     /// What each step of a go at the checks did, as the window, the lead's tools and the record all list it: its
     /// outcome and the exit code its command ended with (which can disagree, and then <c>conflict</c> says how), how
-    /// its tests are known and why by number only, and whether what it printed was shortened. Null when the go kept none.
+    /// its tests are known and why by number only, whether what it printed was shortened, and where its tests took
+    /// their code from (<c>origin</c>: a grade and four facts; null for a step nothing was looked into). Null when the go kept none.
     /// </summary>
     public static JsonArray? Steps(EngineeringEvidence e) => e.Steps == null ? null : new JsonArray([.. e.Steps.Select(s => (JsonNode)new JsonObject
     {
         ["command"] = s.Command, ["mustRunTests"] = s.Tests, ["ran"] = s.Ran, ["outcome"] = s.Outcome, ["exitCode"] = s.ExitCode,
         ["executed"] = s.Executed, ["passed"] = s.Passed, ["failed"] = s.Failed, ["skipped"] = s.Skipped, ["knownBy"] = s.Counted,
-        ["conflict"] = s.Conflict, ["problem"] = s.Problem, ["countOnlyWhy"] = s.CountOnlyWhy, ["clipped"] = s.Clipped, ["truncated"] = s.Truncated, ["text"] = Clip(StepText(s), 900),
+        ["conflict"] = s.Conflict, ["problem"] = s.Problem, ["countOnlyWhy"] = s.CountOnlyWhy, ["clipped"] = s.Clipped, ["truncated"] = s.Truncated, ["text"] = Clip(StepText(s), 1500),
+        ["origin"] = Origin(s.Origin),
     })]);
 
     /// <summary>
@@ -187,7 +221,7 @@ internal static partial class EngineeringBoard
     {
         ["id"] = p.Id.Length > 0 ? p.Id : null, ["try"] = p.Number, ["of"] = tries.Count, ["file"] = p.File, ["commit"] = p.Commit, ["outcome"] = p.Outcome, ["output"] = p.LogRef,
         ["stoppedBeforeAnyTest"] = p.BeforeTests, ["text"] = Clip(EngineeringLogs.ProbeText(p, tries.Count), 900),
-        ["steps"] = new JsonArray([.. p.Steps.Select(s => (JsonNode)new JsonObject { ["step"] = s.Step, ["check"] = s.CheckId, ["command"] = s.Command, ["ran"] = s.Ran, ["outcome"] = s.Outcome, ["noticed"] = s.Noticed })]),
+        ["steps"] = new JsonArray([.. p.Steps.Select(s => (JsonNode)new JsonObject { ["step"] = s.Step, ["check"] = s.CheckId, ["command"] = s.Command, ["ran"] = s.Ran, ["outcome"] = s.Outcome, ["noticed"] = s.Noticed, ["stoppedBeforeAnyTest"] = s.BeforeTests })]),
     })]);
 
     /// <summary>

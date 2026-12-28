@@ -253,6 +253,43 @@ public class EngineeringDecisionTests
     }
 
     [Fact]
+    public void A_pass_given_by_the_rules_of_version_2_is_kept_as_it_was_and_treated_as_every_earlier_one_is()
+    {
+        using var temp = new TempFolder();
+        Assert.True(2 < CheckPolicy.Version);
+        // A run in today's format, finished when the rules were version 2: its checks passed and its starting commit was tried by those.
+        var kept = Finished(reviewers: 1);
+        (kept.Evidence.Single().PolicyVersion, kept.Preflight!.Checks.Single().PolicyVersion) = (2, 2);
+        var store = new EngineeringStore(temp.Path);
+        store.Save(kept);
+        var run = Assert.Single(store.Load().Runs);
+
+        // It is read as it was kept, and told apart by the number: nothing makes it 1, and nothing makes it today's.
+        Assert.Equal((EngineeringRun.CurrentSchema, null, 2, 2), (run.SchemaVersion, run.UpgradedFrom, run.Evidence.Single().PolicyVersion, run.Preflight!.Checks.Single().PolicyVersion));
+        Assert.All(run.Tasks, t => Assert.Equal(WorkStatus.Accepted, t.Status));
+        // Its pass is one by earlier rules, as a pass of version 1 is: the result isn't called verified on it.
+        Assert.True(EngineeringBoard.Earlier(run, run.Evidence.Single()));
+        var d = ResultDecision.Of(run);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.EarlierRules, 2), (d.Label, d.Checks, d.PolicyVersion));
+        Assert.Contains(EngineeringBoard.EarlierNote, d.Notes);
+        Assert.Equal(EngineeringBoard.EarlierNote, EngineeringRecord.Build(run, _ => null, T0)["goes"]![0]!["earlierRules"]!.GetValue<string>());
+        // Over, it isn't checked again by itself; while a review is still to come, its checks are to be run again.
+        var checks = run.Tasks.Single(t => t.Kind == TaskKind.Verification);
+        Assert.Equal("over", new EngineeringScheduler().Apply(run, new Recheck(checks.Id), T0).Code);
+        var review = run.Tasks.Single(t => t.Kind == TaskKind.Review);
+        (review.Status, run.Attempt(review.CurrentAttemptId)!.Status) = (WorkStatus.Running, AttemptStatus.Running);
+        Assert.True(EngineeringScheduler.OnEarlierRules(run, checks));
+        Ok(Scheduler().Apply(run, new Recheck(checks.Id), T0));
+        Assert.Equal((WorkStatus.Running, 2), (checks.Status, Assert.Single(run.Evidence).PolicyVersion));
+
+        // Beside it: the same run judged by the rules as they are is verified, and isn't one to run again.
+        var today = Finished(reviewers: 1);
+        Assert.Equal((ResultLabel.Verified, CheckFact.Passed, CheckPolicy.Version), (ResultDecision.Of(today).Label, ResultDecision.Of(today).Checks, ResultDecision.Of(today).PolicyVersion));
+        Assert.False(EngineeringBoard.Earlier(today, today.Evidence.Single()));
+        Assert.False(EngineeringScheduler.OnEarlierRules(today, today.Tasks.Single(t => t.Kind == TaskKind.Verification)));
+    }
+
+    [Fact]
     public void What_is_noted_to_be_done_says_what_it_was_noted_for()
     {
         var s = Scheduler();

@@ -1,3 +1,5 @@
+using LlamaTree.Git;
+
 namespace LlamaTree.Teams.Engineering;
 
 /// <summary>
@@ -30,7 +32,7 @@ internal sealed class Verifier(CheckRunner checks)
             };
         else
         {
-            var plain = await checks.RunAsync(run.RepoIdentity, run, profile, run.BaseCommit, ct: ct, everyStep: true);
+            var plain = await checks.RunAsync(run.RepoIdentity, run, profile, run.BaseCommit, ct: ct, everyStep: true, origin: false);
             one = new PreflightCheck
             {
                 ProfileId = profile.Id, ProfileVersion = profile.Version, Outcome = plain.Outcome, Note = plain.Note, Tests = plain.Tests, LogRef = plain.LogRef,
@@ -53,13 +55,14 @@ internal sealed class Verifier(CheckRunner checks)
     /// run none, so whether it noticed isn't known. A step that passes after an earlier one failed shows nothing
     /// about itself from that earlier failure, which is why each is run. Null when the copy couldn't be made.
     /// <c>Kept</c> is the try as it is kept with what it was made for: the file, the commit, what the go came to,
-    /// what each step did and where its own output is.
+    /// what each step did (for each, also whether it stopped before any test ran) and where its own output is.
+    /// <c>BeforeTests</c>: whether any step that runs tests stopped so.
     /// </summary>
     /// <param name="number">Which try this is for these checks on this commit: 1, then 2.</param>
     public async Task<(List<bool?> Noticed, string? LogRef, bool BeforeTests, EngineeringProbe Kept)?> ProbeAsync(EngineeringRun run, CheckProfile profile, string commit, string file, IReadOnlyList<StepEvidence>? plain, CancellationToken ct, int number = 1)
     {
         if (await CandidateBuilder.BrokenAsync(run.RepoIdentity, commit, file) is not { } broken) return null;
-        var with = await checks.RunAsync(run.RepoIdentity, run, profile, broken, ct: ct, everyStep: true);
+        var with = await checks.RunAsync(run.RepoIdentity, run, profile, broken, ct: ct, everyStep: true, origin: false);
         var noticed = new List<bool?>();
         var beforeTests = false;
         var kept = new EngineeringProbe
@@ -74,7 +77,8 @@ internal sealed class Verifier(CheckRunner checks)
             // Whether it failed is said as for every step: by its exit code and its report together.
             var failed = did is { Ran: true } && CheckPolicy.Step(profile.Steps[i], did).Outcome == StepOutcome.Failed;
             // Stopped with no test run: the command read the copy, and its tests themselves were never reached.
-            if (profile.Steps[i].Tests && failed && (did!.Executed ?? did.Failed ?? 0) == 0) beforeTests = true;
+            var stopped = profile.Steps[i].Tests && failed && (did!.Executed ?? did.Failed ?? 0) == 0;
+            beforeTests |= stopped;
             noticed.Add(did is not { Ran: true } ? null : failed ? true
                 : !profile.Steps[i].Tests ? false
                 // How many it ran with the file broken must be known, as must how many it runs as it is: unknown isn't none.
@@ -83,7 +87,7 @@ internal sealed class Verifier(CheckRunner checks)
             kept.Steps.Add(new ProbeStep
             {
                 Step = i, Command = EngineeringBoard.Line(profile.Steps[i]), CheckId = profile.Steps[i].Id, Ran = did is { Ran: true },
-                Outcome = did is { Ran: true } ? CheckPolicy.Step(profile.Steps[i], did).Outcome : null, Noticed = noticed[i],
+                Outcome = did is { Ran: true } ? CheckPolicy.Step(profile.Steps[i], did).Outcome : null, Noticed = noticed[i], BeforeTests = stopped,
             });
         }
         kept.BeforeTests = beforeTests;
@@ -92,45 +96,47 @@ internal sealed class Verifier(CheckRunner checks)
 
     /// <summary>
     /// Which steps of a go that ended well on <paramref name="e"/>'s commit can be seen to test that very commit's
-    /// files: a source file is broken in a copy of it and the checks run again, every step. It has to be this commit
-    /// and not the one the run started from: the work may have changed what a test command reads. The file is one that
-    /// differs from <paramref name="from"/> (what the work changed is the likeliest for its tests to cover), else one
-    /// the plan's tasks may write, else a changed file of any kind (checks read data too), else any source file there
-    /// is: the first of those there is, and only that one. Nothing is tried when no step is there to run tests. What was broken and what came of it are noted on
-    /// <paramref name="e"/>.
+    /// files: a file is broken in a copy of it and the checks run again, every step. It has to be this commit and not
+    /// the one the run started from: the work may have changed what a test command reads. Which files, and in what
+    /// order, is <see cref="ProbeChoice"/>'s to say, from what differs from <paramref name="from"/> and how, what
+    /// breaking a file showed <paramref name="before"/> (on the starting commit), and the source files there are:
+    /// the work's own code where it changed any, and nothing else to make up for that; else a file the tests were
+    /// seen to cover, then a few likely ones. One file after another is tried until a step's tests themselves come
+    /// out differently or the plan has no more, and every try is kept (<see cref="EngineeringEvidence.Probes"/>).
+    /// A step isn't asked when something that watched it already says where its tests took their code from
+    /// (<see cref="StepOrigin.IsSettled"/>), nor one whose runner names a file outside the copy; nothing is tried
+    /// when no step is left to ask.
     /// </summary>
-    private async Task<List<bool?>> OriginAsync(EngineeringRun run, CheckProfile profile, EngineeringEvidence e, string from, IReadOnlyList<string> scopes, CancellationToken ct)
+    private async Task<List<bool?>> OriginAsync(EngineeringRun run, CheckProfile profile, EngineeringEvidence e, string from, IReadOnlyList<ProbeTried> before, CancellationToken ct)
     {
         var noticed = Enumerable.Repeat<bool?>(null, profile.Steps.Count).ToList();
         var steps = e.Steps ?? [];
         // Asked of every step that runs tests, also one whose runner names a file inside the copy: where the tests are isn't where the code they test came from.
-        bool Asked(int i) => profile.Steps[i].Tests && i < steps.Count && steps[i].Elsewhere == null;
-        if (Enumerable.Range(0, profile.Steps.Count).Any(Asked))
+        var asked = Enumerable.Range(0, profile.Steps.Count).Where(i => profile.Steps[i].Tests && i < steps.Count && steps[i].Elsewhere == null && steps[i].Origin?.IsSettled() != true).ToList();
+        var repo = run.RepoIdentity;
+        if (asked.Count > 0 && await CandidateBuilder.ChangesAsync(repo, from, e.CandidateCommit) is { } changed && await CandidateBuilder.SourcesAsync(repo, e.CandidateCommit) is { } sources)
         {
-            var repo = run.RepoIdentity;
-            var files = new List<string>();
-            foreach (var found in new[]
+            var plan = ProbeChoice.Plan(changed, before, sources);
+            var tried = asked.ToDictionary(i => i, _ => new List<ProbeTried>());
+            var tries = new List<EngineeringProbe>();
+            while (asked.Select(i => ProbeChoice.Next(plan, tried[i])).FirstOrDefault(f => f != null) is { } file)
             {
-                await CandidateBuilder.ChangedSourceAsync(repo, from, e.CandidateCommit), await CandidateBuilder.SourceToBreakAsync(repo, e.CandidateCommit, scopes),
-                await CandidateBuilder.ChangedSourceAsync(repo, from, e.CandidateCommit, anyKind: true), await CandidateBuilder.SourceToBreakAsync(repo, e.CandidateCommit, []),
-            })
-                if (found != null && !files.Contains(found)) files.Add(found);
-            // The likeliest file. A step that doesn't notice what the work itself changed isn't shown to test the work
-            // by noticing some file the work left alone, so none such is tried to make up for it. A second source file
-            // the work changed is: the first may be one the tests don't cover, and either is the work's own code.
-            if (files.FirstOrDefault() is { } file && await ProbeAsync(run, profile, e.CandidateCommit, file, steps, ct) is { } probe)
-            {
-                (noticed, e.Broke, e.BrokenLogRef, e.NoticedBeforeTests, e.Probes) = (probe.Noticed, file, probe.LogRef, probe.BeforeTests, [probe.Kept]);
-                if (Enumerable.Range(0, profile.Steps.Count).Where(Asked).Any(i => noticed[i] != true)
-                    && file == await CandidateBuilder.ChangedSourceAsync(repo, from, e.CandidateCommit)
-                    && await CandidateBuilder.ChangedSourceAsync(repo, from, e.CandidateCommit, not: file) is { } other
-                    && await ProbeAsync(run, profile, e.CandidateCommit, other, steps, ct, number: 2) is { } second)
+                var probe = await ProbeAsync(run, profile, e.CandidateCommit, file, steps, ct, number: tries.Count + 1);
+                // A copy that couldn't be made is a try all the same: it is kept, and says nothing of any step.
+                tries.Add(probe?.Kept ?? new EngineeringProbe
                 {
-                    // Added to the first, never put in its place: each try keeps the file it broke and its own output.
-                    e.Probes!.Add(second.Kept);
-                    for (var i = 0; i < noticed.Count; i++) noticed[i] = noticed[i] == true || second.Noticed[i] == true ? true : noticed[i] ?? second.Noticed[i];
-                    (e.Broke, e.BrokenLogRef, e.NoticedBeforeTests) = (file + ", then " + other, second.LogRef, probe.BeforeTests || second.BeforeTests);
-                }
+                    Id = Guid.NewGuid().ToString("N")[..12], Number = tries.Count + 1, File = file, Commit = e.CandidateCommit, Note = "The copy with this file broken couldn't be made.",
+                });
+                foreach (var i in asked) tried[i].Add(CheckPolicy.Tried(tries[^1], i));
+                if (probe is not { } did) continue;
+                for (var i = 0; i < noticed.Count; i++) noticed[i] = noticed[i] == true || did.Noticed[i] == true ? true : noticed[i] ?? did.Noticed[i];
+                e.BrokenLogRef = did.LogRef;
+            }
+            if (tries.Count > 0)
+            {
+                // Each try keeps the file it broke and its own output: a later one is added, never put in an earlier one's place.
+                (e.Probes, e.Broke, e.NoticedBeforeTests) = (tries, string.Join(", then ", tries.Select(t => t.File)), tries.Any(t => t.BeforeTests));
+                (e.Reasons ??= []).Add("Which file was broken in a copy, to see whether the checks read it: " + plan.Outcome);
             }
         }
         e.NoticedSteps = noticed;
@@ -138,17 +144,59 @@ internal sealed class Verifier(CheckRunner checks)
     }
 
     /// <summary>
+    /// What breaking a file on the starting commit showed (<paramref name="tried"/>, the checks as they were tried
+    /// there), one entry a file, for the steps that run tests taken together: noticed when any of them did, and
+    /// before any test only when every one that noticed stopped so.
+    /// </summary>
+    private static IReadOnlyList<ProbeTried> Before(CheckProfile profile, PreflightCheck? tried, string commit) => tried == null ? [] :
+    [
+        .. EngineeringLogs.Probes(tried, commit).Select(t =>
+        {
+            var steps = t.Steps.Where(s => s.Step < profile.Steps.Count && profile.Steps[s.Step].Tests).ToList();
+            var hit = steps.Where(s => s.Noticed == true).ToList();
+            return new ProbeTried(t.File, hit.Count > 0 ? true : steps.Any(s => s.Noticed == false) ? false : null, hit.Count > 0 && hit.All(s => s.BeforeTests ?? t.BeforeTests), t.LogRef);
+        }),
+    ];
+
+    /// <summary>
+    /// What the work between <paramref name="from"/> and <paramref name="to"/> does to the tests that judge it
+    /// (<see cref="PatchFlags"/>): a test file deleted, an assertion rewritten, a test skipped, a filter put in. Null
+    /// when Git couldn't give the difference whole.
+    /// </summary>
+    private static async Task<IReadOnlyList<PatchFlag>?> FlagsAsync(string repo, string from, string to, CancellationToken ct)
+    {
+        var diff = await GitService.RunAsync(repo, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", from, to, "--"], maxOutputBytes: 32 << 20, ct: ct);
+        return diff.Ok && !diff.Truncated ? PatchFlags.Classify(PatchFlags.Parse(diff.Text)) : null;
+    }
+
+    /// <summary>
+    /// A pass whose tests are known by number only stands while the work left its tests alone. When what the work
+    /// changed couldn't be read (<paramref name="flags"/> is null), that isn't known, and the pass isn't one.
+    /// </summary>
+    private static EngineeringEvidence Unread(EngineeringEvidence e, IReadOnlyList<PatchFlag>? flags)
+    {
+        if (flags != null || e.Outcome != CheckOutcome.Passed || e.CountOnly != true) return e;
+        (e.Outcome, e.Note) = (CheckOutcome.Incomplete, "The tests are known by how many ran, not which, and Git couldn't give what the work changed, so nothing shows that it left its tests alone: the same number can be other tests. "
+            + "Run the checks again, have the step name its tests (a report file), or accept it as it is with the reason.");
+        (e.Reasons ??= []).Add(e.Note);
+        return e;
+    }
+
+    /// <summary>
     /// A candidate's checks, judged: run on <paramref name="candidate"/>; a failure compared with the starting commit;
     /// a go that ends well held against <paramref name="baseline"/> (the checks as tried on the starting commit, or
-    /// null with <paramref name="unavailable"/> saying why there is none). Whether its steps that run tests read the
-    /// candidate's own files is seen on the candidate itself (<see cref="OriginAsync"/>).
+    /// null with <paramref name="unavailable"/> saying why there is none). Where each of its steps that run tests took
+    /// its code from is what the step's own processes showed (<see cref="StepEvidence.Origin"/>), else seen on the
+    /// candidate itself with a file broken (<see cref="OriginAsync"/>). <paramref name="scopes"/> chose the file broken
+    /// on the starting commit, which is the first tried here when the work left it alone.
     /// </summary>
     public async Task<EngineeringEvidence> CandidateAsync(EngineeringRun run, CheckProfile profile, string candidate, PreflightCheck? baseline, string? unavailable, IReadOnlyList<string> scopes, CancellationToken ct)
     {
         var e = await checks.RunAsync(run.RepoIdentity, run, profile, candidate, run.BaseCommit, ct);
-        if (e.Outcome != CheckOutcome.Passed || e.Steps is not { } steps) return e;
-        var noticed = await OriginAsync(run, profile, e, run.BaseCommit, scopes, ct);
-        return CheckPolicy.Assess(profile, e, [new Expected(Start, unavailable ?? baseline?.Unavailable ?? (baseline == null ? "the checks weren't tried there" : null), baseline?.Steps)], noticed, checks.NamesOf(run));
+        if (e.Outcome != CheckOutcome.Passed || e.Steps is null) return e;
+        var noticed = await OriginAsync(run, profile, e, run.BaseCommit, Before(profile, baseline, run.BaseCommit), ct);
+        var flags = await FlagsAsync(run.RepoIdentity, run.BaseCommit, candidate, ct);
+        return Unread(CheckPolicy.Assess(profile, e, [new Expected(Start, unavailable ?? baseline?.Unavailable ?? (baseline == null ? "the checks weren't tried there" : null), baseline?.Steps)], noticed, checks.NamesOf(run), flags: flags), flags);
     }
 
     /// <summary>
@@ -160,15 +208,19 @@ internal sealed class Verifier(CheckRunner checks)
     public async Task<(EngineeringEvidence Merged, EngineeringEvidence Tip)> LandingAsync(EngineeringRun run, CheckProfile profile, string merged, string tip, EngineeringEvidence? result, IReadOnlyList<string> scopes, CancellationToken ct)
     {
         var where = $"your branch as it was ({tip[..Math.Min(10, tip.Length)]})";
-        var branch = await checks.RunAsync(run.RepoIdentity, run, profile, tip, ct: ct, everyStep: true);
+        var branch = await checks.RunAsync(run.RepoIdentity, run, profile, tip, ct: ct, everyStep: true, origin: false);
         var e = await checks.RunAsync(run.RepoIdentity, run, profile, merged, tip, ct, there: where);
         if (e.Outcome != CheckOutcome.Passed) return (e, branch);
         var start = run.Preflight?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id && p.ProfileVersion == profile.Version);
-        var noticed = await OriginAsync(run, profile, e, tip, scopes, ct);
-        return (CheckPolicy.Assess(profile, e,
+        var noticed = await OriginAsync(run, profile, e, tip, Before(profile, start, run.BaseCommit), ct);
+        // What is merged differs from each side by the other's work: a test either took out is one the same number could hide.
+        var flags = await FlagsAsync(run.RepoIdentity, tip, merged, ct);
+        if (flags != null && result is { CandidateCommit.Length: > 0 } && result.CandidateCommit != merged)
+            flags = await FlagsAsync(run.RepoIdentity, result.CandidateCommit, merged, ct) is { } other ? [.. flags, .. other.Where(o => !flags.Contains(o))] : null;
+        return (Unread(CheckPolicy.Assess(profile, e,
         [
             new Expected(where, branch.Steps is { Count: > 0 } ? null : "the checks couldn't be run there (" + (branch.Note ?? "").TrimEnd('.') + ")", branch.Steps),
             new Expected("the run's result", result?.Steps == null ? "what each step did when it was checked wasn't kept" : null, result?.Steps),
-        ], noticed, checks.NamesOf(run), start?.Steps), branch);
+        ], noticed, checks.NamesOf(run), start?.Steps, flags), flags), branch);
     }
 }

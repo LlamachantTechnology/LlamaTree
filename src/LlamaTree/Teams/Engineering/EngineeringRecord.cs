@@ -34,7 +34,7 @@ internal static class EngineeringRecord
         {
             ["id"] = p.Id.Length > 0 ? p.Id : null, ["try"] = p.Number, ["of"] = tries.Count, ["file"] = p.File, ["commit"] = p.Commit, ["outcome"] = p.Outcome, ["at"] = p.At?.ToString("o"),
             ["output"] = Digest(p.LogRef), ["outputState"] = EngineeringLogs.StateOf(p.LogRef, output), ["stoppedBeforeAnyTest"] = p.BeforeTests, ["said"] = EngineeringLogs.ProbeText(p, tries.Count),
-            ["steps"] = new JsonArray([.. p.Steps.Select(s => (JsonNode)new JsonObject { ["step"] = s.Step, ["check"] = s.CheckId, ["command"] = s.Command, ["ran"] = s.Ran, ["outcome"] = s.Outcome, ["noticed"] = s.Noticed })]),
+            ["steps"] = new JsonArray([.. p.Steps.Select(s => (JsonNode)new JsonObject { ["step"] = s.Step, ["check"] = s.CheckId, ["command"] = s.Command, ["ran"] = s.Ran, ["outcome"] = s.Outcome, ["noticed"] = s.Noticed, ["stoppedBeforeAnyTest"] = s.BeforeTests })]),
         })]);
         return new JsonObject
         {
@@ -81,6 +81,8 @@ internal static class EngineeringRecord
                     // What the step came to, which its exit code alone doesn't say, and what limits what is known of it.
                     ["outcome"] = s.Outcome, ["conflict"] = s.Conflict, ["countOnlyWhy"] = s.CountOnlyWhy, ["clipped"] = s.Clipped, ["truncated"] = s.Truncated, ["said"] = EngineeringBoard.StepText(s),
                     ["noticedBrokenFile"] = e.NoticedSteps != null && i < e.NoticedSteps.Count ? e.NoticedSteps[i] : null,
+                    // Where its tests took their code from: a grade, and four facts kept apart, each with what it rests on.
+                    ["origin"] = EngineeringBoard.Origin(s.Origin),
                 })]),
             })]),
             ["beforeTheWork"] = new JsonArray([.. EngineeringBoard.Preflight(run).Select(p => (JsonNode)new JsonObject { ["checks"] = p.Checks, ["found"] = p.Text, ["asItShouldBe"] = p.Tone != "danger" })]),

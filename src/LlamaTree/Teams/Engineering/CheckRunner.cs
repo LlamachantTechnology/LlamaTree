@@ -99,8 +99,13 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// </summary>
     /// <param name="everyStep">Run each step whether or not an earlier one failed: for a commit whose tests are to be known, not judged.</param>
     /// <param name="there">The baseline in words.</param>
+    /// <param name="origin">
+    /// Whether to look into where each step's tests take their code from (<see cref="StepEvidence.Origin"/>), on
+    /// <paramref name="candidate"/> only: for a go that is to be judged. Not for one that is there to be compared with
+    /// (the starting commit, a copy with a file broken), where nothing would be made of it.
+    /// </param>
     public async Task<EngineeringEvidence> RunAsync(string repo, EngineeringRun run, CheckProfile profile, string candidate, string? baseline = null, CancellationToken ct = default,
-        bool everyStep = false, string there = "the commit the run started from")
+        bool everyStep = false, string there = "the commit the run started from", bool origin = true)
     {
         var started = Stopwatch.GetTimestamp();
         var log = new StringBuilder();
@@ -109,7 +114,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             EvidenceId = Guid.NewGuid().ToString("N")[..12], ProfileId = profile.Id, ProfileVersion = profile.Version, CandidateCommit = candidate,
             PlanRevision = run.PlanRevision, EnvironmentId = EnvironmentOf(profile), At = time.GetUtcNow().UtcDateTime,
         };
-        var once = await OnceAsync(repo, profile, candidate, log, everyStep, ct);
+        var once = await OnceAsync(repo, profile, candidate, log, everyStep, ct, origin);
         (evidence.TreeId, evidence.Outcome, evidence.ExitCode, evidence.Tests, evidence.Note) = (once.Tree ?? "", once.Outcome, once.ExitCode, once.Tests, once.Note);
 
         if (once.Outcome == CheckOutcome.Failed && baseline != null && baseline != candidate && once.Step >= 0)
@@ -188,7 +193,8 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// first step that doesn't end well, unless <paramref name="everyStep"/>: then the rest are run all the same, and
     /// the go is still what its first trouble made it.
     /// </summary>
-    private async Task<Once> OnceAsync(string repo, CheckProfile profile, string commit, StringBuilder log, bool everyStep, CancellationToken ct)
+    /// <param name="origin">Whether to look into where each step's tests take their code from.</param>
+    private async Task<Once> OnceAsync(string repo, CheckProfile profile, string commit, StringBuilder log, bool everyStep, CancellationToken ct, bool origin = false)
     {
         var did = new List<Did>();
         Once Incomplete(string why, string? tree = null, int? code = null, int step = -1) => new(CheckOutcome.Incomplete, tree, code, null, why, step, did);
@@ -200,6 +206,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         var index = folder + ".index";
         var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
         IDisposable? lease = null;
+        List<string> traces = [];   // each folder a step's processes said what they loaded into: beside the copy, and gone with it whatever happens
         try
         {
             // What these checks can't share with another go is held from before the first step to after the last.
@@ -217,6 +224,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             log.Append($"Commit {commit}\nTree {tree}\n");
 
             var (tests, counted) = (0, false);
+            HashSet<string>? tracked = null;   // the commit's own files, listed once when a step's build is held against them
             Once? first = null;   // what the go came to, at the first step that kept it from passing
             for (var i = 0; i < profile.Steps.Count; i++)
             {
@@ -225,8 +233,16 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                 var kept = new StepEvidence { Step = i, Command = EngineeringBoard.Line(step), Tests = step.Tests };
                 log.Append($"\n$ {line}\n");
                 var before = step.Report != null && TestReports.PathProblem(step.ReportPath) == null ? TestReports.Search(folder, step.ReportPath!) : null;
+                // A step that runs .NET tests is given a folder beside the copy, never inside it, for its processes to
+                // say what they load. The step runs once, as it would without: when the folder can't be made, it runs
+                // as it is and its origin says why nothing was seen. A step that isn't there to run tests isn't asked.
+                var (trace, untraced) = (origin && step.Tests && DotNetOrigin.Applies(step) ? folder + "-trace-" + i : null, (string?)null);
+                if (trace != null)
+                    try { Directory.CreateDirectory(trace); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException) { (trace, untraced) = (null, $"What its processes loaded couldn't be observed: the folder for it couldn't be made ({ex.Message.TrimEnd('.')})."); }
+                if (trace != null) traces.Add(trace);
                 var from = Stopwatch.GetTimestamp();
-                var ran = await StepAsync(step, folder, ct);
+                var ran = await StepAsync(step, folder, ct, trace == null ? null : DotNetOrigin.Environment(trace));
                 kept.DurationMs = (long)Stopwatch.GetElapsedTime(from).TotalMilliseconds;
                 log.Append(ran.Output);
                 var said = ran.Output.Replace(folder, ".", OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
@@ -235,6 +251,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                 {
                     if (ran.TimedOut) log.Append($"\n[stopped after {step.TimeoutSeconds} s without finishing]\n");
                     kept.Outcome = StepOutcome.Inconclusive;
+                    if (trace != null) Remove(trace);
                     did.Add(new Did(kept, said, new TestCount(null, null, null, null, null)));
                     first ??= Incomplete(ran.Missing ? $"\"{step.Executable}\" isn't installed here, or isn't on the path." : $"\"{step.Executable}\" was stopped after {step.TimeoutSeconds} s without finishing.", tree, step: i);
                     if (everyStep) continue;
@@ -263,6 +280,28 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                 // Not proof by itself (a tool may print where it was started from): it counts against a step that
                 // also fails to notice a file broken in the copy.
                 if (step.Tests && !Path.GetFullPath(folder).StartsWith(Path.GetFullPath(repo), StringComparison.OrdinalIgnoreCase)) kept.Mentioned = Mentions(ran.Output, repo);
+                // Where its tests took their code from, as far as something that watched says. Whatever goes wrong in
+                // finding out, the step's own result stands: its origin then says nothing was shown, and why.
+                if (trace != null || untraced != null)
+                    try
+                    {
+                        if (trace == null) kept.Origin = StepOrigin.Unseen(i, "dotnet", false, count.Executed, untraced!);
+                        else
+                        {
+                            tracked ??= await TrackedAsync(repo, tree, ct);
+                            var build = DotNetOrigin.Manifest(folder, tracked.Contains);
+                            var named = cut ? [] : TestReports.Tested(ran.Output);
+                            kept.Origin = DotNetOrigin.Decide(i, build, DotNetOrigin.Loads(trace, [.. build.Assemblies.Select(a => a.Name), .. named.Select(OriginPaths.NameOf)]), named, count.Executed) with { Behaviour = StepOrigin.BehaviourNotAsked };
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        kept.Origin = StepOrigin.Unseen(i, "dotnet", false, count.Executed, $"What its processes loaded couldn't be read ({ex.Message.TrimEnd('.')}).");
+                    }
+                    finally { if (trace != null) Remove(trace); }
+                else if (origin && step.Tests && !string.IsNullOrWhiteSpace(step.OriginModule))
+                    kept.Origin = await ModuleAsync(step, i, folder, count.Executed, log, ct);
+                if (kept.Origin is { } seen) log.Append($"\n[where its tests took their code from ({seen.Adapter}{(seen.Preview ? ", a preview" : "")}): {seen.Loaded.Why}]\n");
                 did.Add(new Did(kept, said, count));
                 if (count.Executed is { } n) (tests, counted) = (tests + (count.Passed ?? n), true);
 
@@ -308,9 +347,43 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         finally
         {
             lease?.Dispose();
+            foreach (var trace in traces) Remove(trace);
             Remove(folder);
             foreach (var f in new[] { index, index + ".lock" })
                 try { File.Delete(f); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    /// <summary>The files the commit itself holds (from the copy's top, forward slashes): none of them is something a step built.</summary>
+    private static async Task<HashSet<string>> TrackedAsync(string repo, string tree, CancellationToken ct)
+    {
+        var listed = await GitService.RunAsync(repo, ["ls-tree", "-r", "--name-only", "-z", "--full-tree", tree], maxOutputBytes: 64 << 20, ct: ct);
+        if (!listed.Ok || listed.Truncated) throw new IOException("Git couldn't list the commit's files" + (listed.Truncated ? ": there are too many" : ": " + listed.Error.Trim()));
+        return new HashSet<string>(listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries), OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// For a step that names the application's module (<see cref="CheckStep.OriginModule"/>): its own interpreter is
+    /// asked, in the copy and after the step, where it finds that module (<see cref="ModuleProbe"/>). Always a
+    /// preview. The step itself isn't run again, and nothing here changes what it came to.
+    /// </summary>
+    private static async Task<StepOrigin> ModuleAsync(CheckStep step, int i, string folder, int? executed, StringBuilder log, CancellationToken ct)
+    {
+        var module = step.OriginModule!.Trim();
+        if (ModuleProbe.For(step, module) is not { } probe)
+            return StepOrigin.Unseen(i, "none", true, executed, $"Which interpreter \"{step.Executable}\" runs can't be told from the command, so it couldn't be asked where it finds {module}.");
+        try
+        {
+            var asked = await ModuleProbe.RunAsync(probe, folder, ct);
+            log.Append($"\n[asked {probe.Executable} where it finds {module}]\n").Append(asked.Output);
+            if (asked.Missing || asked.TimedOut)
+                return StepOrigin.Unseen(i, probe.Kind, true, executed, asked.Missing ? $"\"{probe.Executable}\" couldn't be started to ask where it finds {module}." : $"\"{probe.Executable}\" didn't answer in time where it finds {module}.");
+            // The interpreter answers with the folder's name in full; the copy's own path may have it in a short form.
+            return ModuleProbe.Decide(i, probe.Kind, asked.Output, OriginPaths.Listed(folder), executed) with { Behaviour = StepOrigin.BehaviourNotAsked };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return StepOrigin.Unseen(i, probe.Kind, true, executed, $"Where it finds {module} couldn't be asked ({ex.Message.TrimEnd('.')}).");
         }
     }
 
@@ -322,7 +395,8 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     private sealed record Ran(int ExitCode, string Output, bool TimedOut = false, bool Missing = false, bool Truncated = false, bool Clipped = false);
 
     /// <summary>One step in <paramref name="folder"/>: the program started directly with its arguments, both of its outputs read together, stopped with everything it started when its time is up.</summary>
-    private static async Task<Ran> StepAsync(CheckStep step, string folder, CancellationToken ct)
+    /// <param name="extra">Variables it is given beside its own, when something is to be observed of it; they don't change what it is asked to do.</param>
+    private static async Task<Ran> StepAsync(CheckStep step, string folder, CancellationToken ct, IReadOnlyDictionary<string, string>? extra = null)
     {
         var psi = new ProcessStartInfo(step.Executable)
         {
@@ -333,6 +407,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         foreach (var name in psi.Environment.Keys.Where(Withheld).ToList()) psi.Environment.Remove(name);
         // .NET's tools say what they did in English whatever the machine's language, so their counts can be read.
         (psi.Environment["DOTNET_CLI_UI_LANGUAGE"], psi.Environment["VSLANG"]) = ("en", "1033");
+        foreach (var (name, value) in extra ?? new Dictionary<string, string>()) psi.Environment[name] = value;
 
         using var process = new Process { StartInfo = psi };
         var output = new Kept();
