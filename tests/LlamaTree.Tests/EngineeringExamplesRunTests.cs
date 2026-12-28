@@ -261,7 +261,8 @@ public class EngineeringExamplesRunTests
         Assert.Equal((2, 2), (newer.Version, b.Run.Acceptance.Count));
         Assert.NotEqual(set.Identity, newer.Identity);
         Assert.Equal(original, File.ReadAllText(kept));   // version 1 is where it was
-        var pending = await b.AgreeAsync("a new version of the examples, not applied yet", RunStatus.Verified);
+        // Nothing is offered while the new version waits to be applied (review 4: until then the command stayed, and stayed for good where a version was never applied).
+        var pending = await b.AgreeAsync("a new version of the examples, not applied yet", RunStatus.Verified, withheld: "Version 2 of the examples you gave for this run hasn't been applied to the result yet");
         Assert.Equal((ResultLabel.ChecksPassed, ResultLabel.ChecksPassed, OriginState.NotShown), (pending.Decision.Label, SeenStrictly.IfStrict(pending.Run).Label, pending.Decision.Behaviour));
         Assert.Contains("8 earlier results were made with other examples or another evaluator", pending.Decision.BehaviourWhy);
         Assert.Equal(2, pending.Page["acceptance"]!["stillToRun"]!.AsArray().Count);
@@ -456,6 +457,54 @@ public class EngineeringExamplesRunTests
             Assert.Equal([BehaviourRole.Base, BehaviourRole.Candidate], b.Run.Behaviour.Select(e => e.Role));
             Assert.All(b.Run.Behaviour, e => Assert.Equal(BehaviourOutcome.Passed, e.Outcome));
         }
+    }
+
+    // ---------------------------------------------------------------- the same examples given again as a new version, to a run that is over (review 4)
+
+    [Fact]
+    public async Task The_same_examples_given_again_as_a_new_version_are_applied_again_and_nothing_is_offered_to_take_while_a_version_waits_to_be_applied()
+    {
+        // A run with no examples, and over: its rule lets bookings that only touch overlap, and its own test doesn't mind.
+        await using var b = await Bench.StartAsync(Start(null), [.. Project("&lt;=", Weakened), ("tools/acceptance.proj", Evaluator)]);
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        Write(b.Attempt("fix"), "notes.txt", "2\n");
+        var made = await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        var take = EngineeringBoard.Take(made);
+        Offers(await b.AgreeAsync("over, with no examples", RunStatus.Verified), take);   // a run with no examples is offered as it always was
+
+        // Version 1, as the window sends it (engineering.acceptance), held at the moment it is about to be applied.
+        var gate = b.Barrier();
+        b.Dispatch.BeforeExamples = _ => gate.HoldAsync();
+        const string Line = "dotnet msbuild {evaluator}/acceptance.proj -nologo -v:m -nodeReuse:false -p:Checkout={checkout}";
+        var v1 = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => EngineeringBehaviour.Read(Message(new
+        {
+            acceptanceKind = AcceptanceKind.Feature, acceptanceCommand = Line, acceptanceFiles = "tools/acceptance.proj", acceptanceExamples = "adjacent: 9-10 and 10-11 don't overlap",
+        }), current));
+        await gate.ReachedAsync();
+        // Kept and not applied yet: what is offered hasn't been held to it, so nothing is offered, and every place says what it waits for.
+        var waiting = await b.AgreeAsync("version 1 kept, and not applied yet", EngineeringScheduler.Status(b.Run), withheld: "Version 1 of the examples you gave for this run hasn't been applied to the result yet");
+        Assert.All(waiting.All, t => Assert.DoesNotContain("git merge --ff-only", t));
+        Assert.Contains("LlamaTree applies it by itself", EngineeringBoard.Offer(b.Run, b.Runs.Sight(b.RunId))!.Withheld);
+
+        // Applied, the result fails it: nothing is offered, now for that.
+        gate.Open();
+        b.Dispatch.BeforeExamples = null;
+        await b.UntilAsync(() => b.Run.Behaviour.Any(e => e.Version == 1 && e.Commit == made) && b.Dispatch.Idle, "version 1 to be applied to the result");
+        var failed = await b.AgreeAsync("version 1 doesn't hold", EngineeringScheduler.Status(b.Run), withheld: "Version 1 of the examples you gave for this run doesn't hold on the result");
+        Assert.All(failed.All, t => Assert.DoesNotContain("git merge --ff-only", t));
+
+        // The very same examples again, as version 2, with a reason: the window's own message once more.
+        var v2 = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => EngineeringBehaviour.Read(Message(new { acceptanceExamples = "adjacent: 9-10 and 10-11 don't overlap", acceptanceWhy = "The same, asked again." }), current));
+        Assert.Equal((2, v1.Identity), (v2.Version, v2.Identity));
+        // At no moment from here on is the command back: version 2 waits to be applied, and then doesn't hold either.
+        Assert.Null(EngineeringBoard.Offer(b.Run, b.Runs.Sight(b.RunId))!.Command);
+        await b.UntilAsync(() => b.Run.Behaviour.Any(e => e.Version == 2 && e.Commit == made) && b.Dispatch.Idle, "version 2 to be applied to the result, though its contents are version 1's");
+        Assert.Equal(OriginState.Contradicted, ResultDecision.Of(b.Run).Behaviour);
+        var again = await b.AgreeAsync("version 2 doesn't hold", EngineeringScheduler.Status(b.Run), withheld: "Version 2 of the examples you gave for this run doesn't hold on the result");
+        Assert.All(again.All, t => Assert.DoesNotContain("git merge --ff-only", t));
     }
 
     // ---------------------------------------------------------------- as the window sends them

@@ -637,7 +637,9 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             var changed = behaviour.Changed(run);
             var needed = EngineeringBehaviour.Needed(run, changed);
             if (needed.Count == 0) return Task.CompletedTask;
-            var wanted = run.Acceptance[^1].Identity + "|" + (changed != null) + "|" + string.Join("|", needed.Select(n => n.Commit));
+            // By version too: the same examples kept again as a new version are applied again (nothing shown under the
+            // earlier one counts for it), and are not taken for the applying that was done for that one.
+            var wanted = run.Acceptance[^1].Version + "|" + run.Acceptance[^1].Identity + "|" + (changed != null) + "|" + string.Join("|", needed.Select(n => n.Commit));
             if (wanted == examplesFor) return examples;
             examplesFor = wanted;
             applying = new CancellationTokenSource();
@@ -652,7 +654,12 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                     foreach (var (commit, role) in needed) applied.Add(await behaviour.ApplyAsync(run, run.Acceptance[^1], commit, role, stop));
                     await coordinator.SendAsync(new RecordBehaviour(applied));
                 }
-                catch (Exception ex) when (ex is not OutOfMemoryException) { /* left to be applied: the result says nothing is shown of it meanwhile */ }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    // Left to be applied: nothing is offered to take meanwhile, and the result says nothing is shown of it.
+                    // Not noted as done for these, so the next time the run is looked at here they are tried again.
+                    lock (gate) if (examplesFor == wanted) examplesFor = null;
+                }
                 finally
                 {
                     lock (gate) running--;

@@ -329,10 +329,15 @@ public class EngineeringProvenanceTests
         string[] Shown() => [EngineeringBoard.Page(run).ToJsonString(), LlamaTree.Panels.EngineeringTools.View(run, "lead").ToJsonString(), EngineeringRecord.Build(run, _ => null, T0).ToJsonString(), EngineeringRecord.Text(EngineeringRecord.Build(run, _ => null, T0)), EngineeringBoard.Panel(run).ToJsonString()];
         Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
 
-        // The first examples the run is given. Not applied yet, they contradict nothing: the result can still be taken.
+        // The first examples the run is given. Not applied yet, they contradict nothing, and nothing is known of the
+        // result under them either: until they have been applied nothing is offered to take, with that as the reason.
+        // (Until review 4 this expected the command to stay while they waited. A version that was never applied then
+        // left the command standing for good: what is offered is held to the examples as they are now, or isn't offered.)
         var first = Examples(1, "x1");
         Ok(s.Apply(run, new KeepAcceptance(first), T0));
-        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
+        Assert.Null(EngineeringBoard.Offer(run)!.Command);
+        Assert.Contains("Version 1 of the examples you gave for this run hasn't been applied to the result yet", EngineeringBoard.Offer(run)!.Withheld);
+        Assert.All(Shown(), t => Assert.DoesNotContain("git merge --ff-only", t));
 
         // Applied, the result fails one. What the person accepted was a failed check, before there were examples: it
         // was never the examples' failure, so nothing is offered, with the reason, in every place.
@@ -533,12 +538,18 @@ public class EngineeringProvenanceTests
         Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
 
         // The person gives examples for the run. Nothing shows yet that they hold on the result: it isn't called
-        // verified any more, in the run or in what was kept of the check against the branch. Nothing fails either, so it can still be taken.
+        // verified any more, in the run or in what was kept of the check against the branch. Nothing fails either;
+        // and until they have been applied nothing is offered to take (review 4: this expected the command to stay
+        // meanwhile, which left it standing for a version that was never applied), so the record, which names a
+        // label only for what it offers, says what the check against the branch was called and offers nothing.
         var first = Examples(1, "x1");
         Ok(s.Apply(run, new KeepAcceptance(first), T0));
         Assert.Equal((ResultLabel.ChecksPassed, OriginState.NotShown), (ResultDecision.Of(run).Label, ResultDecision.Of(run).Behaviour));
-        Assert.All(Called(), l => Assert.Equal(ResultLabel.ChecksPassed, l));
-        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
+        Assert.Equal([ResultLabel.ChecksPassed, ResultLabel.ChecksPassed, null], Called());
+        Assert.Equal(ResultLabel.ChecksPassed, EngineeringRecord.Build(run, _ => null, T0)["landings"]![0]!["wasCalled"]!.GetValue<string>());
+        Assert.Null(EngineeringBoard.Offer(run)!.Command);
+        Assert.Contains("Version 1 of the examples you gave for this run hasn't been applied to the result yet", EngineeringBoard.Offer(run)!.Withheld);
+        Assert.All(Shown(), t => Assert.DoesNotContain("git merge --ff-only", t));
 
         // Applied, the result fails one: a known failure. Nothing is offered, with the reason, in every place.
         Ok(s.Apply(run, new RecordBehaviour([Applied(first, BehaviourOutcome.FailedExpectation)]), T0));
@@ -555,9 +566,12 @@ public class EngineeringProvenanceTests
         var second = Examples(2, "x2");
         Ok(s.Apply(run, new KeepAcceptance(second), T0));
         Assert.Equal(OriginState.NotShown, ResultDecision.Of(run).Behaviour);   // the failure was under version 1: it says nothing of version 2
-        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
+        // Nor is anything offered under version 2 before it has been applied itself (review 4; the command used to be back here already).
+        Assert.Null(EngineeringBoard.Offer(run)!.Command);
+        Assert.Contains("Version 2 of the examples you gave for this run hasn't been applied to the result yet", EngineeringBoard.Offer(run)!.Withheld);
         Ok(s.Apply(run, new RecordBehaviour([Applied(second, BehaviourOutcome.Passed)]), T0));
         Assert.Equal((ResultLabel.Verified, OriginState.Shown), (ResultDecision.Of(run).Label, ResultDecision.Of(run).Behaviour));
+        Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
         Assert.All(Called(), l => Assert.Equal(ResultLabel.Verified, l));
         Assert.Equal(take, EngineeringBoard.Offer(run)!.Command);
         Assert.All(Shown(), t => Assert.Contains(take, t));

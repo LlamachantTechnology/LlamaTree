@@ -124,7 +124,8 @@ internal static class EngineeringBehaviour
     /// <summary>
     /// Why nothing is offered to take on account of the examples: they are contradicted, as they are now, on the
     /// result or on what <paramref name="latest"/> (the current go at landing, if any) would land, and the person
-    /// hasn't accepted that. Null when they don't keep anything from being offered. A known failure, said with its reason.
+    /// hasn't accepted that; or the version there is now hasn't been applied yet to what would be taken
+    /// (<see cref="Waiting"/>). Null when they don't keep anything from being offered. Said with its reason.
     /// </summary>
     public static string? Unheld(EngineeringRun run, EngineeringLanding? latest)
     {
@@ -133,7 +134,25 @@ internal static class EngineeringBehaviour
         if (latest is { Commit: { } landed, Behaviour: OriginState.Contradicted } && landed != latest.Result)
             return $"Version {set.Version} of the examples you gave for this run doesn't hold on what would land on your branch ({landed[..Math.Min(10, landed.Length)]}): {latest.BehaviourWhy}" + Do;
         return Result(run) is { State: OriginState.Contradicted } shown && !Accepted(run)
-            ? $"Version {set.Version} of the examples you gave for this run doesn't hold on the result: {shown.Why}" + Do : null;
+            ? $"Version {set.Version} of the examples you gave for this run doesn't hold on the result: {shown.Why}" + Do : Waiting(run, latest);
+    }
+
+    /// <summary>
+    /// Why nothing is offered to take while the examples as they are now haven't been applied to what would be taken:
+    /// the result, or what <paramref name="latest"/> combined it into, and with it the commit the run started from
+    /// where the kind of work compares the two. What is offered is held to the newest version, and until that version
+    /// has been applied nothing is known of it under it: what an earlier version showed, also one with the same
+    /// contents, isn't said of this one. Null when nothing is waited for; a run with no examples waits for nothing.
+    /// </summary>
+    public static string? Waiting(EngineeringRun run, EngineeringLanding? latest)
+    {
+        if (Current(run) is not { } set) return null;
+        var combined = latest is { Takeable: true, Commit: { } landed, Tree: not null } && landed != latest.Result ? latest : null;
+        var shown = combined != null ? Verdict(run, combined.Tree, BehaviourRole.Landing) : Result(run);
+        if (shown is not { State: OriginState.NotShown, Needed.Count: > 0 }) return null;
+        var what = combined != null ? $"what would land on your branch ({combined.Commit![..Math.Min(10, combined.Commit.Length)]})" : "the result";
+        return $"Version {set.Version} of the examples you gave for this run hasn't been applied to {what} yet, so nothing is offered to take until it has: what is offered is held to the examples as they are now. "
+            + "LlamaTree applies it by itself: look at the run again in a moment.";
     }
 
     /// <summary>

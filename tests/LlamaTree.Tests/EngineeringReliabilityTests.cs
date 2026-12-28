@@ -474,7 +474,7 @@ public class EngineeringReliabilityTests
                 Same("the kept examples: version, identity and kind", $"{examples.Version} {examples.Identity} {examples.Kind}", ("the page", $"{kept0["version"]} {S(kept0["identity"])} {S(kept0["kind"])}"));
                 Same("the kept examples: earlier versions", Lines(run.Acceptance.SkipLast(1).Select(s => $"{s.Version} {s.Identity}")), ("the page", Lines(kept0["earlier"]!.AsArray().Select(s => $"{s!["version"]} {S(s["identity"])}"))));
                 Same("the kept examples: what they show of the result", behaves?.State, ("the page", S(kept0["state"])));
-                Same("the kept examples: each time they were applied", Lines(run.Behaviour.Select(a => $"{a.Version} {a.Identity} {a.Commit} {a.Tree} {a.Role} {a.Outcome} {a.Example} log {a.LogRef} counts {(a.Identity == examples.Identity ? "true" : "false")}")),
+                Same("the kept examples: each time they were applied", Lines(run.Behaviour.Select(a => $"{a.Version} {a.Identity} {a.Commit} {a.Tree} {a.Role} {a.Outcome} {a.Example} log {a.LogRef} counts {(AcceptanceRules.Counts(examples, a) ? "true" : "false")}")),
                     ("the page", Lines(kept0["applied"]!.AsArray().Select(a => $"{a!["version"]} {S(a["identity"])} {S(a["commit"])} {S(a["tree"])} {S(a["on"])} {S(a["outcome"])} {S(a["example"])} log {S(a["output"])} counts {a["counts"]}"))));
                 Same("the kept examples: the digest of what each printed", Lines(run.Behaviour.Select(a => Digest(a.LogRef) ?? "")), ("the record", Lines(record["acceptance"]!["applied"]!.AsArray().Select(a => S(a!["outputDigest"]) ?? ""))));
                 foreach (var a in run.Behaviour)
