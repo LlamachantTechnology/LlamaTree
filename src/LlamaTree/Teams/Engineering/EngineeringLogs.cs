@@ -49,16 +49,22 @@ internal static partial class EngineeringLogs
     public static IReadOnlyList<EngineeringProbe> Probes(EngineeringEvidence e) => e.Probes ?? Earlier(e.Broke, e.BrokenLogRef, e.CandidateCommit, e.NoticedSteps, e.NoticedBeforeTests == true);
 
     /// <summary>As for evidence, for the checks tried on the commit the run started from.</summary>
-    public static IReadOnlyList<EngineeringProbe> Probes(PreflightCheck p, string baseCommit) => p.Probes ?? Earlier(p.Broke, p.BrokenLogRef, baseCommit, p.NoticedSteps, false);
+    /// <remarks>
+    /// A run kept before each step was noted has only whether the checks as a whole noticed (<see cref="PreflightCheck.Noticed"/>):
+    /// the try is told from that, as the row beside it is (<see cref="EngineeringBoard.Preflight"/>).
+    /// </remarks>
+    public static IReadOnlyList<EngineeringProbe> Probes(PreflightCheck p, string baseCommit) => p.Probes ?? Earlier(p.Broke, p.BrokenLogRef, baseCommit, p.NoticedSteps, false, p.Noticed);
 
-    private static IReadOnlyList<EngineeringProbe> Earlier(string? broke, string? log, string commit, List<bool?>? noticed, bool beforeTests) => broke == null ? []
+    /// <param name="whole">Whether the checks as a whole stopped passing, where that was kept: what the try came to when no step says.</param>
+    private static IReadOnlyList<EngineeringProbe> Earlier(string? broke, string? log, string commit, List<bool?>? noticed, bool beforeTests, bool? whole = null) => broke == null ? []
         :
         [
             new EngineeringProbe
             {
                 Id = "", Number = 1, File = broke, Commit = commit, LogRef = log, BeforeTests = beforeTests,
-                // What the go came to wasn't kept: only whether any step noticed.
-                Outcome = noticed?.Any(n => n == true) == true ? CheckOutcome.Failed : noticed?.Any(n => n == false) == true ? CheckOutcome.Passed : CheckOutcome.Incomplete,
+                // What the go came to wasn't kept: only whether any step noticed, or, before that was kept, whether the checks as a whole did.
+                Outcome = noticed?.Any(n => n == true) == true ? CheckOutcome.Failed : noticed?.Any(n => n == false) == true ? CheckOutcome.Passed
+                    : whole switch { true => CheckOutcome.Failed, false => CheckOutcome.Passed, null => CheckOutcome.Incomplete },
                 Note = broke.Contains(", then ", StringComparison.Ordinal) ? "Two files were tried, and an earlier LlamaTree kept only what the checks printed for the second." : null,
                 Steps = [.. (noticed ?? []).Select((n, i) => new ProbeStep { Step = i, Noticed = n })],
             },
@@ -116,7 +122,10 @@ internal static partial class EngineeringLogs
     /// <summary>The log of <paramref name="run"/> kept under <paramref name="reference"/>; null when the run has no such log.</summary>
     public static RunLog? Find(EngineeringRun run, string? reference) => string.IsNullOrEmpty(reference) ? null : Of(run).FirstOrDefault(l => l.Ref == reference);
 
-    [GeneratedRegex(@"\n\[cut here: the first ([\d,.\s\u00A0\u202F]+) characters of ([\d,.\s\u00A0\u202F]+)\]\n\z")]
+    // The mark is written with the same numbers on every machine (EngineeringStore.WriteArtifact). An earlier LlamaTree
+    // wrote them as the machine's own culture groups thousands (a comma, a dot, a space of some kind, an apostrophe of
+    // some kind), so a number here is a digit followed by anything that isn't the end of the mark or of the line.
+    [GeneratedRegex(@"\n\[cut here: the first (\d[^\]\n]*?) characters of (\d[^\]\n]*)\]\n\z")]
     private static partial Regex CutMark();
 
     /// <summary>Whether <paramref name="text"/>, as an artifact holds it, was cut short when it was kept (see <see cref="EngineeringStore.WriteArtifact"/>), and if so what its last line says of that.</summary>

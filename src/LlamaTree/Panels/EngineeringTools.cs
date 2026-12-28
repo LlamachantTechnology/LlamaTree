@@ -31,8 +31,11 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
     private readonly Teams.ITeamChanges changes = new Teams.TeamSnapshots();
 
     /// <summary>
-    /// Whether the tools are listed: fixed when LlamaTree starts, since an agent reads its tools once. With the preview
-    /// off they aren't listed, and a call to one still says why it can't be made.
+    /// Whether the tools are listed: fixed when LlamaTree starts, since an agent reads its tools once. Started with the
+    /// preview off they aren't listed; turning it off or on later changes nothing here until LlamaTree starts again.
+    /// A call is answered the same either way (<see cref="CallAsync"/> doesn't ask whether the preview is on): for a
+    /// session in a run, or one that led a run that is over, as usual, since runs that are already there go on with
+    /// the preview off; for any other session, "not_in_run". Only starting a run asks (<see cref="EngineeringRuns.StartAsync"/>).
     /// </summary>
     public bool Listed { get; } = runs.Enabled;
 

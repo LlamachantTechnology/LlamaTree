@@ -160,7 +160,8 @@ internal sealed partial class EngineeringStore(string dataFolder)
         var folder = Path.Combine(Folder(runId), ArtifactFolder);
         MakeFolder(folder);
         var id = Guid.NewGuid().ToString("N");
-        if (text.Length > max) text = text[..max] + $"\n[cut here: the first {max:N0} characters of {text.Length:N0}]\n";
+        // The same text on every machine, whatever its culture groups thousands with: EngineeringLogs.CutNote knows a log as cut by this line.
+        if (text.Length > max) text = text[..max] + string.Create(System.Globalization.CultureInfo.InvariantCulture, $"\n[cut here: the first {max:N0} characters of {text.Length:N0}]\n");
         var temp = Path.Combine(folder, id + ".tmp");
         using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {

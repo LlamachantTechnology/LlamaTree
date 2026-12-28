@@ -148,6 +148,159 @@ test('the writer pool, what this run does at once and what the profile has free 
   const tight = checks.concurrency(3, 3, { atOnce: 4, sessions: 4, sessionsBusy: 3 });
   assert.deepEqual([tight.effective, tight.available, tight.warn], [3, 1, true]);
   assert.match(tight.notes.join(' '), /Only 1 of this profile’s sessions is free now/);
-  // A cap past what the host allows is shown as what the host would make of it.
-  assert.equal(checks.concurrency(3, 9, limits).atOnce, 4);
+  // A cap past what the host allows is not shown as some other number: the host refuses it, and so nothing is worked out from it.
+  const past = checks.concurrency(3, 9, limits);
+  assert.deepEqual([past.invalid, past.atOnce, past.effective], [true, null, null]);
+  assert.equal(past.lines.length, 1);
+  assert.match(past.lines[0], /^This profile: /);
+  assert.equal(capped.invalid, false);
+});
+
+// ---------------------------------------------------------------- the limits typed in the dialog
+
+const hostLimits = { writers: 3, atOnce: 4, taskMinutesMin: 5, taskMinutesMax: 240, sessions: 4, sessionsBusy: 0 };
+
+test('a limit that is not a whole number in range is a problem said under its field, and never another number', () => {
+  // Each of these was once shown as one number and sent as another, or sent on for the host to make something else of.
+  const wrong = [
+    ['taskMinutes', '30.5', /Minutes a task may take is a whole number from 5 to 240, and this says 30\.5\./],
+    ['taskMinutes', '500', /from 5 to 240, and this says 500\./],
+    ['taskMinutes', '3', /from 5 to 240, and this says 3\./],
+    ['atOnce', '0', /At once in this run is a whole number from 1 to 4, and this says 0\./],
+    ['atOnce', '2.5', /from 1 to 4, and this says 2\.5\./],
+    ['atOnce', '-1', /this says -1\./],
+    ['atOnce', '9', /this says 9\./],
+    ['writers', '4', /How many may write is a whole number from 1 to 3, and this says 4\./],
+    ['checkMinutes', '0', /Minutes each check may take is a whole number from 1 to 120, and this says 0\./],
+    ['checkMinutes', '121', /this says 121\./],
+    ['checkMinutes', 'ten', /this says ten\./],
+  ];
+  for (const [name, typed, says] of wrong) {
+    const one = checks.limit(name, typed, hostLimits);
+    assert.equal(one.value, null, name + ' ' + typed);
+    assert.match(one.problem, says, name + ' ' + typed);
+    const all = checks.limitsState({ [name]: typed }, hostLimits);
+    assert.equal(all.ok, false, name + ' ' + typed);
+    assert.equal(all.problems[name], one.problem);
+    assert.equal(all.values[name], null);
+  }
+  // What a number box holds when what was typed in it isn't a number at all: nothing, and the browser says so (badInput).
+  const bad = checks.limit('atOnce', '', hostLimits, true);
+  assert.equal(bad.value, null);
+  assert.match(bad.problem, /At once in this run is a whole number from 1 to 4, and what is typed isn’t a number\./);
+
+  // Beside each: the ends of the range and what lies between are taken as they are.
+  for (const [name, typed, value] of [['taskMinutes', '5', 5], ['taskMinutes', '240', 240], ['taskMinutes', ' 30 ', 30], ['atOnce', '1', 1], ['atOnce', '4', 4], ['atOnce', 3, 3], ['writers', '3', 3], ['checkMinutes', '1', 1], ['checkMinutes', '120', 120]]) {
+    assert.deepEqual(checks.limit(name, typed, hostLimits), { value, problem: null, note: null }, name + ' ' + typed);
+  }
+  const fine = checks.limitsState({ writers: '3', atOnce: '2', taskMinutes: '30', checkMinutes: '7' }, hostLimits);
+  assert.deepEqual([fine.ok, fine.values, fine.problems], [true, { writers: 3, atOnce: 2, taskMinutes: 30, checkMinutes: 7 }, {}]);
+  // The range is the host's, as it tells the dialog: a profile whose host allows less is held to less.
+  assert.equal(checks.limit('atOnce', '3', { ...hostLimits, atOnce: 2 }).value, null);
+});
+
+test('a limit left empty is one default, the same in what is shown and in what is sent', () => {
+  assert.deepEqual(checks.defaults, fixture.defaults);   // the host's own, which EngineeringCheckSetupTests holds it to
+  for (const name of Object.keys(checks.defaults)) {
+    const empty = checks.limit(name, '', hostLimits);
+    assert.equal(empty.value, checks.defaults[name], name);
+    assert.equal(empty.problem, null);
+    assert.equal(empty.note, 'Left empty: ' + checks.defaults[name] + ' is used.');
+  }
+  // "At once" emptied: the numbers shown are worked out from 2, and 2 is what the message carries. Before, 1 was shown and 2 sent.
+  const typed = { writers: '3', atOnce: '', taskMinutes: '', checkMinutes: '' };
+  const set = checks.limitsState(typed, hostLimits);
+  assert.equal(set.ok, true);
+  const shown = checks.concurrency(typed.writers, typed.atOnce, hostLimits);
+  const sent = checks.startMessage({ ...fixture.form, ...set.values });
+  assert.deepEqual([shown.atOnce, sent.atOnce, shown.effective], [2, 2, 2]);
+  assert.deepEqual([sent.writers, sent.taskMinutes, sent.checkMinutes], [3, 45, 10]);
+  assert.match(shown.lines[1], /2 of its sessions may have a task at the same time/);
+  // And typed, what is shown is what is sent.
+  const three = checks.limitsState({ ...typed, atOnce: '3' }, hostLimits);
+  assert.deepEqual([checks.concurrency('3', '3', hostLimits).atOnce, checks.startMessage({ ...fixture.form, ...three.values }).atOnce], [3, 3]);
+  // A message is not made from a limit that has a problem.
+  assert.throws(() => checks.startMessage({ ...fixture.form, ...checks.limitsState({ ...typed, atOnce: '2.5' }, hostLimits).values }), /atOnce/);
+});
+
+test('Start is off while a limit has a problem, the constraints are past the most, or a start is on its way', () => {
+  const ok = { limits: checks.limitsState({ writers: '1', atOnce: '2', taskMinutes: '45', checkMinutes: '10' }, hostLimits), constraints: checks.constraintState('One.', hostLimits), starting: false };
+  assert.deepEqual(checks.startState(ok), { disabled: false, title: '' });
+  // While the request is on its way, whatever else is redrawn meanwhile: it can't be pressed a second time.
+  const sending = checks.startState({ ...ok, starting: true });
+  assert.equal(sending.disabled, true);
+  assert.match(sending.title, /being started/);
+  // Refused, the flag is cleared and it can be pressed again.
+  assert.equal(checks.startState({ ...ok, starting: false }).disabled, false);
+  const wrong = checks.startState({ ...ok, limits: checks.limitsState({ atOnce: '2.5' }, hostLimits) });
+  assert.equal(wrong.disabled, true);
+  assert.match(wrong.title, /At once in this run is a whole number from 1 to 4/);
+  const over = checks.startState({ ...ok, constraints: checks.constraintState(Array.from({ length: 21 }, (_, i) => 'Rule ' + i).join('\n'), hostLimits) });
+  assert.equal(over.disabled, true);
+  assert.match(over.title, /constraints/);
+});
+
+// ---------------------------------------------------------------- what the host says, against what is typed meanwhile
+
+test('an answer for a row as it read before is not put on the row as it reads now', () => {
+  let rows = [checks.newRow('dotnet test', 'a'), checks.newRow('npm test', 'b')];
+  const answer = [
+    { id: 'a', line: 'dotnet test', text: 'counted', suggest: { report: 'trx', path: 'TestResults/llamatree/*.trx', line: 'dotnet test --logger trx --results-directory TestResults/llamatree', add: ['--logger', 'trx'] } },
+    { id: 'b', line: 'npm test', text: 'second' },
+  ];
+  // Nothing typed since: both are taken.
+  assert.deepEqual([...checks.described(answer, rows).keys()], ['a', 'b']);
+  // Typed in row a since it was asked: what was said of it is of a command it no longer is, so its suggestion can't be taken over the newer typing.
+  rows = checks.edit(rows, 'a', { line: 'dotnet test -c Release' });
+  const now = checks.described(answer, rows);
+  assert.deepEqual([...now.keys()], ['b']);
+  assert.equal(now.get('a'), undefined);
+  // Spaces at the ends are not a difference: the row is sent without them.
+  assert.equal(checks.described(answer, checks.edit(rows, 'a', { line: '  dotnet test ' })).has('a'), true);
+  // A row that is gone has nothing put on it; with no rows given, every answer is taken as before.
+  assert.deepEqual([...checks.described(answer, checks.remove(rows, 'b')).keys()], []);
+  assert.equal(checks.described(answer).size, 2);
+});
+
+test('an answer to an older request than the latest, or to rows edited since, is dropped', () => {
+  const asked = checks.requests();
+  const first = asked.sent();
+  assert.equal(asked.current(first), true);     // nothing since: taken
+  const second = asked.sent();
+  assert.equal(asked.current(first), false);    // a later request is out: the first one's answer is dropped
+  assert.equal(asked.current(second), true);
+  asked.edited();                               // the person typed since the second was sent
+  assert.equal(asked.current(second), false);
+  const third = asked.sent();
+  assert.equal(asked.current(third), true);
+});
+
+// A node as fillAround uses one: enough of the page's own to see what was taken out and put in.
+class Node_ {
+  constructor(name) { this.name = name; this.childNodes = []; this.parent = null; this.moves = 0; }
+  remove() { if (this.parent) { this.parent.childNodes.splice(this.parent.childNodes.indexOf(this), 1); this.parent = null; this.moves += 1; } }
+  insertBefore(node, before) { node.remove(); node.parent = this; node.moves += 1; this.childNodes.splice(this.childNodes.indexOf(before), 0, node); }
+  appendChild(node) { node.remove(); node.parent = this; node.moves += 1; this.childNodes.push(node); }
+}
+
+test('a redraw goes round the box being typed in: it is never taken out of the page', () => {
+  const parent = new Node_('row');
+  const [oldLine, typing, oldHelp] = [new Node_('old line'), new Node_('typing'), new Node_('old help')];
+  for (const n of [oldLine, typing, oldHelp]) parent.appendChild(n);
+  typing.moves = 0;
+  const [kind, counterpart, help, suggestion] = [new Node_('kind'), new Node_('new box'), new Node_('help'), new Node_('suggestion')];
+  assert.equal(checks.fillAround(parent, [kind, counterpart, help, suggestion], typing, counterpart), true);
+  assert.deepEqual(parent.childNodes.map((n) => n.name), ['kind', 'typing', 'help', 'suggestion']);
+  assert.equal(typing.moves, 0);                // not removed and put back, which would end what is being composed in it
+  assert.equal(typing.parent, parent);
+  // First and last places too.
+  assert.equal(checks.fillAround(parent, [counterpart, help], typing, counterpart), true);
+  assert.deepEqual(parent.childNodes.map((n) => n.name), ['typing', 'help']);
+  assert.equal(checks.fillAround(parent, [help, kind, counterpart], typing, counterpart), true);
+  assert.deepEqual(parent.childNodes.map((n) => n.name), ['help', 'kind', 'typing']);
+  assert.equal(typing.moves, 0);
+  // Where the new drawing has no place for it (its row is gone), nothing is touched and the caller redraws the lot.
+  assert.equal(checks.fillAround(parent, [new Node_('x')], typing, counterpart), false);
+  assert.deepEqual(parent.childNodes.map((n) => n.name), ['help', 'kind', 'typing']);
+  assert.equal(checks.fillAround(parent, [kind], new Node_('elsewhere'), kind), false);
 });

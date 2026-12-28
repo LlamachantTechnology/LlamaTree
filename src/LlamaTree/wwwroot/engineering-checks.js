@@ -1,5 +1,6 @@
 // What the "Start an engineering run" dialog works out that isn't about the page: its check rows, each known by an id
-// of its own; the message it sends to start a run; and what it says of the limits before Start is pressed. Kept apart
+// of its own; the message it sends to start a run; what it says of the limits before Start is pressed, and whether
+// Start can be pressed; and which of the host's answers about the rows still hold for what is typed now. Kept apart
 // from app.js so it can be run without a window: tests/web/engineering-checks.test.js does (node --test tests/web/engineering-checks.test.js).
 // The host reads the message with EngineeringBoard.Start, and tells the dialog the limits (AppHost.EngineeringMessage).
 (function (root) {
@@ -80,9 +81,42 @@
     return rows.filter((r) => r.line.trim().length > 0).map(sentRow);
   }
 
-  /** What the host said of each row (engineering.checks), by the row's id: never by its command, which another row may share. */
-  function described(found) {
-    return new Map((found ?? []).filter((c) => c.id != null).map((c) => [c.id, c]));
+  /**
+   * What the host said of each row (engineering.checks), by the row's id: never by its command, which another row may
+   * share. With rows, only what was said of a row as it reads now (each answer carries the command it is about): an
+   * answer about what a row said before it was typed in again is left out, so a suggestion made for the older command
+   * can't be taken over the newer one.
+   */
+  function described(found, rows) {
+    const now = rows && new Map(rows.map((r) => [r.id, r.line.trim()]));
+    return new Map((found ?? []).filter((c) => c.id != null && (!now || now.get(c.id) === c.line)).map((c) => [c.id, c]));
+  }
+
+  /**
+   * Which answer from the host is still wanted. sent() numbers a request as it goes out; edited() notes that a row
+   * was changed since; current(n) is whether the answer to request n is to be taken: only when no later request went
+   * out and nothing was edited after it. Anything else is an answer about rows as they no longer are.
+   */
+  function requests() {
+    let at = 0;
+    return { sent: () => ++at, edited: () => { at += 1; }, current: (n) => n === at };
+  }
+
+  /**
+   * Puts next in parent in place of what it holds, going round one child: stay, which is in parent now, is left where
+   * it is in the page and takes the place instead has in next. It is never taken out and put back, which would take the
+   * cursor out of a box being typed in and end what is being composed there. False, with nothing touched, when stay
+   * isn't in parent or instead isn't in next: the caller then redraws everything.
+   */
+  function fillAround(parent, next, stay, instead) {
+    const at = next.indexOf(instead);
+    if (at < 0 || !Array.from(parent.childNodes).includes(stay)) return false;
+    for (const child of Array.from(parent.childNodes)) if (child !== stay) child.remove();
+    next.forEach((node, i) => {
+      if (i < at) parent.insertBefore(node, stay);
+      else if (i > at) parent.appendChild(node);
+    });
+    return true;
   }
 
   /**
@@ -92,6 +126,8 @@
    * checks can't share, how long a check may take, and whether writers take their next task themselves.
    */
   function startMessage(form) {
+    // Never made from a limit that has a problem (limitsState gives null for one): the host would refuse it, and nothing else is sent in its place.
+    for (const name of Object.keys(defaults)) if (!Number.isInteger(form[name])) throw new Error(`${name} is not a whole number: ${form[name]}`);
     return {
       id: form.session, goal: form.goal, writer: form.writer, writers: form.writers, atOnce: form.atOnce, taskMinutes: form.taskMinutes,
       reviewer: form.reviewer, reviewer2: form.reviewer ? form.reviewer2 : '',
@@ -100,6 +136,68 @@
   }
 
   const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+
+  /**
+   * What each limit is when its box is left empty: used both for what the dialog shows and for what it sends, so the
+   * two can't differ. They are the host's own for a limit that isn't sent (EngineeringBoard.Start), and
+   * tests/web/engineering-start.fixture.json holds both to the same numbers.
+   */
+  const defaults = Object.freeze({ writers: 1, atOnce: 2, taskMinutes: 45, checkMinutes: 10 });
+
+  /** Each limit as the dialog names it, with the range the host holds it to (limits: what the host told the dialog). */
+  function ranges(limits) {
+    return {
+      writers: { label: 'How many may write', min: 1, max: limits?.writers ?? 3 },
+      atOnce: { label: 'At once in this run', min: 1, max: limits?.atOnce ?? 4 },
+      taskMinutes: { label: 'Minutes a task may take', min: limits?.taskMinutesMin ?? 5, max: limits?.taskMinutesMax ?? 240 },
+      checkMinutes: { label: 'Minutes each check may take', min: 1, max: 120 },
+    };
+  }
+
+  /**
+   * One limit as it was typed. value is the whole number to use, or null with problem saying why there is none: what
+   * was typed is not a whole number in the limit's range. Nothing is made into the nearest number that would do, since
+   * the host refuses the same (EngineeringBoard.Start). Left empty, it is the default, and note says so. badInput: the
+   * box holds something that isn't a number at all, which a number box reports as empty.
+   */
+  function limit(name, typed, limits, badInput = false) {
+    const { label, min, max } = ranges(limits)[name];
+    const range = `${label} is a whole number from ${min} to ${max}`;
+    if (badInput) return { value: null, problem: `${range}, and what is typed isn’t a number.`, note: null };
+    const text = String(typed ?? '').trim();
+    if (text === '') return { value: defaults[name], problem: null, note: `Left empty: ${defaults[name]} is used.` };
+    const n = Number(text);
+    if (!Number.isInteger(n) || n < min || n > max) return { value: null, problem: `${range}, and this says ${text}.`, note: null };
+    return { value: n, problem: null, note: null };
+  }
+
+  /**
+   * All four limits as typed (typed: { writers, atOnce, taskMinutes, checkMinutes }, each as its box holds it; bad:
+   * which boxes hold something that isn't a number). values: the number for each, null for one with a problem.
+   * problems and notes: what to say under each field, by its name. ok: none has a problem, so the run can be started.
+   */
+  function limitsState(typed, limits, bad) {
+    const state = { values: {}, problems: {}, notes: {}, ok: true };
+    for (const name of Object.keys(defaults)) {
+      const one = limit(name, typed?.[name], limits, bad?.[name] === true);
+      state.values[name] = one.value;
+      if (one.problem) { state.problems[name] = one.problem; state.ok = false; }
+      if (one.note) state.notes[name] = one.note;
+    }
+    return state;
+  }
+
+  /**
+   * Whether Start can be pressed, and why not: not while a start is on its way to the host (starting: nothing that is
+   * redrawn meanwhile turns it back on, so one run is asked for and not two), not while a limit isn't a whole number
+   * in its range, and not while the constraints are past what a run takes.
+   */
+  function startState({ limits, constraints, starting }) {
+    if (starting) return { disabled: true, title: 'The run is being started.' };
+    if (limits && !limits.ok) return { disabled: true, title: Object.values(limits.problems).join(' ') };
+    if (constraints?.over) return { disabled: true, title: 'The constraints are past what a run takes: see under Constraints.' };
+    return { disabled: false, title: '' };
+  }
 
   /**
    * Where the constraints stand against the two limits the host holds to (limits.constraints lines, limits.constraint
@@ -126,30 +224,38 @@
    * The three numbers of how many sessions work at once, kept apart: how many may write (the writer pool), how many
    * of this run's sessions may have a task at the same time and so how many writers that comes to (the lower of the
    * two, as the host gives work out), and the sessions all of this profile's runs share, with how many are free now.
+   * writers and atOnce are as typed, and read as limit() reads them: left empty they are the defaults that are sent,
+   * and from one that has a problem nothing is worked out (invalid: only the profile's line is given, and the
+   * problem is said under the field).
    */
   function concurrency(writers, atOnce, limits) {
-    const pool = Math.max(1, Number(writers) || 1);
-    const cap = Math.max(1, Math.min(limits?.atOnce ?? 4, Number(atOnce) || 1));
-    const effective = Math.min(pool, cap);
     const capacity = limits?.sessions ?? 4;
     const busy = Math.max(0, limits?.sessionsBusy ?? 0);
     const available = Math.max(0, capacity - busy);
+    const profile = `This profile: its runs share ${plural(capacity, 'session', 'sessions')}; ${busy} ${busy === 1 ? 'has' : 'have'} work now, ${available} ${available === 1 ? 'is' : 'are'} free.`;
+    const pool = limit('writers', writers, limits).value;
+    const cap = limit('atOnce', atOnce, limits).value;
+    if (pool === null || cap === null) return { invalid: true, pool, atOnce: cap, effective: null, capacity, busy, available, warn: true, lines: [profile], notes: [] };
+    const effective = Math.min(pool, cap);
     const notes = [];
     if (effective < pool) notes.push(`Only ${effective} of the ${pool} writers work at the same time: the others wait for a turn.`);
     if (cap > pool) notes.push('The rest of that is room for reviewers, who count towards it while they review.');
     if (available < effective) notes.push(available === 0 ? 'No session of this profile is free now, so this run’s tasks wait until one is.' : `Only ${available} of this profile’s sessions ${available === 1 ? 'is' : 'are'} free now, so this run starts with ${available} at work.`);
     return {
-      pool, atOnce: cap, effective, capacity, busy, available, warn: effective < pool || available < effective,
+      invalid: false, pool, atOnce: cap, effective, capacity, busy, available, warn: effective < pool || available < effective,
       lines: [
         `Writer pool: up to ${plural(pool, 'session', 'sessions')} may write.`,
         `This run at once: ${plural(cap, 'of its sessions', 'of its sessions')} may have a task at the same time, so ${plural(effective, 'writer works', 'writers work')} at once.`,
-        `This profile: its runs share ${plural(capacity, 'session', 'sessions')}; ${busy} ${busy === 1 ? 'has' : 'have'} work now, ${available} ${available === 1 ? 'is' : 'are'} free.`,
+        profile,
       ],
       notes,
     };
   }
 
-  const api = { newId, newRow, rowsFromLines, edit, move, remove, clearSettings, takeSuggestion, sentRow, sentRows, described, startMessage, constraintState, concurrency };
+  const api = {
+    newId, newRow, rowsFromLines, edit, move, remove, clearSettings, takeSuggestion, sentRow, sentRows, described, requests, fillAround,
+    startMessage, constraintState, defaults, limit, limitsState, startState, concurrency,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.EngineeringChecks = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

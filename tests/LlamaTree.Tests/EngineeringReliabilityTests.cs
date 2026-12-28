@@ -12,9 +12,9 @@ namespace LlamaTree.Tests;
 /// profile kept on disk, the rules, what carries out the run's work, real Git in a folder of the test's own, a real
 /// check command, and the tools as the lead's and the workers' agents call them. Only the agents are played. After
 /// each step the run is read four ways (the run itself, the window's page, what the lead's tool answers, and the
-/// record) and the four must say the same, and say what <see cref="ResultDecision"/> says. Beside it, the same run
-/// with nothing going wrong. Where two things must happen in an order a barrier holds one back; nothing here waits
-/// for time to pass.
+/// record) and the four must say the same, and say what <see cref="ResultDecision"/> says; the lead's Run panel is
+/// held to the same. Beside it, the same run with nothing going wrong, and that run with nobody asked to review.
+/// Where two things must happen in an order a barrier holds one back; nothing here waits for time to pass.
 /// </summary>
 public class EngineeringReliabilityTests
 {
@@ -106,14 +106,15 @@ public class EngineeringReliabilityTests
             return made;
         }
 
-        public static async Task<Bench> StartAsync()
+        /// <param name="reviewer">Whether someone is asked to review the result. Without one the run ends when its checks pass, and is never called verified.</param>
+        public static async Task<Bench> StartAsync(bool reviewer = true)
         {
             var b = new Bench();
             b.Repo.Commit(Project);
             File.WriteAllText(b.Data.File(EngineeringFeature.FileName), """{ "preview": true }""");
             b.Open();
             b.RunId = (await b.Runs.StartAsync("lead", b.Repo.Root, new EngineeringStart("Change the library, and flag what was changed.",
-                [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 2 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true }],
+                [new EngineeringRole { Id = "writer", Title = "Writer", Command = "codex", Writes = true, Max = 2 }, .. reviewer ? new[] { new EngineeringRole { Id = "reviewer", Title = "Reviewer", Command = "claude", Reviews = true } } : []],
                 [Checks()], new EngineeringLimits { FixRounds = 0 }, Constraints: ["Keep the report's three tests."], WorkersChoose: true))).RunId;
             return b;
         }
@@ -246,8 +247,10 @@ public class EngineeringReliabilityTests
         /// <summary>
         /// The one comparison made after every step. The run is read as it is, as the window's page, as the lead's tool
         /// answers and as the record, all of the same version, and the four must agree with each other and with
-        /// <see cref="ResultDecision.Of"/> the run: its state, what its result is called, each task, each go at the
-        /// checks, the result, and what is offered to take it with. Every disagreement is listed, not the first alone.
+        /// <see cref="ResultDecision.Of"/> the run: its state, what its result is called and where the run is said to
+        /// stand, each task, each review for itself, each go at the checks with every try with a file broken on purpose,
+        /// the result, each check against the branch, and what is offered to take it with. The lead's Run panel is read
+        /// with them: its headline and its badge are the decision's. Every disagreement is listed, not the first alone.
         /// </summary>
         /// <param name="status">What the run's state must be now (a <see cref="RunStatus"/>).</param>
         /// <param name="landing">The command of the check against the branch that must be the one to take now; null when none must be.</param>
@@ -266,8 +269,10 @@ public class EngineeringReliabilityTests
                 if (Run.Version == run.Version && view["version"]!.GetValue<int>() == run.Version) break;
                 if (DateTime.UtcNow > until) throw new TimeoutException(step + ": the run never came to rest to be read.");
             }
-            var (page, record, decision) = (Runs.PageOf(run), Runs.RecordOf(run, DateTime.UtcNow), ResultDecision.Of(run));
+            var (page, record, decision, panel) = (Runs.PageOf(run), Runs.RecordOf(run, DateTime.UtcNow), ResultDecision.Of(run), Runs.PanelOf(run));
             var text = EngineeringRecord.Text(record);
+            var headline = panel["items"]![0]!;
+            var details = headline["details"]!.GetValue<string>();
             var shown = new Shown(run, decision, page, view, record, text);
             var wrong = new List<string>();
             void Same(string what, string? expected, params (string Where, string? Actual)[] seen)
@@ -289,8 +294,39 @@ public class EngineeringReliabilityTests
             if (over && !S(view["next"])!.StartsWith(decision.Text + ". This run is over.", StringComparison.Ordinal)) wrong.Add($"headline: the lead is told \"{S(view["next"])}\", not \"{decision.Text}\"");
             if (over != (view["readOnly"]?.GetValue<bool>() == true)) wrong.Add($"the lead's tool says readOnly {view["readOnly"]?.ToJsonString() ?? "(nothing)"} of a run that is {(over ? "over" : "under way")}");
             Same("over", over ? "true" : "false", ("the page", page["over"]?.ToJsonString()));
-            var place = decision.Label switch { ResultLabel.Verified => "verified", ResultLabel.Accepted => "accepted as it is", _ => null };
-            if (over && place != null) Same("place", place, ("the page", S(page["place"])));
+            // Where the run is said to stand: by its state while it is under way, and once it is over by what its result
+            // is called, in the decision's own words, whichever of them that is. Never "verified" for anything else.
+            var place = actual switch
+            {
+                RunStatus.Planning => "waiting for the lead's plan", RunStatus.Active => "under way", RunStatus.Verifying => "being checked and reviewed",
+                RunStatus.WaitingForUser => "waiting for your answer", RunStatus.NeedsDecision => "waiting for you to decide", RunStatus.Paused => "paused",
+                RunStatus.Verified or RunStatus.AcceptedWithException => decision.Text switch
+                {
+                    "Verified" => "verified", "Not verified: accepted as it is" => "accepted as it is", "No result yet" => "over, with no result",
+                    var called => char.ToLowerInvariant(called[0]) + called[1..].Replace(". No review", ", no review"),
+                },
+                _ => "stopped",
+            };
+            Same("place", place, ("the page", S(page["place"])), ("the Run panel", S(panel["subtitle"])?.Replace("Engineering run · ", "")));
+            var needs = page["needsYou"]!.GetValue<bool>();
+            Same("the Run panel's headline", char.ToUpperInvariant(place[0]) + place[1..] + (needs ? ". Open Engineering run › Manage in this session's menu." : "."), ("the Run panel", S(headline["subtitle"])));
+            // Its badge: the person's decision while one is waited for, else what the result is called, and green for "Verified" alone.
+            var working = run.Tasks.Count(t => t.Status is WorkStatus.Running or WorkStatus.Reserved);
+            var badge = needs ? "Your decision (warning)" : decision.Label switch
+            {
+                ResultLabel.Verified => "Verified (success)",
+                ResultLabel.ChecksPassed => decision.Checks == CheckFact.None ? "No checks agreed (info)" : "Checks passed (info)",
+                ResultLabel.Accepted => "Accepted as it is (warning)",
+                _ => working > 0 ? $"{working} working (info)" : null,
+            };
+            Same("badge", badge, ("the Run panel", panel["badge"] is { } shownBadge ? $"{S(shownBadge["text"])} ({S(shownBadge["tone"])})" : null));
+            if ((needs ? "Your decision (warning)" : null) != (headline["badges"]?[0] is { } first ? $"{S(first["text"])} ({S(first["tone"])})" : null)) wrong.Add("badge: the Run panel's first item " + (needs ? "doesn't say a decision is waited for" : "says a decision is waited for when none is"));
+            // What the result is called is in the panel in the decision's words, with each fact for itself, once there is a result and never before.
+            var resultSaid = $"**The result**\n\n{decision.Text}.\n\n- Checks: {decision.ChecksText}.\n- Reviews: {decision.ReviewsText}.";
+            if (page["take"] != null && !details.Contains(resultSaid)) wrong.Add($"headline: the Run panel doesn't say the result came to \"{decision.Text}\", with checks \"{decision.ChecksText}\" and reviews \"{decision.ReviewsText}\"");
+            if (page["take"] == null && details.Contains("**The result**")) wrong.Add("headline: the Run panel speaks of a result where the page has none to take");
+            if (over && !S(view["next"])!.Contains($" Checks: {decision.ChecksText}. Reviews: {decision.ReviewsText}.")) wrong.Add("headline: the lead isn't told the checks and the reviews in the decision's words");
+            if (!text.Contains($"- **Checks:** {decision.ChecksText}\n- **Reviews:** {decision.ReviewsText}\n")) wrong.Add("headline: the record's text doesn't give the checks and the reviews in the decision's words");
 
             // Each task: where it stands, what its reviewer said, and what was accepted of it.
             Same("tasks", Lines(run.Tasks.Select(t => $"{t.Id} {t.Kind} {t.Status} {run.Attempt(t.CurrentAttemptId)?.Verdict} {t.Exception}")),
@@ -300,6 +336,37 @@ public class EngineeringReliabilityTests
                 ("the record", Lines(record["accepted"]!.AsArray().Select(a => $"{S(a!["what"])}: {S(a["reason"])} (for {S(a["for"]?["candidate"])})"))));
             Same("reviews", Lines(run.Tasks.Where(t => t.Kind == TaskKind.Review).Select(t => $"{t.Status} {run.Attempt(t.CurrentAttemptId)?.Verdict} of {run.Attempt(t.CurrentAttemptId)?.StartCommit}")),
                 ("the record", Lines(record["reviews"]!.AsArray().Select(r => $"{S(r!["status"])} {S(r["verdict"])} of {S(r["of"])}"))));
+            // Each review for itself: where it stands for the result as it is, worked out here from the run (not in yet;
+            // of another commit than the result; clean; found something, which was accepted as it is or wasn't), and
+            // the same in the decision every place carries, in the record's own list, and in words wherever it is told.
+            var result0 = run.CandidateTask() is { Status: WorkStatus.Accepted } combined ? combined.OutputCommit : null;
+            var reviewTasks = run.Tasks.Where(t => t.Kind == TaskKind.Review).ToList();
+            string Stands(EngineeringTask t) => run.Attempt(t.CurrentAttemptId) is not { } a || t.Status != WorkStatus.Accepted ? ReviewFact.Pending
+                : result0 != null && a.StartCommit != result0 ? ReviewFact.Stale
+                : a.Verdict == EngineeringScheduler.Clean ? ReviewFact.Clean : t.Exception != null ? ReviewFact.Waived : a.Verdict == EngineeringScheduler.Findings ? ReviewFact.Findings : ReviewFact.Pending;
+            string? Of(EngineeringTask t) => run.Attempt(t.CurrentAttemptId)?.StartCommit;
+            string? Waived(EngineeringTask t) => Stands(t) == ReviewFact.Waived ? t.Exception : null;
+            Same("each review", Lines(reviewTasks.Select(t => $"{t.Id} {Stands(t)} of {Of(t)} because {Waived(t)}")),
+                ("the decision", Lines(decision.Review.Select(r => $"{r.TaskId} {r.State} of {r.Reviewed} because {r.Reason}"))),
+                ("the page", Lines(page["decision"]!["review"]!.AsArray().Select(r => $"{S(r!["task"])} {S(r["state"])} of {S(r["reviewed"])} because {S(r["reason"])}"))),
+                ("the lead's tool", Lines(view["decision"]!["review"]!.AsArray().Select(r => $"{S(r!["task"])} {S(r["state"])} of {S(r["reviewed"])} because {S(r["reason"])}"))),
+                ("the record", Lines(record["reviews"]!.AsArray().Select((r, i) => $"{reviewTasks.ElementAtOrDefault(i)?.Id} {S(r!["state"])} of {S(r["reviewed"])} because {S(r["waivedBecause"])}"))));
+            Same("each review, in words", Lines(reviewTasks.Select(t => ResultDecision.ReviewText(Stands(t)))),
+                ("the page", Lines(page["decision"]!["review"]!.AsArray().Select(r => S(r!["stateText"])!))), ("the lead's tool", Lines(view["decision"]!["review"]!.AsArray().Select(r => S(r!["stateText"])!))));
+            foreach (var t in reviewTasks)
+            {
+                var said = ResultDecision.ReviewText(Stands(t)) + (Waived(t) is { } why ? ", because: " + why : "");
+                // By name once someone has it. Before that the record's text has no name for it, which
+                // The_record_names_the_reviewer_of_a_review_nobody_has_been_given_yet holds it to; here, the words alone.
+                var given = run.Attempt(t.CurrentAttemptId) is { } a && run.Workers.Any(w => w.Id == a.WorkerId);
+                if (!text.Contains($"{(given ? "- Reviewer (claude)" : "")}: {said}. ")) wrong.Add($"each review: the record's text doesn't say the review is \"{said}\"");
+                if (page["take"] != null && !details.Contains($"\n- Reviewer: {said}.")) wrong.Add($"each review: the Run panel doesn't say the review is \"{said}\"");
+                // Its row in the panel, once it is in: done only when clean, and never done for what was found.
+                var row = panel["items"]!.AsArray().Single(item => S(item!["key"]) == "Review")!["badges"]![0]!;
+                var rowSays = Stands(t) switch { ReviewFact.Clean => "Done (success)", ReviewFact.Findings => "Found something (warning)", ReviewFact.Waived => "Accepted as it is (warning)", _ => null };
+                if (rowSays != null) Same("each review, its row", rowSays, ("the Run panel", $"{S(row["text"])} ({S(row["tone"])})"));
+            }
+            if (reviewTasks.Count == 0 && !text.Contains("- No review was requested: nobody but its writers has read the result.\n")) wrong.Add("each review: the record's text doesn't say that no review was requested");
 
             // Each go at the checks: on which commit, what it came to, and whether it was of the result or of a landing.
             static string For(EngineeringEvidence e) => e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? "landing" : "result";
@@ -309,6 +376,44 @@ public class EngineeringReliabilityTests
                 ("the record", Lines(record["goes"]!.AsArray().Select(e => $"{S(e!["id"])} {S(e["commit"])} {S(e["outcome"])} {(S(e["for"]) == "the result" ? "result" : "landing")} {S(e["note"])}"))));
             foreach (var (e, i) in run.Evidence.Select((e, i) => (e, i)))
                 Same($"steps of the checks' go {e.EvidenceId}", EngineeringBoard.Steps(e)?.ToJsonString(), ("the page", page["evidence"]![i]!["steps"]?.ToJsonString()), ("the lead's tool", view["evidence"]![i]!["steps"]?.ToJsonString()));
+
+            // Every try with a file broken on purpose, each for itself: which file, what the checks came to and the log
+            // it is read by, the same on the page and for the lead; in the record, which gives no reference to read by,
+            // the digest of that very log. And what each is said to have come to, in the same words everywhere.
+            string? Digest(string? reference) => reference != null && Runs.Store.ReadArtifact(run.RunId, reference) is { } printed
+                ? "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(printed))) : null;
+            static string Tries(JsonNode? of, string log) => Lines((of?["probes"]?.AsArray() ?? []).Select(p => $"{p!["try"]}/{p["of"]} {S(p["file"])} in {S(p["commit"])}: {S(p["outcome"])}, log {S(p[log])}"));
+            static string Said(JsonNode? of, string words) => Lines((of?["probes"]?.AsArray() ?? []).Select(p => S(p![words])!));
+            var logs = page["logs"]!.AsArray().Select(l => S(l!["ref"])).ToHashSet();
+            var results = panel["items"]!.AsArray().Where(item => S(item!["key"]) == "Result").ToList();
+            foreach (var (e, i) in run.Evidence.Select((e, i) => (e, i)))
+            {
+                var tries = e.Probes ?? [];
+                var what = $"tries with a file broken, of the checks' go {e.EvidenceId}";
+                Same(what, Lines(tries.Select(p => $"{p.Number}/{tries.Count} {p.File} in {p.Commit}: {p.Outcome}, log {p.LogRef}")), ("the page", Tries(page["evidence"]![i], "output")), ("the lead's tool", Tries(view["evidence"]![i], "output")));
+                Same(what, Lines(tries.Select(p => $"{p.Number}/{tries.Count} {p.File} in {p.Commit}: {p.Outcome}, log {Digest(p.LogRef)}")), ("the record", Tries(record["goes"]![i], "output")));
+                Same(what + ", in words", Lines(tries.Select(p => EngineeringLogs.ProbeText(p, tries.Count))), ("the page", Said(page["evidence"]![i], "text")), ("the lead's tool", Said(view["evidence"]![i], "text")), ("the record", Said(record["goes"]![i], "said")));
+                foreach (var p in tries)
+                {
+                    if (!text.Contains("  - " + EngineeringLogs.ProbeText(p, tries.Count))) wrong.Add($"{what}: the record's text doesn't tell try {p.Number}");
+                    if (p.LogRef != null && !logs.Contains(p.LogRef)) wrong.Add($"{what}: the log of try {p.Number} isn't among those the page says can be read");
+                    // The panel shows the last ten goes.
+                    if (i >= run.Evidence.Count - 10 && S(results[i - Math.Max(0, run.Evidence.Count - 10)]!["details"])?.Contains("- " + EngineeringLogs.ProbeText(p, tries.Count)) != true) wrong.Add($"{what}: the Run panel doesn't tell try {p.Number}");
+                }
+            }
+            // The same for the checks as they were tried before the work came in, which the lead isn't shown.
+            foreach (var (p, i) in (run.Preflight?.Checks ?? []).Select((p, i) => (p, i)))
+            {
+                var tries = p.Probes ?? [];
+                Same("tries with a file broken, before the work came in", Lines(tries.Select(t => $"{t.Number}/{tries.Count} {t.File} in {t.Commit}: {t.Outcome}, log {Digest(t.LogRef)}")), ("the record", Tries(record["beforeTheWorkGoes"]![i], "output")));
+                foreach (var t in tries.Where(t => t.LogRef != null && !logs.Contains(t.LogRef))) wrong.Add($"tries with a file broken, before the work came in: the log of try {t.Number} isn't among those the page says can be read");
+            }
+            Same("what the checks came to before the work came in", Lines(page["preflight"]!.AsArray().Select(p => S(p!["text"])!)), ("the record", Lines(record["beforeTheWork"]!.AsArray().Select(p => S(p!["found"])!))));
+            foreach (var found in page["preflight"]!.AsArray().Select(p => S(p!["text"])!))
+            {
+                if (!text.Contains(found + "\n")) wrong.Add("what the checks came to before the work came in: the record's text doesn't say: " + found);
+                if (!details.Contains(found)) wrong.Add("what the checks came to before the work came in: the Run panel doesn't say: " + found);
+            }
 
             // The result: the commit, and the files the checks ran on.
             var candidate = run.CandidateTask() is { Status: WorkStatus.Accepted } built ? built.OutputCommit : null;
@@ -324,6 +429,27 @@ public class EngineeringReliabilityTests
                 ("the record", record["landings"]!.AsArray().Where(l => l!["current"]!.GetValue<bool>()).Select(l => S(l!["take"])).SingleOrDefault()));
             if (record["landings"]!.AsArray().Count(l => l!["take"] != null) > (landing == null ? 0 : 1)) wrong.Add("the record gives a command for more than the one check against the branch that is current");
             if (landing != null && !text.Contains(landing)) wrong.Add("the record's text doesn't give the command that is current: " + landing);
+            // Each check against the branch, for itself: where it stands, what it came to, its note, and what the reviews
+            // say of what it would land. The record has every one; the page and the lead's tool have every one too once
+            // there is a result to take (the latest for this result last), and none before.
+            static string Go(string? id, string? state, string? outcome, string? commit, string? note, string? reviews) => $"{id} {state} {outcome} {commit}: {note} Reviews: {reviews}";
+            static string Goes(JsonNode? latest, JsonNode? earlier) => Lines((earlier?.AsArray() ?? []).Append(latest).OfType<JsonNode>().Select(l => Go(S(l["id"]), S(l["state"]), S(l["outcome"]), S(l["commit"]), S(l["note"]), S(l["reviewsText"]))));
+            string Kept(EngineeringLanding l) => Go(l.Id, l.Stands, l.Outcome, l.Commit, l.Note, EngineeringBoard.LandingReviews(l));
+            Same("each check against the branch", Lines(run.Landings.Select(Kept)), ("the record", Lines(record["landings"]!.AsArray().Select(l => Go(S(l!["id"]), S(l["state"]), S(l["outcome"]), S(l["commit"]), S(l["note"]), S(l["reviewScope"]))))));
+            var offer = EngineeringBoard.Offer(run, sight);
+            Same("each check against the branch", offer == null ? "" : Lines(run.Landings.Where(l => l != offer.Latest).Concat(offer.Latest is { } latest ? [latest] : []).Select(Kept)),
+                ("the page", Goes(page["take"]?["landing"], page["take"]?["earlier"])), ("the lead's tool", Goes(view["landing"], view["earlierLandings"])));
+            foreach (var l in run.Landings)
+            {
+                if (l.Note is { Length: > 0 } note && (!text.Contains($"**{l.Outcome}**") || !text.Contains(note + "\n"))) wrong.Add($"each check against the branch: the record's text doesn't give what {l.Id} came to ({l.Outcome}) with its note");
+                if (EngineeringBoard.LandingReviews(l) is { } scope && !text.Contains($"  - Reviews: {scope}.\n")) wrong.Add($"each check against the branch: the record's text doesn't say of {l.Id} that {scope}");
+            }
+            // The panel tells the latest one, once it is over: its note, and what the reviews say of what would land.
+            if (page["take"] != null && offer?.Latest is { Stands: not EngineeringLanding.Pending } told)
+            {
+                if (!details.Contains(told.Note ?? "")) wrong.Add("each check against the branch: the Run panel doesn't give the latest one's note");
+                if (EngineeringBoard.LandingReviews(told) is { } scope && !details.Contains($"Reviews of what would land: {scope}.")) wrong.Add("each check against the branch: the Run panel doesn't say of the latest one that " + scope);
+            }
             var held = S(page["take"]?["withheld"]);
             Same("why nothing is offered", held, ("the lead's tool", S(view["landingWithheld"])), ("the record", S(record["result"]?["takeWithheld"])));
             if (withheld == null ? held != null : held?.Contains(withheld) != true) wrong.Add($"why nothing is offered: {held ?? "(nothing)"}, expected {(withheld == null ? "(nothing)" : "\"" + withheld + "\" in it")}");
@@ -334,7 +460,7 @@ public class EngineeringReliabilityTests
             var one = over && candidate != null && held == null ? kept ?? (last == null ? EngineeringBoard.Take(candidate) : null) : null;
             Same("the one command to take the result with", one, ("the page", S(page["take"]?["command"])), ("the lead's tool", S(view["take"]?["command"])), ("the record", S(record["result"]?["take"])));
             if (over && candidate != null && held == null && one == null) wrong.Add("nothing is offered to take, and no reason is given");
-            foreach (var (where, all) in new[] { ("the page", page.ToJsonString()), ("the Run panel", Runs.PanelOf(run).ToJsonString()), ("the lead's tool", view.ToJsonString()), ("the record", record.ToJsonString()), ("the record's text", text) })
+            foreach (var (where, all) in new[] { ("the page", page.ToJsonString()), ("the Run panel", panel.ToJsonString()), ("the lead's tool", view.ToJsonString()), ("the record", record.ToJsonString()), ("the record's text", text) })
             {
                 var given = System.Text.RegularExpressions.Regex.Matches(all, "git merge --ff-only [0-9a-f]{40}").Select(m => m.Value).Distinct().ToList();
                 if (!given.SequenceEqual(one == null ? [] : new[] { one })) wrong.Add($"commands: {where} gives {(given.Count == 0 ? "none" : string.Join(" and ", given))}, expected {one ?? "none"}");
@@ -475,6 +601,8 @@ public class EngineeringReliabilityTests
         Assert.Equal(candidateA, b.Repo.Git("rev-parse", candidateB + "^").Trim());   // built on the result that failed, not on the pieces again
         Assert.Equal(candidateB, b.Run.CandidateTask()!.OutputCommit);
         Assert.Equal([(candidateA, CheckOutcome.Failed), (candidateB, CheckOutcome.Passed)], b.Run.Evidence.Select(e => (e.CandidateCommit, e.Outcome)));
+        // The pass was tried with a file broken on purpose, and that try has its own output: what the comparison of tries is made on.
+        Assert.Contains(b.Run.Evidence[^1].Probes ?? [], p => p.LogRef != null);
         var mended = await b.AgreeAsync("d (mended, the checks passed, the review under way)", RunStatus.Verifying);
         Assert.Equal((CheckFact.Passed, TestCoverage.Identities, ReviewFact.Pending, ResultLabel.None), (mended.Decision.Checks, mended.Decision.Coverage, mended.Decision.Reviews, mended.Decision.Label));
 
@@ -635,6 +763,142 @@ public class EngineeringReliabilityTests
         Assert.All(after.All, t => Assert.DoesNotContain("git merge --ff-only", t));   // the result's own command included: there is nothing left to take
         Assert.True(after.Page["take"]!["landing"]!["contained"]!.GetValue<bool>());
         Assert.Null(after.Page["take"]!["landing"]!["command"]);
+    }
+
+    // ---------------------------------------------------------------- the lost reply, asked for again after a restart
+
+    [Fact]
+    public async Task A_claim_whose_reply_was_lost_is_answered_as_before_after_LlamaTree_starts_again()
+    {
+        await using var b = await Bench.StartAsync();
+        await b.PlanAsync(bWrites: "b.note");
+        var first = b.Attempt("a");
+        File.WriteAllText(Path.Combine(first.Worktree!, "lib.py"), "x = 2\n");
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.flag"), "on\n");
+        await b.HandInAsync(b.Task("a"), "hand-a");
+        await b.UntilAsync(() => b.Task("c").Status == WorkStatus.Ready && b.Dispatch.Idle, "c to be ready to take");
+
+        var free = first.SessionId!;
+        var ready = Assert.Single((await b.OkAsync(free, "engineering_status", new { }))["ready"]!.AsArray())!;
+        var claim = new { requestId = "claim-c", taskId = ready["taskId"]!.GetValue<string>(), expectedTaskVersion = ready["taskVersion"]!.GetValue<int>() };
+        var taken = await b.OkAsync(free, "engineering_claim", claim);   // the worker never sees this answer
+        await b.UntilAsync(() => b.Attempt("c") is { SessionId: not null, Worktree: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "c to be under way in its worker's session");
+        var claimed = b.Attempt("c");
+        var launches = b.Run.Operations.Count(o => o.Kind == EngineeringOperation.Launch && o.AttemptId == claimed.AttemptId);
+        Assert.Equal((claimed.AttemptId, 1), (taken["attemptId"]!.GetValue<string>(), launches));
+
+        // LlamaTree closes and starts again: the run is the one that was saved, and the same claim, sent again under the
+        // same request id, is answered from it word for word. Nothing is claimed, given out or started a second time.
+        await b.ReopenAsync();
+        Assert.Equal(taken.ToJsonString(), (await b.OkAsync(free, "engineering_claim", claim)).ToJsonString());
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        Assert.Equal((claimed.AttemptId, free), (b.Attempt("c").AttemptId, b.Attempt("c").SessionId));
+        Assert.Single(b.Run.Attempts, x => x.TaskId == b.Task("c").Id);
+        Assert.Equal(launches, b.Run.Operations.Count(o => o.Kind == EngineeringOperation.Launch && o.AttemptId == claimed.AttemptId));
+        // Beside it: the same task claimed under another request id is not answered as the first was. It is refused, the task being taken.
+        var (refused, why) = await b.CallAsync(free, "engineering_claim", new { requestId = "claim-c-again", claim.taskId, claim.expectedTaskVersion });
+        Assert.True(refused, why);
+        Assert.Single(b.Run.Attempts, x => x.TaskId == b.Task("c").Id);
+        // And the run as it was read back is shown the same in every place.
+        await b.AgreeAsync("the claim sent again after LlamaTree started again", EngineeringScheduler.Status(b.Run));
+    }
+
+    // ---------------------------------------------------------------- the same run with nobody asked to review
+
+    [Fact]
+    public async Task The_same_run_with_nobody_asked_to_review_ends_checks_passed_no_review_requested_everywhere_and_is_never_called_verified()
+    {
+        await using var b = await Bench.StartAsync(reviewer: false);
+        await b.PlanAsync(bWrites: "b.note");
+        await b.AgreeAsync("the plan", RunStatus.Active);
+
+        var first = b.Attempt("a");
+        File.WriteAllText(Path.Combine(first.Worktree!, "lib.py"), "x = 2\n");
+        File.WriteAllText(Path.Combine(first.Worktree!, "a.flag"), "on\n");
+        await b.HandInAsync(b.Task("a"), "hand-a");
+        await b.UntilAsync(() => b.Task("c").Status == WorkStatus.Ready && b.Dispatch.Idle, "c to be ready to take");
+        var ready = Assert.Single((await b.OkAsync(first.SessionId!, "engineering_status", new { }))["ready"]!.AsArray())!;
+        await b.OkAsync(first.SessionId!, "engineering_claim", new { requestId = "claim-c", taskId = ready["taskId"]!.GetValue<string>(), expectedTaskVersion = ready["taskVersion"]!.GetValue<int>() });
+        await b.UntilAsync(() => b.Attempt("c") is { SessionId: not null, Worktree: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "c to be under way in its worker's session");
+        File.WriteAllText(Path.Combine(b.Attempt("c").Worktree!, "c.txt"), "2\n");
+        await b.HandInAsync(b.Task("c"), "hand-c");
+        await b.UntilAsync(() => b.Dispatch.Idle, "the run to come to rest");
+        var under = await b.AgreeAsync("c handed in", RunStatus.Active);
+        Assert.Equal((ResultLabel.None, ReviewFact.NotRequested, "No result yet"), (under.Decision.Label, under.Decision.Reviews, under.Decision.Text));
+
+        // The last piece: the checks pass on the pieces together, and with nobody to review the run is over.
+        File.WriteAllText(Path.Combine(b.Attempt("b").Worktree!, "b.note"), "on\n");
+        await b.HandInAsync(b.Task("b"), "hand-b");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Dispatch.Idle, "the checks to pass");
+        var candidate = b.Kind(TaskKind.Integration).OutputCommit!;
+        Assert.DoesNotContain(b.Run.Tasks, t => t.Kind == TaskKind.Review);
+        var passed = Assert.Single(b.Run.Evidence);
+        Assert.True(passed.Outcome == CheckOutcome.Passed, passed.Note);
+        Assert.Contains(passed.Probes ?? [], p => p.LogRef != null);
+
+        // Over, and called what it is in every place: the checks passed, by name, and no review was requested. The run's
+        // state is "verified" (it is over with a result); nothing shown to anyone calls the result that.
+        var done = await b.AgreeAsync("the checks passed, nobody to review", RunStatus.Verified);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.Passed, TestCoverage.Identities, ReviewFact.NotRequested, "Checks passed. No review requested", "none requested"),
+            (done.Decision.Label, done.Decision.Checks, done.Decision.Coverage, done.Decision.Reviews, done.Decision.Text, done.Decision.ReviewsText));
+        Assert.Equal((candidate, b.TreeOf(candidate)), (done.Decision.Commit, done.Decision.Tree));
+        Assert.Empty(done.Decision.Review);
+        Assert.Empty(done.Decision.Exceptions);
+        Assert.Contains(done.Decision.Notes, n => n.StartsWith("No review requested: nobody but its writers has read the result."));
+        var panel = b.Runs.PanelOf(done.Run);
+        Assert.Equal(("checks passed, no review requested", "Engineering run · checks passed, no review requested", "Checks passed", "info"),
+            (done.Page["place"]!.GetValue<string>(), panel["subtitle"]!.GetValue<string>(), panel["badge"]!["text"]!.GetValue<string>(), panel["badge"]!["tone"]!.GetValue<string>()));
+        Assert.Contains("**The result**\n\nChecks passed. No review requested.\n\n- Checks: passed, with every test known by name.\n- Reviews: none requested.", panel["items"]![0]!["details"]!.GetValue<string>());
+        Assert.Equal("Checks passed. No review requested", done.View["decision"]!["text"]!.GetValue<string>());
+        Assert.StartsWith("Checks passed. No review requested. This run is over. Checks: passed, with every test known by name. Reviews: none requested.", done.View["next"]!.GetValue<string>());
+        Assert.Equal((false, "Checks passed. No review requested"), (done.Record["verified"]!.GetValue<bool>(), done.Record["decision"]!["text"]!.GetValue<string>()));
+        Assert.Contains("- **Came to:** Checks passed. No review requested\n- **Checks:** passed, with every test known by name\n- **Reviews:** none requested\n", done.Text);
+        Assert.Contains("- No review was requested: nobody but its writers has read the result.", done.Text);
+        Assert.Empty(done.Record["reviews"]!.AsArray());
+        // "Verified" as what the result is called is nowhere: not as a badge, a headline, a label or what it came to.
+        Assert.All(new[] { done.Page.ToJsonString(), done.View.ToJsonString(), done.Record.ToJsonString(), panel.ToJsonString() }, shown =>
+        {
+            Assert.DoesNotContain("\"Verified\"", shown);
+            Assert.DoesNotContain("\"label\":\"verified\"", shown);
+            Assert.DoesNotContain("Verified.", shown);
+        });
+        Assert.DoesNotContain("**Came to:** Verified", done.Text);
+        // The result's own command is offered, the same everywhere, as for any result whose checks passed.
+        Offers(done, EngineeringBoard.Take(candidate));
+
+        // Checked against the branch, which hasn't moved: the result itself would land, and nobody but its writers has read it, which each place says.
+        await b.LandAsync();
+        var landed = Assert.Single(b.Run.Landings);
+        Assert.Equal((EngineeringLanding.Done, LandingOutcome.AsItIs, candidate, CheckFact.Passed, ReviewFact.NotRequested, ResultLabel.ChecksPassed), (landed.State, landed.Outcome, landed.Commit, landed.Checks, landed.Reviews, landed.Label));
+        var offered = await b.AgreeAsync("checked against the branch", RunStatus.Verified, landing: EngineeringBoard.Take(candidate));
+        const string unread = "no review was requested for this run: nobody but its writers has read it";
+        Assert.Equal((unread, unread, unread), (offered.Page["take"]!["landing"]!["reviewsText"]!.GetValue<string>(), offered.View["landing"]!["reviewsText"]!.GetValue<string>(), offered.Record["landings"]![0]!["reviewScope"]!.GetValue<string>()));
+        Assert.Contains("  - Reviews: " + unread + ".", offered.Text);
+        Assert.Contains("Reviews of what would land: " + unread + ".", b.Runs.PanelOf(offered.Run)["items"]![0]!["details"]!.GetValue<string>());
+        Assert.Equal(done.Decision.ToJson().ToJsonString(), offered.Decision.ToJson().ToJsonString());
+    }
+
+    /// <summary>
+    /// Found by the comparison of each review across the places a run is shown, and left failing here: while a review
+    /// has been given to nobody yet (from the plan until the result is ready for it), the decision, the window and the
+    /// lead's tool call it by its role ("Reviewer: pending"), and the record's text has "-  (): pending", with no name
+    /// and no agent. <see cref="EngineeringRecord"/> takes the name from the worker of the review's attempt, and there
+    /// is none yet; the role the task allows would name it, as <see cref="ResultDecision"/> does.
+    /// </summary>
+    [Fact]
+    public async Task The_record_names_the_reviewer_of_a_review_nobody_has_been_given_yet()
+    {
+        await using var b = await Bench.StartAsync();
+        await b.PlanAsync(bWrites: "b.note");
+        var planned = await b.AgreeAsync("the plan", RunStatus.Active);
+        // Everywhere else it has its role's name.
+        Assert.Equal(("Reviewer", ReviewFact.Pending), (Assert.Single(planned.Decision.Review).Role, planned.Decision.Review[0].State));
+        Assert.Equal("Reviewer", planned.Page["decision"]!["review"]![0]!["role"]!.GetValue<string>());
+        Assert.Equal("Reviewer", planned.View["decision"]!["review"]![0]!["role"]!.GetValue<string>());
+        // The record, as data and as text.
+        Assert.Equal(("Reviewer", "claude"), (planned.Record["reviews"]![0]!["reviewer"]?.GetValue<string>(), planned.Record["reviews"]![0]!["agent"]?.GetValue<string>()));
+        Assert.Contains("- Reviewer (claude): pending. ", planned.Text);
+        Assert.DoesNotContain("-  (): pending", planned.Text);
     }
 
     // ---------------------------------------------------------------- what a result with no checks agreed is called

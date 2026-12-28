@@ -182,6 +182,31 @@ public class EngineeringCheckSetupTests
         // A folder LlamaTree can't look in (outside the copy) gets no suggestion rather than a wrong one.
         Assert.Null(Shown(new { line = "dotnet test --results-directory ../out" })["suggest"]);
 
+        // The other ways of writing them count as given too, and nothing is added a second time.
+        foreach (var logger in new[] { "/logger:trx", "/Logger:trx", "/l:trx", "-l trx", "-l:trx", "--logger:trx", "--logger=trx", "\"/logger:trx;LogFileName=mine.trx\"" })
+        {
+            var given = Shown(new { line = "dotnet test " + logger });
+            Assert.Equal(["--results-directory", "TestResults/llamatree"], Added(given));
+            Assert.Equal(logger.Contains("mine.trx") ? "TestResults/llamatree/mine.trx" : "TestResults/llamatree/*.trx", given["suggest"]!["path"]!.GetValue<string>());
+        }
+        foreach (var where in new[] { "/ResultsDirectory:out/results", "/resultsdirectory:out/results", "--results-directory:out/results", "--results-directory=out/results", "--results-directory out/results" })
+        {
+            var given = Shown(new { line = "dotnet test " + where });
+            Assert.Equal(["--logger", "trx"], Added(given));
+            Assert.Equal("out/results/*.trx", given["suggest"]!["path"]!.GetValue<string>());
+        }
+        var slashes = Shown(new { line = "dotnet test /logger:trx /ResultsDirectory:out" });
+        Assert.Empty(Added(slashes));
+        Assert.Equal(("out/*.trx", "dotnet test /logger:trx /ResultsDirectory:out"), (slashes["suggest"]!["path"]!.GetValue<string>(), slashes["suggest"]!["line"]!.GetValue<string>()));
+        // Beside them: a logger that isn't TRX is not one, in any spelling, and an argument that only starts the same is something else.
+        Assert.Equal(["--logger", "trx", "--results-directory", "TestResults/llamatree"], Added(Shown(new { line = "dotnet test /logger:console;verbosity=detailed" })));
+        Assert.Equal(["--logger", "trx", "--results-directory", "TestResults/llamatree"], Added(Shown(new { line = "dotnet test /loggers:trx /l" })));
+        // -r is the runtime to test for in the SDKs of today and was the results folder in older ones: it is not taken
+        // for a folder, so the report isn't looked for in a place named after a runtime.
+        var runtime = Shown(new { line = "dotnet test -r win-x64" });
+        Assert.Equal(["--logger", "trx", "--results-directory", "TestResults/llamatree"], Added(runtime));
+        Assert.Equal("TestResults/llamatree/*.trx", runtime["suggest"]!["path"]!.GetValue<string>());
+
         // pytest writes JUnit.
         var py = Shown(new { line = "uv run pytest -q tests" });
         Assert.Equal(("junit", "test-results/llamatree-junit.xml", "uv run pytest -q tests --junitxml=test-results/llamatree-junit.xml"),
@@ -304,6 +329,133 @@ public class EngineeringCheckSetupTests
         Assert.Contains($"up to {EngineeringBoard.MaxConstraints} constraints", Assert.Throws<ArgumentException>(() => With(most + "\nOne more")).Message);
         Assert.Equal(EngineeringBoard.MaxConstraint, With(new string('x', EngineeringBoard.MaxConstraint)).Constraints!.Single().Length);
         Assert.Contains($"up to {EngineeringBoard.MaxConstraint} characters, and line 2", Assert.Throws<ArgumentException>(() => With("short\n" + new string('x', EngineeringBoard.MaxConstraint + 1))).Message);
+    }
+
+    [Theory]
+    // What was typed for a limit and is not a whole number in its range: each was once started with some other number.
+    [InlineData("taskMinutes", "30.5", "Minutes a task may take", "5 to 240")]     // was 45
+    [InlineData("taskMinutes", "500", "Minutes a task may take", "5 to 240")]      // was 240
+    [InlineData("taskMinutes", "3", "Minutes a task may take", "5 to 240")]        // was 5
+    [InlineData("taskMinutes", "\"30\"", "Minutes a task may take", "5 to 240")]   // was 45
+    [InlineData("atOnce", "0", "At once in this run", "1 to 4")]                   // was 1
+    [InlineData("atOnce", "2.5", "At once in this run", "1 to 4")]                 // was 2
+    [InlineData("atOnce", "99", "At once in this run", "1 to 4")]                  // was 4
+    [InlineData("atOnce", "true", "At once in this run", "1 to 4")]
+    [InlineData("writers", "9", "How many may write", "1 to 3")]                   // was 3
+    [InlineData("writers", "0", "How many may write", "1 to 3")]
+    [InlineData("writers", "1.5", "How many may write", "1 to 3")]
+    [InlineData("checkMinutes", "0", "Minutes each check may take", "1 to 120")]   // was 1
+    [InlineData("checkMinutes", "121", "Minutes each check may take", "1 to 120")] // was 120
+    [InlineData("checkMinutes", "7.5", "Minutes each check may take", "1 to 120")] // was 10
+    [InlineData("checkMinutes", "1e400", "Minutes each check may take", "1 to 120")]
+    public void A_limit_that_is_sent_and_is_not_a_whole_number_in_range_is_refused_and_never_made_into_another(string field, string sent, string named, string range)
+    {
+        static JsonElement With(string field, string value) => JsonDocument.Parse($$"""{ "goal": "g", "writer": "claude", "checks": "dotnet build", "{{field}}": {{value}} }""").RootElement;
+        var refusal = Assert.Throws<ArgumentException>(() => EngineeringBoard.Start(With(field, sent), Installed)).Message;
+        // It names the field as the dialog names it, what was sent, and the range.
+        Assert.Contains(named, refusal);
+        Assert.Contains("a whole number from " + range, refusal);
+        Assert.Contains("this says " + sent.Trim('"'), refusal);
+    }
+
+    [Fact]
+    public void A_limit_in_range_is_taken_as_sent_and_one_not_sent_is_the_default_the_dialog_shows()
+    {
+        static EngineeringStart With(string fields) => EngineeringBoard.Start(JsonDocument.Parse($$"""{ "goal": "g", "writer": "claude", "checks": "dotnet build" {{fields}} }""").RootElement, Installed);
+        static (int Writers, int AtOnce, int TaskMinutes, int CheckMinutes) Of(EngineeringStart s) => (s.Roles[0].Max, s.Limits!.MaxActive, s.Limits.TaskMinutes, s.Checks[0].Steps[0].TimeoutSeconds / 60);
+
+        // Both ends of each range, as sent.
+        Assert.Equal((1, 1, EngineeringBoard.MinTaskMinutes, 1), Of(With(""", "writers": 1, "atOnce": 1, "taskMinutes": 5, "checkMinutes": 1""")));
+        Assert.Equal((EngineeringBoard.MaxWriters, EngineeringBoard.MaxAtOnce, EngineeringBoard.MaxTaskMinutes, 120), Of(With(""", "writers": 3, "atOnce": 4, "taskMinutes": 240, "checkMinutes": 120""")));
+        Assert.Equal((2, 3, 30, 7), Of(With(""", "writers": 2, "atOnce": 3, "taskMinutes": 30, "checkMinutes": 7""")));
+        // A whole number written another way is still that number.
+        Assert.Equal(30, Of(With(""", "taskMinutes": 30.0""")).TaskMinutes);
+
+        // Not sent, or sent as nothing: the defaults, which are the ones the dialog shows and sends for a box left empty
+        // (tests/web/engineering-checks.test.js holds the dialog to the same numbers in the same file).
+        var defaults = JsonDocument.Parse(Fixture("web/engineering-start.fixture.json")).RootElement.GetProperty("defaults");
+        var expected = (defaults.GetProperty("writers").GetInt32(), defaults.GetProperty("atOnce").GetInt32(), defaults.GetProperty("taskMinutes").GetInt32(), defaults.GetProperty("checkMinutes").GetInt32());
+        Assert.Equal(expected, Of(With("")));
+        Assert.Equal(expected, Of(With(""", "writers": null, "atOnce": null, "taskMinutes": null, "checkMinutes": null""")));
+        Assert.Equal((1, 2, 45, 10), expected);
+    }
+
+    [Fact]
+    public async Task Two_starts_for_one_lead_at_the_same_moment_make_one_run()
+    {
+        using var repo = new TempRepo();
+        repo.Commit(("a.txt", "1\n"));
+        using var p = await Profile.OpenAsync();
+        var start = EngineeringBoard.Start(Json(new { goal = "Raise it.", writer = "codex", checks = "dotnet build" }), Installed);
+        // Pressed twice: both requests are on their way before either has made a run.
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var both = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+        {
+            await gate.Task;
+            try { return (Run: (await p.Runs.StartAsync("lead", repo.Root, start)).RunId, Refused: (string?)null); }
+            catch (ArgumentException ex) { return (Run: (string?)null, Refused: ex.Message); }
+        })).ToList();
+        gate.SetResult();
+        var came = await Task.WhenAll(both);
+        var made = Assert.Single(came, c => c.Run != null);
+        Assert.All(came.Where(c => c.Run == null), c => Assert.Contains("leading an engineering run already", c.Refused));
+        Assert.Equal([made.Run], p.Runs.All.Select(r => r.RunId));
+        Assert.Equal([made.Run], new EngineeringStore(p.Data.Path).Load().Runs.Select(r => r.RunId));
+        // Another session's start is its own: the guard is by lead.
+        Assert.NotEqual(made.Run, (await p.Runs.StartAsync("lead-2", repo.Root, start)).RunId);
+    }
+
+    [Fact]
+    public async Task Turning_the_preview_off_stops_new_runs_at_once_and_nothing_else()
+    {
+        using var repo = new TempRepo();
+        repo.Commit(("a.txt", "1\n"));
+        using var p = await Profile.OpenAsync();
+        var start = EngineeringBoard.Start(Json(new { goal = "Raise it.", writer = "codex", checks = "dotnet build" }), Installed);
+        var run = await p.Runs.StartAsync("lead", repo.Root, start);
+        Assert.True(p.Runs.Enabled);
+
+        // Turned off while LlamaTree runs: the file is read each time, so the next start is refused with no restart.
+        File.WriteAllText(p.Data.File(EngineeringFeature.FileName), """{ "preview": false }""");
+        Assert.False(p.Runs.Enabled);
+        Assert.Contains("a preview that's off", (await Assert.ThrowsAsync<ArgumentException>(() => p.Runs.StartAsync("lead-2", repo.Root, start))).Message);
+        Assert.False(JsonSerializer.SerializeToNode(AppHost.EngineeringMessage(p.Runs), new JsonSerializerOptions(JsonSerializerDefaults.Web))!["enabled"]!.GetValue<bool>());
+        // The run that is there goes on: its lead's tools answer and take a plan, and it is shown and can be stopped.
+        var (refused, status) = await p.CallAsync("lead", "engineering_status", new { });
+        Assert.False(refused, status);
+        Assert.Equal(run.RunId, JsonNode.Parse(status)!["runId"]!.GetValue<string>());
+        var planned = await p.CallAsync("lead", "engineering_plan", new { requestId = "p1", expectedPlanRevision = 0, tasks = new[] { new { key = "a", title = "Change a", allowedRoleIds = new[] { "developer" }, writeScopes = new[] { "a.txt" }, acceptance = new[] { "a is raised" } } } });
+        Assert.False(planned.Refused, planned.Text);
+        Assert.Contains(p.Runs.Of(run.RunId)!.Run.Tasks, t => t.Key == "a");
+        Assert.True((await p.Runs.Of(run.RunId)!.SendAsync(new Cancel())).Ok);
+        // The tools were listed when this LlamaTree started, and still are: an agent reads its tools once.
+        async Task<bool> ListedAsync(PanelMcp mcp)
+        {
+            var asked = JsonDocument.Parse("""{ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }""").RootElement;
+            return (await mcp.HandleAsync("lead", asked, default))!["result"]!["tools"]!.AsArray().Any(t => t!["name"]!.GetValue<string>() == "engineering_status");
+        }
+        Assert.True(await ListedAsync(p.Mcp));
+
+        // A LlamaTree that starts with the preview off doesn't list them. A call is answered all the same: with its run
+        // for a session that has one (here the lead of the run that was stopped, which it may still read), and
+        // otherwise that it is in none. It is not told that the preview is off.
+        var runs = new EngineeringRuns(p.Data.Path);
+        Assert.Empty(await runs.OpenAsync());
+        var off = new PanelMcp(new PanelStore(p.Data.File("panels-off.json")), engineering: runs);
+        Assert.False(await ListedAsync(off));
+        async Task<(bool Refused, string Text)> OffAsync(string session)
+        {
+            var call = JsonDocument.Parse("""{ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "engineering_status", "arguments": {} } }""").RootElement;
+            var reply = (await off.HandleAsync(session, call, default))!;
+            return (reply["result"]!["isError"]!.GetValue<bool>(), reply["result"]!["content"]![0]!["text"]!.GetValue<string>());
+        }
+        var led = await OffAsync("lead");
+        Assert.False(led.Refused, led.Text);
+        Assert.Equal(run.RunId, JsonNode.Parse(led.Text)!["runId"]!.GetValue<string>());
+        var stranger = await OffAsync("someone-else");
+        Assert.True(stranger.Refused);
+        Assert.StartsWith("not_in_run:", stranger.Text);
+        await runs.Of(run.RunId)!.DisposeAsync();
     }
 
     // ---------------------------------------------------------------- logs
@@ -588,6 +740,77 @@ public class EngineeringCheckSetupTests
         Assert.Contains("Try 2 of 3: with lib.cs broken on purpose", readable);
         Assert.Contains("Try 3 of 3: with zzz.cs broken on purpose", readable);
         Assert.Contains("was cut short when it was kept", readable);
+    }
+
+    [Theory]
+    // Whether the checks noticed, kept without what each step did: the try is told as the row beside it is.
+    [InlineData(true, CheckOutcome.Failed, "the checks failed", "the checks failed, as they should")]
+    [InlineData(false, CheckOutcome.Passed, "the checks went on passing", "the checks still passed")]
+    // Not known either way: said to be that, as before.
+    [InlineData(null, CheckOutcome.Incomplete, "the checks couldn't say", null)]
+    public void An_older_runs_try_before_the_work_came_in_is_told_as_its_row_tells_it(bool? noticed, string outcome, string said, string? row)
+    {
+        var run = Kept("old", "lead", "worker-1");
+        run.Preflight = new EngineeringPreflight { Checks = [new PreflightCheck { ProfileId = "checks", ProfileVersion = 1, Outcome = CheckOutcome.Passed, LogRef = "log-pre", Broke = "lib.cs", Noticed = noticed, BrokenLogRef = "log-pre-broken" }] };
+        var check = run.Preflight.Checks[0];
+        Assert.Null(check.NoticedSteps);
+
+        var one = Assert.Single(EngineeringLogs.Probes(check, run.BaseCommit));
+        Assert.Equal((outcome, "lib.cs", "log-pre-broken"), (one.Outcome, one.File, one.LogRef));
+        Assert.Contains(said, EngineeringLogs.ProbeText(one, 1));
+        // The row the window and the record show beside it says the same of the same try.
+        var rows = EngineeringBoard.Preflight(run).Select(p => p.Text).ToList();
+        if (row != null) Assert.Contains(rows, r => r.Contains(row));
+        else Assert.DoesNotContain(rows, r => r.Contains("broken on purpose"));
+        var record = EngineeringRecord.Build(run, _ => "kept", DateTime.UtcNow);
+        Assert.Contains(said, Assert.Single(record["beforeTheWorkGoes"]![0]!["probes"]!.AsArray())!["said"]!.GetValue<string>());
+
+        // Where what each step did was kept, it says what the try came to, as before.
+        check.NoticedSteps = [false, true];
+        check.Noticed = null;
+        Assert.Equal(CheckOutcome.Failed, Assert.Single(EngineeringLogs.Probes(check, run.BaseCommit)).Outcome);
+        check.NoticedSteps = [false, false];
+        Assert.Equal(CheckOutcome.Passed, Assert.Single(EngineeringLogs.Probes(check, run.BaseCommit)).Outcome);
+    }
+
+    [Theory]
+    // The apostrophes are how Swiss cultures group thousands; the others are here beside them, and passed before.
+    [InlineData("de-CH")]
+    [InlineData("fr-CH")]
+    [InlineData("it-CH")]
+    [InlineData("en-US")]
+    [InlineData("fr-FR")]
+    [InlineData("de-DE")]
+    public void A_log_cut_short_is_marked_and_known_as_cut_whatever_the_cultures_thousands_separator(string culture)
+    {
+        var before = System.Globalization.CultureInfo.CurrentCulture;
+        using var data = new TempFolder();
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo(culture);
+            var store = new EngineeringStore(data.Path);
+            // Cut when it is kept, it is known as cut when it is read.
+            var cut = store.ReadArtifact("run1", store.WriteArtifact("run1", Long("result", 5_000), max: 2_000))!;
+            Assert.NotNull(EngineeringLogs.CutNote(cut));
+            Assert.Equal(EngineeringLogs.CutShort, EngineeringLogs.StateOf("ref", _ => cut));
+            // A mark written before, in this culture's own numbers, is still known as one.
+            var old = Long("result", 2_000) + $"\n[cut here: the first {2_000:N0} characters of {5_000:N0}]\n";
+            Assert.Contains($"the first {2_000:N0} characters of the {5_000:N0} that were printed", EngineeringLogs.CutNote(old));
+            // The mark written now is the same text on every machine.
+            Assert.EndsWith("\n[cut here: the first 2,000 characters of 5,000]\n", cut);
+            Assert.Contains("the first 2,000 characters of the 5,000 that were printed", EngineeringLogs.CutNote(cut));
+
+            // Not cut: nothing is said of it, also where what was printed speaks of a cut itself, not at its end.
+            var whole = store.ReadArtifact("run1", store.WriteArtifact("run1", Long("result", 2_000), max: 2_000))!;
+            Assert.Null(EngineeringLogs.CutNote(whole));
+            Assert.Equal(EngineeringLogs.Kept, EngineeringLogs.StateOf("ref", _ => whole));
+            Assert.Null(EngineeringLogs.CutNote("\n[cut here: the first 2,000 characters of 5,000]\nand more after it\n"));
+            Assert.Null(EngineeringLogs.CutNote("\n[cut here: the first  characters of ]\n"));
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = before;
+        }
     }
 
     [Fact]

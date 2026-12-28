@@ -39,7 +39,7 @@ public class EngineeringBoardTests
     [Fact]
     public void What_the_window_sends_for_a_new_run_is_read_strictly()
     {
-        var start = EngineeringBoard.Start(Json(new { goal = " Raise it. ", writer = "codex", writers = 9, reviewer = "claude", checks = "dotnet build\n\n dotnet test \n", checkMinutes = 3, constraints = "Leave docs alone." }), Installed);
+        var start = EngineeringBoard.Start(Json(new { goal = " Raise it. ", writer = "codex", writers = EngineeringBoard.MaxWriters, reviewer = "claude", checks = "dotnet build\n\n dotnet test \n", checkMinutes = 3, constraints = "Leave docs alone." }), Installed);
         Assert.Equal("Raise it.", start.Goal);
         Assert.Equal([("developer", "codex", true, false, EngineeringBoard.MaxWriters), ("reviewer", "claude", false, true, 1)], start.Roles.Select(r => (r.Id, r.Command, r.Writes, r.Reviews, r.Max)));
         Assert.Equal(["dotnet build", "dotnet test"], start.Checks.Single().Steps.Select(EngineeringBoard.Line));
@@ -51,8 +51,13 @@ public class EngineeringBoardTests
         Assert.Equal((2, 45), (start.Limits!.MaxActive, start.Limits.TaskMinutes));
         var limited = EngineeringBoard.Start(Json(new { goal = "g", writer = "claude", writers = 3, atOnce = 3, taskMinutes = 30, checks = "x" }), Installed);
         Assert.Equal((3, 3, 30), (limited.Roles.Single().Max, limited.Limits!.MaxActive, limited.Limits.TaskMinutes));
-        var beyond = EngineeringBoard.Start(Json(new { goal = "g", writer = "claude", atOnce = 99, taskMinutes = 1, checks = "x" }), Installed);
-        Assert.Equal((EngineeringBoard.MaxAtOnce, EngineeringBoard.MinTaskMinutes), (beyond.Limits!.MaxActive, beyond.Limits.TaskMinutes));
+        // Past either end of its range a limit is refused, and not made into the nearest number that would do: the person
+        // asked for something else (EngineeringCheckSetupTests has each limit and each way of being wrong).
+        Assert.Contains("At once in this run is a whole number from 1 to 4, and this says 99", Assert.Throws<ArgumentException>(() => EngineeringBoard.Start(Json(new { goal = "g", writer = "claude", atOnce = 99, checks = "x" }), Installed)).Message);
+        Assert.Contains("Minutes a task may take is a whole number from 5 to 240, and this says 1", Assert.Throws<ArgumentException>(() => EngineeringBoard.Start(Json(new { goal = "g", writer = "claude", taskMinutes = 1, checks = "x" }), Installed)).Message);
+        Assert.Contains("How many may write is a whole number from 1 to 3, and this says 9", Assert.Throws<ArgumentException>(() => EngineeringBoard.Start(Json(new { goal = "g", writer = "claude", writers = 9, checks = "x" }), Installed)).Message);
+        var ends = EngineeringBoard.Start(Json(new { goal = "g", writer = "claude", atOnce = EngineeringBoard.MaxAtOnce, taskMinutes = EngineeringBoard.MinTaskMinutes, checks = "x" }), Installed);
+        Assert.Equal((EngineeringBoard.MaxAtOnce, EngineeringBoard.MinTaskMinutes), (ends.Limits!.MaxActive, ends.Limits.TaskMinutes));
         // No reviewer is a choice; no writer, goal or check isn't.
         Assert.Single(EngineeringBoard.Start(Json(new { goal = "g", writer = "claude", reviewer = "", checks = "x" }), Installed).Roles);
 

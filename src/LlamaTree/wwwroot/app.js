@@ -6013,6 +6013,9 @@ function runNumbers(run) {
  * (constraints), and the checks LlamaTree verifies the result with. Each check is a row of its own, known by an id
  * that has nothing to do with what its command says or where it stands (EngineeringChecks), so two rows with the same
  * command are two checks with their own settings; the host is asked how it would take each (engineering.checks).
+ * A limit is sent as it was typed or not at all: one that isn't a whole number in its range is said under its field
+ * and Start is off until it is put right (the host refuses the same). Start is also off from the moment it is pressed
+ * until the host has answered, whatever is redrawn meanwhile.
  */
 function showStartRunDialog(s) {
   const EC = EngineeringChecks;
@@ -6022,14 +6025,17 @@ function showStartRunDialog(s) {
   const writer = h('select', {});
   const writers = h('select', { title: 'The writer pool: how many sessions may write, each on a task of its own in a worktree of its own' },
     Array.from({ length: lim().writers ?? 3 }, (_, i) => h('option', { value: String(i + 1) }, i === 0 ? 'one session' : `up to ${i + 1} sessions`)));
-  const atOnce = h('input', { type: 'number', min: '1', max: String(lim().atOnce ?? 4), value: '2', style: 'width:70px', title: 'How many of this run’s sessions may have a task at the same time. Reviewers count towards it while they review.' });
-  const taskMinutes = h('input', { type: 'number', min: String(lim().taskMinutesMin ?? 5), max: String(lim().taskMinutesMax ?? 240), value: '45', style: 'width:80px', title: 'How long a worker may take over one task, not counting the time it waits for you. One that runs over is stopped, and its task is yours to give out again.' });
+  const atOnce = h('input', { type: 'number', min: '1', max: String(lim().atOnce ?? 4), value: String(EC.defaults.atOnce), style: 'width:70px', title: 'How many of this run’s sessions may have a task at the same time. Reviewers count towards it while they review.' });
+  const taskMinutes = h('input', { type: 'number', min: String(lim().taskMinutesMin ?? 5), max: String(lim().taskMinutesMax ?? 240), value: String(EC.defaults.taskMinutes), style: 'width:80px', title: 'How long a worker may take over one task, not counting the time it waits for you. One that runs over is stopped, and its task is yours to give out again.' });
   const reviewer = h('select', {});
   const reviewer2 = h('select', {});
   const constraints = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'Leave the public API as it is.\nNo new packages.' });
   const constraintNote = h('div', { class: 'help' });
   const numbers = h('div', { class: 'run-numbers' });
-  const minutes = h('input', { type: 'number', min: '1', max: '120', value: '10', style: 'width:80px' });
+  const minutes = h('input', { type: 'number', min: '1', max: '120', value: String(EC.defaults.checkMinutes), style: 'width:80px' });
+  // Under each limit: what is wrong with what was typed, or that it was left empty and which number is used then.
+  const limitNotes = { writers: h('div', { class: 'help', hidden: true }), atOnce: h('div', { class: 'help', hidden: true }), taskMinutes: h('div', { class: 'help', hidden: true }), checkMinutes: h('div', { class: 'help', hidden: true }) };
+  let starting = false;         // from Start being pressed until the host refuses: nothing redrawn meanwhile turns Start back on
   const choose = h('input', { type: 'checkbox' });
   const shared = h('input', { type: 'text', spellcheck: 'false', maxlength: '300', placeholder: 'for example: test database, port 5432' });
   const error = h('div', { class: 'form-error', hidden: true });
@@ -6037,30 +6043,56 @@ function showStartRunDialog(s) {
   const rowsEl = h('div', { class: 'run-check-rows' });
   let rows = [EC.newRow('')];   // each check, by its own id
   let found = new Map();        // what the host said of each, by that id
-  let asked = 0, later = 0;
+  const asked = EC.requests();  // which of the host's answers is still wanted
+  let later = 0;
 
   const describe = async () => {
-    const mine = ++asked;
+    const mine = asked.sent();
     const sent = EC.sentRows(rows);
     if (sent.length === 0) { found = new Map(); renderRows(); return; }
     let got;
     try { got = await request('engineering.checks', { checkSteps: sent }); } catch { return; }
-    if (mine !== asked) return;
-    found = EC.described(got);
+    // An answer to an older request than the latest, or to rows that were typed in since it was sent, is dropped: a newer one is on its way.
+    if (!asked.current(mine)) return;
+    found = EC.described(got, rows);
     renderRows();
   };
   const soon = () => { clearTimeout(later); later = setTimeout(describe, 300); };
   // A choice redraws at once; typing doesn't (the box being typed in stays as it is) and asks the host a moment later.
-  const change = (id, patch, typing) => { rows = EC.edit(rows, id, patch); if (typing) soon(); else { renderRows(); describe(); } };
-  const replace = (next) => { rows = next; renderRows(); describe(); };
+  const change = (id, patch, typing) => { rows = EC.edit(rows, id, patch); asked.edited(); if (typing) soon(); else { renderRows(); describe(); } };
+  const replace = (next) => { rows = next; asked.edited(); renderRows(); describe(); };
+  // A suggestion is taken only for the command it was made for: one still on show for what the row said before is asked for again, and nothing typed since is overwritten.
+  const take = (id, c) => {
+    if (!EC.described([c], rows).has(id)) { describe(); return; }
+    replace(rows.map((r) => (r.id === id ? EC.takeSuggestion(r, c.suggest) : r)));
+  };
+
+  // The redraw that goes round a box being typed in: the box stays in the page where it is, with the cursor and whatever
+  // is being composed in it (an input method's text is lost when its box is taken out), and everything about it is
+  // drawn anew: the rest of its row, what the host says of it, and the other rows. False when the new drawing has no
+  // place for the box: everything is then redrawn.
+  const around = (box, next) => {
+    const [oldLine, oldRow] = [box.parentNode, box.parentNode?.parentNode];
+    const newRow = next.find((n) => n.dataset?.check === box.dataset.row);
+    const twin = newRow?.querySelector(`[data-row="${box.dataset.row}"][data-field="${box.dataset.field}"]`);
+    const newLine = twin?.parentNode;
+    if (!twin || newLine.parentNode !== newRow || oldRow?.parentNode !== rowsEl || oldRow.dataset.check !== box.dataset.row) return false;
+    EC.fillAround(oldLine, Array.from(newLine.childNodes), box, twin);
+    EC.fillAround(oldRow, Array.from(newRow.childNodes), oldLine, newLine);
+    oldRow.className = newRow.className;
+    return EC.fillAround(rowsEl, next, oldRow, newRow);
+  };
 
   function renderRows() {
-    // Redrawn under the person's fingers when the host answers: the box they are in, and where they are in it, is kept.
+    // Redrawn under the person's fingers when the host answers. A box they are typing in is not replaced (see around);
+    // a list they are choosing from is, and is given back the focus.
     const at = document.activeElement;
     const kept = at && rowsEl.contains(at) && at.dataset.row ? { row: at.dataset.row, field: at.dataset.field, start: at.selectionStart, end: at.selectionEnd } : null;
     const most = lim().checks ?? 8;
-    fill(rowsEl, rows.map((row, i) => {
-      const c = found.get(row.id);
+    // What the host said of a row is shown only while the row still reads as it did then.
+    const said = EC.described([...found.values()], rows);
+    const next = [...rows.map((row, i) => {
+      const c = said.get(row.id);
       const has = row.line.trim().length > 0;
       const choice = row.kind || (!c ? '' : c.tests ? 'tests' : c.needsPurpose ? '' : 'command');
       const line = h('input', {
@@ -6087,7 +6119,7 @@ function showStartRunDialog(s) {
       });
       const least = has && choice === 'tests' && h('input', { type: 'number', min: '1', max: '1000000', value: String(row.min), style: 'width:80px', title: 'The fewest tests it must be seen to run', 'data-row': row.id, 'data-field': 'min',
         oninput: (e) => change(row.id, { min: e.target.value === '' ? 1 : Number(e.target.value) }, true) });
-      return h('div', { class: 'run-check-row' + (c?.error ? ' warn' : '') },
+      return h('div', { class: 'run-check-row' + (c?.error ? ' warn' : ''), 'data-check': row.id },
         h('div', { class: 'inline' }, line,
           h('button', { class: 'btn', title: 'Move this check up. What is set for it goes with it.', disabled: i === 0, onclick: () => replace(EC.move(rows, row.id, -1)) }, '↑'),
           h('button', { class: 'btn', title: 'Move this check down. What is set for it goes with it.', disabled: i === rows.length - 1, onclick: () => replace(EC.move(rows, row.id, 1)) }, '↓'),
@@ -6107,11 +6139,13 @@ function showStartRunDialog(s) {
         has && c?.suggest && h('div', { class: 'run-suggest' },
           h('div', { class: 'help' }, c.suggest.text),
           c.suggest.add.length > 0 && h('div', { class: 'help' }, 'It would read: ', h('code', {}, c.suggest.line)),
-          h('div', { class: 'inline run-actions' }, h('button', { class: 'btn', onclick: () => replace(rows.map((r) => (r.id === row.id ? EC.takeSuggestion(r, c.suggest) : r))) }, c.suggest.add.length > 0 ? 'Add these and read the report' : 'Read that report'))));
+          h('div', { class: 'inline run-actions' }, h('button', { class: 'btn', onclick: () => take(row.id, c) }, c.suggest.add.length > 0 ? 'Add these and read the report' : 'Read that report'))));
     }),
     h('div', { class: 'inline run-actions' },
       h('button', { class: 'btn', disabled: rows.length >= most, onclick: () => { const row = EC.newRow(''); rows = [...rows, row]; renderRows(); rowsEl.querySelector(`[data-row="${row.id}"][data-field="line"]`)?.focus(); } }, 'Add a check'),
-      h('span', { class: 'help' }, `${EC.sentRows(rows).length} of up to ${most} checks.`)));
+      h('span', { class: 'help' }, `${EC.sentRows(rows).length} of up to ${most} checks.`))];
+    if (kept && at.tagName === 'INPUT' && around(at, next)) return;
+    fill(rowsEl, next);
     if (kept) {
       const el = rowsEl.querySelector(`[data-row="${kept.row}"][data-field="${kept.field}"]`);
       if (el) { el.focus(); try { el.setSelectionRange(kept.start, kept.end); } catch { /* a number box has no selection */ } }
@@ -6123,14 +6157,28 @@ function showStartRunDialog(s) {
     const state_ = EC.constraintState(constraints.value, lim());
     constraintNote.className = state_.over ? 'form-error' : 'help';
     constraintNote.textContent = state_.text + (state_.over ? '' : ' Each binds the lead and every worker.');
+    // Each limit as typed: a problem is said under its field, and so is the number used for one left empty.
+    const set = typedLimits();
+    for (const [name, note] of Object.entries(limitNotes)) {
+      note.className = set.problems[name] ? 'form-error' : 'help';
+      note.textContent = set.problems[name] ?? set.notes[name] ?? '';
+      note.hidden = !note.textContent;
+    }
+    // The numbers shown are worked out from the same reading of the boxes as the message that is sent.
     const at = EC.concurrency(writers.value, atOnce.value, lim());
     fill(numbers, at.lines.map((l) => h('div', { class: 'help' }, l)), at.notes.map((n) => h('div', { class: 'help run-note' }, n)));
-    go.disabled = state_.over;
-    go.title = state_.over ? 'The constraints are past what a run takes: see under Constraints.' : '';
+    const can = EC.startState({ limits: set, constraints: state_, starting });
+    go.disabled = can.disabled;
+    go.title = can.title;
   };
+  const typedLimits = () => EC.limitsState(
+    { writers: writers.value, atOnce: atOnce.value, taskMinutes: taskMinutes.value, checkMinutes: minutes.value }, lim(),
+    { atOnce: atOnce.validity?.badInput, taskMinutes: taskMinutes.validity?.badInput, checkMinutes: minutes.validity?.badInput });
   constraints.addEventListener('input', limits);
   writers.addEventListener('change', limits);
   atOnce.addEventListener('input', limits);
+  taskMinutes.addEventListener('input', limits);
+  minutes.addEventListener('input', limits);
   const onLimits = () => limits();   // another run took or let go of a session, or the limits arrived
   document.addEventListener('engineering', onLimits);
 
@@ -6144,32 +6192,41 @@ function showStartRunDialog(s) {
   agents(null);
   request('agents.installed', {}).then((ids) => agents(ids || [])).catch(() => {});
   go.addEventListener('click', async () => {
+    // One start at a time: a second press while the first is on its way does nothing, and the button stays off until the host has answered.
+    const set = typedLimits();
+    if (starting || !set.ok) { limits(); return; }
     error.hidden = true;
-    go.disabled = true;
+    starting = true;
+    limits();
     try {
       // The message is built where it can be tested without a window, and read by the host's EngineeringBoard.Start.
+      // Its limits are the numbers the dialog is showing (set.values), each as typed or the one default for a box left empty.
       const done = await request('engineering.start', EC.startMessage({
-        session: s.id, goal: goal.value, writer: writer.value, writers: Number(writers.value), atOnce: Number(atOnce.value) || 2, taskMinutes: Number(taskMinutes.value) || 45,
-        reviewer: reviewer.value, reviewer2: reviewer2.value, constraints: constraints.value, rows, shared: shared.value, checkMinutes: Number(minutes.value) || 10, workersChoose: choose.checked,
+        session: s.id, goal: goal.value, writer: writer.value, ...set.values,
+        reviewer: reviewer.value, reviewer2: reviewer2.value, constraints: constraints.value, rows, shared: shared.value, workersChoose: choose.checked,
       }));
       closeModal();
       expand(s.id);
       if (done?.leftOut?.length) toast(`${done.leftOut.length} file(s) with changes not committed are left out: the run starts from the last commit.`, false, 9000);
-    } catch (e) { error.hidden = false; error.textContent = e.message; limits(); }
+    } catch (e) { starting = false; error.hidden = false; error.textContent = e.message; limits(); }
   });
   openModal(`Start an engineering run in “${s.name}”`, [
     h('div', { class: 'help' }, `A preview. “${s.name}” leads: its AI plans the work as tasks and changes no files itself. LlamaTree starts a session for each task in a Git worktree of its own, combines what they made, runs your checks on the result and has it reviewed. Nothing lands on a branch of yours until you take it.`),
     field('Goal', goal),
     field('Who writes', h('div', { class: 'inline' }, writer, writers)),
+    limitNotes.writers,
     field('At once in this run', h('div', { class: 'inline' }, atOnce, h('span', { class: 'help' }, 'sessions with a task at the same time')), 'A cap on this run, whatever the writer pool is: the lower of the two is how many writers work at once.'),
+    limitNotes.atOnce,
     numbers,
     field('Minutes a task may take', taskMinutes),
+    limitNotes.taskMinutes,
     field('Who reviews', reviewer, 'Reads the combined result and changes no files. What it finds is yours to decide on. With nobody reviewing, a result whose checks pass is shown as “Checks passed. No review requested”, and never as verified.'),
     field('Who reviews as well', reviewer2, 'Optional: a second review of the same result, made without seeing the first. The two reviewers can’t message each other until both are in.'),
     field('Constraints', constraints, 'Optional. What the run must keep to, a line each: the lead and every worker are given all of them.'),
     constraintNote,
     field('Checks', rowsEl, 'Each is one command, run by LlamaTree in a clean copy of the result, not by a shell and not by an AI. The run is verified only when they all pass. Say for each whether it is there to run tests: one that is must be seen to run them, all those it ran before. The same command can be two checks, each with its own settings.'),
     field('Minutes each check may take', minutes),
+    limitNotes.checkMinutes,
     field('What the checks can’t share', shared, 'Optional. If two goes at these checks at once would get in each other’s way (one database, one port), name each such thing, with commas between. A go waits its turn for each, whichever run it is for. Leave empty and goes may overlap.'),
     h('label', { class: 'help run-left', title: 'A writer that has handed a task in keeps its session. With this ticked, it is told when another task is ready and takes it itself; one nobody takes in ten minutes is given out as usual.' }, choose, ' Writers take their next task themselves'),
     h('div', { class: 'help' }, 'Other limits: up to 12 tasks (time waiting for you is not counted against a task), two tries at mending a result that fails, and three changes of plan.'),

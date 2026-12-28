@@ -791,7 +791,7 @@ internal static partial class EngineeringBoard
         var args = step.Arguments;
         var end = args.IndexOf("--") is >= 0 and var dashes ? dashes : args.Count;
         var own = args.Take(end).ToList();
-        // "--name value", "--name=value" and "--name:value", each time the name is given.
+        // "--name value", "--name=value" and "--name:value", each time the name is given; a name may be the slash form ("/logger:trx").
         IEnumerable<string> Values(params string[] names)
         {
             for (var i = 0; i < own.Count; i++)
@@ -803,8 +803,11 @@ internal static partial class EngineeringBoard
         string report, path;
         if (program == "dotnet" && own.Count > 0 && own[0].Equals("test", StringComparison.OrdinalIgnoreCase))
         {
-            var logger = Values("--logger", "-l").FirstOrDefault(v => v.Split(';')[0].Trim().Equals("trx", StringComparison.OrdinalIgnoreCase));
-            var folder = Values("--results-directory").LastOrDefault();
+            // However it is written: dotnet test takes the VSTest spellings too. Not -r, which is the runtime to test
+            // for in today's SDKs and was the results folder only in older ones: a report is never looked for in a
+            // folder named after a runtime.
+            var logger = Values("--logger", "-l", "/logger", "/l").FirstOrDefault(v => v.Split(';')[0].Trim().Equals("trx", StringComparison.OrdinalIgnoreCase));
+            var folder = Values("--results-directory", "/ResultsDirectory").LastOrDefault();
             // Each project writes a file of its own name there, so a solution's reports are all read; a name the person fixed is theirs.
             var file = logger?.Split(';').Skip(1).Select(o => o.Trim()).FirstOrDefault(o => o.StartsWith("LogFileName=", StringComparison.OrdinalIgnoreCase))?["LogFileName=".Length..] is { Length: > 0 } named ? named : "*.trx";
             if (logger == null) add.AddRange(["--logger", "trx"]);
@@ -872,13 +875,22 @@ internal static partial class EngineeringBoard
     /// one agent) and optionally one that reviews, how many of the run's sessions may have a task at once
     /// (<c>atOnce</c>) and how long a task may take (<c>taskMinutes</c>), the constraints a line each, and the checks:
     /// each row with what was set for it and its id (<c>checkSteps</c>), or else a command a line (<c>checks</c>). <paramref name="installed"/>: the ids
-    /// of the agents that can be started here. Throws <see cref="ArgumentException"/> in words for the person.
+    /// of the agents that can be started here. A limit that isn't sent is the run's own (one writer, two at once, 45
+    /// minutes a task, 10 a check); one that is sent must be a whole number in its range, and is refused otherwise.
+    /// Throws <see cref="ArgumentException"/> in words for the person.
     /// </summary>
     public static EngineeringStart Start(JsonElement msg, IReadOnlyCollection<string> installed)
     {
         static string Text(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
-        static int Number(JsonElement e, string name, int otherwise, int min, int max) =>
-            e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? Math.Clamp(n, min, max) : otherwise;
+        // A limit as it was sent, or the run's own when it wasn't (or was sent as nothing). One that was sent and isn't a
+        // whole number in its range is refused, by the name the dialog gives it and with what was sent: it is never made
+        // into the nearest number that would do, nor into the run's own, which the person didn't choose.
+        static int Number(JsonElement e, string name, string called, int otherwise, int min, int max)
+        {
+            if (!e.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null) return otherwise;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) && d >= min && d <= max && d == Math.Floor(d)) return (int)d;
+            throw new ArgumentException($"{called} is a whole number from {min} to {max}, and this says {Clip(v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : v.GetRawText(), 40)}.");
+        }
         string Command(string id, string what)
         {
             var agent = Agents.All.FirstOrDefault(a => a.Id == id) ?? throw new ArgumentException($"Pick the AI that {what}.");
@@ -890,7 +902,7 @@ internal static partial class EngineeringBoard
         if (goal.Length > MaxGoal) throw new ArgumentException($"The goal can be up to {MaxGoal} characters.");
         var roles = new List<EngineeringRole>
         {
-            new() { Id = "developer", Title = "Developer", Command = Command(Text(msg, "writer"), "writes"), Writes = true, Max = Number(msg, "writers", 1, 1, MaxWriters) },
+            new() { Id = "developer", Title = "Developer", Command = Command(Text(msg, "writer"), "writes"), Writes = true, Max = Number(msg, "writers", "How many may write", 1, 1, MaxWriters) },
         };
         if (Text(msg, "reviewer") is { Length: > 0 } reviewer)
         {
@@ -900,7 +912,7 @@ internal static partial class EngineeringBoard
                 roles.Add(new EngineeringRole { Id = "reviewer-2", Title = "Second reviewer", Command = Command(second, "reviews as well"), Reviews = true });
         }
 
-        var timeout = Number(msg, "checkMinutes", 10, 1, 120) * 60;
+        var timeout = Number(msg, "checkMinutes", "Minutes each check may take", 10, 1, 120) * 60;
         var steps = Sent(msg).Select(s => Typed(s.Line, timeout, s.Kind, s.Counted, s.Value, s.Min)).ToList();
         // Each row is a check of its own from here on, by an id that doesn't come from what it says or where it stands:
         // the window's for the row when it sent one, so what was set for a row is what its check is held to.
@@ -909,7 +921,7 @@ internal static partial class EngineeringBoard
         foreach (var step in steps.Where(s => s.Id == null)) step.Id = IdOf(null, "", taken);
         if (steps.Count == 0) throw new ArgumentException("Give at least one check, such as the command that runs the tests: it's what LlamaTree verifies the result with.");
         if (steps.Count > MaxChecks) throw new ArgumentException($"A run can have up to {MaxChecks} checks.");
-        var limits = new EngineeringLimits { MaxActive = Number(msg, "atOnce", 2, 1, MaxAtOnce), TaskMinutes = Number(msg, "taskMinutes", 45, MinTaskMinutes, MaxTaskMinutes) };
+        var limits = new EngineeringLimits { MaxActive = Number(msg, "atOnce", "At once in this run", 2, 1, MaxAtOnce), TaskMinutes = Number(msg, "taskMinutes", "Minutes a task may take", 45, MinTaskMinutes, MaxTaskMinutes) };
         // Said before anything starts, and nothing is cut to fit: a constraint the person wrote and the run dropped would bind nobody.
         var constraints = Text(msg, "constraints").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
         if (constraints.Count > MaxConstraints)
