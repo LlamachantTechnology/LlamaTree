@@ -170,6 +170,7 @@ public class EngineeringDecisionTests
         node["schemaVersion"] = 2;
         node.Remove("upgradedFrom");
         foreach (var e in node["evidence"]!.AsArray()) e!.AsObject().Remove("policyVersion");
+        foreach (var p in node["preflight"]!["checks"]!.AsArray()) p!.AsObject().Remove("policyVersion");
         foreach (var o in node["operations"]!.AsArray()) foreach (var gone in new[] { "planRevision", "taskId", "inputCommit" }) o!.AsObject().Remove(gone);
         var path = store.PathOf(run.RunId);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -195,6 +196,8 @@ public class EngineeringDecisionTests
         Assert.All(run.Tasks, t => Assert.Equal(WorkStatus.Accepted, t.Status));
         // Its pass isn't taken as one by today's rules, and isn't thrown away either.
         Assert.Equal(1, Assert.Single(run.Evidence).PolicyVersion);
+        // Neither are the checks as it tried them on the starting commit: kept as they were, and marked as read by earlier rules.
+        Assert.Equal(("pre1", 1, CheckOutcome.Passed), (run.Preflight!.Id, Assert.Single(run.Preflight.Checks).PolicyVersion, run.Preflight.Checks[0].Outcome));
         var d = ResultDecision.Of(run);
         Assert.Equal((ResultLabel.ChecksPassed, CheckFact.EarlierRules, TestCoverage.Unknown, 1), (d.Label, d.Checks, d.Coverage, d.PolicyVersion));
         Assert.Contains(EngineeringBoard.EarlierNote, d.Notes);
@@ -217,7 +220,7 @@ public class EngineeringDecisionTests
 
         // Opened and saved again: it is still marked as begun in format 2, its pass still by earlier rules, and the copy as it was.
         var again = Assert.Single(store.Load().Runs);
-        Assert.Equal((EngineeringRun.CurrentSchema, 2, 1), (again.SchemaVersion, again.UpgradedFrom, again.Evidence[0].PolicyVersion));
+        Assert.Equal((EngineeringRun.CurrentSchema, 2, 1, 1), (again.SchemaVersion, again.UpgradedFrom, again.Evidence[0].PolicyVersion, again.Preflight!.Checks[0].PolicyVersion));
         again.Goal = "changed";
         store.Save(again);
         Assert.Equal(was, File.ReadAllText(aside));

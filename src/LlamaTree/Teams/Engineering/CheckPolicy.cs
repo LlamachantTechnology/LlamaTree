@@ -84,7 +84,7 @@ internal static class CheckPolicy
     /// couldn't be finished already says so.
     /// </summary>
     /// <param name="expected">What it must still run the tests of: one commit for a candidate, two for what would land on a moved branch.</param>
-    /// <param name="noticed">For each step, whether it stopped ending well with a source file broken on purpose; null where that wasn't seen.</param>
+    /// <param name="noticed">For each step, whether it stopped ending well with a source file broken on purpose (or is known to have run fewer tests); null where that wasn't seen, or isn't known.</param>
     /// <param name="names">The tests kept under a <see cref="StepEvidence.NamesRef"/>: those that ran, and those skipped, with how many times each.</param>
     /// <param name="common">Where two commits are expected: what both started from, so tests each added aren't taken for the same ones.</param>
     public static EngineeringEvidence Assess(CheckProfile profile, EngineeringEvidence e, IReadOnlyList<Expected> expected, IReadOnlyList<bool?>? noticed,
@@ -137,6 +137,12 @@ internal static class CheckPolicy
                     return Not(CheckOutcome.Incomplete, $"On {x.Where}, \"{line}\" didn't get as far as showing which tests it runs{(was?.Problem != null ? $" ({was.Problem.TrimEnd('.')})" : "")}, so tests that have gone missing couldn't be told. "
                         + "Accept it as it is with the reason, if you know none have.");
                 var (nowNames, wasNames) = (did.NamesRef != null ? names(did.NamesRef) : null, was.NamesRef != null ? names(was.NamesRef) : null);
+                // A list that isn't as long as its own step's totals was cut short or changed since it was kept: a test
+                // missing from it would pass for one that never ran, so nothing is held against it, by name or by number.
+                if (wasNames?.Differs(was.Executed, was.Skipped) is { } cut)
+                    return Not(CheckOutcome.Incomplete, $"The list of tests kept for \"{line}\" on {x.Where} isn't whole ({cut}), so tests that have gone missing couldn't be told. Run the checks again, or accept it as it is with the reason.");
+                if (nowNames?.Differs(ran, did.Skipped) is { } wrong)
+                    return Not(CheckOutcome.Incomplete, $"The list of tests kept for \"{line}\" in this go isn't whole ({wrong}), so it can't be held against what ran on {x.Where}. Run the checks again.");
                 if (nowNames is { } n && wasNames is { } w)
                 {
                     // Every test that ran there, the ones that failed there too, as many times as it ran there.
@@ -175,6 +181,10 @@ internal static class CheckPolicy
             if (did.Elsewhere != null)
                 return Not(CheckOutcome.Incomplete, $"\"{line}\" tested {did.Elsewhere}, which isn't in the copy LlamaTree gave it: what passed isn't this candidate. Change the command so that it tests the folder it runs in.");
             var saw = noticed != null && i < noticed.Count ? noticed[i] : null;
+            // Not seen either way is one of two things: no file was broken, or one was and the step ended well without
+            // showing, in a way that can be relied on, how many tests it ran. Neither is taken as having noticed.
+            var unseen = e.Broke == null ? "No file could be broken to see whether it notices."
+                : $"With {e.Broke} broken on purpose in a copy it ended well and showed nothing that can be relied on of the tests it ran, so whether it notices isn't known.";
             if (saw != true && did.Mentioned != null && !did.InCopy)
                 return Not(CheckOutcome.Incomplete, $"\"{line}\" {(saw == false ? $"went on passing with {(e.Broke ?? "a file")} broken on purpose in a copy" : "couldn't be seen to notice a file broken in a copy")}, and what it printed names {did.Mentioned}, the folder the run was started in. "
                     + "It looks to be testing that folder and not the copy it's given. Change the command so that it tests the folder it runs in, or accept it as it is with the reason.");
@@ -185,9 +195,10 @@ internal static class CheckPolicy
             else if (saw == false)
                 return Not(CheckOutcome.Incomplete, $"\"{line}\" went on passing with {(e.Broke ?? "a source file")} broken on purpose in a copy. Either it doesn't cover that file, or it tests some other folder than the copy it's given; nothing shows which. "
                     + "A pass from it isn't taken as one: change the command so that it tests the folder it runs in, or accept it as it is with the reason.");
-            else if (did.InCopy) reasons.Add($"\"{line}\" names what it tested, inside the copy LlamaTree gave it. No file could be broken to see whether it notices.");
+            else if (did.InCopy) reasons.Add($"\"{line}\" names what it tested, inside the copy LlamaTree gave it. {unseen}");
             else
-                return Not(CheckOutcome.Incomplete, $"Nothing shows that \"{line}\" tests the copy it's given: no source file could be broken to see whether it notices. Accept it as it is with the reason, or give checks that can be seen to read the copy.");
+                return Not(CheckOutcome.Incomplete, $"Nothing shows that \"{line}\" tests the copy it's given: {(e.Broke == null ? "no source file could be broken to see whether it notices." : char.ToLowerInvariant(unseen[0]) + unseen[1..])} "
+                    + "Accept it as it is with the reason, or give checks that can be seen to read the copy.");
 
 
             reasons.Add($"\"{line}\": " + (kept.Count > 0 ? string.Join("; ", kept) + "." : $"{Tests(ran)} ran.")

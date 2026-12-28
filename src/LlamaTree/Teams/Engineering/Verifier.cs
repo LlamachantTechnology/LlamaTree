@@ -13,17 +13,20 @@ internal sealed class Verifier(CheckRunner checks)
     /// Tries <paramref name="profile"/> on the commit <paramref name="run"/> started from: every step, whether or not an
     /// earlier one fails, so that which tests it runs is known even where something already fails; then again with one
     /// source file broken, to see which steps notice. <paramref name="reuse"/>: an earlier trying for the same checks on
-    /// this machine, whose plain result stands (the commit hasn't changed) and only the broken file is tried again.
+    /// this machine by the rules as they are now (<see cref="PreflightCheck.PolicyVersion"/>), whose plain result stands (the commit
+    /// hasn't changed) and only the broken file is tried again.
     /// </summary>
     public async Task<PreflightCheck> BaselineAsync(EngineeringRun run, CheckProfile profile, IReadOnlyList<string> scopes, PreflightCheck? reuse, CancellationToken ct)
     {
         var environment = CheckRunner.EnvironmentOf(profile);
         PreflightCheck one;
-        if (reuse is { Unavailable: null, Steps: not null, Tree: not null } && reuse.Outcome != CheckOutcome.Incomplete && reuse.ProfileId == profile.Id && reuse.ProfileVersion == profile.Version && reuse.EnvironmentId == environment)
+        // One tried by earlier rules doesn't stand: what it read of the tests there may not be all of them, so it is tried afresh.
+        if (reuse is { Unavailable: null, Steps: not null, Tree: not null } && reuse.Outcome != CheckOutcome.Incomplete && reuse.ProfileId == profile.Id && reuse.ProfileVersion == profile.Version && reuse.EnvironmentId == environment
+            && reuse.PolicyVersion >= CheckPolicy.Version)
             one = new PreflightCheck
             {
                 ProfileId = reuse.ProfileId, ProfileVersion = reuse.ProfileVersion, Outcome = reuse.Outcome, Note = reuse.Note, Tests = reuse.Tests, LogRef = reuse.LogRef,
-                Steps = reuse.Steps, Tree = reuse.Tree, EnvironmentId = reuse.EnvironmentId,
+                Steps = reuse.Steps, Tree = reuse.Tree, EnvironmentId = reuse.EnvironmentId, PolicyVersion = reuse.PolicyVersion,
             };
         else
         {
@@ -45,7 +48,9 @@ internal sealed class Verifier(CheckRunner checks)
     /// <summary>
     /// The checks on a copy of <paramref name="commit"/> with <paramref name="file"/> made into nonsense, every step of
     /// them: for each step, whether it itself stopped ending well (or ran fewer tests than <paramref name="plain"/>
-    /// says it does), and so reads the copy it is given. A step that passes after an earlier one failed shows nothing
+    /// says it does), and so reads the copy it is given. Fewer is said only of two numbers that can each be relied on:
+    /// a step that ends well and shows nothing of its tests (no report, or one that can't be read) isn't known to have
+    /// run none, so whether it noticed isn't known. A step that passes after an earlier one failed shows nothing
     /// about itself from that earlier failure, which is why each is run. Null when the copy couldn't be made.
     /// <c>Kept</c> is the try as it is kept with what it was made for: the file, the commit, what the go came to,
     /// what each step did and where its own output is.
@@ -70,8 +75,11 @@ internal sealed class Verifier(CheckRunner checks)
             var failed = did is { Ran: true } && CheckPolicy.Step(profile.Steps[i], did).Outcome == StepOutcome.Failed;
             // Stopped with no test run: the command read the copy, and its tests themselves were never reached.
             if (profile.Steps[i].Tests && failed && (did!.Executed ?? did.Failed ?? 0) == 0) beforeTests = true;
-            noticed.Add(did is not { Ran: true } ? null
-                : failed || (profile.Steps[i].Tests && plain != null && i < plain.Count && plain[i].Executed is { } before && (did.Executed ?? 0) < before));
+            noticed.Add(did is not { Ran: true } ? null : failed ? true
+                : !profile.Steps[i].Tests ? false
+                // How many it ran with the file broken must be known, as must how many it runs as it is: unknown isn't none.
+                : did is not { Executed: { } now, Counted: not null, Problem: null } ? null
+                : plain != null && i < plain.Count && plain[i] is { Executed: { } before, Counted: not null, Problem: null } && now < before);
             kept.Steps.Add(new ProbeStep
             {
                 Step = i, Command = EngineeringBoard.Line(profile.Steps[i]), CheckId = profile.Steps[i].Id, Ran = did is { Ran: true },

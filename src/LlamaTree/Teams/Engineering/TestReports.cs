@@ -108,9 +108,14 @@ internal sealed record TestCount(string? Counted, int? Passed, int? Failed, int?
     {
         var lines = (text ?? "").Split('\n').Select(l => l.TrimEnd('\r')).ToList();
         var names = new TestNames { Structured = lines.Count > 0 && lines[0] == Header };
-        foreach (var line in lines)
+        foreach (var (line, at) in lines.Select((l, i) => (l, i)))
         {
-            if (line.Length <= 2 || line[1] != ' ' || line[0] is not ('+' or '-' or '~')) continue;
+            if (line.Length <= 2 || line[1] != ' ' || line[0] is not ('+' or '-' or '~'))
+            {
+                // Anything else than the heading and a result a line: the list was cut short, or isn't one.
+                if (line.Length > 0 && !(at == 0 && names.Structured)) names.Unread++;
+                continue;
+            }
             var test = names.Structured ? TestCase.FromLine(line[2..]) : new TestCase(line[2..]);
             var into = line[0] == '~' ? names.Skipped : names.Executed;
             into[test] = into.GetValueOrDefault(test) + 1;
@@ -132,6 +137,21 @@ internal sealed class TestNames
 
     /// <summary>How many results there are of tests that ran, a test that ran twice counted twice.</summary>
     public int Ran => Executed.Values.Sum();
+
+    /// <summary>Lines in it that are no result: more than none, and it was cut short or isn't such a list.</summary>
+    public int Unread { get; set; }
+
+    /// <summary>
+    /// Why this list can't be what was kept for a step that ran <paramref name="executed"/> tests to a result and
+    /// skipped <paramref name="skipped"/> (null: not noted); null when it has as many of each as that. A list that is
+    /// shorter or longer than its step's own totals isn't held against anything: a test missing from it would look
+    /// like one that never ran.
+    /// </summary>
+    public string? Differs(int? executed, int? skipped) =>
+        Unread > 0 ? $"it has {(Unread == 1 ? "a line that names" : Unread + " lines that name")} no test"
+        : executed is { } ran && ran != Ran ? $"it names {Ran} that ran where the step's totals say {ran}"
+        : skipped is { } idle && idle != Skipped.Values.Sum() ? $"it names {Skipped.Values.Sum()} that were skipped where the step's totals say {idle}"
+        : null;
 
     /// <summary>
     /// The tests under what both lists can call them: their full identity when this LlamaTree kept both, else the name
@@ -178,9 +198,10 @@ internal sealed class TestNames
 /// <summary>
 /// Reads which tests a step ran from the report file it wrote (.NET's TRX, or JUnit XML as most other runners can
 /// write it), from the names it printed, or from a number it printed. A report counts only when the step wrote it in
-/// this go and it is whole: one that was there before, that can't be read, whose own totals don't match what it
-/// lists, or that says its run didn't finish, shows no pass. The failures such a report does list are still counted:
-/// a failure that is known stays known.
+/// this go and it is whole: one that was there before, that is a link to a file somewhere else, that can't be read,
+/// any of whose own totals doesn't match what it lists, or that says its run didn't finish, shows no pass. The
+/// failures such a report does list or count are still counted, wherever in it they are said (a total, a suite, a
+/// test, a row of a test run for several rows): a failure that is known stays known.
 /// </summary>
 internal static class TestReports
 {
@@ -190,17 +211,25 @@ internal static class TestReports
     /// <summary>The most report files one step is read from, and the most folders looked through for them.</summary>
     public const int MaxFiles = 2000, MaxFolders = 1_000_000;
 
+    /// <summary>
+    /// The parts of a report's place, from the top of the copy: its folders, then the file's name. "." stands for
+    /// the folder it is written in and is left out wherever it stands, so ./TestResults/*.xml and TestResults/./*.xml
+    /// are TestResults/*.xml. ".." is kept as it is: no place with it in is looked into (<see cref="PathProblem"/>).
+    /// </summary>
+    internal static string[] Parts(string path) => [.. path.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries).Where(p => p != ".")];
+
     /// <summary>Why <paramref name="path"/> can't be where a step's report is looked for; null when it can.</summary>
     public static string? PathProblem(string? path) =>
-        string.IsNullOrWhiteSpace(path) ? "Say where the step writes its report, from the top of the repository (for example TestResults/*.trx)."
-        : Path.IsPathRooted(path) || path.Replace('\\', '/').Split('/').Any(p => p == "..") ? "A report is looked for inside the copy the checks run in: give its place from the top of the repository, without \"..\"."
+        string.IsNullOrWhiteSpace(path) || Parts(path).Length == 0 ? "Say where the step writes its report, from the top of the repository (for example TestResults/*.trx)."
+        : Path.IsPathRooted(path) || Parts(path).Any(p => p == "..") ? "A report is looked for inside the copy the checks run in: give its place from the top of the repository, without \"..\"."
         : path.IndexOfAny(['\0', '\n', '\r', ':']) >= 0 ? "A report's place can't have a colon or a line break in it: give it from the top of the repository."
-        : path.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries) is var parts && parts[..^1].Any(p => p != "**" && (p.Contains('*') || p.Contains('?'))) ? "In a report's place, * stands for part of the file's name, not of a folder's. For any folders, write **/."
+        : Parts(path)[..^1].Any(p => p != "**" && (p.Contains('*') || p.Contains('?'))) ? "In a report's place, * stands for part of the file's name, not of a folder's. For any folders, write **/."
         : null;
 
     /// <summary>The files a pattern names, with when each was last written and how long it is.</summary>
     /// <param name="Problem">Why these may not be all of them (too many, or a folder that couldn't be looked into); null when they are all.</param>
-    internal sealed record Found(Dictionary<string, (DateTime Written, long Length)> Files, string? Problem);
+    /// <param name="Linked">Files the pattern names that are links to somewhere else, from the top of the folder: none of them is among <paramref name="Files"/>, and none is read.</param>
+    internal sealed record Found(Dictionary<string, (DateTime Written, long Length)> Files, string? Problem, IReadOnlyList<string>? Linked = null);
 
     /// <summary>The files in <paramref name="folder"/> that <paramref name="pattern"/> names, as far as they could be listed (see <see cref="Search"/>, which also says when that isn't all).</summary>
     public static Dictionary<string, (DateTime Written, long Length)> Find(string folder, string pattern) => Search(folder, pattern).Files;
@@ -209,18 +238,24 @@ internal static class TestReports
     /// The files in <paramref name="folder"/> that <paramref name="pattern"/> names, every part of it held to: a part
     /// is a folder's name, ** for any folders (or none), and last the file's name, where * stands for any part of a
     /// name and ? for one character. So **/TestResults/*.xml is the .xml files whose own folder is TestResults, and no
-    /// others. Names are matched letter for letter, capitals included, on every system. Folders that are links to
-    /// elsewhere aren't gone into: a report is looked for inside the copy.
+    /// others. A part that is "." is left out (<see cref="Parts"/>). Names are matched letter for letter, capitals
+    /// included, on every system. A report is looked for inside the copy, and what is a link may lead out of it,
+    /// wherever it is said to lead: a folder that is a link isn't gone into, and a file that is one isn't among the
+    /// files found. Such a file is named in <see cref="Found.Linked"/>, since a step may have written its report as
+    /// one: the step then shows nothing, and why is said (<see cref="Read"/>).
     /// </summary>
     /// <param name="maxFiles">More matches than this is a problem, not a list cut short.</param>
     /// <param name="list">What is in a folder, each with whether it is a folder; for a test to stand in for the disk.</param>
-    public static Found Search(string folder, string pattern, int maxFiles = MaxFiles, Func<string, IEnumerable<(string Name, bool Folder)>>? list = null)
+    /// <param name="linked">Whether a file is a link to somewhere else; for a test to stand in for the disk.</param>
+    public static Found Search(string folder, string pattern, int maxFiles = MaxFiles, Func<string, IEnumerable<(string Name, bool Folder)>>? list = null, Func<FileInfo, bool>? linked = null)
     {
         var found = new Dictionary<string, (DateTime, long)>(StringComparer.Ordinal);
-        var parts = pattern.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var parts = Parts(pattern);
+        if (parts.Any(p => p == "..")) return new Found(found, "its place leaves the copy the checks run in");
         if (parts.Length == 0 || (list == null && !Directory.Exists(folder))) return new Found(found, null);
         list ??= Entries;
-        var unread = new List<string>();
+        linked ??= Link;
+        var (unread, links) = (new List<string>(), new List<string>());
         var (folders, over) = (0, (string?)null);
 
         // at: the parts of the pattern that what is in this folder may be matched by.
@@ -261,7 +296,8 @@ internal static class TestReports
                     try
                     {
                         var info = new FileInfo(path);
-                        found[path] = (info.LastWriteTimeUtc, info.Length);
+                        if (linked(info)) links.Add(Relative(path, folder));
+                        else found[path] = (info.LastWriteTimeUtc, info.Length);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException) { unread.Add(Relative(path, folder)); }
                 }
@@ -271,8 +307,11 @@ internal static class TestReports
         }
 
         Walk(folder, [0]);
-        return new Found(found, over ?? (unread.Count == 0 ? null : $"{unread[0]} couldn't be looked into{(unread.Count > 1 ? $", nor could {unread.Count - 1} more" : "")}"));
+        return new Found(found, over ?? (unread.Count == 0 ? null : $"{unread[0]} couldn't be looked into{(unread.Count > 1 ? $", nor could {unread.Count - 1} more" : "")}"), links);
     }
+
+    /// <summary>Whether a file is a link to somewhere else (a symbolic link, or on Windows any other reparse point), whether or not what it leads to is there.</summary>
+    private static bool Link(FileInfo file) => file.LinkTarget != null || (file.Exists && (file.Attributes & FileAttributes.ReparsePoint) != 0);
 
     /// <summary>What is in a folder on disk: files and folders, without folders that are links to elsewhere.</summary>
     private static IEnumerable<(string Name, bool Folder)> Entries(string dir) =>
@@ -308,6 +347,9 @@ internal static class TestReports
             // Not the same as no report: which files there are, or which of them are new, isn't known.
             if (now.Problem != null) return Not($"The reports at {step.ReportPath} couldn't all be found: {now.Problem}. Which tests ran isn't known from the ones that were.");
             if (beforeProblem != null) return Not($"The reports at {step.ReportPath} couldn't all be listed before the step ran ({beforeProblem}), so which of them the step wrote isn't known.");
+            // A report that is a link may be a file outside the copy, which this go didn't write there: it isn't read, and the step isn't taken to have written none.
+            if (now.Linked is { Count: > 0 } links)
+                return Not($"The report {links[0]}{(links.Count > 1 ? $" (and {links.Count - 1} more)" : "")} is a link to somewhere else, and a report is read only from inside the copy the checks ran in. Have the step write the file itself.");
             var fresh = now.Files.Where(f => before == null || !before.TryGetValue(f.Key, out var was) || was != f.Value).Select(f => f.Key).OrderBy(f => f, StringComparer.Ordinal).ToList();
             if (fresh.Count == 0)
                 return Not(now.Files.Count > 0
@@ -387,10 +429,24 @@ internal static class TestReports
 
     private static int Number(XElement e, string attribute) => int.TryParse((string?)e.Attribute(attribute), out var n) ? n : 0;
 
+    /// <summary>What a TRX result's outcome says became of its test; null for one LlamaTree doesn't know.</summary>
+    private static TestResult? Came(string outcome) => outcome switch
+    {
+        "passed" or "warning" or "passedbutrunaborted" => TestResult.Passed,
+        "failed" or "error" or "timeout" or "aborted" => TestResult.Failed,
+        "notexecuted" or "inconclusive" or "notrunnable" or "pending" or "inprogress" or "disconnected" => TestResult.Skipped,   // not a test that ran to a result
+        _ => null,
+    };
+
+    private static readonly string[] PassedKinds = ["passed", "warning", "passedbutrunaborted"], FailedKinds = ["failed", "error", "timeout", "aborted"];
+
     /// <summary>
     /// A TRX file: each result by its test's name, with the test's class and its own assembly (from the top of the
-    /// copy) when the file gives them, so the same test in two projects or for two frameworks is two tests. The run's
-    /// summary, its totals and the results listed must agree, and the run must have finished: else the file shows no pass.
+    /// copy) when the file gives them, so the same test in two projects or for two frameworks is two tests. A test run
+    /// for several rows of data lists the rows inside its own result: each row is then a result, by its own name,
+    /// whichever way the file's totals count, so a row that failed, went or was put in place of another shows. A
+    /// failure said anywhere (a row, the result around it, a total) is one. The run's summary, every total it gives
+    /// and the results listed must agree, and the run must have finished: else the file shows no pass.
     /// </summary>
     internal static TestCount ReadTrx(string file, string folder) => Whole(TrxOf(file, folder));
 
@@ -409,49 +465,81 @@ internal static class TestReports
                 of[id] = (where, where.Split('/').SkipLast(1).LastOrDefault(p => Framework.IsMatch(p)) ?? "", cls);
             }
 
-        // The results themselves: those directly under Results. A test run for several rows of data lists the rows
-        // inside its own result, and the totals may count either, so both ways of counting are tried against them.
+        // The results: those directly under Results, and inside one of them the rows of a test run for several rows of
+        // data. What is kept and held against another go is always the rows (and the tests that have none), so that
+        // one row can't fail, go or be swapped unseen behind the result around it. The totals may count either.
         static bool Result(XElement e) => e.Name.LocalName.EndsWith("Result", StringComparison.Ordinal) && (e.Attribute("outcome") != null || e.Attribute("testName") != null);
+        static string Outcome(XElement e) => ((string?)e.Attribute("outcome") ?? "").ToLowerInvariant();
+        bool Around(XElement e) => e.Elements(ns + "InnerResults").Elements().Any(Result);
         var top = root.Elements(ns + "Results").Elements().Where(Result).ToList();
-        var rows = root.Elements(ns + "Results").Descendants().Where(e => Result(e) && !e.Elements(ns + "InnerResults").Elements().Any(Result)).ToList();
+        var every = root.Elements(ns + "Results").Descendants().Where(Result).ToList();
+        var rows = every.Where(e => !Around(e)).ToList();
         var summary = root.Elements(ns + "ResultSummary").FirstOrDefault();
         var counters = summary?.Elements(ns + "Counters").FirstOrDefault();
-        var listed = counters != null && int.TryParse((string?)counters.Attribute("total"), out var said) && said != top.Count && said == rows.Count ? rows : top;
 
         string? problem = null;
         var cases = new List<TestSeen>();
-        foreach (var r in listed)
+        var above = 0;   // results that say they failed with no row inside them that did
+        foreach (var r in every)
         {
             var name = (string?)r.Attribute("testName") ?? "";
             if (name.Length == 0) { problem ??= "a result in it has no test name."; continue; }
-            var (project, framework, cls) = (string?)r.Attribute("testId") is { } id && of.TryGetValue(id, out var its) ? its : ("", "", "");
-            var outcome = ((string?)r.Attribute("outcome") ?? "").ToLowerInvariant();
-            TestResult? result = outcome switch
-            {
-                "passed" or "warning" or "passedbutrunaborted" => TestResult.Passed,
-                "failed" or "error" or "timeout" or "aborted" => TestResult.Failed,
-                "notexecuted" or "inconclusive" or "notrunnable" or "pending" or "inprogress" or "disconnected" => TestResult.Skipped,   // not a test that ran to a result
-                _ => null,
-            };
+            var outcome = Outcome(r);
+            var result = Came(outcome);
             if (outcome is "pending" or "inprogress" or "disconnected" or "passedbutrunaborted") problem ??= $"the result of {name} is \"{(string?)r.Attribute("outcome")}\": the run didn't finish.";
             if (result == null) problem ??= $"the result of {name} is {(outcome.Length == 0 ? "not given" : $"\"{(string?)r.Attribute("outcome")}\", which LlamaTree doesn't know")}.";
+            if (Around(r))
+            {
+                // A failure said of the test as a whole stays one, though none of its rows says which.
+                if (result == TestResult.Failed && !r.Descendants().Any(d => Result(d) && !Around(d) && Came(Outcome(d)) == TestResult.Failed))
+                    (above, problem) = (above + 1, problem ?? $"the result of {name} is \"{(string?)r.Attribute("outcome")}\", and no row inside it is: which of them failed isn't known.");
+                continue;
+            }
+            var (project, framework, cls) = (string?)r.Attribute("testId") is { } id && of.TryGetValue(id, out var its) ? its : ("", "", "");
             // Most runners give the name with its class before it: the class is then not kept a second time.
             cases.Add(new TestSeen(new TestCase(name, name.StartsWith(cls + ".", StringComparison.Ordinal) ? "" : cls, "", project, framework), result ?? TestResult.Skipped));
         }
-        var (passed, failed) = (cases.Count(c => c.Result == TestResult.Passed), cases.Count(c => c.Result == TestResult.Failed));
-        var known = failed;
+        var known = cases.Count(c => c.Result == TestResult.Failed) + above;
 
         // Its own totals must be what it lists: a run cut short leaves a file that lists less.
         if (summary == null) problem ??= "it has no summary of the run, so the run may not have finished.";
         else if (counters == null) problem ??= "it has no totals to hold its results against.";
         else
         {
-            if (int.TryParse((string?)counters.Attribute("total"), out var total) && total != listed.Count)
-                problem ??= $"it says {total} tests and lists {listed.Count}, so the run was cut short.";
-            var (saidPassed, saidFailed) = (Number(counters, "passed") + Number(counters, "warning") + Number(counters, "passedButRunAborted"), Number(counters, "failed") + Number(counters, "error") + Number(counters, "timeout") + Number(counters, "aborted"));
-            if (counters.Attribute("passed") != null && (saidPassed != passed || saidFailed != failed))
-                problem ??= $"its totals say {saidPassed} passed and {saidFailed} failed, and it lists {passed} passed and {failed} failed.";
-            known = Math.Max(known, saidFailed);
+            // Each total it gives, by name; -1 for one that isn't a number.
+            var said = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var a in counters.Attributes().Where(a => !a.IsNamespaceDeclaration))
+            {
+                var number = int.TryParse(a.Value, out var n) && n >= 0;
+                said[a.Name.LocalName.ToLowerInvariant()] = number ? n : -1;
+                if (!number) problem ??= $"its total \"{a.Name.LocalName}\" isn't a number.";
+            }
+            int? Said(params string[] kinds) => kinds.Any(said.ContainsKey) ? kinds.Sum(k => Math.Max(0, said.GetValueOrDefault(k))) : null;
+
+            // Why the totals aren't those of these results; null when every one of them is. How many there are, how
+            // many passed, failed and ran must be exactly what is listed. A total of tests that didn't run may be
+            // less (dotnet test counts a skipped test in "total" and leaves "notExecuted" at 0) and never more.
+            string? Differs(List<XElement> counted)
+            {
+                var by = counted.GroupBy(Outcome).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+                var (passed, failed) = (PassedKinds.Sum(k => by.GetValueOrDefault(k)), FailedKinds.Sum(k => by.GetValueOrDefault(k)));
+                if (Said("total") is { } total && total != counted.Count) return $"it says {total} tests and lists {counted.Count}, so the run was cut short.";
+                var (saidPassed, saidFailed) = (Said(PassedKinds), Said(FailedKinds));
+                if ((saidPassed ?? passed) != passed || (saidFailed ?? failed) != failed)
+                    return saidPassed != null && saidFailed != null ? $"its totals say {saidPassed} passed and {saidFailed} failed, and it lists {passed} passed and {failed} failed."
+                        : saidFailed != null ? $"its totals say {saidFailed} failed, and it lists {failed} that did." : $"its totals say {saidPassed} passed, and it lists {passed} that did.";
+                if (Said("executed") is { } ran && ran != passed + failed && ran != counted.Count) return $"its totals say {ran} tests ran to a result, and it lists {passed + failed} that did.";
+                foreach (var a in counters.Attributes().Where(a => !a.IsNamespaceDeclaration))
+                    if (a.Name.LocalName.ToLowerInvariant() is var kind && kind is not ("total" or "executed") && !PassedKinds.Contains(kind) && !FailedKinds.Contains(kind) && said[kind] > by.GetValueOrDefault(kind))
+                        return $"its totals say {said[kind]} under \"{a.Name.LocalName}\", and it lists {by.GetValueOrDefault(kind)} with that result.";
+                return null;
+            }
+
+            // The totals count each row, or each test once whatever its rows: either will do, all of them the same way, and nothing else.
+            if (Differs(rows) is { } byRow && (top.Count == rows.Count && !top.Any(Around) ? byRow : Differs(top)) is { } byTest)
+                problem ??= Said("total") == top.Count && top.Count != rows.Count ? byTest : byRow;
+            // A failure the totals count is one, though no result shows it.
+            known = Math.Max(known, Said(FailedKinds) ?? 0);
         }
         switch (((string?)summary?.Attribute("outcome") ?? "").ToLowerInvariant())
         {
@@ -465,8 +553,12 @@ internal static class TestReports
         }
         if (root.Descendants(ns + "RunInfo").FirstOrDefault(i => ((string?)i.Attribute("outcome") ?? "").Equals("Error", StringComparison.OrdinalIgnoreCase)) is { } wrong)
             (known, problem) = (Math.Max(known, 1), problem ?? $"it reports an error in the run itself ({Short(wrong.Value)}).");
-        return new Listed(cases, known, problem);
+        return Kept(cases, known, problem);
     }
+
+    /// <summary>A file as read. A failure it is known to hold with no result that failed is never left to pass for none: the file then can't be relied on.</summary>
+    private static Listed Kept(List<TestSeen> cases, int known, string? problem) =>
+        new(cases, known, problem ?? (known > 0 && !cases.Any(c => c.Result == TestResult.Failed) ? "it counts a failure, and lists no test that failed." : null));
 
     private static readonly Regex Framework = new(@"^(?:net\d+(?:\.\d+)*(?:-[a-z0-9.]+)?|netcoreapp\d+\.\d+|netstandard\d+\.\d+)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
@@ -475,8 +567,9 @@ internal static class TestReports
     /// <summary>
     /// A JUnit XML file: each test case once, wherever it stands (in a suite, in a suite inside a suite, or directly
     /// under the top), by its suites, class and name. Each total a suite or the top gives is held against what is
-    /// listed under it; a suite that says it has tests and lists none, or says more failed than it lists, can't be
-    /// relied on.
+    /// listed under it; a suite that says it has tests and lists none, says more failed than it lists, or says more
+    /// were skipped than it marks as skipped, can't be relied on. A case fails by a failure or an error inside it, or
+    /// by saying so of itself (status or result).
     /// </summary>
     /// <param name="folder">The folder of the go, left out of suites' and classes' names where a runner puts it there; null: none to leave out.</param>
     internal static TestCount ReadJUnit(string file, string? folder = null) => Whole(JUnitOf(file, folder));
@@ -490,11 +583,11 @@ internal static class TestReports
         var (known, nameless) = (0, 0);
         string Clean(string? text) => folder == null ? text ?? "" : Placeless(text ?? "", folder);
 
-        // Gives what is under one suite (or the top): its test cases, those of them that failed, and how many
-        // <failure> and <error> they hold, each for the suite alone and for everything below it.
-        (int Cases, int Failed, int Marks) Walk(XElement at, string suites)
+        // Gives what is under one suite (or the top): its test cases, those of them that failed, how many <failure>
+        // and <error> they hold, and those of them that didn't run, each for the suite alone and for everything below it.
+        (int Cases, int Failed, int Marks, int Skipped) Walk(XElement at, string suites)
         {
-            var (own, all) = ((Cases: 0, Failed: 0, Marks: 0), (Cases: 0, Failed: 0, Marks: 0));
+            var (own, all) = ((Cases: 0, Failed: 0, Marks: 0, Skipped: 0), (Cases: 0, Failed: 0, Marks: 0, Skipped: 0));
             var itself = 0;   // failures the suite reports of itself, outside any test case
             foreach (var e in at.Elements())
                 switch (e.Name.LocalName)
@@ -504,21 +597,21 @@ internal static class TestReports
                         var kinds = e.Elements().Select(k => k.Name.LocalName).ToList();
                         var marks = kinds.Count(k => k is "failure" or "error");
                         var (status, said) = (((string?)e.Attribute("status") ?? "").ToLowerInvariant(), ((string?)e.Attribute("result") ?? "").ToLowerInvariant());
-                        var result = marks > 0 ? TestResult.Failed
+                        var result = marks > 0 || status is "fail" or "failed" or "failure" or "error" || said is "fail" or "failed" or "failure" or "error" ? TestResult.Failed
                             : kinds.Contains("skipped") || status is "notrun" or "skipped" or "disabled" or "ignored" || said is "skipped" or "suppressed" ? TestResult.Skipped : TestResult.Passed;
                         if (name.Length == 0) nameless++;
                         else cases.Add(new TestSeen(new TestCase(name, Clean((string?)e.Attribute("classname")), suites), result));
-                        own = (own.Cases + 1, own.Failed + (result == TestResult.Failed ? 1 : 0), own.Marks + marks);
+                        own = (own.Cases + 1, own.Failed + (result == TestResult.Failed ? 1 : 0), own.Marks + marks, own.Skipped + (result == TestResult.Skipped ? 1 : 0));
                         break;
                     case "testsuite":
                         var below = Walk(e, (suites.Length > 0 ? suites + TestCase.Within : "") + Clean((string?)e.Attribute("name")));
-                        all = (all.Cases + below.Cases, all.Failed + below.Failed, all.Marks + below.Marks);
+                        all = (all.Cases + below.Cases, all.Failed + below.Failed, all.Marks + below.Marks, all.Skipped + below.Skipped);
                         break;
                     case "failure" or "error":
                         itself++;
                         break;
                 }
-            all = (all.Cases + own.Cases, all.Failed + own.Failed + itself, all.Marks + own.Marks + itself);
+            all = (all.Cases + own.Cases, all.Failed + own.Failed + itself, all.Marks + own.Marks + itself, all.Skipped + own.Skipped);
             var who = at == root && at.Name.LocalName == "testsuites" ? "it" : $"the suite \"{(string?)at.Attribute("name")}\"";
             if (itself > 0) problem ??= $"{who} reports a failure of its own, outside any test case.";
             // A total is of the suite's own cases or of everything below it, as the runner has it: either will do, and nothing else.
@@ -531,13 +624,17 @@ internal static class TestReports
                 if (bad != own.Failed && bad != all.Failed && bad != own.Marks && bad != all.Marks)
                     problem ??= $"{who} says {bad} failed and lists {all.Failed} that did.";
             }
+            // More skipped than are marked as skipped: a case that didn't run stands among those taken to have run, and
+            // nothing says which. Fewer is let be: a case marked as skipped isn't counted as run, whatever the total says.
+            if ((at.Attribute("skipped") != null || at.Attribute("disabled") != null) && Number(at, "skipped") + Number(at, "disabled") is var idle && idle > all.Skipped)
+                problem ??= $"{who} says {idle} skipped and lists {(all.Skipped == 0 ? "none that were" : all.Skipped == 1 ? "1 that was" : all.Skipped + " that were")}.";
             return all;
         }
 
         var whole = Walk(root, root.Name.LocalName == "testsuite" ? Clean((string?)root.Attribute("name")) : "");
         if (nameless > 0) problem ??= "a test case in it has no name.";
         if (root.Descendants().Count(e => e.Name.LocalName == "testcase") != whole.Cases) problem ??= "it has test cases where a JUnit report doesn't hold them, so they can't be told apart from the rest.";
-        return new Listed(cases, Math.Max(known, whole.Failed), problem);
+        return Kept(cases, Math.Max(known, whole.Failed), problem);
     }
 
     /// <summary><paramref name="path"/> from the top of the copy, with / between its parts, when it is inside it; else as it is.</summary>

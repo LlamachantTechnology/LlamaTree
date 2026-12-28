@@ -105,8 +105,8 @@ internal sealed partial class EngineeringStore(string dataFolder)
 
     /// <summary>
     /// Marks a run kept in an earlier format as one, in memory only (it is written in this format the next time it
-    /// changes): what it never noted stays unknown. Its passes say they were given by the rules of before, since
-    /// nothing in it says which; nothing that was settled is settled again, and nothing is promoted. Doing it twice
+    /// changes): what it never noted stays unknown. Its passes, and the checks as it tried them on the starting
+    /// commit, say they were given by the rules of before, since nothing in it says which; nothing that was settled is settled again, and nothing is promoted. Doing it twice
     /// changes nothing more.
     /// </summary>
     internal static void Upgrade(EngineeringRun run)
@@ -116,6 +116,9 @@ internal sealed partial class EngineeringStore(string dataFolder)
         // Format 3 is the first to say which rules judged a result: read from an older file, the number is this
         // LlamaTree's own default, which would be a claim nobody made.
         if (run.SchemaVersion < 3) foreach (var e in run.Evidence) e.PolicyVersion = 1;
+        // The same for the checks as tried on the starting commit: what they read of the tests there was read by the
+        // rules of before. It is kept as it is, and marked; a run that isn't over tries them again (EngineeringDispatch).
+        if (run.SchemaVersion < 3) foreach (var p in run.Preflight?.Checks ?? []) p.PolicyVersion = 1;
     }
 
     /// <summary>The format of the run kept at <paramref name="path"/>, when it's newer than this LlamaTree writes; else null (also when there's no file, or it can't be parsed).</summary>

@@ -402,12 +402,14 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
         [.. run.Tasks.Where(t => t.Kind == TaskKind.Implementation).SelectMany(t => t.WriteScopes).Distinct(StringComparer.Ordinal).OrderBy(s => s, StringComparer.Ordinal)];
 
     /// <summary>
-    /// Whether the run holds a trying of its checks on its starting commit that stands for the checks, the plan and
-    /// this machine as they are now. One from another version of the checks, other write scopes or another machine's
-    /// tools doesn't; nor does one that couldn't be made.
+    /// Whether the run holds a trying of its checks on its starting commit that stands for the checks, the plan,
+    /// this machine and the rules as they are now. One from another version of the checks, other write scopes or
+    /// another machine's tools doesn't; nor does one that couldn't be made, nor one read by earlier rules (a run kept
+    /// by an earlier LlamaTree): what that one read of the tests there may not be all of them.
     /// </summary>
     internal bool Usable(EngineeringRun run) => run.Preflight is { } p && p.Scopes == string.Join("\n", Scopes(run))
-        && run.Checks.All(c => p.Checks.Any(x => x.ProfileId == c.Id && x.ProfileVersion == c.Version && x.Unavailable == null && x.Steps != null && x.EnvironmentId == EnvironmentOf(c)));
+        && run.Checks.All(c => p.Checks.Any(x => x.ProfileId == c.Id && x.ProfileVersion == c.Version && x.Unavailable == null && x.Steps != null && x.EnvironmentId == EnvironmentOf(c)
+            && x.PolicyVersion >= CheckPolicy.Version));
 
     /// <summary>
     /// Once a run has its plan, its checks are tried on the commit it started from, beside the writers and not in their
@@ -453,7 +455,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             var result = new EngineeringPreflight { Id = Guid.NewGuid().ToString("N")[..12], Scopes = string.Join("\n", scopes), PlanRevision = run.PlanRevision, At = DateTime.UtcNow };
             foreach (var profile in run.Checks)
             {
-                var earlier = run.Preflight?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id);
+                var earlier = run.Preflight?.Checks.FirstOrDefault(p => p.ProfileId == profile.Id && p.PolicyVersion >= CheckPolicy.Version);   // never one read by earlier rules
                 try
                 {
                     result.Checks.Add(await verifier.BaselineAsync(run, profile, scopes, earlier, stop));

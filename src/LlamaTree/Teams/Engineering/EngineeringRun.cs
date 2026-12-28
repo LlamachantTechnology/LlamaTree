@@ -293,6 +293,12 @@ internal sealed class PreflightCheck
     /// <summary>The tree and the machine it was run on: it stands for no other.</summary>
     public string? Tree { get; set; }
     public string? EnvironmentId { get; set; }
+    /// <summary>
+    /// Which rules read what the checks showed here (<see cref="CheckPolicy.Version"/> then), as
+    /// <see cref="EngineeringEvidence.PolicyVersion"/> says of a result: a run that isn't over holds nothing against
+    /// one read by earlier rules, and tries the checks there again. 1 in a run kept before this was noted.
+    /// </summary>
+    public int PolicyVersion { get; set; } = CheckPolicy.Version;
     /// <summary>Why there is nothing here to compare with, when the checks couldn't be tried at all (LlamaTree's own trouble, not the checks').</summary>
     public string? Unavailable { get; set; }
 }
