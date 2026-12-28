@@ -331,7 +331,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             if (run.Phase == RunPhase.Cancelled) { preflight?.Cancel(); return baseline; }
             if (!baseline.IsCompleted) return baseline;
             // What couldn't be run to its end there (out of time, a tool missing) is tried again each time a candidate is to be held against it, and not in between.
-            var unfinished = asker != null && run.Preflight?.Checks.Any(c => c.Outcome == CheckOutcome.Incomplete && c.Steps?.Any(s => !s.Ran) == true) == true;
+            var unfinished = asker != null && run.Preflight?.Checks.Any(c => c.Outcome == CheckOutcome.Incomplete
+                && (c.Steps == null || c.Steps.Any(s => !s.Ran) || c.Steps.Count < (run.Checks.FirstOrDefault(p => p.Id == c.ProfileId)?.Steps.Count ?? 0))) == true;
             if (run.Checks.Count == 0 || (Usable(run) && !unfinished)) return Task.CompletedTask;
             if (asker == null && (RunStatus.Over(EngineeringScheduler.Status(run)) || !run.Tasks.Any(t => t.Kind == TaskKind.Implementation))) return Task.CompletedTask;
             var wanted = string.Join("|", [.. run.Checks.Select(c => c.Id + "/" + c.Version + "/" + EnvironmentOf(c)), string.Join("\n", Scopes(run)), asker ?? ""]);

@@ -603,6 +603,12 @@ public class EngineeringVerificationTests
         Assert.Equal(CheckOutcome.Incomplete, none.Outcome);
         Assert.Contains("nothing to compare with on the commit the run started from: LlamaTree couldn't try the checks there: the disk is full", none.Note);
         // The starting commit never got as far as its tests (its build failed): which tests there were isn't known.
+        // The same step ended badly there and showed no test: it may have stopped before them, so nothing is known.
+        Assert.Equal(CheckOutcome.Incomplete, Judge(Ended(), [Before(ran: null)]).Outcome);
+        // It ended well there and showed none: a project with no tests yet has none to go missing.
+        var noTests = Judge(Ended(), [new Expected(Verifier.Start, null, [new StepEvidence { Ran = true, ExitCode = 0 }, new StepEvidence { Tests = true, Ran = true, ExitCode = 0 }])]);
+        Assert.Equal(CheckOutcome.Passed, noTests.Outcome);
+        Assert.Contains(noTests.Reasons!, r => r.Contains("ended well and showed no test"));
         var blind = Judge(Ended(), [Before(ran: null, didRun: false)]);
         Assert.Equal(CheckOutcome.Incomplete, blind.Outcome);
         Assert.Contains("didn't get as far as showing which tests it runs", blind.Note);
@@ -618,11 +624,15 @@ public class EngineeringVerificationTests
         Assert.Equal(CheckOutcome.Passed, named.Outcome);
         Assert.Contains(named.Reasons!, r => r.Contains("went on passing with") && r.Contains("what it says it tested is inside the copy"));
         Assert.Equal(CheckOutcome.Passed, Judge(Ended(inCopy: true), [Before()], noticed: null).Outcome);
-        // Unless what it printed names the folder the run was started in: then only noticing the broken file will do.
-        var back = Ended(inCopy: true);
+        // A step with no such word from its runner, whose output names the folder the run was started in: only noticing the broken file will do.
+        var back = Ended();
         back.E.Steps![1].Mentioned = "/home/me/project";
         Assert.Contains("the folder the run was started in", Judge(back, [Before()], noticed: false).Note);
-        var again = Ended(inCopy: true);
+        // That is a sign and no more: what the runner itself says it tested, inside the copy, outweighs it.
+        var both = Ended(inCopy: true);
+        both.E.Steps![1].Mentioned = "/home/me/project";
+        Assert.Equal(CheckOutcome.Passed, Judge(both, [Before()], noticed: false).Outcome);
+        var again = Ended();
         again.E.Steps![1].Mentioned = "/home/me/project";
         Assert.Equal(CheckOutcome.Passed, Judge(again, [Before()], noticed: true).Outcome);
 
@@ -1037,7 +1047,7 @@ public class EngineeringVerificationTests
     }
 
     [Fact]
-    public async Task A_check_that_doesnt_notice_what_the_work_changed_isnt_excused_by_noticing_another_file()
+    public async Task A_check_that_doesnt_notice_what_the_work_changed_isnt_excused_by_noticing_a_file_it_left_alone()
     {
         using var f = new Fixture();
         f.Start([("tests/A.t", "ok\n"), ("lib.py", "x = 1\n# the code the suite reads, and the larger file\n"), .. Fixture.Suite,
@@ -1052,6 +1062,10 @@ public class EngineeringVerificationTests
         var e = await verifier.CandidateAsync(f.Run, Fixture.Profile(Named("reads")), work, before, null, [], default);
         Assert.Equal((CheckOutcome.Incomplete, "aaa.py", false), (e.Outcome, e.Broke, e.NoticedSteps!.Single()));
         Assert.Contains("went on passing with aaa.py broken", e.Note);
+        // Where the work changed the code the suite does read as well, that file is tried next, and settles it.
+        var both = await verifier.CandidateAsync(f.Run, Fixture.Profile(Named("reads")), f.Branch("both", ("aaa.py", "y = 2\n"), ("lib.py", "x = 3\n")), before, null, [], default);
+        Assert.True(both.Outcome == CheckOutcome.Passed, both.Note);
+        Assert.Equal(("aaa.py, then lib.py", true), (both.Broke, both.NoticedSteps!.Single()));
 
         before = await verifier.BaselineAsync(f.Run, Fixture.Profile(Named("deaf")), [], null, default);
         var none = await verifier.CandidateAsync(f.Run, Fixture.Profile(Named("deaf")), work, before, null, [], default);

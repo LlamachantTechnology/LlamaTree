@@ -90,10 +90,21 @@ internal sealed class Verifier(CheckRunner checks)
                 await CandidateBuilder.ChangedSourceAsync(repo, from, e.CandidateCommit, anyKind: true), await CandidateBuilder.SourceToBreakAsync(repo, e.CandidateCommit, []),
             })
                 if (found != null && !files.Contains(found)) files.Add(found);
-            // One file, the likeliest: a step that doesn't notice what the work itself changed isn't shown to test the
-            // work by noticing some other file, so no second one is tried to make up for it.
+            // The likeliest file. A step that doesn't notice what the work itself changed isn't shown to test the work
+            // by noticing some file the work left alone, so none such is tried to make up for it. A second source file
+            // the work changed is: the first may be one the tests don't cover, and either is the work's own code.
             if (files.FirstOrDefault() is { } file && await ProbeAsync(run, profile, e.CandidateCommit, file, steps, ct) is { } probe)
+            {
                 (noticed, e.Broke, e.BrokenLogRef, e.NoticedBeforeTests) = (probe.Noticed, file, probe.LogRef, probe.BeforeTests);
+                if (Enumerable.Range(0, profile.Steps.Count).Where(Asked).Any(i => noticed[i] != true)
+                    && file == await CandidateBuilder.ChangedSourceAsync(repo, from, e.CandidateCommit)
+                    && await CandidateBuilder.ChangedSourceAsync(repo, from, e.CandidateCommit, not: file) is { } other
+                    && await ProbeAsync(run, profile, e.CandidateCommit, other, steps, ct) is { } second)
+                {
+                    for (var i = 0; i < noticed.Count; i++) noticed[i] = noticed[i] == true || second.Noticed[i] == true ? true : noticed[i] ?? second.Noticed[i];
+                    (e.Broke, e.BrokenLogRef, e.NoticedBeforeTests) = (file + ", then " + other, second.LogRef, probe.BeforeTests || second.BeforeTests);
+                }
+            }
         }
         e.NoticedSteps = noticed;
         return noticed;

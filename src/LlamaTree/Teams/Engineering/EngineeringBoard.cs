@@ -153,7 +153,7 @@ internal static class EngineeringBoard
             ["take"] = Result(run) is { } result ? new JsonObject
             {
                 ["command"] = Take(result.Commit), ["confirm"] = Taken(result.Commit), ["tree"] = result.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
-                ["landing"] = run.Landings.LastOrDefault(l => l.Result == result.Commit) is { } landing ? new JsonObject
+                ["landing"] = run.Landings.LastOrDefault(l => l.Result == result.Commit || (l.Result == null && !l.Takeable)) is { } landing ? new JsonObject
                 {
                     ["outcome"] = landing.Outcome, ["note"] = landing.Note, ["tip"] = landing.Tip, ["branch"] = landing.Branch, ["tree"] = landing.Tree,
                     ["command"] = landing.Takeable ? Take(landing.Commit!) : null, ["confirm"] = landing.Takeable ? Taken(landing.Commit!) : null, ["at"] = landing.At.ToString("o"),
@@ -251,7 +251,7 @@ internal static class EngineeringBoard
                 + $" Commit `{result.Commit}`, kept in this repository and on no branch of yours. To take it, on the branch the run started from: `{Take(result.Commit)}`."
                 + " " + Taken(result.Commit) + " If Git refuses, the branch has moved since the run began, and what a merge would make was never checked."
                 + (result.Tree != null ? $" Afterwards `git rev-parse HEAD^{{tree}}` prints `{result.Tree}`, the files the checks ran on." : "")
-                + (run.Landings.LastOrDefault(l => l.Result == result.Commit) is { } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
+                + (run.Landings.LastOrDefault(l => l.Result == result.Commit || (l.Result == null && !l.Takeable)) is { } landing ? $"\n\n**Against your branch as it was at {landing.Tip[..Math.Min(10, landing.Tip.Length)]}**\n\n{Clip(landing.Note, 1500)}"
                     + (landing.Compared.Count > 0 ? "\n\n" + string.Join("\n", landing.Compared.Select(c => "- " + Clip(c, 400))) : "")
                     + (landing is { Takeable: true, Outcome: LandingOutcome.Passed } ? $"\n\nTo take that: `{Take(landing.Commit!)}`. {Taken(landing.Commit!)}" : "") : ""));
 

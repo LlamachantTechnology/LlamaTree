@@ -70,9 +70,10 @@ internal static class CheckPolicy
                 if (x.Unavailable != null)
                     return Not(CheckOutcome.Incomplete, $"There is nothing to compare with on {x.Where}: {x.Unavailable.TrimEnd('.')}. So tests that have gone missing couldn't be told. Run the checks again, or accept it as it is with the reason.");
                 var was = x.Steps != null && i < x.Steps.Count ? x.Steps[i] : null;
-                if (was is { Ran: true, Executed: null, Problem: null, Truncated: false })
+                // Ended well there with no test shown: none to go missing. One that ended badly may have stopped before its tests, and shows nothing.
+                if (was is { Ran: true, ExitCode: 0, Executed: null, Problem: null, Truncated: false })
                 {
-                    kept.Add($"on {x.Where} it ran to its end and showed no test, so there was none there to go missing");
+                    kept.Add($"on {x.Where} it ended well and showed no test, so there was none there to go missing");
                     continue;
                 }
                 if (was is not { Ran: true } || was.Executed == null || was.Problem != null)
@@ -99,7 +100,7 @@ internal static class CheckPolicy
                     if (ran < was.Executed)
                         return Not(CheckOutcome.FewerTests, $"The checks ended well, having run {Tests(ran)} where {was.Executed} ran on {x.Where}. If tests were meant to go, accept it as it is with the reason; else have it mended.");
                     kept.Add($"{Tests(ran)} ran, no fewer than on {x.Where} ({was.Executed})"
-                        + (was.ExitCode != 0 ? "; the step failed there, and that number may leave out the tests that failed, so one of those gone now wouldn't show" : ""));
+                        + (was.ExitCode != 0 ? "; the step failed there, and that number may leave out tests that failed or were never reached, so one of those gone now wouldn't show" : ""));
                 }
             }
             // Two commits, numbers only: as many as either isn't yet as many as both. What each added to what they share must all be here.
@@ -115,7 +116,7 @@ internal static class CheckPolicy
             if (did.Elsewhere != null)
                 return Not(CheckOutcome.Incomplete, $"\"{line}\" tested {did.Elsewhere}, which isn't in the copy LlamaTree gave it: what passed isn't this candidate. Change the command so that it tests the folder it runs in.");
             var saw = noticed != null && i < noticed.Count ? noticed[i] : null;
-            if (saw != true && did.Mentioned != null)
+            if (saw != true && did.Mentioned != null && !did.InCopy)
                 return Not(CheckOutcome.Incomplete, $"\"{line}\" {(saw == false ? $"went on passing with {(e.Broke ?? "a file")} broken on purpose in a copy" : "couldn't be seen to notice a file broken in a copy")}, and what it printed names {did.Mentioned}, the folder the run was started in. "
                     + "It looks to be testing that folder and not the copy it's given. Change the command so that it tests the folder it runs in, or accept it as it is with the reason.");
             if (saw == true) reasons.Add($"\"{line}\" stopped passing when {(e.Broke ?? "a file")} was broken in a copy: it reads what it's given."
