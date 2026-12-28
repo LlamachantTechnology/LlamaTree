@@ -78,7 +78,7 @@ internal static class EngineeringRecord
                     // The command in its parts, as it was started: what a replay runs, with nothing read back out of a line.
                     ["executable"] = s.Executable, ["arguments"] = new JsonArray([.. s.Arguments.Select(a => (JsonNode)a)]), ["seconds"] = s.TimeoutSeconds, ["originModule"] = s.OriginModule,
                     ["mustRunTests"] = s.Tests, ["atLeast"] = s.Tests ? Math.Max(1, s.MinTests) : null, ["judged"] = EngineeringBoard.Judged(s),
-                    ["report"] = s.Report, ["reportAt"] = s.ReportPath, ["countPattern"] = s.CountPattern, ["namePattern"] = s.NamePattern, ["minutes"] = Math.Round(s.TimeoutSeconds / 60.0, 1),
+                    ["report"] = s.Report, ["reportAt"] = s.ReportPath, ["reportFiles"] = s.ReportFiles, ["countPattern"] = s.CountPattern, ["namePattern"] = s.NamePattern, ["minutes"] = Math.Round(s.TimeoutSeconds / 60.0, 1),
                 })]),
                 ["cannotShare"] = new JsonArray([.. c.Resources.Select(r => (JsonNode)r)]),
             })]),

@@ -482,7 +482,7 @@ internal static class EngineeringDemo
         Same("The reviews", ("the page", page["decision"]?["review"]?.ToJsonString()), ("the lead's tool", lead["decision"]?["review"]?.ToJsonString()), ("the record", record["decision"]?["review"]?.ToJsonString()));
         Same("What was accepted", ("the page", page["decision"]?["exceptions"]?.ToJsonString()), ("the lead's tool", lead["decision"]?["exceptions"]?.ToJsonString()), ("the record", record["decision"]?["exceptions"]?.ToJsonString()));
         Same("What stands in the way", ("the page", page["blocks"]?.ToJsonString()), ("the lead's tool", lead["blocks"]?.ToJsonString()), ("the record", record["blocks"]?.ToJsonString()));
-        Same("The command to take it", ("the page", S(page["take"]?["command"])), ("the record", S(record["result"]?["take"])), ("the replay", S(replay["take"]?["command"])));
+        Same("The command to take it", ("the page", S(page["take"]?["command"])), ("the record", S(record["result"]?["take"])), ("the replay, as what the record said", S(replay["take"]?["recordSaid"])));
         if (S(replay["state"]) != EngineeringReplay.Matched) wrong.Add($"The replay of the record came to \"{S(replay["state"])}\", not to everything matching: {string.Join(" ", (replay["results"] as JsonArray ?? []).SelectMany(r => r!["differed"]!.AsArray()).Select(d => S(d)))}");
         return wrong;
     }

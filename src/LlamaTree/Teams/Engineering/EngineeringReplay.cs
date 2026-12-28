@@ -31,6 +31,9 @@ internal static class EngineeringReplay
     /// <summary>What is always said: a replay is no part of taking the result, and no evidence for any run.</summary>
     public const string Separate = "A replay is a look and nothing more: it lands nothing, changes no branch and no run, and no result becomes verified by it. What it ran is deleted when it is done, and is never a run's evidence.";
 
+    /// <summary>Said with what the record said of taking the result: it is what was written then, and no command of the replay's.</summary>
+    public const string TakeIsHistory = "That is what the record said then, not a command to run now: a replay reads no branch and doesn't know where yours is today. To take the result, open the run in LlamaTree and check it against your branch, which gives the command for the branch as it is.";
+
     private static string? S(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
     private static int? I(JsonNode? n) => n is JsonValue v && v.TryGetValue<int>(out var i) ? i : null;
     private static bool? B(JsonNode? n) => n is JsonValue v && v.TryGetValue<bool>(out var b) ? b : null;
@@ -62,8 +65,9 @@ internal static class EngineeringReplay
                     try { step = EngineeringBoard.Step(S(s["command"]) ?? "", seconds); step.CountPattern = null; step.Tests = false; }
                     catch (ArgumentException ex) { why = "its command can't be read back from the line the record gives: " + ex.Message; }
                 step ??= new CheckStep { Executable = "", TimeoutSeconds = seconds };
-                (step.Id, step.Tests, step.MinTests, step.Report, step.ReportPath, step.CountPattern, step.NamePattern, step.OriginModule) =
-                    (S(s["id"]), B(s["mustRunTests"]) ?? false, I(s["atLeast"]) ?? 1, S(s["report"]), S(s["reportAt"]), S(s["countPattern"]), S(s["namePattern"]), S(s["originModule"]));
+                // How many report files the step is to write each go is part of what it is held to: a replay holds it to the same.
+                (step.Id, step.Tests, step.MinTests, step.Report, step.ReportPath, step.ReportFiles, step.CountPattern, step.NamePattern, step.OriginModule) =
+                    (S(s["id"]), B(s["mustRunTests"]) ?? false, I(s["atLeast"]) ?? 1, S(s["report"]), S(s["reportAt"]), I(s["reportFiles"]), S(s["countPattern"]), S(s["namePattern"]), S(s["originModule"]));
                 // A copy made to share has what looked like a secret, and this computer's details, taken out of its commands: what is left isn't what ran.
                 string[] marks = [RecordRedaction.Mark, "<temp>", "<user>", "<host>"];
                 if (why == null && new[] { step.Executable }.Concat(step.Arguments).Any(p => marks.Any(p.Contains)))
@@ -109,9 +113,12 @@ internal static class EngineeringReplay
             targets.Add(("the result", commit, S(result["tree"])));
             if (S(result["takes"]) is { Length: > 0 } takes && takes != commit)
                 targets.Add(("what would land on the branch as it had become", takes, (record["landings"] as JsonArray ?? []).Select(l => l!).LastOrDefault(l => S(l["commit"]) == takes) is { } landing ? S(landing["tree"]) : null));
-            // Taking it is the record's own instruction, kept apart from everything a replay does.
+            // What the record said of taking the result when it was written: history, kept apart from everything a
+            // replay does, and never a command of the replay's own. It reads no branch, so it can't say what there
+            // is to take now; and it is text out of a file, which a replay that differed or couldn't be made has no
+            // reason to pass on (it is taken out again below then).
             if (S(result["take"]) is { } take && S(result["takes"]) is { } taken)
-                report["take"] = new JsonObject { ["command"] = take, ["commit"] = taken, ["then"] = EngineeringBoard.Taken(taken, targets[^1].Tree) };
+                report["take"] = new JsonObject { ["recordSaid"] = take, ["commit"] = taken, ["then"] = EngineeringBoard.Taken(taken, targets[^1].Tree), ["history"] = TakeIsHistory };
             else if (S(result["takeWithheld"]) is { } withheld) report["take"] = new JsonObject { ["withheld"] = withheld };
         }
         if (!Need("result", targets.Count > 0, targets.Count > 0 ? $"The record names {string.Join(" and ", targets.Select(t => $"{t.What}, commit {t.Commit}"))}." : "The record names no result: the run made no commit that its checks ran on, so there is nothing to replay.")) return report;
@@ -154,6 +161,7 @@ internal static class EngineeringReplay
         notReplayed.Add("The copies with a file broken on purpose, and the comparison with the commit the run started from, aren't made again: whether the tests notice a break, and which tests ran before, is as the record says.");
         if ((record["accepted"] as JsonArray)?.Count > 0) notReplayed.Add("What you accepted with a reason stays accepted for the reason you gave: a replay neither confirms nor withdraws it.");
 
+        if (S(report["state"]) == Blocked) Untake(report, "the replay couldn't be made");
         if (!run || S(report["state"]) == Blocked) return report;
 
         // ---- The go itself: in a store of its own that is deleted afterwards, for a run that is no run.
@@ -172,7 +180,7 @@ internal static class EngineeringReplay
                     var now = await runner.RunAsync(repo, stand, profile, t.Commit, baseline: null, ct, everyStep: false, origin: false);
                     // The go the record holds for these checks on this commit: the latest one that kept what each command did.
                     var then = (record["goes"] as JsonArray ?? []).Select(g => g!).LastOrDefault(g => S(g["checks"]) == profile.Id && S(g["commit"]) == t.Commit && g["steps"] is JsonArray);
-                    var (matched, differed, could) = (new JsonArray(), new JsonArray(), new JsonArray());
+                    var (matched, differed, could, notes) = (new JsonArray(), new JsonArray(), new JsonArray(), new JsonArray());
                     if (then == null) could.Add($"The record holds no go at these checks on commit {t.Commit} with what each command did: there is nothing to compare with.");
                     else
                     {
@@ -201,14 +209,17 @@ internal static class EngineeringReplay
                                 else if (namesThen != null || namesNow != null) could.Add($"{name}, which tests by name: {(namesThen == null ? "the record holds no list of names for it" : "this go gave no list of names")}, so that isn't compared.");
                             }
                         }
+                        // Another computer is not something that couldn't be compared: everything above was, and this says what a difference there may come from.
                         if (S(then["machine"]) is { } machine && machine != RecordRedaction.Mark)
-                            (machine == CheckRunner.EnvironmentOf(profile) ? matched : could).Add(machine == CheckRunner.EnvironmentOf(profile) ? "The operating system and where each program is found: the same as then, as far as LlamaTree notes it"
-                                : "The operating system or where a program is found differs from the record's computer: a difference above may come from that, and not from the code.");
+                        {
+                            if (machine == CheckRunner.EnvironmentOf(profile)) matched.Add("The operating system and where each program is found: the same as then, as far as LlamaTree notes it");
+                            else notes.Add("The operating system or where a program is found differs from the record's computer: a difference above may come from that, and not from the code.");
+                        }
                     }
                     results.Add(new JsonObject
                     {
                         ["what"] = t.What, ["commit"] = t.Commit, ["checks"] = profile.Id, ["name"] = profile.Name, ["outcomeNow"] = now.Outcome, ["noteNow"] = now.Note, ["outcomeThen"] = S(then?["outcome"]),
-                        ["matched"] = matched, ["differed"] = differed, ["couldNot"] = could,
+                        ["matched"] = matched, ["differed"] = differed, ["couldNot"] = could, ["notes"] = notes,
                     });
                 }
         }
@@ -219,12 +230,23 @@ internal static class EngineeringReplay
         }
         report["ran"] = true;
         var (differs, nots, matches) = (results.Sum(r => r!["differed"]!.AsArray().Count), results.Sum(r => r!["couldNot"]!.AsArray().Count), results.Sum(r => r!["matched"]!.AsArray().Count));
-        report["state"] = differs > 0 ? Differed : matches == 0 || results.Any(r => r!["outcomeThen"] == null) ? Partly : Matched;
+        // A full match is everything compared and nothing left out: one thing that couldn't be compared (a go the
+        // record doesn't hold, a list of tests known only as it was written) makes it partly compared, whatever matched.
+        report["state"] = differs > 0 ? Differed : matches == 0 || nots > 0 || results.Any(r => r!["outcomeThen"] == null) ? Partly : Matched;
         (report["matched"], report["differed"], report["couldNot"]) = (matches, differs, nots);
+        if (differs > 0) Untake(report, "the replay differed from the record");
         // The person's folder is as it was: looked at, not taken on trust.
         var (headAfter, statusAfter) = (await GitAsync(repo, ct, "rev-parse", "HEAD"), await GitAsync(repo, ct, "status", "--porcelain"));
         report["untouched"] = headBefore == headAfter && statusBefore == statusAfter;
         return report;
+    }
+
+    /// <summary>Takes what the record said of taking the result out of the report again, and says why: nothing of it is passed on by a replay that didn't bear the record out.</summary>
+    private static void Untake(JsonObject report, string why)
+    {
+        if (report["take"] == null) return;
+        report.Remove("take");
+        report["takeNotRepeated"] = $"What the record said of taking the result isn't repeated here: {why}.";
     }
 
     /// <summary>The report as a person reads it, the same whoever prints it.</summary>
@@ -251,10 +273,17 @@ internal static class EngineeringReplay
             foreach (var r in report["results"]!.AsArray())
             {
                 text.Append($"  {S(r!["name"])} on {S(r["what"])}: {S(r["outcomeNow"])} now{(S(r["outcomeThen"]) is { } then ? $"; the record's go came to {then}, which also rests on what isn't replayed (below)" : "")}\n");
-                foreach (var (title, key) in new[] { ("matched", "matched"), ("DIFFERED", "differed"), ("couldn't be compared", "couldNot") })
-                    foreach (var line in r[key]!.AsArray()) text.Append($"    {title}: {S(line)}\n");
+                foreach (var (title, key) in new[] { ("matched", "matched"), ("DIFFERED", "differed"), ("couldn't be compared", "couldNot"), ("note", "notes") })
+                    foreach (var line in r[key] as JsonArray ?? []) text.Append($"    {title}: {S(line)}\n");
             }
             text.Append($"\n{I(report["matched"])} matched, {I(report["differed"])} differed, {I(report["couldNot"])} couldn't be compared.\n");
+            // What that comes to, in a sentence: a full match is said only when nothing differed and nothing was left out.
+            text.Append(S(report["state"]) switch
+            {
+                Matched => "Everything compared matched the record.\n",
+                Differed => "The replay DIFFERED from the record.\n",
+                _ => I(report["couldNot"]) is > 0 and var n ? $"Partly compared: {n} thing{(n == 1 ? "" : "s")} couldn't be compared with the record, so this is not a full match.\n" : "Partly compared: the record holds nothing to compare some of this with, so this is not a full match.\n",
+            });
             if (report["untouched"] is not null) text.Append(B(report["untouched"]) == true ? "Your folder is as it was: the same commit checked out, the same uncommitted work.\n" : "Your folder's checked-out commit or uncommitted work changed while this ran. The replay doesn't write there: something else did.\n");
             if (S(report["leftBehind"]) is { } left) text.Append($"The replay's own folder couldn't be deleted: {left}\n");
         }
@@ -267,9 +296,10 @@ internal static class EngineeringReplay
         }
         text.Append($"\n{S(report["separate"])}\n");
         if (report["take"] is JsonObject take)
-            text.Append(S(take["command"]) is { } command
-                ? $"Taking the result is a separate step, as the record gives it, on the branch the run started from:\n  {command}\n  {S(take["then"])}\n"
+            text.Append(S(take["recordSaid"]) is { } said
+                ? $"Taking the result is a separate step, which a replay neither does nor offers. When the record was written it said the result could be taken with \"{said}\" on the branch the run started from, and: {S(take["then"])} {S(take["history"])}\n"
                 : $"The record offered nothing to take when it was written: {S(take["withheld"])}\n");
+        else if (S(report["takeNotRepeated"]) is { } not1) text.Append(not1 + "\n");
         return text.ToString();
     }
 }

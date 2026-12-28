@@ -84,7 +84,9 @@ public class EngineeringDemoTests
         Assert.Equal([result, result, result], new[] { S(page["decision"]!["commit"]), S(lead["decision"]!["commit"]), S(replay["targets"]![0]!["commit"]) });
         var take = S(record["result"]!["take"])!;
         Assert.StartsWith("git merge --ff-only ", take);
-        Assert.Equal([take, take], new[] { S(page["take"]!["command"]), S(replay["take"]!["command"]) });
+        // The replay gives it as what the record said when it was written, and as no command of its own.
+        Assert.Equal([take, take], new[] { S(page["take"]!["command"]), S(replay["take"]!["recordSaid"]) });
+        Assert.Null(replay["take"]!["command"]);
         Assert.NotEqual(EngineeringBoard.Take(result), take);   // what would land on the moved branch, not the result alone
         Assert.Contains("> **A demonstration.** " + EngineeringDemo.Notice, EngineeringRecord.Text(record));
         Assert.Contains(EngineeringDemo.Notice, EngineeringReplay.Text(replay));

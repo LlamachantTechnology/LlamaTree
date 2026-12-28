@@ -77,7 +77,9 @@ public class EngineeringReplayTests
         Assert.Contains("The reviews aren't made again", said);
         Assert.Contains("The copies with a file broken on purpose", said);
         Assert.Contains("Taking the result is a separate step", said);
-        Assert.Contains("  " + EngineeringBoard.Take(made) + "\n", said);
+        // The command as what the record said then, in a sentence that says so: never on a line of its own, as a command to run would be.
+        Assert.Contains($"When the record was written it said the result could be taken with \"{EngineeringBoard.Take(made)}\"", said);
+        Assert.DoesNotContain("  " + EngineeringBoard.Take(made) + "\n", said);
         Assert.Contains(EngineeringBoard.Taken(made, b.Repo.Git("rev-parse", made + "^{tree}").Trim()), said);
         Assert.Contains("0 differed", said);
 
@@ -110,6 +112,109 @@ public class EngineeringReplayTests
         var unsure = await EngineeringReplay.ReplayAsync(Kept(files, written, "written.json"), b.Repo.Root, run: true, scratch: scratch);
         Assert.Empty(unsure["results"]![0]!["differed"]!.AsArray());
         Assert.Contains(unsure["results"]![0]!["couldNot"]!.AsArray(), c => S(c)!.Contains("can't be told whether more than the order differs"));
+    }
+
+    [Fact]
+    public async Task A_replay_that_could_not_compare_something_is_partly_compared_never_a_full_match_and_ends_with_1()
+    {
+        var (b, made) = await EngineeringRecordTests.VerifiedAsync();
+        await using var bench = b;
+        using var files = new TempFolder();
+        var record = b.Runs.RecordOf(b.Run, DateTime.UtcNow);
+        // A record that holds the tests' names only as the list was written: whether the same tests ran can't be told, and nothing differs.
+        var written = record.DeepClone().AsObject();
+        var go = written["goes"]!.AsArray().Last(g => S(g!["commit"]) == made && g["steps"] is JsonArray)!;
+        go["steps"]![0]!.AsObject().Remove("namesInAnyOrder");
+        go["steps"]![0]!["names"] = "sha256:" + new string('0', 64);
+        var path = Kept(files, written, "written.json");
+
+        var unsure = await EngineeringReplay.ReplayAsync(path, b.Repo.Root, run: true);
+        Assert.Equal((0, 1), (unsure["differed"]!.GetValue<int>(), unsure["couldNot"]!.GetValue<int>()));
+        Assert.True(unsure["matched"]!.GetValue<int>() > 0);
+        Assert.Equal(EngineeringReplay.Partly, S(unsure["state"]));
+        var said = EngineeringReplay.Text(unsure);
+        Assert.Contains("Partly compared: 1 thing couldn't be compared with the record, so this is not a full match.", said);
+        // From the command line it ends as documented: 1, as for a replay that differed, never 0.
+        var output = new StringWriter();
+        Assert.Equal(EngineeringCli.Differs, await EngineeringCli.RunAsync([EngineeringCli.Replay, path, "--repo", b.Repo.Root, "--run"], b.Data.Path, output));
+        Assert.Contains("Partly compared", output.ToString());
+
+        // The control: the record as it was written matches in full, says so, and ends with 0.
+        var whole = await EngineeringReplay.ReplayAsync(Kept(files, record), b.Repo.Root, run: true);
+        Assert.Equal((EngineeringReplay.Matched, 0, 0), (S(whole["state"]), whole["differed"]!.GetValue<int>(), whole["couldNot"]!.GetValue<int>()));
+        Assert.Contains("Everything compared matched the record.", EngineeringReplay.Text(whole));
+        Assert.DoesNotContain("Partly compared", EngineeringReplay.Text(whole));
+    }
+
+    [Fact]
+    public async Task What_the_record_said_of_taking_the_result_is_given_as_what_it_said_then_never_as_a_command_and_not_at_all_when_the_replay_differed_or_was_blocked()
+    {
+        var (b, made) = await EngineeringRecordTests.VerifiedAsync();
+        await using var bench = b;
+        using var files = new TempFolder();
+        var record = b.Runs.RecordOf(b.Run, DateTime.UtcNow);
+        var take = EngineeringBoard.Take(made);
+        Assert.Equal(take, S(record["result"]!["take"]));
+
+        // Matched, and before anything was run: what the record said, as history, in a sentence. No line of the report is the command.
+        foreach (var run in new[] { false, true })
+        {
+            var report = await EngineeringReplay.ReplayAsync(Kept(files, record), b.Repo.Root, run);
+            Assert.Equal(run ? EngineeringReplay.Matched : EngineeringReplay.Preview, S(report["state"]));
+            Assert.Equal((take, made, null), (S(report["take"]!["recordSaid"]), S(report["take"]!["commit"]), report["take"]!["command"]));
+            var said = EngineeringReplay.Text(report);
+            Assert.Contains($"When the record was written it said the result could be taken with \"{take}\"", said);
+            Assert.Contains("That is what the record said then, not a command to run now", said);
+            Assert.DoesNotContain(said.Split('\n'), line => line.Trim() == take);
+        }
+
+        // Differed: the record doesn't describe what happens here, and nothing it said of taking the result is passed on.
+        var other = record.DeepClone().AsObject();
+        var go = other["goes"]!.AsArray().Last(g => S(g!["commit"]) == made && g["steps"] is JsonArray)!;
+        (go["steps"]![0]!["tests"], go["steps"]![0]!["passed"]) = (4, 4);
+        var differs = await EngineeringReplay.ReplayAsync(Kept(files, other, "other.json"), b.Repo.Root, run: true);
+        Assert.Equal((EngineeringReplay.Differed, null), (S(differs["state"]), differs["take"]));
+        Assert.DoesNotContain(take, differs.ToJsonString());
+        Assert.DoesNotContain(take, EngineeringReplay.Text(differs));
+        Assert.Contains("What the record said of taking the result isn't repeated here: the replay differed from the record.", EngineeringReplay.Text(differs));
+
+        // Blocked (the record's commit isn't in the repository): the same.
+        using var elsewhere = new TempRepo();
+        var blocked = await EngineeringReplay.ReplayAsync(Kept(files, record), elsewhere.Root, run: true);
+        Assert.Equal((EngineeringReplay.Blocked, null), (S(blocked["state"]), blocked["take"]));
+        Assert.DoesNotContain(take, blocked.ToJsonString());
+        Assert.DoesNotContain(take, EngineeringReplay.Text(blocked));
+        Assert.Contains("What the record said of taking the result isn't repeated here: the replay couldn't be made.", EngineeringReplay.Text(blocked));
+    }
+
+    [Fact]
+    public async Task How_many_report_files_a_step_is_to_write_is_kept_in_the_record_and_held_to_when_the_record_is_replayed()
+    {
+        // A real run whose step says it writes one report file each go, and does.
+        var plain = EngineeringReliabilityTests.Checks().Steps[0];
+        var step = new CheckStep { Executable = plain.Executable, Arguments = [.. plain.Arguments], TimeoutSeconds = 60, Tests = true, Report = TestReports.JUnit, ReportPath = "out/report.junit", ReportFiles = 1 };
+        var start = EngineeringExamplesRunTests.Start(null) with { Checks = [EngineeringVerificationTests.Fixture.Profile(step)] };
+        await using var b = await Bench.StartAsync(start, EngineeringExamplesRunTests.Project("&lt;", EngineeringExamplesRunTests.Asserts));
+        await EngineeringExamplesRunTests.PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        EngineeringExamplesRunTests.Write(b.Attempt("fix"), "notes.txt", "2\n");
+        var made = await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        using var files = new TempFolder();
+        var record = b.Runs.RecordOf(b.Run, DateTime.UtcNow);
+
+        Assert.Equal(1, record["checks"]![0]!["commands"]![0]!["reportFiles"]?.GetValue<int>());
+        var same = await EngineeringReplay.ReplayAsync(Kept(files, record), b.Repo.Root, run: true);
+        Assert.True(S(same["state"]) == EngineeringReplay.Matched, EngineeringReplay.Text(same));
+
+        // The same record saying two: the replay holds the step to two as a run would, finds one, and says the step came to something else than then.
+        var two = record.DeepClone().AsObject();
+        two["checks"]![0]!["commands"]![0]!["reportFiles"] = 2;
+        var short1 = await EngineeringReplay.ReplayAsync(Kept(files, two, "two.json"), b.Repo.Root, run: true);
+        Assert.Equal(EngineeringReplay.Differed, S(short1["state"]));
+        Assert.Contains("is to write 2 report files at out/report.junit each go, and wrote 1", short1["results"]![0]!["noteNow"]!.GetValue<string>() + string.Join(" ", short1["results"]![0]!["differed"]!.AsArray().Select(d => S(d))));
+        Assert.Equal(made, S(short1["results"]![0]!["commit"]));
     }
 
     [Fact]
