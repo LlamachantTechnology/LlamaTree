@@ -2036,6 +2036,7 @@ svg.sparkline circle { fill: var(--accent); }
 .wf-field > .inline { align-items: center; }
 .wf-field > .inline > .combo { flex: 1; min-width: 0; }
 .wf-preview:empty { display: none; }
+.wf-reviews { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
 .wf-running { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border-soft); border-radius: 5px; }
 .wf-timeline { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 5px; background: var(--chrome-2); min-width: 0; }
 .wf-scroll { overflow-x: auto; padding-bottom: 2px; }

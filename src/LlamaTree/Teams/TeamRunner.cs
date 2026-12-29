@@ -158,14 +158,73 @@ internal sealed class TeamRunner
 
     // ---------------------------------------------------------------- the lead's tools
 
+    // ---------------------------------------------------------------- the changes a team is given
+
+    /// <summary>
+    /// The lead's folder as it is now, for the team to read: everything, or with <paramref name="scope"/> (the team's as
+    /// it stands, unless one is given) only the team's own files on top of where the task began.
+    /// </summary>
+    private async Task<string?> SnapshotAsync(string lead, string folder, TeamScope? scope = null)
+    {
+        var given = scope != null;
+        scope ??= store.Read(lead, TeamScope.Of);
+        var whole = await changes.SnapshotAsync(folder);
+        if (scope == null || whole == null) return whole;
+        var from = scope.Baseline ?? await changes.HeadAsync(folder) ?? TeamSnapshots.EmptyTree;
+        if (await changes.ChangedAsync(folder, from, whole) is not { } changed) return null;
+        var (mine, others, missing) = scope.Split(changed, folder);
+        if (!given)
+            store.Update(lead, t =>
+            {
+                t.Baseline ??= from;
+                (t.Reviewed, t.Others, t.Missing) = (mine, others, missing);
+            });
+        return await changes.OnlyAsync(folder, from, whole, mine);
+    }
+
+    /// <summary>Notes the files someone in the team says it changed (<paramref name="files"/>) and those to take out again. Inside <see cref="TeamStore.Update"/>.</summary>
+    private static void Note(Team t, IReadOnlyList<string>? files, IReadOnlyList<string>? leaveOut = null)
+    {
+        if (!t.OwnChanges) return;
+        static void Move(IReadOnlyList<string>? names, List<string> into, List<string> outOf)
+        {
+            foreach (var name in (names ?? []).Select(Text).OfType<string>().Where(n => n.Length <= TeamScope.MaxName && !n.Any(char.IsControl)))
+            {
+                outOf.Remove(name);
+                if (!into.Contains(name) && into.Count < TeamScope.MaxFiles) into.Add(name);
+            }
+        }
+        Move(files, t.Files, t.LeftOut);
+        Move(leaveOut, t.LeftOut, t.Files);
+    }
+
+    /// <summary>
+    /// Whether what the lead hands in must say which files it changed (an empty list will do): the reviewers would
+    /// otherwise be given nothing, and nobody would know why.
+    /// </summary>
+    private static bool NeedsFiles(Team t, bool begins, bool notes)
+    {
+        if (!t.OwnChanges) return false;
+        static WorkflowPart? Lead(WorkflowStep? s) => s?.Parts.FirstOrDefault(p => p.Role == "lead");
+        if (begins)
+        {
+            var first = t.Workflow.Steps.FirstOrDefault();
+            // With notes, its work is done already; without, it's needed only when collaborators read the changes first.
+            return notes ? Lead(first)?.Access != WorkflowPart.Read : Lead(first) == null && first?.Parts.Any(p => p.Changes) == true;
+        }
+        return notes && t.Step is { LeadPart: true, LeadDone: false, State: TeamStep.Running } && t.Phase is Team.Running or Team.LeadTurn && Lead(t.Current)?.Access != WorkflowPart.Read;
+    }
+
     /// <summary>What the lead reads: where the workflow stands, with what has come in since it last looked.</summary>
-    private string Told(string lead, bool everything = false)
+    /// <param name="scope">It has just said which files are its own: it's told what that makes of the review.</param>
+    private string Told(string lead, bool everything = false, bool scope = false)
     {
         string? part = null;
         List<string> atQuestion = [];
         var told = store.Update(lead, t =>
         {
             var text = everything ? TeamPrompts.Status(t) : TeamPrompts.Where(t);
+            if ((everything || scope || t.Phase is Team.LeadTurn or Team.Finished) && TeamPrompts.Scope(t) is { } own) text = own + "\n\n" + text;
             t.Shown = t.Count;
             if (t.Phase == Team.LeadTurn) part = t.Step?.Id;
             atQuestion = t.Collaborators.Where(m => m.State is TeamMember.Asking or TeamMember.Blocked).Select(m => m.Id).ToList();
@@ -193,7 +252,10 @@ internal sealed class TeamRunner
     /// <paramref name="assignments"/>: a piece of their own for collaborators of the step to come), or the person's
     /// decision at a pause. The workflow then carries on by itself as far as it can. Returns where it stands.
     /// </summary>
-    public async Task<string> RunAsync(string lead, string? task, string? notes, IReadOnlyList<(string To, string Work)>? assignments = null, string? verdict = null)
+    /// <param name="files">For a team whose reviewers are given only its own changes: the files the lead changed.</param>
+    /// <param name="leaveOut">Files to take out of the review again.</param>
+    public async Task<string> RunAsync(string lead, string? task, string? notes, IReadOnlyList<(string To, string Work)>? assignments = null, string? verdict = null,
+        IReadOnlyList<string>? files = null, IReadOnlyList<string>? leaveOut = null)
     {
         var folder = Folder(lead);
         if (!store.IsLead(lead)) throw NoTeam();
@@ -214,19 +276,25 @@ internal sealed class TeamRunner
             var begins = task != null && (t.Phase is Team.Idle or Team.Finished || t.Task == null || !Same(task, t.Task));
             if (Busy(lead) && (begins || t.Question?.State == TeamStep.Running || t.Step is not { LeadPart: true, LeadDone: false }))
                 throw new ControlException("Collaborators are still at work: call team_wait for their results first.");
+            if (files == null && NeedsFiles(t, begins, notes != null))
+                throw new ControlException("The person chose that this workflow reviews only this session's own changes, so say which files those are: call team_run again, the same way, with files " +
+                                           "(every file you created, changed, renamed or deleted for this task; [] if there are none). Nothing was handed in yet.");
             if (begins)
             {
                 // A new task's changes are measured from where the last one's hand-offs left the folder.
                 (t.Task, t.TaskFile, t.At, t.Phase, t.Verdict, t.Step) = (task, taskFile, 0, Team.Running, null, null);
                 t.Baseline = t.LastSnapshot ?? t.Baseline;
+                foreach (var names in new[] { t.Files, t.LeftOut, t.Reviewed, t.Others, t.Missing }) names.Clear();
                 t.Passes.Clear();
                 t.Log.Clear();
                 t.Notes.Clear();
                 t.Pieces.Clear();
                 t.Shown = t.Count;
+                Note(t, files, leaveOut);
                 Advance(t);   // to the first step: the notes given with the task are the lead's part of it, when it has one
                 if (notes == null) return 0;
             }
+            else Note(t, files, leaveOut);
             switch (t.Phase)
             {
                 case Team.Idle or Team.Finished:
@@ -269,12 +337,16 @@ internal sealed class TeamRunner
                 }
             return 0;
         });
+        // Which files that makes, looked at now: the lead is told at once of one it misspelt or may have forgotten.
+        var scoped = (files ?? leaveOut) != null && store.Read(lead, t => t.OwnChanges);
+        if (scoped) await SnapshotAsync(lead, folder);
         if (await AdvanceAsync(lead, folder)) Execute(lead, folder);
-        return Told(lead);
+        return Told(lead, scope: scoped);
     }
 
     /// <summary>team_ask: a question or piece of work for some collaborators at once, outside the workflow's own steps.</summary>
-    public string Ask(string lead, IReadOnlyList<string> to, string? prompt, bool includeChanges = true)
+    /// <param name="files">More files of the team's own, for one whose reviewers are given only those.</param>
+    public string Ask(string lead, IReadOnlyList<string> to, string? prompt, bool includeChanges = true, IReadOnlyList<string>? files = null)
     {
         var folder = Folder(lead);
         if (!store.IsLead(lead)) throw NoTeam();
@@ -287,6 +359,7 @@ internal sealed class TeamRunner
                 : to.Select(x => Named(t, x)).Distinct().ToList();
             var s = new TeamStep { Id = NewId(), Name = "A question from the lead", Changes = includeChanges, Started = DateTime.UtcNow, Parts = members.Select(m => m.Id).ToList() };
             foreach (var m in members) s.Pieces[m.Id] = text;
+            Note(t, files);
             t.Question = s;
             Reset(t, s);
             return 0;
@@ -452,7 +525,8 @@ internal sealed class TeamRunner
     /// whether or not its conversation can be read (each agent saves it its own way, and some change how).
     /// </summary>
     /// <param name="question">In place of an answer: what the collaborator needs the person to decide before it can finish. Its part stays open, and the answer comes back to it.</param>
-    public string Answer(string session, string? handoff, string? answer, string? verdict = null, string? question = null)
+    /// <param name="files">For a team whose reviewers are given only its own changes: the files this collaborator changed in the shared folder.</param>
+    public string Answer(string session, string? handoff, string? answer, string? verdict = null, string? question = null, IReadOnlyList<string>? files = null)
     {
         var asks = Text(question);
         var text = asks == null ? Text(answer) ?? throw new ControlException("Give your answer in full (answer).")
@@ -461,11 +535,15 @@ internal sealed class TeamRunner
         if (marker.Length == 0) throw new ControlException("Say which hand-off you're answering (handoff: the id in its first line, [LlamaTree team hand-off <id>]).");
         foreach (var lead in store.All().Select(t => t.Lead))
         {
-            var found = store.Read(lead, t => t.Collaborators.FirstOrDefault(m => m.Handoff == marker) is { } m ? new { m.Session, m.State } : null);
+            var found = store.Read(lead, t => t.Collaborators.FirstOrDefault(m => m.Handoff == marker) is { } m ? new { m.Session, m.State, Writes = t.OwnChanges && TeamPrompts.WritesHere(t, m) } : null);
             if (found == null) continue;
             if (found.Session != null && found.Session != session) throw new ControlException($"Hand-off {marker} was given to another session.");
             if (found.State is TeamMember.Done or TeamMember.Failed || !handedIn.TryGetValue(marker, out var waiting))
                 throw new ControlException($"Hand-off {marker} isn't waiting for an answer any more{(found.State == TeamMember.Done ? ": its answer is already in" : "")}.");
+            if (found.Writes && files == null && asks == null)
+                throw new ControlException("This team's reviewers are given only the files the team says it changed: call team_answer again, the same way, with files (every file you created, changed, renamed or deleted; [] if there are none). Nothing was handed in yet.");
+            // Before the answer: the workflow goes on, and may look at the folder, the moment that's in.
+            if (found.Writes && files != null) store.Update(lead, t => Note(t, files));
             if (!waiting.TrySetResult((text, TeamPrompts.Verdict(verdict), asks != null)))
                 throw new ControlException($"Hand-off {marker} isn't waiting for an answer any more: something was handed in for it already.");
             return asks != null
@@ -669,7 +747,7 @@ internal sealed class TeamRunner
                 if (next == Rest) CloseWhenDone(lead);
                 return next == Legs;
             }
-            var now = await changes.SnapshotAsync(folder);
+            var now = await SnapshotAsync(lead, folder);
             store.Update(lead, t => (t.Looked, t.LookedAt) = (now, t.At));
         }
     }
@@ -890,9 +968,11 @@ internal sealed class TeamRunner
             // The step reads the folder as it is when its turn comes (after whoever changed files before it). Someone
             // retried on their own is given the snapshot the others of the step had.
             string? before = null;
+            TeamScope? scope = null;
             if ((next.Changes && !next.HasSnapshot) || next.Still)
             {
-                before = await changes.SnapshotAsync(folder);
+                before = await SnapshotAsync(lead, folder);
+                scope = store.Read(lead, TeamScope.Of);
                 if (next.Changes && !next.HasSnapshot)
                     store.Update(lead, t =>
                     {
@@ -912,7 +992,8 @@ internal sealed class TeamRunner
             var timeout = MemberTimeout ?? TimeSpan.FromMinutes(next.Minutes);
             var results = await Task.WhenAll(next.Todo.Select(id => LegAsync(lead, next.Id, id, folder, summary, head != null, timeout, cancel)));
 
-            var after = next.Still && before != null ? await changes.SnapshotAsync(folder) : null;
+            // Of a team's own changes alone, the same files again: what other sessions change meanwhile is no concern of it.
+            var after = next.Still && before != null ? await SnapshotAsync(lead, folder, scope) : null;
             var changed = after != null && after != before ? await changes.SummaryAsync(folder, before!, after) : "";
             var failed = results.Any(ok => !ok);
             store.Update(lead, t =>
@@ -969,7 +1050,11 @@ internal sealed class TeamRunner
                     {
                         // The hand-off names its own worktree, which is only known once it's made.
                         var view = new TeamMember { Id = m.Id, Name = m.Name, Role = m.Role, Does = m.Does, Directory = dir, Branch = branch };
-                        var team = new Team { Lead = t.Lead, Workflow = t.Workflow, Task = t.Task, TaskFile = t.TaskFile, At = t.At, Log = t.Log, Members = t.Members.Select(x => x.Id == m.Id ? view : x).ToList() };
+                        var team = new Team
+                        {
+                            Lead = t.Lead, Workflow = t.Workflow, Task = t.Task, TaskFile = t.TaskFile, At = t.At, Log = t.Log, Members = t.Members.Select(x => x.Id == m.Id ? view : x).ToList(),
+                            OwnChanges = t.OwnChanges, Files = t.Files,
+                        };
                         return TeamPrompts.Handoff(team, s, view, marker, folder, summary, NotesFolder(lead));
                     }),
                 };

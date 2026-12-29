@@ -127,6 +127,18 @@ internal sealed class Team
     public string? Baseline { get; set; }
     /// <summary>The latest snapshot a step covered.</summary>
     public string? LastSnapshot { get; set; }
+    /// <summary>
+    /// Reviewers are given only the files the team says it changed (<see cref="Files"/>, less <see cref="LeftOut"/>), not
+    /// everything that changed in the folder, where other sessions may be at work: the person's choice as it started.
+    /// </summary>
+    public bool OwnChanges { get; set; }
+    /// <summary>Those files (or folders) for this task, as they were named, and those taken out again. See <see cref="TeamScope"/>.</summary>
+    public List<string> Files { get; set; } = [];
+    public List<string> LeftOut { get; set; } = [];
+    /// <summary>As the folder was last looked at: the changed files in the review, the other changed ones, and the names that fit none.</summary>
+    public List<string> Reviewed { get; set; } = [];
+    public List<string> Others { get; set; } = [];
+    public List<string> Missing { get; set; } = [];
     /// <summary>The place: the workflow's step under way, or next (its count once all are done).</summary>
     public int At { get; set; }
     public string Phase { get; set; } = Idle;

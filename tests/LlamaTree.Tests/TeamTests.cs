@@ -132,6 +132,8 @@ public class TeamTests
         public Task<string?> SnapshotAsync(string directory) => Task.FromResult(Repository ? $"snapshot{Version:000}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : null);
         public Task<string?> HeadAsync(string directory) => Task.FromResult(Repository ? "head0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : null);
         public Task<string> SummaryAsync(string directory, string from, string to) => Task.FromResult("M src/app.cs\nA notes.txt (new file)");
+        public Task<TeamChanged?> ChangedAsync(string directory, string from, string to) => Task.FromResult<TeamChanged?>(new(directory, "", []));
+        public Task<string?> OnlyAsync(string directory, string from, string to, IReadOnlyCollection<string> files) => Task.FromResult<string?>(from);
     }
 
     private readonly Host host = new();
@@ -1349,6 +1351,181 @@ public class TeamTests
         Assert.Equal("brand new\n", repo.Git("show", $"{snapshot}:notes/new.txt"));
         Assert.Equal("A notes/new.txt (new file)\nM src/app.txt",(await snapshots.SummaryAsync(repo.Root, began!, snapshot!)).Replace("\r", ""));
         Assert.DoesNotContain(snapshot!, repo.Git("for-each-ref"));   // no branch or ref is made for it
+    }
+
+    /// <summary>A runner over a real repository, whose lead works in <paramref name="folder"/>, with a team whose reviewers are given only its own changes.</summary>
+    private async Task Own(string folder, Workflow workflow, TeamStore? store = null)
+    {
+        host.List[0] = host.List[0] with { Directory = folder };
+        runner = new TeamRunner(store ?? new TeamStore(null), control, new TeamSnapshots())
+        {
+            ReplyPoll = TimeSpan.FromMilliseconds(20), ReplyWait = TimeSpan.FromMilliseconds(400), MemberTimeout = TimeSpan.FromSeconds(20),
+            TellLeadAfter = TimeSpan.FromMilliseconds(150), Settle = TimeSpan.FromMilliseconds(150),
+        };
+        var team = Team.Build(workflow.Check(), "lead", "claude", Installed);
+        team.OwnChanges = true;
+        await runner.CreateAsync(team, folder);
+    }
+
+    /// <summary>The files in the diff a hand-off tells its reader to run.</summary>
+    private static string[] Given(TempRepo repo, string prompt)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(prompt, "See it with: git diff ([0-9a-f]{40}) ([0-9a-f]{40})");
+        return m.Success ? repo.Git("diff", "--name-only", m.Groups[1].Value, m.Groups[2].Value).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
+    }
+
+    [Fact]
+    public async Task Only_the_sessions_own_changes_are_reviewed_and_a_fixs_files_join_them()
+    {
+        using var repo = new TempRepo();
+        repo.Commit(("src/mine.txt", "one\n"), ("src/fix.txt", "one\n"), ("other.txt", "one\n"));
+        await Own(repo.Root, BuiltIn("review").Copy());
+        Assert.Contains("only this session's own changes are reviewed", TeamPrompts.Briefing(runner.Store.Get("lead")!));
+
+        repo.Write("src/mine.txt", "one\nmine\n");
+        repo.Write("src/new.txt", "new\n");
+        repo.Commit(("committed-by-another.txt", "theirs\n"));   // this takes what's there with it, as a careless session's commit does
+        repo.Write("other.txt", "one\ntheirs\n");
+        repo.Write("theirs.txt", "theirs\n");
+
+        // What it changed has to be said; until it is, nothing is handed in.
+        Assert.Contains("with files", (await Assert.ThrowsAsync<ControlException>(() => runner.RunAsync("lead", "Do it", "Did it"))).Message);
+        Assert.Null(runner.Store.Get("lead")!.Task);
+
+        host.Answer = (_, _) => Task.FromResult<string?>("Off by one\nVerdict: findings");
+        var before = repo.Snapshot();
+        var told = await runner.RunAsync("lead", "Do it", "Did it", files: ["src/mine.txt", Path.Combine(repo.Root, "src", "new.txt"), "src/typo.txt"]);
+        Assert.Contains("own changes are reviewed: src/mine.txt, src/new.txt.", told);
+        Assert.Contains("Git ignores them: src/typo.txt.", told);
+        Assert.Contains("left out: committed-by-another.txt, other.txt, theirs.txt.", told);
+        await Finish();
+        Assert.Equal(before, repo.Snapshot());
+        Assert.Equal(["src/mine.txt", "src/new.txt"], Given(repo, host.Started.Single().Prompt));
+        Assert.Contains("aren't part of your task", host.Started.Single().Prompt);
+
+        // The recheck has the fix's file too, and the diff since the last one holds just the fix.
+        repo.Write("src/fix.txt", "one\nfixed\n");
+        repo.Write("theirs.txt", "theirs\nmore\n");
+        host.Answer = (_, _) => Task.FromResult<string?>("Good\nVerdict: clean");
+        await runner.RunAsync("lead", null, "Fixed it", files: ["src/fix.txt"]);
+        await Finish();
+        var recheck = host.Typed.Last(t => t.Id != "lead").Text;
+        Assert.Equal(["src/fix.txt", "src/mine.txt", "src/new.txt"], Given(repo, recheck));
+        var since = System.Text.RegularExpressions.Regex.Match(recheck, @"read before \([0-9a-f]+\): git diff ([0-9a-f]{40}) ([0-9a-f]{40})");
+        Assert.Equal("src/fix.txt", repo.Git("diff", "--name-only", since.Groups[1].Value, since.Groups[2].Value).Trim());
+
+        // The panel names both, so a forgotten file shows.
+        var row = AppHost.TeamPanel(runner.Store.Get("lead")!)["items"]!.AsArray().Single(i => (string?)i!["key"] == "Reviews")!;
+        Assert.Equal("3 files in the review · 3 files changed too, and left out", (string?)row["subtitle"]);
+        Assert.Contains("- `theirs.txt`", (string?)row["details"]);
+
+        // The next task starts with no files of its own.
+        await runner.RunAsync("lead", null, "Reported");
+        await runner.RunAsync("lead", "Another task", null);
+        Assert.Empty(runner.Store.Get("lead")!.Files);
+    }
+
+    [Fact]
+    public async Task A_collaborator_that_changes_files_says_which_and_the_lead_can_leave_one_out_again()
+    {
+        using var repo = new TempRepo();
+        using var temp = new TempFolder();
+        repo.Commit(("app/a.txt", "one\n"), ("app/b.txt", "one\n"), ("tests/t.txt", "one\n"));
+        var flow = Flow(Step("Write", Part("lead", WorkflowPart.Write)), Step("Test", Part("a", WorkflowPart.Write)), Step("Fix", Part("lead", WorkflowPart.Write)), Step("Review", Part("b")), Step("Report", Part("lead")));
+        await Own(Path.Combine(repo.Root, "app"), flow, new TeamStore(temp.File("teams.json")));   // the lead's folder is inside the repository
+
+        repo.Write("app/a.txt", "one\nmine\n");
+        repo.Write("app/b.txt", "one\nmine\n");
+        repo.Write("other.txt", "theirs\n");
+        var refused = "";
+        host.Answer = (name, prompt) =>
+        {
+            if (!name.Contains("Codex")) return Task.FromResult<string?>("Fine");
+            repo.Write("tests/t.txt", "one\ntested\n");
+            var marker = System.Text.RegularExpressions.Regex.Match(prompt, "hand-off ([0-9a-f]{8})").Groups[1].Value;
+            var id = host.Started.Single(s => s.Command == "codex").Id;
+            refused = Assert.Throws<ControlException>(() => runner.Answer(id, marker, "Wrote the tests")).Message;
+            runner.Answer(id, marker, "Wrote the tests", files: ["../tests/t.txt"]);
+            return Task.FromResult<string?>("Wrote the tests");
+        };
+        await runner.RunAsync("lead", "Do it", "Did it", files: ["."  , "a.txt", "app/b.txt"]);   // named from its folder, or from the top; never the whole folder
+        await Finish();
+        Assert.Contains("with files", refused);
+        Assert.Contains("hand in with files as well", StartedAs("codex").Prompt);
+
+        await runner.RunAsync("lead", null, "Nothing to fix; the person wants b.txt left out", files: [], leaveOut: ["app/b.txt"]);
+        await Finish();
+        Assert.Equal(["app/a.txt", "tests/t.txt"], Given(repo, StartedAs("grok").Prompt));
+
+        // Kept with the team, so a restart doesn't widen the review.
+        var reopened = new TeamStore(temp.File("teams.json")).Get("lead")!;
+        Assert.True(reopened.OwnChanges);
+        Assert.Contains("../tests/t.txt", reopened.Files);
+        Assert.Equal(["app/b.txt"], reopened.LeftOut);
+        await runner.RunAsync("lead", null, "Reported");   // a part that only reads needs no files
+        Assert.Equal(Team.Finished, runner.Store.Get("lead")!.Phase);
+    }
+
+    [Fact]
+    public async Task Another_sessions_changes_neither_run_a_step_that_needs_the_teams_nor_count_as_a_readers()
+    {
+        using var repo = new TempRepo();
+        repo.Commit(("a.txt", "one\n"));
+        var review = Step("Review", Part("a"));
+        var tests = Step("Tests", Part("b"));
+        tests.SkipIf = WorkflowStep.IfUnchanged;
+        await Own(repo.Root, Flow(Step("Write", Part("lead", WorkflowPart.Write)), review, tests, Step("Report", Part("lead"))));
+        host.Answer = (_, _) => { repo.Write("theirs.txt", "theirs\n"); return Task.FromResult<string?>("Fine"); };   // while Codex reads
+        await runner.RunAsync("lead", "Do it", "Nothing needed changing", files: []);
+        var told = await Finish();
+
+        Assert.Contains("It has no changes", StartedAs("codex").Prompt);
+        Assert.DoesNotContain("nobody was to change", told);
+        Assert.Contains("\"Tests\" was skipped: no file has changed", told);
+        Assert.DoesNotContain(host.Started, s => s.Command == "grok");
+    }
+
+    [Fact]
+    public async Task A_snapshot_of_some_files_takes_them_as_they_are_whatever_they_are_called_or_became()
+    {
+        using var repo = new TempRepo();
+        repo.Commit(("gone.txt", "x\n"), ("was-file", "x\n"), ("was-folder/in.txt", "x\n"), ("left.txt", "x\n"), (".gitignore", "*.env\n"));
+        var snapshots = new TeamSnapshots();
+        var began = repo.Git("rev-parse", "HEAD").Trim();
+        File.Delete(Path.Combine(repo.Root, "gone.txt"));
+        File.Delete(Path.Combine(repo.Root, "was-file"));
+        repo.Write("was-file/now.txt", "x\n");
+        Directory.Delete(Path.Combine(repo.Root, "was-folder"), true);
+        repo.Write("was-folder", "x\n");
+        repo.Write("Größe [1] name.txt", "x\n");
+        repo.Write("secret.env", "x\n");
+        repo.Write("left.txt", "changed\n");
+
+        var whole = (await snapshots.SnapshotAsync(repo.Root))!;
+        var changed = (await snapshots.ChangedAsync(repo.Root, began, whole))!;
+        var scope = new TeamScope(began, ["gone.txt", "was-file", "was-folder", "Größe [1] name.txt", "secret.env", "*", "..", "../left.txt"], []);
+        var (mine, others, missing) = scope.Split(changed, repo.Root);
+        Assert.Equal(["left.txt"], others);
+        Assert.Equal(["secret.env", "*", "..", "../left.txt"], missing);   // an ignored file stays out, named or not
+
+        var only = (await snapshots.OnlyAsync(repo.Root, began, whole, mine))!;
+        Assert.Equal([".gitignore", "Größe [1] name.txt", "left.txt", "was-file/now.txt", "was-folder"],
+            (await snapshots.ChangedAsync(repo.Root, TeamSnapshots.EmptyTree, only))!.Files.Order(StringComparer.Ordinal));
+        Assert.Equal("x\n", repo.Git("show", $"{only}:left.txt"));   // as the task began, not as another left it
+        Assert.Equal(began, await snapshots.OnlyAsync(repo.Root, began, whole, []));
+        Assert.Null(await snapshots.OnlyAsync(repo.Root, "nonsense", whole, mine));
+    }
+
+    [Fact]
+    public async Task A_repository_without_a_commit_can_have_only_some_files_reviewed()
+    {
+        using var repo = new TempRepo();
+        repo.Write("mine.txt", "x\n");
+        repo.Write("theirs.txt", "x\n");
+        var snapshots = new TeamSnapshots();
+        var whole = (await snapshots.SnapshotAsync(repo.Root))!;
+        var only = await snapshots.OnlyAsync(repo.Root, TeamSnapshots.EmptyTree, whole, ["mine.txt"]);
+        Assert.Equal("mine.txt", repo.Git("ls-tree", "-r", "--name-only", only!).Trim());
     }
 
     [Fact]

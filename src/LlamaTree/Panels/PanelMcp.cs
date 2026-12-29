@@ -243,6 +243,10 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
     {
         var t = teams!;
         string? Arg(string name) => args.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        // Null when it isn't given: an empty list says there are none.
+        List<string>? Names(string name) => !args.TryGetProperty(name, out var v) ? null
+            : v.ValueKind == JsonValueKind.Array ? v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
+            : v.ValueKind == JsonValueKind.String ? [v.GetString()!] : null;
         bool Flag(string name, bool fallback) => args.TryGetProperty(name, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : fallback;
         switch (tool)
         {
@@ -255,7 +259,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                     assignments = list.EnumerateArray().Where(a => a.ValueKind == JsonValueKind.Object).Select(a => (
                         a.TryGetProperty("to", out var to) && to.ValueKind == JsonValueKind.String ? to.GetString()! : "",
                         a.TryGetProperty("work", out var work) && work.ValueKind == JsonValueKind.String ? work.GetString()! : "")).ToList();
-                return await t.RunAsync(session, Arg("task"), Arg("notes"), assignments, Arg("verdict"));
+                return await t.RunAsync(session, Arg("task"), Arg("notes"), assignments, Arg("verdict"), Names("files"), Names("leave_out"));
             }
             case "team_ask":
             {
@@ -263,7 +267,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                     ? who.ValueKind == JsonValueKind.Array ? who.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
                     : who.ValueKind == JsonValueKind.String ? [who.GetString()!] : []
                     : new List<string>();
-                return t.Ask(session, to, Arg("prompt"), Flag("include_changes", true));
+                return t.Ask(session, to, Arg("prompt"), Flag("include_changes", true), Names("files"));
             }
             case "team_wait":
             {
@@ -275,7 +279,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             case "team_read":
                 return t.Read(session, Arg("file"), args.TryGetProperty("from", out var start) && start.ValueKind == JsonValueKind.Number ? (int)Math.Clamp(start.GetDouble(), 0, int.MaxValue) : 0);
             case "team_answer":
-                return t.Answer(session, Arg("handoff"), Arg("answer"), Arg("verdict"), Arg("question"));
+                return t.Answer(session, Arg("handoff"), Arg("answer"), Arg("verdict"), Arg("question"), Names("files"));
             case "team_reply":
                 return t.Reply(session, Arg("member"), Arg("answer"));
             case "workflow_design":
@@ -592,6 +596,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                 "task": { "type": "string", "description": "The person's task, in full, written to make sense on its own to an agent that hasn't seen this conversation. Give it when a task starts; leave it out to carry on with the same one." },
                 "notes": { "type": "string", "description": "What you hand in for your own part: what you changed, fixed or found, and what you disagree with and why; written for whoever acts next. At a pause: what the person decided." },
                 "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "Only when your part asks for a verdict: clean when nothing needs fixing." },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Only when the workflow reviews this session's changes alone (you're told so): every file you created, changed, renamed (both names) or deleted since you last handed in; [] if none. Not other sessions' files." },
+                "leave_out": { "type": "array", "items": { "type": "string" }, "description": "In such a workflow: files to take out of the review again, when the person asks for that or one was listed by mistake." },
                 "assignments": {
                   "type": "array",
                   "description": "A piece of its own for collaborators of the step to come, when the workflow has you split the work.",
@@ -625,7 +631,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
               "properties": {
                 "to": { "type": "array", "items": { "type": "string" }, "description": "Collaborators' names (team_status lists them), or [\"all\"]." },
                 "prompt": { "type": "string", "description": "What to do or answer, written to make sense on its own." },
-                "include_changes": { "type": "boolean", "default": true, "description": "Give them a snapshot of the current changes to read." }
+                "include_changes": { "type": "boolean", "default": true, "description": "Give them a snapshot of the current changes to read." },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "As in team_run: files of yours to add to the review." }
               },
               "required": ["to", "prompt"]
             }
@@ -660,6 +667,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                 "handoff": { "type": "string", "description": "The hand-off's id, from its first line." },
                 "answer": { "type": "string", "description": "Your reply in full, as the hand-off asked for it, written to stand on its own." },
                 "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "Only when the hand-off asks for a verdict: clean when nothing needs fixing." },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Only when the hand-off asks for it: every file you created, changed, renamed (both names) or deleted; [] if none." },
                 "question": { "type": "string", "description": "In place of answer, when you can't finish without a decision that is the person's: what you need decided, and what you did meanwhile. Your part stays open and the answer comes back to you as a new hand-off." }
               },
               "required": ["handoff"]

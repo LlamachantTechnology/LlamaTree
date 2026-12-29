@@ -63,7 +63,7 @@ Each collaborator is started when its turn comes, as a session of its own in the
 
 **Is it finished, or between steps?** Sessions can all be idle in between, so the lead's tile says which: **Step 2 of 5** while the workflow is under way, **Your decision** at a pause, **Workflow stopped** when someone didn't finish, and **Workflow finished**, in green, once every step is done. The Team panel and its tab say the same. When a workflow finishes and you're in another session, a message says so for a moment; in another window, a notification does, if you've turned on *Show a notification* in the Theme menu. The lead may still be writing its report to you then.
 
-**What a reviewer is given.** The task, and a snapshot of the lead's folder exactly as it is: uncommitted edits and new files included. LlamaTree records it as a Git commit that no branch points to, without touching your branch, your staged changes or your files, and tells the reviewer the two commit ids to compare (`git diff <before> <snapshot>`) along with the list of files that differ. Everyone in a step gets the same snapshot, and each answer is labelled with the snapshot it covers. On a recheck, the reviewer is also told how to see only what changed since the snapshot it read before. In a folder outside Git there's no snapshot: reviewers are told to read the files as they are. For which files a snapshot holds, see [Ignored files and secrets](#ignored-files-and-secrets).
+**What a reviewer is given.** The task, and a snapshot of the lead's folder exactly as it is: uncommitted edits and new files included. LlamaTree records it as a Git commit that no branch points to, without touching your branch, your staged changes or your files, and tells the reviewer the two commit ids to compare (`git diff <before> <snapshot>`) along with the list of files that differ. Everyone in a step gets the same snapshot, and each answer is labelled with the snapshot it covers. On a recheck, the reviewer is also told how to see only what changed since the snapshot it read before. In a folder outside Git there's no snapshot: reviewers are told to read the files as they are. To have only this session's changes reviewed, see [When other sessions work in the same folder](#when-other-sessions-work-in-the-same-folder). For which files a snapshot holds, see [Ignored files and secrets](#ignored-files-and-secrets).
 
 **Long answers.** A hand-off is typed into a terminal, so it carries only so much. Everything handed in, and a long task, is also kept whole; a hand-off that cuts something short says so, and the AI reads the rest with LlamaTree's `team_read` tool, which gives a team only its own. The files themselves are in LlamaTree's data folder, outside your project, where some AIs would ask you before opening them.
 
@@ -74,6 +74,16 @@ Each collaborator is started when its turn comes, as a session of its own in the
 **A collaborator with a question for you.** A collaborator that can't finish without a decision of yours hands in its question in place of an answer. Its row says *Has a question*, and its part of the step stays open. The lead asks you in its own session and gives the collaborator your answer (`team_reply`); the collaborator then carries on where it stopped.
 
 **When one fails.** The row says *Failed*, with the step it didn't finish and why (its AI stopped, it never took the hand-off, it ran out of time). The others' answers are kept. **Retry** on its row asks the lead to run only that collaborator again, on the same snapshot the others had, and the workflow carries on from there. A collaborator whose session is still working, or waiting at a prompt, isn't retried until it's idle: the retry is refused with the reason, and nothing changes.
+
+## When other sessions work in the same folder
+
+A reviewer is normally given every change in the lead's folder, whoever made it. If you run several sessions in one folder, set **What's reviewed** to *Only this session's changes* when you start the workflow, in New session or in **Start a workflow…**. Your choice is remembered for the next one.
+
+- **The lead's AI says which files it changed** each time it hands in work, and a collaborator that changes files in the same folder does too. A file changed later, by a fix say, joins the review then.
+- **Reviewers are given only those files**, compared with how they were when the task began. Other sessions' changes stay out, committed or not. So do they for rechecks, and for steps skipped when nothing has changed.
+- **The Team panel lists them**, under *Only this session's changes*, with any other changed files that were left out. Look there for one the lead forgot. To add a file or leave one out, tell the lead.
+
+It goes by whole files: if two sessions change the same file, the reviewer sees both sessions' changes to it. It also goes by what the AI says, so a file it doesn't list isn't reviewed. And reviewers work in the same folder, so they can still open the other files there, though they're told those aren't part of the review. To keep sessions fully apart, give each a [worktree](git.md) of its own.
 
 ## Ignored files and secrets
 

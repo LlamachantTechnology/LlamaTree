@@ -5778,6 +5778,18 @@ function workflowPicker(leadCommand, blocked, { none = true, value = '' } = {}) 
   const select = h('select', {});
   const why = h('div', { class: 'help' });
   const view = h('div', { class: 'wf-preview' });
+  // What its reviewers are given: remembered, as someone with several sessions in one folder wants it every time.
+  const scope = h('select', {}, h('option', { value: '' }, 'Everything changed in the folder'), h('option', { value: 'own' }, 'Only this session’s changes'));
+  scope.value = store.get('workflowReviews', '') === 'own' ? 'own' : '';
+  const scopeNote = h('div', { class: 'help' });
+  const explain = () => {
+    scopeNote.textContent = scope.value === 'own'
+      ? 'For when other sessions are changing files in the same folder. This session’s AI says which files it changed; the Team panel lists them, and what was left out.'
+      : 'Reviewers see every change in the folder, including those other sessions make there.';
+  };
+  scope.addEventListener('change', explain);
+  explain();
+  const reviews = h('div', { class: 'wf-reviews' }, h('label', {}, 'What’s reviewed'), comboSelect(scope), scopeNote);
   const edit = h('button', { class: 'btn', type: 'button' }, 'Edit…');
   const tools = h('div', { class: 'inline wf-tools' }, edit);
   const current = () => state.workflows.find((w) => w.id === chosen) ?? null;
@@ -5798,6 +5810,7 @@ function workflowPicker(leadCommand, blocked, { none = true, value = '' } = {}) 
     const stop = blocked();
     const w = current();
     select.disabled = !!stop && !w;
+    reviews.hidden = !w || !!stop;
     why.classList.toggle('form-error', !!stop && !!w);
     edit.hidden = !w;
     edit.textContent = w?.builtIn ? 'Change a copy…' : 'Edit…';
@@ -5828,8 +5841,14 @@ function workflowPicker(leadCommand, blocked, { none = true, value = '' } = {}) 
   refresh();
 
   return {
-    el: h('div', { class: 'field wf-field' }, h('label', {}, 'Workflow'), h('div', { class: 'inline' }, comboSelect(select), tools), why, view),
+    el: h('div', { class: 'field wf-field' }, h('label', {}, 'Workflow'), h('div', { class: 'inline' }, comboSelect(select), tools), why, view, reviews),
     refresh,
+    /** Whether its reviewers are given only this session's own changes; remembered for the next one. */
+    ownChanges() {
+      if (!current()) return undefined;
+      store.set('workflowReviews', scope.value);
+      return scope.value === 'own' || undefined;
+    },
     /** The workflow's id to start with, or null for one AI. Throws, in words for the form, when it can't start as it is. */
     value() {
       const w = current();
@@ -5876,7 +5895,7 @@ function showStartWorkflowDialog(s) {
     error.hidden = true;
     try {
       const workflow = picker.value();
-      await request('team.start', { id: s.id, workflow, task: task.value.trim() || undefined });
+      await request('team.start', { id: s.id, workflow, task: task.value.trim() || undefined, ownChanges: picker.ownChanges() });
       closeModal();
       expand(s.id);
     } catch (e) { error.hidden = false; error.textContent = e.message; }
@@ -6279,7 +6298,7 @@ function showAddDialog(mode = 'new', from = null) {
     try { workflow = team.value() ?? undefined; } catch (e) { error.hidden = false; error.textContent = e.message; return; }
     const list = [{
       directory: d, name: name.value.trim(), command: cmd, prompt: firstPrompt ? firstPrompt.value.trim() : undefined,
-      conversation: mode === 'resume' ? picked?.sessionId : undefined, startWithApp, workflow,
+      conversation: mode === 'resume' ? picked?.sessionId : undefined, startWithApp, workflow, ownChanges: workflow && team.ownChanges(),
     }];
     if (mode === 'new' && !wtHost.hidden && wtHost.dataset.for === d) {   // only ticks made for this folder
       for (const cb of wtHost.querySelectorAll('input[type=checkbox]:checked')) {
