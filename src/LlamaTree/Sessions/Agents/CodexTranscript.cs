@@ -33,14 +33,14 @@ internal static partial class CodexTranscript
                         turns[^1].Items.Add(new ConversationItem("text", ConversationReader.Clip(text.Trim(), ConversationReader.MaxTextChars)));
                 break;
             case "function_call" when turns.Count > 0:
-                turns[^1].Items.Add(Tool(Str(p, "name"), ArgumentsDetail(Str(p, "arguments"))));
+                turns[^1].Items.Add(Tool(Str(p, "name"), ArgumentsDetail(Str(p, "arguments")), Str(p, "arguments")));
                 break;
             case "custom_tool_call" when turns.Count > 0:
-                turns[^1].Items.Add(Tool(Str(p, "name"), InputDetail(Str(p, "input"))));
+                turns[^1].Items.Add(Tool(Str(p, "name"), InputDetail(Str(p, "input")), Str(p, "input")));
                 break;
             case "local_shell_call" when turns.Count > 0:
                 var command = ConversationReader.Obj(p, "action", out var action) && action.TryGetProperty("command", out var c) ? Words(c) : null;
-                turns[^1].Items.Add(Tool("shell", command));
+                turns[^1].Items.Add(Tool("shell", command, command));
                 break;
         }
     }
@@ -56,8 +56,10 @@ internal static partial class CodexTranscript
         return parts.Count > 0 ? string.Join("\n", parts) : null;
     }
 
-    private static ConversationItem Tool(string? name, string? detail) =>
-        new("tool", ConversationReader.Clip((detail ?? "").ReplaceLineEndings(" ").Trim(), ConversationReader.MaxToolChars), name ?? "tool");
+    /// <param name="full">The call's input as Codex wrote it, kept whole for whoever answers its permission prompt.</param>
+    private static ConversationItem Tool(string? name, string? detail, string? full) =>
+        new("tool", ConversationReader.Clip((detail ?? "").ReplaceLineEndings(" ").Trim(), ConversationReader.MaxToolChars), name ?? "tool",
+            string.IsNullOrWhiteSpace(full) ? null : ConversationReader.Clip(full.Trim(), ConversationReader.MaxFullChars));
 
     private static readonly string[] ArgumentKeys = ["cmd", "command", "file_path", "path", "pattern", "url", "query", "task_name", "target"];
 

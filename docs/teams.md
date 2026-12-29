@@ -57,7 +57,7 @@ A reviewer that gives no verdict counts as having findings.
 
 The lead's tile says **Team of 3** (or however many), and a **Team** panel beside its terminal shows the workflow's steps with the place it has reached, then everyone: name, role, state, and the answer each gave, which opens under its row. The lead starts by telling you the team is ready. Type the task there, once.
 
-Each collaborator is started when its turn comes, as a session of its own in the same project, running the AI the workflow gives it. You can open it and watch. LlamaTree makes the hand-offs: it gives the collaborator the task, its part of the step, what the step before produced, and the changes; waits for it; and brings its answer back to the lead. A collaborator hands its answer in with a `team_answer` tool when it's done; one whose AI doesn't call it is answered from what it last said in its own session, once it has gone quiet.
+Each collaborator is started when its turn comes, as a session of its own in the same project, running the AI the workflow gives it. You can open it and watch. LlamaTree makes the hand-offs: it gives the collaborator the task, its part of the step, what the step before produced, and the changes; waits for it; and brings its answer back to the lead. A collaborator hands its answer in with a `team_answer` tool when it's done; one whose AI doesn't call it is answered from what it last said in its own session, once it has gone quiet. The lead is told to keep waiting meanwhile: not to stop, or give you a result as the team's, until each collaborator of the step has handed in, failed, or needs you.
 
 **The lead's own parts.** When a step has a part for the lead, LlamaTree tells it so, and the lead hands in what it did before the workflow moves on. Between those, the workflow carries on by itself from one collaborators' step to the next.
 
@@ -67,9 +67,11 @@ Each collaborator is started when its turn comes, as a session of its own in the
 
 **The report.** The workflows that come with LlamaTree end with the lead's report: what changed, what each reviewer found (and who), what was fixed, which checks ran, and what's unresolved. What's still disputed when a repeat has run as often as it may comes to you rather than going round again.
 
-**A collaborator that needs you.** Its row says *Needs your answer* when its session is waiting at a permission prompt, or at a question its AI asks as it starts: whether to trust the folder, an update, signing in. Answer it in that collaborator's session and the work carries on. A lead that isn't waiting for the step is told which collaborator needs you, so it can say so. If the lead had already stopped to tell you about it, LlamaTree tells the lead when the collaborators are done, so it picks the results up without being asked.
+**A collaborator that needs you.** Its row says *Needs your answer* when its session is waiting at a permission prompt, or at a question its AI asks as it starts: whether to trust the folder, an update, signing in. Answer it in that collaborator's session and the work carries on. A lead that isn't waiting for the step is told which collaborator needs you, each time it comes to a prompt, so it can say so; a lead that is waiting hears of it at once. If the lead had already stopped to tell you about it, LlamaTree tells the lead when the collaborators are done, so it picks the results up without being asked.
 
-**When one fails.** The row says *Failed*, with the step it didn't finish and why (its AI stopped, it never took the hand-off, it ran out of time). The others' answers are kept. **Retry** on its row asks the lead to run only that collaborator again, on the same snapshot the others had, and the workflow carries on from there.
+**A collaborator with a question for you.** A collaborator that can't finish without a decision of yours hands in its question in place of an answer. Its row says *Has a question*, and its part of the step stays open. The lead asks you in its own session and gives the collaborator your answer (`team_reply`); the collaborator then carries on where it stopped.
+
+**When one fails.** The row says *Failed*, with the step it didn't finish and why (its AI stopped, it never took the hand-off, it ran out of time). The others' answers are kept. **Retry** on its row asks the lead to run only that collaborator again, on the same snapshot the others had, and the workflow carries on from there. A collaborator whose session is still working, or waiting at a prompt, isn't retried until it's idle: the retry is refused with the reason, and nothing changes.
 
 ## Reopening
 
@@ -90,7 +92,7 @@ Collaborators are sessions started by the lead, so Permissions › **Agents** ap
 - One step runs at a time for a team; things happen at the same time within a step.
 - A step can't be skipped by which files changed (only by whether any did), and repeats can't be nested.
 - The collaborators' sessions stay open when a workflow finishes, ready for the next task. To have them closed instead, tick *Close the collaborators' sessions when the workflow finishes* in the designer: their conversations are kept, a worktree one worked in stays, and a new task starts them afresh. A session that isn't allowed to close the sessions it started (see Permissions) leaves them open and says so.
-- A participant may take up to 45 minutes over one step before it counts as failed, or the time the workflow sets (*Minutes a step*, at the top of the designer).
+- A participant may take up to 45 minutes over one step before it counts as failed, or the time the workflow sets (*Minutes a step*, at the top of the designer). The time it waits at a permission prompt, or for your answer to its question, isn't counted; one prompt or question may wait up to four hours.
 - The lead's AI gives the task and hands in its parts by calling LlamaTree's tools (`team_run`, `team_wait`, `team_ask`, `team_retry`, `team_status`), which every agent session gets from LlamaTree's built-in server. If it ignores its team, remind it: "hand this to the team".
 - A session started before LlamaTree was updated to a version with workflows doesn't have those tools until it's restarted.
 - Snapshots are commits nothing refers to. Git clears them out by itself in time (about two weeks, by default).

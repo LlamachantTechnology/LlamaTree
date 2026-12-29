@@ -316,6 +316,7 @@ public class TeamTests
 
         var briefing = TeamPrompts.Briefing(team);
         Assert.Contains("Codex: Code reviewer", briefing);
+        Assert.Contains(TeamPrompts.KeepWaiting, briefing);   // told once at the start, and again each time a wait is up
         Assert.Contains("2. Review: Codex (Code reviewer)", briefing);
         Assert.Contains("Steps 3 to 4 repeat", briefing);
         Assert.Contains("team_run", briefing);
@@ -580,7 +581,9 @@ public class TeamTests
         var grok = await Asked("grok");
         Assert.Contains("What came before (step \"Build\")", grok.Prompt);
         Assert.Contains("IMPLEMENTED: retry loop", grok.Prompt);   // the lead's output, as the one before it
-        Assert.Contains("is under way", await runner.WaitAsync("lead", TimeSpan.FromMilliseconds(50)));
+        var waiting = await runner.WaitAsync("lead", TimeSpan.FromMilliseconds(50));
+        Assert.Contains("is under way", waiting);
+        Assert.Contains("when team_wait says one is still working, call it again", waiting);   // a wait that's up isn't the end of the step
         grokMayAnswer.SetResult();
 
         var end = await Finish();
@@ -896,7 +899,8 @@ public class TeamTests
         var never = new TaskCompletionSource<string?>();
         host.Answer = (_, _) => never.Task;
         await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
-        await Task.Delay(300);   // Codex is working
+        // Codex is working: however slow the machine, its session has been seen at work before LlamaTree closes.
+        for (var i = 0; i < 400 && (host.Started.IsEmpty || control.StatusOf(host.Started.Single().Id) != SessionControl.Working); i++) await Task.Delay(25);
 
         var reopened = NewRunner(new TeamStore(temp.File("teams.json")));
         Assert.Contains("LlamaTree closed before it finished", reopened.Status("lead"));
@@ -906,6 +910,170 @@ public class TeamTests
         runner = reopened;
         runner.Retry("lead", null);
         Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_retry_of_a_collaborator_still_at_work_or_at_a_prompt_changes_nothing_until_its_session_is_idle()
+    {
+        await Make("review");
+        var late = new TaskCompletionSource<string?>();
+        host.Answer = (_, _) => late.Task;
+        runner.MemberTimeout = TimeSpan.FromMilliseconds(400);
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        Assert.Contains("=== Codex (Code reviewer): FAILED", await Finish());   // out of time, its session still working
+        var codex = host.Started.Single().Id;
+
+        var working = Assert.Throws<ControlException>(() => runner.Retry("lead", null));
+        Assert.Contains("still working", working.Message);
+        Assert.Contains("Nothing was changed", working.Message);
+        Assert.Contains("=== Codex (Code reviewer): FAILED", runner.Status("lead"));   // the failure is as it was
+        Assert.DoesNotContain(host.Typed, t => t.Id == codex);
+
+        control.SetStatus(codex, SessionControl.Asking);
+        var asking = Assert.Throws<ControlException>(() => runner.Retry("lead", "Codex"));
+        Assert.Contains("answer_prompt", asking.Message);
+        Assert.Contains("=== Codex (Code reviewer): FAILED", runner.Status("lead"));
+        Assert.DoesNotContain(host.Typed, t => t.Id == codex);
+
+        // Its prompt answered, it finishes what it was at and is idle: the retry is sent, once.
+        control.SetStatus(codex, SessionControl.Working);
+        late.SetResult("Codex: late");
+        for (var i = 0; i < 200 && control.StatusOf(codex) != SessionControl.Done; i++) await Task.Delay(20);
+        host.Answer = (name, _) => Task.FromResult<string?>($"{name}: fine");
+        runner.MemberTimeout = TimeSpan.FromSeconds(20);
+        runner.Retry("lead", null);
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+        Assert.Single(host.Typed, t => t.Id == codex);
+    }
+
+    /// <summary>A collaborator that works, sits at a permission prompt for <paramref name="prompt"/>, then works on to its answer.</summary>
+    private void AnswersAfterAPrompt(TimeSpan prompt) => host.Answer = async (name, _) =>
+    {
+        if (!name.Contains("Codex")) return "noted";   // the lead, told something
+        var id = host.Started.Single().Id;
+        await Task.Delay(150);
+        control.SetStatus(id, SessionControl.Asking);
+        await Task.Delay(prompt);
+        control.SetStatus(id, SessionControl.Working);
+        await Task.Delay(150);
+        return $"{name}: fine";
+    };
+
+    [Fact]
+    public async Task The_time_a_collaborator_sits_at_a_permission_prompt_isnt_counted_against_its_limit()
+    {
+        await Make("review");
+        // Longer at the prompt than its whole limit, and a limit several times the work around the prompt (some 300 ms,
+        // and whatever a slow computer adds): only the time at the prompt can be what's over it.
+        runner.MemberTimeout = TimeSpan.FromSeconds(3);
+        AnswersAfterAPrompt(TimeSpan.FromSeconds(5));
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_permission_prompt_nobody_answers_has_a_limit_of_its_own()
+    {
+        await Make("review");
+        runner.PromptWait = TimeSpan.FromMilliseconds(400);
+        AnswersAfterAPrompt(TimeSpan.FromMilliseconds(5000));
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var failed = await Finish();
+
+        Assert.Contains("=== Codex (Code reviewer): FAILED", failed);
+        Assert.Contains("permission prompt wasn't answered", failed);
+    }
+
+    [Fact]
+    public async Task A_lead_that_isnt_waiting_is_told_of_each_permission_prompt_of_one_hand_off()
+    {
+        await Make("review");
+        host.Answer = async (name, _) =>
+        {
+            if (!name.Contains("Codex")) return "noted";   // the lead, told of a prompt
+            var id = host.Started.Single().Id;
+            for (var prompt = 0; prompt < 2; prompt++)
+            {
+                await Task.Delay(150);
+                control.SetStatus(id, SessionControl.Asking);
+                // Answered once the lead has been told of this one.
+                for (var i = 0; i < 400 && host.Typed.Count(t => t.Id == "lead" && t.Text.Contains("waiting for the person")) <= prompt; i++) await Task.Delay(25);
+                control.SetStatus(id, SessionControl.Working);
+            }
+            await Task.Delay(100);
+            return $"{name}: fine";
+        };
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");   // and the lead ended its turn
+        for (var i = 0; i < 600 && control.StatusOf(host.Started.FirstOrDefault().Id ?? "") != SessionControl.Done; i++) await Task.Delay(25);
+
+        Assert.Equal(2, host.Typed.Count(t => t.Id == "lead" && t.Text.Contains("waiting for the person")));
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_lead_waiting_in_team_wait_hears_of_a_permission_prompt_at_once()
+    {
+        await Make("review");
+        AnswersAfterAPrompt(TimeSpan.FromSeconds(4));
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var told = await runner.WaitAsync("lead", TimeSpan.FromSeconds(30));
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(3), $"team_wait returned after {watch.Elapsed.TotalSeconds:0.0} s");
+        Assert.Contains("waiting for the person", told);
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    /// <summary>Waits until the lead is shown a collaborator's question; what it was told then.</summary>
+    private async Task<string> Question()
+    {
+        for (var i = 0; i < 300; i++)
+        {
+            var text = await runner.WaitAsync("lead", TimeSpan.FromMilliseconds(100));
+            if (text.Contains("--- question ---")) return text;
+        }
+        throw new TimeoutException("No question came to the lead.");
+    }
+
+    [Theory]
+    [InlineData(true)]    // handed in with team_answer (question)
+    [InlineData(false)]   // said in its reply, by an agent without the tool
+    public async Task A_question_handed_in_keeps_the_part_open_until_the_lead_gives_the_persons_answer(bool tool)
+    {
+        await Make("review");
+        host.Answer = (name, prompt) =>
+        {
+            if (!name.Contains("Codex")) return Task.FromResult<string?>("noted");
+            if (prompt.Contains("The answer to your question")) return Task.FromResult<string?>("Codex: reviewed, with spaces");
+            if (!tool) return Task.FromResult<string?>("needs_owner_answer:\n  - question: Tabs or spaces?");
+            runner.Answer(host.Started.Single().Id, HandoffOf(prompt), null, null, "Tabs or spaces?");
+            return Task.FromResult<string?>("I've asked.");
+        };
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var asked = await Question();
+
+        Assert.Contains("Tabs or spaces?", asked);
+        Assert.Contains("team_reply", asked);
+        Assert.Contains("is under way", asked);   // the step isn't over, and nothing counts as Codex's answer
+        Assert.DoesNotContain("=== Codex (Code reviewer): done", asked);
+        await Assert.ThrowsAsync<ControlException>(() => runner.RunAsync("lead", null, "carry on"));
+        Assert.Throws<ControlException>(() => runner.Reply("lead", "Codex", " "));   // no answer given
+
+        Assert.Contains("carries on", runner.Reply("lead", null, "Spaces."));
+        var done = await Finish();
+
+        Assert.Contains("=== Codex (Code reviewer): done", done);
+        Assert.Contains("Codex: reviewed, with spaces", done);
+        Assert.DoesNotContain("FAILED", done);
+        var reply = Assert.Single(host.Typed, t => t.Id == host.Started.Single().Id);
+        Assert.Contains("Spaces.", reply.Text);
+        Assert.Throws<ControlException>(() => runner.Reply("lead", null, "Again"));   // nothing waits for one any more
     }
 
     [Fact]

@@ -6,7 +6,8 @@ using System.Text.RegularExpressions;
 namespace LlamaTree.Sessions;
 
 /// <summary>One part of Claude's answer: a block of Markdown text, or a one-line summary of a tool call.</summary>
-internal sealed record ConversationItem(string Kind, string Text, string? Tool = null);
+/// <param name="Full">A tool call's input in full (up to <see cref="ConversationReader.MaxFullChars"/>), where <paramref name="Text"/> is only its telling part, cut short.</param>
+internal sealed record ConversationItem(string Kind, string Text, string? Tool = null, string? Full = null);
 
 /// <summary>A prompt the user sent and everything Claude answered until the next one.</summary>
 internal sealed class ConversationTurn
@@ -73,6 +74,8 @@ internal static partial class ConversationReader
 {
     internal const int MaxTextChars = 100_000;
     internal const int MaxToolChars = 200;
+    /// <summary>How much of a tool call's input is kept in full, for whoever answers its permission prompt.</summary>
+    internal const int MaxFullChars = 8_000;
 
     private sealed class Cached
     {
@@ -315,7 +318,8 @@ internal static partial class ConversationReader
                             items.Add(new ConversationItem("text", Clip(text.Trim(), MaxTextChars)));
                             break;
                         case "tool_use":
-                            items.Add(new ConversationItem("tool", ToolDetail(part), Str(part, "name") ?? "tool"));
+                            items.Add(new ConversationItem("tool", ToolDetail(part), Str(part, "name") ?? "tool",
+                                Obj(part, "input", out var whole) ? Clip(whole.GetRawText(), MaxFullChars) : null));
                             break;
                     }
                 }

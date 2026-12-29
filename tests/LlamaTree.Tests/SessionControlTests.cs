@@ -14,7 +14,7 @@ public class SessionControlTests
         public readonly List<(string Id, string Text)> Typed = [];
         public readonly List<(string Id, string Keys)> Keys = [];
         public readonly List<string> Stopped = [];
-        public string? Pending;
+        public string? Pending, PendingFull, PendingId;
 
         public IReadOnlyList<ControlSession> Sessions() => [.. List];
 
@@ -83,7 +83,7 @@ public class SessionControlTests
             if (lent.ContainsKey(id)) Exit(id);   // the others stay as the tests left them
         }
         public void Remove(string id) => List.RemoveAll(s => s.Id == id);
-        public SessionReport? Report(string id) => new("do it", "done it", Pending);
+        public SessionReport? Report(string id) => new("do it", "done it", Pending, PendingFull, PendingId);
     }
 
     private readonly FakeHost host = new();
@@ -294,6 +294,30 @@ public class SessionControlTests
         control.SetStatus(id, SessionControl.Asking);
         Assert.Throws<ControlException>(() => control.Answer("a", id, approve: true));
         Assert.Single(host.Keys);
+    }
+
+    [Fact]
+    public async Task An_answer_names_the_prompt_that_was_read_and_nothing_is_answered_when_the_session_is_at_another()
+    {
+        var id = await StartAllowed();
+        var start = new string('a', 300);   // two requests alike for longer than the 200 characters shown of one
+        var first = SessionControl.PromptId(0, 3, "exec", start + " --target one");
+        var second = SessionControl.PromptId(0, 3, "exec", start + " --target two");
+        Assert.NotEqual(first, second);
+        (host.Pending, host.PendingFull, host.PendingId) = ("exec: " + start[..200] + "…", start + " --target one", first);
+        control.SetStatus(id, SessionControl.Asking);
+
+        var shown = control.Describe("a", id);
+        Assert.Contains("--target one", shown);   // the request whole, not only its start
+        Assert.Contains(first, shown);
+
+        Assert.Contains("Say which prompt", Assert.Throws<ControlException>(() => control.Answer("a", id, approve: true)).Message);
+        (host.PendingFull, host.PendingId) = (start + " --target two", second);   // it has come to another prompt meanwhile
+        Assert.Contains("another prompt", Assert.Throws<ControlException>(() => control.Answer("a", id, approve: true, prompt: first)).Message);
+        Assert.Empty(host.Keys);   // nothing was pressed in its terminal
+
+        control.Answer("a", id, approve: false, prompt: second);
+        Assert.Equal((id, "\x1b"), host.Keys.Single());
     }
 
     [Fact]

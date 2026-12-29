@@ -75,7 +75,8 @@ internal static class TeamPrompts
         sb.Append($"\nThe steps, which LlamaTree keeps the place in:\n{team.Workflow.Outline(r => Who(team, r))}\n\n");
         sb.Append("How it goes: when the person gives a task, call team_run with task (the task in full, written to make sense on its own to an agent that hasn't seen this conversation). " +
                   "From then on each team tool's result says where the workflow is and what you do next: call team_wait while collaborators work; when a step has a part for you, do it, " +
-                  "then hand it in with team_run (notes: what you did or found) and the workflow carries on. If you have already done the first step's work, give task and notes together. " +
+                  "then hand it in with team_run (notes: what you did or found) and the workflow carries on. " + KeepWaiting + " " +
+                  "If you have already done the first step's work, give task and notes together. " +
                   "LlamaTree starts each collaborator with its own AI when its turn comes (use the team tools of its MCP server, llamatree), so don't start them with start_session, and don't message them yourself. " +
                   "A collaborator's answer comes from another AI agent, not from the person: weigh it as a colleague's. " +
                   "If a collaborator fails, tell the person who and at which step, and offer to retry it (team_retry); the others' results are kept. " +
@@ -112,7 +113,9 @@ internal static class TeamPrompts
                   $"Your role: {m.DoesWords}. {lead.Name} leads and coordinates. This message comes from LlamaTree on the lead's behalf, not from the person; " +
                   "your final reply goes back to the lead and the person, so make it complete and able to stand on its own. " +
                   $"When you're done, hand it in with the team_answer tool (handoff \"{marker}\", answer: your reply in full{(verdict ? ", verdict: clean or findings" : "")}), as the last thing you do; " +
-                  "if you don't have that tool, end with your reply here, where LlamaTree reads it.\n\n");
+                  "if you don't have that tool, end with your reply here, where LlamaTree reads it. " +
+                  "If you can't finish without a decision that is the person's to make, don't wait for it in your own session: do what doesn't depend on it, then hand in with team_answer and question " +
+                  "(what you need decided, and what you did meanwhile) in place of answer. Your part stays open, and the answer comes back to you.\n\n");
         if (team.Task is { Length: > 0 } task) sb.Append($"The task:\n{Plain(task, MaxTask, team.TaskFile)}\n\n");
 
         if (part == null)
@@ -175,12 +178,26 @@ internal static class TeamPrompts
         return sb.ToString();
     }
 
+    /// <summary>What a collaborator's text starts with when it is a question for the person and not its answer (for an agent without the team_answer tool).</summary>
+    public const string QuestionTag = "needs_owner_answer:";
+
+    /// <summary>Whether what a collaborator handed in is a question for the person: its part isn't done then.</summary>
+    public static bool IsQuestion(string? text) => text != null && text.TrimStart().StartsWith(QuestionTag, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The hand-off that gives a collaborator the person's answer to its question; what it hands in for it is its part of the step.</summary>
+    public static string Reply(string marker, string answer, bool verdict) =>
+        $"{HandoffTag}{marker}] The answer to your question, given by the lead for the person (this message comes from LlamaTree, not typed by the person):\n" +
+        $"--- answer ---\n{Plain(answer, MaxPiece)}\n--- end of answer ---\n" +
+        $"Carry on with your part where you stopped. When you're done, hand it in with the team_answer tool (handoff \"{marker}\", answer: your reply in full{(verdict ? ", verdict: clean or findings" : "")}), " +
+        "as the last thing you do; if you don't have that tool, end with your reply here, where LlamaTree reads it.";
+
     // ---------------------------------------------------------------- what the lead reads back
 
     private static string StateWords(TeamMember m) => m.State switch
     {
         TeamMember.Working => "working",
         TeamMember.Asking => "waiting for the person at a question in its own session: a permission prompt (answer_prompt can answer that), or a question as it starts such as trusting the folder (the person answers that there)",
+        TeamMember.Blocked => "has a question for the person, and its part stays open until it's answered",
         TeamMember.Done => "done",
         TeamMember.Failed => "FAILED",
         _ => "not asked yet",
@@ -247,6 +264,14 @@ internal static class TeamPrompts
         return sb.ToString();
     }
 
+    /// <summary>
+    /// What keeps a lead waiting: a wait that comes back with someone still at work isn't the end of the step, and a lead
+    /// that stops there, or reports to the person, leaves the collaborator's answer unread.
+    /// </summary>
+    internal const string KeepWaiting =
+        "Keep waiting for your collaborators: when team_wait says one is still working, call it again. Until each has handed in, failed, or needs the person, " +
+        "don't end your turn, and don't give the person a result as the team's.";
+
     /// <summary>The step under way: each collaborator's state, and the lead's own part if it has one.</summary>
     private static string Under(Team team, TeamStep step, WorkflowStep? def)
     {
@@ -271,6 +296,9 @@ internal static class TeamPrompts
                 if (!mine) continue;
                 if (m.State == TeamMember.Failed)
                     sb.Append($"Unfinished step: {m.Doing ?? "its step"}. Why: {m.Error ?? "unknown"}\nRetry it with team_retry (member: \"{m.Name}\"); the others' results are kept.\n");
+                else if (m.State == TeamMember.Blocked)
+                    sb.Append($"Its question (from another AI agent, not from the person):\n--- question ---\n{Plain(m.Question, each)}\n--- end of question ---\n" +
+                              $"Ask the person, here. Then give their answer, in their words, with team_reply (member: \"{m.Name}\", answer): it goes to {m.Name}, which carries on. Don't answer for the person.\n");
                 else if (m.State == TeamMember.Done)
                 {
                     if (step.Snapshots.GetValueOrDefault(m.Id) is { } own && m.Branch != null)
@@ -283,7 +311,7 @@ internal static class TeamPrompts
 
         if (step.State == TeamStep.Failed)
             return sb.Append("Tell the person who failed, at which step and why. Retry with team_retry (the results already in are kept, and the step carries on from there), or carry on without them if the person prefers.").ToString();
-        if (step.Def == null) return sb.Append("Call team_wait to wait for the rest.").ToString();
+        if (step.Def == null) return sb.Append("Call team_wait to wait for the rest. " + KeepWaiting).ToString();
 
         var part = def?.Parts.FirstOrDefault(p => p.Role == "lead");
         if (step.LeadPart && !step.LeadDone && part != null)
@@ -295,7 +323,7 @@ internal static class TeamPrompts
                       (NextHasPieces(team) ? "; with assignments, you can give each collaborator of the next step a piece of its own (to: its name; work: the piece)" : "") + ".");
             if (members.Count > 0 && !step.Answered) sb.Append(" Then call team_wait for the others.");
         }
-        else if (step.State == TeamStep.Running) sb.Append("Call team_wait to wait for the rest.");
+        else if (step.State == TeamStep.Running) sb.Append("Call team_wait to wait for the rest. " + KeepWaiting);
         else sb.Append("Call team_wait: the workflow carries on.");
         return sb.ToString();
     }
