@@ -561,7 +561,30 @@ internal static partial class DotNetOrigin
     /// <paramref name="traceFolder"/> (outside the copy). The last three keep the build's helper processes from staying
     /// behind with the trace still open; they change how fast a build is, and not what it builds.
     /// </summary>
-    public static IReadOnlyDictionary<string, string> Environment(string traceFolder) => new Dictionary<string, string>
+    /// <remarks>
+    /// The test runner (VSTest) waits a tenth of a second for its test process to end once the tests are done, and
+    /// stops it then. A process stopped so has not finished writing what it loaded, and what is there of it is a part
+    /// (<see cref="Whole"/>), never strict. A test process on a busy machine takes longer than that to end in order,
+    /// so the same check would be strict one time and not the next. The runner is told to wait longer
+    /// (<see cref="TestHostShutdown"/>, the variable it reads for this), which changes no test's result: they are all
+    /// reported before. A process that doesn't end by then is stopped as before, and the step is not strict. Where
+    /// the environment the checks run in (<paramref name="ambient"/>; this process's where not given) already says how
+    /// long, that is left as it is.
+    /// </remarks>
+    public static IReadOnlyDictionary<string, string> Environment(string traceFolder, Func<string, string?>? ambient = null)
+    {
+        var given = Traced(traceFolder);
+        if (string.IsNullOrEmpty((ambient ?? System.Environment.GetEnvironmentVariable)(TestHostShutdown))) given[TestHostShutdown] = TestHostShutdownMs.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return given;
+    }
+
+    /// <summary>The variable VSTest reads for how long, in milliseconds, it waits for its test process to end before stopping it (100 where not set).</summary>
+    public const string TestHostShutdown = "VSTEST_TESTHOST_SHUTDOWN_TIMEOUT";
+
+    /// <summary>How long a traced step's test process is given to end in order.</summary>
+    public const int TestHostShutdownMs = 10_000;
+
+    private static Dictionary<string, string> Traced(string traceFolder) => new()
     {
         ["DOTNET_EnableEventPipe"] = "1",
         // The runtime's own provider, the loader's events only (keyword 8), at the level that includes them (4).

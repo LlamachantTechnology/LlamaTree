@@ -3952,6 +3952,36 @@ public class EngineeringOriginTests
     }
 
     /// <summary>
+    /// A test process that takes a while to end (here a thread of the tests' own that outlives them by two seconds) is
+    /// given the time to end in order: the runner would stop it a tenth of a second after the tests are done, and what
+    /// it wrote of its loads would then stop short, which is never strict. On a busy machine an ordinary test process
+    /// takes that long to end, so without this the same check is strict one time and not the next.
+    /// </summary>
+    [Fact]
+    public async Task Through_the_runner_a_test_process_that_is_slow_to_end_is_given_time_to_finish_what_it_writes_of_its_loads()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        const string Lingers = "public class BookingTests\n{\n    static BookingTests() => new System.Threading.Thread(() => System.Threading.Thread.Sleep(2000)) { IsBackground = false }.Start();\n    [Xunit.Fact] public void Contained() => Xunit.Assert.True(App.Booking.Overlap(9, 12, 10, 11));\n}\n";
+        f.Start([.. DotNetProject.Files("<").Where(file => file.Path != "tests/App.Tests/BookingTests.cs"), ("tests/App.Tests/BookingTests.cs", Lingers)]);
+        var candidate = f.Branch("work", ("src/App/Booking.cs", DotNetProject.Booking("<=")));
+        var profile = EngineeringVerificationTests.Fixture.Profile(new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-nologo", "--logger", "trx;LogFileName=tests.trx", "--results-directory", "TestResults"], TimeoutSeconds = 600, Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/tests.trx" });
+        using var own = new TempFolder();
+        var e = await new CheckRunner(f.Store, temp: own.Path).RunAsync(f.Repo.Root, f.Run, profile, candidate, f.Base, everyStep: true);
+        var step = e.Steps!.Single();
+        Assert.Equal((0, 1), (step.ExitCode, step.Executed));
+        Assert.True(step.Origin != null && OriginRules.Grade(step.Origin) == OriginGrade.Strict, (step.Origin == null ? "no origin" : OriginRules.Grade(step.Origin) + ": " + step.Origin.Loaded.Why) + "\n" + f.Log(e));
+    }
+
+    /// <summary>The time a traced step's test process is given to end is set only where the person's own environment doesn't say.</summary>
+    [Fact]
+    public void A_traced_steps_test_process_is_given_time_to_end_unless_the_environment_already_says_how_long()
+    {
+        Assert.Equal("10000", DotNetOrigin.Environment("x", _ => null)["VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"]);
+        Assert.False(DotNetOrigin.Environment("x", name => name == "VSTEST_TESTHOST_SHUTDOWN_TIMEOUT" ? "250" : null).ContainsKey("VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"));
+        Assert.Equal("1", DotNetOrigin.Environment("x", _ => "anything")["DOTNET_EnableEventPipe"]);
+    }
+
+    /// <summary>
     /// Through the runner, as a check is run: the same command on the same candidate is strict where all it printed was
     /// kept, and not where a line of it was too long to keep whole, though the report's count is read either way and the
     /// test file's name happens to have survived. What the runner said it tested is only as whole as what was kept.
