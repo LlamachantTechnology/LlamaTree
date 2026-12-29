@@ -209,8 +209,17 @@ internal static class OriginRules
     /// where a step may be given it, and anything in it not read for certain leaves everything in doubt, as does a
     /// file or folder a command line names that can't be looked at. A step graded strict under 17 may rest on any of
     /// those, with nothing kept that tells: read as earlier rules' too.
+    /// 19: what wasn't read whole never reads better than the whole would: a step whose output wasn't kept whole (a
+    /// part dropped, a line shortened, the reading given up) isn't strict, where under 18 the names the runner gave
+    /// were left out and the rest decided without them; a file loaded with a "%" anywhere in its path is kept from the
+    /// trace however deep its escaping goes (under 18 one deeper than is taken off was dropped); a solution's lines
+    /// end at a carriage return alone too (under 18 such a solution read as naming no project), and any other
+    /// line-ending character in one leaves everything in doubt; the mark that leaves everything in doubt holds for the
+    /// whole step whatever the work changed, and where nothing is asked of the work (under 18 only a changed file met
+    /// it); and a trace its process still holds to write to is read as a part. A step graded strict under 18 may rest
+    /// on any of those, with nothing kept that tells: read as earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 18;
+    public const int PolicyVersion = 19;
 
     public static string Grade(StepOrigin o)
     {
@@ -1490,8 +1499,12 @@ internal static partial class DotNetOrigin
                     }
                     case ".sln":
                         if (!text.Contains("Microsoft Visual Studio Solution File", StringComparison.Ordinal)) { Mark(); return; }
-                        // Each project is one line, as MSBuild itself reads them; a folder of the solution (its own kind) is no project.
-                        foreach (var line in text.Split('\n').Select(l => l.Trim()).Where(l => l.StartsWith("Project(", StringComparison.Ordinal)))
+                        // Each project is one line, as MSBuild itself reads them: a line ends at a line feed, at a carriage return
+                        // alone, or at the two together. Any other character something may end a line at (next line, line and
+                        // paragraph separator, form feed, vertical tab) isn't worked out: everything is in doubt. A folder of
+                        // the solution (its own kind) is no project.
+                        if (text.IndexOfAny(['\u0085', '\u2028', '\u2029', '\f', '\v']) >= 0) { Mark(); return; }
+                        foreach (var line in text.Split(["\r\n", "\r", "\n"], StringSplitOptions.None).Select(l => l.Trim()).Where(l => l.StartsWith("Project(", StringComparison.Ordinal)))
                             if (Regex.Match(line, @"^Project\(""\{([0-9A-Fa-f\-]{36})\}""\)\s*=\s*""[^""]*""\s*,\s*""([^""]*)""\s*,\s*""\{[0-9A-Fa-f\-]{36}\}""$", RegexOptions.CultureInvariant) is not { Success: true } m) Mark();
                             else if (!m.Groups[1].Value.Equals("2150E333-8FDC-42A3-9474-1A3956D46DE8", StringComparison.OrdinalIgnoreCase)) Project(dir, m.Groups[2].Value);
                         break;
@@ -1854,15 +1867,15 @@ internal static partial class DotNetOrigin
         return Regex.IsMatch(path, regex.Append('$').ToString(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 
-    [GeneratedRegex(@"(?:[A-Za-z]:[\\/]|\\\\|/)[^\u0000-\u001f""<>|*?]*(?:\.(?:dll|exe)|%[0-9A-Fa-f]{2}[^\u0000-\u001f""<>|*?\\/]*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:[A-Za-z]:[\\/]|\\\\|/)[^\u0000-\u001f""<>|*?]*(?:\.(?:dll|exe)|%[^\u0000-\u001f""<>|*?]*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ModulePath();
 
     /// <summary>
     /// The files a trace names as loaded. The loader's events carry each file's full path as text (two bytes a
     /// character, ended by a zero); those are picked out of the stream as they are, at either alignment, without
     /// reading the rest of the format, which changes between versions of the runtime while the paths stay text.
-    /// A path whose last part has MSBuild's escaping in it ("Suite%2Edll") is kept too, whatever it ends with: what it
-    /// is called isn't worked out here, and whoever decides sees that it was loaded.
+    /// A path with a "%" anywhere in it ("Suite%2Edll", "100%/x") is kept too, whatever it ends with: what it is called
+    /// isn't worked out here, and whoever decides sees that it was loaded.
     /// </summary>
     internal static IReadOnlyList<string> ModulePaths(ReadOnlySpan<byte> trace)
     {
@@ -1891,22 +1904,34 @@ internal static partial class DotNetOrigin
     public static IReadOnlyList<ProcessLoads> Loads(string traceFolder, IReadOnlyCollection<string> names)
     {
         var wanted = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
-        // A file with a "%" anywhere in its path that is an assembly by its name, as written or with the escaping taken
-        // off, is kept whatever it is called: nothing here says what a build would call it, and the decision isn't strict on it.
-        static bool Percent(string path) => path.Contains('%') && OriginNames.Spellings(OriginPaths.NameOf(path)).Any(s => s.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
+        // A file with a "%" anywhere in its path is kept whatever it is called and however deep any escaping in it goes:
+        // nothing is taken off it to decide, nothing here says what a build would call it, and the decision isn't strict on it.
+        static bool Percent(string path) => path.Contains('%');
         var all = new List<ProcessLoads>();
         string[] traces;
         try { traces = Directory.Exists(traceFolder) ? Directory.GetFiles(traceFolder, "*.nettrace") : []; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return all; }
+        // Whether a trace is still held by something that may write to it (its process hasn't ended, or hasn't let go
+        // yet): asked by opening it in a way no writer allows, which Windows refuses while there is one; a moment is
+        // given for a process that is ending, once for all of them. Where the system doesn't say (Linux, macOS), it isn't known.
+        var waited = false;
+        bool Held(string trace)
+        {
+            for (var tries = 0; ; tries++)
+                try { using var alone = new FileStream(trace, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); return false; }
+                catch (FileNotFoundException) { return false; }
+                catch (IOException ex) when ((ex.HResult & 0xFFFF) is 32 or 33 && !waited && tries < 20) { Thread.Sleep(100); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { waited = true; return true; }
+        }
         foreach (var trace in traces.OrderBy(t => t, StringComparer.Ordinal))
         {
             byte[] bytes;
-            var cut = false;
+            var cut = Held(trace);
             try
             {
-                // A process that outlived the step may still hold its trace open: what it wrote so far is read.
+                // A process that outlived the step may still hold its trace open: what it wrote so far is read, and said to be only a part.
                 using var stream = new FileStream(trace, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                cut = stream.Length > MaxTrace;
+                cut |= stream.Length > MaxTrace;
                 bytes = new byte[Math.Min(stream.Length, MaxTrace)];
                 stream.ReadExactly(bytes);
             }
@@ -1942,7 +1967,12 @@ internal static partial class DotNetOrigin
     /// copy's application builds shows that the copy's build is what ran, and that is said. Null: nothing is held to
     /// it (a go on the commit a run starts from has no work to ask after).
     /// </param>
-    public static StepOrigin Decide(int step, BuildManifest build, IReadOnlyList<ProcessLoads> processes, IReadOnlyList<string> tested, int? executed, bool? windows = null, WorkChanged? work = null)
+    /// <param name="cut">
+    /// Whether what the step printed wasn't read whole (a part dropped for length, a line shortened, the step stopped
+    /// before it ended, or the reading of it given up): <paramref name="tested"/> may then not be every file the runner
+    /// named, and the step isn't shown to have tested the copy, whatever else is. Fewer names never read better.
+    /// </param>
+    public static StepOrigin Decide(int step, BuildManifest build, IReadOnlyList<ProcessLoads> processes, IReadOnlyList<string> tested, int? executed, bool? windows = null, WorkChanged? work = null, bool cut = false)
     {
         var onWindows = windows ?? OperatingSystem.IsWindows();
         var how = onWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -2105,6 +2135,14 @@ internal static partial class DotNetOrigin
                 ? $"The test process loaded {w.Path} ({Short(w.Hash)}), which is inside the copy and isn't what was built there ({builtAs}): a build left over, or one brought in."
                 : $"The test process loaded {w.Path} ({Short(w.Hash)}), which is outside the copy LlamaTree gave it and isn't what was built there ({builtAs}).");
         }
+        // What holds for the whole step, asked once here, before anything is asked of what the work changed and
+        // whether or not it changed anything: only the wrong code (above) is said before it.
+        else if (cut)
+            loaded = OriginFact.NotShown("What the step printed wasn't kept whole, so the files the runner said it tested may not be all of them: a name that would have told where the tests took their code from "
+                + "may be among what was left out. Have the step print less (a quieter verbosity, a report file for the tests) and what it prints can be read whole.");
+        else if (build.Loose?.Any(i => i.Item.Length == 0 && i.Pattern == Unread) == true)
+            loaded = OriginFact.NotShown("Something that says what the copy's builds are made of wasn't read for certain (a build file, a solution, a file or folder a command names, or a name written in a way that isn't worked out): "
+                + "a build may then put any file where a project's own build is expected, so nothing that was loaded is held to be what the copy's projects compile to, whatever the work changed.");
         else if (seen.Count == 0)
             loaded = OriginFact.NotShown(processes.Count == 0
                 ? tested.Count > 0 && tested.All(t => OriginPaths.Inside(t, build.Folder, windows))
@@ -2174,9 +2212,9 @@ internal static partial class DotNetOrigin
             var ran = await KeptProcess.RunAsync(step.Executable, step.Arguments, folder, Environment(traceFolder), step.TimeoutSeconds, ct);
             var executed = ran.Missing || ran.TimedOut ? null : TestReports.Read(step, ran.Output, folder, null, null, ran.Truncated).Executed;
             var build = Manifest(folder, tracked, given: Given(step));
-            var tested = TestReports.Tested(ran.Output);
+            var tested = TestReports.Tested(ran.Output, out var read);
             var loads = Loads(traceFolder, [.. build.Assemblies.Select(a => a.Name), .. tested.Select(OriginPaths.NameOf)]);
-            return (ran, Decide(index, build, loads, tested, executed, work: work));
+            return (ran, Decide(index, build, loads, tested, executed, work: work, cut: ran.Truncated || ran.TimedOut || ran.Missing || !read));
         }
         finally
         {

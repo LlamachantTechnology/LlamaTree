@@ -1286,7 +1286,7 @@ public class EngineeringOriginTests
 
         // Documentation is in doubt where an item that is built from couldn't be read; one that is only carried along (None) leaves it documentation.
         Not(Decide(Build(loose: [new("EmbeddedResource", DotNetOrigin.Unread)]), "docs/help.md", support, app), "The work changed docs/help.md");
-        Not(Decide(Build(loose: [new("", DotNetOrigin.Unread)]), "src/App/README.md", support, app), "The work changed src/App/README.md");
+        Not(Decide(Build(loose: [new("", DotNetOrigin.Unread)]), "src/App/README.md", support, app), "wasn't read for certain");   // the mark that leaves everything in doubt holds for the whole step, whatever changed
         Assert.Equal(OriginGrade.Strict, Grade(Decide(Build(loose: [new("None", DotNetOrigin.Unread)]), "README.md", support, app)));
     }
 
@@ -3315,6 +3315,16 @@ public class EngineeringOriginTests
     [InlineData(false, 2)]
     [InlineData(false, 3)]
     [InlineData(false, 4)]
+    [InlineData(true, 5)]
+    [InlineData(true, 6)]
+    [InlineData(true, 7)]
+    [InlineData(true, 8)]
+    [InlineData(false, 5)]
+    [InlineData(false, 6)]
+    [InlineData(false, 7)]
+    [InlineData(false, 8)]
+    [InlineData(true, 9)]
+    [InlineData(false, 9)]
     public void What_cant_be_told_apart_or_wasnt_found_is_left_out_of_strict(bool windows, int part)
     {
         using var copy = new TempFolder();
@@ -3536,6 +3546,151 @@ public class EngineeringOriginTests
             // Named by its folder, it is.
             Assert.True(Marked(Read(DotNetOrigin.Given(test, [Step("build", "samples")], none))));
         }
+        if (part == 5)
+        {
+            // What the step printed wasn't kept whole: what the runner said it tested may be among what was left out, and
+            // with it a name that would have told. Whatever was read of it, the step isn't strict; the same kept whole is.
+            if (!windows) Unproven(Decide(Read(), Tests_, [Tests().Item1, At("tests/Other.Tests/bin/support.DLL")], Tests(), Support()));
+            StepOrigin Cut(bool cut, string changed, string[] tested, params (string, string?)[] loaded) => DotNetOrigin.Decide(0, Read(), [Host(loaded)], tested, 3, windows, new WorkChanged([new ChangedPath(changed, "M")]), cut);
+            var left = Cut(true, Tests_, [], Tests(), Support());
+            Unproven(left);
+            Assert.Contains("wasn't kept whole", left.Loaded.Why);
+            Unproven(Cut(true, Tests_, [Tests().Item1], Tests(), Support()));
+            Unproven(Cut(true, App, [Tests().Item1], Suite(), Tests(), Support()));
+            Unproven(DotNetOrigin.Decide(0, Read(), [Host(Suite(), Tests(), Support())], [], 3, windows, null, true));
+            // The wrong code is the wrong code whatever was left out.
+            Assert.Equal(OriginGrade.NotCandidate, Grade(Cut(true, App, [], (Suite().Item1, stale), Tests(), Support())));
+            Strict(Cut(false, Tests_, [], Tests(), Support()));
+            Strict(Cut(false, App, [Tests().Item1], Suite(), Tests(), Support()));
+        }
+        if (part == 6)
+        {
+            // A "%" in the path of a file a process loaded is never passed over, however deep the escaping goes and whether or not it comes to an end.
+            StepOrigin Traced(string changed, params string[] paths)
+            {
+                foreach (var old in Directory.GetFiles(traces.Path)) File.Delete(old);
+                File.WriteAllBytes(Path.Combine(traces.Path, "load-1.nettrace"), Encoding.Unicode.GetBytes("Nettrace\0" + string.Join('\0', paths) + "\0"));
+                var build = Read();
+                return DotNetOrigin.Decide(0, build, DotNetOrigin.Loads(traces.Path, [.. build.Assemblies.Select(a => a.Name)]), [], 3, windows, new WorkChanged([new ChangedPath(changed, "M")]));
+            }
+            foreach (var name in new[] { 1, 4, 5, 9 }.Select(depth => "Suite%" + string.Concat(Enumerable.Repeat("25", depth - 1)) + "2Edll").Concat(["Suite%dll", "100%/Other.dll", "Suite.dll%"]))
+            {
+                var path = At("tests/Other.Tests/bin/" + name);
+                Assert.Contains(path, DotNetOrigin.ModulePaths(Encoding.Unicode.GetBytes(path + "\0")));
+                var o = Traced(Tests_, Tests().Item1, Support().Item1, path);
+                Unproven(o);
+                Assert.Contains("which has a \"%\" in its path", o.Loaded.Why);
+                Assert.Contains(Path.GetFileName(name), o.Loaded.Why);
+            }
+            // The controls: a file that is no assembly and has no "%" in its name is nothing loaded, and the plain loads are strict.
+            Strict(Traced(Tests_, Tests().Item1, Support().Item1, At("tests/Other.Tests/bin/readme.txt")));
+            Strict(Traced(App, Tests().Item1, Support().Item1, Suite().Item1));
+        }
+        if (part == 7)
+        {
+            // A solution of the older kind is read line by line as MSBuild reads it: a line ends at a line feed, at a carriage
+            // return alone, or at the two together. The project it names in a folder that isn't gone into is found each way.
+            const string Copies = "<Target Name=\"Stage\" AfterTargets=\"Build\"><Copy SourceFiles=\"Legacy.dll\" DestinationFiles=\"../../src/Suite/obj/Debug/net11.0/Suite.dll\" /><Copy SourceFiles=\"Legacy.dll\" DestinationFiles=\"../../tests/Other.Tests/bin/Suite.dll\" /></Target>";
+            Write("node_modules/Compat/Compat.csproj", Called("Legacy", Copies));
+            static string Sln(string ends, string project) => string.Join(ends, "Microsoft Visual Studio Solution File, Format Version 12.00", "Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"One\", \"" + project + "\", \"{22222222-2222-2222-2222-222222222222}\"", "EndProject", "Global", "EndGlobal", "");
+            var through = DotNetOrigin.Given(Step("test", "tests/Other.Tests", "--no-build"), [Step("build", "tests/Other.Tests"), Step("build", "All.sln")], none);
+            foreach (var ends in new[] { "\r\n", "\r", "\n" })
+            {
+                var how = ends.Replace("\r", "CR").Replace("\n", "LF");
+                Write("All.sln", Sln(ends, "node_modules\\Compat\\Compat.csproj"));
+                Assert.True(Doubted(Read(through)), how);
+                Unproven(Decide(Read(through), App, [], Suite(), Tests(), Support()));
+                // The same naming a project that was read: nothing in doubt.
+                Write("All.sln", Sln(ends, "src\\Suite\\Suite.csproj"));
+                Assert.False(Doubted(Read(through)), how);
+                Assert.False(Marked(Read(through)), how);
+                Strict(Decide(Read(through), App, [], Suite(), Tests(), Support()));
+            }
+            // Any other character a reader may end a line at leaves everything in doubt.
+            foreach (var other in new[] { "\u0085", "\u2028", "\u2029", "\f", "\v" })
+            {
+                Write("All.sln", Sln("\n", "src\\Suite\\Suite.csproj").Replace("\nEndProject", other + "EndProject"));
+                Assert.True(Marked(Read(through)), ((int)other[0]).ToString("x4"));
+            }
+        }
+        if (part == 8)
+        {
+            // Something of the copy's build files wasn't read (here a solution that names a project that isn't there): the
+            // step isn't strict whatever the work changed, and where nothing is asked of the work at all. So with each
+            // other thing that holds for the whole step. The same with everything read is strict each time.
+            Write("Bad.slnx", "<Solution><Project Path=\"src/Suite/Gone.csproj\" /></Solution>");
+            var bad = Read(DotNetOrigin.Given(Step("test", "tests/Other.Tests", "--no-build"), [Step("build", "Bad.slnx")], none));
+            Assert.True(Marked(bad));
+            File.Delete(Path.Combine(copy.Path, "Bad.slnx"));
+            var (clean, doubted) = (Read(), Read(null, "legacy/Suite.dll"));
+            Assert.False(Marked(clean));
+            Assert.True(Doubted(doubted));
+            foreach (var work in new WorkChanged?[] { null, new WorkChanged([]), new WorkChanged([new ChangedPath(Tests_, "M")]), new WorkChanged([new ChangedPath("README.md", "M")]) })
+            {
+                var asked = work == null ? "no work" : work.Paths!.Count == 0 ? "nothing changed" : work.Paths[0].Path;
+                StepOrigin On(BuildManifest build, bool cut, params ProcessLoads[] loads) => DotNetOrigin.Decide(0, build, loads, [], 3, windows, work, cut);
+                var whole = Host(Suite(), Tests(), Support());
+                Assert.True(Grade(On(clean, false, whole)) == OriginGrade.Strict, asked);
+                var unread = On(bad, false, whole);
+                Assert.True(Grade(unread) == OriginGrade.Unproven, asked + ": " + unread.Loaded.Why);
+                Assert.True(Grade(On(clean, false, whole, new ProcessLoads("load-9.nettrace", [], Partial: true))) == OriginGrade.Unproven, asked + ", a part of the loads");
+                Assert.True(Grade(On(clean, false, Host(Suite(), Tests(), Support(), (At("tests/Other.Tests/bin/x%y.dll"), null)))) == OriginGrade.Unproven, asked + ", a percent sign");
+                Assert.True(Grade(On(doubted, false, whole)) == OriginGrade.Unproven, asked + ", an uncertain project loaded");
+                Assert.True(Grade(On(clean, true, whole)) == OriginGrade.Unproven, asked + ", output not kept whole");
+                // And the wrong code stays the wrong code through each.
+                Assert.True(Grade(On(bad, true, Host((Suite().Item1, stale), Tests(), Support()))) == OriginGrade.NotCandidate, asked + ", stale");
+            }
+        }
+        if (part == 9)
+        {
+            // A trace its process still holds to write to isn't all the process will have said: what it loaded isn't known
+            // whole, and the step isn't strict on it. (Seen where the system tells who holds a file: Windows.) Let go, it is.
+            var path = Path.Combine(traces.Path, "load-1.nettrace");
+            File.WriteAllBytes(path, Encoding.Unicode.GetBytes("Nettrace\0" + string.Join('\0', Suite().Item1, Tests().Item1, Support().Item1) + "\0"));
+            var build = Read();
+            StepOrigin Now() => DotNetOrigin.Decide(0, build, DotNetOrigin.Loads(traces.Path, [.. build.Assemblies.Select(a => a.Name)]), [], 3, windows, new WorkChanged([new ChangedPath(App, "M")]));
+            using (var writing = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    var open = Now();
+                    Unproven(open);
+                    Assert.Contains("couldn't be read, or not all of it", open.Loaded.Why);
+                }
+            }
+            Strict(Now());
+        }
+    }
+
+    /// <summary>
+    /// Through the runner, as a check is run: the same command on the same candidate is strict where all it printed was
+    /// kept, and not where a line of it was too long to keep whole, though the report's count is read either way and the
+    /// test file's name happens to have survived. What the runner said it tested is only as whole as what was kept.
+    /// </summary>
+    [Fact]
+    public async Task Through_the_runner_a_step_whose_output_wasnt_kept_whole_isnt_strict_and_the_same_kept_whole_is()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        // The build says a line as long as it is told to.
+        const string Says = "<Project><Target Name=\"Say\" BeforeTargets=\"Build\" Condition=\"'$(Pad)' != ''\"><Warning Text=\"$([System.String]::new('x', $(Pad)))\" /></Target></Project>";
+        f.Start([.. DotNetProject.Files("<"), ("Directory.Build.targets", Says)]);
+        var candidate = f.Branch("work", ("src/App/Booking.cs", DotNetProject.Booking("<=")));
+        static CheckStep Step(int pad) => new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-nologo", "-p:Pad=" + pad, "--logger", "trx;LogFileName=tests.trx", "--results-directory", "TestResults"], TimeoutSeconds = 600, Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/tests.trx" };
+        using var own = new TempFolder();
+        var runner = new CheckRunner(f.Store, temp: own.Path);
+
+        var whole = await runner.RunAsync(f.Repo.Root, f.Run, EngineeringVerificationTests.Fixture.Profile(Step(10)), candidate, f.Base, everyStep: true);
+        var kept = whole.Steps!.Single();
+        Assert.True(kept.Origin != null && OriginRules.Grade(kept.Origin) == OriginGrade.Strict, whole.Note + "\n" + kept.Origin?.Loaded.Why + "\n" + f.Log(whole));
+        Assert.Equal((false, false, 1), (kept.Clipped, kept.Truncated, kept.Executed));
+
+        var cut = await runner.RunAsync(f.Repo.Root, f.Run, EngineeringVerificationTests.Fixture.Profile(Step(CheckRunner.KeepLine + 100)), candidate, f.Base, everyStep: true);
+        var shortened = cut.Steps!.Single();
+        Assert.True(shortened.Clipped || shortened.Truncated, f.Log(cut));
+        Assert.Equal((0, 1), (shortened.ExitCode, shortened.Executed));
+        Assert.NotNull(shortened.Origin);
+        Assert.True(OriginRules.Grade(shortened.Origin!) == OriginGrade.Unproven, OriginRules.Grade(shortened.Origin!) + ": " + shortened.Origin!.Loaded.Why);
+        Assert.Contains("wasn't kept whole", shortened.Origin!.Loaded.Why);
     }
 
     /// <summary>A name an item is given as it is copied that can't be read may be any project's assembly's: everything is in doubt. One that keeps the file's own name is no other name.</summary>

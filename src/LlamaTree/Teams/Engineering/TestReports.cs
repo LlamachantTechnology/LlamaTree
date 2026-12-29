@@ -761,12 +761,16 @@ internal static class TestReports
     /// <summary>
     /// What a .NET test run says it tested ("Test run for C:\…\Tests.dll"): each file, as named. Empty when it doesn't say.
     /// </summary>
-    internal static IReadOnlyList<string> Tested(string output)
+    internal static IReadOnlyList<string> Tested(string output) => Tested(output, out _);
+
+    /// <summary>As <see cref="Tested(string)"/>, and whether <paramref name="output"/> was read through (<paramref name="read"/>): where it wasn't, no name is given, and that isn't the same as none being there.</summary>
+    internal static IReadOnlyList<string> Tested(string output, out bool read)
     {
+        read = true;
         try
         {
             return [.. Regex.Matches(output, @"(?m)^\s*Test run for (.+?\.(?:dll|exe))\s*\(", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, TimeSpan.FromSeconds(2)).Select(m => m.Groups[1].Value.Trim()).Distinct()];
         }
-        catch (RegexMatchTimeoutException) { return []; }
+        catch (RegexMatchTimeoutException) { read = false; return []; }
     }
 }

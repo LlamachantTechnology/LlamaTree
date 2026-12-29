@@ -369,9 +369,10 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                         {
                             tracked ??= await TrackedAsync(repo, tree, ct);
                             var build = DotNetOrigin.Manifest(folder, tracked.Contains, given: DotNetOrigin.Given(step, [.. profile.Steps.Take(i)]), held: tracked);
-                            var named = cut ? [] : TestReports.Tested(ran.Output);
+                            // What the runner named is given as far as it was read, with whether that is all of it: fewer names are never taken for none.
+                var named = TestReports.Tested(ran.Output, out var through);
                             if (since != null && since != commit) work ??= new WorkChanged(await CandidateBuilder.ChangesAsync(repo, since, commit));
-                            kept.Origin = DotNetOrigin.Decide(i, build, DotNetOrigin.Loads(trace, [.. build.Assemblies.Select(a => a.Name), .. named.Select(OriginPaths.NameOf)]), named, count.Executed, work: work) with { Behaviour = StepOrigin.BehaviourNotAsked };
+                            kept.Origin = DotNetOrigin.Decide(i, build, DotNetOrigin.Loads(trace, [.. build.Assemblies.Select(a => a.Name), .. named.Select(OriginPaths.NameOf)]), named, count.Executed, work: work, cut: cut || !through) with { Behaviour = StepOrigin.BehaviourNotAsked };
                         }
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)

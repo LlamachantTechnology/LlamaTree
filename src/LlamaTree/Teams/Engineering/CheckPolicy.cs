@@ -98,7 +98,13 @@ internal static class CheckPolicy
     /// project may have; a name with escaping in it; a solution with anything in it that isn't read for certain (a
     /// strict grade given under 17 could rest on a stale file under another spelling of the application's name, on
     /// one of two projects of a name credited by its contents, or on a project a solution named in a way that wasn't
-    /// read). It goes
+    /// read), 19: what wasn't read whole never reads better than the whole would: a step whose output wasn't kept
+    /// whole isn't strict, a file loaded with "%" in its path is kept however deep its escaping, a solution's lines end
+    /// at a carriage return alone too, the mark that leaves everything in doubt holds whatever the work changed, and a
+    /// trace still held by its writer is a part (a strict grade given under 18 could rest on names the runner gave
+    /// being left out of a shortened output, on a deeply escaped name dropped from a trace, on a solution with bare
+    /// carriage returns read as naming no project, or on an unread build file where nothing was asked of the work).
+    /// It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.
