@@ -136,9 +136,13 @@ internal static class EngineeringBehaviour
         void Want(string commit, string role)
         {
             var last = run.Behaviour.LastOrDefault(e => e.Identity == set.Identity && e.Version == set.Version && e.Commit == commit);
-            // A go that never got to the commit's files isn't the examples applied to it: it is tried again, a set number of times.
-            var again = last != null && Unread(last) && GivenUp(run, commit) == null;
-            if ((last == null || again || (changed != null) != NotRun(last)) && needed.All(n => n.Commit != commit)) needed.Add((commit, role));
+            // A go that never got to the commit's files isn't the examples applied to it: it is tried again, a set
+            // number of times, and that number is the end of it. Such a go never got as far as the kept files either,
+            // so it says nothing of whether they are as recorded: that they have changed, or are as kept again, asks
+            // for nothing more of this commit, or each go kept would ask for the next without end. Only a new version
+            // (or another commit) is applied after that.
+            var wanted = last == null || (Unread(last) ? GivenUp(run, commit) == null : (changed != null) != NotRun(last));
+            if (wanted && needed.All(n => n.Commit != commit)) needed.Add((commit, role));
         }
         Want(set.BaseCommit, BehaviourRole.Base);
         if (also != null) Want(also, RoleOf(run));
@@ -161,13 +165,22 @@ internal static class EngineeringBehaviour
             var fact = Verdict(run, e.TreeId, e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? BehaviourRole.Landing : RoleOf(run))!.Fact;
             foreach (var s in e.Steps!.Where(s => s.Origin != null)) s.Origin = s.Origin! with { Behaviour = fact };
         }
-        foreach (var l in run.Landings.Where(l => l is { Commit: not null, Tree: not null }))
-            if (Verdict(run, l.Commit!, l.Tree, l.Commit == l.Result ? RoleOf(run) : BehaviourRole.Landing) is { } v) (l.Behaviour, l.BehaviourWhy) = (v.State, v.Why);
+        foreach (var l in run.Landings) Stamp(run, l);
         // The result itself, offered unchanged: what it is called is what the run's result is called now, never what
         // it was called when the examples were others or showed something else.
         if (run.CandidateTask() is { Status: WorkStatus.Accepted, OutputCommit: { } candidate } && run.Landings.Any(l => l.Label != null && l.Commit == l.Result && l.Result == candidate)
             && ResultDecision.Of(run) is { Label: not ResultLabel.None } now)
             foreach (var l in run.Landings.Where(l => l.Label != null && l.Commit == l.Result && l.Result == candidate)) l.Label = now.Label;
+    }
+
+    /// <summary>
+    /// Writes on one go at landing what the examples show now of the commit it would land, asked of that commit as
+    /// what is offered is (<see cref="Waiting"/>): the same answer wherever the go is graded or offered. With no
+    /// examples, or a go that combined nothing, nothing is touched.
+    /// </summary>
+    public static void Stamp(EngineeringRun run, EngineeringLanding l)
+    {
+        if (l is { Commit: { } commit, Tree: not null } && Verdict(run, commit, l.Tree, commit == l.Result ? RoleOf(run) : BehaviourRole.Landing) is { } v) (l.Behaviour, l.BehaviourWhy) = (v.State, v.Why);
     }
 
     /// <summary>

@@ -102,6 +102,10 @@ internal static class EngineeringCombined
             // nothing (the review was taken back with that); never while a run is opened, which is no event of the run.
             if (l != latest && (opened || l.Combined != CombinedReviewState.Pending || Open(run, l) != null)) continue;
             if (l is not { Commit: { } commit, Tree: { } tree }) continue;
+            // The go that can be the one to take is graded by what the examples show of its commit now, as what is
+            // offered is decided, and not by what was kept on it: a run kept before the examples were asked of the
+            // commit itself is never called verified here while its command is withheld for them.
+            if (l == latest) EngineeringBehaviour.Stamp(run, l);
             var verdict = CombinedReviewRules.Judge(commit, tree, l.MovedTo ?? l.Tip, l.CombinedReviews);
             // A review that is recorded with nothing kept of what it was given (the file didn't have it): it can't be
             // held against this commit and this branch, so it counts for nothing, and that is what is said of it.

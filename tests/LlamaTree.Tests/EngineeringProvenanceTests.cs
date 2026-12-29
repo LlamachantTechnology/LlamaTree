@@ -787,6 +787,71 @@ public class EngineeringProvenanceTests
         Assert.Null(EngineeringCombined.WhyNot(bare.Run));
     }
 
+    /// <summary>
+    /// A run kept by an earlier LlamaTree: what a check against the branch combined has the result's very files, was
+    /// reviewed clean and is kept as verified with the examples "shown" on it, by the result's pass on those files.
+    /// The file also has three goes at applying the examples to that combined commit, none of which got to its
+    /// files. Opened, the go that is the one to take is called by the rules as they are: the examples are owed to
+    /// that commit, so nothing is offered, and so it isn't verified either. What it is called and what is offered
+    /// never say different things. A go that another has taken the place of stays as it was kept.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Opening_a_kept_run_calls_what_would_land_by_the_examples_as_they_are_owed_to_it_now_and_never_verified_while_its_command_is_withheld(bool superseded)
+    {
+        using var temp = new TempFolder();
+        var (s, run) = AtLanding();
+        var set = new AcceptanceSet(1, AcceptanceKind.Feature, "base", new EvaluatorCommand("python", ["{evaluator}/acceptance.py", "{checkout}"]), [new AcceptanceExample("adjacent", "")], [],
+            "e1".PadRight(64, '0'), "x1".PadRight(64, '0'), T0);
+        BehaviourEvidence Applied(string commit, string tree, string role, string outcome) => new(set.Version, set.Identity, commit, tree, role, outcome, outcome == BehaviourOutcome.Passed ? 0 : null, null,
+            outcome == BehaviourOutcome.Passed ? null : "That commit couldn't be read.", outcome == BehaviourOutcome.Passed ? "log" : null, T0);
+        run.Acceptance.Add(set);
+        run.Behaviour.Add(Applied("candidate", "tree-candidate", BehaviourRole.Candidate, BehaviourOutcome.Passed));
+        EngineeringBehaviour.Stamp(run);
+        Assert.Equal(ResultLabel.Verified, ResultDecision.Of(run).Label);   // the control: the examples hold on the result, and it is verified
+        // What would land: another commit, the result's very files.
+        var combined = Combined();
+        combined.Tree = "tree-candidate";
+        Ok(s.Apply(run, new RecordLanding(combined, [Made(run, CheckPurpose.Landing, "landed", "tree-candidate", "e-landed")]), T0));
+        var first = run.Landings[^1];
+        ReviewCombined(run, first);
+        Ok(s.Apply(run, new Tick(), T0));
+        // The control: never tried on that commit, the result's pass on the same files stands for it, and it is verified and offered.
+        Assert.Equal((OriginState.Shown, ResultLabel.Verified, null), (first.Behaviour, first.Label, EngineeringBehaviour.Unheld(run, first)));
+        if (superseded)
+        {
+            Ok(s.Apply(run, new OfferLanding("l2", "candidate", "main", "tip2"), T0.AddMinutes(5)));
+            var second = Combined();
+            (second.Id, second.Tip, second.Commit, second.Tree) = ("l2", "tip2", "landed2", "tree-landed2");
+            Ok(s.Apply(run, new RecordLanding(second, [Made(run, CheckPurpose.Landing, "landed2", "tree-landed2", "e-landed2")]), T0.AddMinutes(5)));
+        }
+        // As the earlier LlamaTree left the file: the goes that never got to the combined commit's files are in it,
+        // and what the go at landing says of the examples and is called is what was said before those counted.
+        run.Behaviour.AddRange(Enumerable.Range(0, EngineeringBehaviour.Tries).Select(_ => Applied("landed", "", BehaviourRole.Landing, BehaviourOutcome.Broken)));
+        Assert.Equal((OriginState.Shown, ResultLabel.Verified), (first.Behaviour, first.Label));
+        var was = JsonSerializer.Serialize(run.Landings[0], EngineeringRun.Json);
+        var folder = Path.Combine(temp.Path, superseded ? "earlier" : "latest");
+        new EngineeringStore(folder).Save(run);
+
+        var (opened, later, kept, now) = await OpenedInFullAsync(folder, 0);
+        if (superseded)
+        {
+            // History: exactly as it was kept, what it was called included.
+            Assert.All(new[] { opened, later, kept }, l => Assert.Equal(was, JsonSerializer.Serialize(l, EngineeringRun.Json)));
+            return;
+        }
+        var offer = EngineeringBoard.Offer(now)!;
+        Assert.Contains("couldn't be applied to what would land on your branch (landed): That commit couldn't be read. LlamaTree tried 3 times", offer.Withheld);   // the control: nothing is offered
+        Assert.All(new[] { opened, later, kept }, l =>
+        {
+            Assert.True((l.Label, l.Behaviour) == (null, OriginState.NotShown), $"called {l.Label ?? "nothing"} with the examples {l.Behaviour} on it, while nothing is offered: {offer.Withheld}");
+            Assert.Equal((CombinedReviewState.Valid, true), (l.Combined, l.Reviewed));   // its review stands: it is the examples that keep it from verified
+            Assert.Contains("the examples you gave for this run aren't shown to hold on it: Version 1 of the examples couldn't be applied to this commit", l.NotVerifiedWhy);
+        });
+        Assert.Equal(ResultLabel.Verified, ResultDecision.Of(now).Label);   // and the run's own result is what it was
+    }
+
     [Fact]
     public async Task Opening_a_kept_run_in_full_leaves_what_an_earlier_check_against_the_branch_combined_called_what_it_was_kept_as()
     {

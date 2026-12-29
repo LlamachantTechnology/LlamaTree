@@ -557,6 +557,78 @@ public class EngineeringExamplesRunTests
     }
 
     /// <summary>
+    /// The kept evaluator was changed on disk, and the files of the commit the examples are to be applied to can't be
+    /// read either. A go there never gets as far as finding the evaluator changed, so what is kept of it doesn't say
+    /// "it wasn't run": it has no tree. Three such goes are the end of it, whatever else is true of the kept files:
+    /// the run comes to rest. (That the kept files had changed and the last go didn't say so asked for one more go
+    /// each time one was kept, and each go kept started the next, without end.) The run is looked at as each go is
+    /// kept, at that very moment, as in the test above.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Three_goes_that_never_got_to_a_commits_files_are_the_end_of_it_though_the_kept_evaluator_was_changed_too(bool changedFirst)
+    {
+        using var repo = new TempRepo();
+        using var data = new TempFolder();
+        using var scratch = new TempFolder();
+        repo.Commit(Project("&lt;=", Asserts));
+        File.WriteAllText(data.File(EngineeringFeature.FileName), """{ "preview": true }""");
+        EngineeringDispatch dispatch = null!;
+        EngineeringRuns runs = null!;
+        var kept = 0;
+        runs = new EngineeringRuns(data.Path, null, c =>
+        {
+            dispatch = new EngineeringDispatch(c, new EngineeringDispatchTests.Sessions { Coordinator = c }, new GitWorkspaces(), new LlamaTree.Teams.TeamSnapshots(), new CheckRunner(runs.Store, temp: scratch.Path));
+            dispatch.Behaviour.Unread = _ => true;
+            c.Committed += run =>
+            {
+                if (run.Behaviour.Count == kept) return;
+                kept = run.Behaviour.Count;
+                GC.KeepAlive(dispatch.PumpAsync());
+            };
+        });
+        var id = (await runs.StartAsync("lead", repo.Root, Start(AcceptanceKind.BugFix))).RunId;
+        var coordinator = runs.Of(id)!;
+        var evaluator = Path.Combine(new AcceptanceStore(runs.Store).FolderOf(id, 1), "acceptance.proj");
+        void Change() => File.WriteAllText(evaluator, File.ReadAllText(evaluator).Replace("'@(Adjacent)' != 'false'", "'true' != 'true'"));
+        async Task RestAsync()
+        {
+            // At rest, or past the end already: one go more than the set number is enough to say it didn't stop.
+            for (var until = DateTime.UtcNow.AddMinutes(2); !(coordinator.Run.Behaviour.Count > EngineeringBehaviour.Tries || (coordinator.Run.Behaviour.Count > 0 && dispatch.Idle)); await Task.Delay(20))
+                Assert.True(DateTime.UtcNow < until, "the run never came to rest");
+        }
+        try
+        {
+            if (changedFirst) Change();
+            await dispatch.PumpAsync();
+            await RestAsync();
+            if (!changedFirst)
+            {
+                // Given up with the files as kept; found changed only then, and the run looked at again.
+                Assert.Equal(EngineeringBehaviour.Tries, coordinator.Run.Behaviour.Count);
+                Change();
+                await dispatch.PumpAsync();
+                await RestAsync();
+            }
+            Assert.NotNull(dispatch.Behaviour.Changed(coordinator.Run));   // the control: the kept files are found changed
+            Assert.True(coordinator.Run.Behaviour.Count == EngineeringBehaviour.Tries, $"the examples were applied {coordinator.Run.Behaviour.Count} times and counting");
+            Assert.All(coordinator.Run.Behaviour, e => Assert.True(EngineeringBehaviour.Unread(e) && !EngineeringBehaviour.NotRun(e), e.Message));
+            Assert.True(dispatch.Idle);
+            Assert.Empty(EngineeringBehaviour.Needed(coordinator.Run, dispatch.Behaviour.Changed(coordinator.Run)));
+            Assert.Empty(EngineeringBehaviour.Needed(coordinator.Run));   // nor once the files are as kept again: only a new version has them applied
+            // Looked at again, as often as one likes: nothing more.
+            await dispatch.PumpAsync();
+            await dispatch.PumpAsync();
+            Assert.True(dispatch.Idle && coordinator.Run.Behaviour.Count == EngineeringBehaviour.Tries);
+        }
+        finally
+        {
+            await coordinator.DisposeAsync();
+        }
+    }
+
+    /// <summary>
     /// What applying the examples came to couldn't be kept (the disk was full at that moment). Nothing of it is in
     /// the run, so it isn't done: the next time the run is looked at the examples are applied again.
     /// </summary>
