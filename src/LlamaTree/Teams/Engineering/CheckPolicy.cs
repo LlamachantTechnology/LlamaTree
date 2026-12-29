@@ -56,7 +56,10 @@ internal static class CheckPolicy
     /// tests' own only on what identifies that very project (a strict grade given under 5 could rest on less). 7:
     /// only a test process's own loads count, a file the runner named is the project whose build was loaded, and
     /// build files are read as XML with whatever isn't understood held in doubt (a strict grade given under 6 could
-    /// rest on another process's loads, or on an item or a declaration missed for how it was written). It goes
+    /// rest on another process's loads, or on an item or a declaration missed for how it was written). 8: a file
+    /// a build file names outright is never passed over, a property a reference to the project gives isn't settled by
+    /// the project's own file, and the kinds of item the build reads by itself are those Microsoft's build files refer
+    /// to (a strict grade given under 7 could rest on a copied file, a default or a compiler input passed over). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.

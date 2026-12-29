@@ -488,6 +488,30 @@ public class EngineeringDecisionTests
     }
 
     [Fact]
+    public void A_result_kept_by_the_rules_of_version_7_whose_tests_were_called_strict_then_is_a_pass_by_earlier_rules_and_not_verified_when_opened_again()
+    {
+        using var temp = new TempFolder();
+        // Under 7 a step could be strict with the application never loaded: where a Copy task's source or an item of the
+        // copy's own kind was passed over though its file was written outright, where a property was taken as the project's
+        // file gives it though a reference to the project gives it another value, and where a kind the compiler takes
+        // directly wasn't known for one. Nothing kept tells such a step from another, so each is read as earlier rules' is.
+        Assert.Equal(ResultLabel.Verified, ResultDecision.Of(Finished(reviewers: 1)).Label);
+        var kept = Finished(reviewers: 1);
+        (kept.Evidence.Single().PolicyVersion, kept.Preflight!.Checks.Single().PolicyVersion) = (7, 7);
+        kept.Landings.Add(KeptAsVerified(kept));
+        var store = new EngineeringStore(temp.Path);
+        store.Save(kept);
+        var run = Assert.Single(store.Load().Runs);
+
+        Assert.Equal((EngineeringRun.CurrentSchema, null, 7, 7), (run.SchemaVersion, run.UpgradedFrom, run.Evidence.Single().PolicyVersion, run.Preflight!.Checks.Single().PolicyVersion));
+        Assert.True(EngineeringBoard.Earlier(run, run.Evidence.Single()));
+        var d = ResultDecision.Of(run);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.EarlierRules, 7), (d.Label, d.Checks, d.PolicyVersion));
+        Assert.Contains(EngineeringBoard.EarlierNote, d.Notes);
+        NowhereVerified(run);
+    }
+
+    [Fact]
     public void Opening_a_kept_run_says_what_the_go_to_take_is_called_now_and_leaves_an_earlier_go_as_it_was_kept()
     {
         using var temp = new TempFolder();

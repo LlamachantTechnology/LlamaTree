@@ -139,9 +139,14 @@ internal static class OriginRules
     /// in); and the copy's build files are read as XML, with whatever isn't understood held in doubt (they were
     /// matched by pattern, and an item, a declaration, a joined folder name, a shared build file among the
     /// documentation or a linked folder could be missed for how it was written). A step graded strict under 6 may
-    /// rest on any of those, with nothing kept that tells: read as earlier rules' too.
+    /// rest on any of those, with nothing kept that tells: read as earlier rules' too. 8: a file written outright is
+    /// never passed over (under 7, for a while, what a Copy task was given and an item of the copy's own kind were,
+    /// readable or not), a property a reference to the project gives isn't settled by the project's own file, the
+    /// kinds of item the build reads by itself are those Microsoft's targets refer to (the compiler's direct inputs
+    /// were missing), and a project's ".user" file is a build file wherever it lies. A step graded strict under 7
+    /// may rest on any of those, with nothing kept that tells: read as earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 7;
+    public const int PolicyVersion = 8;
 
     public static string Grade(StepOrigin o)
     {
@@ -454,10 +459,83 @@ internal static partial class DotNetOrigin
     // a file from text, one of the repository's own) may bring a file into a build unseen, and leaves the mark.
     private static readonly HashSet<string> PlainTasks = new(StringComparer.Ordinal) { "Message", "Warning", "Error", "Copy", "MakeDir", "Delete", "Touch", "Exec" };
 
-    // The kinds of item a build reads by itself: what MSBuild's own targets and Microsoft's SDKs compile, embed, give
-    // to the compiler, or carry into the output. An item of any other kind is built from only where something in a
-    // build file refers to it.
-    private static readonly HashSet<string> BuiltKinds = new(StringComparer.OrdinalIgnoreCase)
+    // The kinds of item Microsoft's own build files refer to, as "@(Kind)" or "%(Kind.…)": every one in the .targets,
+    // .props and .tasks files of the .NET SDKs 10.0.301 and 11.0.101 as installed (MSBuild's common, C#, Visual Basic
+    // and F# targets, and the Microsoft.NET.Sdk, Web, Razor, StaticWebAssets, BlazorWebAssembly, WebAssembly, Worker,
+    // Publish, WindowsDesktop and SourceLink SDKs), but for those that begin with "_", which are held anyway. A
+    // snapshot, taken once by a scan of those files and kept here: a later SDK may read a kind this doesn't have,
+    // which is then a build file outside the copy doing so. Some are names of what is said of an item and no kind;
+    // holding them too asks for more and never less.
+    private const string SdkKinds =
+        "ActualEmbeddedResources AdditionalEmbeddedResource AdditionalFileItems AdditionalFiles AdditionalProbingPath AdditionalPropertiesFromProject " +
+        "AdditionalTargetFrameworkInfoProperty AddModules AllItemsFullPathWithTargetPath AllPublishItemsFullPathWithTargetPath AllResolvedPackagesPublished " +
+        "AllResolvedPackagesPublishedAfterFilter AlResponseFile Analyzer AndroidAsset AndroidResource AnnotatedProjects ApiCompatAssemblyReferencesWithTargetFramework " +
+        "ApiCompatExcludeAttributesFile ApiCompatSuppressionFile AppConfigWithTargetPath AppHostPack ApplicationDefinition ApplicationManifest AssembliesGeneratedDuringBuild " +
+        "AssembliesMetadata AssembliestoCrossgen AssemblyAttribute AssemblyAttributes AssemblyForLocalTypeReference AssemblyMetadata AssetFile AssetKind AssetRole " +
+        "AssetsFilePackageFolder AssetToCompress AssetTraitName AssetTraitValue BaseApplicationManifest BasePath BlazorWebAssemblyLazyLoad BootstrapperPackage BuildAssemblyName " +
+        "BuildAssemblyPath BuildManifestPath BuildOutputInPackage BuildReference BuiltProjectOutputGroupDependency BuiltProjectOutputGroupKeyOutput BuiltProjectOutputGroupOutput " +
+        "BundledDotNetCliToolReference BundleResource Clean CLREmbeddedResources CLRResources CLRSatelliteEmbeddedResources ClsidMap CodeAnalysisDictionary ComClassReference " +
+        "COMFileReference ComHostPack ComHostTypeLibrary Compile CompileAfter CompileBefore CompiledLicenseFile CompilerVisibleItemMetadata CompilerVisibleProperty " +
+        "ComputedApplicationManifest COMReference COMReferenceFromNative ComReferenceWrappers ContainerAppCommand ContainerAppCommandArgs ContainerDefaultArgs ContainerEntrypoint " +
+        "ContainerEntrypointArgs ContainerEnvironmentVariable ContainerEnvironmentVariables ContainerImageTags ContainerLabel ContainerPort Content " +
+        "ContentFilesProjectOutputGroupOutput ContentRoot ContentWithTargetPath CopyLocal CopyToOutputDirectory CopyToPublishDirectory CopyUpToDateMarker CoreCompileCache " +
+        "CreateDirectory Crossgen2Pack Crossgen2Tool CrossgenResolvedAssembliesToPublish CrossgenTool CscCommandLineArgs CssScope CsWinRTGeneratorAdditionalArgument " +
+        "CsWinRTGeneratorInteropAssemblyPath Culture CustomAdditionalCompileInputs CustomAdditionalCompileOutputs CustomTransforms DebugSymbolsProjectOutputGroupDependency " +
+        "DebugSymbolsProjectOutputGroupOutput DeduplicatedCompileItems DeduplicatedContentItems DeduplicatedEmbeddedResourceItems DeduplicatedNuGetAuditSuppressions " +
+        "DeduplicatedPackageDownloads DeduplicatedPackageReferences DeduplicatedPackageVersions DeduplicatedPageItems DeduplicatedPrunePackageReference DefiningProjectExtension " +
+        "DependencyFileCompilerOptions DeployManifest DesignData DesignDataWithDesignTimeCreatableTypes DesignerRuntimeImplementationProjectOutputGroupOutput " +
+        "DesignTimeFacadeDirectories DesignTimeFacadeDirectoryRoots DesignTimeReference DestinationConnectionStrings DestinationRelativePath DestinationSubDirectory Directory " +
+        "DisabledLanguageFeatures DiscoveryPattern DocFileItem DocumentationProjectOutputGroupDependency DocumentationProjectOutputGroupOutput DotnetCliToolReference " +
+        "DotNetPublishFiles EditorConfigFiles EfMigrations Embed EmbeddedDocumentation EmbeddedFiles EmbeddedResource EmbeddedText EntryPointForLauncher EnvironmentTransforms " +
+        "EolWorkload EscapedKey EscapedValue Exclude ExpectedPlatformPackages Extension ExtraBuildControlFiles FileAssociation Filename FilesCopiedToPublishDir FilesToBundle " +
+        "FileType FileWrites FileWritesShareable FilteredAnalyzer FilteredRestoreGraphProjectInputItems FilteredRestoreGraphProjectInputItemsWithoutDuplicates FinalDocFile " +
+        "FinalOutputPath Font FrameworkReference FscCommandLineArgs FscCompilerTools FsGeneratedSource FullFrameworkAssemblyTables FullPath GeneratedBaml " +
+        "GeneratedBamlWithLocalType GeneratedContainer GeneratedDeclaration GeneratedJavascript GeneratedLocalizationFiles GeneratedOutput GenerateRuntimeConfigurationFilesInputs " +
+        "GlobalAnalyzerConfigFiles GlobalPackageReference GlobalPropertiesToRemove HostILCompilerPack Identity IjwHostPack ImplicitPackageReferenceVersion Import InnerOutput " +
+        "InstalledAssemblySubsetTables InstalledAssemblyTables InstalledSDKLocations IntermediateAssembly IntermediateRefAssembly IntermediateSatelliteAssembliesWithTargetPath " +
+        "InternalsVisibleTo InvalidProjectReferences IsRidAgnostic IsVersion5 Key KnownAppHostPack KnownAspNetCorePack KnownCrossgen2Pack KnownFrameworkReference " +
+        "KnownILCompilerPack KnownILLinkPack KnownReferencePaths KnownRuntimePack KnownWebAssemblySdkPack LatestTargetFrameworkDirectories Link LinkBase LinkResource " +
+        "ListOfPackageReference MainAssembly MainEmbeddedFiles ManagedAssemblyToLink ManagedImplementation ManagedWinRTComponentImplementations ManifestNonResxWithCultureOnDisk " +
+        "ManifestNonResxWithNoCultureOnDisk ManifestResourceName ManifestResourceWithCulture ManifestResourceWithNoCulture MappedPath MissingWorkloadPack MSBuildSourceTargetName " +
+        "MsDeployAdditionalDestinationProviderSettings MsDeployDeclareParameters MsDeployDestinationProviderSetting MsDeployReplaceRules MsDeploySkipRules MsDeploySourceManifest " +
+        "MsDeploySourceProviderSetting MvcRazorFilesToCompile NativeCopyLocalItems NativeLinkerInputPath NativeReference NativeReferenceFile NetCoreRuntimeJsonFilesForClickOnce " +
+        "NonCultureResourceDirectory None NonResxWithCulture NonResxWithNoCulture NormalizedSupportedTargetPlatformVersion NuGetAuditSuppress NuGetPackageVersion NuGetPackInput " +
+        "NuGetPackOutput NuGetPreprocessorValue OffByDefaultAnalyzer OriginalIdentity OriginalImageTags OriginalItemSpec OutputAppConfigFile OutputResource " +
+        "PackageConflictOverrides PackageConflictPlatformManifests PackageDependencies PackageDownload PackageReference PackageReferenceForCrossGen PackageReferencesToStore " +
+        "PackageReferenceToUpdate PackagesThatWereResolved PackageValidationBaselineFrameworkToIgnore PackageValidationReferencePath PackageVersion PackAsToolShimAppHostPack Page " +
+        "ParametersXMLFiles Path Platform PlatformManifestsFromTargetingPacks PotentialEditorConfigFiles PreprocessorValue PriFilesOutputGroupOutput ProfileTransforms " +
+        "ProjectCapability ProjectConfiguration ProjectDepsFilesForClickOnce ProjectReference ProjectReferenceWithConfiguration ProjectRuntimeConfigFilesForClickOnce " +
+        "ProjectsWithNearestPlatform ProjectsWithPlatformAssignment ProjectTransforms PropertyNames PrunePackageReference PublishedContent PublishedSingleFileToBeCopied " +
+        "PublishFile PublishItemsOutputGroupOutputs PublishReadyToRunCompositeExclusions PublishReadyToRunCompositeRoots PublishReadyToRunExclude " +
+        "PublishReadyToRunPartialAssemblies PublishReadyToRunPgoFiles PublishTelemetry R2RTelemetry RazorCompile RazorComponent RazorComponentWithTargetPath RazorConfiguration " +
+        "RazorEmbeddedFiles RazorEmbeddedResource RazorExtension RazorGenerate RazorGenerateWithTargetPath RazorIntermediateAssembly RazorReferencePath " +
+        "RazorTargetAssemblyAttribute RecursiveDir RedistList Reference ReferenceAssembly ReferenceCOMWrappersToCopyLocal ReferenceCopyLocalPaths " +
+        "ReferenceCopyLocalPathsOutputGroupOutput ReferenceDependencyPaths ReferencedNuGetPackages ReferencePath ReferencePathWithRefAssemblies ReferenceSatellitePaths " +
+        "ReferencesCopiedInThisBuild ReferencesFromSDK ReferenceToInboxTP RegFreeComManifest RelativeDir RelativePath ResolveAssemblyReferenceUnresolvedAssemblyConflicts " +
+        "ResolvedAnalyzers ResolvedAppHostPack ResolvedComHostPack ResolvedCompileFileDefinitions ResolvedCompileFileDefinitionsToAdd ResolvedCrossgen2Pack ResolvedFileToPublish " +
+        "ResolvedFileToPublishRemoved ResolvedFrameworkAssemblies ResolvedFrameworkReference ResolvedIjwHostPack ResolvedIsolatedComModules ResolvedPackagesFromMapper " +
+        "ResolvedPackagesPublished ResolvedRazorConfiguration ResolvedRazorExtension ResolvedRedistFiles ResolvedRuntimePack ResolvedSDKReference ResolvedSingleFileHostPack " +
+        "ResolvedTargetingPack Resource ResourceCopyLocalItems RestoreGraphProjectInputItems ResxWithCulture ResxWithNoCulture RootDir RuntimeCopyLocalItems RuntimeFramework " +
+        "RuntimeHostConfigurationOption RuntimePack RuntimePackAsset RuntimeReferenceOnlySDKDependencies RuntimeStorePackages RuntimeTargetsCopyLocalItems " +
+        "SatelliteAssemblyAttribute SatelliteDllsProjectOutputGroupDependency SatelliteDllsProjectOutputGroupOutput SatelliteDllsProjectOutputGroupOutputIntermediate " +
+        "SatelliteEmbeddedFiles Satellite_LinkResource Satellite_SourceModule SavedIdentity ScopedCssInput SdkBuildWarning SDKRedistOutputGroupOutput SDKReference " +
+        "SdkSupportedTargetPlatformVersion SerializationAssembly ServiceWorker SetConfiguration SetPlatform SGenFilesOutputGroupDependency SGenFilesOutputGroupOutput " +
+        "SingleFileHostPack SourceFilesProjectOutputGroupOutput SourceId SourceLinkAzureReposGitHost SourceLinkBitbucketGitHost SourceLinkGitHubHost SourceLinkGitLabHost " +
+        "SourceRoot SourceType SplashScreen StaticWebAsset StaticWebAssetAdditionalEndpointDefinition StaticWebAssetContentTypeMapping StaticWebAssetDiscoveryPattern " +
+        "StaticWebAssetEndpoint StaticWebAssetFingerprintInferenceExpression StaticWebAssetFingerprintPattern StaticWebAssetGroup StaticWebAssetGroupDefinition " +
+        "StaticWebAssetMergeTarget StaticWebAssetPackageFile StaticWebAssetPackageManifest StaticWebAssetProjectConfiguration StaticWebAssetsCrossTargetingProjectConfiguration " +
+        "StaticWebAssetsEmbeddedConfiguration SuggestedBindingRedirects SuggestedWorkload SuggestedWorkloadFromReference SupportedByMinNonEolTargetFrameworkForAot " +
+        "SupportedByMinNonEolTargetFrameworkForSingleFile SupportedByMinNonEolTargetFrameworkForTrimming SupportedNETCoreAppTargetFramework SupportedNETFrameworkTargetFramework " +
+        "SupportedNETStandardTargetFramework SupportedPlatform SupportedTargetFramework SupportedTargetFrameworkAlias SupportsAot SupportsSingleFile SupportsTrimming " +
+        "TargetFrameworkMonikers TargetILCompilerPack TargetingPack TargetOutputPath TargetPath TargetPathWithTargetPlatformMoniker TargetPlatformMonikers " +
+        "TfmSpecificDebugSymbolsFile TfmSpecificFrameworkAssemblyReferences TfmSpecificPackageFile TfmSpecificPackageFileWithRecursiveDir TFTelemetry " +
+        "ToolPackageRuntimeIdentifiersToPack TransitiveFrameworkReference Type UnavailableRuntimePack UpdatedAnnotatedProjects UserRuntimeAssembly Using Value VbcCommandLineArgs " +
+        "Version WasmAssembliesToBundle WasmBootConfigExtension WasmNativeAsset Watch WebAssemblyProjectReference WebReferenceUrl WindowsSdkSupportedTargetPlatformVersion " +
+        "WinFXEmbeddedResource WinMDExpArtifacts WinMDExpFinalOutputDocItem WinMDExpFinalOutputPdbItem WinMDExpOutputPdbItem WinMDExpOutputWindowsMetadataFileItem " +
+        "WinMDOutputDocumentationFileItem WithCulture XamlAppDef XamlIntermediateAssembly XamlPage";
+    // The kinds of item a build reads by itself: those above, and what other SDKs and well-known packages compile,
+    // embed, give to the compiler, or carry into the output.
+    private static readonly HashSet<string> BuiltKinds = new(SdkKinds.Split(' ', StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase)
     {
         "Compile", "EmbeddedResource", "Content", "None", "AdditionalFiles", "Analyzer", "Reference", "Page", "Resource", "ApplicationDefinition", "SplashScreen",
         "EditorConfigFiles", "GlobalAnalyzerConfigFiles", "EmbeddedFiles", "LinkerArg", "NativeLibrary", "NativeReference", "COMReference", "COMFileReference",
@@ -472,6 +550,22 @@ internal static partial class DotNetOrigin
     /// Whether items of <paramref name="kind"/> are built from by themselves: one of <see cref="BuiltKinds"/>, a
     /// property that names a file, a kind an SDK keeps for itself ("_"), or one whose name says what it is for.
     /// </summary>
+    internal static bool ReadByTheBuild(string kind) => Built(kind);
+
+    /// <summary>
+    /// Whether <paramref name="path"/> is a build file any project may be given: nobody's own wherever it lies, read
+    /// here for what it holds, and never documentation. One list for all three.
+    /// </summary>
+    internal static bool SharedBuildFile(string path) => Path.GetExtension(path).ToLowerInvariant() is ".props" or ".targets" or ".projitems" or ".proj" or ".user";
+
+
+    // What a reference to a project carries that becomes properties of the project referred to, each a list of "Name=value".
+    private static bool GivesProperties(string metadata) => metadata.Equals("Properties", StringComparison.OrdinalIgnoreCase) || metadata.Equals("AdditionalProperties", StringComparison.OrdinalIgnoreCase)
+        || metadata.StartsWith("Set", StringComparison.OrdinalIgnoreCase);
+
+    private static bool Redirecting(string name) => name.Contains("IntermediateOutputPath", StringComparison.OrdinalIgnoreCase) || name.StartsWith("Artifacts", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("UseArtifactsOutput", StringComparison.OrdinalIgnoreCase) || name.Equals("MSBuildProjectExtensionsPath", StringComparison.OrdinalIgnoreCase);
+
     private static bool Built(string kind) => BuiltKinds.Contains(kind) || FileProperties.Contains(kind) || kind.StartsWith('_')
         || new[] { "Compile", "Resource", "Reference", "Content", "Analyzer", "Xaml", "Asset", "Source", "Generat" }.Any(word => kind.Contains(word, StringComparison.OrdinalIgnoreCase));
 
@@ -519,6 +613,12 @@ internal static partial class DotNetOrigin
         /// compiler holds it.
         /// </summary>
         public List<string> Written { get; } = [];
+        /// <summary>What the attributes of the tasks that make no items hold: where a kind of the copy's own is used and builds nothing in.</summary>
+        public List<string> Plainly { get; } = [];
+        /// <summary>The names of the properties its references to other projects give those projects (ProjectReference's Properties, AdditionalProperties, SetPlatform and the like).</summary>
+        public HashSet<string> Gives { get; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>A reference gives properties by a list that can't be read: it may give any name.</summary>
+        public bool GivesAny;
     }
 
     /// <summary>
@@ -572,11 +672,23 @@ internal static partial class DotNetOrigin
                     else if (!project || !plain || conditioned || inTarget || Conditioned(p) || ++plainNames > 1) file.Unfollowed = true;
                 }
                 else if (Renaming.Contains(name)) file.Unfollowed = true;
-                else if (name.Contains("IntermediateOutputPath", StringComparison.OrdinalIgnoreCase) || name.StartsWith("Artifacts", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("UseArtifactsOutput", StringComparison.OrdinalIgnoreCase) || name.Equals("MSBuildProjectExtensionsPath", StringComparison.OrdinalIgnoreCase)) file.Redirects = true;
+                else if (Redirecting(name)) file.Redirects = true;
                 else if (FileProperties.Contains(name) && value.Length > 0) file.Items.Add((name, value));
                 var self = Attribute(p, "Condition") is { } condition && Regex.Replace(condition, @"\s+", "").Equals($"'$({name})'==''", StringComparison.OrdinalIgnoreCase);
                 file.Properties.Add((name, value, project && !conditioned && !inTarget && !p.HasElements && (self || !Conditioned(p))));
+            }
+        }
+        // What a reference to another project gives that project as properties, by an attribute or an element inside
+        // it: each comes before whatever the project's own file gives the name. A list that isn't plain "Name=value"
+        // throughout (a property in it can hold more of them) may give any name.
+        void Reference(XElement reference)
+        {
+            foreach (var (name, value) in reference.Attributes().Where(a => a.Name.NamespaceName.Length == 0).Select(a => (a.Name.LocalName, a.Value)).Concat(reference.Elements().Select(e => (e.Name.LocalName, e.Value))))
+            {
+                if (!GivesProperties(name)) continue;
+                foreach (var one in value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    if (one.IndexOfAny(['$', '@', '%']) < 0 && Regex.Match(one, @"^([A-Za-z_][\w\-]*)\s*=", RegexOptions.CultureInvariant) is { Success: true } m) file.Gives.Add(m.Groups[1].Value);
+                    else file.GivesAny = true;
             }
         }
         void Items(XElement group, bool conditioned, bool inTarget)
@@ -585,6 +697,8 @@ internal static partial class DotNetOrigin
             {
                 if (Known(i) is not { } kind) { file.Unfollowed = true; continue; }
                 var include = Attribute(i, "Include");
+                // Whatever the kind: what is said of an item goes with it into a list of references made from it ("@(Kind)").
+                Reference(i);
                 if (NotFiles.Contains(kind))
                 {
                     if (!kind.Equals("PackageReference", StringComparison.OrdinalIgnoreCase)) continue;
@@ -631,7 +745,11 @@ internal static partial class DotNetOrigin
                     case "PropertyGroup": Properties(e, under, false); break;
                     case "ItemGroup": Items(e, under, false); break;
                     // What is said of items by default, what an editor keeps, and a task's definition (a task that is used is in a target, and unfollowed there): none names a file to build.
-                    case "ItemDefinitionGroup" or "ProjectExtensions": break;
+                    case "ProjectExtensions": break;
+                    // What is said of every item of a kind by default names no file; of a reference to a project, it may give that project properties.
+                    case "ItemDefinitionGroup":
+                        foreach (var kind in e.Elements()) Reference(kind);
+                        break;
                     // Unless it gives one of the plain tasks' names to a task of its own, which is then not the plain one.
                     case "UsingTask":
                         if (Attribute(e, "TaskName") is not { } defines || PlainTasks.Contains(defines[(defines.LastIndexOf('.') + 1)..].Trim(), StringComparer.OrdinalIgnoreCase)) file.Unfollowed = true;
@@ -660,7 +778,7 @@ internal static partial class DotNetOrigin
         if (ownName && plainNames > 0) file.Unfollowed = true;
         foreach (var e in root.DescendantsAndSelf())
         {
-            if (!plainTasks.Contains(e)) file.Written.AddRange(e.Attributes().Select(a => a.Value));
+            (plainTasks.Contains(e) ? file.Plainly : file.Written).AddRange(e.Attributes().Select(a => a.Value));
             file.Written.AddRange(e.Nodes().OfType<XText>().Select(text => text.Value));
         }
         return file;
@@ -697,7 +815,41 @@ internal static partial class DotNetOrigin
         string From(string dir) => Path.GetRelativePath(folder, dir).Replace('\\', '/') is var rel && rel == "." ? "" : rel;
         var files = new List<(BuildFile? File, string Dir, List<Included>? Own)>();
         var defined = new Dictionary<string, int>();
+        var (written, plainly, gives, givesAny) = ("", "", new HashSet<string>(), false);
+        // Whether a kind's name stands in what is written: as a word of its own, with "->" after it or not ("@(Kind->'…')").
+        static bool Used(string text, string kind) => Regex.IsMatch(text, @"(?<![\w\-])" + Regex.Escape(kind) + @"(?![\w]|-(?!>))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         void Mark() { if (!loose.Contains(Nothing)) loose.Add(Nothing); }
+        // Whether a property comes from outside the copy's files as far as can be told: the check's command line or
+        // environment gives it, or no build file in the copy gives it and no reference between projects does, so it
+        // is Microsoft's targets', a package's or the machine's. Not one MSBuild makes from the copy's own names.
+        bool Outside(string name) => !name.StartsWith("MSBuild", StringComparison.OrdinalIgnoreCase)
+            && (given?.Invoke(name) == true || (!defined.ContainsKey(name) && !gives.Contains(name) && !givesAny));
+        // "$(ProjectDir)" at the start is the project's own folder with a separator after it, as Microsoft's targets
+        // give it where nothing else does: nothing in the copy, no reference, and not the check's command line or environment.
+        string OwnFolder(string value, bool project)
+        {
+            const string ProjectDir = "$(ProjectDir)";
+            return project && given != null && value.TrimStart() is var v && v.StartsWith(ProjectDir, StringComparison.OrdinalIgnoreCase) && Outside("ProjectDir") && !given("ProjectDir")
+                ? "$(MSBuildProjectDirectory)/" + v[ProjectDir.Length..] : value;
+        }
+        // Whether an Include's value holds something the copy's files don't say: a list of items or what is said of
+        // one, or a property from outside the copy (Outside). The folders MSBuild gives and the properties the
+        // project's file settles are the copy's own, and what is left with only those is written outright; so is
+        // a property some build file in the copy gives, read here or not, and one worked out by a function. A file
+        // written outright is never passed over, readable or not.
+        bool Unwritten(string value, IReadOnlyDictionary<string, IReadOnlyList<string>> settled, bool project)
+        {
+            var (v, outside, inside) = (OwnFolder(value, project), false, false);
+            v = Regex.Replace(v, @"\$\(\s*([A-Za-z_][\w\-]*)\s*\)", m =>
+            {
+                var name = m.Groups[1].Value;
+                if (settled.ContainsKey(name) || name.Equals("MSBuildThisFileDirectory", StringComparison.OrdinalIgnoreCase) || name.Equals("MSBuildProjectDirectory", StringComparison.OrdinalIgnoreCase)) return "";
+                if (Outside(name)) outside = true; else inside = true;
+                return "";
+            }, RegexOptions.CultureInvariant);
+            if (inside || v.Contains("$(", StringComparison.Ordinal)) return false;
+            return outside || v.Contains("@(", StringComparison.Ordinal) || v.Contains("%(", StringComparison.Ordinal);
+        }
         // What one build file holds, each item as a path from the top of the copy: a project's own to its project,
         // and one that can't be read, or is a file's that any project may read, to nobody in particular.
         void Take(BuildFile? file, string dir, List<Included>? own)
@@ -713,14 +865,17 @@ internal static partial class DotNetOrigin
             var settled = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
             if (own != null && given != null)
                 foreach (var (name, value, settles) in file.Properties)
-                    if (settles && defined[name] == 1 && !SetLater(name) && !given(name) && Parts(value, From(dir), true, settled) is { } parts) settled[name] = parts;
+                    if (settles && defined[name] == 1 && !SetLater(name) && !givesAny && !gives.Contains(name) && !given(name) && Parts(value, From(dir), true, settled) is { } parts) settled[name] = parts;
             foreach (var (kind, include) in file.Items)
                 foreach (var value in include.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
-                    if (Pattern(value, From(dir), own != null, settled) is not { } pattern) continue;
-                    // Unread, and of a kind nothing builds from: a kind of the copy's own that no build file refers to
-                    // but in a task that makes no items, or what a Copy task was given. It can't build a file in.
-                    if (pattern == Unread && (kind == Copied || (!Built(kind) && !Referred(kind)))) continue;
+                    if (Pattern(OwnFolder(value, own != null), From(dir), own != null, settled) is not { } pattern) continue;
+                    // Unread is passed over in one case only: what it names isn't written in the copy's files (a
+                    // property nothing settles, a list of items), and nothing builds from it: it is what a Copy task
+                    // was given, or of a kind of the copy's own that Microsoft's targets don't read, that tasks which
+                    // make no items use, and that nothing else in any build file of the copy so much as names. That
+                    // is what a command may read, the stated limit. A file written outright is never passed over.
+                    if (pattern == Unread && Unwritten(value, settled, own != null) && (kind == Copied || (!Built(kind) && Used(plainly, kind) && !Used(written, kind)))) continue;
                     var item = new Included(kind, pattern);
                     var list = pattern == Unread || own == null ? loose : own;
                     if (!list.Contains(item)) list.Add(item);
@@ -777,7 +932,7 @@ internal static partial class DotNetOrigin
                 }
                 // A file of switches MSBuild reads beside the projects (Directory.Build.rsp) can set any property unseen.
                 else if (ext == ".rsp") Mark();
-                else if (ext is ".props" or ".targets" or ".projitems" or ".proj" or ".user")
+                else if (SharedBuildFile(f))
                 {
                     // Read by whichever project it is given to (a project's ".user" file by that project, unasked). One that can't be read may name anything.
                     try
@@ -793,8 +948,14 @@ internal static partial class DotNetOrigin
         // Each file is read for its items once all are known: how often a property is given in the copy, and which
         // kinds of item anything refers to otherwise than in a task that makes no items, are asked of all of them.
         defined = files.SelectMany(x => x.File?.Properties ?? []).GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
-        var written = string.Join('\n', files.SelectMany(x => x.File?.Written ?? []));
-        bool Referred(string kind) => Regex.IsMatch(written, @"(?<![\w\-])" + Regex.Escape(kind) + @"(?![\w\-])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        (written, plainly) = (string.Join('\n', files.SelectMany(x => x.File?.Written ?? [])), string.Join('\n', files.SelectMany(x => x.File?.Plainly ?? [])));
+        // What references between the copy's projects give as properties comes before what a project's own file gives:
+        // no such name is settled, and none at all where a list couldn't be read. A name, a place for the output or
+        // a kind given that way is as uncertain as one given by a file every project reads.
+        (gives, givesAny) = (files.SelectMany(x => x.File?.Gives ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase), files.Any(x => x.File?.GivesAny == true));
+        if (givesAny || gives.Contains("AssemblyName") || gives.Any(Renaming.Contains) || gives.Any(FileProperties.Contains)) Mark();
+        if (gives.Any(Redirecting)) redirected = true;
+        if (gives.Contains("IsTestProject")) denied = true;
         foreach (var (file, dir, own) in files) Take(file, dir, own);
         // A file brought in is followed only where it is one that was read here: a path that can't be told, or leads
         // out of the copy, or holds a wildcard, or names a file that isn't there, isn't of a kind read here, or lies
@@ -923,10 +1084,11 @@ internal static partial class DotNetOrigin
     /// Whether one part of a path is a name that names one file or folder and no other: letters and digits of the
     /// plain alphabet, ".", "_", "-", "+", "#" and spaces within it, and MSBuild's wildcards. Not a name Windows
     /// reads as another (one that ends with a dot or a space, a short name with "~", a stream after ":"), nor
-    /// anything MSBuild reads as more than text ("$", "@", "%", ";"), nor a letter that can be written two ways.
+    /// anything MSBuild reads as more than text ("$", "%", ";", and "@" with "(" after it: by itself "@" is a letter
+    /// like another, as in "node_modules/@xterm"), nor a letter that can be written two ways.
     /// </summary>
-    private static bool Plain(string part) => part[0] != ' ' && part[^1] is not ('.' or ' ')
-        && part.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+' or '#' or ' ' or '*' or '?');
+    private static bool Plain(string part) => part[0] != ' ' && part[^1] is not ('.' or ' ') && !part.Contains("@(", StringComparison.Ordinal)
+        && part.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+' or '#' or ' ' or '*' or '?' or '@');
 
     /// <summary>
     /// Whether <paramref name="item"/> names <paramref name="path"/> (from the top of the copy, with /): by its
@@ -1122,7 +1284,7 @@ internal static partial class DotNetOrigin
             foreach (var path in paths.SelectMany(c => c.From != null ? new[] { c.Path, c.From } : [c.Path]).Distinct(StringComparer.Ordinal))
             {
                 // A build file any project may be given is no documentation, whatever folder it is in.
-                var shared = Path.GetExtension(path).ToLowerInvariant() is ".props" or ".targets" or ".projitems" or ".proj";
+                var shared = SharedBuildFile(path);
                 var document = !shared && ProbeChoice.IsDocumentation(path);
                 bool Counts(Included i) => !document || !Carried(i);
                 var named = build.Assemblies.Where(a => a.Includes?.Any(i => Counts(i) && Names(i, path)) == true).ToList();
@@ -1441,7 +1603,7 @@ internal static class ProbeChoice
     /// endings <see cref="IsSettings"/> goes by, and the other files a .NET project builds from. A file with one is
     /// never documentation, whatever it is called and wherever it is.
     /// </summary>
-    private static bool BuiltFrom(string path) => IsSource(path) || IsSettingsEnding(Ending(path))
+    private static bool BuiltFrom(string path) => IsSource(path) || IsSettingsEnding(Ending(path)) || DotNetOrigin.SharedBuildFile(path)
         || Ending(path) is ".proj" or ".resx" or ".xaml" or ".axaml" or ".razor" or ".cshtml" or ".vbhtml" or ".config" or ".snk" or ".ruleset" or ".sql" or ".proto";
 
     /// <summary>
