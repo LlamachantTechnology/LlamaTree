@@ -173,8 +173,14 @@ internal static class OriginRules
     /// a configuration written as a path wasn't); a property that renames the list leaves everything in doubt; and
     /// off Windows a file or folder with a backslash in its name does too (it was read as two names). A step graded
     /// strict under 12 may rest on any of those, with nothing kept that tells: read as earlier rules' too.
+    /// 14: where two projects build an assembly of one name, whatever their files are called, a build of that name is
+    /// any of theirs (under 13 only projects whose files were called the same were held so, and a project called
+    /// otherwise could send a copy of its output over the application's build, whose list still named the path); and
+    /// a file called like a project's assembly that a build file names from outside the project's folder leaves
+    /// everything in doubt. A step graded strict under 13 may rest on either, with nothing kept that tells: read as
+    /// earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 13;
+    public const int PolicyVersion = 14;
 
     public static string Grade(StepOrigin o)
     {
@@ -1081,6 +1087,8 @@ internal static partial class DotNetOrigin
         // Each project by its own folder: two of the same name, or of names that differ only by case, are two projects, each with its own builds.
         var projects = new List<(string Name, string Dir, bool Declares, List<string> Hashes, List<Included> Includes, bool Mentions, string File)>();
         var dlls = new List<string>();
+        // Every other file in the copy that is called as an assembly is (outside the folders named obj), by its path from the top.
+        var alike = new List<string>();
         var loose = new List<Included>();
         // The files any project may be given that were read here, and each file some build file brings in.
         var (read, imports, denied, redirected) = (new HashSet<string>(names), new List<string?>(), false, false);
@@ -1255,6 +1263,7 @@ internal static partial class DotNetOrigin
                     continue;
                 }
                 var (f, ext) = (e.FullName, e.Extension.ToLowerInvariant());
+                if (ext == ".dll" && !inObj) alike.Add(From(f));
                 if (inObj)
                 {
                     if (ext == ".dll") dlls.Add(f);
@@ -1344,6 +1353,19 @@ internal static partial class DotNetOrigin
         static bool ProjectFile(string path) => Path.GetExtension(path).ToLowerInvariant() is ".csproj" or ".fsproj" or ".vbproj";
         if (referred.Any(r => r != null && (r == Unread || r.IndexOfAny(['*', '?']) >= 0 || !(read.Contains(r) || readProjects.Contains(r))))) Mark();
         if (projects.SelectMany(p => p.Includes).Concat(loose).Any(i => i.Pattern != Unread && ProjectFile(i.Pattern) && !readProjects.Contains(i.Pattern))) Mark();
+        // A file called like a project's assembly that a build file names from outside that project's folder (a prebuilt
+        // one another project refers to or carries along, which that project's build copies wherever its output goes)
+        // is one more thing that may lie where the project's build is expected, with nothing built: in doubt.
+        // Named outright, or by a pattern that takes in such a file lying in the copy. One under the folder of a
+        // project that builds the name is that project's output, referred to.
+        foreach (var name in projects.Select(p => p.Name).Distinct(names))
+        {
+            var own = projects.Where(p => p.Name.Equals(name, how)).Select(p => From(p.Dir) is { Length: > 0 } at ? at + "/" : "").ToList();
+            bool Foreign(string path) => !own.Any(o => path.StartsWith(o, how));
+            var lying = alike.Where(a => a[(a.LastIndexOf('/') + 1)..].Equals(name, how) && Foreign(a)).ToList();
+            if (projects.SelectMany(q => q.Includes).Concat(loose).Any(i => i.Pattern != Unread && (i.Pattern.IndexOfAny(['*', '?']) < 0
+                ? i.Pattern[(i.Pattern.LastIndexOf('/') + 1)..].Equals(name, how) && Foreign(i.Pattern) : lying.Any(a => Names(i, a))))) Mark();
+        }
         foreach (var dll in dlls)
         {
             var named = projects.Where(p => p.Name.Equals(Path.GetFileName(dll), how)).ToList();
@@ -1371,15 +1393,25 @@ internal static partial class DotNetOrigin
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return false; }
             }
-            // The list is called by the project file's name ("$(MSBuildProjectFile)", which nothing can give), wherever
-            // the build was sent and by whatever way, known here or not. So where two projects of this assembly's name
-            // have files called the same (as the copy's file system compares names), a build with such a list is any
-            // of theirs, moved or not, and each is given it: neither is then shown loaded as its own. A project whose
-            // file's name is its alone is the only one that list can be of.
-            var listed = named.Where(Listed).ToList();
-            foreach (var p in listed.Where(p => redirected || named.Count(q => q.File.Equals(p.File, how)) > 1))
-                if (!p.Hashes.Contains(hash)) p.Hashes.Add(hash);
-            if (redirected) continue;
+            // The list says where a build wrote, and not whose contents lie there now: any project can send a copy of
+            // its output to any folder, and one whose assembly is called the same writes over this very file. So
+            // where two or more projects in the copy build an assembly of this name (as the copy's file system
+            // compares names), whatever their files are called, a build of the name that any of their lists names is
+            // any of theirs, wherever it lies, and each is given it: none is then shown loaded as its own. A project
+            // whose assembly's name is its alone is the only one that writes a file of that name by building.
+            if (named.Count > 1)
+            {
+                if (named.Any(Listed))
+                    foreach (var p in named)
+                        if (!p.Hashes.Contains(hash)) p.Hashes.Add(hash);
+                continue;
+            }
+            if (redirected)
+            {
+                foreach (var p in named.Where(Listed))
+                    if (!p.Hashes.Contains(hash)) p.Hashes.Add(hash);
+                continue;
+            }
             for (var at = Path.GetDirectoryName(dll); at != null && at.Length >= folder.Length; at = Path.GetDirectoryName(at))
                 if (named.Where(p => p.Dir.Equals(at, how)).ToList() is { Count: > 0 } here)
                 {

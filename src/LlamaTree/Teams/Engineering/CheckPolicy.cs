@@ -78,7 +78,9 @@ internal static class CheckPolicy
     /// application's obj). 13: where two projects' files are called the same a build with a list of that name is
     /// either's, moved by a known way or not, and off Windows a name with a backslash in it leaves everything in
     /// doubt (a strict grade given under 12 could rest on another project's build sent into the application's obj by
-    /// a way that wasn't recognised, or on a folder's name read as two). It goes
+    /// a way that wasn't recognised, or on a folder's name read as two). 14: where two projects build an assembly of
+    /// one name a build of that name is any of theirs, whatever their files are called (a strict grade given under 13 could rest on another project's output
+    /// copied over the application's build). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.
