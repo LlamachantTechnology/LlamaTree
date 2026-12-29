@@ -447,8 +447,43 @@ internal static partial class DotNetOrigin
     // Properties that give the assembly's file another name than AssemblyName does.
     private static readonly HashSet<string> Renaming = new(StringComparer.OrdinalIgnoreCase) { "TargetName", "TargetFileName", "TargetExt" };
 
-    // The tasks of a target that only speak. Any other may make, move or read files (Exec, Copy, a task of the repository's own), which isn't followed.
-    private static readonly HashSet<string> SpeakingTasks = new(StringComparer.Ordinal) { "Message", "Warning", "Error" };
+    // The tasks of a target that make no items and no properties for the build when written with no Output inside:
+    // they speak, or copy, make, touch and delete files, or run a command. What such a task reads or writes isn't
+    // followed (a command may read any file and write any): that is a stated limit, the same for a command a project
+    // runs as for a build file outside the copy. Any other task (one that makes items or properties, one that writes
+    // a file from text, one of the repository's own) may bring a file into a build unseen, and leaves the mark.
+    private static readonly HashSet<string> PlainTasks = new(StringComparer.Ordinal) { "Message", "Warning", "Error", "Copy", "MakeDir", "Delete", "Touch", "Exec" };
+
+    // The kinds of item a build reads by itself: what MSBuild's own targets and Microsoft's SDKs compile, embed, give
+    // to the compiler, or carry into the output. An item of any other kind is built from only where something in a
+    // build file refers to it.
+    private static readonly HashSet<string> BuiltKinds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Compile", "EmbeddedResource", "Content", "None", "AdditionalFiles", "Analyzer", "Reference", "Page", "Resource", "ApplicationDefinition", "SplashScreen",
+        "EditorConfigFiles", "GlobalAnalyzerConfigFiles", "EmbeddedFiles", "LinkerArg", "NativeLibrary", "NativeReference", "COMReference", "COMFileReference",
+        "Protobuf", "Antlr4", "EntityDeploy", "XamlAppDef", "WCFMetadata", "WebReferences", "BaseApplicationManifest", "AppxManifest", "PRIResource",
+        "ReferencePath", "ReferenceCopyLocalPaths", "IntermediateAssembly", "ResolvedFileToPublish", "DocFileItem", "ClCompile", "ClInclude", "ResourceCompile",
+        "TypeScriptCompile", "StaticWebAsset", "ContentWithTargetPath", "Watch", "UpToDateCheckInput", "UpToDateCheckBuilt", "TrimmerRootDescriptor", "SourceRoot",
+        "AvaloniaResource", "AvaloniaXaml", "MauiXaml", "MauiImage", "MauiAsset", "MauiFont", "MauiCss", "MauiIcon", "MauiSplashScreen", "BundleResource",
+        "AndroidResource", "AndroidAsset", "AndroidJavaSource", "AndroidLibrary", "RazorComponent", "RazorGenerate", "CompileBefore", "CompileAfter", "Import",
+    };
+
+    /// <summary>
+    /// Whether items of <paramref name="kind"/> are built from by themselves: one of <see cref="BuiltKinds"/>, a
+    /// property that names a file, a kind an SDK keeps for itself ("_"), or one whose name says what it is for.
+    /// </summary>
+    private static bool Built(string kind) => BuiltKinds.Contains(kind) || FileProperties.Contains(kind) || kind.StartsWith('_')
+        || new[] { "Compile", "Resource", "Reference", "Content", "Analyzer", "Xaml", "Asset", "Source", "Generat" }.Any(word => kind.Contains(word, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The kind under which the files a Copy task names are kept: the project that copies a file is taken for an owner of it. No item can be called this.</summary>
+    internal const string Copied = "(Copy)";
+
+    // Properties a project may set that Microsoft's targets, read after the project's file, set again or add to: what
+    // the project wrote isn't what an item written through one comes to. And whatever MSBuild keeps for itself.
+    private static bool SetLater(string name) => name.StartsWith("MSBuild", StringComparison.OrdinalIgnoreCase) || name.StartsWith('_')
+        || name.EndsWith("OutputPath", StringComparison.OrdinalIgnoreCase) || name.Contains("Publish", StringComparison.OrdinalIgnoreCase)
+        || new[] { "OutDir", "TargetDir", "TargetPath", "ProjectDir", "ProjectPath", "SolutionDir", "AppendedPath" }.Contains(name, StringComparer.OrdinalIgnoreCase);
+
 
     /// <summary>
     /// What one MSBuild file holds, read as the XML it is, so that how an element is written (the order of its
@@ -463,7 +498,7 @@ internal static partial class DotNetOrigin
         public bool Declares;
         /// <summary>Something that leaves a declaration in doubt, here or in whichever project reads this file: IsTestProject given any other way (another value, under a condition, in a target), or the test package taken away.</summary>
         public bool Denies;
-        /// <summary>Something that isn't followed and may bring a file into a build: an element that isn't MSBuild's where it stands, a task that does more than speak, an SDK that isn't Microsoft's.</summary>
+        /// <summary>Something that isn't followed and may bring a file into a build: an element that isn't MSBuild's where it stands, a task that may make items or properties or isn't one of MSBuild's plain ones (<see cref="PlainTasks"/>), an SDK that isn't Microsoft's.</summary>
         public bool Unfollowed;
         /// <summary>It says where what the compiler writes goes (the folder under which a build is otherwise its own project's), so a build found in a project's folder may be another project's.</summary>
         public bool Redirects;
@@ -471,6 +506,19 @@ internal static partial class DotNetOrigin
         public List<(string Item, string Include)> Items { get; } = [];
         /// <summary>Each file brought in, as written.</summary>
         public List<string> Imports { get; } = [];
+        /// <summary>
+        /// Each property given anywhere in the file, in the order written, with its value as written. Settles: given at
+        /// the top of a project's own file, under no condition or under none but "only if it is empty" ('$(Name)' == '').
+        /// </summary>
+        public List<(string Name, string Value, bool Settles)> Properties { get; } = [];
+        /// <summary>
+        /// Everything written in the file where a kind of item may be referred to or named: each attribute's value and
+        /// each piece of text, but for the attributes of a task that makes no items (<see cref="PlainTasks"/>), which
+        /// builds nothing in. A kind whose name stands in none of these is read by nothing in the file: not as
+        /// "@(Kind)" or "%(Kind.…)", and not by its bare name either, as a property that hands kinds of item to the
+        /// compiler holds it.
+        /// </summary>
+        public List<string> Written { get; } = [];
     }
 
     /// <summary>
@@ -481,7 +529,7 @@ internal static partial class DotNetOrigin
     internal static BuildFile? ReadBuildFile(byte[] bytes, bool project)
     {
         XElement root;
-        var names = 0;
+        var (plainNames, ownName, plainTasks) = (0, false, new HashSet<XElement>());
         try
         {
             using var reader = XmlReader.Create(new MemoryStream(bytes), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
@@ -513,17 +561,22 @@ internal static partial class DotNetOrigin
                 }
                 else if (name.Equals("AssemblyName", StringComparison.OrdinalIgnoreCase))
                 {
-                    // The name is certain only as plain text given once, in the project's own file and under no condition:
-                    // given any other way (again, by a property, in a file any project reads) the assembly may be called
-                    // something else, and a build under one name be another project's.
+                    // The name is certain as plain text given once, in the project's own file and under no condition, and
+                    // as the project's own name ("$(MSBuildProjectName)", which is what it is when nothing gives it) with no
+                    // plain name beside it. Given any other way (again, by another property, in a file any project reads)
+                    // the assembly may be called something else, and a build under one name be another project's.
                     var plain = value.Length > 0 && value.IndexOfAny(['$', '@', '%']) < 0 && !p.HasElements;
+                    var own = project && !p.HasElements && value.Equals("$(MSBuildProjectName)", StringComparison.OrdinalIgnoreCase);
                     if (plain && !inTarget) file.Name ??= value;
-                    if (!project || !plain || conditioned || inTarget || Conditioned(p) || ++names > 1) file.Unfollowed = true;
+                    if (own) ownName = true;
+                    else if (!project || !plain || conditioned || inTarget || Conditioned(p) || ++plainNames > 1) file.Unfollowed = true;
                 }
                 else if (Renaming.Contains(name)) file.Unfollowed = true;
                 else if (name.Contains("IntermediateOutputPath", StringComparison.OrdinalIgnoreCase) || name.StartsWith("Artifacts", StringComparison.OrdinalIgnoreCase)
                     || name.Equals("UseArtifactsOutput", StringComparison.OrdinalIgnoreCase) || name.Equals("MSBuildProjectExtensionsPath", StringComparison.OrdinalIgnoreCase)) file.Redirects = true;
                 else if (FileProperties.Contains(name) && value.Length > 0) file.Items.Add((name, value));
+                var self = Attribute(p, "Condition") is { } condition && Regex.Replace(condition, @"\s+", "").Equals($"'$({name})'==''", StringComparison.OrdinalIgnoreCase);
+                file.Properties.Add((name, value, project && !conditioned && !inTarget && !p.HasElements && (self || !Conditioned(p))));
             }
         }
         void Items(XElement group, bool conditioned, bool inTarget)
@@ -559,7 +612,11 @@ internal static partial class DotNetOrigin
                     case "PropertyGroup": Properties(e, true, true); break;
                     case "ItemGroup": Items(e, true, true); break;
                     case "OnError": break;
-                    case { } task when SpeakingTasks.Contains(task) && !e.HasElements: break;
+                    case { } task when PlainTasks.Contains(task) && !e.HasElements:
+                        plainTasks.Add(e);
+                        // What a Copy names plainly is read as an item of the project that copies it: copied into its folder before it compiles, the file is built in there.
+                        if (task == "Copy" && Attribute(e, "SourceFiles") is { Length: > 0 } copied) file.Items.Add((Copied, copied));
+                        break;
                     default: file.Unfollowed = true; break;
                 }
         }
@@ -574,7 +631,11 @@ internal static partial class DotNetOrigin
                     case "PropertyGroup": Properties(e, under, false); break;
                     case "ItemGroup": Items(e, under, false); break;
                     // What is said of items by default, what an editor keeps, and a task's definition (a task that is used is in a target, and unfollowed there): none names a file to build.
-                    case "ItemDefinitionGroup" or "ProjectExtensions" or "UsingTask": break;
+                    case "ItemDefinitionGroup" or "ProjectExtensions": break;
+                    // Unless it gives one of the plain tasks' names to a task of its own, which is then not the plain one.
+                    case "UsingTask":
+                        if (Attribute(e, "TaskName") is not { } defines || PlainTasks.Contains(defines[(defines.LastIndexOf('.') + 1)..].Trim(), StringComparer.OrdinalIgnoreCase)) file.Unfollowed = true;
+                        break;
                     case "Import": Import(e); break;
                     case "ImportGroup":
                         foreach (var i in e.Elements())
@@ -595,6 +656,13 @@ internal static partial class DotNetOrigin
         if (Known(root) != "Project") return null;
         if (Attribute(root, "Sdk") is { } named) Sdks(named);
         Body(root, false);
+        // The project's own name and a plain one both given: which of them holds isn't known.
+        if (ownName && plainNames > 0) file.Unfollowed = true;
+        foreach (var e in root.DescendantsAndSelf())
+        {
+            if (!plainTasks.Contains(e)) file.Written.AddRange(e.Attributes().Select(a => a.Value));
+            file.Written.AddRange(e.Nodes().OfType<XText>().Select(text => text.Value));
+        }
         return file;
     }
 
@@ -604,7 +672,20 @@ internal static partial class DotNetOrigin
     /// (<paramref name="tracked"/>, by its path from the copy's top with forward slashes) is not a build, wherever it is.
     /// </summary>
     /// <param name="windows">Whether names are held without regard to case, as Windows holds them (this system's kind when not given): elsewhere App.dll and app.dll are two files.</param>
-    public static BuildManifest Manifest(string folder, Func<string, bool>? tracked = null, bool? windows = null)
+    /// <summary>
+    /// Whether a property of a name is given to <paramref name="step"/> from outside the copy's files, as far as that
+    /// can be seen: on its command line ("-p:Name=…", in any spelling: any argument that holds the name with "=" after it counts, and a
+    /// file of switches, "@file", may give any), or as a variable of the environment it runs in, which is this
+    /// process's. Either comes before what a project's file gives a property only if it is empty, and the command
+    /// line before whatever the file gives.
+    /// </summary>
+    public static Func<string, bool> Given(CheckStep step)
+    {
+        var variables = System.Environment.GetEnvironmentVariables().Keys.Cast<object>().Select(k => k.ToString() ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return name => variables.Contains(name) || step.Arguments.Any(a => a.StartsWith('@') || Regex.IsMatch(a, @"(?<!\w)" + Regex.Escape(name) + @"\s*=", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) || step.Executable.Contains('=');
+    }
+
+    public static BuildManifest Manifest(string folder, Func<string, bool>? tracked = null, bool? windows = null, Func<string, bool>? given = null)
     {
         var how = windows ?? OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         // Each project by its own folder: two of the same name, or of names that differ only by case, are two projects, each with its own builds.
@@ -614,6 +695,8 @@ internal static partial class DotNetOrigin
         // The files any project may be given that were read here, and each file some build file brings in.
         var (read, imports, denied, redirected) = (new HashSet<string>(StringComparer.OrdinalIgnoreCase), new List<string?>(), false, false);
         string From(string dir) => Path.GetRelativePath(folder, dir).Replace('\\', '/') is var rel && rel == "." ? "" : rel;
+        var files = new List<(BuildFile? File, string Dir, List<Included>? Own)>();
+        var defined = new Dictionary<string, int>();
         void Mark() { if (!loose.Contains(Nothing)) loose.Add(Nothing); }
         // What one build file holds, each item as a path from the top of the copy: a project's own to its project,
         // and one that can't be read, or is a file's that any project may read, to nobody in particular.
@@ -622,10 +705,22 @@ internal static partial class DotNetOrigin
             if (file is not { Unfollowed: false }) Mark();
             if (file == null) return;
             redirected |= file.Redirects;
+            // The properties this project's own file settles, each as the folder it comes to: given once in all the
+            // copy's build files, here, in a way nothing else in the copy changes (BuildFile.Properties), from parts
+            // that can be read (the file's own folder, plain names, a property settled before it), and not given
+            // from outside as far as that is known. Where the step's command line isn't known, none is settled. A
+            // file any project may read has none: read by another project, a project's property is empty.
+            var settled = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+            if (own != null && given != null)
+                foreach (var (name, value, settles) in file.Properties)
+                    if (settles && defined[name] == 1 && !SetLater(name) && !given(name) && Parts(value, From(dir), true, settled) is { } parts) settled[name] = parts;
             foreach (var (kind, include) in file.Items)
                 foreach (var value in include.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
-                    if (Pattern(value, From(dir), own != null) is not { } pattern) continue;
+                    if (Pattern(value, From(dir), own != null, settled) is not { } pattern) continue;
+                    // Unread, and of a kind nothing builds from: a kind of the copy's own that no build file refers to
+                    // but in a task that makes no items, or what a Copy task was given. It can't build a file in.
+                    if (pattern == Unread && (kind == Copied || (!Built(kind) && !Referred(kind)))) continue;
                     var item = new Included(kind, pattern);
                     var list = pattern == Unread || own == null ? loose : own;
                     if (!list.Contains(item)) list.Add(item);
@@ -676,7 +771,7 @@ internal static partial class DotNetOrigin
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { bytes = []; }
                     var file = ReadBuildFile(bytes, true);
                     var includes = new List<Included>();
-                    Take(file, dir, includes);
+                    files.Add((file, dir, includes));
                     var declares = file is { Declares: true, Denies: false };
                     projects.Add(((file?.Name ?? Path.GetFileNameWithoutExtension(f)) + ".dll", dir, declares, [], includes, TestWord().IsMatch(Encoding.UTF8.GetString(bytes))));
                 }
@@ -687,7 +782,7 @@ internal static partial class DotNetOrigin
                     // Read by whichever project it is given to (a project's ".user" file by that project, unasked). One that can't be read may name anything.
                     try
                     {
-                        Take(ReadBuildFile(File.ReadAllBytes(f), false), dir, null);
+                        files.Add((ReadBuildFile(File.ReadAllBytes(f), false), dir, null));
                         read.Add(From(f));
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Mark(); }
@@ -695,6 +790,12 @@ internal static partial class DotNetOrigin
             }
         }
         Walk(folder, false);
+        // Each file is read for its items once all are known: how often a property is given in the copy, and which
+        // kinds of item anything refers to otherwise than in a task that makes no items, are asked of all of them.
+        defined = files.SelectMany(x => x.File?.Properties ?? []).GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+        var written = string.Join('\n', files.SelectMany(x => x.File?.Written ?? []));
+        bool Referred(string kind) => Regex.IsMatch(written, @"(?<![\w\-])" + Regex.Escape(kind) + @"(?![\w\-])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        foreach (var (file, dir, own) in files) Take(file, dir, own);
         // A file brought in is followed only where it is one that was read here: a path that can't be told, or leads
         // out of the copy, or holds a wildcard, or names a file that isn't there, isn't of a kind read here, or lies
         // in a folder this doesn't go into (a link, .git, node_modules, obj) may bring in anything.
@@ -736,15 +837,25 @@ internal static partial class DotNetOrigin
     /// when it names nothing in the copy (it leads above the top). <see cref="Unread"/> unless which files it names
     /// is certain: it is written from the file's own folder (in a <paramref name="project"/>'s own file, also from
     /// the project's, which is the same), and each part of it is a plain name (<see cref="Plain"/>), "." or "..".
-    /// Anything else may name any file: a property (it can hold a list, or lead anywhere; one a project can set, as
+    /// A property the project's own file settles (<paramref name="settled"/>, as <see cref="Manifest"/> finds them)
+    /// stands for the folder it comes to, at the start and with a separator after it.
+    /// Anything else may name any file: any other property (it can hold a list, or lead anywhere; one a project can set, as
     /// "$(ProjectDir)", and one joined to what follows with no separator between), an escaped character, a
     /// list of other items, a path from the root of a disk, a name the system reads as another (a short name, a
     /// closing dot or space, a stream), and in a file that isn't a project's own a path from the folder of
     /// whichever project reads it.
     /// </summary>
-    internal static string? Pattern(string value, string at, bool project)
+    internal static string? Pattern(string value, string at, bool project, IReadOnlyDictionary<string, IReadOnlyList<string>>? settled = null)
     {
         var v = value.Trim().Replace('\\', '/');
+        // A property the project's own file settles (Manifest), at the start and with a separator after it: the folder it comes to, and what is written after it from there.
+        if (project && settled != null && v.StartsWith("$(", StringComparison.Ordinal) && v.IndexOf(')') is > 2 and var close && settled.TryGetValue(v[2..close].Trim(), out var folder))
+        {
+            if (v.Length > close + 1 && v[close + 1] != '/') return Unread;
+            // Above the top of the copy it names nothing in the copy, whatever follows: the copy's own folder has no name that could be written.
+            if (folder.Count > 0 && folder[0] == "..") return v[(close + 1)..].Split('/', StringSplitOptions.RemoveEmptyEntries).All(part => part is "." or ".." || Plain(part)) ? null : Unread;
+            return From(folder, v[(close + 1)..]) is not { } from ? Unread : from.Count == 0 || from[0] == ".." ? null : string.Join('/', from);
+        }
         // The two folders MSBuild itself gives and no file can set. The file's own ends with a separator, so what is
         // written after it is a path from there; the project's doesn't, so what follows must begin with one
         // ("$(MSBuildProjectDirectory).Shared" is another folder, beside the project's).
@@ -756,17 +867,56 @@ internal static partial class DotNetOrigin
             if (v.Length > 0 && v[0] != '/') return Unread;
         }
         else if (!project || v.StartsWith('/')) return Unread;
-        var written = v.Split('/', StringSplitOptions.RemoveEmptyEntries).Where(part => part != ".").ToList();
-        if (written.Any(part => part != ".." && !Plain(part))) return Unread;
-        var parts = at.Split('/', StringSplitOptions.RemoveEmptyEntries).ToList();
-        foreach (var part in written)
+        return From(at.Split('/', StringSplitOptions.RemoveEmptyEntries), v) is not { } parts ? Unread : parts.Count == 0 || parts[0] == ".." ? null : string.Join('/', parts);
+    }
+
+    /// <summary>
+    /// The parts of the path that <paramref name="written"/> (with / between its parts) comes to from the folder
+    /// <paramref name="from"/>, itself in parts from the top of the copy. A path that leads above the top begins
+    /// with ".." for each folder above it. Null where it can't be told: a part that isn't a plain name
+    /// (<see cref="Plain"/>), or ".." after a wildcard.
+    /// </summary>
+    private static List<string>? From(IReadOnlyList<string> from, string written)
+    {
+        var parts = from.ToList();
+        foreach (var part in written.Split('/', StringSplitOptions.RemoveEmptyEntries))
         {
-            if (part != "..") { parts.Add(part); continue; }
-            if (parts.Count == 0) return null;
-            if (parts[^1].IndexOfAny(['*', '?']) >= 0) return Unread;
-            parts.RemoveAt(parts.Count - 1);
+            if (part == ".") continue;
+            if (part != "..")
+            {
+                if (!Plain(part)) return null;
+                parts.Add(part);
+            }
+            else if (parts.Count == 0 || parts[^1] == "..") parts.Add("..");
+            else if (parts[^1].IndexOfAny(['*', '?']) >= 0) return null;
+            else parts.RemoveAt(parts.Count - 1);
         }
-        return parts.Count == 0 ? null : string.Join('/', parts);
+        return parts;
+    }
+
+    /// <summary>
+    /// The folder a property's <paramref name="value"/> comes to, as <see cref="From"/> gives a path, where that is
+    /// certain: written as an item's Include must be to be read, one value and no list, with no wildcard. Null otherwise.
+    /// </summary>
+    private static IReadOnlyList<string>? Parts(string value, string at, bool project, IReadOnlyDictionary<string, IReadOnlyList<string>> settled)
+    {
+        var v = value.Trim().Replace('\\', '/');
+        if (v.Length == 0 || v.IndexOfAny(['*', '?', ';']) >= 0) return null;
+        const string ThisFile = "$(MSBuildThisFileDirectory)", ProjectFolder = "$(MSBuildProjectDirectory)";
+        IReadOnlyList<string> start = at.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (v.StartsWith(ThisFile, StringComparison.OrdinalIgnoreCase)) v = v[ThisFile.Length..];
+        else if (v.StartsWith(ProjectFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            v = v[ProjectFolder.Length..];
+            if (v.Length > 0 && v[0] != '/') return null;
+        }
+        else if (v.StartsWith("$(", StringComparison.Ordinal))
+        {
+            if (v.IndexOf(')') is not (> 2 and var close) || !settled.TryGetValue(v[2..close].Trim(), out var folder) || (v.Length > close + 1 && v[close + 1] != '/')) return null;
+            (start, v) = (folder, v[(close + 1)..]);
+        }
+        else if (!project || v.StartsWith('/')) return null;
+        return From(start, v);
     }
 
     /// <summary>
@@ -1068,7 +1218,7 @@ internal static partial class DotNetOrigin
         {
             var ran = await KeptProcess.RunAsync(step.Executable, step.Arguments, folder, Environment(traceFolder), step.TimeoutSeconds, ct);
             var executed = ran.Missing || ran.TimedOut ? null : TestReports.Read(step, ran.Output, folder, null, null, ran.Truncated).Executed;
-            var build = Manifest(folder, tracked);
+            var build = Manifest(folder, tracked, given: Given(step));
             var tested = TestReports.Tested(ran.Output);
             var loads = Loads(traceFolder, [.. build.Assemblies.Select(a => a.Name), .. tested.Select(OriginPaths.NameOf)]);
             return (ran, Decide(index, build, loads, tested, executed, work: work));

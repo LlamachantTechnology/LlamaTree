@@ -1527,8 +1527,21 @@ public class EngineeringOriginTests
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"a.cs\"></ItemGroup></Project>", true)]
     [InlineData("<Solution><Project Path=\"src/App/App.csproj\" /></Solution>", true)]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Items><Compile Include=\"../x.cs\" /></Items></Project>", true)]
-    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\" BeforeTargets=\"CoreCompile\"><Exec Command=\"gen ../Support\" /></Target></Project>", true)]
-    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><Copy SourceFiles=\"../Support/Rates.cs\" DestinationFolder=\"Copied\" /></Target></Project>", true)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\" BeforeTargets=\"CoreCompile\"><Exec Command=\"gen ../Support\" /></Target></Project>", false)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><Copy SourceFiles=\"../Support/Rates.cs\" DestinationFolder=\"Copied\" /></Target></Project>", false)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><MakeDir Directories=\"out\" /><Touch Files=\"out/stamp\" AlwaysCreate=\"true\" /><Delete Files=\"out/old.txt\" /></Target></Project>", false)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><Exec Command=\"gen\" ConsoleToMSBuild=\"true\"><Output TaskParameter=\"ConsoleOutput\" ItemName=\"Compile\" /></Exec></Target></Project>", true)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><Copy SourceFiles=\"a.txt\" DestinationFolder=\"b\"><Output TaskParameter=\"CopiedFiles\" PropertyName=\"Copied\" /></Copy></Target></Project>", true)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><CreateItem Include=\"../Support/*.cs\" /></Target></Project>", true)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><CreateProperty Value=\"x\" /></Target></Project>", true)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><WriteLinesToFile File=\"Generated.cs\" Lines=\"class A {}\" /></Target></Project>", true)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><GenerateSources From=\"../Support\" /></Target></Project>", true)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><UsingTask TaskName=\"Copy\" AssemblyFile=\"tools/Tasks.dll\" /><Target Name=\"G\"><Copy SourceFiles=\"a.txt\" DestinationFolder=\"b\" /></Target></Project>", true)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><UsingTask TaskName=\"Contoso.Build.Stamp\" AssemblyFile=\"tools/Tasks.dll\" /><Target Name=\"G\"><Copy SourceFiles=\"a.txt\" DestinationFolder=\"b\" /></Target></Project>", false)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>$(MSBuildProjectName)</AssemblyName></PropertyGroup></Project>", false)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName Condition=\"1 == 1\"> $(msbuildprojectname) </AssemblyName></PropertyGroup></Project>", false)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>$(MSBuildProjectName)</AssemblyName><AssemblyName>Support</AssemblyName></PropertyGroup></Project>", true)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>$(MSBuildProjectName).Core</AssemblyName></PropertyGroup></Project>", true)]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><Message Text=\"building\" Importance=\"high\" /><Error Condition=\"'$(A)' == ''\" Text=\"no\" /></Target></Project>", false)]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"$(Root)/build/Common.targets\" /></Project>", true)]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"../../../elsewhere/Common.targets\" /></Project>", true)]
@@ -1619,6 +1632,204 @@ public class EngineeringOriginTests
         // A project's ".user" file is read by that project unasked: its items are read as any shared build file's are.
         Write("src/Suite/Suite.csproj.user", "<Project><ItemGroup><Compile Include=\"$(MSBuildThisFileDirectory)../../shared/Rates.cs\" /></ItemGroup></Project>");
         Assert.Equal([("Compile", "shared/Rates.cs")], DotNetOrigin.Manifest(copy.Path).Loose!.Select(i => (i.Item, i.Pattern)));
+    }
+
+    /// <summary>
+    /// LlamaTree's own project files, as they are in this repository: a property the project sets once for a folder
+    /// outside it, items of a kind of the project's own that only a Copy task reads, and targets that copy files and
+    /// say when something is missing. None of that keeps a copy from strict, with the property read from the file or
+    /// given on the command line; and the application must still have been loaded.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void The_shape_of_this_repositorys_own_project_files_doesnt_keep_a_copy_from_strict(bool webDirGiven)
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        using var copy = new TempFolder();
+        foreach (var path in new[] { "src/LlamaTree/LlamaTree.csproj", "tests/LlamaTree.Tests/LlamaTree.Tests.csproj" })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(copy.Path, path))!);
+            File.Copy(Path.Combine(root, path), Path.Combine(copy.Path, path));
+        }
+        var text = File.ReadAllText(Path.Combine(copy.Path, "src/LlamaTree/LlamaTree.csproj"));
+        Assert.Contains("<WebDir>$(MSBuildProjectDirectory)", text);
+        Assert.Contains("<Copy SourceFiles=\"@(XtermFiles)\"", text);
+        Assert.Contains("<Error Condition=", text);
+
+        var listed = DotNetOrigin.Manifest(copy.Path, given: name => webDirGiven && name == "WebDir");
+        Assert.Empty(listed.Loose!);
+        var (app, tests) = (listed.Assemblies.Single(a => a.Name == "LlamaTree.dll"), listed.Assemblies.Single(a => a.Name == "LlamaTree.Tests.dll"));
+        Assert.Equal((false, false, true), (app.Test, app.Mentions, tests.Test));
+        // Read from the file, the folder is the copy's web folder; given on the command line, it is whatever was given, and the items name nothing known.
+        Assert.Equal(!webDirGiven, app.Includes!.Contains(new Included("MonacoFiles", "web/node_modules/monaco-editor/min/vs/**/*")));
+        Assert.Contains(new Included("ApplicationIcon", "src/LlamaTree/app.ico"), app.Includes!);
+
+        var build = listed with { Assemblies = [.. listed.Assemblies.Select(a => a with { Hashes = [a.Test ? NewTests : New] })] };
+        var (testsFile, appFile) = (Path.Combine(copy.Path, "tests", "LlamaTree.Tests", "bin", "LlamaTree.Tests.dll"), Path.Combine(copy.Path, "tests", "LlamaTree.Tests", "bin", "LlamaTree.dll"));
+        StepOrigin Decide(string changed, params (string, string?)[] loaded) =>
+            DotNetOrigin.Decide(0, build, [Host([(testsFile, NewTests), .. loaded])], [testsFile], 3, null, new WorkChanged([new ChangedPath(changed, "M")]));
+        foreach (var path in new[] { "src/LlamaTree/Teams/Engineering/RuntimeOrigin.cs", "src/LlamaTree/LlamaTree.csproj", "tests/LlamaTree.Tests/EngineeringOriginTests.cs", "docs/teams.md" })
+        {
+            var strict = Decide(path, (appFile, New));
+            Assert.True(Grade(strict) == OriginGrade.Strict, path + ": " + strict.Loaded.Why);
+        }
+        // The application not loaded as built, or a file of the page that no project builds in: not strict.
+        Assert.NotEqual(OriginGrade.Strict, Grade(Decide("src/LlamaTree/Teams/Engineering/RuntimeOrigin.cs")));
+        Assert.Equal(OriginGrade.NotCandidate, Grade(Decide("src/LlamaTree/Teams/Engineering/RuntimeOrigin.cs", (appFile, Old))));
+        Assert.NotEqual(OriginGrade.Strict, Grade(Decide("web/src/main.ts", (appFile, New))));
+    }
+
+    private static BuildManifest Listed(string app, Func<string, bool>? given, params (string Path, string Text)[] others)
+    {
+        using var copy = new TempFolder();
+        foreach (var (path, text) in others.Append(("src/App/App.csproj", app)))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(copy.Path, path))!);
+            File.WriteAllText(Path.Combine(copy.Path, path), text);
+        }
+        return DotNetOrigin.Manifest(copy.Path, given: given);
+    }
+
+    /// <summary>
+    /// A property the project's own file sets once, from its own folder by plain names, is read, and an item written
+    /// through it is the path it names. One that anything else could set stays unread: set twice, in another file
+    /// too, under a condition of its own, from a property that isn't settled, on the check's command line or in its
+    /// environment, or where the command line isn't known.
+    /// </summary>
+    [Theory]
+    [InlineData("<PropertyGroup><Shared>$(MSBuildProjectDirectory)\\..\\..\\shared</Shared></PropertyGroup>", "$(Shared)\\Rates.cs", "shared/Rates.cs")]
+    [InlineData("<PropertyGroup><Shared Condition=\" '$(Shared)' == '' \">$(MSBuildThisFileDirectory)../../shared</Shared></PropertyGroup>", "$(Shared)/Rates.cs", "shared/Rates.cs")]
+    [InlineData("<PropertyGroup><Shared>..\\..\\shared</Shared></PropertyGroup>", "$(shared)/**/*.cs", "shared/**/*.cs")]
+    [InlineData("<PropertyGroup><Root>$(MSBuildProjectDirectory)/../..</Root><Shared>$(Root)/shared</Shared></PropertyGroup>", "$(Shared)/Rates.cs", "shared/Rates.cs")]
+    [InlineData("<PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../shared</Shared></PropertyGroup>", "$(Shared)", "shared")]
+    // Leads out of the copy: it names no file of the copy, and leaves nothing in doubt.
+    [InlineData("<PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../../elsewhere</Shared></PropertyGroup>", "$(Shared)/Rates.cs", null)]
+    // Not settled by the copy.
+    [InlineData("<PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../shared</Shared><Shared>$(MSBuildProjectDirectory)/../Support</Shared></PropertyGroup>", "$(Shared)/Rates.cs", "?")]
+    [InlineData("<PropertyGroup><Shared Condition=\"'$(Configuration)' == 'Debug'\">$(MSBuildProjectDirectory)/../../shared</Shared></PropertyGroup>", "$(Shared)/Rates.cs", "?")]
+    [InlineData("<PropertyGroup Condition=\"'$(Shared)' == ''\"><Shared>$(MSBuildProjectDirectory)/../../shared</Shared></PropertyGroup>", "$(Shared)/Rates.cs", "?")]
+    [InlineData("<PropertyGroup><Shared Condition=\"'$(Other)' == ''\">$(MSBuildProjectDirectory)/../../shared</Shared></PropertyGroup>", "$(Shared)/Rates.cs", "?")]
+    [InlineData("<PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../shared;$(MSBuildProjectDirectory)/../Support</Shared></PropertyGroup>", "$(Shared)/Rates.cs", "?")]
+    [InlineData("<PropertyGroup><Shared>$(SolutionDir)shared</Shared></PropertyGroup>", "$(Shared)/Rates.cs", "?")]
+    [InlineData("<PropertyGroup><Shared>$(Root)/shared</Shared><Root>$(MSBuildProjectDirectory)/../..</Root></PropertyGroup>", "$(Shared)/Rates.cs", "?")]
+    [InlineData("<PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../shared</Shared></PropertyGroup>", "$(Shared)Rates.cs", "?")]
+    [InlineData("<PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../shared</Shared></PropertyGroup>", "x/$(Shared)/Rates.cs", "?")]
+    [InlineData("<PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../shared/$([System.DateTime]::Now.Year)</Shared></PropertyGroup>", "$(Shared)/Rates.cs", "?")]
+    [InlineData("<PropertyGroup><OutDir>$(MSBuildProjectDirectory)/../../shared</OutDir></PropertyGroup>", "$(OutDir)/Rates.cs", "?")]
+    [InlineData("<Target Name=\"T\"><PropertyGroup><Shared>$(MSBuildProjectDirectory)/../Support</Shared></PropertyGroup></Target><PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../shared</Shared></PropertyGroup>", "$(Shared)/Rates.cs", "?")]
+    [InlineData("<Choose><When Condition=\"'$(A)' == ''\"><PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../shared</Shared></PropertyGroup></When></Choose>", "$(Shared)/Rates.cs", "?")]
+    public void A_property_the_projects_own_file_settles_is_read_and_one_anything_else_could_set_is_not(string properties, string include, string? pattern)
+    {
+        var listed = Listed($"<Project Sdk=\"Microsoft.NET.Sdk\">{properties}<ItemGroup><Compile Include=\"{include}\" /></ItemGroup></Project>", _ => false);
+        var app = Assert.Single(listed.Assemblies);
+        if (pattern == "?") Assert.Equal([new Included("Compile", DotNetOrigin.Unread)], listed.Loose!);
+        else
+        {
+            Assert.Empty(listed.Loose!);
+            Assert.Equal(pattern == null ? [] : new[] { new Included("Compile", pattern) }, app.Includes!);
+        }
+    }
+
+    [Fact]
+    public void A_property_is_settled_only_where_the_command_line_and_the_environment_are_known_not_to_give_it_and_no_other_file_does()
+    {
+        const string App = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../shared</Shared></PropertyGroup><ItemGroup><Compile Include=\"$(Shared)/Rates.cs\" /></ItemGroup></Project>";
+        Included[] unread = [new("Compile", DotNetOrigin.Unread)];
+        Assert.Empty(Listed(App, _ => false).Loose!);
+        // Where the manifest is read without the step's command line, nothing is settled.
+        Assert.Equal(unread, Listed(App, null).Loose!);
+        Assert.Equal(unread, Listed(App, name => name.Equals("shared", StringComparison.OrdinalIgnoreCase)).Loose!);
+        // Set in another build file of the copy as well, whichever: a file every project reads, a target, another project's.
+        Assert.Equal(unread, Listed(App, _ => false, ("Directory.Build.props", "<Project><PropertyGroup><Shared>$(MSBuildThisFileDirectory)src/Support</Shared></PropertyGroup></Project>")).Loose!);
+        Assert.Equal(unread, Listed(App, _ => false, ("build/Late.targets", "<Project><Target Name=\"T\"><PropertyGroup><SHARED>x</SHARED></PropertyGroup></Target></Project>")).Loose!);
+        // A file any project reads doesn't have a project's property settled for it: read by another project, it is empty.
+        var props = Listed(App, _ => false, ("build/Common.props", "<Project><ItemGroup><Compile Include=\"$(Shared)/More.cs\" /></ItemGroup></Project>"));
+        Assert.Equal(unread, props.Loose!);
+        Assert.Equal([new Included("Compile", "shared/Rates.cs")], Assert.Single(props.Assemblies).Includes!);
+
+        // What the step's own command line and environment give.
+        var given = DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-p:WebDir=C:\\web", "/p:A=1;Shared=x", "--property:Configuration=Release"] });
+        Assert.True(given("WebDir") && given("webdir") && given("Shared") && given("Configuration") && given("A"));
+        Assert.False(given("Dir") || given("Other"));
+        Assert.True(given("PATH"));   // an environment variable is a property too
+        Assert.True(DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = ["test", "@switches.rsp"] })("Other"));   // a file of switches may give anything
+    }
+
+    /// <summary>
+    /// Through to the grade: a file the application compiles through a property it settles is the application's,
+    /// which must have been loaded; before, the item was unread and nothing in the copy was certain.
+    /// </summary>
+    [Fact]
+    public void A_file_compiled_through_a_settled_property_is_the_applications_and_the_copy_can_be_strict()
+    {
+        var listed = Listed("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Shared>$(MSBuildProjectDirectory)/../../shared</Shared></PropertyGroup><ItemGroup><Compile Include=\"$(Shared)/Rates.cs\" /></ItemGroup></Project>", _ => false,
+            ("src/Support/Support.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
+            ("tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /></ItemGroup></Project>"));
+        string helper = new('e', 64);
+        var build = listed with { Assemblies = [.. listed.Assemblies.Select(a => a with { Hashes = [a.Name == "App.dll" ? New : a.Name == "Support.dll" ? helper : NewTests] })] };
+        var bin = Path.Combine(listed.Folder, "tests", "App.Tests", "bin");
+        StepOrigin Decide(string changed, params (string, string?)[] loaded) =>
+            DotNetOrigin.Decide(0, build, [Host([(Path.Combine(bin, "App.Tests.dll"), NewTests), (Path.Combine(bin, "Support.dll"), helper), .. loaded])], [Path.Combine(bin, "App.Tests.dll")], 3, null, new WorkChanged([new ChangedPath(changed, "M")]));
+        var not = Decide("shared/Rates.cs");
+        Assert.Equal(OriginGrade.Unproven, Grade(not));
+        Assert.Contains("The work changed src/App (App.dll), and the test process loaded Support.dll and not App.dll", not.Loaded.Why);
+        Assert.Equal(OriginGrade.Strict, Grade(Decide("shared/Rates.cs", (Path.Combine(bin, "App.dll"), New))));
+        Assert.Equal(OriginGrade.Strict, Grade(Decide("src/Support/Two.cs")));
+    }
+
+    /// <summary>
+    /// An item of a kind of the project's own, which nothing in the copy's build files reads but a task that makes no
+    /// items (a Copy), can't build a file in: written so that it can't be read, it leaves nothing in doubt. Of a kind
+    /// the build itself reads, or one that anything else in the copy refers to, it does as before.
+    /// </summary>
+    [Theory]
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.js\" /></ItemGroup><Target Name=\"T\" AfterTargets=\"Build\"><Copy SourceFiles=\"@(WebFiles)\" DestinationFiles=\"@(WebFiles->'$(OutDir)%(Filename)')\" Condition=\"'@(WebFiles)' != ''\" /></Target>", false)]
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.js\" /></ItemGroup><Target Name=\"T\"><Exec Command=\"pack @(WebFiles, ' ')\" /><Message Text=\"%(WebFiles.Identity)\" /></Target>", false)]
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.js\" /></ItemGroup>", false)]
+    // Of a kind the build reads by itself.
+    [InlineData("<ItemGroup><Content Include=\"$(Web)/lib/*.js\" /></ItemGroup>", true)]
+    [InlineData("<ItemGroup><EmbeddedResource Include=\"$(Web)/lib/*.js\" /></ItemGroup>", true)]
+    [InlineData("<ItemGroup><AdditionalFiles Include=\"$(Web)/lib/*.js\" /></ItemGroup>", true)]
+    [InlineData("<ItemGroup><GeneratedCompileFiles Include=\"$(Web)/lib/*.cs\" /></ItemGroup>", true)]
+    [InlineData("<ItemGroup><_WebFiles Include=\"$(Web)/lib/*.js\" /></ItemGroup>", true)]
+    // Referred to by something else than a task that makes no items.
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.cs\" /><Compile Include=\"@(WebFiles)\" /></ItemGroup>", true)]
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.cs\" /></ItemGroup><Target Name=\"T\" BeforeTargets=\"CoreCompile\"><ItemGroup><Compile Include=\"@(webfiles->'%(FullPath)')\" /></ItemGroup></Target>", true)]
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.cs\" /></ItemGroup><Target Name=\"T\" Inputs=\"@(WebFiles)\" Outputs=\"x\"><Message Text=\"m\" /></Target>", true)]
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.cs\" /><EmbeddedResource Include=\"a.txt\" Condition=\"'%(WebFiles.Identity)' != ''\" /></ItemGroup>", true)]
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.cs\" /></ItemGroup><PropertyGroup><Sources>@(WebFiles)</Sources></PropertyGroup>", true)]
+    // Named as a kind for the compiler or an SDK to take up, with no "@(…)" about it.
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.cs\" /></ItemGroup><PropertyGroup><AdditionalFileItemNames>$(AdditionalFileItemNames);WebFiles</AdditionalFileItemNames></PropertyGroup>", true)]
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.cs\" /><AvailableItemName Include=\"webfiles\" /></ItemGroup>", true)]
+    [InlineData("<ItemGroup><WebFiles Include=\"$(Web)/lib/*.cs\" /></ItemGroup><Target Name=\"T\"><Copy SourceFiles=\"@(WebFiles)\" DestinationFolder=\"Generated\"><Output TaskParameter=\"CopiedFiles\" ItemName=\"Compile\" /></Copy></Target>", true)]
+    public void An_unread_item_of_a_kind_only_a_task_that_makes_no_items_reads_leaves_nothing_in_doubt(string body, bool unread)
+    {
+        var listed = Listed($"<Project Sdk=\"Microsoft.NET.Sdk\">{body}</Project>", _ => false);
+        Assert.Equal(unread, listed.Loose!.Any(i => i.Pattern == DotNetOrigin.Unread));
+    }
+
+    [Fact]
+    public void An_item_of_a_projects_own_kind_that_another_build_file_of_the_copy_reads_is_held_in_doubt_and_a_file_a_task_copies_is_the_copying_projects_too()
+    {
+        const string App = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><WebFiles Include=\"$(Web)/lib/*.cs\" /></ItemGroup><Target Name=\"T\"><Copy SourceFiles=\"@(WebFiles)\" DestinationFolder=\"out\" /></Target></Project>";
+        Assert.Empty(Listed(App, _ => false).Loose!);
+        Assert.Contains(Listed(App, _ => false, ("build/Common.targets", "<Project><ItemGroup><Compile Include=\"@(WebFiles)\" /></ItemGroup></Project>")).Loose!, i => i == new Included("WebFiles", DotNetOrigin.Unread));
+
+        // A Copy that names its files plainly: the project that copies them (into its folder, perhaps, before it compiles) is an owner of each.
+        var copies = Listed("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"T\" BeforeTargets=\"CoreCompile\"><Copy SourceFiles=\"..\\..\\tests\\App.Tests\\Shared.cs;$(Other)/x.cs\" DestinationFolder=\"Generated\" /></Target></Project>", _ => false,
+            ("src/Support/Support.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
+            ("tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /></ItemGroup></Project>"));
+        Assert.Empty(copies.Loose!);
+        string helper = new('e', 64);
+        var build = copies with { Assemblies = [.. copies.Assemblies.Select(a => a with { Hashes = [a.Name == "App.dll" ? New : a.Name == "Support.dll" ? helper : NewTests] })] };
+        var bin = Path.Combine(copies.Folder, "tests", "App.Tests", "bin");
+        StepOrigin Decide(params (string, string?)[] loaded) =>
+            DotNetOrigin.Decide(0, build, [Host([(Path.Combine(bin, "App.Tests.dll"), NewTests), (Path.Combine(bin, "Support.dll"), helper), .. loaded])], [Path.Combine(bin, "App.Tests.dll")], 3, null, new WorkChanged([new ChangedPath("tests/App.Tests/Shared.cs", "M")]));
+        var not = Decide();
+        Assert.True(Grade(not) == OriginGrade.Unproven, "strict: " + not.Loaded.Why);
+        Assert.Contains("The work changed src/App (App.dll)", not.Loaded.Why);
+        Assert.Equal(OriginGrade.Strict, Grade(Decide((Path.Combine(bin, "App.dll"), New))));
     }
 
     /// <summary>A property that names a file the build reads is read as an item is.</summary>
