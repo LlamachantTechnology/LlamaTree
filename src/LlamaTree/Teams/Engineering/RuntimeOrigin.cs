@@ -167,9 +167,14 @@ internal static class OriginRules
     /// this step or an earlier one gives, or may give, that moves what the compiler writes counts as a build file's
     /// doing so (under 11 a build another project of the same name had sent into a project's obj was that project's);
     /// and the options of dotnet that give a property count as giving it. A step graded strict under 11 may rest on
-    /// any of those, with nothing kept that tells: read as earlier rules' too.
+    /// any of those, with nothing kept that tells: read as earlier rules' too. 13: where two projects' files are
+    /// called the same, a build whose list is of that name is either's, moved by a known way or not (under 12 it was
+    /// the project's in whose obj it lay unless a way of moving it was recognised, and "FileBasedAppArtifactsPath" or
+    /// a configuration written as a path wasn't); a property that renames the list leaves everything in doubt; and
+    /// off Windows a file or folder with a backslash in its name does too (it was read as two names). A step graded
+    /// strict under 12 may rest on any of those, with nothing kept that tells: read as earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 12;
+    public const int PolicyVersion = 13;
 
     public static string Grade(StepOrigin o)
     {
@@ -644,8 +649,21 @@ internal static partial class DotNetOrigin
 
     private static bool Closed(IReadOnlyDictionary<string, IReadOnlyList<string>>? settled, string name) => settled is Folders folders && folders.Closed.Contains(name);
 
-    private static bool Redirecting(string name) => name.Contains("IntermediateOutputPath", StringComparison.OrdinalIgnoreCase) || name.StartsWith("Artifacts", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("UseArtifactsOutput", StringComparison.OrdinalIgnoreCase) || name.Equals("MSBuildProjectExtensionsPath", StringComparison.OrdinalIgnoreCase);
+    /// <summary>Whether a file's or a folder's own name holds a backslash where that is a letter of the name and no separator: anywhere but on Windows.</summary>
+    internal static bool SplitByBackslash(string name, bool windows) => !windows && name.Contains('\\');
+
+    // A property that says where what the compiler writes goes: by a name with "IntermediateOutputPath" or
+    // "ArtifactsPath" in it ("FileBasedAppArtifactsPath" too) or one that begins with "Artifacts", the switch that
+    // turns that layout on, or where what restoring writes goes.
+    private static bool Redirecting(string name) => name.Contains("IntermediateOutputPath", StringComparison.OrdinalIgnoreCase) || name.Contains("ArtifactsPath", StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("Artifacts", StringComparison.OrdinalIgnoreCase) || name.Equals("UseArtifactsOutput", StringComparison.OrdinalIgnoreCase) || name.Equals("MSBuildProjectExtensionsPath", StringComparison.OrdinalIgnoreCase);
+
+    // The properties Microsoft's build files join to that place as one more folder each (Microsoft.NET.DefaultOutputPaths.targets,
+    // Microsoft.Common.CurrentVersion.targets): one whose value is anything but a single plain name ("Debug", "net10.0",
+    // "win-x64") can lead out of the project's own obj, and moves the output as the others do.
+    private static readonly HashSet<string> OutputParts = new(StringComparer.OrdinalIgnoreCase) { "Configuration", "Platform", "PlatformName", "_PlatformToAppendToOutputPath", "TargetFramework", "RuntimeIdentifier" };
+
+    private static bool OneName(string value) => value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '+' or '.') && !value.Contains("..", StringComparison.Ordinal);
 
     private static bool Built(string kind) => BuiltKinds.Contains(kind) || FileProperties.Contains(kind) || kind.StartsWith('_')
         || new[] { "Compile", "Resource", "Reference", "Content", "Analyzer", "Xaml", "Asset", "Source", "Generat" }.Any(word => kind.Contains(word, StringComparison.OrdinalIgnoreCase));
@@ -760,7 +778,7 @@ internal static partial class DotNetOrigin
                     else if (!project || !plain || conditioned || inTarget || Conditioned(p) || ++plainNames > 1) file.Unfollowed = true;
                 }
                 else if (Renaming.Contains(name)) file.Unfollowed = true;
-                else if (Redirecting(name)) file.Redirects = true;
+                else if (Redirecting(name) || (OutputParts.Contains(name) && !OneName(value))) file.Redirects = true;
                 else if (FileProperties.Contains(name) && value.Length > 0)
                 {
                     if (bare && !value.Contains(';')) file.Items.Add((name, value)); else file.Unfollowed = true;
@@ -948,9 +966,31 @@ internal static partial class DotNetOrigin
         // else than the project's own folder named obj: a property that does, by any of the names a build file's is
         // known by (Redirecting), written in any way that may be read as giving it; dotnet's own "--artifacts-path";
         // or a file of switches, which may hold either. ("-o" moves what is copied to bin, and leaves obj where it is.)
-        bool Moves(CheckStep s) => s.Executable.Contains('=') || s.Arguments.Any(a => a.StartsWith('@') || a.StartsWith("--artifacts-path", StringComparison.OrdinalIgnoreCase)
-            || Regex.IsMatch(a, @"(?:IntermediateOutputPath[\w\-]*|(?<![\w\-])Artifacts[\w\-]*|(?<![\w\-])UseArtifactsOutput|(?<![\w\-])MSBuildProjectExtensionsPath)\s*=", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
-        var moves = variables.Any(Redirecting) || Moves(step) || (earlier ?? []).Any(Moves);
+        // So does a value that is no single plain name for one of the folders joined to that place (OutputParts): as a
+        // property written in any way, or as the value of the option of dotnet that gives it ("-c ../x").
+        static bool Parted(CheckStep s)
+        {
+            var arguments = s.Arguments.TakeWhile(a => a != "--").ToList();
+            for (var i = 0; i < arguments.Count; i++)
+            {
+                var a = arguments[i];
+                foreach (var option in new[] { "--configuration", "--framework", "--runtime", "--arch", "--os", "-c", "-f", "-r", "-a" })
+                {
+                    string? value = null;
+                    if (a.Equals(option, option.Length == 2 ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase)) value = i + 1 < arguments.Count ? arguments[i + 1] : "";
+                    else if (option.Length > 2 ? a.StartsWith(option + "=", StringComparison.OrdinalIgnoreCase) || a.StartsWith(option + ":", StringComparison.OrdinalIgnoreCase) : a.StartsWith(option, StringComparison.Ordinal))
+                        value = a[option.Length..].TrimStart('=', ':');
+                    if (value != null && !OneName(value)) return true;
+                }
+            }
+            return false;
+        }
+        bool Moves(CheckStep s) => s.Executable.Contains('=') || Parted(s) || s.Arguments.Any(a => a.StartsWith('@') || a.StartsWith("--artifacts-path", StringComparison.OrdinalIgnoreCase)
+            || Regex.IsMatch(a, @"(?:IntermediateOutputPath|ArtifactsPath)[\w\-]*\s*=|(?<![\w\-])(?:Artifacts[\w\-]*|UseArtifactsOutput|MSBuildProjectExtensionsPath)\s*=", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+            || Regex.Matches(a, @"(?<![\w\-])([A-Za-z_][\w\-]*)\s*=([^;]*)", RegexOptions.CultureInvariant).Any(m => OutputParts.Contains(m.Groups[1].Value) && !OneName(m.Groups[2].Value)));
+        var environment = System.Environment.GetEnvironmentVariables();
+        var moves = variables.Any(Redirecting) || OutputParts.Any(n => variables.Contains(n) && environment.Keys.Cast<object>().Any(k => n.Equals(k.ToString(), StringComparison.OrdinalIgnoreCase) && !OneName(environment[k]?.ToString() ?? "")))
+            || Moves(step) || (earlier ?? []).Any(Moves);
         // For certain: a dotnet command with the property written as one ("-p:Name=value", "/p:", "-property:",
         // "--property:"; several with ";" between), before any "--" (what follows is the tests'), with no file of
         // switches on the line (it may give the name again), and nothing in the argument that could be read another
@@ -1199,6 +1239,10 @@ internal static partial class DotNetOrigin
                 // A link among the copy's folders or files: a path through it names a file that lies somewhere else,
                 // so no path says for certain which file it is, and nothing behind it is the copy's. It is marked and
                 // not gone into or read. What a build left under obj is no source of anything, and a link there no build.
+                // A name with a backslash in it, where that is a letter of the name: paths are parted at every backslash
+                // here, as a project file written on Windows means them, so such a name is read as two and what lies
+                // under or beside it can't be told.
+                if (!inObj && SplitByBackslash(e.Name, how == StringComparison.OrdinalIgnoreCase)) Mark();
                 if (Link(e))
                 {
                     if (!inObj) Mark();
@@ -1281,7 +1325,10 @@ internal static partial class DotNetOrigin
             }
         }
         // What the check's command line gives, or may, now or in an earlier step, moves the output as a build file's giving does.
-        if (gives.Any(Redirecting) || given?.Redirects == true) redirected = true;
+        if (gives.Any(Redirecting) || gives.Any(OutputParts.Contains) || given?.Redirects == true) redirected = true;
+        // The one property that calls a build's list of what it wrote otherwise than by its project file's name
+        // ("CleanFile", Microsoft.Common.CurrentVersion.targets): given anywhere, or possibly, no list says whose a build is.
+        if (defined.ContainsKey("CleanFile") || gives.Contains("CleanFile") || (given != null && ((!unknown && possibly!("CleanFile")) || given.Others.ContainsKey("CleanFile") || given.Unsure("CleanFile")))) Mark();
         if (gives.Contains("IsTestProject")) denied = true;
         // A build file that keeps a build from being made, or a reference's project from being built with the one
         // that refers to it: the build that is loaded may be one made before, with whatever it was given then.
@@ -1324,12 +1371,15 @@ internal static partial class DotNetOrigin
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return false; }
             }
-            if (redirected)
-            {
-                foreach (var p in named.Where(Listed))
-                    if (!p.Hashes.Contains(hash)) p.Hashes.Add(hash);
-                continue;
-            }
+            // The list is called by the project file's name ("$(MSBuildProjectFile)", which nothing can give), wherever
+            // the build was sent and by whatever way, known here or not. So where two projects of this assembly's name
+            // have files called the same (as the copy's file system compares names), a build with such a list is any
+            // of theirs, moved or not, and each is given it: neither is then shown loaded as its own. A project whose
+            // file's name is its alone is the only one that list can be of.
+            var listed = named.Where(Listed).ToList();
+            foreach (var p in listed.Where(p => redirected || named.Count(q => q.File.Equals(p.File, how)) > 1))
+                if (!p.Hashes.Contains(hash)) p.Hashes.Add(hash);
+            if (redirected) continue;
             for (var at = Path.GetDirectoryName(dll); at != null && at.Length >= folder.Length; at = Path.GetDirectoryName(at))
                 if (named.Where(p => p.Dir.Equals(at, how)).ToList() is { Count: > 0 } here)
                 {

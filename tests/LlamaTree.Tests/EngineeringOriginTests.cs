@@ -539,10 +539,12 @@ public class EngineeringOriginTests
         Assert.Equal([("App.Tests.dll", true, "tests/App.Tests"), ("App.dll", false, "src/App"), ("app.dll", false, "lib/app")], listed.Assemblies.Select(a => (a.Name, a.Test, a.Folder!)));
         Assert.Equal([OriginPaths.HashOf(Encoding.UTF8.GetBytes("one"))], listed.Assemblies.Single(a => a.Name == "App.dll").Hashes);
         Assert.Equal([OriginPaths.HashOf(Encoding.UTF8.GetBytes("two"))], listed.Assemblies.Single(a => a.Name == "app.dll").Hashes);
-        // As Windows holds names: still two projects, each with the build under its own folder.
+        // As Windows holds names: still two projects, but their files are called the same there, and so are the lists
+        // their builds keep: each build may be either's, and both have both.
         var merged = DotNetOrigin.Manifest(copy.Path, windows: true);
         Assert.Equal(3, merged.Assemblies.Count);
-        Assert.Equal([OriginPaths.HashOf(Encoding.UTF8.GetBytes("one"))], merged.Assemblies.Single(a => a.Folder == "src/App").Hashes);
+        Assert.All(merged.Assemblies.Where(a => a.Folder is "src/App" or "lib/app"), a => Assert.Equal(new[] { OriginPaths.HashOf(Encoding.UTF8.GetBytes("one")), OriginPaths.HashOf(Encoding.UTF8.GetBytes("two")) }.Order(), a.Hashes.Order()));
+        Assert.Single(merged.Assemblies.Single(a => a.Folder == "tests/App.Tests").Hashes);
     }
 
     // ---------------------------------------------------------------- .NET, once for real
@@ -1660,11 +1662,12 @@ public class EngineeringOriginTests
         var o = Decide(moved);
         Assert.True(Grade(o) != OriginGrade.Strict, "strict: " + o.Loaded.Why);
         Assert.All(moved.Assemblies.Where(a => a.Name == "Suite.dll"), a => Assert.Equal(new[] { application, tests }.Order(), a.Hashes.Order()));
-        // As the files lie, with nothing said of where the output goes, both builds are the application's.
+        // With nothing said of where the output goes it is the same: the two projects' files are called the same, so
+        // the list beside each build is either's by its name, and some way of moving a build may not be known here.
         Write("tests/Suite/Suite.csproj", TestsFile.Replace("MOVED", ""));
         var plain = DotNetOrigin.Manifest(copy.Path);
-        Assert.Equal(new[] { application, tests }.Order(), plain.Assemblies.Single(a => a.Folder == "src/Suite").Hashes.Order());
-        Assert.Empty(plain.Assemblies.Single(a => a.Folder == "tests/Suite").Hashes);
+        Assert.All(plain.Assemblies.Where(a => a.Name == "Suite.dll"), a => Assert.Equal(new[] { application, tests }.Order(), a.Hashes.Order()));
+        Assert.True(Grade(Decide(plain)) != OriginGrade.Strict);
         Assert.Empty(plain.Loose!);
         // The same said by a file every project reads.
         Write("Directory.Build.props", "<Project><PropertyGroup><BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)obj/$(MSBuildProjectName)/</BaseIntermediateOutputPath></PropertyGroup></Project>");
@@ -1693,13 +1696,13 @@ public class EngineeringOriginTests
         static CheckStep Step(params string[] arguments) => new() { Executable = "dotnet", Arguments = [.. arguments] };
         var test = Step("test", "tests/Other.Tests");
         StepOrigin With(BuildManifest build) => DotNetOrigin.Decide(0, build, [Host((ran, compat), (other, OriginPaths.HashOf(other)), (support, OriginPaths.HashOf(support)))], [], 3, null, new WorkChanged([new ChangedPath("src/Suite/Engine.cs", "M")]));
-        // The control: nothing moved, and a build in the application's own folder that its own list names is the application's.
+        // Nothing moved as far as is seen: the files are called the same, so the build is either's all the same. (The
+        // control, a file's name that is one project's alone, is in the test of that rule.)
         foreach (var given in new[] { DotNetOrigin.Given(test), DotNetOrigin.Given(test, [Step("build", "compat/Suite")]), DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-c", "Release", "-o", "out")]) })
         {
             var unmoved = DotNetOrigin.Manifest(copy.Path, given: given);
-            Assert.Contains(compat, unmoved.Assemblies.Single(a => a.Folder == "src/Suite").Hashes);
-            Assert.Empty(unmoved.Assemblies.Single(a => a.Folder == "compat/Suite").Hashes);
-            Assert.Equal(OriginGrade.Strict, Grade(With(unmoved)));
+            Assert.All(unmoved.Assemblies.Where(a => a.Name == "Suite.dll"), a => Assert.Contains(compat, a.Hashes));
+            Assert.True(Grade(With(unmoved)) != OriginGrade.Strict);
         }
         // Moved, or possibly moved, by this command or an earlier one: a build of that name may be any project's of the name.
         foreach (var given in new[]
@@ -2655,6 +2658,133 @@ public class EngineeringOriginTests
         Assert.Empty(Siblings(Command(), App("Rates.cs"), Tests("", Through)).Build.Loose!);
         Assert.Contains(Siblings(Command("-p:ProjectDir=Elsewhere"), App("Rates.cs"), Tests("", Through)).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);   // the given one leads to no project that was read
         Assert.Contains(Siblings(DotNetOrigin.Given(Step("test", "tests/App.Tests"), earlier), App("Rates.cs"), Tests("<PropertyGroup><VSTestNoBuild>true</VSTestNoBuild></PropertyGroup>", Through)).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+    }
+
+    /// <summary>
+    /// The list a build keeps of what it wrote is called by its project file's name, which nothing can give it
+    /// otherwise; so wherever a build was sent, by a way that is known here or one that isn't, the only projects it
+    /// can be mistaken for are those whose files are called the same. Where two projects' files share a name, a build
+    /// with a list of that name is either's, and neither is shown loaded as its own; a project whose file's name is
+    /// its alone is credited as before.
+    /// </summary>
+    [Fact]
+    public void A_build_is_one_projects_alone_only_where_no_other_projects_file_is_called_the_same()
+    {
+        using var copy = new TempFolder();
+        void Write(string path, string text)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(copy.Path, path))!);
+            File.WriteAllText(Path.Combine(copy.Path, path), text);
+        }
+        static CheckStep Step(params string[] arguments) => new() { Executable = "dotnet", Arguments = [.. arguments] };
+        const string Library = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+        Write("src/Suite/Suite.csproj", Library);
+        Write("compat/Suite/Suite.csproj", Library);
+        Write("src/Support/Support.csproj", Library);
+        Write("tests/Other.Tests/Other.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /><Reference Include=\"Suite\"><HintPath>../../src/Suite/bin/debug/Suite.dll</HintPath></Reference></ItemGroup></Project>");
+        // The compatibility library's build, where "dotnet build compat/Suite -p:FileBasedAppArtifactsPath=../../src/Suite" puts
+        // it (SDK 11.0.101), or "-p:Configuration=../../../src/Suite/obj/compat": in the application's obj, with the build's own list beside it.
+        foreach (var built in new[] { "src/Suite/obj/debug/Suite.dll", "src/Suite/obj/compat/net11.0/Suite.dll" })
+        {
+            Write(built, "the compatibility library's, at " + built);
+            KeepList(copy.Path, built, "Suite.csproj");
+        }
+        Write("src/Support/obj/Support.dll", "helper");
+        KeepList(copy.Path, "src/Support/obj/Support.dll", "Support.csproj");
+        Write("tests/Other.Tests/obj/Other.Tests.dll", "other tests");
+        KeepList(copy.Path, "tests/Other.Tests/obj/Other.Tests.dll", "Other.Tests.csproj");
+        string Hash(string path) => OriginPaths.HashOf(Path.Combine(copy.Path, path))!;
+        var (ran, other, support) = (Path.Combine(copy.Path, "src", "Suite", "bin", "debug", "Suite.dll"), Path.Combine(copy.Path, "tests", "Other.Tests", "obj", "Other.Tests.dll"), Path.Combine(copy.Path, "src", "Support", "obj", "Support.dll"));
+        StepOrigin With(BuildManifest build, string built) => DotNetOrigin.Decide(0, build, [Host((ran, Hash(built)), (other, Hash("tests/Other.Tests/obj/Other.Tests.dll")), (support, Hash("src/Support/obj/Support.dll")))], [], 3, null,
+            new WorkChanged([new ChangedPath("src/Suite/Engine.cs", "M")]));
+        var test = Step("test", "tests/Other.Tests");
+        var moving = new[]
+        {
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-p:FileBasedAppArtifactsPath=../../src/Suite")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-p:Configuration=../../../src/Suite/obj/compat")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-c", "../../../src/Suite/obj/compat")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "--configuration=../../../src/Suite/obj/compat")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-p:PlatformName=../../src/Suite/obj/x")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-p:_PlatformToAppendToOutputPath=../../../src/Suite/obj/x/")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-f", "../x")]),
+            DotNetOrigin.Given(Step("test", "tests/Other.Tests", "-p:Platform=..\\x")),
+        };
+        var still = new[]
+        {
+            DotNetOrigin.Given(test), DotNetOrigin.Given(test, [Step("build", "compat/Suite")]), DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-c", "Debug")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-c", "Release", "-o", "out")]), DotNetOrigin.Given(Step("test", "tests/Other.Tests", "--configuration", "Release", "-f", "net10.0", "-p:Platform=x64")),
+        };
+        // Each of those is seen for what it is, and the ordinary ones aren't taken for it.
+        Assert.All(moving, given => Assert.True(given.Redirects));
+        Assert.All(still, given => Assert.False(given.Redirects));
+        // Two projects whose files are called the same: the build is either's whatever was given, with nothing at all given too, and nothing is strict.
+        foreach (var given in moving.Concat(still).Append(GivenProperties.Maybe(_ => false)).Append(null))
+            foreach (var built in new[] { "src/Suite/obj/debug/Suite.dll", "src/Suite/obj/compat/net11.0/Suite.dll" })
+            {
+                var build = DotNetOrigin.Manifest(copy.Path, given: given);
+                Assert.Empty(build.Loose!);
+                Assert.All(build.Assemblies.Where(a => a.Name == "Suite.dll"), a => Assert.Contains(Hash(built), a.Hashes));
+                var o = With(build, built);
+                Assert.True(Grade(o) != OriginGrade.Strict, "strict: " + o.Loaded.Why);
+            }
+        // The control: the other library's file is called by another name (its assembly is still Suite.dll). The list
+        // beside each build is by the application's file's name, so each is the application's alone, moved or not.
+        File.Delete(Path.Combine(copy.Path, "compat/Suite/Suite.csproj"));
+        Write("compat/Suite/Compat.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>Suite</AssemblyName></PropertyGroup></Project>");
+        foreach (var given in still.Concat(moving))
+        {
+            var build = DotNetOrigin.Manifest(copy.Path, given: given);
+            Assert.Empty(build.Loose!);
+            Assert.Empty(build.Assemblies.Single(a => a.Folder == "compat/Suite").Hashes);
+            Assert.Equal(OriginGrade.Strict, Grade(With(build, "src/Suite/obj/debug/Suite.dll")));
+        }
+        // A property can call the list something else ("CleanFile", Microsoft.Common.CurrentVersion.targets): given by a
+        // build file or a command line, no list says whose a build is, and everything is in doubt.
+        Assert.Contains(DotNetOrigin.Manifest(copy.Path, given: DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-p:CleanFile=Suite.csproj.FileListAbsolute.txt")])).Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        Assert.Contains(DotNetOrigin.Manifest(copy.Path, given: DotNetOrigin.Given(Step("test", "tests/Other.Tests", "--filter", "CleanFile=x"))).Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        Write("compat/Suite/Compat.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>Suite</AssemblyName><CleanFile>Suite.csproj.FileListAbsolute.txt</CleanFile></PropertyGroup></Project>");
+        Assert.Contains(DotNetOrigin.Manifest(copy.Path, given: DotNetOrigin.Given(test)).Loose!, i => i.Pattern == DotNetOrigin.Unread);
+    }
+
+    /// <summary>
+    /// Off Windows a backslash is a letter of a name like another, and here it is read as what parts a path: a copy
+    /// that holds a file or a folder with one in its name leaves everything in doubt there. A project file written
+    /// with Windows' separators is read on any system as it always was.
+    /// </summary>
+    [Fact]
+    public void A_name_with_a_backslash_in_it_leaves_everything_in_doubt_where_it_is_a_letter_of_the_name()
+    {
+        // Written with backslashes, read as Linux holds the copy: the paths are found.
+        BuildManifest listed;
+        using (var plain = new TempFolder())
+        {
+            foreach (var (path, text) in new[] { ("src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"..\\Support\\Rates.cs\" /></ItemGroup></Project>"),
+                ("tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /><ProjectReference Include=\"..\\..\\src\\App\\App.csproj\" /></ItemGroup></Project>") })
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(plain.Path, path))!);
+                File.WriteAllText(Path.Combine(plain.Path, path), text);
+            }
+            listed = DotNetOrigin.Manifest(plain.Path, windows: false);
+        }
+        Assert.Empty(listed.Loose!);
+        Assert.Contains(new Included("Compile", "src/Support/Rates.cs"), listed.Assemblies.Single(a => a.Name == "App.dll").Includes!);
+        // The name itself, as each system holds it.
+        Assert.True(DotNetOrigin.SplitByBackslash("App\\Nested", windows: false));
+        Assert.False(DotNetOrigin.SplitByBackslash("App.Nested", windows: false));
+        Assert.False(DotNetOrigin.SplitByBackslash("App\\Nested", windows: true));
+        // A folder called "App\Nested" under src/Support, with a project that compiles "../Rates.cs": that is
+        // src/Support/Rates.cs, and read with the name parted in two it would be src/Support/App/Rates.cs. Only a
+        // system that can hold such a name can show it.
+        if (OperatingSystem.IsWindows()) return;
+        using var copy = new TempFolder();
+        void Write(string path, string text)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(copy.Path, path))!);
+            File.WriteAllText(Path.Combine(copy.Path, path), text);
+        }
+        Write("src/Support/Support.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        Write("src/Support/App\\Nested/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup><ItemGroup><Compile Include=\"../Rates.cs\" /></ItemGroup></Project>");
+        Assert.Contains(DotNetOrigin.Manifest(copy.Path).Loose!, i => i.Pattern == DotNetOrigin.Unread);
     }
 
     /// <summary>

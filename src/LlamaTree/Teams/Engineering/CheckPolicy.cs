@@ -75,7 +75,10 @@ internal static class CheckPolicy
     /// of it or a doubt, never trimmed away, and a command line of this step or an earlier one that moves, or may
     /// move, what the compiler writes counts as a build file doing so (a strict grade given under 11 could rest on a
     /// reference written with spaces read as if it had none, or on another project's build sent into the
-    /// application's obj). It goes
+    /// application's obj). 13: where two projects' files are called the same a build with a list of that name is
+    /// either's, moved by a known way or not, and off Windows a name with a backslash in it leaves everything in
+    /// doubt (a strict grade given under 12 could rest on another project's build sent into the application's obj by
+    /// a way that wasn't recognised, or on a folder's name read as two). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.
