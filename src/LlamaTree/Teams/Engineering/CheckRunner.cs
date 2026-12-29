@@ -27,6 +27,46 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// <summary>How the files a runner said it tested are read from what a step printed (<see cref="TestReports.Named"/>; a test gives its own).</summary>
     internal Func<string, RunnerNames> RunnerSaid { get; init; } = output => TestReports.Named(output);
 
+    /// <summary>The environment the checks are run from, in place of this process's own (a test gives one, so that what it sees doesn't depend on the machine's).</summary>
+    internal IReadOnlyDictionary<string, string>? Parent { get; init; }
+
+    /// <summary>
+    /// Told, for a test, of each environment as it is used: "started" with what a step's process was started with
+    /// (read back from what was handed to the system), and "read" with what was said, where a step's builds are read,
+    /// to be the environment they ran in. Each with the step's place in the profile.
+    /// </summary>
+    internal Action<string, int, IReadOnlyDictionary<string, string>>? Environments { get; init; }
+
+    /// <summary>
+    /// The environment a step's process runs with, whole: <paramref name="parent"/>'s (this process's where not given)
+    /// without the variables agents' sign-ins live in (<see cref="Withheld"/>); the two that make .NET's tools say
+    /// what they did in English whatever the machine's language, so their counts can be read; what makes the
+    /// processes of a step that is watched say what they load, into <paramref name="trace"/>
+    /// (<see cref="DotNetOrigin.Environment"/>); and then <paramref name="extra"/>. This is the one place it is made:
+    /// a process is started with exactly what this gives (<see cref="Start"/>), and what reads a step's builds is
+    /// given the same (<see cref="DotNetOrigin.Given"/>), because a build takes every variable of its environment as
+    /// a property of that name. A variable added here tomorrow is one the reader knows of without being told.
+    /// </summary>
+    internal static Dictionary<string, string> StepEnvironment(IReadOnlyDictionary<string, string>? parent = null, string? trace = null, IReadOnlyDictionary<string, string>? extra = null)
+    {
+        var all = new Dictionary<string, string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        if (parent != null) foreach (var (name, value) in parent) all[name] = value;
+        else foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables()) all[e.Key.ToString() ?? ""] = e.Value?.ToString() ?? "";
+        foreach (var name in all.Keys.Where(Withheld).ToList()) all.Remove(name);
+        // .NET's tools say what they did in English whatever the machine's language, so their counts can be read.
+        (all["DOTNET_CLI_UI_LANGUAGE"], all["VSLANG"]) = ("en", "1033");
+        if (trace != null) foreach (var (name, value) in DotNetOrigin.Environment(trace, name => all.GetValueOrDefault(name))) all[name] = value;
+        foreach (var (name, value) in extra ?? new Dictionary<string, string>()) all[name] = value;
+        return all;
+    }
+
+    /// <summary>Makes <paramref name="all"/> the whole environment of the process <paramref name="psi"/> starts: nothing of this process's own is left beside it.</summary>
+    internal static void Start(ProcessStartInfo psi, IReadOnlyDictionary<string, string> all)
+    {
+        psi.Environment.Clear();
+        foreach (var (name, value) in all) psi.Environment[name] = value;
+    }
+
     /// <summary>The most kept of one step's output: its start and its end, where a failure's summary is.</summary>
     public const int KeepHead = 100_000, KeepTail = 400_000;
 
@@ -324,7 +364,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException) { (trace, untraced) = (null, $"What its processes loaded couldn't be observed: the folder for it couldn't be made ({ex.Message.TrimEnd('.')})."); }
                 if (trace != null) traces.Add(trace);
                 var from = Stopwatch.GetTimestamp();
-                var ran = await StepAsync(step, folder, ct, trace == null ? null : DotNetOrigin.Environment(trace));
+                // What the step's process runs with, made once: the process is started with it, and what reads its builds is given it.
+                var environment = StepEnvironment(Parent, trace);
+                var ran = await StepAsync(step, folder, ct, environment, Environments == null ? null : started => Environments("started", i, started));
                 kept.DurationMs = (long)Stopwatch.GetElapsedTime(from).TotalMilliseconds;
                 log.Append(ran.Output);
                 var said = ran.Output.Replace(folder, ".", OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
@@ -375,7 +417,8 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                         else
                         {
                             tracked ??= await TrackedAsync(repo, tree, ct);
-                            var build = DotNetOrigin.Manifest(folder, tracked.Contains, given: DotNetOrigin.Given(step, [.. profile.Steps.Take(i)]), held: tracked);
+                            Environments?.Invoke("read", i, environment);
+                            var build = DotNetOrigin.Manifest(folder, tracked.Contains, given: DotNetOrigin.Given(step, [.. profile.Steps.Take(i)], environment), held: tracked);
                             // What the runner named is given as far as it was read, with whether that is all of it: fewer names are never taken for none.
                             var named = runner.Files;
                             if (since != null && since != commit) work ??= new WorkChanged(await CandidateBuilder.ChangesAsync(repo, since, commit));
@@ -483,8 +526,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     private sealed record Ran(int ExitCode, string Output, bool TimedOut = false, bool Missing = false, bool Truncated = false, bool Clipped = false);
 
     /// <summary>One step in <paramref name="folder"/>: the program started directly with its arguments, both of its outputs read together, stopped with everything it started when its time is up.</summary>
-    /// <param name="extra">Variables it is given beside its own, when something is to be observed of it; they don't change what it is asked to do.</param>
-    private static async Task<Ran> StepAsync(CheckStep step, string folder, CancellationToken ct, IReadOnlyDictionary<string, string>? extra = null)
+    /// <param name="environment">Everything its process runs with (<see cref="StepEnvironment"/>).</param>
+    /// <param name="started">Told what the process is started with, as handed to the system (a test asks).</param>
+    private static async Task<Ran> StepAsync(CheckStep step, string folder, CancellationToken ct, IReadOnlyDictionary<string, string> environment, Action<IReadOnlyDictionary<string, string>>? started = null)
     {
         var psi = new ProcessStartInfo(step.Executable)
         {
@@ -492,10 +536,8 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
             UseShellExecute = false, CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
         };
         foreach (var a in step.Arguments) psi.ArgumentList.Add(a);
-        foreach (var name in psi.Environment.Keys.Where(Withheld).ToList()) psi.Environment.Remove(name);
-        // .NET's tools say what they did in English whatever the machine's language, so their counts can be read.
-        (psi.Environment["DOTNET_CLI_UI_LANGUAGE"], psi.Environment["VSLANG"]) = ("en", "1033");
-        foreach (var (name, value) in extra ?? new Dictionary<string, string>()) psi.Environment[name] = value;
+        Start(psi, environment);
+        started?.Invoke(psi.Environment.ToDictionary(v => v.Key, v => v.Value ?? "", OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal));
 
         using var process = new Process { StartInfo = psi };
         var output = new Kept();

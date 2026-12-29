@@ -117,6 +117,9 @@ internal static class CheckPolicy
     /// 22: what each file the runner named holds is found out once for the whole decision, a failed reading kept as
     /// that, and a file whose contents aren't known is never taken to differ from another (a strict grade given under
     /// 21 could rest on two named files read differently at each asking).
+    /// 23: what reads a step's builds is given the very environment the step's process was started with, with what
+    /// the runner itself gives a step in it, and every name in it is one a build may have been given as a property (a
+    /// strict grade given under 22 could rest on a build file's default for a name the runner gave another value).
     /// It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by

@@ -240,8 +240,15 @@ internal static class OriginRules
     /// of the same contents whose reading failed in turn could each be found to hold what one process had loaded.
     /// Now a named file whose contents aren't known leaves none of the named files anyone's. A step graded strict
     /// under 21 may rest on that, with nothing kept that tells: read as earlier rules' too.
+    /// 23: what reads a step's builds is given the environment the step's process was started with, the very one,
+    /// and every name in it is one a build may have been given as a property. Under 22 it was given the environment
+    /// the checks were run from, which lacks what the runner itself gives a step (the two that make .NET's tools
+    /// speak English, and what a watched step is given: see <see cref="CheckRunner.StepEnvironment"/>), so a build
+    /// file that reads one of those names was settled on its own default while the build had the runner's value,
+    /// and a step could be strict though the work changed a file of an application its tests never loaded. A step
+    /// graded strict under 22 may rest on that, with nothing kept that tells: read as earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 22;
+    public const int PolicyVersion = 23;
 
     public static string Grade(StepOrigin o)
     {
@@ -1099,8 +1106,14 @@ internal static partial class DotNetOrigin
     /// What is given to <paramref name="step"/>'s build from outside the copy's files: which properties for certain,
     /// with their values, and whether one of a name may be, as far as that
     /// can be seen: on its command line ("-p:Name=…", in any spelling: any argument that holds the name with "=" after it counts, and a
-    /// file of switches, "@file", may give any), or as a variable of the environment it runs in, which is this
-    /// process's (<paramref name="environment"/> stands for it where given). Either comes before what a project's file gives a property only if it is empty, and the command
+    /// file of switches, "@file", may give any), or as a variable of the environment it runs in. That is
+    /// <paramref name="environment"/>: the very one the step's process was started with
+    /// (<see cref="CheckRunner.StepEnvironment"/>), which holds what the runner itself gives a step beside what the
+    /// checks are run from. A build takes every variable of it as a property of that name, whoever put it there, so
+    /// every name in it is one a build may have been given, and a build file's own default for such a name is never
+    /// what the name is settled on. Where none is given, it is what a step that isn't watched is started with. The
+    /// steps before this one were started from the same place with no more than this one, so its names stand for
+    /// theirs. Either comes before what a project's file gives a property only if it is empty, and the command
     /// line before whatever the file gives.
     /// </summary>
     public static GivenProperties Given(CheckStep step, IReadOnlyList<CheckStep>? earlier = null, IReadOnlyDictionary<string, string>? environment = null)
@@ -1111,10 +1124,8 @@ internal static partial class DotNetOrigin
             && s.Arguments.TakeWhile(a => a != "--").Any(a => o.Options.Any(option => option.StartsWith("--", StringComparison.Ordinal)
                 ? a.Equals(option, StringComparison.OrdinalIgnoreCase) || a.StartsWith(option + "=", StringComparison.OrdinalIgnoreCase) || a.StartsWith(option + ":", StringComparison.OrdinalIgnoreCase)
                 : a.StartsWith(option, StringComparison.Ordinal) && !a.StartsWith("--", StringComparison.Ordinal))));
-        // The environment every step of the check runs in: this process's, unless one is given to stand for it.
-        var ambient = new List<KeyValuePair<string, string>>();
-        if (environment != null) ambient.AddRange(environment);
-        else foreach (System.Collections.DictionaryEntry e in System.Environment.GetEnvironmentVariables()) ambient.Add(new(e.Key.ToString() ?? "", e.Value?.ToString() ?? ""));
+        // The environment the step's process runs in: what it was started with, or, with none given, what a step is started with by the same making.
+        var ambient = new List<KeyValuePair<string, string>>(environment ?? CheckRunner.StepEnvironment());
         var variables = ambient.Select(v => v.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         static bool Dotnet(CheckStep s) => Path.GetFileNameWithoutExtension(s.Executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase) && Path.GetFileName(s.Executable).Length is 6 or 10;
         // Whether a command's own line may give a property of a name, read as widely as it can be; but for the arguments in "written", which were read whole as properties.
@@ -2370,14 +2381,16 @@ internal static partial class DotNetOrigin
     /// traced into <paramref name="traceFolder"/> (made here; outside the copy), and gives what it printed and the
     /// step's origin. The traces are removed afterwards.
     /// </summary>
-    public static async Task<(ProcessRan Ran, StepOrigin Origin)> ObserveAsync(CheckStep step, int index, string folder, string traceFolder, Func<string, bool>? tracked = null, CancellationToken ct = default, WorkChanged? work = null)
+    public static async Task<(ProcessRan Ran, StepOrigin Origin)> ObserveAsync(CheckStep step, int index, string folder, string traceFolder, Func<string, bool>? tracked = null, CancellationToken ct = default, WorkChanged? work = null, IReadOnlyDictionary<string, string>? parent = null)
     {
         Directory.CreateDirectory(traceFolder);
         try
         {
-            var ran = await KeptProcess.RunAsync(step.Executable, step.Arguments, folder, Environment(traceFolder), step.TimeoutSeconds, ct);
+            // What the step runs with, made once: it is started with it, and what reads its builds is given it.
+            var all = CheckRunner.StepEnvironment(parent, traceFolder);
+            var ran = await KeptProcess.RunWithAsync(step.Executable, step.Arguments, folder, all, step.TimeoutSeconds, ct);
             var executed = ran.Missing || ran.TimedOut ? null : TestReports.Read(step, ran.Output, folder, null, null, ran.Truncated).Executed;
-            var build = Manifest(folder, tracked, given: Given(step));
+            var build = Manifest(folder, tracked, given: Given(step, environment: all));
             var (tested, read) = TestReports.Named(ran.Output);
             var loads = Loads(traceFolder, [.. build.Assemblies.Select(a => a.Name), .. tested.Select(OriginPaths.NameOf)]);
             return (ran, Decide(index, build, loads, tested, executed, work: work, cut: ran.Truncated || ran.TimedOut || ran.Missing || !read));
@@ -2750,7 +2763,11 @@ internal sealed record ProcessRan(int ExitCode, string Output, bool TimedOut = f
 /// </summary>
 internal static class KeptProcess
 {
-    public static async Task<ProcessRan> RunAsync(string executable, IReadOnlyList<string> arguments, string folder, IReadOnlyDictionary<string, string>? environment, int timeoutSeconds, CancellationToken ct = default)
+    public static Task<ProcessRan> RunAsync(string executable, IReadOnlyList<string> arguments, string folder, IReadOnlyDictionary<string, string>? environment, int timeoutSeconds, CancellationToken ct = default)
+        => RunWithAsync(executable, arguments, folder, CheckRunner.StepEnvironment(extra: environment), timeoutSeconds, ct);
+
+    /// <summary>The same, with <paramref name="all"/> as everything the program runs with (<see cref="CheckRunner.StepEnvironment"/>).</summary>
+    public static async Task<ProcessRan> RunWithAsync(string executable, IReadOnlyList<string> arguments, string folder, IReadOnlyDictionary<string, string> all, int timeoutSeconds, CancellationToken ct = default)
     {
         var psi = new ProcessStartInfo(executable)
         {
@@ -2758,9 +2775,7 @@ internal static class KeptProcess
             UseShellExecute = false, CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
         };
         foreach (var a in arguments) psi.ArgumentList.Add(a);
-        foreach (var name in psi.Environment.Keys.Where(CheckRunner.Withheld).ToList()) psi.Environment.Remove(name);
-        (psi.Environment["DOTNET_CLI_UI_LANGUAGE"], psi.Environment["VSLANG"]) = ("en", "1033");
-        foreach (var (name, value) in environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
+        CheckRunner.Start(psi, all);
 
         var started = Stopwatch.GetTimestamp();
         long Took() => (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;

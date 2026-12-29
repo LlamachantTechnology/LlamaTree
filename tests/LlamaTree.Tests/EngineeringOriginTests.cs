@@ -3966,8 +3966,11 @@ public class EngineeringOriginTests
         var candidate = f.Branch("work", ("src/App/Booking.cs", DotNetProject.Booking("<=")));
         var profile = EngineeringVerificationTests.Fixture.Profile(new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-nologo", "--logger", "trx;LogFileName=tests.trx", "--results-directory", "TestResults"], TimeoutSeconds = 600, Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/tests.trx" });
         using var own = new TempFolder();
-        var e = await new CheckRunner(f.Store, temp: own.Path).RunAsync(f.Repo.Root, f.Run, profile, candidate, f.Base, everyStep: true);
+        // Whatever the machine these tests run on says of how long a test process is given, this step has the runner's own.
+        var told = new List<string?>();
+        var e = await new CheckRunner(f.Store, temp: own.Path) { Parent = Surroundings("VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"), Environments = (what, _, environment) => told.Add(what + " " + environment.GetValueOrDefault("VSTEST_TESTHOST_SHUTDOWN_TIMEOUT")) }.RunAsync(f.Repo.Root, f.Run, profile, candidate, f.Base, everyStep: true);
         var step = e.Steps!.Single();
+        Assert.Equal(["started 10000", "read 10000"], told);
         Assert.Equal((0, 1), (step.ExitCode, step.Executed));
         Assert.True(step.Origin != null && OriginRules.Grade(step.Origin) == OriginGrade.Strict, (step.Origin == null ? "no origin" : OriginRules.Grade(step.Origin) + ": " + step.Origin.Loaded.Why) + "\n" + f.Log(e));
     }
@@ -3979,6 +3982,187 @@ public class EngineeringOriginTests
         Assert.Equal("10000", DotNetOrigin.Environment("x", _ => null)["VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"]);
         Assert.False(DotNetOrigin.Environment("x", name => name == "VSTEST_TESTHOST_SHUTDOWN_TIMEOUT" ? "250" : null).ContainsKey("VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"));
         Assert.Equal("1", DotNetOrigin.Environment("x", _ => "anything")["DOTNET_EnableEventPipe"]);
+    }
+
+    /// <summary>The environment this process has, without the names given: what a test's checks are run from, so that what it sees doesn't depend on the machine's.</summary>
+    private static Dictionary<string, string> Surroundings(params string[] without)
+    {
+        var all = new Dictionary<string, string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables()) all[e.Key.ToString()!] = e.Value?.ToString() ?? "";
+        foreach (var name in without) all.Remove(name);
+        return all;
+    }
+
+    /// <summary>
+    /// A build takes every variable of its environment as a property of that name, and the runner gives a step
+    /// variables of its own beside the ones the checks are run from. An application whose project file gives such a
+    /// name a value only where it has none, and embeds the file in the folder of that name, is built from another
+    /// file in the step than the default says. The work changed only that other file, and the tests load a helper
+    /// project and never the application: the step isn't strict, whether the variable is one the runner adds for a
+    /// watched step, one it gives every step, or any one of the environment the checks are run from. The control is
+    /// the same copy and the same change with no such variable anywhere: the default is what was built, the changed
+    /// file is no part of any build, and the step is strict.
+    /// </summary>
+    [Theory]
+    [InlineData("VSTEST_TESTHOST_SHUTDOWN_TIMEOUT", "100", "10000", null, false)]
+    [InlineData("VSLANG", "0", "1033", null, false)]
+    [InlineData("ORIGIN_FIXTURE_PICK", "a", "b", "b", false)]
+    [InlineData("ORIGIN_FIXTURE_PICK", "a", "b", null, true)]
+    public async Task Through_the_runner_a_build_file_that_reads_a_variable_of_the_steps_own_environment_isnt_settled_on_its_default(string name, string fallback, string other, string? set, bool strict)
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        f.Start(Picking(name, fallback, other));
+        var candidate = f.Branch("work", ($"src/App/{other}/help.md", "# Help\n\nChanged.\n"));
+        var profile = EngineeringVerificationTests.Fixture.Profile(new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/Suite.Tests", "-nologo", "--logger", "trx;LogFileName=tests.trx", "--results-directory", "TestResults"], TimeoutSeconds = 600, Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/tests.trx" });
+        // What the checks are run from holds the name only where the row says so, and never how long a test process is given to end: the runner's own value is what the step has.
+        var parent = Surroundings(name, "VSTEST_TESTHOST_SHUTDOWN_TIMEOUT");
+        if (set != null) parent[name] = set;
+        using var own = new TempFolder();
+        var e = await new CheckRunner(f.Store, temp: own.Path) { Parent = parent }.RunAsync(f.Repo.Root, f.Run, profile, candidate, f.Base, everyStep: true);
+        var step = e.Steps!.Single();
+        Assert.True((step.ExitCode, step.Executed) == (0, 1), f.Log(e));
+        // The build itself says which of the two files it took.
+        Assert.Contains("embeds=" + (strict ? fallback : other) + "/help.md", f.Log(e));
+        Assert.NotNull(step.Origin);
+        var said = OriginRules.Grade(step.Origin!) + ": " + step.Origin!.Build.Why + " | " + step.Origin.Loaded.Why;
+        Assert.DoesNotContain(step.Origin.Modules ?? [], m => m.Name == "App.dll");   // the application was never loaded
+        if (strict) Assert.True(OriginRules.Grade(step.Origin) == OriginGrade.Strict, said + "\n" + f.Log(e));
+        else
+        {
+            Assert.True(OriginRules.Grade(step.Origin) != OriginGrade.Strict, said);
+            Assert.True(said.Contains("The work changed src/App (App.dll)") && said.Contains("and not App.dll as the copy built it"), said);
+        }
+    }
+
+    /// <summary>
+    /// An application whose project file gives <paramref name="name"/> a value only where it has none
+    /// (<paramref name="fallback"/>) and embeds help.md from the folder of that name, with that folder and another
+    /// (<paramref name="other"/>) both there; a helper project; and tests that refer to both and use the helper only.
+    /// The build says in a warning which file it embedded.
+    /// </summary>
+    private static (string Path, string Content)[] Picking(string name, string fallback, string other)
+    {
+        const string Plain = """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework></PropertyGroup>
+            </Project>
+            """;
+        var app = $"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework>
+                <{name} Condition="'$({name})' == ''">{fallback}</{name}>
+              </PropertyGroup>
+              <ItemGroup>
+                <EmbeddedResource Include="$({name})/help.md" />
+              </ItemGroup>
+              <Target Name="Say" BeforeTargets="Build"><Warning Text="embeds=@(EmbeddedResource)" /></Target>
+            </Project>
+            """;
+        return
+        [
+            ("src/App/App.csproj", app), ("src/App/Booking.cs", DotNetProject.Booking("<")),
+            ($"src/App/{fallback}/help.md", "# Help\n"), ($"src/App/{other}/help.md", "# Help\n"),
+            ("src/FixtureSupport/FixtureSupport.csproj", Plain), ("src/FixtureSupport/Numbers.cs", "namespace FixtureSupport;\npublic static class Numbers { public static int Two() => 2; }\n"),
+            ("tests/Suite.Tests/Suite.Tests.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net$(BundledNETCoreAppTargetFrameworkVersion)</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+                    <PackageReference Include="xunit" Version="2.9.3" />
+                    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+                    <ProjectReference Include="../../src/App/App.csproj" />
+                    <ProjectReference Include="../../src/FixtureSupport/FixtureSupport.csproj" />
+                  </ItemGroup>
+                </Project>
+                """),
+            ("tests/Suite.Tests/SuiteTests.cs", "public class SuiteTests { [Xunit.Fact] public void Holds() => Xunit.Assert.Equal(2, FixtureSupport.Numbers.Two()); }\n"),
+        ];
+    }
+
+    /// <summary>
+    /// What reads a step's builds is given the very environment the step's process was started with: the same names
+    /// with the same values, as read back from what was handed to the system. Every variable the runner gives a step
+    /// is among them, and every name an earlier step was started with; and each is one the reader takes a build to
+    /// have possibly been given as a property.
+    /// </summary>
+    [Fact]
+    public async Task Through_the_runner_what_reads_a_steps_builds_is_given_the_very_environment_its_process_was_started_with()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        f.Start(DotNetProject.Files("<"));
+        var candidate = f.Branch("work", ("src/App/Booking.cs", DotNetProject.Booking("<=")));
+        var test = new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-nologo", "--logger", "trx;LogFileName=tests.trx", "--results-directory", "TestResults"], TimeoutSeconds = 600, Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/tests.trx" };
+        var profile = EngineeringVerificationTests.Fixture.Profile(new CheckStep { Executable = "dotnet", Arguments = ["build", "tests/App.Tests", "-nologo"], TimeoutSeconds = 600 }, test);
+        var parent = Surroundings("VSTEST_TESTHOST_SHUTDOWN_TIMEOUT");
+        (parent["ORIGIN_FIXTURE_PICK"], parent["LLAMATREE_ORIGIN_FIXTURE"]) = ("b", "kept from the step");
+        var told = new List<(string What, int Step, IReadOnlyDictionary<string, string> Environment)>();
+        using var own = new TempFolder();
+        var e = await new CheckRunner(f.Store, temp: own.Path) { Parent = parent, Environments = (what, i, environment) => told.Add((what, i, environment)) }
+            .RunAsync(f.Repo.Root, f.Run, profile, candidate, f.Base, everyStep: true);
+        Assert.True(e.Steps!.All(s => s.ExitCode == 0), f.Log(e));
+        Assert.Equal([("started", 0), ("started", 1), ("read", 1)], told.Select(t => (t.What, t.Step)));
+        static string[] Lines(IReadOnlyDictionary<string, string> environment) => [.. environment.Select(v => v.Key + "=" + v.Value).Order(StringComparer.Ordinal)];
+        var (built, started, read) = (told[0].Environment, told[1].Environment, told[2].Environment);
+        Assert.Equal(Lines(started), Lines(read));
+        // Everything the runner gives a step, by name: what a watched step is given, and what every step is.
+        foreach (var name in new[] { "DOTNET_CLI_UI_LANGUAGE", "VSLANG", "VSTEST_TESTHOST_SHUTDOWN_TIMEOUT", "DOTNET_EnableEventPipe", "DOTNET_EventPipeConfig", "DOTNET_EventPipeOutputPath", "DOTNET_EventPipeRundown", "MSBUILDDISABLENODEREUSE", "DOTNET_CLI_USE_MSBUILD_SERVER", "UseSharedCompilation", "ORIGIN_FIXTURE_PICK" })
+            Assert.True(started.ContainsKey(name) && read.ContainsKey(name), name);
+        Assert.Equal(("10000", "1033", "b"), (read["VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"], read["VSLANG"], read["ORIGIN_FIXTURE_PICK"]));
+        Assert.False(started.ContainsKey("LLAMATREE_ORIGIN_FIXTURE") || read.ContainsKey("LLAMATREE_ORIGIN_FIXTURE"));
+        Assert.All(built.Keys, name => Assert.True(read.ContainsKey(name), name));
+        var given = DotNetOrigin.Given(test, [profile.Steps[0]], read);
+        Assert.All(started.Keys.Concat(built.Keys), name => Assert.True(given.Ambient(name) && given.Possibly!(name), name));
+    }
+
+    /// <summary>The environment a step runs with is made in one place, from what the checks are run from: without the sign-in variables, with the runner's own, and with what a watched step is given unless it is already said.</summary>
+    [Fact]
+    public void A_steps_environment_is_what_the_checks_are_run_from_without_the_sign_ins_and_with_the_runners_own()
+    {
+        var parent = new Dictionary<string, string> { ["PATH"] = "p", ["VSLANG"] = "1031", ["ANTHROPIC_API_KEY"] = "k", ["GH_TOKEN"] = "t", ["VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"] = "250" };
+        var plain = CheckRunner.StepEnvironment(parent);
+        Assert.Equal(["DOTNET_CLI_UI_LANGUAGE=en", "PATH=p", "VSLANG=1033", "VSTEST_TESTHOST_SHUTDOWN_TIMEOUT=250"], plain.Select(v => v.Key + "=" + v.Value).Order(StringComparer.Ordinal));
+        var watched = CheckRunner.StepEnvironment(parent, "traces", new Dictionary<string, string> { ["PATH"] = "q" });
+        Assert.Equal(("q", "250", "1", "false"), (watched["PATH"], watched["VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"], watched["DOTNET_EnableEventPipe"], watched["UseSharedCompilation"]));
+        parent.Remove("VSTEST_TESTHOST_SHUTDOWN_TIMEOUT");
+        Assert.Equal("10000", CheckRunner.StepEnvironment(parent, "traces")["VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"]);
+        Assert.False(CheckRunner.StepEnvironment(parent).ContainsKey("VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"));
+        // With nothing given it is this process's own that is taken, and the runner's are still there.
+        Assert.Equal(("en", "1033"), (CheckRunner.StepEnvironment()["DOTNET_CLI_UI_LANGUAGE"], CheckRunner.StepEnvironment()["VSLANG"]));
+    }
+
+    /// <summary>
+    /// The same where a step is watched without the runner (<see cref="DotNetOrigin.ObserveAsync"/>): the same copy,
+    /// the same change to the file the default doesn't name, and tests that never load the application. Not strict
+    /// where the variable is one the step is given; strict where it is in neither what the step is run from nor that.
+    /// </summary>
+    [Fact]
+    public async Task Watched_without_the_runner_a_build_file_that_reads_a_variable_the_step_is_given_isnt_settled_on_its_default()
+    {
+        using var root = new TempFolder();
+        async Task<(StepOrigin Origin, string Said)> ObserveAsync(string folder, string name, string fallback, string other)
+        {
+            var copy = Path.Combine(root.Path, folder);
+            foreach (var (path, text) in Picking(name, fallback, other))
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(copy, path))!);
+                File.WriteAllText(Path.Combine(copy, path), text);
+            }
+            var step = new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/Suite.Tests", "-nologo"], TimeoutSeconds = 600 }.Recognised();
+            var (ran, origin) = await DotNetOrigin.ObserveAsync(step, 0, copy, Path.Combine(root.Path, folder + "-traces"),
+                work: new WorkChanged([new ChangedPath($"src/App/{other}/help.md", "M")]), parent: Surroundings(name, "VSTEST_TESTHOST_SHUTDOWN_TIMEOUT"));
+            Assert.True(ran.ExitCode == 0, ran.Output);
+            return (origin, ran.Output + "\n" + OriginRules.Grade(origin) + ": " + origin.Build.Why + " | " + origin.Loaded.Why);
+        }
+        var given = await ObserveAsync("given", "VSLANG", "0", "1033");
+        Assert.Contains("embeds=1033/help.md", given.Said);
+        Assert.True(OriginRules.Grade(given.Origin) != OriginGrade.Strict, given.Said);
+        var added = await ObserveAsync("added", "VSTEST_TESTHOST_SHUTDOWN_TIMEOUT", "100", "10000");
+        Assert.Contains("embeds=10000/help.md", added.Said);
+        Assert.True(OriginRules.Grade(added.Origin) != OriginGrade.Strict, added.Said);
+        var control = await ObserveAsync("control", "ORIGIN_FIXTURE_PICK", "a", "b");
+        Assert.Contains("embeds=a/help.md", control.Said);
+        Assert.True(OriginRules.Grade(control.Origin) == OriginGrade.Strict, control.Said);
     }
 
     /// <summary>
