@@ -290,7 +290,11 @@ internal static class TeamPrompts
         {
             sb.Append($"Your own part{(members.Count > 0 && !step.Answered ? ", meanwhile" : " now")} (step {StepOf(team, step)}):\n{part.Do}\n");
             sb.Append(part.Access == WorkflowPart.Read ? "Don't edit, create or delete any files in this part.\n" : "");
-            sb.Append("When it's done, hand it in: call team_run with notes (what you did or found, written for whoever acts next)" +
+            // A report to the person feels like the end, so at the last step it comes after handing in, not before.
+            var last = team.At == team.Workflow.Steps.Count - 1 && team.Workflow.LoopOf(team.At) == null;
+            sb.Append((last
+                          ? "This is the workflow's last step, and the workflow finishes only when you hand it in. Once any work in it is done, first call team_run with notes (a short summary of what you did or found), then give the person your report as your final reply"
+                          : "When it's done, hand it in: call team_run with notes (what you did or found, written for whoever acts next)") +
                       (part.Verdict ? " and verdict (clean when nothing needs fixing, findings otherwise)" : "") +
                       (NextHasPieces(team) ? "; with assignments, you can give each collaborator of the next step a piece of its own (to: its name; work: the piece)" : "") + ".");
             if (members.Count > 0 && !step.Answered) sb.Append(" Then call team_wait for the others.");

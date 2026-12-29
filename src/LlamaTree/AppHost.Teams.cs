@@ -199,6 +199,9 @@ internal sealed partial class AppHost
             },
         };
         if (t.Phase == Team.Paused) items[0]!["badges"] = new JsonArray(new JsonObject { ["text"] = "Your decision", ["tone"] = "warning" });
+        // It was to close them, and couldn't: the note in the details says why.
+        else if (t.Phase == Team.Finished && w.CloseWhenDone && t.Collaborators.Any(m => m.Session != null))
+            items[0]!["badges"] = new JsonArray(new JsonObject { ["text"] = "Sessions still open", ["tone"] = "warning" });
         foreach (var m in t.Members)
         {
             var asked = question != null && question.Parts.Contains(m.Id) ? question : step;

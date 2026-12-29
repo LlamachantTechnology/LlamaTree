@@ -36,6 +36,12 @@ internal sealed class TeamRunner
     /// </summary>
     public TimeSpan TellLeadAfter { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// How long a lead must have been idle, at a part of its own it hasn't handed in, before it's reminded to: one that
+    /// gives its report and stops would otherwise leave the workflow unfinished for good. Zero: never.
+    /// </summary>
+    public TimeSpan RemindLeadAfter { get; set; } = TimeSpan.FromMinutes(1);
+
     /// <param name="notes">The folder what's handed in is kept under, in full, a folder for each lead; null to keep no files (tests).</param>
     public TeamRunner(TeamStore store, SessionControl control, ITeamChanges changes, string? notes = null)
     {
@@ -144,12 +150,19 @@ internal sealed class TeamRunner
     // ---------------------------------------------------------------- the lead's tools
 
     /// <summary>What the lead reads: where the workflow stands, with what has come in since it last looked.</summary>
-    private string Told(string lead, bool everything = false) => store.Update(lead, t =>
+    private string Told(string lead, bool everything = false)
     {
-        var text = everything ? TeamPrompts.Status(t) : TeamPrompts.Where(t);
-        t.Shown = t.Count;
-        return text;
-    }) ?? throw NoTeam();
+        string? part = null;
+        var told = store.Update(lead, t =>
+        {
+            var text = everything ? TeamPrompts.Status(t) : TeamPrompts.Where(t);
+            t.Shown = t.Count;
+            if (t.Phase == Team.LeadTurn) part = t.Step?.Id;
+            return text;
+        }) ?? throw NoTeam();
+        if (part != null) _ = RemindLeadAsync(lead, part);   // it knows it has a part to hand in: see that it does
+        return told;
+    }
 
     /// <summary>team_status: the team, its steps, the place it has reached and what each has done.</summary>
     public string Status(string lead)
@@ -600,6 +613,34 @@ internal sealed class TeamRunner
             }
             if (!store.IsLead(lead)) return;
             control.Tell(lead, "[LlamaTree] Your team has come to a point that needs you, while you weren't waiting for it. Call team_wait for the results and what to do next.");
+        }
+        catch (Exception ex) when (ex is ControlException or InvalidOperationException) { }
+    }
+
+    /// <summary>The lead's parts, by step, that are watched until they're handed in (once each).</summary>
+    private readonly HashSet<string> reminding = [];
+
+    /// <summary>
+    /// Reminds a lead that has stopped without handing in its part of the step, once a step. It's easily forgotten at the
+    /// last one, where the report to the person feels like the end, and the workflow would then never finish.
+    /// </summary>
+    private async Task RemindLeadAsync(string lead, string stepId)
+    {
+        if (RemindLeadAfter <= TimeSpan.Zero) return;
+        lock (gate) if (!reminding.Add(stepId)) return;
+        try
+        {
+            DateTime? idleSince = null;
+            while (true)
+            {
+                await Task.Delay(RemindLeadAfter / 4);
+                if (!store.Read(lead, t => t.Phase == Team.LeadTurn && t.Step?.Id == stepId)) return;
+                // At work, or asking the person something: not stopped. Nor is it while its own question is with the team.
+                if (Busy(lead) || control.StatusOf(lead) is SessionControl.Working or SessionControl.Asking) idleSince = null;
+                else if (DateTime.UtcNow - (idleSince ??= DateTime.UtcNow) >= RemindLeadAfter) break;
+            }
+            control.Tell(lead, "[LlamaTree] Your part of the team's workflow hasn't been handed in, so the workflow is still waiting for it. If you've done it, call team_run with notes (a short summary is enough); " +
+                               "don't repeat a report the person already has. If you're waiting for the person, or haven't finished, there's nothing to do about this now: hand it in when it's done.");
         }
         catch (Exception ex) when (ex is ControlException or InvalidOperationException) { }
     }
