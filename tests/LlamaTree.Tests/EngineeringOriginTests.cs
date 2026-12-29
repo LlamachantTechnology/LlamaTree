@@ -367,6 +367,18 @@ public class EngineeringOriginTests
         Write("tests/App.Tests/bin/Debug/net10.0/App.dll", "an older build, left over");   // not under obj: never taken for the build
         Write("lib/obj/Release/Custom.Name.dll", "checked in");
         Write("lib/obj/Release/Unrelated.dll", "no project builds this");
+        // An older App.dll a task of the tests' project put under the tests' own obj, and one put under the
+        // application's own obj beside the compiler's output: neither is where the application's compiler writes.
+        Write("tests/App.Tests/obj/compat/App.dll", "an old build, staged");
+        Write("src/App/obj/compat/App.dll", "another old build, staged");
+        Write("src/App/obj/Debug/net10.0/App.csproj.FileListAbsolute.txt", "what the build keeps beside its output");
+        Write("obj/App.dll", "one at the top, under no project");
+        Assert.Empty(DotNetOrigin.Manifest(copy.Path, tracked: _ => false).Loose!);
+        // A build file the commit itself holds under obj is one a project may read unasked (what restoring writes there is read so): it is not read here, and nothing is certain.
+        Write("src/App/obj/App.csproj.extra.props", "<Project><ItemGroup><Compile Include=\"$(MSBuildThisFileDirectory)../../Support/Rates.cs\" /></ItemGroup></Project>");
+        Assert.Empty(DotNetOrigin.Manifest(copy.Path, tracked: _ => false).Loose!);   // written by the build: outside the commit
+        Assert.Contains(DotNetOrigin.Manifest(copy.Path, tracked: path => path == "src/App/obj/App.csproj.extra.props").Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        File.Delete(Path.Combine(copy.Path, "src", "App", "obj", "App.csproj.extra.props"));
 
         var build = DotNetOrigin.Manifest(copy.Path, tracked: path => path == "lib/obj/Release/Custom.Name.dll");
         BuiltAssembly Of(BuildManifest m, string name) => m.Assemblies.Single(a => a.Name == name);
@@ -381,6 +393,18 @@ public class EngineeringOriginTests
         var stale = Path.Combine(copy.Path, "tests", "App.Tests", "bin", "Debug", "net10.0", "App.dll");
         var o = DotNetOrigin.Decide(0, build, [new ProcessLoads("t", [new LoadedModule(Path.Combine(copy.Path, "x", "App.Tests.dll"), Of(build, "App.Tests.dll").Hashes[0]), new LoadedModule(stale, OriginPaths.HashOf(stale))])], [], 1);
         Assert.Equal(OriginState.Contradicted, o.Loaded.State);
+
+        // So is each staged one: loaded with the tests, it is other contents than the application's build, and never taken for it.
+        foreach (var staged in new[] { "tests/App.Tests/obj/compat/App.dll", "src/App/obj/compat/App.dll", "obj/App.dll" })
+        {
+            var old = Path.Combine(copy.Path, staged.Replace('/', Path.DirectorySeparatorChar));
+            var with = DotNetOrigin.Decide(0, build, [new ProcessLoads("t", [new LoadedModule(Path.Combine(copy.Path, "x", "App.Tests.dll"), Of(build, "App.Tests.dll").Hashes[0]), new LoadedModule(old, OriginPaths.HashOf(old))])], [Path.Combine(copy.Path, "x", "App.Tests.dll")], 3, null, new WorkChanged([new ChangedPath("src/App/Rates.cs", "M")]));
+            Assert.True(with.Loaded.State == OriginState.Contradicted, staged + ": " + with.Loaded.Why);
+            Assert.NotEqual(OriginGrade.Strict, Grade(with));
+        }
+        // The build itself, loaded from wherever a copy of it lies, is the application's: the same contents.
+        var shadow = DotNetOrigin.Decide(0, build, [new ProcessLoads("t", [new LoadedModule(Path.Combine(copy.Path, "x", "App.Tests.dll"), Of(build, "App.Tests.dll").Hashes[0]), new LoadedModule(Path.Combine(copy.Path, "shadow", "App.dll"), Of(build, "App.dll").Hashes[0])])], [Path.Combine(copy.Path, "x", "App.Tests.dll")], 3, null, new WorkChanged([new ChangedPath("src/App/Rates.cs", "M")]));
+        Assert.Equal(OriginGrade.Strict, Grade(shadow));
     }
 
     [Fact]
@@ -1600,6 +1624,10 @@ public class EngineeringOriginTests
         Write("tests/Suite/Suite.csproj", TestsFile.Replace("MOVED", ""));
         Write("src/Suite/obj/Debug/Suite.dll", "the application's");
         Write("src/Suite/obj/tests/Suite.dll", "the tests'");
+        // What each build keeps beside its output, by its project file's name; and an older build staged beside them, which has none.
+        Write("src/Suite/obj/Debug/Suite.csproj.FileListAbsolute.txt", "");
+        Write("src/Suite/obj/tests/Suite.csproj.FileListAbsolute.txt", "");
+        Write("src/Suite/obj/old/Suite.dll", "an older build, staged");
         var (application, tests) = (OriginPaths.HashOf(Path.Combine(copy.Path, "src/Suite/obj/Debug/Suite.dll"))!, OriginPaths.HashOf(Path.Combine(copy.Path, "src/Suite/obj/tests/Suite.dll"))!);
         var ran = Path.Combine(copy.Path, "src", "Suite", "bin", "Suite.dll");
         // Another test project, whose build in the same process makes it a test process, and a helper the tests lean on.
@@ -1662,7 +1690,9 @@ public class EngineeringOriginTests
         Assert.Contains("<Copy SourceFiles=\"@(XtermFiles)\"", text);
         Assert.Contains("<Error Condition=", text);
 
-        var listed = DotNetOrigin.Manifest(copy.Path, given: name => webDirGiven && name == "WebDir");
+        // Given on the check's own command line, as a run on a worktree gives it: a folder outside the copy.
+        var elsewhere = Path.Combine(Path.GetDirectoryName(copy.Path)!, "somebodys-checkout", "web");
+        var listed = DotNetOrigin.Manifest(copy.Path, given: DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = webDirGiven ? ["test", "-p:WebDir=" + elsewhere] : ["test"] }));
         Assert.Empty(listed.Loose!);
         var (app, tests) = (listed.Assemblies.Single(a => a.Name == "LlamaTree.dll"), listed.Assemblies.Single(a => a.Name == "LlamaTree.Tests.dll"));
         Assert.Equal((false, false, true), (app.Test, app.Mentions, tests.Test));
@@ -1685,7 +1715,9 @@ public class EngineeringOriginTests
         Assert.NotEqual(OriginGrade.Strict, Grade(Decide("web/src/main.ts", (appFile, New))));
     }
 
-    private static BuildManifest Listed(string app, Func<string, bool>? given, params (string Path, string Text)[] others)
+    private static BuildManifest Listed(string app, Func<string, bool>? given, params (string Path, string Text)[] others) => Listed(app, given == null ? null : GivenProperties.Maybe(given), others);
+
+    private static BuildManifest Listed(string app, GivenProperties? given, params (string Path, string Text)[] others)
     {
         using var copy = new TempFolder();
         foreach (var (path, text) in others.Append(("src/App/App.csproj", app)))
@@ -1743,7 +1775,7 @@ public class EngineeringOriginTests
         Included[] unread = [new("Compile", DotNetOrigin.Unread)];
         Assert.Empty(Listed(App, _ => false).Loose!);
         // Where the manifest is read without the step's command line, nothing is settled.
-        Assert.Equal(unread, Listed(App, null).Loose!);
+        Assert.Equal(unread, Listed(App, (Func<string, bool>?)null).Loose!);
         Assert.Equal(unread, Listed(App, name => name.Equals("shared", StringComparison.OrdinalIgnoreCase)).Loose!);
         // Set in another build file of the copy as well, whichever: a file every project reads, a target, another project's.
         Assert.Equal(unread, Listed(App, _ => false, ("Directory.Build.props", "<Project><PropertyGroup><Shared>$(MSBuildThisFileDirectory)src/Support</Shared></PropertyGroup></Project>")).Loose!);
@@ -1754,11 +1786,29 @@ public class EngineeringOriginTests
         Assert.Equal([new Included("Compile", "shared/Rates.cs")], Assert.Single(props.Assemblies).Includes!);
 
         // What the step's own command line and environment give.
-        var given = DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-p:WebDir=C:\\web", "/p:A=1;Shared=x", "--property:Configuration=Release"] });
+        var all = DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-p:WebDir=C:\\web", "/p:A=1;Shared=x", "--property:Configuration=Release"] });
+        var given = all.Possibly;
         Assert.True(given("WebDir") && given("webdir") && given("Shared") && given("Configuration") && given("A"));
         Assert.False(given("Dir") || given("Other"));
         Assert.True(given("PATH"));   // an environment variable is a property too
-        Assert.True(DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = ["test", "@switches.rsp"] })("Other"));   // a file of switches may give anything
+        Assert.True(DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = ["test", "@switches.rsp"] }).Possibly("Other"));   // a file of switches may give anything
+
+        // What it gives for certain is a property written as one, with its value: nothing else on the line is.
+        Assert.Equal(("C:\\web", "1", "x", "Release", null), (all.Value("webdir"), all.Value("A"), all.Value("Shared"), all.Value("Configuration"), all.Value("PATH")));
+        GivenProperties Of(params string[] arguments) => DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = [.. arguments] });
+        Assert.Equal("b", Of("test", "-p:Stage=a", "-p:stage=b").Value("Stage"));                       // the last one holds
+        Assert.Equal((true, null), (Of("test", "--filter", "Stage=Fast").Possibly("Stage"), Of("test", "--filter", "Stage=Fast").Value("Stage")));
+        Assert.Null(Of("test", "-p:Stage=a", "@more.rsp").Value("Stage"));                               // a file of switches may give it again
+        Assert.Null(Of("test", "--", "-p:Stage=a").Value("Stage"));                                      // after "--" it is the tests' and not the build's
+        Assert.Null(Of("vstest", "App.Tests.dll", "/p:Stage=a").Value("Stage"));                         // no build there
+        Assert.Null(Of("test", "-p:Stage=a,b").Value("Stage"));                                          // a comma may begin another property
+        Assert.Null(Of("test", "-p:Stage=\"a;b\"").Value("Stage"));
+        Assert.Null(Of("test", "-p:Other=1;Stage").Value("Other"));
+        Assert.True(Of("test", "-p:Stage=a,b").Possibly("Stage"));
+        // Tests run on a build made before: what built it isn't this command, so anything may have been given it and nothing is known to have been.
+        Assert.Equal((true, null), (Of("test", "--no-build", "-p:Stage=a").Possibly("Anything"), Of("test", "--no-build", "-p:Stage=a").Value("Stage")));
+        Assert.Equal((true, null), (Of("test", "--NO-BUILD").Possibly("Anything"), Of("vstest", "App.Tests.dll").Value("Stage")));
+        Assert.True(Of("vstest", "App.Tests.dll").Possibly("Anything"));
     }
 
     /// <summary>
@@ -1839,9 +1889,12 @@ public class EngineeringOriginTests
 
     // The reader's copy for the sixth round: an application and a helper side by side, and a declared test project. The
     // tests load their own build and the helper's; the application is built and loaded only where a case says so.
-    private static (BuildManifest Build, Func<string, (string, string?)[], StepOrigin> Decide, (string, string?) App) Siblings(string app, string? tests = null, params (string Path, string Text)[] others)
+    private static (BuildManifest Build, Func<string, (string, string?)[], StepOrigin> Decide, (string, string?) App) Siblings(string app, string? tests = null, params (string Path, string Text)[] others) =>
+        Siblings(GivenProperties.Maybe(_ => false), app, tests, others);
+
+    private static (BuildManifest Build, Func<string, (string, string?)[], StepOrigin> Decide, (string, string?) App) Siblings(GivenProperties given, string app, string? tests = null, params (string Path, string Text)[] others)
     {
-        var listed = Listed(app, _ => false, [.. others,
+        var listed = Listed(app, given, [.. others,
             ("src/Support/Support.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
             ("tests/App.Tests/App.Tests.csproj", tests ?? "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /><ProjectReference Include=\"../../src/App/App.csproj\" /></ItemGroup></Project>")]);
         string helper = new('e', 64);
@@ -1904,7 +1957,7 @@ public class EngineeringOriginTests
         foreach (var (givenToo, extra) in new[] { (false, ""), (true, ""), (false, "<PropertyGroup><ProjectDir>../Elsewhere/</ProjectDir></PropertyGroup>") })
         {
             var listed = Listed($"<Project Sdk=\"Microsoft.NET.Sdk\">{extra}<Target Name=\"Stage\" BeforeTargets=\"CoreCompile\"><Copy SourceFiles=\"$(ProjectDir)../Support/Rates.cs\" DestinationFiles=\"obj/Stage.cs\" /></Target></Project>", name => givenToo && name == "ProjectDir");
-            Assert.Equal(givenToo ? [] : extra.Length > 0 ? [new Included(DotNetOrigin.Copied, DotNetOrigin.Unread)] : [], listed.Loose!);
+            Assert.Equal(givenToo || extra.Length > 0 ? [new Included(DotNetOrigin.Copied, DotNetOrigin.Unread)] : [], listed.Loose!);   // given or not, it is the copy's own folder that is meant: never passed over
             Assert.Equal(!givenToo && extra.Length == 0, listed.Assemblies.Any(a => a.Name == "App.dll" && a.Includes!.Contains(new Included(DotNetOrigin.Copied, "src/Support/Rates.cs"))));
         }
 
@@ -2017,11 +2070,179 @@ public class EngineeringOriginTests
     [InlineData("<Target Name=\"T\"><ItemGroup><Compile Include=\"@(WebFiles->'%(FullPath)')\" /></ItemGroup></Target>", true)]
     [InlineData("<Target Name=\"T\" Returns=\"@(WebFiles -> '%(Identity)')\"><Copy SourceFiles=\"@(WebFiles)\" DestinationFolder=\"out\" /></Target>", true)]
     [InlineData("", true)]
+    [InlineData("<Target Name=\"T\" Inputs=\"@(WebFiles->'%(FullPath)')\" Outputs=\"x\"><Copy SourceFiles=\"@(WebFiles)\" DestinationFolder=\"out\" /></Target>", true)]
     [InlineData("<Target Name=\"T\"><Copy SourceFiles=\"@(WebFiles->'%(FullPath)')\" DestinationFolder=\"out\" /></Target>", false)]
     public void A_kind_of_the_copys_own_is_passed_over_only_where_tasks_that_make_no_items_are_all_that_use_it(string target, bool unread)
     {
         var listed = Listed($"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><WebFiles Include=\"$(Web)/lib/*.cs\" /></ItemGroup>{target}</Project>", _ => false);
         Assert.Equal(unread, listed.Loose!.Any(i => i.Pattern == DotNetOrigin.Unread));
+    }
+
+    private static GivenProperties Command(params string[] arguments) => DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/App.Tests", .. arguments] });
+
+    /// <summary>
+    /// A property the copy itself gives is the copy's, whatever the check's command line holds: where something there
+    /// may give it and nothing says for certain that it does (a test filter "Stage=Fast", a variable of the
+    /// environment of that name), the item written through it is held in doubt and never passed over. Where the
+    /// command line gives it for certain ("-p:Stage=…"), the value it gives is what is read.
+    /// </summary>
+    [Fact]
+    public void A_property_the_copy_gives_is_never_taken_for_one_from_outside_because_the_command_line_may_give_it()
+    {
+        const string Changed = "src/Support/Rates.cs";
+        static string App(string name) => $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><{name}>../Support</{name}></PropertyGroup><ItemGroup><Compile Include=\"obj/Stage.cs\" /></ItemGroup><Target Name=\"S\" BeforeTargets=\"CoreCompile\"><Copy SourceFiles=\"$({name})/Rates.cs\" DestinationFiles=\"obj/Stage.cs\" /></Target></Project>";
+
+        // Nothing on the command line: the project's own value holds, the application is an owner, and loading it is strict.
+        var (plain, decide, app) = Siblings(Command(), App("Stage"));
+        Assert.Empty(plain.Loose!);
+        Assert.Contains("The work changed src/App (App.dll)", decide(Changed, []).Loaded.Why);
+        Assert.Equal(OriginGrade.Unproven, Grade(decide(Changed, [])));
+        Assert.Equal(OriginGrade.Strict, Grade(decide(Changed, [app])));
+
+        // A test filter that happens to read "Stage=": it may be a property or not. The source is the copy's own, and stays.
+        foreach (var arguments in new[] { new[] { "--filter", "Stage=Fast" }, ["--filter:Stage=Fast"], ["--", "Stage=Fast"], ["@more.rsp"], ["-p:Stage=a,b"] })
+        {
+            var (filtered, decideFiltered, _) = Siblings(Command(arguments), App("Stage"));
+            var o = decideFiltered(Changed, []);
+            Assert.True(Grade(o) == OriginGrade.Unproven, string.Join(' ', arguments) + " strict: " + o.Loaded.Why);
+            Assert.Contains(new Included(DotNetOrigin.Copied, DotNetOrigin.Unread), filtered.Loose!);
+        }
+        // A variable of the environment of the same name (PATH is one on every system): the same doubt.
+        var (collided, decideCollided, _) = Siblings(Command(), App("PATH"));
+        Assert.True(Grade(decideCollided(Changed, [])) == OriginGrade.Unproven, "strict with PATH in the environment");
+        Assert.Contains(new Included(DotNetOrigin.Copied, DotNetOrigin.Unread), collided.Loose!);
+
+        // Given for certain, the command line's value is the one read: to the helper's folder the application is an owner, to another it isn't.
+        var (toSupport, decideSupport, appToo) = Siblings(Command("-p:Stage=../Support"), App("Stage"));
+        Assert.Empty(toSupport.Loose!);
+        Assert.Contains("The work changed src/App (App.dll)", decideSupport(Changed, []).Loaded.Why);
+        Assert.Equal(OriginGrade.Strict, Grade(decideSupport(Changed, [appToo])));
+        var (elsewhere, decideElsewhere, _) = Siblings(Command("-p:Stage=../Elsewhere"), App("Stage"));
+        Assert.Empty(elsewhere.Loose!);
+        Assert.Equal(OriginGrade.Strict, Grade(decideElsewhere(Changed, [])));
+        // A value that can't be read is held in doubt like any other the copy's files don't settle.
+        var (odd, decideOdd, _) = Siblings(Command("-p:Stage=../Sup%70ort"), App("Stage"));
+        Assert.Contains(new Included(DotNetOrigin.Copied, DotNetOrigin.Unread), odd.Loose!);
+        Assert.Equal(OriginGrade.Unproven, Grade(decideOdd(Changed, [])));
+        // And one a reference takes away again ("GlobalPropertiesToRemove") is not certain for the project referred to.
+        var (removed, _, _) = Siblings(Command("-p:Stage=../Elsewhere"), App("Stage"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /><ProjectReference Include=\"../../src/App/App.csproj\" GlobalPropertiesToRemove=\"Stage\" /></ItemGroup></Project>");
+        Assert.Contains(new Included(DotNetOrigin.Copied, DotNetOrigin.Unread), removed.Loose!);
+    }
+
+    /// <summary>
+    /// A path that climbs above the top of the copy names nothing in it only where it can't come back: a wildcard,
+    /// or the copy's own folder by name, after the climb may lead in again, and is held in doubt.
+    /// </summary>
+    [Theory]
+    [InlineData("<Compile Include=\"../../../*/src/Support/Rates.cs\" />", "", true)]
+    [InlineData("<Compile Include=\"../../../**/Rates.cs\" />", "", true)]
+    [InlineData("<Compile Include=\"$(Up)/*/src/Support/Rates.cs\" />", "<Up>../../..</Up>", true)]
+    [InlineData("<Compile Include=\"$(Up)/../*/src/Support/Rates.cs\" />", "<Up>../..</Up>", true)]
+    [InlineData("<Compile Include=\"../../../Other/src/Support/Rates.cs\" />", "", false)]
+    [InlineData("<Compile Include=\"../../../Rates.cs\" />", "", false)]
+    [InlineData("<Compile Include=\"../../../*.cs\" />", "", false)]
+    [InlineData("<Compile Include=\"../../../Other/**/*.cs\" />", "", false)]
+    [InlineData("<Compile Include=\"$(Up)/Other/Rates.cs\" />", "<Up>../../..</Up>", false)]
+    public void A_path_that_climbs_out_of_the_copy_and_may_come_back_in_is_held_in_doubt(string item, string property, bool back)
+    {
+        var (build, decide, app) = Siblings(Command(), $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>{property}</PropertyGroup><ItemGroup>{item}</ItemGroup></Project>");
+        var o = decide("src/Support/Rates.cs", []);
+        if (back)
+        {
+            Assert.True(Grade(o) == OriginGrade.Unproven, "strict: " + o.Loaded.Why);
+            Assert.Contains(new Included("Compile", DotNetOrigin.Unread), build.Loose!);
+            Assert.Equal(OriginGrade.Unproven, Grade(decide("src/Support/Rates.cs", [app])));
+        }
+        else
+        {
+            Assert.Empty(build.Loose!);
+            Assert.Equal(OriginGrade.Strict, Grade(o));
+        }
+    }
+
+    [Fact]
+    public void The_copys_own_folder_written_by_name_after_a_climb_is_held_in_doubt_and_a_path_inside_is_its_projects()
+    {
+        Assert.Equal(DotNetOrigin.Unread, DotNetOrigin.Pattern("../../../copy-1/src/Support/Rates.cs", "src/App", true, top: "copy-1"));
+        Assert.Equal(DotNetOrigin.Unread, DotNetOrigin.Pattern("../../../COPY-1/src/Support/Rates.cs", "src/App", true, top: "copy-1"));
+        Assert.Equal(DotNetOrigin.Unread, DotNetOrigin.Pattern("../../../../*/copy-1/src/Support/Rates.cs", "src/App", true, top: "copy-1"));
+        Assert.Null(DotNetOrigin.Pattern("../../../copy-2/src/Support/Rates.cs", "src/App", true, top: "copy-1"));
+        Assert.Null(DotNetOrigin.Pattern("../../../copy-1", "src/App", true, top: "copy-1"));   // the folder itself is no file in it
+        Assert.Null(DotNetOrigin.Pattern("../../../../copy-1/src/Rates.cs", "src/App", true, top: "copy-1"));   // two above: a folder of that name beside the copy's parent
+        // The control: the same file written from inside, read, the application's, and strict once it is loaded.
+        var (build, decide, app) = Siblings(Command(), "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"../Support/Rates.cs\" /></ItemGroup></Project>");
+        Assert.Empty(build.Loose!);
+        Assert.Equal(OriginGrade.Unproven, Grade(decide("src/Support/Rates.cs", [])));
+        Assert.Equal(OriginGrade.Strict, Grade(decide("src/Support/Rates.cs", [app])));
+    }
+
+    /// <summary>
+    /// Where a reference to an assembly says the file is (HintPath), that file is the referring project's: written
+    /// with the item, added to it later, or said of every reference by default. One that can't be read is held in doubt.
+    /// </summary>
+    [Theory]
+    [InlineData("<ItemGroup><Reference Include=\"Rates\" HintPath=\"../Support/Rates.dll\" /></ItemGroup>", true)]
+    [InlineData("<ItemGroup><Reference Include=\"Rates\"><HintPath>..\\Support\\Rates.dll</HintPath></Reference></ItemGroup>", true)]
+    [InlineData("<ItemGroup><Reference Include=\"Rates\" /><Reference Update=\"Rates\" HintPath=\"../Support/Rates.dll\" /></ItemGroup>", true)]
+    [InlineData("<ItemGroup><Reference Include=\"Rates\" /><Reference Update=\"Rates\"><HintPath>../Support/Rates.dll</HintPath></Reference></ItemGroup>", true)]
+    [InlineData("<ItemDefinitionGroup><Reference><HintPath>../Support/Rates.dll</HintPath></Reference></ItemDefinitionGroup><ItemGroup><Reference Include=\"Rates\" /></ItemGroup>", true)]
+    [InlineData("<ItemGroup><Lib Include=\"Rates\" HintPath=\"../Support/Rates.dll\" /><Reference Include=\"@(Lib)\" /></ItemGroup>", null)]
+    [InlineData("<ItemDefinitionGroup><Reference><HintPath>../Support/%(Identity).dll</HintPath></Reference></ItemDefinitionGroup><ItemGroup><Reference Include=\"Rates\" /></ItemGroup>", null)]
+    [InlineData("<ItemGroup><Reference Include=\"Rates\" HintPath=\"$(Libs)/Rates.dll\" /></ItemGroup>", null)]
+    [InlineData("<ItemGroup><Reference Include=\"Rates\" /></ItemGroup>", false)]
+    public void The_file_a_reference_to_an_assembly_is_said_to_be_is_the_referring_projects(string body, bool? owner)
+    {
+        var (build, decide, app) = Siblings(Command(), $"<Project Sdk=\"Microsoft.NET.Sdk\">{body}</Project>");
+        var o = decide("src/Support/Rates.dll", []);
+        if (owner == false)
+        {
+            Assert.Empty(build.Loose!);
+            Assert.Equal(OriginGrade.Strict, Grade(o));
+            return;
+        }
+        Assert.True(Grade(o) == OriginGrade.Unproven, "strict: " + o.Loaded.Why);
+        if (owner == true)
+        {
+            Assert.Empty(build.Loose!);
+            Assert.Contains("The work changed src/App (App.dll)", o.Loaded.Why);
+            Assert.Equal(OriginGrade.Strict, Grade(decide("src/Support/Rates.dll", [app])));
+        }
+        else
+        {
+            Assert.Contains(build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+            Assert.Equal(OriginGrade.Unproven, Grade(decide("src/Support/Rates.dll", [app])));
+        }
+    }
+
+    /// <summary>
+    /// A project another refers to has to be one that was read: one in a folder that isn't gone into (node_modules),
+    /// one that isn't there, or one whose path can't be told may build any file in, and nothing is certain.
+    /// </summary>
+    [Theory]
+    [InlineData("<ProjectReference Include=\"../../node_modules/Widget/Widget.csproj\" />", true)]
+    [InlineData("<Via Include=\"../../node_modules/Widget/Widget.csproj\" /><ProjectReference Include=\"@(Via)\" />", true)]
+    [InlineData("<ProjectReference Include=\"../../src/Missing/Missing.csproj\" />", true)]
+    [InlineData("<ProjectReference Include=\"../../src/*/*.csproj\" />", true)]
+    [InlineData("<ProjectReference Include=\"../../src/Sup%70ort/Support.csproj\" />", true)]
+    [InlineData("<ProjectReference Include=\"../../src/Support/Support.csproj\" />", false)]
+    [InlineData("<ProjectReference Include=\"..\\..\\src\\Support\\Support.csproj;../../src/App/App.csproj\" />", false)]
+    public void A_project_referred_to_has_to_be_one_that_was_read(string reference, bool unread)
+    {
+        var (build, decide, app) = Siblings(Command(), "<Project Sdk=\"Microsoft.NET.Sdk\" />",
+            $"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /><ProjectReference Include=\"../../src/App/App.csproj\" />{reference}</ItemGroup></Project>",
+            ("node_modules/Widget/Widget.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"../../src/Support/Rates.cs\" /></ItemGroup></Project>"));
+        var o = decide("src/Support/Rates.cs", []);
+        if (unread)
+        {
+            Assert.True(Grade(o) == OriginGrade.Unproven, "strict: " + o.Loaded.Why);
+            Assert.Contains(build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        }
+        else
+        {
+            Assert.Empty(build.Loose!);
+            Assert.Equal(OriginGrade.Strict, Grade(o));
+        }
     }
 
     /// <summary>A property that names a file the build reads is read as an item is.</summary>

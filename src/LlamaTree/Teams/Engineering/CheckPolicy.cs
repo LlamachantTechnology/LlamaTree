@@ -59,7 +59,11 @@ internal static class CheckPolicy
     /// rest on another process's loads, or on an item or a declaration missed for how it was written). 8: a file
     /// a build file names outright is never passed over, a property a reference to the project gives isn't settled by
     /// the project's own file, and the kinds of item the build reads by itself are those Microsoft's build files refer
-    /// to (a strict grade given under 7 could rest on a copied file, a default or a compiler input passed over). It goes
+    /// to (a strict grade given under 7 could rest on a copied file, a default or a compiler input passed over). 9:
+    /// nothing the copy's own files write is passed over for what the command line may give, a path that climbs out
+    /// of the copy and may come back in is held in doubt, a referred assembly's file and a referred project are read,
+    /// and a build is a project's only where that project's compiler writes (a strict grade given under 8 could rest
+    /// on an input passed over so, or on an older build staged under another folder named obj). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.
