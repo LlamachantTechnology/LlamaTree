@@ -194,8 +194,15 @@ internal static class OriginRules
     /// uncertain, with no expression read; and names that may be taken for one another are compared without regard
     /// to case on every system. A step graded strict under 15 may rest on any of those, with nothing kept that tells:
     /// read as earlier rules' too.
+    /// 17: every text that may name a file is read in every spelling (MSBuild's "%XX" taken off, on command lines and
+    /// in the commit's names as in build files); a build file the commit holds, a command line names or a solution
+    /// lists is read wherever it lies, or leaves everything in doubt; a file loaded or named under an uncertain
+    /// project's name is asked after before anything is left out for what it is called; contents are credited to a
+    /// project only where it is the one, of every project whose name may be taken for the file's, that built them; and
+    /// what the environment gives is given to every build of the check, one made before the step too. A step graded
+    /// strict under 16 may rest on any of those, with nothing kept that tells: read as earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 16;
+    public const int PolicyVersion = 17;
 
     public static string Grade(StepOrigin o)
     {
@@ -473,6 +480,12 @@ internal sealed record GivenProperties(Func<string, bool> Possibly, IReadOnlyDic
     /// <summary>Something on this command's line or an earlier step's, or in the environment, may send what the compiler writes elsewhere than each project's own obj.</summary>
     public bool Redirects { get; init; }
 
+    /// <summary>
+    /// Whether the environment the check runs in has a variable of a name: MSBuild takes each for a property, in every
+    /// build any step of the check makes, so this holds for the check as a whole, a build made before the step too.
+    /// </summary>
+    public Func<string, bool> Ambient { get; init; } = _ => false;
+
     /// <summary>Everything written on the command lines of the check so far, this step's and each earlier one's, whatever the command: the program and each argument as written.</summary>
     public IReadOnlyList<string> Lines { get; init; } = [];
 
@@ -736,8 +749,7 @@ internal static partial class DotNetOrigin
         public bool Unbuilt;
         /// <summary>
         /// Everything written in the file as MSBuild may read it, unparsed: each attribute's value and each element's
-        /// own text (joined across comments), as the XML reader gives them, and once more with MSBuild's "%XX" read
-        /// as the character it stands for. A name is looked for in this as text, whatever expression it is part of.
+        /// own text (joined across comments), as the XML reader gives them, in every spelling (<see cref="OriginNames.Spellings"/>). A name is looked for in this as text, whatever expression it is part of.
         /// </summary>
         public List<string> Text { get; } = [];
 
@@ -787,10 +799,7 @@ internal static partial class DotNetOrigin
         var file = new BuildFile();
         foreach (var e in root.DescendantsAndSelf())
             foreach (var written in e.Attributes().Select(a => a.Value).Append(string.Concat(e.Nodes().OfType<XText>().Select(t => t.Value))).Where(w => w.Length > 0))
-            {
-                file.Text.Add(written);
-                if (written.Contains('%') && Regex.Replace(written, "%([0-9A-Fa-f]{2})", m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString()) is var meant && meant != written) file.Text.Add(meant);
-            }
+                file.Text.AddRange(OriginNames.Spellings(written));
         // An element's name where it is MSBuild's (no namespace, or the one its files used to be written in), and null otherwise.
         static string? Known(XElement e) => e.Name.NamespaceName is "" or MSBuildNamespace ? e.Name.LocalName : null;
         static bool Conditioned(XElement e) => e.Attributes().Any(a => a.Name.LocalName.Equals("Condition", StringComparison.OrdinalIgnoreCase));
@@ -1023,10 +1032,10 @@ internal static partial class DotNetOrigin
     /// with their values, and whether one of a name may be, as far as that
     /// can be seen: on its command line ("-p:Name=…", in any spelling: any argument that holds the name with "=" after it counts, and a
     /// file of switches, "@file", may give any), or as a variable of the environment it runs in, which is this
-    /// process's. Either comes before what a project's file gives a property only if it is empty, and the command
+    /// process's (<paramref name="environment"/> stands for it where given). Either comes before what a project's file gives a property only if it is empty, and the command
     /// line before whatever the file gives.
     /// </summary>
-    public static GivenProperties Given(CheckStep step, IReadOnlyList<CheckStep>? earlier = null)
+    public static GivenProperties Given(CheckStep step, IReadOnlyList<CheckStep>? earlier = null, IReadOnlyDictionary<string, string>? environment = null)
     {
         // Whether one of dotnet's own options on the line (before any "--") gives the property: the option written
         // alone, with "=" or ":" and its value after it, or, a short one, with anything straight after it.
@@ -1034,7 +1043,11 @@ internal static partial class DotNetOrigin
             && s.Arguments.TakeWhile(a => a != "--").Any(a => o.Options.Any(option => option.StartsWith("--", StringComparison.Ordinal)
                 ? a.Equals(option, StringComparison.OrdinalIgnoreCase) || a.StartsWith(option + "=", StringComparison.OrdinalIgnoreCase) || a.StartsWith(option + ":", StringComparison.OrdinalIgnoreCase)
                 : a.StartsWith(option, StringComparison.Ordinal) && !a.StartsWith("--", StringComparison.Ordinal))));
-        var variables = System.Environment.GetEnvironmentVariables().Keys.Cast<object>().Select(k => k.ToString() ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // The environment every step of the check runs in: this process's, unless one is given to stand for it.
+        var ambient = new List<KeyValuePair<string, string>>();
+        if (environment != null) ambient.AddRange(environment);
+        else foreach (System.Collections.DictionaryEntry e in System.Environment.GetEnvironmentVariables()) ambient.Add(new(e.Key.ToString() ?? "", e.Value?.ToString() ?? ""));
+        var variables = ambient.Select(v => v.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         static bool Dotnet(CheckStep s) => Path.GetFileNameWithoutExtension(s.Executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase) && Path.GetFileName(s.Executable).Length is 6 or 10;
         // Whether a command's own line may give a property of a name, read as widely as it can be; but for the arguments in "written", which were read whole as properties.
         static bool Line(CheckStep s, string name, HashSet<string>? written = null) => s.Executable.Contains('=') || Option(s, name)
@@ -1066,8 +1079,7 @@ internal static partial class DotNetOrigin
         bool Moves(CheckStep s) => s.Executable.Contains('=') || Parted(s) || s.Arguments.Any(a => a.StartsWith('@') || a.StartsWith("--artifacts-path", StringComparison.OrdinalIgnoreCase)
             || Regex.IsMatch(a, @"(?:IntermediateOutputPath|ArtifactsPath)[\w\-]*\s*=|(?<![\w\-])(?:Artifacts[\w\-]*|UseArtifactsOutput|MSBuildProjectExtensionsPath)\s*=", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
             || Regex.Matches(a, @"(?<![\w\-])([A-Za-z_][\w\-]*)\s*=([^;]*)", RegexOptions.CultureInvariant).Any(m => OutputParts.Contains(m.Groups[1].Value) && !OneName(m.Groups[2].Value)));
-        var environment = System.Environment.GetEnvironmentVariables();
-        var moves = variables.Any(Redirecting) || OutputParts.Any(n => variables.Contains(n) && environment.Keys.Cast<object>().Any(k => n.Equals(k.ToString(), StringComparison.OrdinalIgnoreCase) && !OneName(environment[k]?.ToString() ?? "")))
+        var moves = variables.Any(Redirecting) || OutputParts.Any(n => ambient.Any(v => n.Equals(v.Key, StringComparison.OrdinalIgnoreCase) && !OneName(v.Value)))
             || Moves(step) || (earlier ?? []).Any(Moves);
         // For certain: a dotnet command with the property written as one ("-p:Name=value", "/p:", "-property:",
         // "--property:"; several with ";" between), before any "--" (what follows is the tests'), with no file of
@@ -1123,8 +1135,8 @@ internal static partial class DotNetOrigin
         bool Unsure(string name) => read.Any(e => Line(e.Step, name, e.Read.Certain.ContainsKey(name) ? e.Read.Written : null));
         // Where nothing is known of the build, what the steps before gave is still one thing it may have been given, and what this line names another.
         string[] lines = [.. (earlier ?? []).Append(step).SelectMany(s => s.Arguments.Prepend(s.Executable))];
-        if (notKnown) return GivenProperties.NotKnown with { Others = others, Unsure = name => Line(step, name) || Unsure(name), Redirects = moves, Lines = lines };
-        return new GivenProperties(Possibly, certain) { Besides = Besides, Others = others, Unsure = Unsure, Redirects = moves, Lines = lines };
+        if (notKnown) return GivenProperties.NotKnown with { Others = others, Unsure = name => Line(step, name) || Unsure(name), Redirects = moves, Lines = lines, Ambient = variables.Contains };
+        return new GivenProperties(Possibly, certain) { Besides = Besides, Others = others, Unsure = Unsure, Redirects = moves, Lines = lines, Ambient = variables.Contains };
     }
 
     // The options of "dotnet build" and "dotnet test" that give the build a property under another name than the
@@ -1155,11 +1167,12 @@ internal static partial class DotNetOrigin
     {
         // Whether two names may be taken for one another is asked without regard to case on every system (a file of
         // one may be put where the other is looked for on another system, or by a tool that doesn't tell them apart);
-        // whose a file is, and whether a list names it, goes by the name exactly as the copy's file system holds it.
-        const StringComparison Alike = StringComparison.OrdinalIgnoreCase;
+        // whose a file is, and whether a list names it, goes by the name exactly as the copy's file system holds it. (OriginNames.Same and Holds.)
         // What every file the commit holds is called, wherever it lies: in a folder that isn't gone into, or gone by now.
         var heldAs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var path in held ?? []) heldAs.TryAdd(path[(path.Replace('\\', '/').LastIndexOf('/') + 1)..], path);
+        foreach (var path in held ?? [])
+            foreach (var spelt in OriginNames.Spellings(path))
+                heldAs.TryAdd(spelt[(spelt.Replace('\\', '/').LastIndexOf('/') + 1)..], path);
         var (possibly, unknown) = (given?.Possibly, given?.Unknown == true);
         var how = windows ?? OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         // Names are compared as the copy's file system holds them: where case tells two apart, they are two.
@@ -1323,8 +1336,50 @@ internal static partial class DotNetOrigin
             try { return e.Attributes.HasFlag(FileAttributes.ReparsePoint) || e.LinkTarget != null; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
         }
+        // Each build file that was read, or marked as one that can't be, by its path from the top; each folder gone
+        // into for build files; and what each solution read says, with its folder.
+        var (taken, walked, solutions) = (new HashSet<string>(names), new HashSet<string>(names), new List<(string Dir, string Text)>());
+        static bool BuildFileName(string path) => Path.GetExtension(path).ToLowerInvariant() is ".csproj" or ".fsproj" or ".vbproj" or ".rsp" or ".sln" or ".slnx" or ".slnf" || SharedBuildFile(path);
+        // A build file is read the same wherever it was found: by the walk, in the commit's list, or on a command line.
+        void ReadFile(string f, string dir)
+        {
+            var ext = Path.GetExtension(f).ToLowerInvariant();
+            if (!BuildFileName(f) || !taken.Add(From(f))) return;
+            if (ext is ".csproj" or ".fsproj" or ".vbproj")
+            {
+                // A project is there to answer for its folder whatever its file holds: one that can't be read, or isn't XML, is listed by its file's name with nothing declared.
+                byte[] bytes;
+                try { bytes = File.ReadAllBytes(f); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { bytes = []; }
+                var file = ReadBuildFile(bytes, true);
+                var includes = new List<Included>();
+                files.Add((file, dir, includes));
+                if (file != null) readProjects.Add(From(f));
+                var declares = file is { Declares: true, Denies: false };
+                projects.Add(((file?.Name ?? Path.GetFileNameWithoutExtension(f)) + ".dll", dir, declares, [], includes, TestWord().IsMatch(Encoding.UTF8.GetString(bytes)), Path.GetFileName(f)));
+            }
+            // A file of switches MSBuild reads beside the projects (Directory.Build.rsp) can set any property unseen.
+            else if (ext == ".rsp") Mark();
+            // A solution names the projects a command given it builds: each is looked for below.
+            else if (ext is ".sln" or ".slnx" or ".slnf")
+            {
+                try { solutions.Add((dir, File.ReadAllText(f))); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Mark(); }
+            }
+            else
+            {
+                // Read by whichever project it is given to (a project's ".user" file by that project, unasked). One that can't be read may name anything.
+                try
+                {
+                    files.Add((ReadBuildFile(File.ReadAllBytes(f), false), dir, null));
+                    read.Add(From(f));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Mark(); }
+            }
+        }
         void Walk(string dir, bool inObj)
         {
+            if (!inObj) walked.Add(From(dir));
             FileSystemInfo[] entries;
             try { entries = new DirectoryInfo(dir).GetFileSystemInfos(); }
             // A folder that can't be listed may hold a project or a build file that was never read.
@@ -1359,34 +1414,51 @@ internal static partial class DotNetOrigin
                     // writing. It is not read here, so it may name anything.
                     else if (SharedBuildFile(f) && tracked != null && tracked(From(f))) Mark();
                 }
-                else if (ext is ".csproj" or ".fsproj" or ".vbproj")
-                {
-                    // A project is there to answer for its folder whatever its file holds: one that can't be read, or isn't XML, is listed by its file's name with nothing declared.
-                    byte[] bytes;
-                    try { bytes = File.ReadAllBytes(f); }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { bytes = []; }
-                    var file = ReadBuildFile(bytes, true);
-                    var includes = new List<Included>();
-                    files.Add((file, dir, includes));
-                    if (file != null) readProjects.Add(From(f));
-                    var declares = file is { Declares: true, Denies: false };
-                    projects.Add(((file?.Name ?? Path.GetFileNameWithoutExtension(f)) + ".dll", dir, declares, [], includes, TestWord().IsMatch(Encoding.UTF8.GetString(bytes)), Path.GetFileName(f)));
-                }
-                // A file of switches MSBuild reads beside the projects (Directory.Build.rsp) can set any property unseen.
-                else if (ext == ".rsp") Mark();
-                else if (SharedBuildFile(f))
-                {
-                    // Read by whichever project it is given to (a project's ".user" file by that project, unasked). One that can't be read may name anything.
-                    try
-                    {
-                        files.Add((ReadBuildFile(File.ReadAllBytes(f), false), dir, null));
-                        read.Add(From(f));
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Mark(); }
-                }
+                else ReadFile(f, dir);
             }
         }
         Walk(folder, false);
+        // A build file the walk didn't come to (it lies in a folder that isn't gone into) and that the commit holds, a
+        // command line names or a solution lists is read where it lies, as any other is. One that can't be (it is
+        // gone, lies outside the copy, under a folder named obj or behind a link) may say anything: everything is
+        // in doubt. What lies in such a folder untracked and unnamed is nothing the check is known to build.
+        void Reach(string path)
+        {
+            string full, rel;
+            try { (full, rel) = (Path.GetFullPath(path), From(Path.GetFullPath(path))); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { Mark(); return; }
+            if (taken.Contains(rel)) return;
+            var parts = rel.Split('/');
+            if (rel == ".." || rel.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(rel) || parts.SkipLast(1).Any(s => s.Equals("obj", StringComparison.OrdinalIgnoreCase))) { Mark(); return; }
+            try
+            {
+                var at = folder;
+                foreach (var part in parts.SkipLast(1))
+                    if ((at = Path.Combine(at, part)) is var below && new DirectoryInfo(below) is var d && (!d.Exists || Link(d))) { Mark(); return; }
+                var info = new FileInfo(full);
+                if (!info.Exists || Link(info)) { Mark(); return; }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { Mark(); return; }
+            ReadFile(full, Path.GetDirectoryName(full)!);
+        }
+        foreach (var path in held ?? [])
+            if (BuildFileName(path)) Reach(Path.Combine(folder, path.Replace('/', Path.DirectorySeparatorChar)));
+        // What a command line of the check names, this step's or an earlier one's, in any spelling and as a whole or in
+        // its parts: a build file is read as above; a folder that wasn't gone into for build files and holds one
+        // (a project there is what a command given the folder builds) leaves everything in doubt.
+        foreach (var word in (given?.Lines ?? []).SelectMany(OriginNames.Spellings).SelectMany(l => l.Split([' ', '\t', '\r', '\n', '"', '\'', ';', ',', '='], StringSplitOptions.RemoveEmptyEntries)
+            .Append(l).Concat(l.Length > 0 && l[0] is '-' or '/' && l.IndexOf(':') is > 0 and var colon ? [l[(colon + 1)..]] : [])).Where(w => w.Length > 0).Distinct(StringComparer.Ordinal).ToList())
+            try
+            {
+                var full = Path.GetFullPath(word, folder);
+                if (File.Exists(full)) { if (BuildFileName(full)) Reach(full); }
+                else if (Directory.Exists(full) && !(From(full) is var rel && rel != ".." && !rel.StartsWith("../", StringComparison.Ordinal) && !Path.IsPathRooted(rel) && walked.Contains(rel))
+                    && Directory.EnumerateFiles(full).Any(BuildFileName)) Mark();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { }
+        for (var i = 0; i < solutions.Count; i++)
+            foreach (Match m in Regex.Matches(solutions[i].Text, @"[""']([^""'<>|\r\n]+?\.(?:cs|fs|vb)proj)[""']", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                Reach(Path.Combine(solutions[i].Dir, m.Groups[1].Value.Replace('\\', Path.DirectorySeparatorChar)));
         // Each file is read for its items once all are known: how often a property is given in the copy, and which
         // kinds of item anything refers to otherwise than in a task that makes no items, are asked of all of them.
         defined = files.SelectMany(x => x.File?.Properties ?? []).GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
@@ -1402,14 +1474,15 @@ internal static partial class DotNetOrigin
         // value given for certain; one given in a way or with a value that can't be read is in doubt.
         if (given != null)
         {
-            bool May(string name) => (!unknown && possibly!(name)) || given.Others.ContainsKey(name) || given.Unsure(name);
+            // What the environment gives is given to every build of the check, one made before this step too.
+            bool May(string name) => (!unknown && possibly!(name)) || given.Ambient(name) || given.Others.ContainsKey(name) || given.Unsure(name);
             if (May("AssemblyName") || Renaming.Any(May)) Mark();
             // And whether a project is a test project, given so, is no longer what its own file says.
             if (May("IsTestProject")) denied = true;
             foreach (var name in FileProperties.Where(May))
             {
                 var certain = unknown ? null : given.Value(name);
-                if (given.Unsure(name) || (!unknown && (certain == null || given.Besides(name)))) Mark();
+                if (given.Unsure(name) || given.Ambient(name) || (!unknown && (certain == null || given.Besides(name)))) Mark();
                 foreach (var value in (certain == null ? [] : new[] { certain }).Concat(given.Others.TryGetValue(name, out var more) ? more : []))
                     foreach (var (_, dir, own) in files.Where(x => x.Own != null))
                     {
@@ -1424,7 +1497,7 @@ internal static partial class DotNetOrigin
         if (gives.Any(Redirecting) || gives.Any(OutputParts.Contains) || given?.Redirects == true) redirected = true;
         // The one property that calls a build's list of what it wrote otherwise than by its project file's name
         // ("CleanFile", Microsoft.Common.CurrentVersion.targets): given anywhere, or possibly, no list says whose a build is.
-        if (defined.ContainsKey("CleanFile") || gives.Contains("CleanFile") || (given != null && ((!unknown && possibly!("CleanFile")) || given.Others.ContainsKey("CleanFile") || given.Unsure("CleanFile")))) Mark();
+        if (defined.ContainsKey("CleanFile") || gives.Contains("CleanFile") || (given != null && ((!unknown && possibly!("CleanFile")) || given.Ambient("CleanFile") || given.Others.ContainsKey("CleanFile") || given.Unsure("CleanFile")))) Mark();
         if (gives.Contains("IsTestProject")) denied = true;
         // A build file that keeps a build from being made, or a reference's project from being built with the one
         // that refers to it: the build that is loaded may be one made before, with whatever it was given then.
@@ -1442,7 +1515,7 @@ internal static partial class DotNetOrigin
         if (projects.SelectMany(p => p.Includes).Concat(loose).Any(i => i.Pattern != Unread && ProjectFile(i.Pattern) && !readProjects.Contains(i.Pattern))) Mark();
         foreach (var dll in dlls)
         {
-            var twins = projects.Where(p => p.Name.Equals(Path.GetFileName(dll), Alike)).ToList();
+            var twins = projects.Where(p => OriginNames.Same(p.Name, Path.GetFileName(dll))).ToList();
             var named = twins.Where(p => p.Name.Equals(Path.GetFileName(dll), how)).ToList();
             if (twins.Count == 0) continue;
             if (tracked != null && tracked(Path.GetRelativePath(folder, dll).Replace('\\', '/'))) continue;
@@ -1521,15 +1594,15 @@ internal static partial class DotNetOrigin
             foreach (var name in new[] { p.Name, p.File + ListSuffix })
             {
                 if (heldAs.TryGetValue(name, out var listed)) return $"the commit holds a file called {name} ({listed})";
-                var lying = alike.Where(a => Last(a).Equals(name, Alike)).ToList();
+                var lying = alike.Where(a => OriginNames.Same(Last(a), name)).ToList();
                 if (tracked != null && lying.FirstOrDefault(tracked) is { } kept) return $"the commit holds a file called {name} ({kept})";
-                if (lands.Any(l => l.Equals(name, Alike))) return $"a build file of the copy gives a file the name {name} as it copies it";
-                if (beyond.Any(b => b.Equals(name, Alike))) return $"a build file of the copy names a file called {name} outside the copy";
+                if (lands.Any(l => OriginNames.Same(l, name))) return $"a build file of the copy gives a file the name {name} as it copies it";
+                if (beyond.Any(b => OriginNames.Same(b, name))) return $"a build file of the copy names a file called {name} outside the copy";
                 foreach (var i in items)
-                    if (i.Pattern.IndexOfAny(['*', '?']) < 0 ? Last(i.Pattern).Equals(name, Alike) : lying.Any(a => Names(i, a)))
+                    if (i.Pattern.IndexOfAny(['*', '?']) < 0 ? OriginNames.Same(Last(i.Pattern), name) : lying.Any(a => Names(i, a)))
                         return $"a build file of the copy names a file called {name} ({i.Pattern})";
-                if (texts.Any(w => w.Contains(name, Alike))) return $"a build file of the copy has {name} written in it";
-                if (given?.Lines.Any(l => l.Contains(name, Alike)) == true) return $"a command line of the check has {name} written on it";
+                if (texts.Any(w => OriginNames.Holds(w, name))) return $"a build file of the copy has {name} written in it";
+                if (given?.Lines.Any(l => OriginNames.Holds(l, name)) == true) return $"a command line of the check has {name} written on it";
             }
             return null;
         }
@@ -1740,7 +1813,7 @@ internal static partial class DotNetOrigin
                 stream.ReadExactly(bytes);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
-            var modules = ModulePaths(bytes).Where(p => wanted.Contains(OriginPaths.NameOf(p))).Select(p => new LoadedModule(p, OriginPaths.HashOf(p))).ToList();
+            var modules = ModulePaths(bytes).Where(p => wanted.Contains(OriginPaths.NameOf(p)) || (p.Contains('%') && names.Any(n => OriginNames.Same(n, OriginPaths.NameOf(p))))).Select(p => new LoadedModule(p, OriginPaths.HashOf(p))).ToList();
             if (modules.Count > 0) all.Add(new ProcessLoads(Path.GetFileName(trace), modules));
         }
         return all;
@@ -1773,8 +1846,19 @@ internal static partial class DotNetOrigin
     {
         var onWindows = windows ?? OperatingSystem.IsWindows();
         var how = onWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var byName = build.Assemblies.ToLookup(a => a.Name, how);
-        bool Built(string name, string hash) => byName[name].Any(a => a.Hashes.Contains(hash, StringComparer.OrdinalIgnoreCase));
+        // Who may have built a file of a name: every project whose assembly's name may be taken for it (in any
+        // spelling, without regard to case, on every system). Contents loaded under a name are credited to a project
+        // only where, of all those, it is the one whose builds have those contents, and the name is its own exactly;
+        // every place that credits a build asks through Sole, so none sees fewer owners than there may be. (Where
+        // the copy was read, projects whose names may be taken for one another are all given each other's builds, so
+        // none of them is ever the one.)
+        List<BuiltAssembly> Owners(string name) => [.. build.Assemblies.Where(a => OriginNames.Same(a.Name, name))];
+        static bool Holds(BuiltAssembly a, string? hash) => hash != null && a.Hashes.Contains(hash, StringComparer.OrdinalIgnoreCase);
+        BuiltAssembly? Sole(string name, string? hash) => Owners(name).Where(a => Holds(a, hash)).ToList() is [var one] && how.Equals(one.Name, name) ? one : null;
+        var exact = build.Assemblies.Select(a => a.Name).ToHashSet(how);
+        // Whether what was loaded under a name is other contents than the copy's build goes by the name to the letter,
+        // as the file system holds it: that only ever finds more wrong, and credits nothing (Sole does that).
+        bool Built(string name, string hash) => build.Assemblies.Any(a => how.Equals(a.Name, name) && Holds(a, hash));
         // The tests themselves: a test project's assembly, and every file the runner said it tested, whatever its
         // project's own file says (a test project whose test packages come from a Directory.Build.props above it has
         // nothing in its file that marks it). None of them is the code under test: the tests' own assembly matching
@@ -1794,15 +1878,14 @@ internal static partial class DotNetOrigin
         // A build counts for something (a test process, a test project named by the runner, a build made in the copy,
         // an application loaded) only where its project's builds are certain: an uncertain one shows nothing anywhere.
         static bool Evidence(BuiltAssembly a) => a.Uncertain == null;
-        bool Certain(string name, string hash) => byName[name].Where(a => a.Hashes.Contains(hash, StringComparer.OrdinalIgnoreCase)).ToList() is { Count: > 0 } builders && builders.All(Evidence);
+        bool Certain(string name, string hash) => Sole(name, hash) is { } owner && Evidence(owner);
         BuiltAssembly? RanAs(string file)
         {
             if (!OriginPaths.Inside(file, build.Folder, windows)) return null;
             var name = OriginPaths.NameOf(file);
-            var loaded = processes.SelectMany(p => p.Modules).Where(m => how.Equals(OriginPaths.NameOf(m.Path), name)).ToList();
+            var loaded = processes.SelectMany(p => p.Modules).Where(m => OriginNames.Same(OriginPaths.NameOf(m.Path), name)).ToList();
             if (loaded.Count == 0 || loaded.Any(m => m.Hash == null)) return null;
-            var owners = byName[name].Where(a => loaded.Any(m => a.Hashes.Contains(m.Hash!, StringComparer.OrdinalIgnoreCase))).ToList();
-            return owners.Count == 1 && Evidence(owners[0]) && loaded.All(m => owners[0].Hashes.Contains(m.Hash!, StringComparer.OrdinalIgnoreCase)) ? owners[0] : null;
+            return Sole(name, loaded[0].Hash) is { } owner && Evidence(owner) && loaded.All(m => ReferenceEquals(Sole(name, m.Hash), owner)) ? owner : null;
         }
         // The projects that are the tests' own and no application's, each on what identifies that very project: its
         // file declares a test project, or the runner tested its output. Only these are ever passed over as owners
@@ -1812,11 +1895,10 @@ internal static partial class DotNetOrigin
         // A test process is one that loaded a test project's own build: a module whose contents are the build of
         // projects that are all the tests' own (above). A name that suggests tests shows nothing: a project that
         // only mentions tests, or one of a name the runner tested, is loaded by a build tool as readily.
-        bool TestBuild(LoadedModule m) => m.Hash != null
-            && byName[OriginPaths.NameOf(m.Path)].Where(a => a.Hashes.Contains(m.Hash, StringComparer.OrdinalIgnoreCase)).ToList() is { Count: > 0 } builders && builders.All(a => TestsOwn(a) && Evidence(a));
+        bool TestBuild(LoadedModule m) => Sole(OriginPaths.NameOf(m.Path), m.Hash) is { } owner && TestsOwn(owner) && Evidence(owner);
 
         var tests = executed > 0 ? OriginFact.Shown($"{executed} test{(executed == 1 ? "" : "s")} ran.") : OriginFact.NotShown(executed == 0 ? "No test ran." : "Nothing says any test ran.");
-        var builtUnder = build.Assemblies.Where(a => under.Contains(a.Name) && a.Hashes.Count > 0 && Evidence(a)).ToList();
+        var builtUnder = build.Assemblies.Where(a => under.Contains(a.Name) && a.Hashes.Count > 0 && Evidence(a) && a.Hashes.Any(h => ReferenceEquals(Sole(a.Name, h), a))).ToList();
         var buildFact = builtUnder.Count > 0
             ? OriginFact.Shown($"{string.Join(", ", builtUnder.Select(a => $"{a.Name} ({Short(a.Hashes[0])}{(a.Hashes.Count > 1 ? $" and {a.Hashes.Count - 1} more" : "")})"))} {(builtUnder.Count == 1 ? "was" : "were")} built in the copy.")
             : OriginFact.NotShown(build.Assemblies.Count == 0 ? "No project was found in the copy." : $"No build of {string.Join(", ", under.Order(StringComparer.Ordinal))} that is known to be its project's own was found in the copy.");
@@ -1830,7 +1912,7 @@ internal static partial class DotNetOrigin
             foreach (var m in p.Modules)
             {
                 var name = OriginPaths.NameOf(m.Path);
-                var known = byName.Contains(name);
+                var known = exact.Contains(name);
                 if (!known && !testNames.Contains(name)) continue;
                 var one = new ModuleSeen(name, m.Path, m.Hash, OriginPaths.Inside(m.Path, build.Folder, windows), known && m.Hash != null && Built(name, m.Hash));
                 if (!seen.Contains(one)) seen.Add(one);
@@ -1886,22 +1968,23 @@ internal static partial class DotNetOrigin
         static string Project(BuiltAssembly a) => a.Folder is { Length: > 0 } at ? $"{at} ({a.Name})" : a.Name;
         // Loaded as its own build: a build that may as well be another project's of the same name (one folder for every project's output) shows neither.
         // A project whose builds are uncertain (something in the copy can put another file of its name where its build is expected) is never shown loaded.
-        var unloaded = changedHere.Where(a => !Evidence(a) || !counted.Any(m => how.Equals(m.Name, a.Name) && m.Hash != null && a.Hashes.Contains(m.Hash, StringComparer.OrdinalIgnoreCase)
-            && !build.Assemblies.Any(b => !ReferenceEquals(b, a) && b.Name.Equals(a.Name, StringComparison.OrdinalIgnoreCase) && b.Hashes.Contains(m.Hash, StringComparer.OrdinalIgnoreCase)))).ToList();
-        // What a test process loaded under the name of a project whose builds are uncertain, whatever the work changed:
-        // the code the tests ran on is then not known to be the copy's. By name, and without regard to case.
-        var doubtful = counted.Select(m => (Module: m, Of: build.Assemblies.FirstOrDefault(a => !Evidence(a) && a.Name.Equals(m.Name, StringComparison.OrdinalIgnoreCase)))).FirstOrDefault(x => x.Of != null);
+        var unloaded = changedHere.Where(a => !Evidence(a) || !counted.Any(m => ReferenceEquals(Sole(m.Name, m.Hash), a))).ToList();
+        // What a test process loaded, or the runner named, under the name of a project whose builds are uncertain,
+        // whatever the work changed: the code the tests ran on is then not known to be the copy's. Asked of every
+        // module of the process and every file named, as they came, before anything is left out for what it is called.
+        var doubtful = processes.Where(p => p.Modules.Any(TestBuild)).SelectMany(p => p.Modules.Select(m => m.Path)).Concat(tested)
+            .Select(path => (Path: path, Of: build.Assemblies.FirstOrDefault(a => !Evidence(a) && OriginNames.Same(a.Name, OriginPaths.NameOf(path))))).FirstOrDefault(x => x.Of != null);
 
         OriginFact loaded;
         // Other contents than the build: stale inside the copy, another checkout outside it. A file the runner named
         // that no project here builds is the candidate's only inside the copy.
-        var wrong = seen.Where(m => byName.Contains(m.Name) ? !m.Matches && m.Hash != null : !m.InCopy).ToList();
-        var unread = seen.Where(m => byName.Contains(m.Name) && m.Hash == null).ToList();
+        var wrong = seen.Where(m => exact.Contains(m.Name) ? !m.Matches && m.Hash != null : !m.InCopy).ToList();
+        var unread = seen.Where(m => exact.Contains(m.Name) && m.Hash == null).ToList();
         var good = counted.Where(m => m.Matches && under.Contains(m.Name) && Certain(m.Name, m.Hash!)).ToList();
         if (wrong.Count > 0)
         {
             var w = wrong.FirstOrDefault(m => under.Contains(m.Name)) ?? wrong[0];
-            var builtAs = byName[w.Name].FirstOrDefault(b => b.Hashes.Count > 0) is { } b ? $"the copy's build of it is {Short(b.Hashes[0])}" : "nothing in the copy built it";
+            var builtAs = Owners(w.Name).FirstOrDefault(b => b.Hashes.Count > 0) is { } b ? $"the copy's build of it is {Short(b.Hashes[0])}" : "nothing in the copy built it";
             loaded = OriginFact.Contradicted(w.InCopy
                 ? $"The test process loaded {w.Path} ({Short(w.Hash)}), which is inside the copy and isn't what was built there ({builtAs}): a build left over, or one brought in."
                 : $"The test process loaded {w.Path} ({Short(w.Hash)}), which is outside the copy LlamaTree gave it and isn't what was built there ({builtAs}).");
@@ -1923,7 +2006,7 @@ internal static partial class DotNetOrigin
             loaded = OriginFact.NotShown($"The work changed {Project(doubted)}, and {doubted.Uncertain}: a build may put that file where the project's own build is expected, "
                 + "so nothing loaded under that name is known to be what the project compiles to. Give that file or the assembly another name and the build can be told apart.");
         else if (doubtful.Of is { } unsure)
-            loaded = OriginFact.NotShown($"The test process loaded {doubtful.Module.Path}, and {unsure.Uncertain}: a build may put that file where the project's own build is expected, "
+            loaded = OriginFact.NotShown($"The test process loaded {doubtful.Path}, and {unsure.Uncertain}: a build may put that file where the project's own build is expected, "
                 + $"so what the tests ran on under the name {unsure.Name} isn't known to be what the copy's project compiles to. Give that file or the assembly another name and the build can be told apart.");
         else if (good.Count == 0)
             loaded = OriginFact.NotShown($"The test process loaded none of {string.Join(", ", under.Order(StringComparer.Ordinal))}: its tests ran without the code they are there to test.");
@@ -2388,4 +2471,33 @@ internal static class KeptProcess
             return new ProcessRan(-1, output.ToString(), TimedOut: true, Truncated: output.Dropped || output.Clipped, DurationMs: Took());
         }
     }
+}
+
+/// <summary>
+/// How a text that may name a file is read wherever a name is looked for (a build file's text, an argument of a
+/// command line, a name the commit holds, a module a process loaded, a file the runner named): as written, and as
+/// MSBuild reads its own escaping ("%2E" is "."), taken off again while it changes anything, each a spelling; and
+/// without regard to case. No place looks at one spelling only.
+/// </summary>
+internal static class OriginNames
+{
+    /// <summary>The text as written, and each further reading of "%XX" in it (four at most).</summary>
+    public static IReadOnlyList<string> Spellings(string text)
+    {
+        var all = new List<string> { text };
+        for (var round = 0; round < 4 && all[^1].Contains('%'); round++)
+        {
+            var meant = Regex.Replace(all[^1], "%([0-9A-Fa-f]{2})", m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString(), RegexOptions.CultureInvariant);
+            if (meant == all[^1]) break;
+            all.Add(meant);
+        }
+        return all;
+    }
+
+    /// <summary>Whether <paramref name="name"/> is written anywhere in <paramref name="text"/>, in any spelling of the text.</summary>
+    public static bool Holds(string text, string name) => (text.Contains('%') ? Spellings(text) : [text]).Any(s => s.Contains(name, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Whether two names may be taken for one another: some spelling of one is some spelling of the other, but for case.</summary>
+    public static bool Same(string one, string other) => !one.Contains('%') && !other.Contains('%') ? one.Equals(other, StringComparison.OrdinalIgnoreCase)
+        : Spellings(one).Any(a => Spellings(other).Any(b => a.Equals(b, StringComparison.OrdinalIgnoreCase)));
 }

@@ -87,7 +87,13 @@ internal static class CheckPolicy
     /// output, the commit's files are asked by name from Git's whole list, and the name written anywhere in a build
     /// file or on a command line of the check leaves the project uncertain, without regard to case (a strict grade
     /// given under 15 could rest on a file copied over the application's build and then referred to, on one written
-    /// inside an expression, or on an uncertain build loaded where the work changed only tests). It goes
+    /// inside an expression, or on an uncertain build loaded where the work changed only tests), 17: every text that
+    /// may name a file is read in every spelling, a build file the commit holds or a command line names is read
+    /// wherever it lies, a name is asked of every project that may have it before any is credited, and what the
+    /// environment gives holds for every build of the check (a strict grade given under 16 could rest on a name
+    /// written with "%2E" on a command line, on a project in a folder that isn't gone into, on a file loaded under
+    /// another spelling of an uncertain name, on a twin by case off Windows, or on AssemblyName in the environment
+    /// of tests run with "--no-build"). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.
