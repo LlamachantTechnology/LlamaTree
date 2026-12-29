@@ -71,7 +71,11 @@ internal static class CheckPolicy
     /// project's own obj). 11: the project's own folder by its property ("$(ProjectDir)") follows the rules of every
     /// property the project's file gives, and an assembly's name or a file given as a property on the command line
     /// counts (a strict grade given under 10 could rest on the project's folder though an earlier build was given
-    /// another, or on the given folder alone). It goes
+    /// another, or on the given folder alone). 12: whitespace in a build file or a given value is what MSBuild makes
+    /// of it or a doubt, never trimmed away, and a command line of this step or an earlier one that moves, or may
+    /// move, what the compiler writes counts as a build file doing so (a strict grade given under 11 could rest on a
+    /// reference written with spaces read as if it had none, or on another project's build sent into the
+    /// application's obj). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.

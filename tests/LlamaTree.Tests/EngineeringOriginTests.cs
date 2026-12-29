@@ -1129,7 +1129,9 @@ public class EngineeringOriginTests
     [InlineData("<ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"17.14.1\" /></ItemGroup>", true, false)]
     [InlineData("<ItemGroup>\n  <PackageReference Version='2.9.3'\n     Include='xunit' />\n</ItemGroup>", false, true)]
     [InlineData("<ItemGroup><PackageReference Include=\"NUnit\" /><PackageReference Include=\"NUnit3TestAdapter\" /></ItemGroup>", false, true)]
-    [InlineData("<PropertyGroup><IsTestProject> true </IsTestProject></PropertyGroup>", true, false)]
+    // With spaces around it the value is no 'true' to a condition that asks (tried with MSBuild): no declaration, and the word alone.
+    [InlineData("<PropertyGroup><IsTestProject> true </IsTestProject></PropertyGroup>", false, true)]
+    [InlineData("<PropertyGroup><IsTestProject>True</IsTestProject></PropertyGroup>", true, false)]
     [InlineData("<ItemGroup><InternalsVisibleTo Include=\"App.XunitTests\" /></ItemGroup>", false, true)]
     [InlineData("<ItemGroup><InternalsVisibleTo Include=\"App.Tests\" /></ItemGroup>", false, false)]
     [InlineData("<!-- <ItemGroup><PackageReference Include=\"xunit\" /></ItemGroup> -->", false, true)]
@@ -1572,7 +1574,10 @@ public class EngineeringOriginTests
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><UsingTask TaskName=\"Copy\" AssemblyFile=\"tools/Tasks.dll\" /><Target Name=\"G\"><Copy SourceFiles=\"a.txt\" DestinationFolder=\"b\" /></Target></Project>", true)]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><UsingTask TaskName=\"Contoso.Build.Stamp\" AssemblyFile=\"tools/Tasks.dll\" /><Target Name=\"G\"><Copy SourceFiles=\"a.txt\" DestinationFolder=\"b\" /></Target></Project>", false)]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>$(MSBuildProjectName)</AssemblyName></PropertyGroup></Project>", false)]
-    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName Condition=\"1 == 1\"> $(msbuildprojectname) </AssemblyName></PropertyGroup></Project>", false)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName Condition=\"1 == 1\">$(msbuildprojectname)</AssemblyName></PropertyGroup></Project>", false)]
+    // The spaces around a value are part of it: the assembly isn't called by the project's name alone.
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName Condition=\"1 == 1\"> $(msbuildprojectname) </AssemblyName></PropertyGroup></Project>", true)]
+    [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName> App </AssemblyName></PropertyGroup></Project>", true)]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>$(MSBuildProjectName)</AssemblyName><AssemblyName>Support</AssemblyName></PropertyGroup></Project>", true)]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>$(MSBuildProjectName).Core</AssemblyName></PropertyGroup></Project>", true)]
     [InlineData("<Project Sdk=\"Microsoft.NET.Sdk\"><Target Name=\"G\"><Message Text=\"building\" Importance=\"high\" /><Error Condition=\"'$(A)' == ''\" Text=\"no\" /></Target></Project>", false)]
@@ -1675,6 +1680,55 @@ public class EngineeringOriginTests
         // A project's ".user" file is read by that project unasked: its items are read as any shared build file's are.
         Write("src/Suite/Suite.csproj.user", "<Project><ItemGroup><Compile Include=\"$(MSBuildThisFileDirectory)../../shared/Rates.cs\" /></ItemGroup></Project>");
         Assert.Equal([("Compile", "shared/Rates.cs")], DotNetOrigin.Manifest(copy.Path).Loose!.Select(i => (i.Item, i.Pattern)));
+        File.Delete(Path.Combine(copy.Path, "src/Suite/Suite.csproj.user"));
+
+        // Another library of the same name, built by an earlier step of the check with what its compiler writes sent into
+        // the application's folder: "dotnet build compat/Suite -p:IntermediateOutputPath=../../src/Suite/obj/compat/". The
+        // list beside the build is its own and names it, and is called by the project file's name, which both have. The
+        // tests load that library; the application was never built by them.
+        Write("compat/Suite/Suite.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        Write("src/Suite/obj/compat/Suite.dll", "the compatibility library's");
+        KeepList(copy.Path, "src/Suite/obj/compat/Suite.dll", "Suite.csproj");
+        var compat = OriginPaths.HashOf(Path.Combine(copy.Path, "src/Suite/obj/compat/Suite.dll"))!;
+        static CheckStep Step(params string[] arguments) => new() { Executable = "dotnet", Arguments = [.. arguments] };
+        var test = Step("test", "tests/Other.Tests");
+        StepOrigin With(BuildManifest build) => DotNetOrigin.Decide(0, build, [Host((ran, compat), (other, OriginPaths.HashOf(other)), (support, OriginPaths.HashOf(support)))], [], 3, null, new WorkChanged([new ChangedPath("src/Suite/Engine.cs", "M")]));
+        // The control: nothing moved, and a build in the application's own folder that its own list names is the application's.
+        foreach (var given in new[] { DotNetOrigin.Given(test), DotNetOrigin.Given(test, [Step("build", "compat/Suite")]), DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-c", "Release", "-o", "out")]) })
+        {
+            var unmoved = DotNetOrigin.Manifest(copy.Path, given: given);
+            Assert.Contains(compat, unmoved.Assemblies.Single(a => a.Folder == "src/Suite").Hashes);
+            Assert.Empty(unmoved.Assemblies.Single(a => a.Folder == "compat/Suite").Hashes);
+            Assert.Equal(OriginGrade.Strict, Grade(With(unmoved)));
+        }
+        // Moved, or possibly moved, by this command or an earlier one: a build of that name may be any project's of the name.
+        foreach (var given in new[]
+        {
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-p:IntermediateOutputPath=../../src/Suite/obj/compat/")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "/p:BaseIntermediateOutputPath=../../src/Suite/obj/")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "--artifacts-path", "../../src/Suite/obj")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "--artifacts-path=../../src/Suite/obj")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "--property:UseArtifactsOutput=true")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite", "-p:MSBuildProjectExtensionsPath=../../src/Suite/obj/")]),
+            DotNetOrigin.Given(test, [Step("msbuild", "compat/Suite", "-p:Configuration=Release;IntermediateOutputPath=x,y")]),
+            DotNetOrigin.Given(test, [Step("build", "compat/Suite"), Step("build", "@moved.rsp")]),
+            DotNetOrigin.Given(Step("test", "tests/Other.Tests", "--artifacts-path", "artifacts")),
+            DotNetOrigin.Given(Step("test", "tests/Other.Tests", "-p:IntermediateOutputPath=obj/x/")),
+            DotNetOrigin.Given(Step("test", "tests/Other.Tests", "--no-build"), [Step("build", "compat/Suite", "-p:IntermediateOutputPath=../../src/Suite/obj/compat/")]),
+        })
+        {
+            var build = DotNetOrigin.Manifest(copy.Path, given: given);
+            var graded = With(build);
+            Assert.True(Grade(graded) != OriginGrade.Strict, "strict: " + graded.Loaded.Why);
+            if (!build.Loose!.Any(i => i.Pattern == DotNetOrigin.Unread)) Assert.All(build.Assemblies.Where(a => a.Name == "Suite.dll"), a => Assert.Contains(compat, a.Hashes));
+        }
+        // A list is the build's own writing to the letter: a line with a space after the path, or a path written another way, names no file.
+        KeepList(copy.Path, "src/Support/obj/Support.dll", "Support.csproj", text => text.Replace("Support.dll\r\n", "Support.dll \r\n"));
+        Assert.Empty(DotNetOrigin.Manifest(copy.Path).Assemblies.Single(a => a.Name == "Support.dll").Hashes);
+        KeepList(copy.Path, "src/Support/obj/Support.dll", "Support.csproj", text => text.Replace(Path.DirectorySeparatorChar + "Support.dll\r\n", Path.DirectorySeparatorChar + "." + Path.DirectorySeparatorChar + "Support.dll\r\n"));
+        Assert.Empty(DotNetOrigin.Manifest(copy.Path).Assemblies.Single(a => a.Name == "Support.dll").Hashes);
+        KeepList(copy.Path, "src/Support/obj/Support.dll", "Support.csproj");
+        Assert.Single(DotNetOrigin.Manifest(copy.Path).Assemblies.Single(a => a.Name == "Support.dll").Hashes);
     }
 
     /// <summary>
@@ -2601,6 +2655,97 @@ public class EngineeringOriginTests
         Assert.Empty(Siblings(Command(), App("Rates.cs"), Tests("", Through)).Build.Loose!);
         Assert.Contains(Siblings(Command("-p:ProjectDir=Elsewhere"), App("Rates.cs"), Tests("", Through)).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);   // the given one leads to no project that was read
         Assert.Contains(Siblings(DotNetOrigin.Given(Step("test", "tests/App.Tests"), earlier), App("Rates.cs"), Tests("<PropertyGroup><VSTestNoBuild>true</VSTestNoBuild></PropertyGroup>", Through)).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+    }
+
+    /// <summary>
+    /// Whitespace in a build file is what MSBuild makes of it or a doubt, never trimmed away: "$( Shared )" is no
+    /// reference to Shared (MSBuild makes nothing of it), a property's value keeps the spaces around it, and only the
+    /// entries of an item's list lose theirs. Each row was tried with the installed MSBuild.
+    /// </summary>
+    [Theory]
+    // "$( Shared )" and "$(Shared )" come to nothing: the file is ../Support/Rates.cs, not the one under sub.
+    [InlineData("<Shared>sub/</Shared>", "$( Shared )../Support/Rates.cs", null)]
+    [InlineData("<Shared>sub/</Shared>", "$(Shared )../Support/Rates.cs", null)]
+    // The value ends with a space: the file is "../Support/ Rates.cs".
+    [InlineData("<Shared>../Support/ </Shared>", "$(Shared)Rates.cs", null)]
+    [InlineData("<Shared> ../Support/</Shared>", "$(Shared)Rates.cs", null)]
+    [InlineData("<Shared>\n  ../Support/\n</Shared>", "$(Shared)Rates.cs", null)]
+    // The same through another property.
+    [InlineData("<Shared>sub/</Shared><Alias>$( Shared )../Support/</Alias>", "$(Alias)Rates.cs", null)]
+    [InlineData("<Shared>../Support/ </Shared><Alias>$(Shared)</Alias>", "$(Alias)/Rates.cs", null)]
+    [InlineData("<Shared>../Support/</Shared><Alias> $(Shared)</Alias>", "$(Alias)Rates.cs", null)]
+    // A condition that compares the value with spaces around it never holds: the property isn't given at all.
+    [InlineData("<Shared Condition=\"' $(Shared) ' == ''\">../Support/</Shared>", "$(Shared)Rates.cs", null)]
+    // The controls: with a separator at the end of the value or after the reference, through another property, under
+    // "if it is empty" written with spaces between its parts, and an item's list with spaces around its entries.
+    [InlineData("<Shared>../Support/</Shared>", "$(Shared)Rates.cs", "src/Support/Rates.cs")]
+    [InlineData("<Shared>../Support</Shared>", "$(Shared)/Rates.cs", "src/Support/Rates.cs")]
+    [InlineData("<Shared>../Support</Shared><Alias>$(Shared)/</Alias>", "$(Alias)Rates.cs", "src/Support/Rates.cs")]
+    [InlineData("<Shared Condition=\" '$(Shared)' == '' \">../Support/</Shared>", "$(Shared)Rates.cs", "src/Support/Rates.cs")]
+    [InlineData("", "  ../Support/Rates.cs ;\n   ../Support/More.cs  ;", "src/Support/More.cs;src/Support/Rates.cs")]
+    public void Whitespace_in_a_build_file_is_what_MSBuild_makes_of_it_or_a_doubt(string properties, string include, string? files)
+    {
+        var (build, decide, app) = Siblings(Command(), $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>{properties}</PropertyGroup><ItemGroup><Compile Include=\"{include}\" /></ItemGroup></Project>");
+        var o = decide("src/Support/Rates.cs", []);
+        Assert.True(Grade(o) != OriginGrade.Strict, "strict: " + o.Loaded.Why);
+        if (files == null) Assert.Contains(new Included("Compile", DotNetOrigin.Unread), build.Loose!);
+        else
+        {
+            Assert.Empty(build.Loose!);
+            Assert.Equal(files.Split(';'), build.Assemblies.Single(a => a.Name == "App.dll").Includes!.Select(i => i.Pattern).Order());
+            Assert.Equal(OriginGrade.Strict, Grade(decide("src/Support/Rates.cs", [app])));
+        }
+    }
+
+    /// <summary>The same where a value isn't a folder: a declaration, a name, a file said to be depended upon, a file brought in, a value the command line gives, a line of a build's list.</summary>
+    [Fact]
+    public void Whitespace_around_a_declaration_a_dependency_an_import_or_a_given_value_is_not_trimmed_away()
+    {
+        const string Plain = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+        const string Staged = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"$(Stage)/Rates.cs\" /></ItemGroup></Project>";
+        // "<IsTestProject> true </IsTestProject>" isn't 'true' to any condition that asks.
+        static string Declared(string value) => $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><IsTestProject>{value}</IsTestProject></PropertyGroup><ItemGroup><ProjectReference Include=\"../../src/App/App.csproj\" /></ItemGroup></Project>";
+        Assert.True(Siblings(Command(), Plain, Declared("true")).Build.Assemblies.Single(a => a.Name == "App.Tests.dll").Test);
+        Assert.False(Siblings(Command(), Plain, Declared(" true ")).Build.Assemblies.Single(a => a.Name == "App.Tests.dll").Test);
+        // A file an item is said to depend on, written with spaces around it, is kept with them.
+        static string Upon(string value) => $"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><EmbeddedResource Include=\"../Support/Rates.resx\"><DependentUpon>{value}</DependentUpon></EmbeddedResource></ItemGroup></Project>";
+        Assert.Empty(Siblings(Command(), Upon("Rates.cs")).Build.Loose!);
+        Assert.Empty(Siblings(Command(), Upon("%( Filename ).cs")).Build.Loose!);   // MSBuild reads what is said of an item with spaces inside the brackets
+        Assert.Contains(Siblings(Command(), Upon(" Rates.cs ")).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        // What is said of an item is one value and no list: where a reference's file is, or a file a property names, with spaces around it or ";" in it, is kept so.
+        static string Hint(string value) => $"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Reference Include=\"Lib\"><HintPath>{value}</HintPath></Reference></ItemGroup></Project>";
+        Assert.Empty(Siblings(Command(), Hint("../Support/lib/Lib.dll")).Build.Loose!);
+        foreach (var value in new[] { " ../Support/lib/Lib.dll ", "../Support/lib/Lib.dll;../Support/lib/Other.dll" })
+            Assert.Contains(Siblings(Command(), Hint(value)).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        static string Icon(string value) => $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><ApplicationIcon>{value}</ApplicationIcon></PropertyGroup></Project>";
+        Assert.Empty(Siblings(Command(), Icon("../Support/app.ico")).Build.Loose!);
+        foreach (var value in new[] { " ../Support/app.ico", "../Support/app.ico;../Support/more.ico" })
+            Assert.Contains(Siblings(Command(), Icon(value)).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        Assert.Contains(Siblings(Command(), Upon("Rates.cs;More.cs")).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        // A folder given from the root of a disk with a space after it.
+        Assert.Contains(Siblings(Command("-p:Stage=" + Path.GetTempPath() + " "), Staged).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        // A file brought in.
+        static string Brings(string project) => $"<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"{project}\" /></Project>";
+        (string, string) shared = ("src/Support/Shared.props", "<Project />");
+        Assert.Empty(Siblings(Command(), Brings("../Support/Shared.props"), null, shared).Build.Loose!);
+        Assert.Contains(Siblings(Command(), Brings(" ../Support/Shared.props "), null, shared).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        // A value the command line gives keeps its spaces; a name with one before it is refused by MSBuild (MSB4177), and is nothing given for certain here.
+        Assert.Empty(Siblings(Command("-p:Stage=../Support"), Staged).Build.Loose!);
+        Assert.Contains(Siblings(Command("-p:Stage= ../Support"), Staged).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        Assert.Contains(Siblings(Command("-p:Stage=../Support "), Staged).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        Assert.Null(Command("-p: Stage=../Support").Value("Stage"));
+        Assert.True(Command("-p: Stage=../Support").Possibly("Stage"));
+        // An option of dotnet that gives a property gives it as "-p:" would: what the project's file says of it is no longer certain.
+        const string Flavoured = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Configuration>Debug</Configuration></PropertyGroup><ItemGroup><Compile Include=\"$(Configuration)/../../Support/Rates.cs\" /></ItemGroup></Project>";
+        Assert.Equal(["src/Support/Rates.cs"], Siblings(Command(), Flavoured).Build.Assemblies.Single(a => a.Name == "App.dll").Includes!.Select(i => i.Pattern));
+        foreach (var option in new[] { new[] { "-c", "Release" }, ["--configuration=Release"], ["--configuration:Release"], ["-cRelease"] })
+            Assert.Contains(new Included("Compile", DotNetOrigin.Unread), Siblings(Command(option), Flavoured).Build.Loose!);
+        Assert.Empty(Siblings(Command("--collect", "Code Coverage", "--filter", "Category=Fast", "-v", "q", "--no-restore", "--logger", "trx"), Flavoured).Build.Loose!);
+        // One that keeps the projects referred to from being built, by dotnet's name for it or MSBuild's: the build loaded may be one made before.
+        static CheckStep Step(params string[] arguments) => new() { Executable = "dotnet", Arguments = [.. arguments] };
+        Assert.False(DotNetOrigin.Given(Step("test", "tests/App.Tests", "-c", "Release")).Unknown);
+        foreach (var option in new[] { "--no-dependencies", "-isolate", "-isolate:true", "/irc:cache.bin", "-inputResultsCaches:cache.bin", "-p:BuildProjectReferences=false" })
+            Assert.True(DotNetOrigin.Given(Step("test", "tests/App.Tests", option)).Unknown, option);
     }
 
     /// <summary>
