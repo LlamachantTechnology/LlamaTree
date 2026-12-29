@@ -674,9 +674,10 @@ internal sealed partial class AppHost
             var conv = (running && pids != null ? agent.ReadConversation(s, pids) : null) ?? agent.ReadSavedConversation(s);
             if (conv?.Turns.LastOrDefault() is not { } turn) return null;
             var said = turn.Items.Where(i => i.Kind == "text").Select(i => i.Text).ToList();
-            var last = turn.Items.LastOrDefault();
+            var last = turn.Items.LastOrDefault() is { Kind: "tool" } tool ? tool : null;
             return new SessionReport(turn.Prompt, said.Count > 0 ? string.Join("\n\n", said) : null,
-                last?.Kind == "tool" ? $"{last.Tool}: {last.Text}" : null);
+                last != null ? $"{last.Tool}: {last.Text}" : null, last?.Full,
+                last != null ? SessionControl.PromptId(turn.Index, turn.Items.Count - 1, last.Tool, last.Full ?? last.Text) : null);
         }
     }
 
@@ -1440,7 +1441,7 @@ internal sealed partial class AppHost
                         ResumePrompt: OptStr(item, "resumePrompt")?.Trim() is { Length: > 0 and <= PanelSpec.MaxPrompt } rp ? rp : null,
                         Within: OptStr(item, "within"), StartWithApp: SessionInfo.StartWithAppValue(OptStr(item, "startWithApp")),
                         // A workflow picked in New Session: looked up here, before anything is added.
-                        Workflow: OptStr(item, "workflow") is { Length: > 0 } wf ? WorkflowNamed(wf) : null))
+                        Workflow: OptStr(item, "workflow") is { Length: > 0 } wf ? WorkflowNamed(wf) : null, OwnChanges: Bool(item, "ownChanges")))
                     .ToList();
                 IReadOnlyCollection<string> installed = [];
                 if (items.Any(i => i.Workflow != null))
@@ -1496,7 +1497,7 @@ internal sealed partial class AppHost
                     if (AgentName(added) is { } name) info.NoteAgentName(name);
                     added.FirstPromptOnce = item.Prompt;   // from a panel's button: its first start is a new conversation with this prompt
                     if (resumes) added.ResumePrompt = item.ResumePrompt;   // typed once the conversation has reopened
-                    if (item.Workflow != null) AddTeam(added, item.Workflow, installed, resumes: item.Conversation != null && info.Conversation == item.Conversation);
+                    if (item.Workflow != null) AddTeam(added, item.Workflow, installed, resumes: item.Conversation != null && info.Conversation == item.Conversation, item.OwnChanges);
                     made.Add(info.Id);
                 }
                 SaveSessions();
@@ -1696,7 +1697,7 @@ internal sealed partial class AppHost
             case "control.state":
                 return ControlState();
             case "control.status":
-                Driving.SetStatus(Str(msg, "id"), Str(msg, "status"));
+                Driving.SetStatus(Str(msg, "id"), Str(msg, "status"), OptStr(msg, "screen"));
                 return null;
             case "git.foreground":
             {
@@ -1909,7 +1910,7 @@ internal sealed partial class AppHost
             case "workflows.delete":
                 return workflows.Delete(Str(msg, "id"));
             case "team.start":
-                await StartWorkflowAsync(Str(msg, "id"), Str(msg, "workflow"), OptStr(msg, "task"));
+                await StartWorkflowAsync(Str(msg, "id"), Str(msg, "workflow"), OptStr(msg, "task"), Bool(msg, "ownChanges"));
                 return null;
             case "team.stop":
                 StopWorkflow(Str(msg, "id"));

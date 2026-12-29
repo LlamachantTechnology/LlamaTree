@@ -81,9 +81,11 @@ internal sealed partial class AppHost
     /// Makes the team that runs <paramref name="workflow"/> for a session just added, and what its lead is told first:
     /// the briefing, and the task too when the session came with a first prompt.
     /// </summary>
-    private void AddTeam(TerminalSession lead, Workflow workflow, IReadOnlyCollection<string> installed, bool resumes)
+    /// <param name="own">Its reviewers are given only the team's own changes, not everything changed in the folder.</param>
+    private void AddTeam(TerminalSession lead, Workflow workflow, IReadOnlyCollection<string> installed, bool resumes, bool own)
     {
         var team = Team.Build(workflow, lead.Id, lead.Info.Command, installed);
+        team.OwnChanges = own;
         var briefing = TeamPrompts.Briefing(team, lead.FirstPromptOnce);
         // A new conversation starts with it; a conversation picked to carry on gets it typed once its agent is up.
         if (resumes) lead.ResumePrompt = briefing;
@@ -98,7 +100,7 @@ internal sealed partial class AppHost
     /// and the changes are measured from the last commit, so what the session has done and not committed counts.
     /// Throws <see cref="ArgumentException"/> in words for the person.
     /// </summary>
-    private async Task StartWorkflowAsync(string id, string workflowId, string? task)
+    private async Task StartWorkflowAsync(string id, string workflowId, string? task, bool own)
     {
         if (teams == null) throw new ArgumentException("Workflows need LlamaTree's panels, which couldn't start.");
         if (serverSessions.ContainsKey(id)) throw new ArgumentException("Workflows aren't available yet for a session on a server: they need a lead on this computer.");
@@ -110,6 +112,7 @@ internal sealed partial class AppHost
         if (task?.Length > PanelSpec.MaxPrompt) throw new ArgumentException($"The task can be up to {PanelSpec.MaxPrompt} characters here: give the rest in the session once the workflow has started.");
         var team = Team.Build(WorkflowNamed(workflowId), id, s.Info.Command, await InstalledAgentsAsync());
         if (!sessions.ContainsKey(id)) throw new ArgumentException("That session isn't here any more.");
+        team.OwnChanges = own;
         await teams.CreateAsync(team, s.Info.Directory, fromLastCommit: true);
         var briefing = TeamPrompts.Briefing(team, task);
         if (!s.IsRunning)
@@ -198,7 +201,36 @@ internal sealed partial class AppHost
                 ["details"] = Clip(details, PanelSpec.MaxDetails),
             },
         };
-        if (t.Phase == Team.Paused) items[0]!["badges"] = new JsonArray(new JsonObject { ["text"] = "Your decision", ["tone"] = "warning" });
+        // Always said: everyone can be idle between two steps too, so their own states don't tell whether it's over.
+        var state = t.Phase switch
+        {
+            Team.Idle => ("Waiting for a task", "neutral"),
+            Team.Finished => ("Finished", "success"),
+            Team.Paused => ("Your decision", "warning"),
+            Team.Failed => ("Stopped", "danger"),
+            _ => ("Under way", "info"),
+        };
+        var badges = new JsonArray(new JsonObject { ["text"] = state.Item1, ["tone"] = state.Item2 });
+        // It was to close them, and couldn't: the note in the details says why.
+        if (t.Phase == Team.Finished && w.CloseWhenDone && t.Collaborators.Any(m => m.Session != null))
+            badges.Add(new JsonObject { ["text"] = "Sessions still open", ["tone"] = "warning" });
+        items[0]!["badges"] = badges;
+        if (t.OwnChanges)
+        {
+            static string Files(int n) => n == 1 ? "1 file" : $"{n} files";
+            static string List(string title, List<string> files) =>
+                files.Count == 0 ? "" : $"**{title}**\n\n" + string.Join('\n', files.Take(100).Select(f => $"- `{f}`")) + (files.Count > 100 ? $"\n- and {files.Count - 100} more" : "") + "\n\n";
+            var item = new JsonObject
+            {
+                ["key"] = "Reviews",
+                ["title"] = "Only this session's changes",
+                ["subtitle"] = t.Reviewed.Count + t.Others.Count + t.Missing.Count == 0 ? "The lead lists its files as it hands in work."
+                    : $"{Files(t.Reviewed.Count)} in the review" + (t.Others.Count > 0 ? $" · {Files(t.Others.Count)} changed too, and left out" : ""),
+            };
+            var lists = List("In the review", t.Reviewed) + List("Changed too, and left out", t.Others) + List("Listed by the team, but not changed (or ignored by Git)", t.Missing);
+            if (lists.Length > 0) item["details"] = Clip(lists + "To add a file or leave one out, tell the lead.", PanelSpec.MaxDetails);
+            items.Add(item);
+        }
         foreach (var m in t.Members)
         {
             var asked = question != null && question.Parts.Contains(m.Id) ? question : step;
@@ -209,6 +241,7 @@ internal sealed partial class AppHost
                 {
                     TeamMember.Working => ("Working", "info"),
                     TeamMember.Asking => ("Needs your answer", "warning"),
+                    TeamMember.Blocked => ("Has a question", "warning"),
                     TeamMember.Done => ("Done", "success"),
                     TeamMember.Failed => ("Failed", "danger"),
                     _ => (m.Session == null ? "Not started" : "Ready", "neutral"),
@@ -217,6 +250,7 @@ internal sealed partial class AppHost
                 : m.State switch
                 {
                     TeamMember.Failed => $"Unfinished: {m.Doing ?? "its step"}. {m.Error}",
+                    TeamMember.Blocked => $"{m.Doing}: it has a question for you, which its lead asks you in the lead's session.",
                     TeamMember.Asking => $"{m.Doing}: it's waiting for your answer in its own session (a permission prompt, or a question as it starts, such as trusting the folder).",
                     TeamMember.Ready when m.Doing == null || !mine => "Starts when its turn comes, in a session of its own.",
                     TeamMember.Ready => $"{m.Doing}: waiting its turn.",
@@ -241,7 +275,7 @@ internal sealed partial class AppHost
             items.Add(item);
         }
         var failed = t.Members.Count(m => m.State == TeamMember.Failed);
-        var busy = t.Members.Count(m => m.State is TeamMember.Working or TeamMember.Asking);
+        var busy = t.Members.Count(m => m.State is TeamMember.Working or TeamMember.Asking or TeamMember.Blocked);
         return new JsonObject
         {
             ["id"] = TeamPanelId,
@@ -249,7 +283,9 @@ internal sealed partial class AppHost
             ["subtitle"] = Clip($"{t.Members.Count} participants · {place}", 120),
             ["badge"] = failed > 0 ? new JsonObject { ["text"] = $"{failed} failed", ["tone"] = "danger" }
                 : t.Phase == Team.Paused ? new JsonObject { ["text"] = "Your decision", ["tone"] = "warning" }
-                : busy > 0 ? new JsonObject { ["text"] = $"{busy} working", ["tone"] = "info" } : null,
+                : busy > 0 ? new JsonObject { ["text"] = $"{busy} working", ["tone"] = "info" }
+                : t.Phase == Team.Finished ? new JsonObject { ["text"] = "Finished", ["tone"] = "success" }
+                : t.Phase is Team.Running or Team.LeadTurn ? new JsonObject { ["text"] = $"Step {Math.Min(t.At + 1, total)} of {total}", ["tone"] = "info" } : null,
             ["items"] = items,
         };
     }

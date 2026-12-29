@@ -339,7 +339,7 @@ const relay = { paused: false, rules: [], waiting: [], unread: {}, logVersion: 0
  * a session id, 'project:<id>' or '*', decision }), the requests to start a session waiting for your answer, and the
  * state of each session last told to the host.
  */
-const control = { rules: [], pending: [], logVersion: 0, asking: null, told: {} };
+const control = { rules: [], pending: [], logVersion: 0, asking: null, told: {}, screens: {} };
 
 /** The saved views; a single view kept before there could be several becomes the first. */
 function loadViews() {
@@ -5579,9 +5579,20 @@ function commandSuggestions(command, onPick = () => {}, remote = () => !!machine
 
 /** The teams changed (one was made, a collaborator started or answered, a step ended): the tiles' marks follow. */
 function onTeams(teams) {
+  const before = state.teams;
   state.teams = new Map(teams.map((t) => [t.lead, t]));
   for (const s of state.sessions) renderTileHeader(s);
+  // Only one seen under way: those that had finished when the app opened aren't news.
+  for (const t of teams) if (t.phase === 'done' && before.has(t.lead) && before.get(t.lead).phase !== 'done') workflowFinished(t);
   document.dispatchEvent(new CustomEvent('teams'));
+}
+
+/** A workflow has finished: said by the system's notification in another window (when those are on), or here unless its lead is in view. */
+function workflowFinished(team) {
+  const s = state.byId.get(team.lead);
+  if (!s) return;
+  if (windowActive) { if (!isOpen(s)) toast(`“${s.name}” finished its workflow “${team.workflow.name}”`); }
+  else if (askCues.notify) post({ type: 'window.notify', id: s.id, title: `${s.name}: workflow finished`, body: `All the steps of “${team.workflow.name}” are done.` });
 }
 
 /** The workflows changed (one was saved or deleted): open pickers follow. */
@@ -5613,16 +5624,28 @@ function teamPlace(team) {
   }
 }
 
-/** The tile's mark for a team: on the lead, the workflow and how many take part; on a collaborator, its role. */
+/** A lead's mark, by how its workflow stands: between two steps everyone can be idle, as when it's finished, so it says which. */
+function teamStand(team) {
+  switch (team.phase) {
+    case 'idle': return { text: `Team of ${team.members.length}` };
+    case 'done': return { text: 'Workflow finished', icon: 'check', tone: 'done' };
+    case 'pause': return { text: 'Your decision', tone: 'asking' };
+    case 'failed': return { text: 'Workflow stopped', tone: 'failed' };
+    default: return { text: `Step ${Math.min(team.at + 1, team.workflow.steps.length)} of ${team.workflow.steps.length}` };
+  }
+}
+
+/** The tile's mark for a team: on the lead, how its workflow stands; on a collaborator, its role. */
 function teamMark(s) {
   const t = teamOf(s);
   if (!t) return null;
   const others = t.team.members.filter((m) => !m.lead).map((m) => `${m.name} (${m.role})`).join(', ');
+  const stand = teamStand(t.team);
   return t.member.lead
     ? h('span', {
-      class: 'chip team-mark' + (t.team.phase === 'pause' ? ' asking' : ''),
+      class: 'chip team-mark' + (stand.tone ? ' ' + stand.tone : ''),
       title: `Runs the workflow “${t.team.workflow.name}”: ${teamPlace(t.team)}.\nCollaborators: ${others}.\nThe Team panel beside the terminal shows each one’s state and answer.`,
-    }, iconEl('agent'), `Team of ${t.team.members.length}`)
+    }, iconEl(stand.icon ?? 'agent'), stand.text)
     : h('span', { class: 'chip team-mark', title: `${t.member.name} is the ${t.member.role.toLowerCase()} in a team (workflow “${t.team.workflow.name}”). LlamaTree hands it its steps and takes its answers back to the lead.` }, t.member.role);
 }
 
@@ -5755,6 +5778,18 @@ function workflowPicker(leadCommand, blocked, { none = true, value = '' } = {}) 
   const select = h('select', {});
   const why = h('div', { class: 'help' });
   const view = h('div', { class: 'wf-preview' });
+  // What its reviewers are given: remembered, as someone with several sessions in one folder wants it every time.
+  const scope = h('select', {}, h('option', { value: '' }, 'Everything changed in the folder'), h('option', { value: 'own' }, 'Only this session’s changes'));
+  scope.value = store.get('workflowReviews', '') === 'own' ? 'own' : '';
+  const scopeNote = h('div', { class: 'help' });
+  const explain = () => {
+    scopeNote.textContent = scope.value === 'own'
+      ? 'For when other sessions are changing files in the same folder. This session’s AI says which files it changed; the Team panel lists them, and what was left out.'
+      : 'Reviewers see every change in the folder, including those other sessions make there.';
+  };
+  scope.addEventListener('change', explain);
+  explain();
+  const reviews = h('div', { class: 'wf-reviews' }, h('label', {}, 'What’s reviewed'), comboSelect(scope), scopeNote);
   const edit = h('button', { class: 'btn', type: 'button' }, 'Edit…');
   const tools = h('div', { class: 'inline wf-tools' }, edit);
   const current = () => state.workflows.find((w) => w.id === chosen) ?? null;
@@ -5775,6 +5810,7 @@ function workflowPicker(leadCommand, blocked, { none = true, value = '' } = {}) 
     const stop = blocked();
     const w = current();
     select.disabled = !!stop && !w;
+    reviews.hidden = !w || !!stop;
     why.classList.toggle('form-error', !!stop && !!w);
     edit.hidden = !w;
     edit.textContent = w?.builtIn ? 'Change a copy…' : 'Edit…';
@@ -5805,8 +5841,14 @@ function workflowPicker(leadCommand, blocked, { none = true, value = '' } = {}) 
   refresh();
 
   return {
-    el: h('div', { class: 'field wf-field' }, h('label', {}, 'Workflow'), h('div', { class: 'inline' }, comboSelect(select), tools), why, view),
+    el: h('div', { class: 'field wf-field' }, h('label', {}, 'Workflow'), h('div', { class: 'inline' }, comboSelect(select), tools), why, view, reviews),
     refresh,
+    /** Whether its reviewers are given only this session's own changes; remembered for the next one. */
+    ownChanges() {
+      if (!current()) return undefined;
+      store.set('workflowReviews', scope.value);
+      return scope.value === 'own' || undefined;
+    },
     /** The workflow's id to start with, or null for one AI. Throws, in words for the form, when it can't start as it is. */
     value() {
       const w = current();
@@ -5853,7 +5895,7 @@ function showStartWorkflowDialog(s) {
     error.hidden = true;
     try {
       const workflow = picker.value();
-      await request('team.start', { id: s.id, workflow, task: task.value.trim() || undefined });
+      await request('team.start', { id: s.id, workflow, task: task.value.trim() || undefined, ownChanges: picker.ownChanges() });
       closeModal();
       expand(s.id);
     } catch (e) { error.hidden = false; error.textContent = e.message; }
@@ -6256,7 +6298,7 @@ function showAddDialog(mode = 'new', from = null) {
     try { workflow = team.value() ?? undefined; } catch (e) { error.hidden = false; error.textContent = e.message; return; }
     const list = [{
       directory: d, name: name.value.trim(), command: cmd, prompt: firstPrompt ? firstPrompt.value.trim() : undefined,
-      conversation: mode === 'resume' ? picked?.sessionId : undefined, startWithApp, workflow,
+      conversation: mode === 'resume' ? picked?.sessionId : undefined, startWithApp, workflow, ownChanges: workflow && team.ownChanges(),
     }];
     if (mode === 'new' && !wtHost.hidden && wtHost.dataset.for === d) {   // only ticks made for this folder
       for (const cb of wtHost.querySelectorAll('input[type=checkbox]:checked')) {
@@ -13205,7 +13247,7 @@ function themeMenu(x, y) {
     { header: 'When a session needs your answer (and you’re elsewhere)' },
     { label: IS_MAC ? 'Flash the Dock icon' : 'Flash the taskbar icon', checked: askCues.flash, action: () => setAskCue('flash', !askCues.flash) },
     { label: 'Play a sound', checked: askCues.sound, action: () => setAskCue('sound', !askCues.sound) },
-    { label: 'Show a notification', checked: askCues.notify, action: () => setAskCue('notify', !askCues.notify) },
+    { label: 'Show a notification (and when a workflow finishes)', checked: askCues.notify, action: () => setAskCue('notify', !askCues.notify) },
     '-',
     ...navLayoutItems(),
     '-',
@@ -15057,9 +15099,24 @@ function setControlRule(ability, scope, decision) {
 /** Tells the host each session's state when it changes, for wait_for_session and the rest. */
 function syncControlStatus(s) {
   const st = statusClass(s);
-  if (control.told[s.id] === st) return;
+  // While it asks, what its screen shows goes too: the session that started it can then say what is asked, and answer
+  // for the person, without them opening this one. Sent again when the screen changes (a choice moved, another question).
+  const screen = st === 'asking' ? screenText(s) : '';
+  if (control.told[s.id] === st && (control.screens[s.id] ?? '') === screen) return;
   control.told[s.id] = st;
-  post({ type: 'control.status', id: s.id, status: st });
+  control.screens[s.id] = screen;
+  post({ type: 'control.status', id: s.id, status: st, ...(screen && { screen }) });
+}
+
+/** What a session's screen shows now, as plain text: the lines with something on them, at most the last 4,000 characters. */
+function screenText(s) {
+  const b = s.term?.buffer?.active;
+  if (!b) return '';
+  const lines = [];
+  for (let y = b.baseY; y < b.baseY + s.term.rows; y++) lines.push((b.getLine(y)?.translateToString(true) ?? '').replace(/\s+$/, ''));
+  while (lines.length && !lines[lines.length - 1]) lines.pop();
+  while (lines.length && !lines[0]) lines.shift();
+  return lines.join('\n').slice(-4000);
 }
 setInterval(() => { for (const s of state.sessions) syncControlStatus(s); }, 1000);
 

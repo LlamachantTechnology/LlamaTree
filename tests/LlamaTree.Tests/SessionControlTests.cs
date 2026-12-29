@@ -14,7 +14,7 @@ public class SessionControlTests
         public readonly List<(string Id, string Text)> Typed = [];
         public readonly List<(string Id, string Keys)> Keys = [];
         public readonly List<string> Stopped = [];
-        public string? Pending;
+        public string? Pending, PendingFull, PendingId;
 
         public IReadOnlyList<ControlSession> Sessions() => [.. List];
 
@@ -83,7 +83,7 @@ public class SessionControlTests
             if (lent.ContainsKey(id)) Exit(id);   // the others stay as the tests left them
         }
         public void Remove(string id) => List.RemoveAll(s => s.Id == id);
-        public SessionReport? Report(string id) => new("do it", "done it", Pending);
+        public SessionReport? Report(string id) => new("do it", "done it", Pending, PendingFull, PendingId);
     }
 
     private readonly FakeHost host = new();
@@ -294,6 +294,77 @@ public class SessionControlTests
         control.SetStatus(id, SessionControl.Asking);
         Assert.Throws<ControlException>(() => control.Answer("a", id, approve: true));
         Assert.Single(host.Keys);
+    }
+
+    [Fact]
+    public async Task An_answer_names_the_prompt_that_was_read_and_nothing_is_answered_when_the_session_is_at_another()
+    {
+        var id = await StartAllowed();
+        var start = new string('a', 300);   // two requests alike for longer than the 200 characters shown of one
+        var first = SessionControl.PromptId(0, 3, "exec", start + " --target one");
+        var second = SessionControl.PromptId(0, 3, "exec", start + " --target two");
+        Assert.NotEqual(first, second);
+        (host.Pending, host.PendingFull, host.PendingId) = ("exec: " + start[..200] + "…", start + " --target one", first);
+        control.SetStatus(id, SessionControl.Asking);
+
+        var shown = control.Describe("a", id);
+        Assert.Contains("--target one", shown);   // the request whole, not only its start
+        Assert.Contains(first, shown);
+
+        Assert.Contains("Say which prompt", Assert.Throws<ControlException>(() => control.Answer("a", id, approve: true)).Message);
+        (host.PendingFull, host.PendingId) = (start + " --target two", second);   // it has come to another prompt meanwhile
+        Assert.Contains("another prompt", Assert.Throws<ControlException>(() => control.Answer("a", id, approve: true, prompt: first)).Message);
+        Assert.Empty(host.Keys);   // nothing was pressed in its terminal
+
+        control.Answer("a", id, approve: false, prompt: second);
+        Assert.Equal((id, "\x1b"), host.Keys.Single());
+    }
+
+    [Fact]
+    public async Task A_question_asked_as_a_session_starts_is_shown_by_its_screen_and_answered_with_keys_for_that_screen()
+    {
+        var id = await StartAllowed();
+        // Enter here would be "No, exit": the keys are named, not taken to be "yes".
+        var trust = " Trust this folder?\n\n C:\\work\\api\n\n > No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel";
+        control.SetStatus(id, SessionControl.Asking, trust);   // no conversation yet: nothing is pending in it
+
+        var shown = control.Describe("a", id);
+        var screen = SessionControl.ScreenId(trust);
+        Assert.Contains("Yes, I trust this folder", shown);   // what is asked, with its choices
+        Assert.Contains(screen, shown);
+        Assert.Contains("The answer is the person's", shown);
+
+        Assert.Contains("give the keys", Assert.Throws<ControlException>(() => control.Answer("a", id, approve: true)).Message);
+        Assert.Contains("Say which screen", Assert.Throws<ControlException>(() => control.Answer("a", id, true, null, "down enter")).Message);
+        Assert.Contains("isn't a key", Assert.Throws<ControlException>(() => control.Answer("a", id, true, screen, "rm -rf")).Message);
+        control.SetStatus(id, SessionControl.Asking, trust.Replace("Trust this folder?", "Sign in?"));   // another question meanwhile
+        Assert.Contains("shows something else now", Assert.Throws<ControlException>(() => control.Answer("a", id, true, screen, "down enter")).Message);
+        Assert.Empty(host.Keys);   // nothing was pressed in its terminal
+
+        control.SetStatus(id, SessionControl.Asking, trust);
+        control.Answer("a", id, true, screen, "down enter");
+        Assert.Equal((id, "\x1b[B\r"), host.Keys.Single());
+
+        control.SetStatus(id, SessionControl.Working);   // what it showed is forgotten once it no longer asks
+        control.SetStatus(id, SessionControl.Asking);
+        Assert.Contains("isn't known here", Assert.Throws<ControlException>(() => control.Answer("a", id, true, screen, "enter")).Message);
+    }
+
+    [Fact]
+    public async Task A_permission_prompt_is_the_persons_to_decide_and_isnt_answered_with_keys()
+    {
+        var id = await StartAllowed();
+        var prompt = SessionControl.PromptId(0, 1, "exec", "git status");
+        (host.Pending, host.PendingFull, host.PendingId) = ("exec: git status", "git status", prompt);
+        control.SetStatus(id, SessionControl.Asking, " Allow git status?\n > Yes\n   No");
+
+        var shown = control.Describe("a", id);
+        Assert.Contains("The decision is the person's", shown);
+        Assert.Contains("git status", shown);
+        Assert.DoesNotContain("--- screen ---", shown);   // the request itself is known: that's what is shown
+
+        Assert.Contains("not with keys", Assert.Throws<ControlException>(() => control.Answer("a", id, true, prompt, "enter")).Message);
+        Assert.Empty(host.Keys);
     }
 
     [Fact]

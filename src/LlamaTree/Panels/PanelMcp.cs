@@ -216,8 +216,9 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             {
                 var approve = args.TryGetProperty("approve", out var a) && a.ValueKind is JsonValueKind.True or JsonValueKind.False
                     ? a.GetBoolean() : throw new Relay.ControlException("Say whether to approve (approve: true or false).");
-                c.Answer(session, Target(), approve);
-                return (approve ? "Approved" : "Declined") + ". Call wait_for_session to wait for it to carry on.";
+                var keys = Arg("keys");
+                c.Answer(session, Target(), approve, Arg("prompt"), keys);
+                return (keys != null ? "Pressed" : approve ? "Approved" : "Declined") + ". Call wait_for_session to wait for it to carry on.";
             }
             case "interrupt_session":
                 c.Interrupt(session, Target());
@@ -242,6 +243,10 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
     {
         var t = teams!;
         string? Arg(string name) => args.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        // Null when it isn't given: an empty list says there are none.
+        List<string>? Names(string name) => !args.TryGetProperty(name, out var v) ? null
+            : v.ValueKind == JsonValueKind.Array ? v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
+            : v.ValueKind == JsonValueKind.String ? [v.GetString()!] : null;
         bool Flag(string name, bool fallback) => args.TryGetProperty(name, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : fallback;
         switch (tool)
         {
@@ -254,7 +259,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                     assignments = list.EnumerateArray().Where(a => a.ValueKind == JsonValueKind.Object).Select(a => (
                         a.TryGetProperty("to", out var to) && to.ValueKind == JsonValueKind.String ? to.GetString()! : "",
                         a.TryGetProperty("work", out var work) && work.ValueKind == JsonValueKind.String ? work.GetString()! : "")).ToList();
-                return await t.RunAsync(session, Arg("task"), Arg("notes"), assignments, Arg("verdict"));
+                return await t.RunAsync(session, Arg("task"), Arg("notes"), assignments, Arg("verdict"), Names("files"), Names("leave_out"));
             }
             case "team_ask":
             {
@@ -262,7 +267,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                     ? who.ValueKind == JsonValueKind.Array ? who.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
                     : who.ValueKind == JsonValueKind.String ? [who.GetString()!] : []
                     : new List<string>();
-                return t.Ask(session, to, Arg("prompt"), Flag("include_changes", true));
+                return t.Ask(session, to, Arg("prompt"), Flag("include_changes", true), Names("files"));
             }
             case "team_wait":
             {
@@ -271,8 +276,12 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             }
             case "team_retry":
                 return t.Retry(session, Arg("member"));
+            case "team_read":
+                return t.Read(session, Arg("file"), args.TryGetProperty("from", out var start) && start.ValueKind == JsonValueKind.Number ? (int)Math.Clamp(start.GetDouble(), 0, int.MaxValue) : 0);
             case "team_answer":
-                return t.Answer(session, Arg("handoff"), Arg("answer"), Arg("verdict"));
+                return t.Answer(session, Arg("handoff"), Arg("answer"), Arg("verdict"), Arg("question"), Names("files"));
+            case "team_reply":
+                return t.Reply(session, Arg("member"), Arg("answer"));
             case "workflow_design":
             {
                 if (design == null) throw new Relay.ControlException("Workflows can't be designed here.");
@@ -570,7 +579,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
 
     /// <summary>
     /// A team's tools: the lead's (team_run and the rest, which say so when the session isn't running a workflow), a
-    /// collaborator's (team_answer), and workflow_design. Kept short: every agent session carries them.
+    /// collaborator's (team_answer), team_read for both, and workflow_design. Kept short: every agent session carries them.
     /// </summary>
     private const string TeamToolsJson = """
           {
@@ -587,6 +596,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
                 "task": { "type": "string", "description": "The person's task, in full, written to make sense on its own to an agent that hasn't seen this conversation. Give it when a task starts; leave it out to carry on with the same one." },
                 "notes": { "type": "string", "description": "What you hand in for your own part: what you changed, fixed or found, and what you disagree with and why; written for whoever acts next. At a pause: what the person decided." },
                 "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "Only when your part asks for a verdict: clean when nothing needs fixing." },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Only when the workflow reviews this session's changes alone (you're told so): every file you created, changed, renamed (both names) or deleted since you last handed in; [] if none. Not other sessions' files." },
+                "leave_out": { "type": "array", "items": { "type": "string" }, "description": "In such a workflow: files to take out of the review again, when the person asks for that or one was listed by mistake." },
                 "assignments": {
                   "type": "array",
                   "description": "A piece of its own for collaborators of the step to come, when the workflow has you split the work.",
@@ -620,7 +631,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
               "properties": {
                 "to": { "type": "array", "items": { "type": "string" }, "description": "Collaborators' names (team_status lists them), or [\"all\"]." },
                 "prompt": { "type": "string", "description": "What to do or answer, written to make sense on its own." },
-                "include_changes": { "type": "boolean", "default": true, "description": "Give them a snapshot of the current changes to read." }
+                "include_changes": { "type": "boolean", "default": true, "description": "Give them a snapshot of the current changes to read." },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "As in team_run: files of yours to add to the review." }
               },
               "required": ["to", "prompt"]
             }
@@ -636,6 +648,17 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             }
           },
           {
+            "name": "team_read",
+            "description": "For anyone in a LlamaTree team: reads in full what a team message cut short (the task, or something handed in). Without file, lists what there is.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "file": { "type": "string", "description": "Its name, as the message or the list gives it." },
+                "from": { "type": "number", "description": "The character to read on from, when an earlier call gave only part of it." }
+              }
+            }
+          },
+          {
             "name": "team_answer",
             "description": "Hands in your answer to a LlamaTree team hand-off (a prompt that starts [LlamaTree team hand-off <id>]): LlamaTree gives it to the team's lead. Call it once, when you've finished, as the last thing you do, with your reply in full.",
             "inputSchema": {
@@ -643,9 +666,23 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
               "properties": {
                 "handoff": { "type": "string", "description": "The hand-off's id, from its first line." },
                 "answer": { "type": "string", "description": "Your reply in full, as the hand-off asked for it, written to stand on its own." },
-                "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "Only when the hand-off asks for a verdict: clean when nothing needs fixing." }
+                "verdict": { "type": "string", "enum": ["clean", "findings"], "description": "Only when the hand-off asks for a verdict: clean when nothing needs fixing." },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Only when the hand-off asks for it: every file you created, changed, renamed (both names) or deleted; [] if none." },
+                "question": { "type": "string", "description": "In place of answer, when you can't finish without a decision that is the person's: what you need decided, and what you did meanwhile. Your part stays open and the answer comes back to you as a new hand-off." }
               },
-              "required": ["handoff", "answer"]
+              "required": ["handoff"]
+            }
+          },
+          {
+            "name": "team_reply",
+            "description": "For the lead of a LlamaTree workflow: gives a collaborator the person's answer to the question it handed in (team_wait and team_status show it). Ask the person first; don't answer for them. The collaborator then carries on with its part. Then call team_wait.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "member": { "type": "string", "description": "The collaborator whose question this answers; leave it out when only one has asked." },
+                "answer": { "type": "string", "description": "The person's answer, in their words." }
+              },
+              "required": ["answer"]
             }
           },
           {
@@ -769,12 +806,14 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
           },
           {
             "name": "answer_prompt",
-            "description": "Answers the permission prompt a session this session started is waiting on (get_session says what it's about): approve picks its first choice (yes, this once), decline presses Esc. Approve only what you'd do yourself; when unsure, leave it for the person and tell them. The person may not allow this session to answer.",
+            "description": "Answers the permission prompt a session this session started is waiting on (get_session says what it's about): approve picks its first choice (yes, this once), decline presses Esc. The decision is the person's: ask them first, here, unless they've told you which requests you may answer yourself. For a question that isn't a tool's permission prompt (one a session asks as it starts, such as trusting the folder, or one with choices), get_session shows its screen: ask the person, then give keys. The person may not allow this session to answer.",
             "inputSchema": {
               "type": "object",
               "properties": {
                 "session": { "type": "string", "description": "Its name or id." },
-                "approve": { "type": "boolean", "description": "true to approve, false to decline." }
+                "approve": { "type": "boolean", "description": "true to approve, false to decline." },
+                "prompt": { "type": "string", "description": "The id get_session gave for the prompt this answers. Needed whenever get_session gives one: if the session has come to another prompt since, nothing is answered." },
+                "keys": { "type": "string", "description": "Only for a question that isn't a tool's permission prompt: the keys that pick the person's answer on the screen get_session showed, in order, separated by spaces (enter, esc, up, down, left, right, tab, space, or one digit or letter; at most 6), with that screen's id as prompt." }
               },
               "required": ["session", "approve"]
             }

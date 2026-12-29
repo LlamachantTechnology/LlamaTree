@@ -8,7 +8,7 @@ namespace LlamaTree.Teams;
 /// <summary>One participant of a running team: the lead (the session the person talks to) or a collaborator LlamaTree starts for it.</summary>
 internal sealed class TeamMember
 {
-    public const string Ready = "ready", Working = "working", Asking = "asking", Done = "done", Failed = "failed";
+    public const string Ready = "ready", Working = "working", Asking = "asking", Blocked = "blocked", Done = "done", Failed = "failed";
 
     /// <summary>Its id in the team, which is its role's in the workflow: "lead", or "r1", "r2"…</summary>
     public string Id { get; set; } = "";
@@ -25,7 +25,7 @@ internal sealed class TeamMember
     /// <summary>Where a collaborator works: the lead's folder, or a worktree made for it (<see cref="Branch"/>).</summary>
     public string? Directory { get; set; }
     public string? Branch { get; set; }
-    /// <summary>ready (nothing asked yet), working, asking (it waits on a permission prompt), done or failed.</summary>
+    /// <summary>ready (nothing asked yet), working, asking (it waits on a permission prompt), blocked (it handed in a question for the person), done or failed.</summary>
     public string State { get; set; } = Ready;
     /// <summary>The step it was last given, in a few words: "Review of snapshot 1a2b3c4".</summary>
     public string? Doing { get; set; }
@@ -35,6 +35,8 @@ internal sealed class TeamMember
     public string? ResultFile { get; set; }
     /// <summary>The verdict its answer ended in, when its part asks for one: "clean" or "findings".</summary>
     public string? Verdict { get; set; }
+    /// <summary>The question for the person it handed in in place of an answer, while its part waits for theirs (<see cref="Blocked"/>).</summary>
+    public string? Question { get; set; }
     /// <summary>Why its step failed.</summary>
     public string? Error { get; set; }
     /// <summary>The marker of the hand-off it was last sent, which its answer is matched to.</summary>
@@ -125,6 +127,18 @@ internal sealed class Team
     public string? Baseline { get; set; }
     /// <summary>The latest snapshot a step covered.</summary>
     public string? LastSnapshot { get; set; }
+    /// <summary>
+    /// Reviewers are given only the files the team says it changed (<see cref="Files"/>, less <see cref="LeftOut"/>), not
+    /// everything that changed in the folder, where other sessions may be at work: the person's choice as it started.
+    /// </summary>
+    public bool OwnChanges { get; set; }
+    /// <summary>Those files (or folders) for this task, as they were named, and those taken out again. See <see cref="TeamScope"/>.</summary>
+    public List<string> Files { get; set; } = [];
+    public List<string> LeftOut { get; set; } = [];
+    /// <summary>As the folder was last looked at: the changed files in the review, the other changed ones, and the names that fit none.</summary>
+    public List<string> Reviewed { get; set; } = [];
+    public List<string> Others { get; set; } = [];
+    public List<string> Missing { get; set; } = [];
     /// <summary>The place: the workflow's step under way, or next (its count once all are done).</summary>
     public int At { get; set; }
     public string Phase { get; set; } = Idle;
@@ -227,7 +241,7 @@ internal sealed class TeamStore
             // Whatever was under way when LlamaTree closed didn't finish: it shows as failed, to be retried. A step
             // that was waiting only for the lead's own part still is.
             var cut = false;
-            foreach (var m in t.Members.Where(m => m.State is TeamMember.Working or TeamMember.Asking))
+            foreach (var m in t.Members.Where(m => m.State is TeamMember.Working or TeamMember.Asking or TeamMember.Blocked))
                 (m.State, m.Error, cut) = (TeamMember.Failed, "LlamaTree closed before it finished.", true);
             if (t.Step is { State: TeamStep.Running } s && (cut || t.Phase == Team.Running))
                 (s.State, t.Phase) = (TeamStep.Failed, Team.Failed);

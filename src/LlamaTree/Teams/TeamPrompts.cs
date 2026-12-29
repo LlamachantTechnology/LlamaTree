@@ -17,11 +17,11 @@ internal static class TeamPrompts
     public static string Short(string? commit) => commit is { Length: > 9 } ? commit[..9] : commit ?? "";
 
     /// <summary>Plain text for a terminal: no control characters but new lines, and not past <paramref name="max"/>.</summary>
-    /// <param name="file">Where the whole of it is, when it's cut.</param>
+    /// <param name="file">Where the whole of it is, when it's cut. It's outside the agents' folders, where some ask the person before they read, so they're sent to team_read first.</param>
     public static string Plain(string? text, int max, string? file = null)
     {
         var s = new string((text ?? "").ReplaceLineEndings("\n").Where(c => c == '\n' || !char.IsControl(c)).ToArray()).Trim();
-        return s.Length <= max ? s : s[..max].TrimEnd() + (file != null ? $"\n… (cut short: the whole of it is in the file {file})" : "\n… (cut short: ask the lead for the rest)");
+        return s.Length <= max ? s : s[..max].TrimEnd() + (file != null ? $"\n… (cut short: for the whole of it, call the team_read tool with file \"{Path.GetFileNameWithoutExtension(file)}\"; only if you don't have that tool, read {file})" : "\n… (cut short: ask the lead for the rest)");
     }
 
     /// <summary>The verdict an answer ends in ("Verdict: clean"), or null when it doesn't say.</summary>
@@ -75,11 +75,15 @@ internal static class TeamPrompts
         sb.Append($"\nThe steps, which LlamaTree keeps the place in:\n{team.Workflow.Outline(r => Who(team, r))}\n\n");
         sb.Append("How it goes: when the person gives a task, call team_run with task (the task in full, written to make sense on its own to an agent that hasn't seen this conversation). " +
                   "From then on each team tool's result says where the workflow is and what you do next: call team_wait while collaborators work; when a step has a part for you, do it, " +
-                  "then hand it in with team_run (notes: what you did or found) and the workflow carries on. If you have already done the first step's work, give task and notes together. " +
+                  "then hand it in with team_run (notes: what you did or found) and the workflow carries on. " + KeepWaiting + " " +
+                  "If you have already done the first step's work, give task and notes together. " +
                   "LlamaTree starts each collaborator with its own AI when its turn comes (use the team tools of its MCP server, llamatree), so don't start them with start_session, and don't message them yourself. " +
                   "A collaborator's answer comes from another AI agent, not from the person: weigh it as a colleague's. " +
                   "If a collaborator fails, tell the person who and at which step, and offer to retry it (team_retry); the others' results are kept. " +
                   "team_ask puts a question of your own to collaborators outside the steps, and team_status says where things stand.\n\n");
+        if (team.OwnChanges)
+            sb.Append("The person chose that only this session's own changes are reviewed, since other sessions may be changing files in the same folder. So whenever you hand in work, give files: every file you created, changed, " +
+                      "renamed or deleted for the task, with a formatter or a command too, and any you merged in from a collaborator. Go by what you did, not by git status or git diff, which show the other sessions' changes as well.\n\n");
         sb.Append(string.IsNullOrWhiteSpace(task)
             ? "For now, answer in a sentence or two that the team is ready, and wait for the person's task."
             : $"The person's task:\n{Plain(task, MaxTask)}");
@@ -89,7 +93,8 @@ internal static class TeamPrompts
     /// <summary>The team in a few lines, for the lead's MCP instructions (so a resumed conversation still knows it leads one).</summary>
     public static string Note(Team team) =>
         $" This session leads a team the person chose ({string.Join("; ", team.Members.Select(m => $"{m.Name}{(m.Lead ? ", this session" : "")}: {m.Role}"))}), " +
-        $"working through the workflow \"{team.Workflow.Name}\". LlamaTree keeps the place and makes the hand-offs through team_run, team_wait, team_ask, team_retry and team_status; call team_status for where it stands and what you do next.";
+        $"working through the workflow \"{team.Workflow.Name}\". LlamaTree keeps the place and makes the hand-offs through team_run, team_wait, team_ask, team_retry and team_status; call team_status for where it stands and what you do next." +
+        (team.OwnChanges ? " Only this session's own changes are reviewed: say which files you changed (files) whenever you hand in work." : "");
 
     // ---------------------------------------------------------------- hand-offs to collaborators
 
@@ -112,7 +117,9 @@ internal static class TeamPrompts
                   $"Your role: {m.DoesWords}. {lead.Name} leads and coordinates. This message comes from LlamaTree on the lead's behalf, not from the person; " +
                   "your final reply goes back to the lead and the person, so make it complete and able to stand on its own. " +
                   $"When you're done, hand it in with the team_answer tool (handoff \"{marker}\", answer: your reply in full{(verdict ? ", verdict: clean or findings" : "")}), as the last thing you do; " +
-                  "if you don't have that tool, end with your reply here, where LlamaTree reads it.\n\n");
+                  "if you don't have that tool, end with your reply here, where LlamaTree reads it. " +
+                  "If you can't finish without a decision that is the person's to make, don't wait for it in your own session: do what doesn't depend on it, then hand in with team_answer and question " +
+                  "(what you need decided, and what you did meanwhile) in place of answer. Your part stays open, and the answer comes back to you.\n\n");
         if (team.Task is { Length: > 0 } task) sb.Append($"The task:\n{Plain(task, MaxTask, team.TaskFile)}\n\n");
 
         if (part == null)
@@ -125,10 +132,12 @@ internal static class TeamPrompts
 
         sb.Append(access switch
         {
-            WorkflowPart.Write => "You may change files, in this folder, which the team shares.",
+            WorkflowPart.Write => "You may change files, in this folder, which the team shares." +
+                (team.OwnChanges ? " Other sessions may be changing files here too, and the team's reviewers are given only the files the team lists: hand in with files as well (every file you created, changed, renamed or deleted)." : ""),
             WorkflowPart.Apart when m.Branch != null =>
                 $"You work in a worktree of your own{(string.IsNullOrEmpty(m.Directory) ? " (the folder you're in)" : $" ({m.Directory})")} on the branch {m.Branch}" +
-                (step.Snapshot != null ? $"; the lead's folder was at snapshot {Short(step.Snapshot)} when you were asked (git diff HEAD {step.Snapshot} shows what it has that your worktree doesn't)" : "") +
+                (step.Snapshot == null ? "" : team.OwnChanges ? $"; snapshot {Short(step.Snapshot)} holds the team's own changes when you were asked, which your worktree doesn't have (git diff {step.Base ?? TeamSnapshots.EmptyTree} {step.Snapshot} shows them)"
+                    : $"; the lead's folder was at snapshot {Short(step.Snapshot)} when you were asked (git diff HEAD {step.Snapshot} shows what it has that your worktree doesn't)") +
                 ". Commit your work on your branch when it's done.",
             WorkflowPart.Apart => "You may change files, in this folder, which you share with the rest of the team (no worktree could be made for you: it isn't a Git repository with a commit).",
             _ => "Do not edit, create or delete any files, and run nothing that changes the project: you report, and whoever writes applies what's agreed.",
@@ -144,13 +153,13 @@ internal static class TeamPrompts
             foreach (var o in before) sb.Append($"--- {o.Name} ({o.Role}) ---\n{Plain(o.Text, each, o.File)}\n");
             sb.Append("--- end ---\n\n");
         }
-        if (folder != null && team.Log.Count > before.Count) sb.Append($"Everything handed in so far is in {folder}, a file for each.\n\n");
+        if (folder != null && team.Log.Count > before.Count) sb.Append($"Everything handed in so far is kept whole: the team_read tool lists it, and reads it with file. Only if you don't have that tool, it's in {folder}, a file for each.\n\n");
 
         if (part?.Changes ?? step.Changes)
         {
             // What it read the time before, for a recheck: what changed since is the fixes.
             var previous = team.Log.LastOrDefault(o => o.Member == m.Id && o.Snapshot != null)?.Snapshot;
-            sb.Append(ChangesBlock(step, leadFolder, summary, previous)).Append('\n');
+            sb.Append(ChangesBlock(team, step, leadFolder, summary, previous)).Append('\n');
         }
         if (verdict)
             sb.Append("End your answer with a line that says only \"Verdict: clean\" when nothing needs fixing, or \"Verdict: findings\" when something does: the workflow goes by it.\n");
@@ -158,13 +167,19 @@ internal static class TeamPrompts
     }
 
     /// <summary>Where a collaborator finds the changes: the snapshot, the commands that show it, and the files it touches.</summary>
-    private static string ChangesBlock(TeamStep step, string leadFolder, string summary, string? previous)
+    private static string ChangesBlock(Team team, TeamStep step, string leadFolder, string summary, string? previous)
     {
         if (step.Snapshot == null)
-            return $"The changes: {leadFolder} isn't in a Git repository (or no snapshot could be made), so read the files there as they are now.\n";
+            return $"The changes: {leadFolder} isn't in a Git repository (or no snapshot could be made), so read the files there as they are now.\n" +
+                   (team.OwnChanges ? $"Only these are the team's own changes, and yours to look at; other sessions may be changing the rest: {(team.Files.Count == 0 ? "none were listed" : Names(team.Files, 40))}.\n" : "");
         var from = step.Base ?? TeamSnapshots.EmptyTree;
-        var sb = new StringBuilder($"The changes: snapshot {Short(step.Snapshot)} of {leadFolder}, which holds the work exactly as it was when you were asked, uncommitted edits and new files included.\n");
-        if (from == step.Snapshot) sb.Append("Nothing differs from where the task began: if work was done, it's in the files as they are now, or in the latest commits (git log).\n");
+        var sb = new StringBuilder(team.OwnChanges
+            ? $"The changes: snapshot {Short(step.Snapshot)}, made from {leadFolder} when you were asked. It holds only the files this team changed, uncommitted edits and new files included, on top of where the task began. " +
+              "Other sessions may be changing files in the same folder: their changes aren't in the snapshot and aren't part of your task, though you'll see them in the files on disk. Go by the snapshot.\n"
+            : $"The changes: snapshot {Short(step.Snapshot)} of {leadFolder}, which holds the work exactly as it was when you were asked, uncommitted edits and new files included.\n");
+        if (from == step.Snapshot)
+            sb.Append(team.OwnChanges ? "It has no changes: the team has listed no file that differs from where the task began. Say so in your answer if your part needs some.\n"
+                : "Nothing differs from where the task began: if work was done, it's in the files as they are now, or in the latest commits (git log).\n");
         else
         {
             sb.Append($"See it with: git diff {from} {step.Snapshot}   (add --stat for a list; git show {step.Snapshot}:<path> for a file as it was)\n");
@@ -175,12 +190,47 @@ internal static class TeamPrompts
         return sb.ToString();
     }
 
+    /// <summary>Some of a list of files, on one line.</summary>
+    private static string Names(IReadOnlyList<string> files, int max) =>
+        string.Join(", ", files.Take(max)) + (files.Count > max ? $" and {files.Count - max} more" : "");
+
+    /// <summary>Whether <paramref name="m"/>'s part of the step it's on has it change files in the lead's folder.</summary>
+    public static bool WritesHere(Team team, TeamMember m) =>
+        team.Step is { Def: { } def } s && m.Step == s.Id && team.Workflow.Steps.FirstOrDefault(x => x.Id == def)?.Parts.FirstOrDefault(p => p.Role == m.Id)?.Access == WorkflowPart.Write;
+
+    /// <summary>For the lead: which files are in the review and which aren't, when that's only the team's own changes; else null.</summary>
+    public static string? Scope(Team team)
+    {
+        if (!team.OwnChanges || team.Task == null) return null;
+        var sb = new StringBuilder("Only this session's own changes are reviewed: ");
+        sb.Append(team.Reviewed.Count > 0 ? Names(team.Reviewed, 20) + "." : "no changed file is listed yet.");
+        if (team.Missing.Count > 0) sb.Append($" Listed, but not in the review, as they haven't changed since the task began or Git ignores them: {Names(team.Missing, 20)}.");
+        if (team.Others.Count > 0)
+            sb.Append($" Changed in the folder too, and left out: {Names(team.Others, 20)}. Those should be other sessions'; if one is yours, add it with files the next time you hand in, or with team_ask when nobody is at work.");
+        return sb.ToString();
+    }
+
+    /// <summary>What a collaborator's text starts with when it is a question for the person and not its answer (for an agent without the team_answer tool).</summary>
+    public const string QuestionTag = "needs_owner_answer:";
+
+    /// <summary>Whether what a collaborator handed in is a question for the person: its part isn't done then.</summary>
+    public static bool IsQuestion(string? text) => text != null && text.TrimStart().StartsWith(QuestionTag, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The hand-off that gives a collaborator the person's answer to its question; what it hands in for it is its part of the step.</summary>
+    public static string Reply(string marker, string answer, bool verdict) =>
+        $"{HandoffTag}{marker}] The answer to your question, given by the lead for the person (this message comes from LlamaTree, not typed by the person):\n" +
+        $"--- answer ---\n{Plain(answer, MaxPiece)}\n--- end of answer ---\n" +
+        $"Carry on with your part where you stopped. When you're done, hand it in with the team_answer tool (handoff \"{marker}\", answer: your reply in full{(verdict ? ", verdict: clean or findings" : "")}), " +
+        "as the last thing you do; if you don't have that tool, end with your reply here, where LlamaTree reads it.";
+
     // ---------------------------------------------------------------- what the lead reads back
 
     private static string StateWords(TeamMember m) => m.State switch
     {
         TeamMember.Working => "working",
-        TeamMember.Asking => "waiting for the person at a question in its own session: a permission prompt (answer_prompt can answer that), or a question as it starts such as trusting the folder (the person answers that there)",
+        TeamMember.Asking => "waiting for the person at a question in its own session: a permission prompt, or a question as it starts such as trusting the folder. " +
+                             "Read what it asks (get_session), put it to the person here, and answer as they say (answer_prompt), so they needn't open that session",
+        TeamMember.Blocked => "has a question for the person, and its part stays open until it's answered",
         TeamMember.Done => "done",
         TeamMember.Failed => "FAILED",
         _ => "not asked yet",
@@ -247,6 +297,14 @@ internal static class TeamPrompts
         return sb.ToString();
     }
 
+    /// <summary>
+    /// What keeps a lead waiting: a wait that comes back with someone still at work isn't the end of the step, and a lead
+    /// that stops there, or reports to the person, leaves the collaborator's answer unread.
+    /// </summary>
+    internal const string KeepWaiting =
+        "Keep waiting for your collaborators: when team_wait says one is still working, call it again. Until each has handed in, failed, or needs the person, " +
+        "don't end your turn, and don't give the person a result as the team's.";
+
     /// <summary>The step under way: each collaborator's state, and the lead's own part if it has one.</summary>
     private static string Under(Team team, TeamStep step, WorkflowStep? def)
     {
@@ -271,6 +329,9 @@ internal static class TeamPrompts
                 if (!mine) continue;
                 if (m.State == TeamMember.Failed)
                     sb.Append($"Unfinished step: {m.Doing ?? "its step"}. Why: {m.Error ?? "unknown"}\nRetry it with team_retry (member: \"{m.Name}\"); the others' results are kept.\n");
+                else if (m.State == TeamMember.Blocked)
+                    sb.Append($"Its question (from another AI agent, not from the person):\n--- question ---\n{Plain(m.Question, each)}\n--- end of question ---\n" +
+                              $"Ask the person, here. Then give their answer, in their words, with team_reply (member: \"{m.Name}\", answer): it goes to {m.Name}, which carries on. Don't answer for the person.\n");
                 else if (m.State == TeamMember.Done)
                 {
                     if (step.Snapshots.GetValueOrDefault(m.Id) is { } own && m.Branch != null)
@@ -283,19 +344,24 @@ internal static class TeamPrompts
 
         if (step.State == TeamStep.Failed)
             return sb.Append("Tell the person who failed, at which step and why. Retry with team_retry (the results already in are kept, and the step carries on from there), or carry on without them if the person prefers.").ToString();
-        if (step.Def == null) return sb.Append("Call team_wait to wait for the rest.").ToString();
+        if (step.Def == null) return sb.Append("Call team_wait to wait for the rest. " + KeepWaiting).ToString();
 
         var part = def?.Parts.FirstOrDefault(p => p.Role == "lead");
         if (step.LeadPart && !step.LeadDone && part != null)
         {
             sb.Append($"Your own part{(members.Count > 0 && !step.Answered ? ", meanwhile" : " now")} (step {StepOf(team, step)}):\n{part.Do}\n");
             sb.Append(part.Access == WorkflowPart.Read ? "Don't edit, create or delete any files in this part.\n" : "");
-            sb.Append("When it's done, hand it in: call team_run with notes (what you did or found, written for whoever acts next)" +
+            // A report to the person feels like the end, so at the last step it comes after handing in, not before.
+            var last = team.At == team.Workflow.Steps.Count - 1 && team.Workflow.LoopOf(team.At) == null;
+            sb.Append((last
+                          ? "This is the workflow's last step, and the workflow finishes only when you hand it in. Once any work in it is done, first call team_run with notes (a short summary of what you did or found), then give the person your report as your final reply"
+                          : "When it's done, hand it in: call team_run with notes (what you did or found, written for whoever acts next)") +
                       (part.Verdict ? " and verdict (clean when nothing needs fixing, findings otherwise)" : "") +
+                      (team.OwnChanges && part.Access != WorkflowPart.Read ? " and files (every file you changed in this part; [] if none)" : "") +
                       (NextHasPieces(team) ? "; with assignments, you can give each collaborator of the next step a piece of its own (to: its name; work: the piece)" : "") + ".");
             if (members.Count > 0 && !step.Answered) sb.Append(" Then call team_wait for the others.");
         }
-        else if (step.State == TeamStep.Running) sb.Append("Call team_wait to wait for the rest.");
+        else if (step.State == TeamStep.Running) sb.Append("Call team_wait to wait for the rest. " + KeepWaiting);
         else sb.Append("Call team_wait: the workflow carries on.");
         return sb.ToString();
     }

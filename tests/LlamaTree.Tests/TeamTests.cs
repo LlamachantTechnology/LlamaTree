@@ -132,6 +132,8 @@ public class TeamTests
         public Task<string?> SnapshotAsync(string directory) => Task.FromResult(Repository ? $"snapshot{Version:000}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : null);
         public Task<string?> HeadAsync(string directory) => Task.FromResult(Repository ? "head0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : null);
         public Task<string> SummaryAsync(string directory, string from, string to) => Task.FromResult("M src/app.cs\nA notes.txt (new file)");
+        public Task<TeamChanged?> ChangedAsync(string directory, string from, string to) => Task.FromResult<TeamChanged?>(new(directory, "", []));
+        public Task<string?> OnlyAsync(string directory, string from, string to, IReadOnlyCollection<string> files) => Task.FromResult<string?>(from);
     }
 
     private readonly Host host = new();
@@ -316,6 +318,7 @@ public class TeamTests
 
         var briefing = TeamPrompts.Briefing(team);
         Assert.Contains("Codex: Code reviewer", briefing);
+        Assert.Contains(TeamPrompts.KeepWaiting, briefing);   // told once at the start, and again each time a wait is up
         Assert.Contains("2. Review: Codex (Code reviewer)", briefing);
         Assert.Contains("Steps 3 to 4 repeat", briefing);
         Assert.Contains("team_run", briefing);
@@ -330,7 +333,7 @@ public class TeamTests
         foreach (var session in new[] { "lead", "solo" })
         {
             var tools = (await mcp.HandleAsync(session, Json("""{ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }""")))!.ToJsonString();
-            foreach (var tool in new[] { "team_status", "team_run", "team_ask", "team_wait", "team_retry", "team_answer", "workflow_design", "start_session" })
+            foreach (var tool in new[] { "team_status", "team_run", "team_ask", "team_wait", "team_retry", "team_read", "team_answer", "workflow_design", "start_session" })
                 Assert.Contains($"\"{tool}\"", tools);
         }
 
@@ -436,6 +439,67 @@ public class TeamTests
         await runner.RunAsync("lead", "Another task", null);
         await Finish();
         Assert.Equal(4, host.Started.Count);
+    }
+
+    [Fact]
+    public async Task A_lead_that_reports_and_stops_without_handing_in_is_reminded_once_so_the_workflow_can_finish()
+    {
+        var flow = Flow(Step("Review", Part("a")), Step("Report", Part("lead")));
+        flow.CloseWhenDone = true;
+        await Make(flow);
+        runner.RemindLeadAfter = TimeSpan.FromMilliseconds(200);
+        control.SetStatus("lead", SessionControl.Working);
+        await runner.RunAsync("lead", "Add a retry", null);
+        var part = await Finish();
+        Assert.Contains("the workflow's last step", part);   // told to hand in first, and report after that
+
+        // Still at work on its report, however long that takes: left alone.
+        await Task.Delay(700);
+        Assert.DoesNotContain(host.Typed, t => t.Id == "lead");
+
+        // It gives its report to the person and stops: the workflow is still at its last step, its sessions open.
+        control.SetStatus("lead", SessionControl.Done);
+        for (var i = 0; i < 200 && !host.Typed.Any(t => t.Id == "lead"); i++) await Task.Delay(50);
+        Assert.Contains("team_run", Assert.Single(host.Typed, t => t.Id == "lead").Text);
+        Assert.Equal(2, host.Sessions().Count);
+        for (var i = 0; i < 100 && control.StatusOf("lead") != SessionControl.Done; i++) await Task.Delay(20);
+
+        // Once for a step, even if it's asked where things stand and stays idle.
+        runner.Status("lead");
+        await Task.Delay(700);
+        Assert.Single(host.Typed, t => t.Id == "lead");
+
+        Assert.Contains("The workflow is complete", await runner.RunAsync("lead", null, "Reported."));
+        Assert.Equal("lead", Assert.Single(host.Sessions()).Id);
+    }
+
+    [Fact]
+    public async Task A_lead_that_hands_in_its_part_isnt_reminded()
+    {
+        await Make(Flow(Step("Review", Part("a")), Step("Report", Part("lead"))));
+        runner.RemindLeadAfter = TimeSpan.FromMilliseconds(300);
+        control.SetStatus("lead", SessionControl.Working);
+        await runner.RunAsync("lead", "Add a retry", null);
+        await Finish();
+        await runner.RunAsync("lead", null, "Reported.");
+        control.SetStatus("lead", SessionControl.Done);
+        await Task.Delay(900);
+        Assert.DoesNotContain(host.Typed, t => t.Id == "lead");
+    }
+
+    [Fact]
+    public async Task Sessions_a_finished_workflow_couldnt_close_show_in_the_team_panel_with_the_reason()
+    {
+        var flow = Flow(Step("Review", Part("a")), Step("Report", Part("lead")));
+        flow.CloseWhenDone = true;
+        await Make(flow);
+        await runner.RunAsync("lead", "Add a retry", null);
+        await Finish();
+        paused = true;
+        await runner.RunAsync("lead", null, "Reported.");
+        var workflow = runner.Store.Read("lead", AppHost.TeamPanel)!["items"]![0]!;
+        Assert.Equal(["Finished", "Sessions still open"], workflow["badges"]!.AsArray().Select(b => (string?)b!["text"]));
+        Assert.Contains("couldn't be closed", (string?)workflow["details"]);
     }
 
     [Fact]
@@ -580,7 +644,9 @@ public class TeamTests
         var grok = await Asked("grok");
         Assert.Contains("What came before (step \"Build\")", grok.Prompt);
         Assert.Contains("IMPLEMENTED: retry loop", grok.Prompt);   // the lead's output, as the one before it
-        Assert.Contains("is under way", await runner.WaitAsync("lead", TimeSpan.FromMilliseconds(50)));
+        var waiting = await runner.WaitAsync("lead", TimeSpan.FromMilliseconds(50));
+        Assert.Contains("is under way", waiting);
+        Assert.Contains("when team_wait says one is still working, call it again", waiting);   // a wait that's up isn't the end of the step
         grokMayAnswer.SetResult();
 
         var end = await Finish();
@@ -661,9 +727,42 @@ public class TeamTests
         Assert.Contains(kept, turn);   // the lead is told where the rest of the plan is
 
         await runner.RunAsync("lead", null, "Built it");
-        Assert.Contains("Everything handed in so far is in " + folder, (await Asked("grok")).Prompt);
+        Assert.Contains("it's in " + folder, (await Asked("grok")).Prompt);
         runner.Remove("lead");
         Assert.False(Directory.Exists(folder));
+    }
+
+    [Fact]
+    public async Task A_team_reads_what_was_cut_short_through_a_tool_and_only_its_own()
+    {
+        using var temp = new TempFolder();
+        runner = NewRunner(new TeamStore(null), temp.File("team-notes"));
+        await Make("sequence");
+        var plan = "PLAN " + new string('x', TeamRunner.MaxRead) + " END-OF-PLAN";
+        host.Answer = (name, _) => Task.FromResult<string?>(name.Contains("Codex") ? plan : "fine\nVerdict: clean");
+        var task = "Add a retry " + new string('y', 3000) + " END-OF-TASK";
+        await runner.RunAsync("lead", task, null);
+        var turn = await Finish();
+        var codex = StartedAs("codex");
+        File.WriteAllText(temp.File("team-notes/other.md"), "another team's");
+
+        // The hand-off sends it to the tool by name, before the file, which some agents ask the person to open.
+        Assert.Contains("call the team_read tool with file \"000-task\"", codex.Prompt);
+        Assert.Equal(task, runner.Read(codex.Id, "000-task"));
+        Assert.Equal(task, runner.Read("lead", "000-task.md"));
+
+        // A long one comes in parts, which make up the whole.
+        var name = System.Text.RegularExpressions.Regex.Match(turn, "team_read tool with file \"(\\S*plan-codex)\"").Groups[1].Value;
+        var first = runner.Read("lead", name);
+        Assert.Contains($"with from {TeamRunner.MaxRead}", first);
+        Assert.Equal(plan, first[..TeamRunner.MaxRead] + runner.Read("lead", name, TeamRunner.MaxRead));
+
+        var list = runner.Read(codex.Id, null);
+        Assert.Contains("- 000-task", list);
+        Assert.Contains("- " + name, list);
+        foreach (var outside in new[] { "../other", "..\\other", temp.File("team-notes/other.md"), "other" })
+            Assert.Throws<ControlException>(() => runner.Read(codex.Id, outside));
+        Assert.Throws<ControlException>(() => runner.Read("stranger", "000-task"));   // not in the team
     }
 
     // ---------------------------------------------------------------- failures, retries and reopening
@@ -894,9 +993,10 @@ public class TeamTests
         runner = NewRunner(new TeamStore(temp.File("teams.json")));
         await Make("review");
         var never = new TaskCompletionSource<string?>();
-        host.Answer = (_, _) => never.Task;
+        var working = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Answer = (_, _) => { working.TrySetResult(); return never.Task; };
         await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
-        await Task.Delay(300);   // Codex is working
+        await working.Task.WaitAsync(TimeSpan.FromSeconds(20));   // Codex has taken its prompt, however slow the computer is
 
         var reopened = NewRunner(new TeamStore(temp.File("teams.json")));
         Assert.Contains("LlamaTree closed before it finished", reopened.Status("lead"));
@@ -906,6 +1006,229 @@ public class TeamTests
         runner = reopened;
         runner.Retry("lead", null);
         Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_retry_of_a_collaborator_still_at_work_or_at_a_prompt_changes_nothing_until_its_session_is_idle()
+    {
+        await Make("review");
+        var late = new TaskCompletionSource<string?>();
+        host.Answer = (_, _) => late.Task;
+        runner.MemberTimeout = TimeSpan.FromMilliseconds(400);
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        Assert.Contains("=== Codex (Code reviewer): FAILED", await Finish());   // out of time, its session still working
+        var codex = host.Started.Single().Id;
+
+        var working = Assert.Throws<ControlException>(() => runner.Retry("lead", null));
+        Assert.Contains("still working", working.Message);
+        Assert.Contains("Nothing was changed", working.Message);
+        Assert.Contains("=== Codex (Code reviewer): FAILED", runner.Status("lead"));   // the failure is as it was
+        Assert.DoesNotContain(host.Typed, t => t.Id == codex);
+
+        control.SetStatus(codex, SessionControl.Asking);
+        var asking = Assert.Throws<ControlException>(() => runner.Retry("lead", "Codex"));
+        Assert.Contains("answer_prompt", asking.Message);
+        Assert.Contains("=== Codex (Code reviewer): FAILED", runner.Status("lead"));
+        Assert.DoesNotContain(host.Typed, t => t.Id == codex);
+
+        // Its prompt answered, it finishes what it was at and is idle: the retry is sent, once.
+        control.SetStatus(codex, SessionControl.Working);
+        late.SetResult("Codex: late");
+        for (var i = 0; i < 200 && control.StatusOf(codex) != SessionControl.Done; i++) await Task.Delay(20);
+        host.Answer = (name, _) => Task.FromResult<string?>($"{name}: fine");
+        runner.MemberTimeout = TimeSpan.FromSeconds(20);
+        runner.Retry("lead", null);
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+        Assert.Single(host.Typed, t => t.Id == codex);
+    }
+
+    /// <summary>A collaborator that works, sits at a permission prompt for <paramref name="prompt"/>, then works on to its answer.</summary>
+    private void AnswersAfterAPrompt(TimeSpan prompt) => host.Answer = async (name, _) =>
+    {
+        if (!name.Contains("Codex")) return "noted";   // the lead, told something
+        var id = host.Started.Single().Id;
+        await Task.Delay(150);
+        control.SetStatus(id, SessionControl.Asking);
+        await Task.Delay(prompt);
+        control.SetStatus(id, SessionControl.Working);
+        await Task.Delay(150);
+        return $"{name}: fine";
+    };
+
+    [Fact]
+    public async Task The_time_a_collaborator_sits_at_a_permission_prompt_isnt_counted_against_its_limit()
+    {
+        await Make("review");
+        // Longer at the prompt than its whole limit, and a limit several times the work around the prompt (some 300 ms,
+        // and whatever a slow computer adds): only the time at the prompt can be what's over it.
+        runner.MemberTimeout = TimeSpan.FromSeconds(3);
+        AnswersAfterAPrompt(TimeSpan.FromSeconds(5));
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_permission_prompt_nobody_answers_has_a_limit_of_its_own()
+    {
+        await Make("review");
+        runner.PromptWait = TimeSpan.FromMilliseconds(400);
+        AnswersAfterAPrompt(TimeSpan.FromMilliseconds(5000));
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var failed = await Finish();
+
+        Assert.Contains("=== Codex (Code reviewer): FAILED", failed);
+        Assert.Contains("permission prompt wasn't answered", failed);
+    }
+
+    [Fact]
+    public async Task A_lead_that_isnt_waiting_is_told_of_each_permission_prompt_of_one_hand_off()
+    {
+        await Make("review");
+        host.Answer = async (name, _) =>
+        {
+            if (!name.Contains("Codex")) return "noted";   // the lead, told of a prompt
+            var id = host.Started.Single().Id;
+            for (var prompt = 0; prompt < 2; prompt++)
+            {
+                await Task.Delay(150);
+                control.SetStatus(id, SessionControl.Asking);
+                // Answered once the lead has been told of this one.
+                for (var i = 0; i < 400 && host.Typed.Count(t => t.Id == "lead" && t.Text.Contains("waiting for the person")) <= prompt; i++) await Task.Delay(25);
+                control.SetStatus(id, SessionControl.Working);
+            }
+            await Task.Delay(100);
+            return $"{name}: fine";
+        };
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");   // and the lead ended its turn
+        for (var i = 0; i < 600 && control.StatusOf(host.Started.FirstOrDefault().Id ?? "") != SessionControl.Done; i++) await Task.Delay(25);
+
+        Assert.Equal(2, host.Typed.Count(t => t.Id == "lead" && t.Text.Contains("waiting for the person")));
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_lead_that_has_read_of_a_question_isnt_told_of_it_again()
+    {
+        await Make("review");
+        runner.TellLeadAfter = TimeSpan.FromMilliseconds(1500);   // long enough to read of it first, however slow the computer
+        var answer = new TaskCompletionSource();
+        host.Answer = async (name, _) =>
+        {
+            if (!name.Contains("Codex")) return "noted";
+            await Task.Delay(150);
+            control.SetStatus(host.Started.Single().Id, SessionControl.Asking);
+            await answer.Task;
+            control.SetStatus(host.Started.Single().Id, SessionControl.Working);
+            await Task.Delay(100);
+            return $"{name}: fine";
+        };
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var read = "";
+        for (var i = 0; i < 400 && !read.Contains("waiting for the person"); i++) { await Task.Delay(25); read = runner.Status("lead"); }
+        Assert.Contains("waiting for the person", read);
+        runner.Status("lead");   // and once more, the question surely being known by now
+        // The lead has it, and is putting it to the person: a notice typed into its session now would land in that.
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain(host.Typed, t => t.Id == "lead" && t.Text.Contains("waiting for the person"));
+
+        answer.SetResult();
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_lead_asking_the_person_something_gets_no_notice_typed_into_that()
+    {
+        await Make("review");
+        var answer = new TaskCompletionSource();
+        host.Answer = async (name, _) =>
+        {
+            if (!name.Contains("Codex")) return "noted";
+            await Task.Delay(150);
+            control.SetStatus(host.Started.Single().Id, SessionControl.Asking);
+            await answer.Task;
+            control.SetStatus(host.Started.Single().Id, SessionControl.Working);
+            await Task.Delay(100);
+            return $"{name}: fine";
+        };
+
+        control.SetStatus("lead", SessionControl.Asking);   // a question of its own is open, with choices
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        await Task.Delay(TimeSpan.FromSeconds(2));   // many times the wait before a notice
+        Assert.DoesNotContain(host.Typed, t => t.Id == "lead" && t.Text.Contains("waiting for the person"));
+
+        control.SetStatus("lead", SessionControl.Done);   // answered: now it's told
+        for (var i = 0; i < 400 && !host.Typed.Any(t => t.Id == "lead" && t.Text.Contains("waiting for the person")); i++) await Task.Delay(25);
+        Assert.Contains(host.Typed, t => t.Id == "lead" && t.Text.Contains("waiting for the person"));
+
+        answer.SetResult();
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    [Fact]
+    public async Task A_lead_waiting_in_team_wait_hears_of_a_permission_prompt_at_once()
+    {
+        await Make("review");
+        AnswersAfterAPrompt(TimeSpan.FromSeconds(4));
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var told = await runner.WaitAsync("lead", TimeSpan.FromSeconds(30));
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(3), $"team_wait returned after {watch.Elapsed.TotalSeconds:0.0} s");
+        Assert.Contains("waiting for the person", told);
+        Assert.Contains("=== Codex (Code reviewer): done", await Finish());
+    }
+
+    /// <summary>Waits until the lead is shown a collaborator's question; what it was told then.</summary>
+    private async Task<string> Question()
+    {
+        for (var i = 0; i < 300; i++)
+        {
+            var text = await runner.WaitAsync("lead", TimeSpan.FromMilliseconds(100));
+            if (text.Contains("--- question ---")) return text;
+        }
+        throw new TimeoutException("No question came to the lead.");
+    }
+
+    [Theory]
+    [InlineData(true)]    // handed in with team_answer (question)
+    [InlineData(false)]   // said in its reply, by an agent without the tool
+    public async Task A_question_handed_in_keeps_the_part_open_until_the_lead_gives_the_persons_answer(bool tool)
+    {
+        await Make("review");
+        host.Answer = (name, prompt) =>
+        {
+            if (!name.Contains("Codex")) return Task.FromResult<string?>("noted");
+            if (prompt.Contains("The answer to your question")) return Task.FromResult<string?>("Codex: reviewed, with spaces");
+            if (!tool) return Task.FromResult<string?>("needs_owner_answer:\n  - question: Tabs or spaces?");
+            runner.Answer(host.Started.Single().Id, HandoffOf(prompt), null, null, "Tabs or spaces?");
+            return Task.FromResult<string?>("I've asked.");
+        };
+
+        await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
+        var asked = await Question();
+
+        Assert.Contains("Tabs or spaces?", asked);
+        Assert.Contains("team_reply", asked);
+        Assert.Contains("is under way", asked);   // the step isn't over, and nothing counts as Codex's answer
+        Assert.DoesNotContain("=== Codex (Code reviewer): done", asked);
+        await Assert.ThrowsAsync<ControlException>(() => runner.RunAsync("lead", null, "carry on"));
+        Assert.Throws<ControlException>(() => runner.Reply("lead", "Codex", " "));   // no answer given
+
+        Assert.Contains("carries on", runner.Reply("lead", null, "Spaces."));
+        var done = await Finish();
+
+        Assert.Contains("=== Codex (Code reviewer): done", done);
+        Assert.Contains("Codex: reviewed, with spaces", done);
+        Assert.DoesNotContain("FAILED", done);
+        var reply = Assert.Single(host.Typed, t => t.Id == host.Started.Single().Id);
+        Assert.Contains("Spaces.", reply.Text);
+        Assert.Throws<ControlException>(() => runner.Reply("lead", null, "Again"));   // nothing waits for one any more
     }
 
     [Fact]
@@ -978,6 +1301,30 @@ public class TeamTests
         Assert.Equal("Lead", panel.Items!.Single(i => i.Key == "Claude").Badges!.Single().Text);
     }
 
+    [Fact]
+    public async Task The_team_panel_tells_a_finished_workflow_from_one_between_steps()
+    {
+        (string? Tab, string? Row) Says()
+        {
+            var json = runner.Store.Read("lead", AppHost.TeamPanel)!;
+            return ((string?)json["badge"]?["text"], (string?)json["items"]![0]!["badges"]![0]!["text"]);
+        }
+        await Make(Flow(Step("Review", Part("a")), Step("Report", Part("lead"))));
+        Assert.Equal((null, "Waiting for a task"), Says());
+
+        await runner.RunAsync("lead", "Add a retry", null);
+        await Finish();
+        Assert.Equal(("Step 2 of 2", "Under way"), Says());   // nobody is at work, and it isn't over
+
+        await runner.RunAsync("lead", null, "Reported.");
+        Assert.Equal(("Finished", "Finished"), Says());
+
+        host.Answer = (_, _) => Task.FromResult<string?>(null);
+        await runner.RunAsync("lead", "Another task", null);
+        await Finish();
+        Assert.Equal(("1 failed", "Stopped"), Says());
+    }
+
     // ---------------------------------------------------------------- snapshots, with real Git
 
     [Fact]
@@ -1004,6 +1351,181 @@ public class TeamTests
         Assert.Equal("brand new\n", repo.Git("show", $"{snapshot}:notes/new.txt"));
         Assert.Equal("A notes/new.txt (new file)\nM src/app.txt",(await snapshots.SummaryAsync(repo.Root, began!, snapshot!)).Replace("\r", ""));
         Assert.DoesNotContain(snapshot!, repo.Git("for-each-ref"));   // no branch or ref is made for it
+    }
+
+    /// <summary>A runner over a real repository, whose lead works in <paramref name="folder"/>, with a team whose reviewers are given only its own changes.</summary>
+    private async Task Own(string folder, Workflow workflow, TeamStore? store = null)
+    {
+        host.List[0] = host.List[0] with { Directory = folder };
+        runner = new TeamRunner(store ?? new TeamStore(null), control, new TeamSnapshots())
+        {
+            ReplyPoll = TimeSpan.FromMilliseconds(20), ReplyWait = TimeSpan.FromMilliseconds(400), MemberTimeout = TimeSpan.FromSeconds(20),
+            TellLeadAfter = TimeSpan.FromMilliseconds(150), Settle = TimeSpan.FromMilliseconds(150),
+        };
+        var team = Team.Build(workflow.Check(), "lead", "claude", Installed);
+        team.OwnChanges = true;
+        await runner.CreateAsync(team, folder);
+    }
+
+    /// <summary>The files in the diff a hand-off tells its reader to run.</summary>
+    private static string[] Given(TempRepo repo, string prompt)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(prompt, "See it with: git diff ([0-9a-f]{40}) ([0-9a-f]{40})");
+        return m.Success ? repo.Git("diff", "--name-only", m.Groups[1].Value, m.Groups[2].Value).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
+    }
+
+    [Fact]
+    public async Task Only_the_sessions_own_changes_are_reviewed_and_a_fixs_files_join_them()
+    {
+        using var repo = new TempRepo();
+        repo.Commit(("src/mine.txt", "one\n"), ("src/fix.txt", "one\n"), ("other.txt", "one\n"));
+        await Own(repo.Root, BuiltIn("review").Copy());
+        Assert.Contains("only this session's own changes are reviewed", TeamPrompts.Briefing(runner.Store.Get("lead")!));
+
+        repo.Write("src/mine.txt", "one\nmine\n");
+        repo.Write("src/new.txt", "new\n");
+        repo.Commit(("committed-by-another.txt", "theirs\n"));   // this takes what's there with it, as a careless session's commit does
+        repo.Write("other.txt", "one\ntheirs\n");
+        repo.Write("theirs.txt", "theirs\n");
+
+        // What it changed has to be said; until it is, nothing is handed in.
+        Assert.Contains("with files", (await Assert.ThrowsAsync<ControlException>(() => runner.RunAsync("lead", "Do it", "Did it"))).Message);
+        Assert.Null(runner.Store.Get("lead")!.Task);
+
+        host.Answer = (_, _) => Task.FromResult<string?>("Off by one\nVerdict: findings");
+        var before = repo.Snapshot();
+        var told = await runner.RunAsync("lead", "Do it", "Did it", files: ["src/mine.txt", Path.Combine(repo.Root, "src", "new.txt"), "src/typo.txt"]);
+        Assert.Contains("own changes are reviewed: src/mine.txt, src/new.txt.", told);
+        Assert.Contains("Git ignores them: src/typo.txt.", told);
+        Assert.Contains("left out: committed-by-another.txt, other.txt, theirs.txt.", told);
+        await Finish();
+        Assert.Equal(before, repo.Snapshot());
+        Assert.Equal(["src/mine.txt", "src/new.txt"], Given(repo, host.Started.Single().Prompt));
+        Assert.Contains("aren't part of your task", host.Started.Single().Prompt);
+
+        // The recheck has the fix's file too, and the diff since the last one holds just the fix.
+        repo.Write("src/fix.txt", "one\nfixed\n");
+        repo.Write("theirs.txt", "theirs\nmore\n");
+        host.Answer = (_, _) => Task.FromResult<string?>("Good\nVerdict: clean");
+        await runner.RunAsync("lead", null, "Fixed it", files: ["src/fix.txt"]);
+        await Finish();
+        var recheck = host.Typed.Last(t => t.Id != "lead").Text;
+        Assert.Equal(["src/fix.txt", "src/mine.txt", "src/new.txt"], Given(repo, recheck));
+        var since = System.Text.RegularExpressions.Regex.Match(recheck, @"read before \([0-9a-f]+\): git diff ([0-9a-f]{40}) ([0-9a-f]{40})");
+        Assert.Equal("src/fix.txt", repo.Git("diff", "--name-only", since.Groups[1].Value, since.Groups[2].Value).Trim());
+
+        // The panel names both, so a forgotten file shows.
+        var row = AppHost.TeamPanel(runner.Store.Get("lead")!)["items"]!.AsArray().Single(i => (string?)i!["key"] == "Reviews")!;
+        Assert.Equal("3 files in the review · 3 files changed too, and left out", (string?)row["subtitle"]);
+        Assert.Contains("- `theirs.txt`", (string?)row["details"]);
+
+        // The next task starts with no files of its own.
+        await runner.RunAsync("lead", null, "Reported");
+        await runner.RunAsync("lead", "Another task", null);
+        Assert.Empty(runner.Store.Get("lead")!.Files);
+    }
+
+    [Fact]
+    public async Task A_collaborator_that_changes_files_says_which_and_the_lead_can_leave_one_out_again()
+    {
+        using var repo = new TempRepo();
+        using var temp = new TempFolder();
+        repo.Commit(("app/a.txt", "one\n"), ("app/b.txt", "one\n"), ("tests/t.txt", "one\n"));
+        var flow = Flow(Step("Write", Part("lead", WorkflowPart.Write)), Step("Test", Part("a", WorkflowPart.Write)), Step("Fix", Part("lead", WorkflowPart.Write)), Step("Review", Part("b")), Step("Report", Part("lead")));
+        await Own(Path.Combine(repo.Root, "app"), flow, new TeamStore(temp.File("teams.json")));   // the lead's folder is inside the repository
+
+        repo.Write("app/a.txt", "one\nmine\n");
+        repo.Write("app/b.txt", "one\nmine\n");
+        repo.Write("other.txt", "theirs\n");
+        var refused = "";
+        host.Answer = (name, prompt) =>
+        {
+            if (!name.Contains("Codex")) return Task.FromResult<string?>("Fine");
+            repo.Write("tests/t.txt", "one\ntested\n");
+            var marker = System.Text.RegularExpressions.Regex.Match(prompt, "hand-off ([0-9a-f]{8})").Groups[1].Value;
+            var id = host.Started.Single(s => s.Command == "codex").Id;
+            refused = Assert.Throws<ControlException>(() => runner.Answer(id, marker, "Wrote the tests")).Message;
+            runner.Answer(id, marker, "Wrote the tests", files: ["../tests/t.txt"]);
+            return Task.FromResult<string?>("Wrote the tests");
+        };
+        await runner.RunAsync("lead", "Do it", "Did it", files: ["."  , "a.txt", "app/b.txt"]);   // named from its folder, or from the top; never the whole folder
+        await Finish();
+        Assert.Contains("with files", refused);
+        Assert.Contains("hand in with files as well", StartedAs("codex").Prompt);
+
+        await runner.RunAsync("lead", null, "Nothing to fix; the person wants b.txt left out", files: [], leaveOut: ["app/b.txt"]);
+        await Finish();
+        Assert.Equal(["app/a.txt", "tests/t.txt"], Given(repo, StartedAs("grok").Prompt));
+
+        // Kept with the team, so a restart doesn't widen the review.
+        var reopened = new TeamStore(temp.File("teams.json")).Get("lead")!;
+        Assert.True(reopened.OwnChanges);
+        Assert.Contains("../tests/t.txt", reopened.Files);
+        Assert.Equal(["app/b.txt"], reopened.LeftOut);
+        await runner.RunAsync("lead", null, "Reported");   // a part that only reads needs no files
+        Assert.Equal(Team.Finished, runner.Store.Get("lead")!.Phase);
+    }
+
+    [Fact]
+    public async Task Another_sessions_changes_neither_run_a_step_that_needs_the_teams_nor_count_as_a_readers()
+    {
+        using var repo = new TempRepo();
+        repo.Commit(("a.txt", "one\n"));
+        var review = Step("Review", Part("a"));
+        var tests = Step("Tests", Part("b"));
+        tests.SkipIf = WorkflowStep.IfUnchanged;
+        await Own(repo.Root, Flow(Step("Write", Part("lead", WorkflowPart.Write)), review, tests, Step("Report", Part("lead"))));
+        host.Answer = (_, _) => { repo.Write("theirs.txt", "theirs\n"); return Task.FromResult<string?>("Fine"); };   // while Codex reads
+        await runner.RunAsync("lead", "Do it", "Nothing needed changing", files: []);
+        var told = await Finish();
+
+        Assert.Contains("It has no changes", StartedAs("codex").Prompt);
+        Assert.DoesNotContain("nobody was to change", told);
+        Assert.Contains("\"Tests\" was skipped: no file has changed", told);
+        Assert.DoesNotContain(host.Started, s => s.Command == "grok");
+    }
+
+    [Fact]
+    public async Task A_snapshot_of_some_files_takes_them_as_they_are_whatever_they_are_called_or_became()
+    {
+        using var repo = new TempRepo();
+        repo.Commit(("gone.txt", "x\n"), ("was-file", "x\n"), ("was-folder/in.txt", "x\n"), ("left.txt", "x\n"), (".gitignore", "*.env\n"));
+        var snapshots = new TeamSnapshots();
+        var began = repo.Git("rev-parse", "HEAD").Trim();
+        File.Delete(Path.Combine(repo.Root, "gone.txt"));
+        File.Delete(Path.Combine(repo.Root, "was-file"));
+        repo.Write("was-file/now.txt", "x\n");
+        Directory.Delete(Path.Combine(repo.Root, "was-folder"), true);
+        repo.Write("was-folder", "x\n");
+        repo.Write("Größe [1] name.txt", "x\n");
+        repo.Write("secret.env", "x\n");
+        repo.Write("left.txt", "changed\n");
+
+        var whole = (await snapshots.SnapshotAsync(repo.Root))!;
+        var changed = (await snapshots.ChangedAsync(repo.Root, began, whole))!;
+        var scope = new TeamScope(began, ["gone.txt", "was-file", "was-folder", "Größe [1] name.txt", "secret.env", "*", "..", "../left.txt"], []);
+        var (mine, others, missing) = scope.Split(changed, repo.Root);
+        Assert.Equal(["left.txt"], others);
+        Assert.Equal(["secret.env", "*", "..", "../left.txt"], missing);   // an ignored file stays out, named or not
+
+        var only = (await snapshots.OnlyAsync(repo.Root, began, whole, mine))!;
+        Assert.Equal([".gitignore", "Größe [1] name.txt", "left.txt", "was-file/now.txt", "was-folder"],
+            (await snapshots.ChangedAsync(repo.Root, TeamSnapshots.EmptyTree, only))!.Files.Order(StringComparer.Ordinal));
+        Assert.Equal("x\n", repo.Git("show", $"{only}:left.txt"));   // as the task began, not as another left it
+        Assert.Equal(began, await snapshots.OnlyAsync(repo.Root, began, whole, []));
+        Assert.Null(await snapshots.OnlyAsync(repo.Root, "nonsense", whole, mine));
+    }
+
+    [Fact]
+    public async Task A_repository_without_a_commit_can_have_only_some_files_reviewed()
+    {
+        using var repo = new TempRepo();
+        repo.Write("mine.txt", "x\n");
+        repo.Write("theirs.txt", "x\n");
+        var snapshots = new TeamSnapshots();
+        var whole = (await snapshots.SnapshotAsync(repo.Root))!;
+        var only = await snapshots.OnlyAsync(repo.Root, TeamSnapshots.EmptyTree, whole, ["mine.txt"]);
+        Assert.Equal("mine.txt", repo.Git("ls-tree", "-r", "--name-only", only!).Trim());
     }
 
     [Fact]
