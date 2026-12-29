@@ -79,7 +79,7 @@ public class EngineeringCombinedReviewTests
     {
         await b.LandAsync();
         var landed = b.Run.Landings[^1];
-        Assert.True(landed.Outcome == LandingOutcome.Passed, landed.Note);
+        Assert.True(landed.Outcome == LandingOutcome.Passed, landed.Note + " | compared: " + string.Join(" ", landed.Compared));
         return landed;
     }
 

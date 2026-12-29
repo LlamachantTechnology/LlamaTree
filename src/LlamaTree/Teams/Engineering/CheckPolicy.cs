@@ -114,6 +114,9 @@ internal static class CheckPolicy
     /// loaded against the copy's build leaves it not strict (a strict grade given under 20 could rest on one process
     /// seen for two test files of a name, on the genuine tail of an older file's path, or on an older application
     /// loaded by a program the tests started).
+    /// 22: what each file the runner named holds is found out once for the whole decision, a failed reading kept as
+    /// that, and a file whose contents aren't known is never taken to differ from another (a strict grade given under
+    /// 21 could rest on two named files read differently at each asking).
     /// It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by

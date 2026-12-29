@@ -823,7 +823,7 @@ public class EngineeringOriginTests
         var not = await verifier.CandidateAsync(f.Run, profile, application, start, null, [], default);
         var seen = not.Steps!.Single();
         Assert.True(OriginRules.Grade(seen.Origin!) != OriginGrade.Strict, "strict: " + seen.Origin!.Loaded.Why);
-        Assert.Contains(not.Reasons!, r => r.Contains("The work changed src/App (App.dll)") && r.Contains("the test process loaded FixtureSupport.dll") && r.Contains("and not App.dll"));
+        Assert.True(not.Reasons!.Any(r => r.Contains("The work changed src/App (App.dll)") && r.Contains("the test process loaded FixtureSupport.dll") && r.Contains("and not App.dll")), string.Join(" | ", not.Reasons!));
         Assert.True(not.Outcome == CheckOutcome.Incomplete, not.Outcome + ": " + not.Note + "\n" + f.Log(not));
         // The file then broken in a copy is the work's own, and the build stops on it before any test: nothing of the tests.
         Assert.Equal("src/App/Booking.cs", not.Broke);
@@ -3875,6 +3875,25 @@ public class EngineeringOriginTests
         Strict(Twice([f10], host10));
         Strict(Twice([f11], host11));
         Strict(Twice([], host10));
+        // What the named files hold is asked once for each, and everything goes by that one answer. Here neither was
+        // loaded from where it lies (one process loaded a copy elsewhere with the first's contents), and what reading them
+        // gives changes between one asking and the next, as two files of the same contents would whose reading fails in
+        // turn: asked again and again, each could be found to hold what was loaded at a moment the other couldn't be read.
+        var (reads, asked) = (0, new List<string>());
+        string? Switching(string path)
+        {
+            asked.Add(path);
+            return path == (++reads <= 5 ? f10 : f11) ? a10 : null;
+        }
+        var copied = Host((Out("A.Tests.dll"), a10), (Out("App.dll"), app));
+        var switched = DotNetOrigin.Decide(0, twice, [copied], [f10, f11], 3, windows, new WorkChanged([new ChangedPath("src/App/Code.cs", "M")]), hashOf: Switching);
+        Unproven(switched, "no process was seen");
+        Assert.True(asked.Count == asked.Distinct().Count() && asked.Count <= 2, "asked: " + string.Join(", ", asked.Select(Path.GetDirectoryName).Select(Path.GetFileName)));
+        // Two files that hold the same, read steadily: not told apart. Two that differ, each loaded from a copy elsewhere: both seen.
+        holds[f11] = a10;
+        Unproven(Twice([f10, f11], copied), "no process was seen");
+        holds[f11] = a11;
+        Strict(Twice([f10, f11], copied, new ProcessLoads("load-200.nettrace", [new LoadedModule(Out("net11/A.Tests.dll"), a11), new LoadedModule(Out("net11/App.dll"), app)])));
     }
 
     /// <summary>

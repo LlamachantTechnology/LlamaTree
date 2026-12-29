@@ -235,8 +235,13 @@ internal static class OriginRules
     /// contents than its build, a name that can't be told apart or an uncertain project's name, loaded by any
     /// process of the step, leaves it not strict (under 20 only processes that loaded a test's file were looked at).
     /// A step graded strict under 20 may rest on any of those, with nothing kept that tells: read as earlier rules' too.
+    /// 22: what each file the runner named holds is found out once, and everything goes by that one answer: under 21
+    /// it was asked again at each use, a reading that failed was taken to differ from any other, and two named files
+    /// of the same contents whose reading failed in turn could each be found to hold what one process had loaded.
+    /// Now a named file whose contents aren't known leaves none of the named files anyone's. A step graded strict
+    /// under 21 may rest on that, with nothing kept that tells: read as earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 21;
+    public const int PolicyVersion = 22;
 
     public static string Grade(StepOrigin o)
     {
@@ -2111,21 +2116,31 @@ internal static partial class DotNetOrigin
         // and one seen doesn't stand in for the other. Where what a named file holds can't be read, or two named files
         // hold the same, which process ran which isn't told apart, and neither is anyone's.
         bool SamePath(string a, string b) => onWindows ? a.Replace('/', '\\').Equals(b.Replace('/', '\\'), StringComparison.OrdinalIgnoreCase) : a == b;
-        string? Contents(string file)
+        // What each named file holds is found out once, here, and everything below goes by this one answer: a file read
+        // twice may read differently (it changes, or its reading fails one time and not the next), and two answers
+        // could each be the convenient one. Each distinct path inside the copy is resolved once (a reading that failed
+        // is kept as that, and never asked again); then, from those, which hold the same as another; then whose build
+        // each is. A file whose contents aren't known is nobody's, and never taken to differ from another.
+        var files = new List<(string Path, string? Contents)>();
+        foreach (var file in tested.Where(file => OriginPaths.Inside(file, build.Folder, windows)))
         {
+            if (files.Any(n => SamePath(n.Path, file))) continue;
             var there = processes.SelectMany(p => p.Modules).Where(m => SamePath(m.Path, file)).Select(m => m.Hash).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            return there.Count == 0 ? (hashOf ?? OriginPaths.HashOf)(file) : there is [var one] ? one : null;
+            files.Add((file, there.Count == 0 ? (hashOf ?? OriginPaths.HashOf)(file) : there is [var one] ? one : null));
         }
-        BuiltAssembly? RanAs(string file)
+        var unreadable = files.Any(n => n.Contents == null);
+        BuiltAssembly? Resolve((string Path, string? Contents) file)
         {
-            if (!OriginPaths.Inside(file, build.Folder, windows)) return null;
-            var name = OriginPaths.NameOf(file);
+            var name = OriginPaths.NameOf(file.Path);
             var loaded = processes.SelectMany(p => p.Modules).Where(m => OriginNames.Same(OriginPaths.NameOf(m.Path), name)).ToList();
             if (loaded.Count == 0 || loaded.Any(m => m.Hash == null)) return null;
-            if (Contents(file) is not { } contents || !loaded.Any(m => contents.Equals(m.Hash, StringComparison.OrdinalIgnoreCase))) return null;
-            if (tested.Any(other => !SamePath(other, file) && OriginPaths.Inside(other, build.Folder, windows) && contents.Equals(Contents(other), StringComparison.OrdinalIgnoreCase))) return null;
+            if (file.Contents is not { } contents || !loaded.Any(m => contents.Equals(m.Hash, StringComparison.OrdinalIgnoreCase))) return null;
+            // Another files file that holds the same, or one whose contents aren't known and so may: not told apart.
+            if (unreadable || files.Count(n => contents.Equals(n.Contents, StringComparison.OrdinalIgnoreCase)) > 1) return null;
             return Credit(name, contents) is { } owner && Evidence(owner) && loaded.All(m => Holds(owner, m.Hash)) ? owner : null;
         }
+        var resolved = files.Select(n => (n.Path, Owner: Resolve(n))).ToList();
+        BuiltAssembly? RanAs(string file) => resolved.FirstOrDefault(r => SamePath(r.Path, file)).Owner;
         // The projects that are the tests' own and no application's, each on what identifies that very project: its
         // file declares a test project, or the runner tested its output. Only these are ever passed over as owners
         // of what the work changed; a word of testing in a project's file, or a name it shares, passes nobody over.
