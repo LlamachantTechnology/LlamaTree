@@ -425,6 +425,12 @@ internal sealed record GivenProperties(Func<string, bool> Possibly, IReadOnlyDic
     /// <summary>The build that is tested may have been made before this command, with whatever it was given then.</summary>
     public bool Unknown { get; init; }
 
+    /// <summary>The other values an earlier step of the same check gave a property for certain: each is one more value the build that is loaded may have been given.</summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> Others { get; init; } = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Whether an earlier step of the same check may have given a property in a way that isn't read: its value then isn't known at all.</summary>
+    public Func<string, bool> Unsure { get; init; } = _ => false;
+
     /// <summary>What the command line gives the property <paramref name="name"/> for certain, or null.</summary>
     public string? Value(string name) => Certain.TryGetValue(name, out var value) ? value : null;
 }
@@ -875,29 +881,25 @@ internal static partial class DotNetOrigin
     /// process's. Either comes before what a project's file gives a property only if it is empty, and the command
     /// line before whatever the file gives.
     /// </summary>
-    public static GivenProperties Given(CheckStep step)
+    public static GivenProperties Given(CheckStep step, IReadOnlyList<CheckStep>? earlier = null)
     {
         var variables = System.Environment.GetEnvironmentVariables().Keys.Cast<object>().Select(k => k.ToString() ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
-        bool Possibly(string name) => variables.Contains(name) || step.Arguments.Any(a => a.StartsWith('@') || Regex.IsMatch(a, @"(?<!\w)" + Regex.Escape(name) + @"\s*=", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) || step.Executable.Contains('=');
-        // For certain: "dotnet test" with the property written as one ("-p:Name=value", "/p:", "-property:",
+        static bool Dotnet(CheckStep s) => Path.GetFileNameWithoutExtension(s.Executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase) && Path.GetFileName(s.Executable).Length is 6 or 10;
+        // Whether a command's own line may give a property of a name, read as widely as it can be; but for the arguments in "written", which were read whole as properties.
+        static bool Line(CheckStep s, string name, HashSet<string>? written = null) => s.Executable.Contains('=')
+            || s.Arguments.Any(a => written?.Contains(a) != true && (a.StartsWith('@') || Regex.IsMatch(a, @"(?<!\w)" + Regex.Escape(name) + @"\s*=", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)));
+        bool Possibly(string name) => variables.Contains(name) || Line(step, name);
+        // For certain: a dotnet command with the property written as one ("-p:Name=value", "/p:", "-property:",
         // "--property:"; several with ";" between), before any "--" (what follows is the tests'), with no file of
         // switches on the line (it may give the name again), and nothing in the argument that could be read another
         // way (a quote, a comma, "%", a part with no "="). A global property: no build file changes it, and it holds
-        // in every project built. The last one written holds.
-        var certain = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var dotnet = Path.GetFileNameWithoutExtension(step.Executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase) && Path.GetFileName(step.Executable).Length is 6 or 10;
-        // A command that runs tests on a build made before it ("--no-build", "dotnet vstest") says nothing of what
-        // that build was given: anything may have been, and nothing is known to have been.
-        // So does one given a property that keeps the build, or the build of the projects referred to, from being
-        // made (BuildSkipping), in any way that may be read as giving it.
-        if (!dotnet || step.Arguments.Count == 0 || step.Arguments[0] != "test" || step.Arguments.TakeWhile(a => a != "--").Any(a => a.Equals("--no-build", StringComparison.OrdinalIgnoreCase))
-            || BuildSkipping.Any(Possibly))
-            return GivenProperties.NotKnown;
-        var written = new HashSet<string>(StringComparer.Ordinal);   // the arguments read as properties, whole
-        if (!step.Arguments.Any(a => a.StartsWith('@')))
+        // in every project built, unless something between keeps it from one. Written twice with two values, it is
+        // not certain: MSBuild takes the last, but which a build was given is not asked of the order here.
+        static (Dictionary<string, string> Certain, HashSet<string> Written) Read(CheckStep s)
         {
-            var unsure = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var a in step.Arguments.TakeWhile(a => a != "--"))
+            var (certain, written, unsure) = (new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            if (!Dotnet(s) || s.Arguments.Any(a => a.StartsWith('@'))) return (certain, written);
+            foreach (var a in s.Arguments.TakeWhile(a => a != "--"))
             {
                 if (Regex.Match(a, @"^(?:-p|/p|-property|/property|--property):(.*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline) is not { Success: true } m) continue;
                 var parts = m.Groups[1].Value.Split(';', StringSplitOptions.RemoveEmptyEntries);
@@ -905,7 +907,6 @@ internal static partial class DotNetOrigin
                 foreach (var one in read.Where(r => r.Success))
                     if (read.All(r => r.Success))
                     {
-                        // Written twice with two values: MSBuild takes the last, but which a build was given is not asked of the order here.
                         if (certain.TryGetValue(one.Groups[1].Value, out var before) && before != one.Groups[2].Value) unsure.Add(one.Groups[1].Value);
                         certain[one.Groups[1].Value] = one.Groups[2].Value;
                         written.Add(a);
@@ -915,10 +916,29 @@ internal static partial class DotNetOrigin
                 if (!read.All(r => r.Success)) foreach (var name in certain.Keys.ToList()) unsure.Add(name);
             }
             foreach (var name in unsure) certain.Remove(name);
+            return (certain, written);
         }
-        bool Besides(string name) => variables.Contains(name) || step.Executable.Contains('=')
-            || step.Arguments.Any(a => !written.Contains(a) && (a.StartsWith('@') || Regex.IsMatch(a, @"(?<!\w)" + Regex.Escape(name) + @"\s*=", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)));
-        return new GivenProperties(Possibly, certain) { Besides = Besides };
+        // A command that runs tests on a build made before it ("--no-build", "dotnet vstest") says nothing of what
+        // that build was given: anything may have been, and nothing is known to have been.
+        // So does one given a property that keeps the build, or the build of the projects referred to, from being
+        // made (BuildSkipping), in any way that may be read as giving it.
+        if (!Dotnet(step) || step.Arguments.Count == 0 || step.Arguments[0] != "test" || step.Arguments.TakeWhile(a => a != "--").Any(a => a.Equals("--no-build", StringComparison.OrdinalIgnoreCase))
+            || BuildSkipping.Any(Possibly))
+            return GivenProperties.NotKnown;
+        var (certain, written) = Read(step);
+        bool Besides(string name) => variables.Contains(name) || Line(step, name, written);
+        // The steps of the same check that ran in the copy before this one: a build one of them made may be the one
+        // that is loaded, whatever this command would have built, and nothing here shows it was made again. What
+        // such a step gave for certain, where this step doesn't give the same, is one more value the property may
+        // have; what it may have given in a way that isn't read (anything on its line with the name and "=", a
+        // file of switches, a command that isn't dotnet's with the name on its line) leaves the property in doubt.
+        // Only a step's own command line is read: what a script gives the builds it starts isn't seen.
+        var read = (earlier ?? []).Select(e => (Step: e, Read: Read(e))).ToList();
+        var others = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in read.SelectMany(e => e.Read.Certain.Keys).Distinct(StringComparer.OrdinalIgnoreCase))
+            if (read.Where(e => e.Read.Certain.ContainsKey(name)).Select(e => e.Read.Certain[name]).Where(v => !(certain.TryGetValue(name, out var mine) && mine == v)).Distinct().ToList() is { Count: > 0 } values) others[name] = values;
+        bool Unsure(string name) => read.Any(e => Line(e.Step, name, e.Read.Certain.ContainsKey(name) ? e.Read.Written : null));
+        return new GivenProperties(Possibly, certain) { Besides = Besides, Others = others, Unsure = Unsure };
     }
 
     // Properties that keep a build, or the build of the projects a project refers to, from being made, as the
@@ -952,7 +972,8 @@ internal static partial class DotNetOrigin
         // environment gives it, or no build file in the copy gives it and no reference between projects does, so it
         // is Microsoft's targets', a package's or the machine's. Not one MSBuild makes from the copy's own names.
         bool Outside(string name) => !name.StartsWith("MSBuild", StringComparison.OrdinalIgnoreCase) && !OfTheCopy.Contains(name)
-            && !defined.ContainsKey(name) && !gives.Contains(name) && !givesAny && given?.Value(name) == null && !unknown;
+            && !defined.ContainsKey(name) && !gives.Contains(name) && !givesAny && given?.Value(name) == null && !unknown
+            && given?.Others.ContainsKey(name) != true && given?.Unsure(name) != true;
         // The folder a value the command line gives for certain comes to, read from the project in the folder dir: a
         // path from the root of a disk by where it lies from the copy's top, another from the project's folder. Null
         // where it can't be told (it is text as written, so a "$" in it is no property).
@@ -1009,28 +1030,36 @@ internal static partial class DotNetOrigin
             // the item is read both ways, by the value given and by the file's own, and names both files. A name no
             // file in the copy gives has the given value alone. Where the build that was loaded may have been made
             // before this command (unknown), nothing is settled either way.
-            Dictionary<string, IReadOnlyList<string>> Settle(HashSet<string> local)
+            // "chosen" holds, for each given name the copy gives too, the value taken this way: one of those given, or null for the file's own.
+            Dictionary<string, IReadOnlyList<string>> Settle(Dictionary<string, string?> chosen)
             {
                 var settled = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
                 if (own == null || given == null || unknown) return settled;
+                // A name no file in the copy gives has the value this command gives it, unless an earlier step gave it otherwise: then it is in doubt.
                 foreach (var (name, value) in given.Certain)
-                    if (!local.Contains(name) && !givesAny && !gives.Contains(name) && Global(value, dir) is { } parts) settled[name] = parts;
+                    if (!chosen.ContainsKey(name) && !given.Others.ContainsKey(name) && !given.Unsure(name) && !givesAny && !gives.Contains(name) && Global(value, dir) is { } parts) settled[name] = parts;
+                foreach (var (name, value) in chosen)
+                    if (value != null && !given.Unsure(name) && !givesAny && !gives.Contains(name) && Global(value, dir) is { } parts) settled[name] = parts;
                 foreach (var (name, value, settles) in file.Properties)
                 {
                     var certain = given.Certain.ContainsKey(name);
-                    if (certain && !local.Contains(name)) continue;
-                    if (settles && defined[name] == 1 && !SetLater(name) && !givesAny && !gives.Contains(name) && !(certain ? given.Besides(name) : possibly!(name)) && Parts(value, From(dir), true, settled) is { } parts) settled[name] = parts;
+                    if (chosen.TryGetValue(name, out var taken) ? taken != null : certain) continue;
+                    if (settles && defined[name] == 1 && !SetLater(name) && !givesAny && !gives.Contains(name) && !given.Unsure(name) && !(certain ? given.Besides(name) : possibly!(name)) && Parts(value, From(dir), true, settled) is { } parts) settled[name] = parts;
                 }
                 return settled;
             }
             // Each given name the copy gives too may have reached the build or not by itself (a reference can take
-            // one away and leave another): every choice of them is one way. More than a few, and the ways aren't
-            // gone through: nothing is certain then.
-            var both = given == null ? [] : given.Certain.Keys.Where(defined.ContainsKey).ToList();
-            if (both.Count > 4) Mark();
-            var ways = new List<Dictionary<string, IReadOnlyList<string>>>();
-            for (var choice = 0; choice < 1 << Math.Min(both.Count, 4); choice++)
-                ways.Add(Settle(both.Where((_, n) => n < 4 ? (choice >> n & 1) == 1 : true).ToHashSet(StringComparer.OrdinalIgnoreCase)));
+            // one away and leave another), and may have been given another value by an earlier step: every choice
+            // of them is one way. More than a few ways, and they aren't gone through: nothing is certain then.
+            var both = given == null ? [] : given.Certain.Keys.Concat(given.Others.Keys).Distinct(StringComparer.OrdinalIgnoreCase).Where(defined.ContainsKey)
+                .Select(name => (Name: name, Values: new string?[] { null }.Concat(given.Certain.TryGetValue(name, out var mine) ? [mine] : Array.Empty<string?>()).Concat(given.Others.TryGetValue(name, out var more) ? more : []).ToList())).ToList();
+            var choices = new List<Dictionary<string, string?>> { new(StringComparer.OrdinalIgnoreCase) };
+            foreach (var (name, values) in both)
+            {
+                if (choices.Count * values.Count > 32) { Mark(); break; }
+                choices = [.. choices.SelectMany(c => values.Select(v => new Dictionary<string, string?>(c, StringComparer.OrdinalIgnoreCase) { [name] = v }))];
+            }
+            var ways = choices.Select(Settle).ToList();
             foreach (var settled in ways)
             {
                 foreach (var (kind, include) in file.Items)

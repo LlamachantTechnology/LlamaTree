@@ -1704,6 +1704,11 @@ public class EngineeringOriginTests
         var elsewhere = Path.Combine(Path.GetDirectoryName(copy.Path)!, "somebodys-checkout", "web");
         var listed = DotNetOrigin.Manifest(copy.Path, given: DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = webDirGiven ? ["test", "-p:WebDir=" + elsewhere] : ["test"] }));
         Assert.Empty(listed.Loose!);
+        // A build step before the tests that was given the same folder changes nothing of it.
+        var after = DotNetOrigin.Manifest(copy.Path, given: DotNetOrigin.Given(new CheckStep { Executable = "dotnet", Arguments = webDirGiven ? ["test", "-p:WebDir=" + elsewhere] : ["test"] },
+            [new CheckStep { Executable = "npm", Arguments = ["ci"] }, new CheckStep { Executable = "dotnet", Arguments = webDirGiven ? ["build", "-p:WebDir=" + elsewhere, "-c", "Debug"] : ["build"] }]));
+        Assert.Empty(after.Loose!);
+        Assert.Equal(listed.Assemblies.Select(a => (a.Name, string.Join('|', a.Includes!.Select(i => i.Item + "=" + i.Pattern)))), after.Assemblies.Select(a => (a.Name, string.Join('|', a.Includes!.Select(i => i.Item + "=" + i.Pattern)))));
         var (app, tests) = (listed.Assemblies.Single(a => a.Name == "LlamaTree.dll"), listed.Assemblies.Single(a => a.Name == "LlamaTree.Tests.dll"));
         Assert.Equal((false, false, true), (app.Test, app.Mentions, tests.Test));
         // Read from the file, the folder is the copy's web folder; given on the command line as well, the items name that folder's files and
@@ -2458,6 +2463,75 @@ public class EngineeringOriginTests
         Assert.Equal(OriginState.Contradicted, stale.Loaded.State);
         Assert.NotEqual(OriginGrade.Strict, Grade(stale));
         Assert.Equal(OriginGrade.Strict, Grade(Loaded(Path.Combine(copy.Path, "shadow", "App.dll"), fresh)));
+    }
+
+    /// <summary>
+    /// What an earlier step of the same check gave its build counts for the tests' step too: the build that is
+    /// loaded may be the one made then. A name the copy's own file gives keeps that value and gains the earlier one
+    /// as one more way it may stand; a name no file gives, given otherwise before, is not taken for one from outside.
+    /// </summary>
+    [Fact]
+    public void What_an_earlier_step_gave_its_build_counts_for_the_step_that_runs_the_tests()
+    {
+        const string Changed = "src/Support/Rates.cs";
+        static CheckStep Step(string executable, params string[] arguments) => new() { Executable = executable, Arguments = [.. arguments] };
+        static GivenProperties After(CheckStep[] earlier, params string[] test) => DotNetOrigin.Given(Step("dotnet", ["test", "tests/App.Tests", .. test]), earlier);
+        const string Assigned = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Stage>../Third</Stage></PropertyGroup><ItemGroup><Compile Include=\"$(Stage)/Rates.cs\" /></ItemGroup></Project>";
+        const string Unassigned = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"$(Stage)/Rates.cs\" /></ItemGroup></Project>";
+        const string Copies = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"obj/Stage.cs\" /></ItemGroup><Target Name=\"S\" BeforeTargets=\"CoreCompile\"><Copy SourceFiles=\"$(Stage)/Rates.cs\" DestinationFiles=\"obj/Stage.cs\" /></Target></Project>";
+        static string[] Files(BuildManifest build) => [.. build.Assemblies.Single(a => a.Name == "App.dll").Includes!.Select(i => i.Pattern).Order()];
+
+        // First "dotnet build -p:Stage=../Support", then "dotnet test -p:Stage=../Elsewhere". The copy gives Stage too: all three folders may be the one built from.
+        var built = new[] { Step("dotnet", "build", "-p:Stage=../Support") };
+        var (three, decide, app) = Siblings(After(built, "-p:Stage=../Elsewhere"), Assigned);
+        Assert.Empty(three.Loose!);
+        Assert.Equal(["src/Elsewhere/Rates.cs", "src/Support/Rates.cs", "src/Third/Rates.cs"], Files(three));
+        Assert.Contains("The work changed src/App (App.dll)", decide(Changed, []).Loaded.Why);
+        Assert.Equal(OriginGrade.Unproven, Grade(decide(Changed, [])));
+        Assert.Equal(OriginGrade.Strict, Grade(decide(Changed, [app])));
+        // The same with nothing given to the tests' step.
+        var (two, decideTwo, appTwo) = Siblings(After(built), Assigned);
+        Assert.Equal(["src/Support/Rates.cs", "src/Third/Rates.cs"], Files(two));
+        Assert.Equal(OriginGrade.Unproven, Grade(decideTwo(Changed, [])));
+        Assert.Equal(OriginGrade.Strict, Grade(decideTwo(Changed, [appTwo])));
+
+        // No file gives Stage: what the tests' step gives it no longer stands alone, and nothing is certain.
+        foreach (var test in new[] { new[] { "-p:Stage=../Elsewhere" }, [] })
+        {
+            var (none, decideNone, appNone) = Siblings(After(built, test), Unassigned);
+            Assert.Contains(new Included("Compile", DotNetOrigin.Unread), none.Loose!);
+            var o = decideNone(Changed, []);
+            Assert.True(Grade(o) == OriginGrade.Unproven, "strict: " + o.Loaded.Why);
+            Assert.Equal(OriginGrade.Unproven, Grade(decideNone(Changed, [appNone])));
+            // Nor is what a Copy reads through it passed over as a property from outside the copy.
+            var (copied, decideCopied, _) = Siblings(After(built, test), Copies);
+            Assert.Contains(new Included(DotNetOrigin.Copied, DotNetOrigin.Unread), copied.Loose!);
+            Assert.Equal(OriginGrade.Unproven, Grade(decideCopied(Changed, [])));
+        }
+
+        // An earlier value that can't be read, or a command that may give the name in some way of its own: in doubt, the copy's own value too.
+        foreach (var before in new[] { Step("dotnet", "build", "-p:Stage=../Support,x"), Step("dotnet", "build", "@build.rsp"), Step("bash", "build.sh", "Stage=../Support"), Step("dotnet", "msbuild", "-p:Stage=../Sup%70ort") })
+        {
+            var (doubt, decideDoubt, appDoubt) = Siblings(After([before], "-p:Stage=../Elsewhere"), Assigned);
+            Assert.True(doubt.Loose!.Contains(new Included("Compile", DotNetOrigin.Unread)), before.Executable + " " + string.Join(' ', before.Arguments));
+            Assert.Equal(OriginGrade.Unproven, Grade(decideDoubt(Changed, [appDoubt])));
+        }
+
+        // The controls. No earlier step, an earlier step that gave the same value, and one that gave another name no item is written through: as without.
+        foreach (var earlier in new[] { Array.Empty<CheckStep>(), [Step("dotnet", "build", "/p:stage=../Elsewhere")], [Step("npm", "ci"), Step("dotnet", "build", "-c", "Release", "-p:Version=1.2.3;Deterministic=true")] })
+        {
+            var (same, decideSame, appSame) = Siblings(After(earlier, "-p:Stage=../Elsewhere"), Assigned);
+            Assert.Empty(same.Loose!);
+            Assert.Equal(["src/Elsewhere/Rates.cs", "src/Third/Rates.cs"], Files(same));
+            Assert.Equal(OriginGrade.Strict, Grade(decideSame(Changed, [])));
+            var (alone, decideAlone, appAlone) = Siblings(After(earlier, "-p:Stage=../Elsewhere"), Unassigned);
+            Assert.Empty(alone.Loose!);
+            Assert.Equal(["src/Elsewhere/Rates.cs"], Files(alone));
+            Assert.Equal(OriginGrade.Strict, Grade(decideAlone(Changed, [])));
+            var (outside, decideOutside, _) = Siblings(After(earlier, "-p:Stage=../Elsewhere"), Copies);
+            Assert.Empty(outside.Loose!);
+            Assert.Equal(OriginGrade.Strict, Grade(decideOutside(Changed, [])));
+        }
     }
 
     /// <summary>A property that names a file the build reads is read as an item is.</summary>
