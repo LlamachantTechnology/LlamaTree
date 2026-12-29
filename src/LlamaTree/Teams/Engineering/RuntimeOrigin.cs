@@ -185,8 +185,17 @@ internal static class OriginRules
     /// task's destination; under 14 a file of the name under the project's own folder was taken for its output, and
     /// names given on copying weren't read). A step graded strict under 14 may rest on that, with nothing kept that
     /// tells: read as earlier rules' too.
+    /// 16: an uncertain project's build is evidence of nothing anywhere (no test process, no test project the runner
+    /// named, no build made in the copy, no application loaded), and a step whose test process loaded a file of an
+    /// uncertain project's name is not strict whatever the work changed; no file of an assembly's name is taken for
+    /// the project's own output (under 15 an untracked one with the contents of the listed build was, which the file
+    /// copied over that build has); the commit's files are asked by name from Git's whole list, not only where the
+    /// copy is walked; the name written anywhere in a build file or on a command line of the check leaves the project
+    /// uncertain, with no expression read; and names that may be taken for one another are compared without regard
+    /// to case on every system. A step graded strict under 15 may rest on any of those, with nothing kept that tells:
+    /// read as earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 15;
+    public const int PolicyVersion = 16;
 
     public static string Grade(StepOrigin o)
     {
@@ -464,6 +473,9 @@ internal sealed record GivenProperties(Func<string, bool> Possibly, IReadOnlyDic
     /// <summary>Something on this command's line or an earlier step's, or in the environment, may send what the compiler writes elsewhere than each project's own obj.</summary>
     public bool Redirects { get; init; }
 
+    /// <summary>Everything written on the command lines of the check so far, this step's and each earlier one's, whatever the command: the program and each argument as written.</summary>
+    public IReadOnlyList<string> Lines { get; init; } = [];
+
     /// <summary>Whether an earlier step of the same check may have given a property in a way that isn't read: its value then isn't known at all.</summary>
     public Func<string, bool> Unsure { get; init; } = _ => false;
 
@@ -722,6 +734,12 @@ internal static partial class DotNetOrigin
         public List<string> References { get; } = [];
         /// <summary>Something says of a reference whether its project is built with the one that refers to it (BuildReference).</summary>
         public bool Unbuilt;
+        /// <summary>
+        /// Everything written in the file as MSBuild may read it, unparsed: each attribute's value and each element's
+        /// own text (joined across comments), as the XML reader gives them, and once more with MSBuild's "%XX" read
+        /// as the character it stands for. A name is looked for in this as text, whatever expression it is part of.
+        /// </summary>
+        public List<string> Text { get; } = [];
 
         /// <summary>
         /// The names files are given as they are put into a build's output: what an item is called on being copied
@@ -767,6 +785,12 @@ internal static partial class DotNetOrigin
         }
         catch (XmlException) { return null; }
         var file = new BuildFile();
+        foreach (var e in root.DescendantsAndSelf())
+            foreach (var written in e.Attributes().Select(a => a.Value).Append(string.Concat(e.Nodes().OfType<XText>().Select(t => t.Value))).Where(w => w.Length > 0))
+            {
+                file.Text.Add(written);
+                if (written.Contains('%') && Regex.Replace(written, "%([0-9A-Fa-f]{2})", m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString()) is var meant && meant != written) file.Text.Add(meant);
+            }
         // An element's name where it is MSBuild's (no namespace, or the one its files used to be written in), and null otherwise.
         static string? Known(XElement e) => e.Name.NamespaceName is "" or MSBuildNamespace ? e.Name.LocalName : null;
         static bool Conditioned(XElement e) => e.Attributes().Any(a => a.Name.LocalName.Equals("Condition", StringComparison.OrdinalIgnoreCase));
@@ -1098,8 +1122,9 @@ internal static partial class DotNetOrigin
             if (read.Where(e => e.Read.Certain.ContainsKey(name)).Select(e => e.Read.Certain[name]).Where(v => !(certain.TryGetValue(name, out var mine) && mine == v)).Distinct().ToList() is { Count: > 0 } values) others[name] = values;
         bool Unsure(string name) => read.Any(e => Line(e.Step, name, e.Read.Certain.ContainsKey(name) ? e.Read.Written : null));
         // Where nothing is known of the build, what the steps before gave is still one thing it may have been given, and what this line names another.
-        if (notKnown) return GivenProperties.NotKnown with { Others = others, Unsure = name => Line(step, name) || Unsure(name), Redirects = moves };
-        return new GivenProperties(Possibly, certain) { Besides = Besides, Others = others, Unsure = Unsure, Redirects = moves };
+        string[] lines = [.. (earlier ?? []).Append(step).SelectMany(s => s.Arguments.Prepend(s.Executable))];
+        if (notKnown) return GivenProperties.NotKnown with { Others = others, Unsure = name => Line(step, name) || Unsure(name), Redirects = moves, Lines = lines };
+        return new GivenProperties(Possibly, certain) { Besides = Besides, Others = others, Unsure = Unsure, Redirects = moves, Lines = lines };
     }
 
     // The options of "dotnet build" and "dotnet test" that give the build a property under another name than the
@@ -1126,8 +1151,15 @@ internal static partial class DotNetOrigin
     // what is loaded may then be a build made before, with other properties than the command's.
     private static readonly string[] BuildSkipping = ["VSTestNoBuild", "NoBuild", "BuildProjectReferences", "BuildingInsideVisualStudio", "DesignTimeBuild"];
 
-    public static BuildManifest Manifest(string folder, Func<string, bool>? tracked = null, bool? windows = null, GivenProperties? given = null)
+    public static BuildManifest Manifest(string folder, Func<string, bool>? tracked = null, bool? windows = null, GivenProperties? given = null, IEnumerable<string>? held = null)
     {
+        // Whether two names may be taken for one another is asked without regard to case on every system (a file of
+        // one may be put where the other is looked for on another system, or by a tool that doesn't tell them apart);
+        // whose a file is, and whether a list names it, goes by the name exactly as the copy's file system holds it.
+        const StringComparison Alike = StringComparison.OrdinalIgnoreCase;
+        // What every file the commit holds is called, wherever it lies: in a folder that isn't gone into, or gone by now.
+        var heldAs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in held ?? []) heldAs.TryAdd(path[(path.Replace('\\', '/').LastIndexOf('/') + 1)..], path);
         var (possibly, unknown) = (given?.Possibly, given?.Unknown == true);
         var how = windows ?? OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         // Names are compared as the copy's file system holds them: where case tells two apart, they are two.
@@ -1410,8 +1442,9 @@ internal static partial class DotNetOrigin
         if (projects.SelectMany(p => p.Includes).Concat(loose).Any(i => i.Pattern != Unread && ProjectFile(i.Pattern) && !readProjects.Contains(i.Pattern))) Mark();
         foreach (var dll in dlls)
         {
-            var named = projects.Where(p => p.Name.Equals(Path.GetFileName(dll), how)).ToList();
-            if (named.Count == 0) continue;
+            var twins = projects.Where(p => p.Name.Equals(Path.GetFileName(dll), Alike)).ToList();
+            var named = twins.Where(p => p.Name.Equals(Path.GetFileName(dll), how)).ToList();
+            if (twins.Count == 0) continue;
             if (tracked != null && tracked(Path.GetRelativePath(folder, dll).Replace('\\', '/'))) continue;
             if (OriginPaths.HashOf(dll) is not { } hash) continue;
             // A build is a project's where the build itself says so: the list of the files it wrote, which it keeps
@@ -1437,17 +1470,18 @@ internal static partial class DotNetOrigin
             }
             // The list says where a build wrote, and not whose contents lie there now: any project can send a copy of
             // its output to any folder, and one whose assembly is called the same writes over this very file. So
-            // where two or more projects in the copy build an assembly of this name (as the copy's file system
-            // compares names), whatever their files are called, a build of the name that any of their lists names is
+            // where two or more projects in the copy build an assembly of this name (names that differ only by case
+            // are one name here, on every system), whatever their files are called, a build of the name that any of their lists names is
             // any of theirs, wherever it lies, and each is given it: none is then shown loaded as its own. A project
             // whose assembly's name is its alone is the only one that writes a file of that name by building.
-            if (named.Count > 1)
+            if (twins.Count > 1)
             {
-                if (named.Any(Listed))
-                    foreach (var p in named)
+                if (twins.Any(Listed))
+                    foreach (var p in twins)
                         if (!p.Hashes.Contains(hash)) p.Hashes.Add(hash);
                 continue;
             }
+            if (named.Count == 0) continue;
             if (redirected)
             {
                 foreach (var p in named.Where(Listed))
@@ -1466,32 +1500,36 @@ internal static partial class DotNetOrigin
         // Whatever in the copy can be seen to put a file called like a project's assembly, or like the list its build
         // keeps, into some build's output other than by that project's compiling: the list beside a build says where
         // the build wrote and not what lies there now, and where an output goes can be changed by any command line, so
-        // only the name is asked, never the folder. Such a project's builds are uncertain, every one:
-        //  - a file of the name that the commit holds, wherever it lies;
+        // only the name is asked, never the folder, and without regard to case. Such a project's builds are uncertain,
+        // every one:
+        //  - a file of the name that the commit holds, wherever it lies: asked of the commit's own list of names, so
+        //    in a folder that isn't gone into, or gone by now, as much as one that was walked;
         //  - an item of any build file that names a file of the name, outright or by a pattern that takes in one lying
-        //    in the copy, unless that file is untracked and is, by its contents, the build the project's own list
-        //    names (a reference to the project's output under bin);
-        //  - a file given the name as it is copied, by what is said of an item or by a Copy task's destination.
-        // What a Copy task writes to names made from items or properties, and what a command writes, is not followed.
+        //    in the copy, whatever the file is and whatever it holds: a file of the name under the project's own bin
+        //    with the contents of its build is one more (what lies at the listed path may have been copied from it);
+        //  - a file given the name as it is copied, by what is said of an item or by a Copy task's destination;
+        //  - the name written anywhere in a build file, in any attribute or text, whatever it is part of (a property,
+        //    a transform, a condition, a command): no expression is read to see what it comes to;
+        //  - the name written anywhere on a command line of the check, this step's or an earlier one's.
+        // A name put together where it is used (from properties, or item by item) is in none of these.
         var lands = files.SelectMany(x => x.File?.Lands ?? []).ToList();
+        var texts = files.SelectMany(x => x.File?.Text ?? []).ToList();
         var items = projects.SelectMany(q => q.Includes).Concat(loose).Where(i => i.Pattern != Unread).ToList();
         string? Doubt((string Name, string Dir, bool Declares, List<string> Hashes, List<Included> Includes, bool Mentions, string File) p)
         {
             static string Last(string path) => path[(path.LastIndexOf('/') + 1)..];
-            bool Own(string path)
+            foreach (var name in new[] { p.Name, p.File + ListSuffix })
             {
-                try { return !(tracked != null && tracked(path)) && OriginPaths.HashOf(Path.Combine(folder, path.Replace('/', Path.DirectorySeparatorChar))) is { } hash && p.Hashes.Contains(hash); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
-            }
-            foreach (var (name, build) in new[] { (p.Name, true), (p.File + ListSuffix, false) })
-            {
-                var lying = alike.Where(a => Last(a).Equals(name, how)).ToList();
-                if (tracked != null && lying.FirstOrDefault(tracked) is { } held) return $"the commit holds a file called {name} ({held})";
-                if (lands.Any(l => l.Equals(name, how))) return $"a build file of the copy gives a file the name {name} as it copies it";
-                if (beyond.Any(b => b.Equals(name, how))) return $"a build file of the copy names a file called {name} outside the copy";
+                if (heldAs.TryGetValue(name, out var listed)) return $"the commit holds a file called {name} ({listed})";
+                var lying = alike.Where(a => Last(a).Equals(name, Alike)).ToList();
+                if (tracked != null && lying.FirstOrDefault(tracked) is { } kept) return $"the commit holds a file called {name} ({kept})";
+                if (lands.Any(l => l.Equals(name, Alike))) return $"a build file of the copy gives a file the name {name} as it copies it";
+                if (beyond.Any(b => b.Equals(name, Alike))) return $"a build file of the copy names a file called {name} outside the copy";
                 foreach (var i in items)
-                    if (i.Pattern.IndexOfAny(['*', '?']) < 0 ? Last(i.Pattern).Equals(name, how) && !(build && Own(i.Pattern)) : lying.Any(a => Names(i, a) && !(build && Own(a))))
-                        return $"a build file of the copy names a file called {name} ({i.Pattern}) that isn't the build its own list names";
+                    if (i.Pattern.IndexOfAny(['*', '?']) < 0 ? Last(i.Pattern).Equals(name, Alike) : lying.Any(a => Names(i, a)))
+                        return $"a build file of the copy names a file called {name} ({i.Pattern})";
+                if (texts.Any(w => w.Contains(name, Alike))) return $"a build file of the copy has {name} written in it";
+                if (given?.Lines.Any(l => l.Contains(name, Alike)) == true) return $"a command line of the check has {name} written on it";
             }
             return null;
         }
@@ -1753,6 +1791,10 @@ internal static partial class DotNetOrigin
         // says nothing (a test project can put its output in an application's folder), and neither does its name
         // (two projects can build one name). Where nothing of that name was seen loaded, or what was loaded could be
         // more than one project's, or more than one build of that name was loaded, it is taken for none's.
+        // A build counts for something (a test process, a test project named by the runner, a build made in the copy,
+        // an application loaded) only where its project's builds are certain: an uncertain one shows nothing anywhere.
+        static bool Evidence(BuiltAssembly a) => a.Uncertain == null;
+        bool Certain(string name, string hash) => byName[name].Where(a => a.Hashes.Contains(hash, StringComparer.OrdinalIgnoreCase)).ToList() is { Count: > 0 } builders && builders.All(Evidence);
         BuiltAssembly? RanAs(string file)
         {
             if (!OriginPaths.Inside(file, build.Folder, windows)) return null;
@@ -1760,7 +1802,7 @@ internal static partial class DotNetOrigin
             var loaded = processes.SelectMany(p => p.Modules).Where(m => how.Equals(OriginPaths.NameOf(m.Path), name)).ToList();
             if (loaded.Count == 0 || loaded.Any(m => m.Hash == null)) return null;
             var owners = byName[name].Where(a => loaded.Any(m => a.Hashes.Contains(m.Hash!, StringComparer.OrdinalIgnoreCase))).ToList();
-            return owners.Count == 1 && loaded.All(m => owners[0].Hashes.Contains(m.Hash!, StringComparer.OrdinalIgnoreCase)) ? owners[0] : null;
+            return owners.Count == 1 && Evidence(owners[0]) && loaded.All(m => owners[0].Hashes.Contains(m.Hash!, StringComparer.OrdinalIgnoreCase)) ? owners[0] : null;
         }
         // The projects that are the tests' own and no application's, each on what identifies that very project: its
         // file declares a test project, or the runner tested its output. Only these are ever passed over as owners
@@ -1771,13 +1813,13 @@ internal static partial class DotNetOrigin
         // projects that are all the tests' own (above). A name that suggests tests shows nothing: a project that
         // only mentions tests, or one of a name the runner tested, is loaded by a build tool as readily.
         bool TestBuild(LoadedModule m) => m.Hash != null
-            && byName[OriginPaths.NameOf(m.Path)].Where(a => a.Hashes.Contains(m.Hash, StringComparer.OrdinalIgnoreCase)).ToList() is { Count: > 0 } builders && builders.All(a => TestsOwn(a) && a.Uncertain == null);
+            && byName[OriginPaths.NameOf(m.Path)].Where(a => a.Hashes.Contains(m.Hash, StringComparer.OrdinalIgnoreCase)).ToList() is { Count: > 0 } builders && builders.All(a => TestsOwn(a) && Evidence(a));
 
         var tests = executed > 0 ? OriginFact.Shown($"{executed} test{(executed == 1 ? "" : "s")} ran.") : OriginFact.NotShown(executed == 0 ? "No test ran." : "Nothing says any test ran.");
-        var builtUnder = build.Assemblies.Where(a => under.Contains(a.Name) && a.Hashes.Count > 0).ToList();
+        var builtUnder = build.Assemblies.Where(a => under.Contains(a.Name) && a.Hashes.Count > 0 && Evidence(a)).ToList();
         var buildFact = builtUnder.Count > 0
             ? OriginFact.Shown($"{string.Join(", ", builtUnder.Select(a => $"{a.Name} ({Short(a.Hashes[0])}{(a.Hashes.Count > 1 ? $" and {a.Hashes.Count - 1} more" : "")})"))} {(builtUnder.Count == 1 ? "was" : "were")} built in the copy.")
-            : OriginFact.NotShown(build.Assemblies.Count == 0 ? "No project was found in the copy." : $"No build of {string.Join(", ", under.Order(StringComparer.Ordinal))} was found in the copy.");
+            : OriginFact.NotShown(build.Assemblies.Count == 0 ? "No project was found in the copy." : $"No build of {string.Join(", ", under.Order(StringComparer.Ordinal))} that is known to be its project's own was found in the copy.");
 
         // What is looked at for anything wrong is every process that loaded a file of a test's name, widely. What
         // counts as loaded by the tests is narrower: only what a test process (above) itself loaded.
@@ -1844,15 +1886,18 @@ internal static partial class DotNetOrigin
         static string Project(BuiltAssembly a) => a.Folder is { Length: > 0 } at ? $"{at} ({a.Name})" : a.Name;
         // Loaded as its own build: a build that may as well be another project's of the same name (one folder for every project's output) shows neither.
         // A project whose builds are uncertain (something in the copy can put another file of its name where its build is expected) is never shown loaded.
-        var unloaded = changedHere.Where(a => a.Uncertain != null || !counted.Any(m => how.Equals(m.Name, a.Name) && m.Hash != null && a.Hashes.Contains(m.Hash, StringComparer.OrdinalIgnoreCase)
-            && !byName[a.Name].Any(b => !ReferenceEquals(b, a) && b.Hashes.Contains(m.Hash, StringComparer.OrdinalIgnoreCase)))).ToList();
+        var unloaded = changedHere.Where(a => !Evidence(a) || !counted.Any(m => how.Equals(m.Name, a.Name) && m.Hash != null && a.Hashes.Contains(m.Hash, StringComparer.OrdinalIgnoreCase)
+            && !build.Assemblies.Any(b => !ReferenceEquals(b, a) && b.Name.Equals(a.Name, StringComparison.OrdinalIgnoreCase) && b.Hashes.Contains(m.Hash, StringComparer.OrdinalIgnoreCase)))).ToList();
+        // What a test process loaded under the name of a project whose builds are uncertain, whatever the work changed:
+        // the code the tests ran on is then not known to be the copy's. By name, and without regard to case.
+        var doubtful = counted.Select(m => (Module: m, Of: build.Assemblies.FirstOrDefault(a => !Evidence(a) && a.Name.Equals(m.Name, StringComparison.OrdinalIgnoreCase)))).FirstOrDefault(x => x.Of != null);
 
         OriginFact loaded;
         // Other contents than the build: stale inside the copy, another checkout outside it. A file the runner named
         // that no project here builds is the candidate's only inside the copy.
         var wrong = seen.Where(m => byName.Contains(m.Name) ? !m.Matches && m.Hash != null : !m.InCopy).ToList();
         var unread = seen.Where(m => byName.Contains(m.Name) && m.Hash == null).ToList();
-        var good = counted.Where(m => m.Matches && under.Contains(m.Name)).ToList();
+        var good = counted.Where(m => m.Matches && under.Contains(m.Name) && Certain(m.Name, m.Hash!)).ToList();
         if (wrong.Count > 0)
         {
             var w = wrong.FirstOrDefault(m => under.Contains(m.Name)) ?? wrong[0];
@@ -1871,16 +1916,21 @@ internal static partial class DotNetOrigin
             loaded = OriginFact.NotShown($"The test process loaded {unread[0].Path}, which couldn't be read afterwards to compare with the build.");
         else if (counted.Count == 0)
             loaded = OriginFact.NotShown($"{(processes.Count == 1 ? "One process" : $"{processes.Count} processes")} said what {(processes.Count == 1 ? "it" : "they")} loaded, and none of them had loaded a test project's build as the copy built it "
-                + "(a project whose file declares it one, or whose output the runner named and no other project's): which process ran the tests isn't known, so nothing that was loaded is known to be what the tests used.");
+                + "(a project whose file declares it one, or whose output the runner named and no other project's): which process ran the tests isn't known, so nothing that was loaded is known to be what the tests used."
+                + (build.Assemblies.FirstOrDefault(a => !Evidence(a) && (a.Test || tested.Any(t => a.Name.Equals(OriginPaths.NameOf(t), StringComparison.OrdinalIgnoreCase)))) is { } t
+                    ? $" No build of {t.Name} is counted as one: {t.Uncertain}, so a build may put that file where the project's own build is expected. Run the tests by their project, and give that file or the assembly another name." : ""));
+        else if (unloaded.FirstOrDefault(a => !Evidence(a)) is { } doubted)
+            loaded = OriginFact.NotShown($"The work changed {Project(doubted)}, and {doubted.Uncertain}: a build may put that file where the project's own build is expected, "
+                + "so nothing loaded under that name is known to be what the project compiles to. Give that file or the assembly another name and the build can be told apart.");
+        else if (doubtful.Of is { } unsure)
+            loaded = OriginFact.NotShown($"The test process loaded {doubtful.Module.Path}, and {unsure.Uncertain}: a build may put that file where the project's own build is expected, "
+                + $"so what the tests ran on under the name {unsure.Name} isn't known to be what the copy's project compiles to. Give that file or the assembly another name and the build can be told apart.");
         else if (good.Count == 0)
             loaded = OriginFact.NotShown($"The test process loaded none of {string.Join(", ", under.Order(StringComparer.Ordinal))}: its tests ran without the code they are there to test.");
         // The copy's build of something was loaded. That shows the tests used the work only where what was loaded is
         // what the work changed: a helper the tests lean on, loaded as built, says nothing of an application they never loaded.
         else if (work is { Paths: null })
             loaded = OriginFact.NotShown($"The test process loaded {string.Join(", ", good.Select(m => m.Name).Distinct())} as the copy built it, and Git couldn't give what the work changed, so nothing shows that this is the code the work changed.");
-        else if (unloaded.FirstOrDefault(a => a.Uncertain != null) is { } doubted)
-            loaded = OriginFact.NotShown($"The work changed {Project(doubted)}, and {doubted.Uncertain}: a build may put that file where the project's own build is expected, "
-                + "so nothing loaded under that name is known to be what the project compiles to. Give that file or the assembly another name and the build can be told apart.");
         else if (unloaded.Count > 0)
             loaded = OriginFact.NotShown($"The work changed {string.Join(", ", unloaded.Select(Project))}, and the test process loaded {string.Join(", ", good.Select(m => m.Name).Distinct())} and not {string.Join(", ", unloaded.Select(a => a.Name))} as the copy built it: "
                 + "its tests ran without the code the work changed.");

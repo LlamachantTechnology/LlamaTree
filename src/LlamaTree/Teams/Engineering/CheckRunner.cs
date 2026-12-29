@@ -368,7 +368,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                         else
                         {
                             tracked ??= await TrackedAsync(repo, tree, ct);
-                            var build = DotNetOrigin.Manifest(folder, tracked.Contains, given: DotNetOrigin.Given(step, [.. profile.Steps.Take(i)]));
+                            var build = DotNetOrigin.Manifest(folder, tracked.Contains, given: DotNetOrigin.Given(step, [.. profile.Steps.Take(i)]), held: tracked);
                             var named = cut ? [] : TestReports.Tested(ran.Output);
                             if (since != null && since != commit) work ??= new WorkChanged(await CandidateBuilder.ChangesAsync(repo, since, commit));
                             kept.Origin = DotNetOrigin.Decide(i, build, DotNetOrigin.Loads(trace, [.. build.Assemblies.Select(a => a.Name), .. named.Select(OriginPaths.NameOf)]), named, count.Executed, work: work) with { Behaviour = StepOrigin.BehaviourNotAsked };

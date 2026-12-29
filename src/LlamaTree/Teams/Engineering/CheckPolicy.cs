@@ -82,7 +82,12 @@ internal static class CheckPolicy
     /// one name a build of that name is any of theirs, whatever their files are called (a strict grade given under 13 could rest on another project's output
     /// copied over the application's build). 15: whatever in the copy can be seen to put a file of a
     /// project's assembly's name into a build's output leaves that project's builds uncertain (a strict grade given
-    /// under 14 could rest on an older file of the name copied over the application's build). It goes
+    /// under 14 could rest on an older file of the name copied over the application's build), 16: an uncertain
+    /// project's build is evidence of nothing anywhere, no file of an assembly's name is taken for the project's own
+    /// output, the commit's files are asked by name from Git's whole list, and the name written anywhere in a build
+    /// file or on a command line of the check leaves the project uncertain, without regard to case (a strict grade
+    /// given under 15 could rest on a file copied over the application's build and then referred to, on one written
+    /// inside an expression, or on an uncertain build loaded where the work changed only tests). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.
