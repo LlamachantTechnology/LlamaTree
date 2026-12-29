@@ -271,6 +271,8 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
             }
             case "team_retry":
                 return t.Retry(session, Arg("member"));
+            case "team_read":
+                return t.Read(session, Arg("file"), args.TryGetProperty("from", out var start) && start.ValueKind == JsonValueKind.Number ? (int)Math.Clamp(start.GetDouble(), 0, int.MaxValue) : 0);
             case "team_answer":
                 return t.Answer(session, Arg("handoff"), Arg("answer"), Arg("verdict"));
             case "workflow_design":
@@ -570,7 +572,7 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
 
     /// <summary>
     /// A team's tools: the lead's (team_run and the rest, which say so when the session isn't running a workflow), a
-    /// collaborator's (team_answer), and workflow_design. Kept short: every agent session carries them.
+    /// collaborator's (team_answer), team_read for both, and workflow_design. Kept short: every agent session carries them.
     /// </summary>
     private const string TeamToolsJson = """
           {
@@ -632,6 +634,17 @@ internal sealed class PanelMcp(PanelStore store, Relay.RelayHub? relay = null, R
               "type": "object",
               "properties": {
                 "member": { "type": "string", "description": "The collaborator to retry; leave it out for everyone who failed." }
+              }
+            }
+          },
+          {
+            "name": "team_read",
+            "description": "For anyone in a LlamaTree team: reads in full what a team message cut short (the task, or something handed in). Without file, lists what there is.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "file": { "type": "string", "description": "Its name, as the message or the list gives it." },
+                "from": { "type": "number", "description": "The character to read on from, when an earlier call gave only part of it." }
               }
             }
           },

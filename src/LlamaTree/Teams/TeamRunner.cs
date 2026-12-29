@@ -323,6 +323,49 @@ internal sealed class TeamRunner
         return Told(lead);
     }
 
+    // ---------------------------------------------------------------- for the lead and its collaborators
+
+    /// <summary>The most team_read gives at once, in characters: agents cut a longer tool result short themselves.</summary>
+    internal const int MaxRead = 20_000;
+
+    /// <summary>
+    /// team_read: what the session's own team has kept whole (the task, everything handed in): a list of it, or
+    /// <paramref name="file"/>'s text from the character <paramref name="from"/> on. The files are outside the agents'
+    /// folders, where some ask the person before they read; through here nobody has to.
+    /// </summary>
+    public string Read(string session, string? file, int from = 0)
+    {
+        var folder = NotesFolder(TeamOf(session) ?? throw new ControlException("This session isn't in a team, so there's nothing for it to read here."));
+        List<FileInfo> kept;
+        try { kept = folder != null && Directory.Exists(folder) ? [.. new DirectoryInfo(folder).GetFiles("*.md").OrderBy(f => f.Name, StringComparer.Ordinal)] : []; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new ControlException("What the team has kept can't be read: " + ex.Message); }
+        string Listed() => string.Join('\n', kept.Select(f => "- " + Path.GetFileNameWithoutExtension(f.Name)));
+        if (kept.Count == 0) return "Nothing has been kept for this team yet.";
+        if (Text(file) is not { } asked) return "Kept for this team, oldest first (team_read with file reads one):\n" + Listed();
+
+        // Only ever one of the names listed, so a path can't lead out of the team's folder.
+        if (asked.EndsWith(".md", StringComparison.OrdinalIgnoreCase)) asked = asked[..^3];
+        var found = kept.FirstOrDefault(f => Path.GetFileNameWithoutExtension(f.Name).Equals(asked, StringComparison.OrdinalIgnoreCase))
+            ?? throw new ControlException("This team has nothing kept by that name. What there is:\n" + Listed());
+        string text;
+        try { text = File.ReadAllText(found.FullName); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new ControlException("It can't be read: " + ex.Message); }
+        from = Math.Clamp(from, 0, text.Length);
+        if (from > 0 && from < text.Length && char.IsLowSurrogate(text[from])) from--;
+        var end = Math.Min(text.Length, from + MaxRead);
+        if (end < text.Length && char.IsLowSurrogate(text[end])) end--;   // not in the middle of an emoji
+        return text[from..end] + (end < text.Length ? $"\n… (characters {from} to {end} of {text.Length}: call team_read again with from {end} for more)" : "");
+    }
+
+    /// <summary>The lead of the team <paramref name="session"/> is in, as its lead or a collaborator; null when it's in none.</summary>
+    private string? TeamOf(string session) =>
+        store.IsLead(session) ? session
+        : store.OfCollaborator(session)?.Team.Lead
+        // Just started for a member: it can be at work before the team has noted which session it is.
+        ?? store.All().Select(t => t.Lead).FirstOrDefault(lead =>
+            store.Read(lead, t => t.Collaborators.Any(m => m.Session == null && m.State is TeamMember.Working or TeamMember.Asking))
+            && control.Children(lead).Any(c => c.Session.Id == session));
+
     // ---------------------------------------------------------------- a collaborator's tool
 
     /// <summary>
