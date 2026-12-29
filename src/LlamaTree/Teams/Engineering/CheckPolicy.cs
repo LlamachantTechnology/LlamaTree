@@ -53,7 +53,10 @@ internal static class CheckPolicy
     /// names it, whatever it is called and wherever it lies, and a text file or a picture inside a project's folder
     /// is that project's and no documentation (a strict grade given under 4 could have passed either over). 6: a
     /// changed file must be some project's for certain, with all that may build it in read, and a project is the
-    /// tests' own only on what identifies that very project (a strict grade given under 5 could rest on less). It goes
+    /// tests' own only on what identifies that very project (a strict grade given under 5 could rest on less). 7:
+    /// only a test process's own loads count, a file the runner named is the project whose build was loaded, and
+    /// build files are read as XML with whatever isn't understood held in doubt (a strict grade given under 6 could
+    /// rest on another process's loads, or on an item or a declaration missed for how it was written). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.
