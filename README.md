@@ -7,7 +7,16 @@
 
 **[llamatree.dev](https://llamatree.dev)**
 
-LlamaTree is a free, open-source desktop app for Windows and Linux that runs your AI agents side by side in one window: Claude Code, Codex, Antigravity, Grok, OpenCode, or any command-line program. It shows which session needs you, and gives each one a Visual Studio–style Git Changes / Git Repository view and diff viewer for its worktree. Sessions run on this computer or on your servers.
+Run more than one AI coding agent and you end up juggling terminal windows, missing the one that's waiting on you, and copying answers from one agent to the next. LlamaTree puts them all in one window and lets them work together.
+
+- **Missing the one waiting on you?** Its dot turns pink, and it can chime and notify you too. [Status dots](docs/sessions.md#status-dots)
+- **Copying answers between agents?** Sessions ask each other directly, with your OK, even across AIs. [Messages](docs/panels.md#messages-between-sessions)
+- **Want a second opinion?** A workflow has one AI write while others review and test it, step by step. [Workflows](docs/teams.md)
+- **Not sure what each one changed?** Its Git changes and diffs are right beside it. [Git](docs/git.md)
+- **Agents editing the same files?** Start each one in its own worktree on a new branch. [Getting started](docs/getting-started.md)
+- **Lost track of a conversation?** Pick old ones back up, and search what your sessions said. [Conversations](docs/sessions.md#each-session-has-its-own-conversation)
+
+LlamaTree is a free, open-source desktop app for Windows, macOS and Linux that runs your AI agents side by side in one window: Claude Code, Codex, Antigravity, Grok, OpenCode, or any command-line program. It shows which session needs you, and gives each one a Visual Studio–style Git Changes / Git Repository view and diff viewer for its worktree. Sessions run on this computer or on your servers.
 
 It runs the agents you already have, unchanged, in real terminals, with your own plans: there's no account and nothing to pay. See [AI agents](docs/agents.md) for what each agent gets. *Formerly Claude Terminals.*
 
