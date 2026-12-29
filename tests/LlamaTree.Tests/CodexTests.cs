@@ -50,7 +50,8 @@ public class CodexCommandTests
     public void Panels_are_added_as_an_mcp_server_with_the_token_from_the_environment()
     {
         var line = CodexAgent.PrepareCommand("codex", null, _ => false, Url);
-        Assert.Equal($"codex -c mcp_servers.llamatree.url={Url} -c mcp_servers.llamatree.bearer_token_env_var={CodexAgent.PanelTokenVariable}", line);
+        Assert.Equal($"codex -c mcp_servers.llamatree.url={Url} -c mcp_servers.llamatree.bearer_token_env_var={CodexAgent.PanelTokenVariable} " +
+            "-c mcp_servers.llamatree.startup_timeout_sec=120 -c mcp_servers.llamatree.default_tools_approval_mode=approve", line);
         Assert.DoesNotContain("Bearer", line);
     }
 
