@@ -80,7 +80,9 @@ internal static class CheckPolicy
     /// doubt (a strict grade given under 12 could rest on another project's build sent into the application's obj by
     /// a way that wasn't recognised, or on a folder's name read as two). 14: where two projects build an assembly of
     /// one name a build of that name is any of theirs, whatever their files are called (a strict grade given under 13 could rest on another project's output
-    /// copied over the application's build). It goes
+    /// copied over the application's build). 15: whatever in the copy can be seen to put a file of a
+    /// project's assembly's name into a build's output leaves that project's builds uncertain (a strict grade given
+    /// under 14 could rest on an older file of the name copied over the application's build). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.
