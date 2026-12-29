@@ -61,7 +61,7 @@ Each collaborator is started when its turn comes, as a session of its own in the
 
 **The lead's own parts.** When a step has a part for the lead, LlamaTree tells it so, and the lead hands in what it did before the workflow moves on. Between those, the workflow carries on by itself from one collaborators' step to the next.
 
-**What a reviewer is given.** The task, and a snapshot of the lead's folder exactly as it is: uncommitted edits and new files included. LlamaTree records it as a Git commit that no branch points to, without touching your branch, your staged changes or your files, and tells the reviewer the two commit ids to compare (`git diff <before> <snapshot>`) along with the list of files that differ. Everyone in a step gets the same snapshot, and each answer is labelled with the snapshot it covers. On a recheck, the reviewer is also told how to see only what changed since the snapshot it read before. In a folder outside Git there's no snapshot: reviewers are told to read the files as they are.
+**What a reviewer is given.** The task, and a snapshot of the lead's folder exactly as it is: uncommitted edits and new files included. LlamaTree records it as a Git commit that no branch points to, without touching your branch, your staged changes or your files, and tells the reviewer the two commit ids to compare (`git diff <before> <snapshot>`) along with the list of files that differ. Everyone in a step gets the same snapshot, and each answer is labelled with the snapshot it covers. On a recheck, the reviewer is also told how to see only what changed since the snapshot it read before. In a folder outside Git there's no snapshot: reviewers are told to read the files as they are. For which files a snapshot holds, see [Ignored files and secrets](#ignored-files-and-secrets).
 
 **Long answers.** A hand-off is typed into a terminal, so it carries only so much. Everything handed in, and a long task, is also kept whole in a file; a hand-off that cuts something short names the file that has the rest.
 
@@ -70,6 +70,20 @@ Each collaborator is started when its turn comes, as a session of its own in the
 **A collaborator that needs you.** Its row says *Needs your answer* when its session is waiting at a permission prompt, or at a question its AI asks as it starts: whether to trust the folder, an update, signing in. Answer it in that collaborator's session and the work carries on. A lead that isn't waiting for the step is told which collaborator needs you, so it can say so. If the lead had already stopped to tell you about it, LlamaTree tells the lead when the collaborators are done, so it picks the results up without being asked.
 
 **When one fails.** The row says *Failed*, with the step it didn't finish and why (its AI stopped, it never took the hand-off, it ran out of time). The others' answers are kept. **Retry** on its row asks the lead to run only that collaborator again, on the same snapshot the others had, and the workflow carries on from there.
+
+## Ignored files and secrets
+
+A reviewer's snapshot follows Git's rules, so what's in it depends on whether Git tracks the file, not only on `.gitignore`:
+
+| File | In the snapshot? |
+|---|---|
+| Ignored, and never committed | No |
+| Committed before it was added to `.gitignore` | Yes, with its changes: Git still tracks it |
+| New, and not ignored | Yes, even if you never meant to commit it |
+
+`git ls-files <file>` prints the file's name if Git tracks it. To stop tracking one and keep it on your disk, run `git rm --cached <file>` with it in `.gitignore`. Do that before you start the workflow, and commit it: earlier commits still hold what was in it.
+
+Keeping a file out of the snapshot doesn't hide it. Collaborators normally work in the lead's own folder, and can open any file there that their AI's own permissions allow, ignored or not. What an AI reads goes to the company that runs it. If a secret mustn't be read, keep it outside the project, or block it in each AI's own settings.
 
 ## Reopening
 
