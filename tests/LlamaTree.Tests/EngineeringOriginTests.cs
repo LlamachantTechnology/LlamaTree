@@ -504,14 +504,15 @@ public class EngineeringOriginTests
             var o = DotNetOrigin.Decide(0, build, [Host((tests, NewTests), (p.TestBin(p.Copy, "app.dll"), lower))], [tests], 3, windows, new WorkChanged([new ChangedPath("src/App/Booking.cs", "M")]));
             // On Windows one folder holds one of the two names, and the file loaded can't be told from the other's by its name: its contents are lib/app's build, not src/App's.
             Assert.Equal((OriginGrade.Unproven, OriginState.NotShown), (Grade(o), o.Loaded.State));
-            Assert.Contains("The work changed src/App (App.dll)", o.Loaded.Why);
-            // Without the work asked after, to the letter: app.dll is a build of the copy, and App.dll is no part of it.
+            // Two names that may be taken for one another are nobody's on any system: what was loaded under either isn't credited.
+            Assert.Contains("more than one project in the copy builds an assembly whose name is app.dll or may be taken for it", o.Loaded.Why);
+            // Without the work asked after it is the same: app.dll matches a build of the copy, and is credited to neither project.
             var plain = DotNetOrigin.Decide(0, build, [Host((tests, NewTests), (p.TestBin(p.Copy, "app.dll"), lower))], [tests], 3, windows);
-            Assert.Equal(OriginGrade.Strict, Grade(plain));
+            Assert.Equal(OriginGrade.Unproven, Grade(plain));
             Assert.Contains(plain.Modules!, m => m is { Name: "app.dll", Matches: true });
-            // The other's contents under this one's name is the wrong code to the letter; on Windows it is a build of that name.
+            // The other's contents under this one's name is the wrong code to the letter; on Windows it is a build of that name, and credited to neither.
             var swapped = DotNetOrigin.Decide(0, build, [Host((tests, NewTests), (p.TestBin(p.Copy, "app.dll"), New))], [tests], 3, windows);
-            Assert.Equal(windows ? OriginGrade.Strict : OriginGrade.NotCandidate, Grade(swapped));
+            Assert.Equal(windows ? OriginGrade.Unproven : OriginGrade.NotCandidate, Grade(swapped));
         }
     }
 
@@ -1405,9 +1406,10 @@ public class EngineeringOriginTests
             DotNetOrigin.Decide(0, build, [Host((ran, NewTests), (p.In(p.Copy, "tests/Suite/bin/Debug/net10.0/Support.dll"), helper))], [named], 3, windows, new WorkChanged([new ChangedPath(changed, "M")]));
         var application = Twice(twice, "src/Suite/Engine.cs", ran);
         Assert.True(Grade(application) == OriginGrade.Unproven, "strict: " + application.Loaded.Why);
-        Assert.Contains("The work changed src/Suite (Suite.dll)", application.Loaded.Why);
-        // The project whose file it is: the tests' own.
-        Assert.Equal(OriginGrade.Strict, Grade(Twice(twice, "tests/Suite/SuiteTests.cs", ran)));
+        // Two projects of one name: the name is nobody's, whatever their builds hold, so the file the runner named identifies no test project.
+        Assert.Contains("none of them had loaded a test project's build", application.Loaded.Why);
+        // Nor is it the tests' own for a change to the tests: a copy that is read gives each of the two the other's builds, and one told apart by hand is credited no more.
+        Assert.Equal(OriginGrade.Unproven, Grade(Twice(twice, "tests/Suite/SuiteTests.cs", ran)));
         // Named where neither project's folder is above it (one folder for every project's output): it is neither's for certain, and neither is passed over.
         var shared = p.In(p.Copy, "artifacts/bin/Suite.dll");
         var either = DotNetOrigin.Decide(0, twice, [Host((shared, NewTests), (p.In(p.Copy, "artifacts/bin/Support.dll"), helper))], [shared], 3, windows, new WorkChanged([new ChangedPath("src/Suite/Engine.cs", "M")]));
@@ -1487,9 +1489,10 @@ public class EngineeringOriginTests
             DotNetOrigin.Decide(0, build, [Host([(ran, NewTests), (p.In(p.Copy, "src/Suite/out/Support.dll"), helper), .. loaded])], [ran], 3, windows, new WorkChanged([new ChangedPath(changed, "M")]));
         var application = Decide(twice, "src/Suite/Engine.cs");
         Assert.True(Grade(application) == OriginGrade.Unproven, "strict: " + application.Loaded.Why);
-        Assert.Contains("The work changed src/Suite (Suite.dll)", application.Loaded.Why);
-        // The tests' own project is the one whose build was loaded: its files are the tests'.
-        Assert.Equal(OriginGrade.Strict, Grade(Decide(twice, "tests/Suite/SuiteTests.cs")));
+        // Two projects of one name: the name is nobody's, whatever their builds hold, so the file the runner named identifies no test project.
+        Assert.Contains("none of them had loaded a test project's build", application.Loaded.Why);
+        // Nor for a change to the tests: with two projects of the name, what was loaded under it is credited to neither, whatever their builds hold.
+        Assert.Equal(OriginGrade.Unproven, Grade(Decide(twice, "tests/Suite/SuiteTests.cs")));
         // Where the loaded contents may be either project's (both built the same), neither is passed over.
         var same = new BuildManifest(p.Copy,
         [
@@ -3236,8 +3239,9 @@ public class EngineeringOriginTests
             NotStrict(o);
             Assert.Contains("suite.DLL", o.Loaded.Why);
             NotStrict(Decide(doubted, "tests/Other.Tests/Case.cs", [], Tests(), Support(), (At("tests/Other.Tests/bin/Suite%2Edll"), Hash(Built))));
-            // The control: with nothing in doubt the same loading is what it was.
-            Strict(Decide(Read(), "tests/Other.Tests/Case.cs", [], Tests(), Support(), other));
+            // With nothing in doubt: where the system holds the two names for one it is the application's build, loaded; where it tells them apart it is a file under a name that may be taken for the application's, and not strict.
+            if (windows) Strict(Decide(Read(), "tests/Other.Tests/Case.cs", [], Tests(), Support(), other)); else NotStrict(Decide(Read(), "tests/Other.Tests/Case.cs", [], Tests(), Support(), other));
+            Strict(Decide(Read(), "tests/Other.Tests/Case.cs", [], Tests(), Support()));
         }
         if (part == 4)
         {
@@ -3293,6 +3297,244 @@ public class EngineeringOriginTests
             Assert.False(Marked(without));
             Strict(Decide(without, "src/Suite/Engine.cs", [], Suite(), Tests(), Support()));
             Assert.False(Marked(Read(DotNetOrigin.Given(later, earlier, new Dictionary<string, string> { ["PATH"] = "x", ["HOME"] = "y" }))));
+        }
+    }
+
+    /// <summary>
+    /// What can't be told apart, and what wasn't found, is left out of strict and not worked out: a file loaded or
+    /// named under a name that may be taken for a project's assembly's and isn't it to the letter, or with a "%" in its
+    /// path; a name more than one project may have; a name with MSBuild's escaping in it; a solution that names
+    /// anything the reader hasn't read. Contradictions stay contradictions, and the ordinary cases stay strict.
+    /// </summary>
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(true, 2)]
+    [InlineData(true, 3)]
+    [InlineData(true, 4)]
+    [InlineData(false, 1)]
+    [InlineData(false, 2)]
+    [InlineData(false, 3)]
+    [InlineData(false, 4)]
+    public void What_cant_be_told_apart_or_wasnt_found_is_left_out_of_strict(bool windows, int part)
+    {
+        using var copy = new TempFolder();
+        using var traces = new TempFolder();
+        void Write(string path, string text)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(copy.Path, path))!);
+            File.WriteAllText(Path.Combine(copy.Path, path), text);
+        }
+        const string Library = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+        const string Built = "src/Suite/obj/Debug/net11.0/Suite.dll";
+        static string Called(string name, string body = "") => $"<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>{name}</AssemblyName></PropertyGroup>{body}</Project>";
+        Write("src/Suite/Suite.csproj", Library);
+        Write("src/Support/Support.csproj", Library);
+        Write("compat/Suite/Compat.csproj", Called("Compat"));
+        Write("tests/Other.Tests/Other.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /><ProjectReference Include=\"../../src/Suite/Suite.csproj\" /></ItemGroup></Project>");
+        Write(Built, "the application's");
+        KeepList(copy.Path, Built, "Suite.csproj");
+        foreach (var (dll, by) in new[] { ("src/Support/obj/Support.dll", "Support.csproj"), ("tests/Other.Tests/obj/Other.Tests.dll", "Other.Tests.csproj") })
+        {
+            Write(dll, "built: " + dll);
+            KeepList(copy.Path, dll, by);
+        }
+        // The copies of each build beside the tests, as a build leaves them, and one stale file.
+        Write("tests/Other.Tests/bin/Suite.dll", "the application's");
+        Write("tests/Other.Tests/bin/Support.dll", "built: src/Support/obj/Support.dll");
+        Write("tests/Other.Tests/bin/Other.Tests.dll", "built: tests/Other.Tests/obj/Other.Tests.dll");
+        Write("tests/Other.Tests/bin/stale.bin", "an older one");
+        string Hash(string path) => OriginPaths.HashOf(Path.Combine(copy.Path, path))!;
+        // Where "/" alone parts a path, a path is inside the copy by the letter: written with it from the copy's folder on.
+        string At(string path) => windows ? Path.Combine(copy.Path, path.Replace('/', Path.DirectorySeparatorChar)) : copy.Path + "/" + path;
+        static CheckStep Step(params string[] arguments) => new() { Executable = "dotnet", Arguments = [.. arguments] };
+        var none = new Dictionary<string, string>();
+        var test = Step("test", "tests/Other.Tests");
+        var plain = DotNetOrigin.Given(test, [Step("build", "src/Suite/Suite.csproj")], none);
+        BuildManifest Read(GivenProperties? given = null, params string[] held) => DotNetOrigin.Manifest(copy.Path, held.Contains, windows, given ?? plain, held);
+        (string, string?) Suite() => (At("tests/Other.Tests/bin/Suite.dll"), Hash(Built));
+        (string, string?) Tests() => (At("tests/Other.Tests/bin/Other.Tests.dll"), Hash("tests/Other.Tests/obj/Other.Tests.dll"));
+        (string, string?) Support() => (At("tests/Other.Tests/bin/Support.dll"), Hash("src/Support/obj/Support.dll"));
+        string stale = Hash("tests/Other.Tests/bin/stale.bin");
+        StepOrigin Decide(BuildManifest build, string changed, string[] tested, params (string, string?)[] loaded) => DotNetOrigin.Decide(0, build, [Host(loaded)], tested, 3, windows, new WorkChanged([new ChangedPath(changed, "M")]));
+        void Unproven(StepOrigin o) => Assert.True(Grade(o) == OriginGrade.Unproven, Grade(o) + ": " + o.Loaded.Why);
+        void Strict(StepOrigin o) => Assert.True(Grade(o) == OriginGrade.Strict, "not strict: " + o.Loaded.Why);
+        bool Doubted(BuildManifest build, string name = "Suite.dll") => build.Assemblies.Single(a => a.Name == name).Uncertain != null;
+        bool Marked(BuildManifest build) => build.Loose!.Any(i => i.Pattern == DotNetOrigin.Unread);
+        const string Tests_ = "tests/Other.Tests/Case.cs", App = "src/Suite/Engine.cs";
+
+        // The controls: nothing in doubt; a change to the application with it loaded, a change to the tests alone, and the
+        // same with each file loaded from a copy of it elsewhere, as a runner that copies what it tests first loads them.
+        Assert.False(Doubted(Read()));
+        Assert.False(Marked(Read()));
+        Strict(Decide(Read(), App, [], Suite(), Tests(), Support()));
+        Strict(Decide(Read(), Tests_, [], Suite(), Tests(), Support()));
+        Strict(Decide(Read(), Tests_, [], Tests(), Support()));
+        Strict(Decide(Read(), App, [Tests().Item1], Suite(), Tests(), Support()));
+        Strict(Decide(Read(), App, [], ("/shadow/1/Suite.dll", Hash(Built)), ("/shadow/1/Other.Tests.dll", Tests().Item2), ("/shadow/1/Support.dll", Support().Item2)));
+
+        if (part == 1)
+        {
+            // A file loaded under a name that is the application's assembly's but for case, with other contents than its
+            // build: where the system holds the two names for one it is the wrong code, as ever; where it tells them apart
+            // the file is another one, and which of them the tests used isn't known. Never passed over.
+            var other = Decide(Read(), Tests_, [], Tests(), Support(), (At("tests/Other.Tests/bin/suite.DLL"), stale));
+            Assert.Equal(windows ? OriginGrade.NotCandidate : OriginGrade.Unproven, Grade(other));
+            if (!windows) Assert.Contains("may be taken for Suite.dll", other.Loaded.Why);
+            // With the build's own contents, or unread, it is still a file of another name where names are told apart.
+            foreach (var hash in new[] { Hash(Built), null })
+            {
+                var o = Decide(Read(), Tests_, [], Tests(), Support(), (At("tests/Other.Tests/bin/suite.DLL"), hash));
+                if (!windows || hash == null) Unproven(o);
+                else Strict(o);
+            }
+            // Beside the application's own file, loaded as built, too.
+            if (!windows) Unproven(Decide(Read(), App, [], Suite(), Tests(), Support(), (At("tests/Other.Tests/bin/suite.DLL"), stale)));
+            // A file the runner names under a name that may be taken for a project's: that project is no application the
+            // tests are held to have loaded, and the name is nobody's to the letter.
+            var named = Decide(Read(), Tests_, [Tests().Item1, At("tests/Other.Tests/bin/support.DLL")], Tests(), Support());
+            if (windows) Assert.True(Grade(named) != OriginGrade.Strict || !named.Loaded.Why.Contains("Support.dll (")); else Unproven(named);
+            // A "%" anywhere in the path of a file loaded or named: not read further, and not strict.
+            Unproven(Decide(Read(), Tests_, [], Tests(), Support(), (At("tests/Other.Tests/bin/Suite%2Edll"), stale)));
+            Unproven(Decide(Read(), Tests_, [], Tests(), Support(), (At("tests/Other.Tests/bin/100%/Support.dll"), Support().Item2)));
+            Unproven(Decide(Read(), Tests_, [At("tests/Other.Tests/bin%20x/Other.Tests.dll")], Tests(), Support()));
+        }
+        if (part == 2)
+        {
+            // The same from what a process wrote: the loader's events name each file, and a file whose name is the
+            // application's assembly's once MSBuild's escaping is taken off, or but for case, comes through to the decision.
+            Write("tests/Other.Tests/bin/Suite%2Edll", "an older one");
+            StepOrigin Traced(string changed, params string[] paths)
+            {
+                foreach (var old in Directory.GetFiles(traces.Path)) File.Delete(old);
+                File.WriteAllBytes(Path.Combine(traces.Path, "load-1.nettrace"), Encoding.Unicode.GetBytes("Nettrace\0" + string.Join('\0', paths) + "\0"));
+                var build = Read();
+                var loads = DotNetOrigin.Loads(traces.Path, [.. build.Assemblies.Select(a => a.Name)]);
+                return DotNetOrigin.Decide(0, build, loads, [], 3, windows, new WorkChanged([new ChangedPath(changed, "M")]));
+            }
+            Strict(Traced(Tests_, Tests().Item1, Support().Item1, At("tests/Other.Tests/bin/readme.txt")));
+            Strict(Traced(App, Tests().Item1, Support().Item1, Suite().Item1));
+            var escaped = Traced(Tests_, Tests().Item1, Support().Item1, At("tests/Other.Tests/bin/Suite%2Edll"));
+            Unproven(escaped);
+            Assert.Contains("Suite%2Edll", escaped.Loaded.Why);
+            Assert.Contains(At("tests/Other.Tests/bin/Suite%2Edll"), DotNetOrigin.ModulePaths(Encoding.Unicode.GetBytes(At("tests/Other.Tests/bin/Suite%2Edll") + "\0")));
+            // What a process wrote that can't be read, or not whole, is not passed over: the process is kept as one whose loads aren't all known, and nothing is strict.
+            Strict(Traced(Tests_, Tests().Item1, Support().Item1));
+            using (new FileStream(Path.Combine(traces.Path, "load-1.nettrace"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var locked = DotNetOrigin.Loads(traces.Path, [.. Read().Assemblies.Select(a => a.Name)]);
+                Assert.True(Assert.Single(locked).Partial);
+                Unproven(DotNetOrigin.Decide(0, Read(), [Host(Tests(), Support()), .. locked], [], 3, windows, new WorkChanged([new ChangedPath(Tests_, "M")])));
+            }
+            var some = DotNetOrigin.Decide(0, Read(), [new ProcessLoads("load-7.nettrace", [new LoadedModule(Tests().Item1, Tests().Item2), new LoadedModule(Support().Item1, Support().Item2)], Partial: true)], [], 3, windows, new WorkChanged([new ChangedPath(Tests_, "M")]));
+            Unproven(some);
+            Assert.Contains("load-7.nettrace", some.Loaded.Why);
+            // A path longer than most systems allow is a path all the same.
+            var deep = "C:/" + string.Join("/", Enumerable.Repeat("a-folder-with-a-long-name", 300)) + "/Suite.dll";
+            Assert.Contains(deep, DotNetOrigin.ModulePaths(Encoding.Unicode.GetBytes(deep + "\0")));
+            // A file that is there under the other spelling only where the system tells the two apart; named so in the trace either way.
+            var cased = Traced(Tests_, Tests().Item1, Support().Item1, At("tests/Other.Tests/bin/suite.DLL"));
+            Assert.True(Grade(cased) != OriginGrade.Strict || windows, "strict: " + cased.Loaded.Why);
+        }
+        if (part == 3)
+        {
+            // Two projects whose assemblies' names may be taken for one another: nothing loaded under the name is either's,
+            // whatever each one's builds hold. (Read from a copy, each is given the other's builds; here they are told apart by
+            // their contents, and it changes nothing.)
+            string a = new('a', 64), b = new('b', 64), tests = new('c', 64), helper = new('d', 64);
+            foreach (var twin in new[] { "suite.dll", "Suite.dll" })
+            {
+                var twins = new BuildManifest(copy.Path, [new BuiltAssembly("Suite.dll", false, [a], "src/Suite"), new BuiltAssembly(twin, false, [b], "lib/suite"), new BuiltAssembly("Support.dll", false, [helper], "src/Support"), new BuiltAssembly("Other.Tests.dll", true, [tests], "tests/Other.Tests")]);
+                Unproven(Decide(twins, App, [], (Suite().Item1, a), (Tests().Item1, tests), (Support().Item1, helper)));
+                Unproven(Decide(twins, Tests_, [], (Suite().Item1, a), (Tests().Item1, tests), (Support().Item1, helper)));
+            }
+            // And a test project that shares its name is no test project anyone can tell: no process is known to have run the tests.
+            var shared = new BuildManifest(copy.Path, [new BuiltAssembly("Suite.dll", false, [a], "src/Suite"), new BuiltAssembly("Other.Tests.dll", false, [b], "lib/other"), new BuiltAssembly("Support.dll", false, [helper], "src/Support"), new BuiltAssembly("Other.Tests.dll", true, [tests], "tests/Other.Tests")]);
+            Unproven(Decide(shared, App, [], (Suite().Item1, a), (Tests().Item1, tests), (Support().Item1, helper)));
+            // The control: one project to a name.
+            var apart = new BuildManifest(copy.Path, [new BuiltAssembly("Suite.dll", false, [a], "src/Suite"), new BuiltAssembly("Compat.dll", false, [b], "lib/suite"), new BuiltAssembly("Support.dll", false, [helper], "src/Support"), new BuiltAssembly("Other.Tests.dll", true, [tests], "tests/Other.Tests")]);
+            Strict(Decide(apart, App, [], (Suite().Item1, a), (Tests().Item1, tests), (Support().Item1, helper)));
+
+            // A project whose own name has MSBuild's escaping in it is not one this reader tells from another: uncertain.
+            Write("compat/Suite/Compat.csproj", Called("%53uite"));
+            Assert.True(Marked(Read()) || Read().Assemblies.Any(a => a.Name == "%53uite.dll" && a.Uncertain != null));
+            Assert.True(Grade(Decide(Read(), App, [], Suite(), Tests(), Support())) != OriginGrade.Strict);
+            Write("compat/Suite/Compat.csproj", Called("Compat"));
+            Write("lib/Legacy%2EOne/Legacy%2EOne.csproj", Library);
+            Assert.True(Doubted(Read(), "Legacy%2EOne.dll"));
+            Directory.Delete(Path.Combine(copy.Path, "lib"), true);
+            // Escaping written over escaping deeper than is taken off: what the text comes to isn't known, and everything is in doubt.
+            const string Deep = "%2525252525252E";
+            Assert.True(Marked(Read(DotNetOrigin.Given(test, [Step("build", "compat/Suite/Compat.csproj", "-p:Legacy=Suite" + Deep + "dll")], none))));
+            Assert.True(Marked(Read(null, "legacy/Suite" + Deep + "dll")));
+            Write("compat/Suite/Compat.csproj", Called("Compat", "<PropertyGroup><Old>$(Root)/Suite" + Deep + "dll</Old></PropertyGroup>"));
+            Assert.True(Marked(Read()));
+            // The controls: escaping that comes to an end is read to its end, and another name stays another name.
+            Write("compat/Suite/Compat.csproj", Called("Compat", "<PropertyGroup><Old>$(Root)/Other%252Edll</Old><Share>100% of it</Share></PropertyGroup>"));
+            var shallow = Read(DotNetOrigin.Given(test, [Step("build", "compat/Suite/Compat.csproj", "-p:Legacy=Other%252Edll")], none), "legacy/Other%252Edll");
+            Assert.False(Marked(shallow));
+            Assert.False(Doubted(shallow));
+            Strict(Decide(shallow, App, [], Suite(), Tests(), Support()));
+        }
+        if (part == 4)
+        {
+            // A project in a folder that isn't gone into, which the commit doesn't hold, built only through a solution a
+            // command names: it copies an older file over the application's build and over the copy of it beside the tests.
+            const string Copies = "<Target Name=\"Stage\" AfterTargets=\"Build\"><Copy SourceFiles=\"Legacy.dll\" DestinationFiles=\"../../src/Suite/obj/Debug/net11.0/Suite.dll\" /><Copy SourceFiles=\"Legacy.dll\" DestinationFiles=\"../../tests/Other.Tests/bin/Suite.dll\" /></Target>";
+            Write("node_modules/Compat/Compat.csproj", Called("Legacy", Copies));
+            GivenProperties Through(string solution) => DotNetOrigin.Given(Step("test", "tests/Other.Tests", "--no-build"), [Step("build", "tests/Other.Tests"), Step("build", solution)], none);
+            const string Read4 = "<Project Path=\"src/Suite/Suite.csproj\" /><Folder Name=\"/tests/\"><Project Path=\"tests/Other.Tests/Other.Tests.csproj\" Type=\"C#\"><BuildDependency Project=\"src/Suite/Suite.csproj\" /></Project><File Path=\"README.md\" /></Folder>";
+            // Written outright, and written as XML lets a character be written: the same path, and the project is read.
+            foreach (var path in new[] { "node_modules/Compat/Compat.csproj", "node_modules/Compat/Compat&#46;csproj", "node_modules\\Compat\\Compat.csproj" })
+            {
+                Write("All.slnx", $"<Solution>{Read4}<Project Path=\"{path}\" /></Solution>");
+                Assert.True(Doubted(Read(Through("All.slnx"))), path);
+                Assert.False(Marked(Read(Through("All.slnx"))), path);
+                Unproven(Decide(Read(Through("All.slnx")), App, [], Suite(), Tests(), Support()));
+                // In the copy's top folder it is what a command given no project builds.
+                Assert.True(Doubted(Read(DotNetOrigin.Given(Step("test", "--no-build"), [Step("build")], none))), path);
+            }
+            // A solution that names only projects that were read changes nothing, in each of the three ways one is written.
+            Write("All.slnx", $"<Solution><Configurations><BuildType Name=\"Debug\" /><Platform Name=\"Any CPU\" /></Configurations>{Read4}</Solution>");
+            Assert.False(Marked(Read(Through("All.slnx"))));
+            Assert.False(Doubted(Read(Through("All.slnx"))));
+            Strict(Decide(Read(Through("All.slnx")), App, [], Suite(), Tests(), Support()));
+            File.Delete(Path.Combine(copy.Path, "All.slnx"));
+            Write("All.sln", "Microsoft Visual Studio Solution File, Format Version 12.00\r\nProject(\"{2150E333-8FDC-42A3-9474-1A3956D46DE8}\") = \"src\", \"src\", \"{11111111-1111-1111-1111-111111111111}\"\r\nEndProject\r\n"
+                + "Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"Suite\", \"src\\Suite\\Suite.csproj\", \"{22222222-2222-2222-2222-222222222222}\"\r\nEndProject\r\n"
+                + "Project(\"{9A19103F-16F7-4668-BE54-9A1E7A4F7556}\") = \"Other.Tests\", \"tests\\Other.Tests\\Other.Tests.csproj\", \"{33333333-3333-3333-3333-333333333333}\"\r\nEndProject\r\nGlobal\r\nEndGlobal\r\n");
+            Write("Some.slnf", "{ \"solution\": { \"path\": \"All.sln\", \"projects\": [ \"src\\\\Suite\\\\Suite.csproj\" ] } }");
+            foreach (var solution in new[] { "All.sln", "Some.slnf" })
+            {
+                Assert.False(Marked(Read(Through(solution))), solution);
+                Strict(Decide(Read(Through(solution)), App, [], Suite(), Tests(), Support()));
+            }
+            Assert.False(Marked(Read(DotNetOrigin.Given(Step("test"), null, none))));
+            // One that names a project that wasn't read and can't be, or that holds something this doesn't read, leaves everything in doubt.
+            var sln = File.ReadAllText(Path.Combine(copy.Path, "All.sln"));
+            foreach (var (file, text) in new[]
+            {
+                ("Bad.sln", sln.Replace("src\\Suite\\Suite.csproj", "..\\elsewhere\\Suite.csproj")),
+                ("Bad.sln", sln.Replace("src\\Suite\\Suite.csproj", "src\\Suite\\Gone.csproj")),
+                ("Bad.sln", sln.Replace("src\\Suite\\Suite.csproj", "src\\Suite\\Suite%2Ecsproj")),
+                ("Bad.sln", sln.Replace("\"Suite\", \"src", "\"Suite\" \"src")),
+                ("Bad.slnx", "<Solution><Project Path=\"src/Suite/Gone.csproj\" /></Solution>"),
+                ("Bad.slnx", "<Solution><Project Path=\"src/Suite/Suite.csproj\" /><Import Project=\"more.slnx\" /></Solution>"),
+                ("Bad.slnx", "<Solution><Project Path=\"src/Suite/Suite.csproj\""),
+                ("Bad.slnf", "{ \"solution\": { \"path\": \"Gone.sln\", \"projects\": [] } }"),
+                ("Bad.slnf", "{ \"solution\": { \"path\": \"All.sln\", \"projects\": [ \"node_modules\\\\Other\\\\Other.csproj\" ] } }"),
+                ("Bad.slnf", "{ \"solution\": "),
+            })
+            {
+                Write(file, text);
+                Assert.True(Marked(Read(Through(file))), file + ": " + text);
+                Unproven(Decide(Read(Through(file)), App, [], Suite(), Tests(), Support()));
+                File.Delete(Path.Combine(copy.Path, file));
+            }
+            // A solution no command names and that isn't in the top folder is nothing a step builds.
+            Write("samples/Old.sln", sln.Replace("src\\Suite\\Suite.csproj", "Gone.csproj"));
+            Assert.False(Marked(Read(Through("All.sln"))));
+            // Named by its folder, it is.
+            Assert.True(Marked(Read(DotNetOrigin.Given(test, [Step("build", "samples")], none))));
         }
     }
 

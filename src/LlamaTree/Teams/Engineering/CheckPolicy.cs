@@ -93,7 +93,12 @@ internal static class CheckPolicy
     /// environment gives holds for every build of the check (a strict grade given under 16 could rest on a name
     /// written with "%2E" on a command line, on a project in a folder that isn't gone into, on a file loaded under
     /// another spelling of an uncertain name, on a twin by case off Windows, or on AssemblyName in the environment
-    /// of tests run with "--no-build"). It goes
+    /// of tests run with "--no-build"), 18: what can't be told apart or wasn't found is left out of strict: a file
+    /// loaded or named under a name that may be taken for a project's, or with "%" in its path; a name more than one
+    /// project may have; a name with escaping in it; a solution with anything in it that isn't read for certain (a
+    /// strict grade given under 17 could rest on a stale file under another spelling of the application's name, on
+    /// one of two projects of a name credited by its contents, or on a project a solution named in a way that wasn't
+    /// read). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.
