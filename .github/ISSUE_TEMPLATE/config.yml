@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Ask a question
+    url: https://github.com/LlamachantTechnology/LlamaTree/discussions/categories/q-a
+    about: How do I...? Setup help and questions go in Discussions.
+  - name: Suggest an idea
+    url: https://github.com/LlamachantTechnology/LlamaTree/discussions/categories/ideas
+    about: Feature ideas go in Discussions, where others can vote on them.
+  - name: Documentation
+    url: https://llamatree.dev/docs/
+    about: Guides for setting up and using LlamaTree.
