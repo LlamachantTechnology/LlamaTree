@@ -63,7 +63,12 @@ internal static class CheckPolicy
     /// nothing the copy's own files write is passed over for what the command line may give, a path that climbs out
     /// of the copy and may come back in is held in doubt, a referred assembly's file and a referred project are read,
     /// and a build is a project's only where that project's compiler writes (a strict grade given under 8 could rest
-    /// on an input passed over so, or on an older build staged under another folder named obj). It goes
+    /// on an input passed over so, or on an older build staged under another folder named obj). 10: a property the
+    /// command line gives never takes the place of the one the project's own file gives, a command that may run on a
+    /// build made before settles nothing, a referred project has to be written as a path that can be read, every file
+    /// an item is said to depend on counts, and a build is a project's only where the build's own list names that
+    /// file (a strict grade given under 9 could rest on the given value alone, or on a build staged in the
+    /// project's own obj). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.

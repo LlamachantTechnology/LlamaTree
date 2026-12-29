@@ -150,9 +150,14 @@ internal static class OriginRules
     /// back in is held in doubt, the file a reference to an assembly names and a project another refers to are read,
     /// and a build is a project's only where that project's compiler writes (under 8 an older build staged under any
     /// folder named obj could be taken for it). A step graded strict under 8 may rest on any of those, with nothing
-    /// kept that tells: read as earlier rules' too.
+    /// kept that tells: read as earlier rules' too. 10: a property the command line gives never takes the place of
+    /// the one the project's own file gives (an item through it names both files), a command that may run on a build
+    /// made before settles nothing, a project another refers to has to be written as a path that can be read, every
+    /// file an item is said to depend on counts, and a build is a project's only where the build's own list of the
+    /// files it wrote names that very file (under 9 a build staged in the project's own obj could be taken for it).
+    /// A step graded strict under 9 may rest on any of those, with nothing kept that tells: read as earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 9;
+    public const int PolicyVersion = 10;
 
     public static string Grade(StepOrigin o)
     {
@@ -409,7 +414,16 @@ internal sealed record ProcessLoads(string Process, IReadOnlyList<LoadedModule> 
 internal sealed record GivenProperties(Func<string, bool> Possibly, IReadOnlyDictionary<string, string> Certain)
 {
     /// <summary>Properties that may be given, by name, with none given for certain.</summary>
-    public static GivenProperties Maybe(Func<string, bool> named) => new(named, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+    public static GivenProperties Maybe(Func<string, bool> named) => new(named, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)) { Besides = named };
+
+    /// <summary>Nothing is known of what the build that is tested was given: the command runs on one made before it, or may.</summary>
+    public static GivenProperties NotKnown { get; } = Maybe(_ => true) with { Unknown = true };
+
+    /// <summary>Whether a property may be given by something other than what gives it for certain: the environment, or another argument.</summary>
+    public Func<string, bool> Besides { get; init; } = _ => false;
+
+    /// <summary>The build that is tested may have been made before this command, with whatever it was given then.</summary>
+    public bool Unknown { get; init; }
 
     /// <summary>What the command line gives the property <paramref name="name"/> for certain, or null.</summary>
     public string? Value(string name) => Certain.TryGetValue(name, out var value) ? value : null;
@@ -630,6 +644,8 @@ internal static partial class DotNetOrigin
         public List<string> Imports { get; } = [];
         /// <summary>The Include of each reference to another project, as written.</summary>
         public List<string> References { get; } = [];
+        /// <summary>Something says of a reference whether its project is built with the one that refers to it (BuildReference).</summary>
+        public bool Unbuilt;
         /// <summary>
         /// Each property given anywhere in the file, in the order written, with its value as written. Settles: given at
         /// the top of a project's own file, under no condition or under none but "only if it is empty" ('$(Name)' == '').
@@ -717,6 +733,8 @@ internal static partial class DotNetOrigin
             {
                 // Where a reference to an assembly says its file is: a file the project builds from, as an item of it is.
                 if (name.Equals("HintPath", StringComparison.OrdinalIgnoreCase)) file.Items.Add(("Reference", value));
+                // A reference whose project isn't built with the one that refers to it: what is loaded of it may be a build made before.
+                if (name.Equals("BuildReference", StringComparison.OrdinalIgnoreCase)) file.Unbuilt = true;
                 // Properties the project referred to is not to be given though the command line gives them: there they are the project's own file's again.
                 if (name.Equals("GlobalPropertiesToRemove", StringComparison.OrdinalIgnoreCase) || name.Equals("UndefineProperties", StringComparison.OrdinalIgnoreCase))
                     foreach (var one in value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -749,7 +767,9 @@ internal static partial class DotNetOrigin
                 // An element with no Include takes items away or changes what is said of them (Remove, Update): it names no new file.
                 if (include != null) file.Items.Add((kind, include));
                 // But for the file an item is said to depend on, which the build opens to name a resource: beside the item, whichever items these are.
-                if ((Attribute(i, "DependentUpon") ?? i.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("DependentUpon", StringComparison.OrdinalIgnoreCase))?.Value) is { Length: > 0 } upon)
+                // Each one said, as an attribute or inside the item, under whatever condition: any of them may hold.
+                foreach (var upon in i.Attributes().Where(a => a.Name.LocalName.Equals("DependentUpon", StringComparison.OrdinalIgnoreCase)).Select(a => a.Value)
+                    .Concat(i.Elements().Where(e => e.Name.LocalName.Equals("DependentUpon", StringComparison.OrdinalIgnoreCase)).Select(e => e.Value)).Where(u => u.Trim().Length > 0))
                     foreach (var one in (include ?? Attribute(i, "Update") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                     {
                         var v = one.Replace('\\', '/');
@@ -834,6 +854,8 @@ internal static partial class DotNetOrigin
         foreach (var e in root.DescendantsAndSelf())
         {
             (plainTasks.Contains(e) ? file.Plainly : file.Written).AddRange(e.Attributes().Select(a => a.Value));
+            // Two attributes whose names differ only by case ("Include" and "include"): which of them MSBuild reads as what isn't asked here, where the first is taken.
+            if (e.Attributes().GroupBy(a => a.Name.LocalName, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1)) file.Unfollowed = true;
             file.Written.AddRange(e.Nodes().OfType<XText>().Select(text => text.Value));
         }
         return file;
@@ -866,8 +888,12 @@ internal static partial class DotNetOrigin
         var dotnet = Path.GetFileNameWithoutExtension(step.Executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase) && Path.GetFileName(step.Executable).Length is 6 or 10;
         // A command that runs tests on a build made before it ("--no-build", "dotnet vstest") says nothing of what
         // that build was given: anything may have been, and nothing is known to have been.
-        if (!dotnet || step.Arguments.Count == 0 || step.Arguments[0] != "test" || step.Arguments.TakeWhile(a => a != "--").Any(a => a.Equals("--no-build", StringComparison.OrdinalIgnoreCase)))
-            return GivenProperties.Maybe(_ => true);
+        // So does one given a property that keeps the build, or the build of the projects referred to, from being
+        // made (BuildSkipping), in any way that may be read as giving it.
+        if (!dotnet || step.Arguments.Count == 0 || step.Arguments[0] != "test" || step.Arguments.TakeWhile(a => a != "--").Any(a => a.Equals("--no-build", StringComparison.OrdinalIgnoreCase))
+            || BuildSkipping.Any(Possibly))
+            return GivenProperties.NotKnown;
+        var written = new HashSet<string>(StringComparer.Ordinal);   // the arguments read as properties, whole
         if (!step.Arguments.Any(a => a.StartsWith('@')))
         {
             var unsure = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -879,8 +905,10 @@ internal static partial class DotNetOrigin
                 foreach (var one in read.Where(r => r.Success))
                     if (read.All(r => r.Success))
                     {
+                        // Written twice with two values: MSBuild takes the last, but which a build was given is not asked of the order here.
+                        if (certain.TryGetValue(one.Groups[1].Value, out var before) && before != one.Groups[2].Value) unsure.Add(one.Groups[1].Value);
                         certain[one.Groups[1].Value] = one.Groups[2].Value;
-                        unsure.Remove(one.Groups[1].Value);
+                        written.Add(a);
                     }
                     else unsure.Add(one.Groups[1].Value);
                 // What couldn't be read may hold any name: nothing before it on the line is certain any longer.
@@ -888,21 +916,31 @@ internal static partial class DotNetOrigin
             }
             foreach (var name in unsure) certain.Remove(name);
         }
-        return new GivenProperties(Possibly, certain);
+        bool Besides(string name) => variables.Contains(name) || step.Executable.Contains('=')
+            || step.Arguments.Any(a => !written.Contains(a) && (a.StartsWith('@') || Regex.IsMatch(a, @"(?<!\w)" + Regex.Escape(name) + @"\s*=", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)));
+        return new GivenProperties(Possibly, certain) { Besides = Besides };
     }
+
+    // Properties that keep a build, or the build of the projects a project refers to, from being made, as the
+    // installed targets read them (Microsoft.TestPlatform.targets: VSTestNoBuild; Microsoft.NET.Sdk.props: NoBuild;
+    // Microsoft.Common.CurrentVersion.targets: BuildProjectReferences, BuildingInsideVisualStudio, DesignTimeBuild):
+    // what is loaded may then be a build made before, with other properties than the command's.
+    private static readonly string[] BuildSkipping = ["VSTestNoBuild", "NoBuild", "BuildProjectReferences", "BuildingInsideVisualStudio", "DesignTimeBuild"];
 
     public static BuildManifest Manifest(string folder, Func<string, bool>? tracked = null, bool? windows = null, GivenProperties? given = null)
     {
-        var possibly = given?.Possibly;
+        var (possibly, unknown) = (given?.Possibly, given?.Unknown == true);
         var how = windows ?? OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        // Names are compared as the copy's file system holds them: where case tells two apart, they are two.
+        var names = how == StringComparison.OrdinalIgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         // Each project by its own folder: two of the same name, or of names that differ only by case, are two projects, each with its own builds.
-        var projects = new List<(string Name, string Dir, bool Declares, List<string> Hashes, List<Included> Includes, bool Mentions, string File, List<(string Hash, bool Kept)> Found)>();
+        var projects = new List<(string Name, string Dir, bool Declares, List<string> Hashes, List<Included> Includes, bool Mentions, string File)>();
         var dlls = new List<string>();
         var loose = new List<Included>();
         // The files any project may be given that were read here, and each file some build file brings in.
-        var (read, imports, denied, redirected) = (new HashSet<string>(StringComparer.OrdinalIgnoreCase), new List<string?>(), false, false);
+        var (read, imports, denied, redirected) = (new HashSet<string>(names), new List<string?>(), false, false);
         // The projects' own files that were read, each project another refers to, and the name of the copy's own folder: a path that climbs out of the copy can come back in by it.
-        var (readProjects, referred, top) = (new HashSet<string>(StringComparer.OrdinalIgnoreCase), new List<string?>(), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)));
+        var (readProjects, referred, top) = (new HashSet<string>(names), new List<string?>(), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)));
         string From(string dir) => Path.GetRelativePath(folder, dir).Replace('\\', '/') is var rel && rel == "." ? "" : rel;
         var files = new List<(BuildFile? File, string Dir, List<Included>? Own)>();
         var defined = new Dictionary<string, int>();
@@ -914,7 +952,7 @@ internal static partial class DotNetOrigin
         // environment gives it, or no build file in the copy gives it and no reference between projects does, so it
         // is Microsoft's targets', a package's or the machine's. Not one MSBuild makes from the copy's own names.
         bool Outside(string name) => !name.StartsWith("MSBuild", StringComparison.OrdinalIgnoreCase) && !OfTheCopy.Contains(name)
-            && !defined.ContainsKey(name) && !gives.Contains(name) && !givesAny && given?.Value(name) == null;
+            && !defined.ContainsKey(name) && !gives.Contains(name) && !givesAny && given?.Value(name) == null && !unknown;
         // The folder a value the command line gives for certain comes to, read from the project in the folder dir: a
         // path from the root of a disk by where it lies from the copy's top, another from the project's folder. Null
         // where it can't be told (it is text as written, so a "$" in it is no property).
@@ -965,41 +1003,59 @@ internal static partial class DotNetOrigin
             if (file is not { Unfollowed: false }) Mark();
             if (file == null) return;
             redirected |= file.Redirects;
-            // The properties this project's own file settles, each as the folder it comes to: given once in all the
-            // copy's build files, here, in a way nothing else in the copy changes (BuildFile.Properties), from parts
-            // that can be read (the file's own folder, plain names, a property settled before it), and not given
-            // from outside as far as that is known. Where the step's command line isn't known, none is settled. A
-            // file any project may read has none: read by another project, a project's property is empty.
-            var settled = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
-            // What the command line gives for certain comes first, whatever any file says of the name, unless a
-            // reference between projects takes it away again or gives another.
-            if (own != null && given != null)
+            // The item's value is read once for each way the properties may stand. What the command line gives for
+            // certain reaches a build only if nothing between kept it (a reference that takes it away, a property
+            // that does, a build made before), which isn't shown; so where the copy's own file gives the name too,
+            // the item is read both ways, by the value given and by the file's own, and names both files. A name no
+            // file in the copy gives has the given value alone. Where the build that was loaded may have been made
+            // before this command (unknown), nothing is settled either way.
+            Dictionary<string, IReadOnlyList<string>> Settle(HashSet<string> local)
+            {
+                var settled = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+                if (own == null || given == null || unknown) return settled;
                 foreach (var (name, value) in given.Certain)
-                    if (!givesAny && !gives.Contains(name) && Global(value, dir) is { } parts) settled[name] = parts;
-            if (own != null && given != null)
+                    if (!local.Contains(name) && !givesAny && !gives.Contains(name) && Global(value, dir) is { } parts) settled[name] = parts;
                 foreach (var (name, value, settles) in file.Properties)
-                    if (settles && defined[name] == 1 && !SetLater(name) && !givesAny && !gives.Contains(name) && !possibly!(name) && Parts(value, From(dir), true, settled) is { } parts) settled[name] = parts;
-            foreach (var (kind, include) in file.Items)
-                foreach (var value in include.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
-                    if (Pattern(OwnFolder(value, own != null), From(dir), own != null, settled, top) is not { } pattern) continue;
-                    // Unread is passed over in one case only: what it names isn't written in the copy's files (a
-                    // property nothing settles, a list of items), and nothing builds from it: it is what a Copy task
-                    // was given, or of a kind of the copy's own that Microsoft's targets don't read, that tasks which
-                    // make no items use, and that nothing else in any build file of the copy so much as names. That
-                    // is what a command may read, the stated limit. A file written outright is never passed over.
-                    if (pattern == Unread && Unwritten(value, settled, own != null) && (kind == Copied || (!Built(kind) && Used(plainly, kind) && !Used(written, kind)))) continue;
-                    var item = new Included(kind, pattern);
-                    var list = pattern == Unread || own == null ? loose : own;
-                    if (!list.Contains(item)) list.Add(item);
+                    var certain = given.Certain.ContainsKey(name);
+                    if (certain && !local.Contains(name)) continue;
+                    if (settles && defined[name] == 1 && !SetLater(name) && !givesAny && !gives.Contains(name) && !(certain ? given.Besides(name) : possibly!(name)) && Parts(value, From(dir), true, settled) is { } parts) settled[name] = parts;
                 }
+                return settled;
+            }
+            // Each given name the copy gives too may have reached the build or not by itself (a reference can take
+            // one away and leave another): every choice of them is one way. More than a few, and the ways aren't
+            // gone through: nothing is certain then.
+            var both = given == null ? [] : given.Certain.Keys.Where(defined.ContainsKey).ToList();
+            if (both.Count > 4) Mark();
+            var ways = new List<Dictionary<string, IReadOnlyList<string>>>();
+            for (var choice = 0; choice < 1 << Math.Min(both.Count, 4); choice++)
+                ways.Add(Settle(both.Where((_, n) => n < 4 ? (choice >> n & 1) == 1 : true).ToHashSet(StringComparer.OrdinalIgnoreCase)));
+            foreach (var settled in ways)
+            {
+                foreach (var (kind, include) in file.Items)
+                    foreach (var value in include.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        if (Pattern(OwnFolder(value, own != null), From(dir), own != null, settled, top) is not { } pattern) continue;
+                        // Unread is passed over in one case only: what it names isn't written in the copy's files (a
+                        // property nothing in the copy gives, a list of items), and nothing builds from it: it is what a Copy task
+                        // was given, or of a kind of the copy's own that Microsoft's targets don't read, that tasks which
+                        // make no items use, and that nothing else in any build file of the copy so much as names. That
+                        // is what a command may read, the stated limit. A file written outright is never passed over.
+                        if (pattern == Unread && Unwritten(value, settled, own != null) && (kind == Copied || (!Built(kind) && Used(plainly, kind) && !Used(written, kind)))) continue;
+                        var item = new Included(kind, pattern);
+                        var list = pattern == Unread || own == null ? loose : own;
+                        if (!list.Contains(item)) list.Add(item);
+                    }
+                // A project referred to is found as an item's file is, and has to be found: one written any other way
+                // than as a path that can be read (a list of items, a transform of one, a property that isn't settled)
+                // may be any project, in the copy or in a folder that isn't gone into.
+                foreach (var reference in file.References.SelectMany(r => r.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)))
+                    referred.Add(Pattern(OwnFolder(reference, own != null), From(dir), own != null, settled, top));
+            }
             // A file brought in is found from the folder of the file that brings it in, whichever file that is; the project's folder is known only in the project's own.
             foreach (var import in file.Imports)
                 imports.Add(own == null && import.TrimStart().StartsWith("$(MSBuildProjectDirectory)", StringComparison.OrdinalIgnoreCase) ? Unread : Pattern(import, From(dir), true, top: top));
-            // A project referred to is found the same way. One written through something the copy's files don't say
-            // (a list of items, a property from outside) is passed over here: an item it is made from is looked at as an item.
-            foreach (var reference in file.References.SelectMany(r => r.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)))
-                if (Pattern(OwnFolder(reference, own != null), From(dir), own != null, settled, top) is var to && !(to == Unread && Unwritten(reference, settled, own != null))) referred.Add(to);
             // Read by any project, it may be read after the project's own file and say otherwise.
             if (own == null && file.Denies) denied = true;
         }
@@ -1050,7 +1106,7 @@ internal static partial class DotNetOrigin
                     files.Add((file, dir, includes));
                     if (file != null) readProjects.Add(From(f));
                     var declares = file is { Declares: true, Denies: false };
-                    projects.Add(((file?.Name ?? Path.GetFileNameWithoutExtension(f)) + ".dll", dir, declares, [], includes, TestWord().IsMatch(Encoding.UTF8.GetString(bytes)), Path.GetFileName(f), []));
+                    projects.Add(((file?.Name ?? Path.GetFileNameWithoutExtension(f)) + ".dll", dir, declares, [], includes, TestWord().IsMatch(Encoding.UTF8.GetString(bytes)), Path.GetFileName(f)));
                 }
                 // A file of switches MSBuild reads beside the projects (Directory.Build.rsp) can set any property unseen.
                 else if (ext == ".rsp") Mark();
@@ -1078,6 +1134,9 @@ internal static partial class DotNetOrigin
         if (givesAny || gives.Contains("AssemblyName") || gives.Any(Renaming.Contains) || gives.Any(FileProperties.Contains)) Mark();
         if (gives.Any(Redirecting)) redirected = true;
         if (gives.Contains("IsTestProject")) denied = true;
+        // A build file that keeps a build from being made, or a reference's project from being built with the one
+        // that refers to it: the build that is loaded may be one made before, with whatever it was given then.
+        unknown |= BuildSkipping.Any(n => defined.ContainsKey(n) || gives.Contains(n)) || files.Any(x => x.File?.Unbuilt == true);
         foreach (var (file, dir, own) in files) Take(file, dir, own);
         // A file brought in is followed only where it is one that was read here: a path that can't be told, or leads
         // out of the copy, or holds a wildcard, or names a file that isn't there, isn't of a kind read here, or lies
@@ -1095,30 +1154,42 @@ internal static partial class DotNetOrigin
             if (named.Count == 0) continue;
             if (tracked != null && tracked(Path.GetRelativePath(folder, dll).Replace('\\', '/'))) continue;
             if (OriginPaths.HashOf(dll) is not { } hash) continue;
-            // A build is a project's where it lies where that project's compiler writes: under the folder named obj
-            // of the project's own folder, the project being the one of that name in the nearest folder above it.
-            // A file of that name under any other obj (another project's, one at the top, one a task staged an older
-            // build in) is nobody's build: loaded, it is other contents than the project's.
-            // What a build keeps beside its output ("App.csproj.FileListAbsolute.txt") tells the compiler's folder
-            // from another under the same obj; and once a build file says where the compiler's output goes, the
-            // folder is no sign of whose a build is, and only that file is: it may be any project's of that file's name.
-            bool Kept((string Name, string Dir, bool Declares, List<string> Hashes, List<Included> Includes, bool Mentions, string File, List<(string Hash, bool Kept)> Found) p) =>
-                File.Exists(Path.Combine(Path.GetDirectoryName(dll)!, p.File + ".FileListAbsolute.txt"));
+            // A build is a project's where the build itself says so: the list of the files it wrote, which it keeps
+            // beside its output under the project file's name ("App.csproj.FileListAbsolute.txt"), names this very
+            // file by its full path. The list has to be the build's own writing (not a file the commit holds), and
+            // the file has to lie under the folder named obj of the project's own folder, the project being the one
+            // of that name in the nearest folder above it; or anywhere, once a build file says where the compiler's
+            // output goes, and then it may be any project's of that name and that file's name. A file of that name
+            // with no such list (one staged under any obj by a task, one beside a list that was copied there, emptied,
+            // or written for another place) is nobody's build: loaded, it is other contents than the project's.
+            bool Listed((string Name, string Dir, bool Declares, List<string> Hashes, List<Included> Includes, bool Mentions, string File) p)
+            {
+                var list = Path.Combine(Path.GetDirectoryName(dll)!, p.File + ".FileListAbsolute.txt");
+                try
+                {
+                    if (tracked == null ? false : tracked(From(list))) return false;
+                    var info = new FileInfo(list);
+                    if (!info.Exists || info.Length == 0 || Link(info)) return false;
+                    var full = Path.GetFullPath(dll);
+                    return File.ReadLines(list).Any(line => line.Trim() is { Length: > 0 } path && Path.IsPathFullyQualified(path) && Path.GetFullPath(path).Equals(full, how));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return false; }
+            }
             if (redirected)
             {
-                foreach (var p in named.Where(Kept)) p.Found.Add((hash, true));
+                foreach (var p in named.Where(Listed))
+                    if (!p.Hashes.Contains(hash)) p.Hashes.Add(hash);
                 continue;
             }
             for (var at = Path.GetDirectoryName(dll); at != null && at.Length >= folder.Length; at = Path.GetDirectoryName(at))
                 if (named.Where(p => p.Dir.Equals(at, how)).ToList() is { Count: > 0 } here)
                 {
                     if (Path.GetRelativePath(at, dll).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0].Equals("obj", StringComparison.OrdinalIgnoreCase))
-                        foreach (var p in here) p.Found.Add((hash, Kept(p)));
+                        foreach (var p in here.Where(Listed))
+                            if (!p.Hashes.Contains(hash)) p.Hashes.Add(hash);
                     break;
                 }
         }
-        foreach (var p in projects)
-            foreach (var hash in p.Found.Where(x => x.Kept || !p.Found.Any(y => y.Kept)).Select(x => x.Hash).Distinct()) p.Hashes.Add(hash);
         return new BuildManifest(folder, [.. projects.OrderBy(p => p.Name, StringComparer.Ordinal).ThenBy(p => p.Dir, StringComparer.Ordinal)
             .Select(p => new BuiltAssembly(p.Name, p.Declares && !denied, p.Hashes, From(p.Dir), p.Includes, !(p.Declares && !denied) && p.Mentions))], loose);
     }
