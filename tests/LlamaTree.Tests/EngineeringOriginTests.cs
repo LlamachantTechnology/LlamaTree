@@ -2534,6 +2534,105 @@ public class EngineeringOriginTests
         }
     }
 
+    /// <summary>
+    /// "$(ProjectDir)" is the project's own folder as the file's own value of any property is its value: one way it
+    /// may stand, always kept; a value given for certain, now or by an earlier step, is another; and where something
+    /// may give it unread, or the build may be one made before, the path through it is held in doubt. Never the
+    /// project's folder alone where something could give another, and never the given value alone.
+    /// </summary>
+    [Fact]
+    public void The_projects_own_folder_by_its_property_follows_the_rules_of_every_other_property()
+    {
+        const string Changed = "src/Support/Rates.cs";
+        static CheckStep Step(params string[] arguments) => new() { Executable = "dotnet", Arguments = [.. arguments] };
+        static string App(string include) => $"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"{include}\" /></ItemGroup></Project>";
+        static string Tests(string extra, string reference = "../../src/App/App.csproj") => $"<Project Sdk=\"Microsoft.NET.Sdk\">{extra}<ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /><ProjectReference Include=\"{reference}\" /></ItemGroup></Project>";
+        static string[] Files(BuildManifest build) => [.. build.Assemblies.Single(a => a.Name == "App.dll").Includes!.Select(i => i.Pattern).Order()];
+
+        // The control: nothing gives it, and it is the project's folder.
+        var (plain, decidePlain, appPlain) = Siblings(Command(), App("$(ProjectDir)../Support/Rates.cs"));
+        Assert.Empty(plain.Loose!);
+        Assert.Equal(["src/Support/Rates.cs"], Files(plain));
+        Assert.Equal(OriginGrade.Unproven, Grade(decidePlain(Changed, [])));
+        Assert.Equal(OriginGrade.Strict, Grade(decidePlain(Changed, [appPlain])));
+
+        // First "dotnet build tests/App.Tests -p:ProjectDir=../Support/", then "dotnet test tests/App.Tests" in a test project that
+        // doesn't build: what is loaded is the build made then, of ../Support/Rates.cs. Nothing is settled, the project's folder neither.
+        var earlier = new[] { Step("build", "tests/App.Tests", "-p:ProjectDir=../Support/") };
+        var (before, decideBefore, appBefore) = Siblings(DotNetOrigin.Given(Step("test", "tests/App.Tests"), earlier), App("$(ProjectDir)Rates.cs"),
+            Tests("<PropertyGroup><VSTestNoBuild>true</VSTestNoBuild></PropertyGroup>"));
+        var o = decideBefore(Changed, []);
+        Assert.True(Grade(o) == OriginGrade.Unproven, "strict: " + o.Loaded.Why);
+        Assert.Contains(new Included("Compile", DotNetOrigin.Unread), before.Loose!);
+        Assert.Equal(OriginGrade.Unproven, Grade(decideBefore(Changed, [appBefore])));
+        // With a test project that builds, the earlier value is one more way: the application's own folder and the one given then.
+        var (either, decideEither, appEither) = Siblings(DotNetOrigin.Given(Step("test", "tests/App.Tests"), earlier), App("$(ProjectDir)Rates.cs"));
+        Assert.Empty(either.Loose!);
+        Assert.Equal(["src/App/Rates.cs", "src/Support/Rates.cs"], Files(either));
+        Assert.Contains("The work changed src/App (App.dll)", decideEither(Changed, []).Loaded.Why);
+        Assert.Equal(OriginGrade.Strict, Grade(decideEither(Changed, [appEither])));
+
+        // "-p:ProjectDir=Elsewhere" on the tests' command, and the referring project keeps it from the projects it refers to: the
+        // application has its own folder again. Both ways are read, whatever keeps the property or doesn't.
+        foreach (var extra in new[] { "<PropertyGroup><_GlobalPropertiesToRemoveFromProjectReferences>ProjectDir</_GlobalPropertiesToRemoveFromProjectReferences></PropertyGroup>", "" })
+        {
+            var (given, decideGiven, appGiven) = Siblings(Command("-p:ProjectDir=Elsewhere"), App("$(ProjectDir)/../Support/Rates.cs"), Tests(extra));
+            Assert.Empty(given.Loose!);
+            Assert.Equal(["src/App/Support/Rates.cs", "src/Support/Rates.cs"], Files(given));
+            Assert.Contains("The work changed src/App (App.dll)", decideGiven(Changed, []).Loaded.Why);
+            Assert.Equal(OriginGrade.Unproven, Grade(decideGiven(Changed, [])));
+            Assert.Equal(OriginGrade.Strict, Grade(decideGiven(Changed, [appGiven])));
+        }
+        // Something that may give it, read no further: in doubt.
+        foreach (var given in new[] { Command("--filter", "ProjectDir=x"), DotNetOrigin.Given(Step("test", "tests/App.Tests"), [Step("build", "@build.rsp")]), DotNetOrigin.Given(Step("test", "tests/App.Tests", "--no-build"), []) })
+            Assert.Contains(new Included("Compile", DotNetOrigin.Unread), Siblings(given, App("$(ProjectDir)../Support/Rates.cs")).Build.Loose!);
+
+        // A value that doesn't end with a separator is no folder for what is written straight after it; one that does is, a property of the project's own file as well.
+        Assert.Contains(new Included("Compile", DotNetOrigin.Unread), Siblings(Command("-p:ProjectDir=../Support"), App("$(ProjectDir)Rates.cs")).Build.Loose!);
+        Assert.Equal(["src/App/Rates.cs", "src/Support/Rates.cs"], Files(Siblings(Command("-p:ProjectDir=../Support/"), App("$(ProjectDir)Rates.cs")).Build));
+        const string Shared = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Shared>{0}</Shared></PropertyGroup><ItemGroup><Compile Include=\"$(Shared)Rates.cs\" /></ItemGroup></Project>";
+        Assert.Equal(["src/Support/Rates.cs"], Files(Siblings(Command(), string.Format(Shared, "../Support/")).Build));
+        Assert.Contains(new Included("Compile", DotNetOrigin.Unread), Siblings(Command(), string.Format(Shared, "../Support")).Build.Loose!);
+        // In a property of the project's file it is still empty when the line is read (Microsoft's build files give it after): nothing is made of it there.
+        Assert.Contains(new Included("Compile", DotNetOrigin.Unread), Siblings(Command(), string.Format(Shared, "$(ProjectDir)/../Support/")).Build.Loose!);
+
+        // A project referred to through it is found the same way: by the project's folder where nothing else may hold, and by each way where more than one may.
+        const string Through = "$(ProjectDir)../../src/App/App.csproj";
+        Assert.Empty(Siblings(Command(), App("Rates.cs"), Tests("", Through)).Build.Loose!);
+        Assert.Contains(Siblings(Command("-p:ProjectDir=Elsewhere"), App("Rates.cs"), Tests("", Through)).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);   // the given one leads to no project that was read
+        Assert.Contains(Siblings(DotNetOrigin.Given(Step("test", "tests/App.Tests"), earlier), App("Rates.cs"), Tests("<PropertyGroup><VSTestNoBuild>true</VSTestNoBuild></PropertyGroup>", Through)).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+    }
+
+    /// <summary>
+    /// A property that names a file, or a project's assembly, given on the check's command line is read as the copy's
+    /// own file giving it would be: the file named is every project's, and a name or a value that can't be read leaves everything in doubt.
+    /// </summary>
+    [Fact]
+    public void A_file_or_a_name_the_command_line_gives_a_project_is_read_as_the_projects_file_giving_it_is()
+    {
+        const string Plain = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+        var (icon, decide, app) = Siblings(Command("-p:ApplicationIcon=../Support/app.ico"), Plain);
+        Assert.Empty(icon.Loose!);
+        Assert.Contains(new Included("ApplicationIcon", "src/Support/app.ico"), icon.Assemblies.Single(a => a.Name == "App.dll").Includes!);
+        Assert.Contains("The work changed src/App (App.dll)", decide("src/Support/app.ico", []).Loaded.Why);
+        Assert.Equal(OriginGrade.Strict, Grade(decide("src/Support/app.ico", [app])));
+        // Given by an earlier step, in a way that isn't read, or with a value that can't be read: in doubt.
+        static CheckStep Step(params string[] arguments) => new() { Executable = "dotnet", Arguments = [.. arguments] };
+        Assert.Contains(new Included("ApplicationIcon", "src/Support/app.ico"), Siblings(DotNetOrigin.Given(Step("test"), [Step("build", "-p:ApplicationIcon=../Support/app.ico")]), Plain).Build.Assemblies.Single(a => a.Name == "App.dll").Includes!);
+        foreach (var given in new[] { Command("--filter", "ApplicationIcon=x"), Command("-p:ApplicationIcon=../Support/料金.ico"), DotNetOrigin.Given(Step("test"), [Step("build", "-p:ApplicationIcon=a,b")]),
+            Command("-p:AssemblyName=Support"), Command("--filter", "TargetName=Support"), DotNetOrigin.Given(Step("test"), [Step("build", "-p:AssemblyName=Support")]) })
+            Assert.Contains(Siblings(given, Plain).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        // On a build made before, what an earlier step gave it counts the same; with nothing of the kind given, nothing is in doubt.
+        Assert.Contains(Siblings(DotNetOrigin.Given(Step("test", "--no-build"), [Step("build", "-p:AssemblyName=Support")]), Plain).Build.Loose!, i => i.Pattern == DotNetOrigin.Unread);
+        Assert.Contains(new Included("ApplicationIcon", "src/Support/app.ico"), Siblings(DotNetOrigin.Given(Step("test", "--no-build"), [Step("build", "-p:ApplicationIcon=../Support/app.ico")]), Plain).Build.Assemblies.Single(a => a.Name == "App.dll").Includes!);
+        Assert.Empty(Siblings(DotNetOrigin.Given(Step("test", "--no-build"), [Step("build", "-c", "Release")]), Plain).Build.Loose!);
+        // Whether a project is a test project, given on the command line, is no longer what its own file says.
+        Assert.True(Siblings(Command(), Plain).Build.Assemblies.Single(a => a.Name == "App.Tests.dll").Test);
+        Assert.False(Siblings(Command("-p:IsTestProject=true"), Plain).Build.Assemblies.Single(a => a.Name == "App.Tests.dll").Test);
+        // The control: another property given, and nothing is in doubt.
+        Assert.Empty(Siblings(Command("-p:Version=1.2.3", "-c", "Release"), Plain).Build.Loose!);
+    }
+
     /// <summary>A property that names a file the build reads is read as an item is.</summary>
     [Fact]
     public void A_file_a_project_names_by_a_property_is_that_projects()
