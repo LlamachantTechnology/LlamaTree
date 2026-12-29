@@ -51,7 +51,9 @@ internal static class CheckPolicy
     /// that alone), a failure read from one report file of several stays a failure, and a TRX report whose totals
     /// and rows disagree by kind isn't relied on. 5: a changed file is the code of every project whose own file
     /// names it, whatever it is called and wherever it lies, and a text file or a picture inside a project's folder
-    /// is that project's and no documentation (a strict grade given under 4 could have passed either over). It goes
+    /// is that project's and no documentation (a strict grade given under 4 could have passed either over). 6: a
+    /// changed file must be some project's for certain, with all that may build it in read, and a project is the
+    /// tests' own only on what identifies that very project (a strict grade given under 5 could rest on less). It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by
     /// earlier rules, whichever number it has.
