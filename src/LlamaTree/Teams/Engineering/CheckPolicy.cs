@@ -104,6 +104,11 @@ internal static class CheckPolicy
     /// trace still held by its writer is a part (a strict grade given under 18 could rest on names the runner gave
     /// being left out of a shortened output, on a deeply escaped name dropped from a trace, on a solution with bare
     /// carriage returns read as naming no project, or on an unread build file where nothing was asked of the work).
+    /// 20: the evidence that is there has to be whole and every test file named has to be seen: a trace counts
+    /// only where it is whole by its format, every file the runner said it tested has to be seen loaded as its one
+    /// project's build, a file it named outside the copy is never strict, and what it named is read once for every
+    /// question asked of it (a strict grade given under 19 could rest on a trace that stopped short of an older file's
+    /// load, on a second test file whose process left nothing, or on a reading of the runner's names given up once).
     /// It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by

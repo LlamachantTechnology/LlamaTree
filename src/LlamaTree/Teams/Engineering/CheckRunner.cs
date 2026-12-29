@@ -24,6 +24,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// <summary>The folder copies are made in, where one was given: what applies the person's examples for the same run makes its copies there too.</summary>
     public string? Temp => temp;
 
+    /// <summary>How the files a runner said it tested are read from what a step printed (<see cref="TestReports.Named"/>; a test gives its own).</summary>
+    internal Func<string, RunnerNames> RunnerSaid { get; init; } = output => TestReports.Named(output);
+
     /// <summary>The most kept of one step's output: its start and its end, where a failure's summary is.</summary>
     public const int KeepHead = 100_000, KeepTail = 400_000;
 
@@ -342,17 +345,21 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                 // A report file is read whole whatever became of what was printed. Names or a number read from what
                 // was printed, and what the runner says it tested, are only as whole as what was kept of it.
                 var cut = ran.Truncated || ran.Clipped;
+                // What the runner said it tested, read once: whether it tested somewhere else, and where its tests took
+                // their code from, both go by this one reading, and by whether it is all there was to read.
+                var runner = RunnerSaid(ran.Output);
+                var whole = runner.Whole && !cut;
                 var count = TestReports.Read(step, ran.Output, folder, before?.Files, before?.Problem, cut);
                 (kept.Executed, kept.Passed, kept.Failed, kept.Skipped, kept.Counted, kept.Problem) = (count.Executed, count.Passed, count.Failed, count.Skipped, count.Counted, count.Problem);
                 if (step.Tests && !step.Countable) kept.Problem = "LlamaTree has no way to read how many tests this command ran: it needs a report file or a pattern for what it prints.";
                 // What a runner says it tested: inside this copy, or somewhere else.
-                if (TestReports.Tested(ran.Output) is { Count: > 0 } loaded)
+                if (runner.Files is { Count: > 0 } loaded)
                 {
                     var top = Path.GetFullPath(folder) + Path.DirectorySeparatorChar;
                     var inside = (string p) => new[] { Path.GetFullPath(p), Path.GetFullPath(p).StartsWith("/private/", StringComparison.Ordinal) ? Path.GetFullPath(p)["/private".Length..] : "/private" + Path.GetFullPath(p) }
                         .Any(full => full.StartsWith(top, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
                     // One named outside the copy is known whatever was left out; that all of them are inside it isn't.
-                    (kept.Elsewhere, kept.InCopy) = (loaded.FirstOrDefault(p => !inside(p)), loaded.All(inside) && !cut);
+                    (kept.Elsewhere, kept.InCopy) = (loaded.FirstOrDefault(p => !inside(p)), loaded.All(inside) && whole);
                 }
                 // Or what it printed names the folder the run was started in: a copy has no reason to know of it, so
                 // something the command used (a path it was set up with, a package installed from there) led it back.
@@ -370,9 +377,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                             tracked ??= await TrackedAsync(repo, tree, ct);
                             var build = DotNetOrigin.Manifest(folder, tracked.Contains, given: DotNetOrigin.Given(step, [.. profile.Steps.Take(i)]), held: tracked);
                             // What the runner named is given as far as it was read, with whether that is all of it: fewer names are never taken for none.
-                var named = TestReports.Tested(ran.Output, out var through);
+                            var named = runner.Files;
                             if (since != null && since != commit) work ??= new WorkChanged(await CandidateBuilder.ChangesAsync(repo, since, commit));
-                            kept.Origin = DotNetOrigin.Decide(i, build, DotNetOrigin.Loads(trace, [.. build.Assemblies.Select(a => a.Name), .. named.Select(OriginPaths.NameOf)]), named, count.Executed, work: work, cut: cut || !through) with { Behaviour = StepOrigin.BehaviourNotAsked };
+                            kept.Origin = DotNetOrigin.Decide(i, build, DotNetOrigin.Loads(trace, [.. build.Assemblies.Select(a => a.Name), .. named.Select(OriginPaths.NameOf)]), named, count.Executed, work: work, cut: !whole) with { Behaviour = StepOrigin.BehaviourNotAsked };
                         }
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)

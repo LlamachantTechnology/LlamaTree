@@ -776,6 +776,29 @@ public class EngineeringDecisionTests
     }
 
     [Fact]
+    public void A_result_kept_by_the_rules_of_version_19_whose_tests_were_called_strict_then_is_a_pass_by_earlier_rules_and_not_verified_when_opened_again()
+    {
+        using var temp = new TempFolder();
+        // Under 19 a step could be strict where a process's trace stopped short or held nothing, where a test file the runner named
+        // was seen in no process, or where the runner named a file outside the copy and a second reading of its output was the
+        // one that counted: nothing kept with it tells, so it is read as earlier rules' are.
+        Assert.Equal(ResultLabel.Verified, ResultDecision.Of(Finished(reviewers: 1)).Label);
+        var kept = Finished(reviewers: 1);
+        (kept.Evidence.Single().PolicyVersion, kept.Preflight!.Checks.Single().PolicyVersion) = (19, 19);
+        kept.Landings.Add(KeptAsVerified(kept));
+        var store = new EngineeringStore(temp.Path);
+        store.Save(kept);
+        var run = Assert.Single(store.Load().Runs);
+
+        Assert.Equal((EngineeringRun.CurrentSchema, null, 19, 19), (run.SchemaVersion, run.UpgradedFrom, run.Evidence.Single().PolicyVersion, run.Preflight!.Checks.Single().PolicyVersion));
+        Assert.True(EngineeringBoard.Earlier(run, run.Evidence.Single()));
+        var d = ResultDecision.Of(run);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.EarlierRules, 19), (d.Label, d.Checks, d.PolicyVersion));
+        Assert.Contains(EngineeringBoard.EarlierNote, d.Notes);
+        NowhereVerified(run);
+    }
+
+    [Fact]
     public void Opening_a_kept_run_says_what_the_go_to_take_is_called_now_and_leaves_an_earlier_go_as_it_was_kept()
     {
         using var temp = new TempFolder();

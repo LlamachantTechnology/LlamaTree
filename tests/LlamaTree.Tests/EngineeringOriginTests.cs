@@ -3325,6 +3325,8 @@ public class EngineeringOriginTests
     [InlineData(false, 8)]
     [InlineData(true, 9)]
     [InlineData(false, 9)]
+    [InlineData(true, 10)]
+    [InlineData(false, 10)]
     public void What_cant_be_told_apart_or_wasnt_found_is_left_out_of_strict(bool windows, int part)
     {
         using var copy = new TempFolder();
@@ -3416,7 +3418,7 @@ public class EngineeringOriginTests
             StepOrigin Traced(string changed, params string[] paths)
             {
                 foreach (var old in Directory.GetFiles(traces.Path)) File.Delete(old);
-                File.WriteAllBytes(Path.Combine(traces.Path, "load-1.nettrace"), Encoding.Unicode.GetBytes("Nettrace\0" + string.Join('\0', paths) + "\0"));
+                File.WriteAllBytes(Path.Combine(traces.Path, "load-1.nettrace"), Trace(paths));
                 var build = Read();
                 var loads = DotNetOrigin.Loads(traces.Path, [.. build.Assemblies.Select(a => a.Name)]);
                 return DotNetOrigin.Decide(0, build, loads, [], 3, windows, new WorkChanged([new ChangedPath(changed, "M")]));
@@ -3569,7 +3571,7 @@ public class EngineeringOriginTests
             StepOrigin Traced(string changed, params string[] paths)
             {
                 foreach (var old in Directory.GetFiles(traces.Path)) File.Delete(old);
-                File.WriteAllBytes(Path.Combine(traces.Path, "load-1.nettrace"), Encoding.Unicode.GetBytes("Nettrace\0" + string.Join('\0', paths) + "\0"));
+                File.WriteAllBytes(Path.Combine(traces.Path, "load-1.nettrace"), Trace(paths));
                 var build = Read();
                 return DotNetOrigin.Decide(0, build, DotNetOrigin.Loads(traces.Path, [.. build.Assemblies.Select(a => a.Name)]), [], 3, windows, new WorkChanged([new ChangedPath(changed, "M")]));
             }
@@ -3646,7 +3648,7 @@ public class EngineeringOriginTests
             // A trace its process still holds to write to isn't all the process will have said: what it loaded isn't known
             // whole, and the step isn't strict on it. (Seen where the system tells who holds a file: Windows.) Let go, it is.
             var path = Path.Combine(traces.Path, "load-1.nettrace");
-            File.WriteAllBytes(path, Encoding.Unicode.GetBytes("Nettrace\0" + string.Join('\0', Suite().Item1, Tests().Item1, Support().Item1) + "\0"));
+            File.WriteAllBytes(path, Trace([Suite().Item1, Tests().Item1, Support().Item1]));
             var build = Read();
             StepOrigin Now() => DotNetOrigin.Decide(0, build, DotNetOrigin.Loads(traces.Path, [.. build.Assemblies.Select(a => a.Name)]), [], 3, windows, new WorkChanged([new ChangedPath(App, "M")]));
             using (var writing = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
@@ -3660,6 +3662,182 @@ public class EngineeringOriginTests
             }
             Strict(Now());
         }
+        if (part == 10)
+        {
+            // What a process wrote counts as all it loaded only where it is whole by its own format: begun as one, every
+            // block there to its end, and ended. One that stops short, in the middle of a path or between two blocks, one
+            // with nothing in it, one of another form and one with more after its end are each a part, and nothing is strict
+            // on a part: here the part left out is the older build the process went on to load.
+            using var elsewhere = new TempFolder();
+            var older = windows ? Path.Combine(elsewhere.Path, "Suite.dll") : elsewhere.Path + "/Suite.dll";
+            File.WriteAllText(Path.Combine(elsewhere.Path, "Suite.dll"), "an older one");
+            StepOrigin Of(params byte[][] files)
+            {
+                foreach (var old in Directory.GetFiles(traces.Path)) File.Delete(old);
+                for (var i = 0; i < files.Length; i++) File.WriteAllBytes(Path.Combine(traces.Path, $"load-{i + 1}.nettrace"), files[i]);
+                var build = Read();
+                return DotNetOrigin.Decide(0, build, DotNetOrigin.Loads(traces.Path, [.. build.Assemblies.Select(a => a.Name)]), [], 3, windows, new WorkChanged([new ChangedPath(App, "M")]));
+            }
+            string[] genuine = [Tests().Item1, Support().Item1, Suite().Item1];
+            var (good, full) = (Trace(genuine), Trace(genuine, [older]));
+            Strict(Of(good));
+            Assert.Equal(OriginGrade.NotCandidate, Grade(Of(full)));
+            // Ended in the middle of the older file's path ("…Suite.d").
+            var name = Encoding.Unicode.GetBytes(older);
+            var from = full.AsSpan().IndexOf(name);
+            Assert.True(from > good.Length - 1);
+            var shortened = Of(full[..(from + name.Length - 4)]);
+            Unproven(shortened);
+            Assert.Contains("couldn't be read, or not all of it", shortened.Loaded.Why);
+            // Ended where the first block ends, before the second.
+            Assert.True(full.AsSpan().StartsWith(good.AsSpan(0, good.Length - 1)));
+            Unproven(Of(full[..(good.Length - 1)]));
+            // A second process's, with nothing in it, beside the whole one.
+            Unproven(Of(good, []));
+            // The paths as text and nothing of the format; the format's beginning alone; more after its end; no block of events at all.
+            Unproven(Of(Encoding.Unicode.GetBytes("Nettrace\0" + string.Join('\0', genuine) + "\0")));
+            Unproven(Of(good, good[..32]));
+            Unproven(Of([.. good, 0]));
+            Unproven(Of(good, Trace()));
+            // The wrong code is still said first where it is seen at all.
+            Assert.Equal(OriginGrade.NotCandidate, Grade(Of(full, [])));
+            Strict(Of(good, Trace(genuine)));
+        }
+    }
+
+    /// <summary>
+    /// A trace as the runtime writes one, for what is read of it here: the format's beginning, its Trace object, one
+    /// block of events for each of <paramref name="blocks"/> holding those paths as the loader's events carry them, and its end.
+    /// </summary>
+    internal static byte[] Trace(params string[][] blocks)
+    {
+        var stream = new MemoryStream();
+        using var w = new BinaryWriter(stream);
+        void Kind(string name, int version)
+        {
+            w.Write((byte)5); w.Write((byte)5); w.Write((byte)1);
+            w.Write(version); w.Write(version); w.Write(name.Length); w.Write(Encoding.ASCII.GetBytes(name));
+            w.Write((byte)6);
+        }
+        w.Write("Nettrace"u8); w.Write(20); w.Write("!FastSerialization.1"u8);
+        Kind("Trace", 4);
+        w.Write(new byte[48]);
+        w.Write((byte)6);
+        foreach (var paths in blocks)
+        {
+            Kind("EventBlock", 2);
+            var events = Encoding.Unicode.GetBytes("\0" + string.Join('\0', paths) + "\0");
+            w.Write(events.Length);
+            while (stream.Position % 4 != 0) w.Write((byte)0);
+            w.Write(events);
+            w.Write((byte)6);
+        }
+        w.Write((byte)1);
+        w.Flush();
+        return stream.ToArray();
+    }
+
+    /// <summary>
+    /// Every test file the runner said it tested has to be seen: loaded by a process, as the build of the one project
+    /// that builds it. One it named that no process is seen to have loaded may have run on anything (its process left
+    /// nothing to read), so another's good loads don't stand in for it. And a file it named outside the copy is not
+    /// the copy's tests, whatever was loaded. With nothing named in output read whole, the test process is known by a
+    /// declared test project's own build, as before.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Every_test_file_the_runner_named_has_to_be_seen_loaded_as_its_projects_own_build(bool windows)
+    {
+        using var copy = new TempFolder();
+        using var other = new TempFolder();
+        string At(string path) => windows ? Path.Combine(copy.Path, path.Replace('/', Path.DirectorySeparatorChar)) : copy.Path + "/" + path;
+        string Out(string name) => windows ? Path.Combine(other.Path, name) : other.Path + "/" + name;
+        var (app, a, b, stale) = (new string('a', 64), new string('b', 64), new string('c', 64), new string('d', 64));
+        var build = new BuildManifest(copy.Path, [new BuiltAssembly("App.dll", false, [app], "src/App"), new BuiltAssembly("A.Tests.dll", true, [a], "tests/A"), new BuiltAssembly("B.Tests.dll", true, [b], "tests/B")]);
+        var (fa, fb) = (At("tests/A/bin/A.Tests.dll"), At("tests/B/bin/B.Tests.dll"));
+        var hostA = Host((fa, a), (At("tests/A/bin/App.dll"), app));
+        var hostB = new ProcessLoads("load-200.nettrace", [new LoadedModule(fb, b), new LoadedModule(At("tests/B/bin/App.dll"), app)]);
+        StepOrigin Decide(string[] tested, params ProcessLoads[] processes) => DotNetOrigin.Decide(0, build, processes, tested, 3, windows, new WorkChanged([new ChangedPath("src/App/Code.cs", "M")]));
+        void Strict(StepOrigin o) => Assert.True(Grade(o) == OriginGrade.Strict, "not strict: " + o.Loaded.Why);
+        void Unproven(StepOrigin o, string says)
+        {
+            Assert.True(Grade(o) == OriginGrade.Unproven, Grade(o) + ": " + o.Loaded.Why);
+            Assert.Contains(says, o.Loaded.Why);
+        }
+
+        // Both named, both seen: strict. So where the second was loaded from a copy of it elsewhere, the same contents.
+        Strict(Decide([fa, fb], hostA, hostB));
+        Strict(Decide([fa, fb], hostA, new ProcessLoads("load-200.nettrace", [new LoadedModule(Out("B.Tests.dll"), b), new LoadedModule(Out("App.dll"), app)])));
+        // The second named, and no process seen that loaded it.
+        Unproven(Decide([fa, fb], hostA), "no process was seen");
+        Assert.Contains("B.Tests.dll", Decide([fa, fb], hostA).Loaded.Why);
+        // Seen, with an older build of the application: the wrong code, as ever.
+        Assert.Equal(OriginGrade.NotCandidate, Grade(Decide([fa, fb], hostA, new ProcessLoads("load-200.nettrace", [new LoadedModule(fb, b), new LoadedModule(At("tests/B/bin/App.dll"), stale)]))));
+        // Named inside the copy, and no project's build: seen or not, it is nobody's.
+        Unproven(Decide([fa, At("tests/C/bin/C.Tests.dll")], hostA), "no process was seen");
+        // Named outside the copy: with the copy's own named too, and alone (the declared test project's build was loaded all the same).
+        Unproven(Decide([fa, Out("A.Tests.dll")], hostA), "outside the copy");
+        Unproven(Decide([Out("A.Tests.dll")], hostA), "outside the copy");
+        // The controls: one named and seen; and nothing named at all.
+        Strict(Decide([fa], hostA));
+        Strict(Decide([], hostA));
+        Strict(Decide([], hostA, hostB));
+    }
+
+    /// <summary>
+    /// Through the runner: what the runner said it tested is read once, and what is done with it (whether it tested
+    /// somewhere else; where its tests took their code from) is done with that one reading. A reading that was given
+    /// up is never taken for no name, and a file named outside the copy is never strict.
+    /// </summary>
+    [Fact]
+    public async Task Through_the_runner_what_the_runner_named_is_read_once_and_a_reading_given_up_or_a_file_outside_the_copy_is_never_strict()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        f.Start(DotNetProject.Files("<"));
+        var candidate = f.Branch("work", ("src/App/Booking.cs", DotNetProject.Booking("<=")));
+        var profile = EngineeringVerificationTests.Fixture.Profile(new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-nologo", "--logger", "trx;LogFileName=tests.trx", "--results-directory", "TestResults"], TimeoutSeconds = 600, Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/tests.trx" });
+        using var own = new TempFolder();
+        var outside = Path.Combine(own.Path, "elsewhere", "App.Tests.dll");
+        async Task<(StepEvidence Step, int Asked)> Run(Func<int, string, RunnerNames> names)
+        {
+            var asked = 0;
+            var runner = new CheckRunner(f.Store, temp: own.Path) { RunnerSaid = output => names(++asked, output) };
+            var e = await runner.RunAsync(f.Repo.Root, f.Run, profile, candidate, f.Base, everyStep: true);
+            Assert.True(e.Steps!.Single().Origin != null, e.Note + "\n" + f.Log(e));
+            return (e.Steps!.Single(), asked);
+        }
+
+        // As it is read: the runner names the copy's test file, and the step is strict.
+        var (whole, once) = await Run((_, output) => TestReports.Named(output));
+        Assert.True(OriginRules.Grade(whole.Origin!) == OriginGrade.Strict, whole.Origin!.Loaded.Why);
+        Assert.Equal((null, true, 1), (whole.Elsewhere, whole.InCopy, once));
+
+        // The reading given up the first time it is asked, and a file outside the copy the next time: asked once, and not strict.
+        var (givenUp, asked) = await Run((time, _) => time == 1 ? new([], false) : new([outside], true));
+        Assert.True(OriginRules.Grade(givenUp.Origin!) == OriginGrade.Unproven, OriginRules.Grade(givenUp.Origin!) + ": " + givenUp.Origin!.Loaded.Why);
+        Assert.Contains("wasn't kept whole", givenUp.Origin!.Loaded.Why);
+        Assert.Equal((null, false, 1), (givenUp.Elsewhere, givenUp.InCopy, asked));
+
+        // A file outside the copy named beside the copy's own: said to be elsewhere, and not strict.
+        var (elsewhere, _) = await Run((_, output) => new([.. TestReports.Named(output).Files, outside], true));
+        Assert.Equal((outside, false), (elsewhere.Elsewhere, elsewhere.InCopy));
+        Assert.True(OriginRules.Grade(elsewhere.Origin!) == OriginGrade.Unproven, OriginRules.Grade(elsewhere.Origin!) + ": " + elsewhere.Origin!.Loaded.Why);
+        Assert.Contains("outside the copy", elsewhere.Origin!.Loaded.Why);
+    }
+
+    /// <summary>What a runner said it tested is read with whether the reading went through: one given up names nothing, and says so.</summary>
+    [Fact]
+    public void What_the_runner_named_is_read_with_whether_it_was_read_through()
+    {
+        const string Said = "  Determining projects to restore...\n  Test run for C:\\elsewhere\\App.Tests.dll (.NETCoreApp,Version=v10.0)\nPassed!\n";
+        var read = TestReports.Named(Said);
+        Assert.True(read.Whole);
+        Assert.Equal([@"C:\elsewhere\App.Tests.dll"], read.Files);
+        var quiet = TestReports.Named("Passed!\n");
+        Assert.Equal((true, 0), (quiet.Whole, quiet.Files.Count));
+        var givenUp = TestReports.Named(Said, _ => throw new System.Text.RegularExpressions.RegexMatchTimeoutException());
+        Assert.Equal((false, 0), (givenUp.Whole, givenUp.Files.Count));
     }
 
     /// <summary>

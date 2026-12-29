@@ -218,8 +218,16 @@ internal static class OriginRules
     /// whole step whatever the work changed, and where nothing is asked of the work (under 18 only a changed file met
     /// it); and a trace its process still holds to write to is read as a part. A step graded strict under 18 may rest
     /// on any of those, with nothing kept that tells: read as earlier rules' too.
+    /// 20: the evidence that is there has to be whole, and every test file named has to be seen: what a process wrote
+    /// of its loads counts as all of them only where it is whole by its format (begun, every block there to its end,
+    /// ended; under 19 one that stopped short was read as far as it went, and an empty one was passed over); every
+    /// file the runner said it tested has to be seen loaded as the build of the one project that builds it (under 19
+    /// one seen in no process was passed over); a file the runner named outside the copy isn't strict here either;
+    /// and what the runner named is read once, for whether it tested elsewhere and for this alike (under 19 it was
+    /// read twice, and a reading given up the first time left the first question unasked). A step graded strict
+    /// under 19 may rest on any of those, with nothing kept that tells: read as earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 19;
+    public const int PolicyVersion = 20;
 
     public static string Grade(StepOrigin o)
     {
@@ -1898,6 +1906,55 @@ internal static partial class DotNetOrigin
     }
 
     /// <summary>
+    /// Whether <paramref name="trace"/> is a whole trace, by the format the runtime writes (Nettrace, version 4, which
+    /// .NET writes when told through the environment to trace to a file): its beginning ("Nettrace", then
+    /// "!FastSerialization.1"); then objects, each begun and ended by the format's tags, the first of them the Trace
+    /// object of the length version 4 gives it and the others blocks (of events, metadata, stacks, sequence points)
+    /// that each say their own length; then the tag that ends the stream, as the last byte there is. The runtime
+    /// writes that tag when the process ends its tracing in order, so one that stops anywhere before (the process was
+    /// stopped, the file was cut, a block is there only in part), one of no block of events, one with anything after
+    /// its end and one of any other form is not whole. Nothing inside a block is read here.
+    /// </summary>
+    internal static bool Whole(ReadOnlySpan<byte> trace)
+    {
+        ReadOnlySpan<byte> begins = [.. "Nettrace"u8, 20, 0, 0, 0, .. "!FastSerialization.1"u8];
+        if (!trace.StartsWith(begins)) return false;
+        long at = begins.Length;
+        var (traced, events) = (false, 0);
+        while (true)
+        {
+            if (at >= trace.Length) return false;
+            var tag = trace[(int)at++];
+            // The end of the stream: the Trace object and events before it, and nothing after it.
+            if (tag == 1) return at == trace.Length && traced && events > 0;
+            // An object: its kind (begun, of no kind itself, two versions, its name, ended), what it holds, its end.
+            if (tag != 5 || at + 14 > trace.Length || trace[(int)at] != 5 || trace[(int)at + 1] != 1) return false;
+            var (version, length) = (BitConverter.ToInt32(trace.Slice((int)at + 2, 4)), BitConverter.ToInt32(trace.Slice((int)at + 10, 4)));
+            at += 14;
+            if (length is < 1 or > 64 || at + length + 1 > trace.Length || trace[(int)(at + length)] != 6) return false;
+            var name = Encoding.ASCII.GetString(trace.Slice((int)at, length));
+            at += length + 1;
+            if (name == "Trace")
+            {
+                // Once, first, and of the version whose length is known: the time it began, the clock, the process.
+                if (traced || version != 4) return false;
+                (traced, at) = (true, at + 48);
+            }
+            else if (traced && name is "EventBlock" or "MetadataBlock" or "StackBlock" or "SPBlock")
+            {
+                if (at + 4 > trace.Length) return false;
+                var size = BitConverter.ToInt32(trace.Slice((int)at, 4));
+                if (size < 0) return false;
+                // What a block holds begins at the next multiple of four bytes from the start of the stream.
+                at = ((at + 4 + 3) & ~3L) + size;
+                if (name == "EventBlock") events++;
+            }
+            else return false;
+            if (at >= trace.Length || trace[(int)at++] != 6) return false;
+        }
+    }
+
+    /// <summary>
     /// What each process that wrote a trace into <paramref name="traceFolder"/> loaded, of the files named in
     /// <paramref name="names"/> ("App.dll"): each with the hash of the file where the runtime found it.
     /// </summary>
@@ -1937,8 +1994,10 @@ internal static partial class DotNetOrigin
             }
             // What a process wrote that can't be read is not passed over: the process is kept, as one whose loads aren't known.
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { all.Add(new ProcessLoads(Path.GetFileName(trace), [], Partial: true)); continue; }
+            // What was read counts as all the process loaded only where it is whole by its own format.
+            cut |= !Whole(bytes);
             var modules = ModulePaths(bytes).Where(p => wanted.Contains(OriginPaths.NameOf(p)) || Percent(p)).Select(p => new LoadedModule(p, OriginPaths.HashOf(p))).ToList();
-            // One longer than is read is read as far as that, and said to be only a part.
+            // One longer than is read is read as far as that, and said to be only a part. One that is whole and names nothing asked after is a process that loaded none of it.
             if (modules.Count > 0 || cut) all.Add(new ProcessLoads(Path.GetFileName(trace), modules, cut));
         }
         return all;
@@ -2138,7 +2197,7 @@ internal static partial class DotNetOrigin
         // What holds for the whole step, asked once here, before anything is asked of what the work changed and
         // whether or not it changed anything: only the wrong code (above) is said before it.
         else if (cut)
-            loaded = OriginFact.NotShown("What the step printed wasn't kept whole, so the files the runner said it tested may not be all of them: a name that would have told where the tests took their code from "
+            loaded = OriginFact.NotShown("What the step printed wasn't kept whole, or couldn't be read through, so the files the runner said it tested may not be all of them: a name that would have told where the tests took their code from "
                 + "may be among what was left out. Have the step print less (a quieter verbosity, a report file for the tests) and what it prints can be read whole.");
         else if (build.Loose?.Any(i => i.Item.Length == 0 && i.Pattern == Unread) == true)
             loaded = OriginFact.NotShown("Something that says what the copy's builds are made of wasn't read for certain (a build file, a solution, a file or folder a command names, or a name written in a way that isn't worked out): "
@@ -2162,6 +2221,16 @@ internal static partial class DotNetOrigin
         else if (doubtful.Of is { } unsure)
             loaded = OriginFact.NotShown($"The test process loaded {doubtful.Path}, and {unsure.Uncertain}: a build may put that file where the project's own build is expected, "
                 + $"so what the tests ran on under the name {unsure.Name} isn't known to be what the copy's project compiles to. Give that file or the assembly another name and the build can be told apart.");
+        // A file the runner said it tested that is outside the copy: whatever was loaded, what it tested isn't the copy's tests.
+        else if (tested.FirstOrDefault(file => !OriginPaths.Inside(file, build.Folder, windows)) is { } elsewhere)
+            loaded = OriginFact.NotShown($"The runner said it tested {elsewhere}, which is outside the copy LlamaTree gave it: what it tested there isn't this candidate's tests, whatever its processes loaded. "
+                + "Change the command so that it tests the folder it runs in.");
+        // Every file the runner said it tested has to be seen: loaded, as the build of the one project that builds it and
+        // no other (a copy of it elsewhere with the same contents is that build). One that isn't may have run in a
+        // process that left nothing to read, on anything: another test file's good loads don't stand in for it.
+        else if (tested.FirstOrDefault(file => RanAs(file) == null) is { } unseen)
+            loaded = OriginFact.NotShown($"The runner said it tested {unseen}, and no process was seen that loaded it as the build of the one project in the copy that builds it: "
+                + "what its tests ran on isn't known, so the step's tests aren't all held to have run on the copy's build.");
         else if (processes.FirstOrDefault(p => p.Partial) is { } partial)
             loaded = OriginFact.NotShown($"What the process that wrote {partial.Process} loaded couldn't be read, or not all of it: a file it loaded that isn't the copy's build may be among what wasn't read.");
         else if (confused != null)
@@ -2212,7 +2281,7 @@ internal static partial class DotNetOrigin
             var ran = await KeptProcess.RunAsync(step.Executable, step.Arguments, folder, Environment(traceFolder), step.TimeoutSeconds, ct);
             var executed = ran.Missing || ran.TimedOut ? null : TestReports.Read(step, ran.Output, folder, null, null, ran.Truncated).Executed;
             var build = Manifest(folder, tracked, given: Given(step));
-            var tested = TestReports.Tested(ran.Output, out var read);
+            var (tested, read) = TestReports.Named(ran.Output);
             var loads = Loads(traceFolder, [.. build.Assemblies.Select(a => a.Name), .. tested.Select(OriginPaths.NameOf)]);
             return (ran, Decide(index, build, loads, tested, executed, work: work, cut: ran.Truncated || ran.TimedOut || ran.Missing || !read));
         }

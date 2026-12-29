@@ -203,6 +203,11 @@ internal sealed class TestNames
 /// failures such a report does list or count are still counted, wherever in it they are said (a total, a suite, a
 /// test, a row of a test run for several rows): a failure that is known stays known.
 /// </summary>
+/// <summary>The files a test runner said it tested, as they were read from what it printed, once.</summary>
+/// <param name="Files">Each file, as named.</param>
+/// <param name="Whole">Whether what it printed was read through: where not, <paramref name="Files"/> isn't known to be all of them, or any.</param>
+internal sealed record RunnerNames(IReadOnlyList<string> Files, bool Whole);
+
 internal static class TestReports
 {
     public const string Trx = "trx", JUnit = "junit";
@@ -761,16 +766,18 @@ internal static class TestReports
     /// <summary>
     /// What a .NET test run says it tested ("Test run for C:\…\Tests.dll"): each file, as named. Empty when it doesn't say.
     /// </summary>
-    internal static IReadOnlyList<string> Tested(string output) => Tested(output, out _);
+    internal static IReadOnlyList<string> Tested(string output) => Named(output).Files;
 
-    /// <summary>As <see cref="Tested(string)"/>, and whether <paramref name="output"/> was read through (<paramref name="read"/>): where it wasn't, no name is given, and that isn't the same as none being there.</summary>
-    internal static IReadOnlyList<string> Tested(string output, out bool read)
+    /// <summary>
+    /// As <see cref="Tested(string)"/>, with whether <paramref name="output"/> was read through: where the reading was
+    /// given up no name is given, and that isn't the same as none being there. <paramref name="matcher"/> stands for
+    /// the search where given (a test's, to have it give up).
+    /// </summary>
+    internal static RunnerNames Named(string output, Func<string, IEnumerable<string>>? matcher = null)
     {
-        read = true;
-        try
-        {
-            return [.. Regex.Matches(output, @"(?m)^\s*Test run for (.+?\.(?:dll|exe))\s*\(", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, TimeSpan.FromSeconds(2)).Select(m => m.Groups[1].Value.Trim()).Distinct()];
-        }
-        catch (RegexMatchTimeoutException) { read = false; return []; }
+        static IEnumerable<string> Search(string text) =>
+            Regex.Matches(text, @"(?m)^\s*Test run for (.+?\.(?:dll|exe))\s*\(", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, TimeSpan.FromSeconds(2)).Select(m => m.Groups[1].Value.Trim());
+        try { return new([.. (matcher ?? Search)(output).Distinct()], true); }
+        catch (RegexMatchTimeoutException) { return new([], false); }
     }
 }
