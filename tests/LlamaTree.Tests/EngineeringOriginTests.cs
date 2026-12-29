@@ -186,7 +186,7 @@ public class EngineeringOriginTests
     {
         var p = new Place(windows);
         // A runner that copies what it tests to a folder of its own before loading it: outside the copy, and the same code.
-        var shadow = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host((p.In(p.Shadow, "App.Tests.dll"), NewTests), (p.In(p.Shadow, "App.dll"), New))], [p.TestBin(p.Copy, "App.Tests.dll")], 3, windows);
+        var shadow = DotNetOrigin.Decide(0, Built(p, New, NewTests), [Host((p.In(p.Shadow, "App.Tests.dll"), NewTests), (p.In(p.Shadow, "App.dll"), New))], [p.TestBin(p.Copy, "App.Tests.dll")], 3, windows, hashOf: _ => NewTests);
         Assert.Equal(OriginState.Shown, shadow.Loaded.State);
         Assert.Contains("a copy of it elsewhere", shadow.Loaded.Why);
         Assert.Contains(shadow.Modules!, m => m is { Name: "App.dll", InCopy: false, Matches: true });
@@ -334,7 +334,7 @@ public class EngineeringOriginTests
         Junk(0x4E, 0x65, 0x74, 0x74, 0x72, 0x61, 0x63, 0x65, 0x08, 0, 0, 0, 0, 0, 0, 0);
         Text(@"C:\copy\tests\bin\App.Tests.dll");
         Text("");
-        Junk(0x01, 0, 0, 0, 0x07);                       // an odd number of bytes: what follows is at the other alignment
+        Junk(0x01, 0, 0, 0, 0);                          // an odd number of bytes: what follows is at the other alignment, after zeros as a field before it is
         Text("/tmp/copy/tests/bin/Debug/net10.0/App.dll");
         Junk(0x0A, 0, 0, 0, 0, 0, 0, 0);
         Text("App, Version=1.0.0.0, Culture=neutral");    // a name that isn't a path
@@ -342,6 +342,23 @@ public class EngineeringOriginTests
         Text(@"C:\copy\tests\bin\App.Tests.dll");        // named twice (loaded, and listed again as the process ends): once here
 
         Assert.Equal([@"C:\copy\tests\bin\App.Tests.dll", "/tmp/copy/tests/bin/Debug/net10.0/App.dll", @"C:\Program Files\dotnet\dotnet.exe"], DotNetOrigin.ModulePaths(bytes.ToArray()));
+        // A text is a path only as a whole: with anything but a zero character before it, or with a character in it a path isn't read across, no part of it is taken, and that is said.
+        foreach (var stored in new[] { "\u0700/tmp/copy/App.dll", "/old?dir/tmp/copy/App.dll", "/old\tdir/tmp/copy/App.dll", "/old|dir/tmp/copy/App.dll", @"\\?\C:\copy\App.dll", "copy/App.dll", @"C:\old*\C:\copy\App.exe" })
+        {
+            Assert.Empty(DotNetOrigin.ModulePaths(Encoding.Unicode.GetBytes("\0" + stored + "\0"), out var unsure));
+            Assert.True(unsure, stored);
+        }
+        // Whole, with characters a path may have: each comes through as it was stored.
+        foreach (var stored in new[] { "/old/copy/bin/App.dll", @"C:\a\b;c\App.dll", @"C:\my files\App.dll", @"C:\a#b\App.dll", @"C:\a&b\App.dll", @"C:\r\u00E9sum\u00E9\App.dll", @"\\server\share\App.dll", "/tmp/a:b/App.dll", @"C:\a,b (1)\[x]\{y}\App.EXE", "/tmp/100%/x" })
+        {
+            Assert.Equal([stored], DotNetOrigin.ModulePaths(Encoding.Unicode.GetBytes("\0" + stored + "\0"), out var unsure));
+            Assert.False(unsure, stored);
+        }
+        // One that isn't ended, and a text that is no assembly's name: the first is said, the second is nothing.
+        Assert.Empty(DotNetOrigin.ModulePaths(Encoding.Unicode.GetBytes("\0/tmp/copy/App.dll"), out var open));
+        Assert.True(open);
+        Assert.Empty(DotNetOrigin.ModulePaths(Encoding.Unicode.GetBytes("\0App, Version=1.0.0.0\0old?/notes.txt\0"), out var nothing));
+        Assert.False(nothing);
         Assert.Empty(DotNetOrigin.ModulePaths([]));
         Assert.Empty(DotNetOrigin.ModulePaths([1]));
     }
@@ -1457,6 +1474,28 @@ public class EngineeringOriginTests
             // The control: the application in the test process itself.
             Assert.Equal(OriginGrade.Strict, Grade(Decide(path, Process(100, tests, support, app))));
             Assert.Equal(OriginGrade.Strict, Grade(Decide(path, Process(200, app), Process(100, tests, support, app))));
+        }
+        // Another process of the step, whose part in it isn't known (a program the tests start), loaded an older build of the
+        // application, or a file under a name that may be taken for it: the test process's own good loads don't settle
+        // what the tests exercised. Not strict; and never the other way about (above: a tool's good load credits nothing).
+        // (The application here is one whose file says nothing of tests, so a process that loaded it alone isn't one looked at as the tests'.)
+        var older = (p.In(p.Copy, "tools/cli/App.dll"), (string?)new string('9', 64));
+        var plain = new BuildManifest(p.Copy, [new BuiltAssembly("App.dll", false, [New], "src/App"), new BuiltAssembly("Support.dll", false, [helper], "src/Support"), new BuiltAssembly("App.Tests.dll", true, [NewTests], "tests/App.Tests")]);
+        foreach (var path in new[] { "src/App/Booking.cs", "tests/App.Tests/BookingTests.cs" })
+        {
+            StepOrigin Plain(string changed, params ProcessLoads[] processes) => DotNetOrigin.Decide(0, plain, processes, [tests.Item1], 3, windows, new WorkChanged([new ChangedPath(changed, "M")]));
+            Assert.Equal(OriginGrade.Strict, Grade(Plain(path, Process(100, tests, support, app))));
+            var other = Plain(path, Process(100, tests, support, app), Process(200, older));
+            Assert.True(Grade(other) == OriginGrade.Unproven, Grade(other) + ": " + other.Loaded.Why);
+            Assert.Contains("Another process of the step loaded", other.Loaded.Why);
+            Assert.True(Grade(Plain(path, Process(100, tests, support, app), Process(200, (older.Item1, null)))) == OriginGrade.Unproven, "unreadable");
+            // The same file as the copy built it, in that other process: nothing against the step.
+            Assert.Equal(OriginGrade.Strict, Grade(Plain(path, Process(100, tests, support, app), Process(200, (older.Item1, New), support))));
+        }
+        if (!windows)
+        {
+            var alike = DotNetOrigin.Decide(0, plain, [Process(100, tests, support, app), Process(200, (p.In(p.Copy, "tools/cli/app.DLL"), New))], [tests.Item1], 3, windows, new WorkChanged([new ChangedPath("src/App/Booking.cs", "M")]));
+            Assert.True(Grade(alike) == OriginGrade.Unproven, Grade(alike) + ": " + alike.Loaded.Why);
         }
         // No test process at all among those that spoke: the application and the helper as built, in a process that loaded no test project's build.
         var none = Decide("tests/App.Tests/BookingTests.cs", Process(200, app, support));
@@ -3327,6 +3366,8 @@ public class EngineeringOriginTests
     [InlineData(false, 9)]
     [InlineData(true, 10)]
     [InlineData(false, 10)]
+    [InlineData(true, 11)]
+    [InlineData(false, 11)]
     public void What_cant_be_told_apart_or_wasnt_found_is_left_out_of_strict(bool windows, int part)
     {
         using var copy = new TempFolder();
@@ -3703,6 +3744,27 @@ public class EngineeringOriginTests
             Assert.Equal(OriginGrade.NotCandidate, Grade(Of(full, [])));
             Strict(Of(good, Trace(genuine)));
         }
+        if (part == 11)
+        {
+            // A file's path is taken from what a process wrote only as the whole text the runtime stored there, from the
+            // character before it to the one after. Here the process loaded an older file in a folder whose name has a
+            // character a path isn't read across ("?", a tab, "|"), and what follows that character is, as it happens,
+            // the path of the copy's own build: read from there on, the genuine file would be what was hashed. Not strict.
+            StepOrigin Traced(params string[] paths)
+            {
+                foreach (var old in Directory.GetFiles(traces.Path)) File.Delete(old);
+                File.WriteAllBytes(Path.Combine(traces.Path, "load-1.nettrace"), Trace(paths));
+                var build = Read();
+                return DotNetOrigin.Decide(0, build, DotNetOrigin.Loads(traces.Path, [.. build.Assemblies.Select(a => a.Name)]), [], 3, windows, new WorkChanged([new ChangedPath(App, "M")]));
+            }
+            Strict(Traced(Tests().Item1, Support().Item1, Suite().Item1));
+            foreach (var before in new[] { "/old?", "/old\t", "/old|", "/old\"", "/old<", "/old*", "/old\u0001", "/old/?", "x" })
+            {
+                var cut = Traced(Tests().Item1, Support().Item1, before + Suite().Item1);
+                Assert.True(Grade(cut) == OriginGrade.Unproven, ((int)before[^1]).ToString("x") + " " + Grade(cut) + ": " + cut.Loaded.Why);
+                Assert.Contains("couldn't be read, or not all of it", cut.Loaded.Why);
+            }
+        }
     }
 
     /// <summary>
@@ -3758,7 +3820,8 @@ public class EngineeringOriginTests
         var (fa, fb) = (At("tests/A/bin/A.Tests.dll"), At("tests/B/bin/B.Tests.dll"));
         var hostA = Host((fa, a), (At("tests/A/bin/App.dll"), app));
         var hostB = new ProcessLoads("load-200.nettrace", [new LoadedModule(fb, b), new LoadedModule(At("tests/B/bin/App.dll"), app)]);
-        StepOrigin Decide(string[] tested, params ProcessLoads[] processes) => DotNetOrigin.Decide(0, build, processes, tested, 3, windows, new WorkChanged([new ChangedPath("src/App/Code.cs", "M")]));
+        // What a named file holds where no process loaded it from where it lies (a copy of it elsewhere was loaded): as the file on a disk would say.
+        StepOrigin Decide(string[] tested, params ProcessLoads[] processes) => DotNetOrigin.Decide(0, build, processes, tested, 3, windows, new WorkChanged([new ChangedPath("src/App/Code.cs", "M")]), hashOf: file => file == fb ? b : null);
         void Strict(StepOrigin o) => Assert.True(Grade(o) == OriginGrade.Strict, "not strict: " + o.Loaded.Why);
         void Unproven(StepOrigin o, string says)
         {
@@ -3783,6 +3846,35 @@ public class EngineeringOriginTests
         Strict(Decide([fa], hostA));
         Strict(Decide([], hostA));
         Strict(Decide([], hostA, hostB));
+
+        // One project that builds its tests twice (two frameworks), each build named by the runner: each named file has
+        // to be seen by its own contents. The process that loaded the first doesn't stand in for the second.
+        var (a10, a11) = (new string('1', 64), new string('2', 64));
+        var twice = new BuildManifest(copy.Path, [new BuiltAssembly("App.dll", false, [app], "src/App"), new BuiltAssembly("A.Tests.dll", true, [a10, a11], "tests/A")]);
+        var (f10, f11) = (At("tests/A/bin/net10.0/A.Tests.dll"), At("tests/A/bin/net11.0/A.Tests.dll"));
+        var host10 = Host((f10, a10), (At("tests/A/bin/net10.0/App.dll"), app));
+        var host11 = new ProcessLoads("load-200.nettrace", [new LoadedModule(f11, a11), new LoadedModule(At("tests/A/bin/net11.0/App.dll"), app)]);
+        // What each named file holds, where no process loaded it from where it lies: as the files on a disk would say.
+        var holds = new Dictionary<string, string?> { [f10] = a10, [f11] = a11 };
+        StepOrigin Twice(string[] tested, params ProcessLoads[] processes) => DotNetOrigin.Decide(0, twice, processes, tested, 3, windows, new WorkChanged([new ChangedPath("src/App/Code.cs", "M")]), hashOf: file => holds.GetValueOrDefault(file));
+        Strict(Twice([f10, f11], host10, host11));
+        Unproven(Twice([f10, f11], host10), "no process was seen");
+        Assert.Contains("net11.0", Twice([f10, f11], host10).Loaded.Why);
+        Unproven(Twice([f10, f11], host11), "no process was seen");
+        // The second loaded from a copy of it elsewhere, with the contents of the file that was named: seen.
+        Strict(Twice([f10, f11], host10, new ProcessLoads("load-200.nettrace", [new LoadedModule(Out("A.Tests.dll"), a11), new LoadedModule(Out("App.dll"), app)])));
+        // A copy elsewhere of the first's contents is the first again, and not the second.
+        Unproven(Twice([f10, f11], host10, new ProcessLoads("load-200.nettrace", [new LoadedModule(Out("A.Tests.dll"), a10), new LoadedModule(Out("App.dll"), app)])), "no process was seen");
+        // What the second named file holds can't be read, or is what the first holds: which process ran which isn't told apart.
+        holds[f11] = null;
+        Unproven(Twice([f10, f11], host10, new ProcessLoads("load-200.nettrace", [new LoadedModule(Out("A.Tests.dll"), a11), new LoadedModule(Out("App.dll"), app)])), "no process was seen");
+        holds[f11] = a10;
+        Unproven(Twice([f10, f11], host10), "no process was seen");
+        holds[f11] = a11;
+        // One named, one seen; and nothing named.
+        Strict(Twice([f10], host10));
+        Strict(Twice([f11], host11));
+        Strict(Twice([], host10));
     }
 
     /// <summary>

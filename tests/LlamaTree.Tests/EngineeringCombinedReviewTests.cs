@@ -53,7 +53,7 @@ public class EngineeringCombinedReviewTests
         else
         {
             // The test process was watched: it loaded App.dll as the copy built it, by content. Nothing was broken to find out.
-            Assert.True(over.Decision.Label == ResultLabel.Verified, over.Decision.Text + ": " + string.Join(" ", over.Decision.Notes));
+            Assert.True(over.Decision.Label == ResultLabel.Verified, over.Decision.Text + ": " + string.Join(" ", over.Decision.Notes) + " | where the tests took their code from: " + string.Join(" ", b.Run.Evidence.SelectMany(e => e.Steps ?? []).Select(s => s.Origin?.Loaded.Why)));
             Assert.Equal((TestCoverage.Identities, OriginGrade.Strict, null), (over.Decision.Coverage, over.Decision.Origin, over.Decision.OriginWhy));
             var origin = Assert.Single(Assert.Single(b.Run.Evidence).Steps!).Origin!;
             Assert.Equal(("dotnet", false, OriginGrade.Strict), (origin.Adapter, origin.Preview, OriginRules.Grade(origin)));

@@ -109,6 +109,11 @@ internal static class CheckPolicy
     /// project's build, a file it named outside the copy is never strict, and what it named is read once for every
     /// question asked of it (a strict grade given under 19 could rest on a trace that stopped short of an older file's
     /// load, on a second test file whose process left nothing, or on a reading of the runner's names given up once).
+    /// 21: a name never stands in for the file it names: each file the runner named is bound to what that very file
+    /// holds, a path is taken from a trace only as the whole text stored there, and what any process of the step
+    /// loaded against the copy's build leaves it not strict (a strict grade given under 20 could rest on one process
+    /// seen for two test files of a name, on the genuine tail of an older file's path, or on an older application
+    /// loaded by a program the tests started).
     /// It goes
     /// up whenever what counts as a pass becomes stricter, so a pass given under fewer rules can be told from one
     /// given under these: every result and every trying of the starting commit below this number is one read by

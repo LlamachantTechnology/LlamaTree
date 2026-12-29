@@ -226,8 +226,17 @@ internal static class OriginRules
     /// and what the runner named is read once, for whether it tested elsewhere and for this alike (under 19 it was
     /// read twice, and a reading given up the first time left the first question unasked). A step graded strict
     /// under 19 may rest on any of those, with nothing kept that tells: read as earlier rules' too.
+    /// 21: a name never stands in for the file it names, and nothing seen against the step is passed over for which
+    /// process it was seen in: each file the runner named is bound to what that very file holds, so two named files
+    /// of one name each need a process that loaded their own contents (under 20 one process seen answered for both);
+    /// a path is taken from what a process wrote only as the whole text stored there, and a text that ends like an
+    /// assembly and isn't a path as a whole leaves the process's loads unknown (under 20 the part after a character a
+    /// path isn't read across was taken for the path, and hashed); and a file under a project's own name with other
+    /// contents than its build, a name that can't be told apart or an uncertain project's name, loaded by any
+    /// process of the step, leaves it not strict (under 20 only processes that loaded a test's file were looked at).
+    /// A step graded strict under 20 may rest on any of those, with nothing kept that tells: read as earlier rules' too.
     /// </summary>
-    public const int PolicyVersion = 20;
+    public const int PolicyVersion = 21;
 
     public static string Grade(StepOrigin o)
     {
@@ -1875,18 +1884,26 @@ internal static partial class DotNetOrigin
         return Regex.IsMatch(path, regex.Append('$').ToString(), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 
-    [GeneratedRegex(@"(?:[A-Za-z]:[\\/]|\\\\|/)[^\u0000-\u001f""<>|*?]*(?:\.(?:dll|exe)|%[^\u0000-\u001f""<>|*?]*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(?:[A-Za-z]:[\\/]|\\\\|/)[^\u0000-\u001f""<>|*?]*(?:\.(?:dll|exe)|%[^\u0000-\u001f""<>|*?]*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ModulePath();
 
     /// <summary>
     /// The files a trace names as loaded. The loader's events carry each file's full path as text (two bytes a
-    /// character, ended by a zero); those are picked out of the stream as they are, at either alignment, without
-    /// reading the rest of the format, which changes between versions of the runtime while the paths stay text.
-    /// A path with a "%" anywhere in it ("Suite%2Edll", "100%/x") is kept too, whatever it ends with: what it is called
-    /// isn't worked out here, and whoever decides sees that it was loaded.
+    /// character) ended by a zero character, after a field that is zero or another text's end: so a path is taken
+    /// only as the whole of what stands between two zero characters, at either alignment, without reading the rest
+    /// of the format, which changes between versions of the runtime while the paths stay text. Such a text is a path
+    /// where all of it is one: rooted (a drive, two backslashes, or a slash) and with none of the characters a path
+    /// isn't read across (those below a space, and " &lt; &gt; | * ?) anywhere in it. No part of a text is ever taken
+    /// for a path: one that ends like an assembly (".dll", ".exe") and isn't a path as a whole (an older file in a
+    /// folder called "old?dir", whose path from the "?" on may be another file's) is said (<paramref name="unsure"/>),
+    /// and what the process loaded isn't then known. A path with a "%" anywhere in it is kept too, whatever it ends with.
     /// </summary>
-    internal static IReadOnlyList<string> ModulePaths(ReadOnlySpan<byte> trace)
+    internal static IReadOnlyList<string> ModulePaths(ReadOnlySpan<byte> trace) => ModulePaths(trace, out _);
+
+    /// <inheritdoc cref="ModulePaths(ReadOnlySpan{byte})"/>
+    internal static IReadOnlyList<string> ModulePaths(ReadOnlySpan<byte> trace, out bool unsure)
     {
+        unsure = false;
         var found = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var offset in new[] { 0, 1 })
@@ -1895,10 +1912,21 @@ internal static partial class DotNetOrigin
             var text = Encoding.Unicode.GetString(trace[offset..(trace.Length - ((trace.Length - offset) & 1))]);
             for (var at = 0; at < text.Length;)
             {
-                var end = at;
-                while (end < text.Length && text[end] >= ' ') end++;
-                // Long enough to be a path, and short enough to be one: whatever else is in the stream isn't looked at.
-                if (end - at is >= 5 and <= 32767 && (text[end - 1] is 'l' or 'L' or 'e' or 'E' || text.AsSpan(at, end - at).Contains('%')) && ModulePath().Match(text, at, end - at) is { Success: true } m && seen.Add(m.Value)) found.Add(m.Value);
+                var end = text.IndexOf('\0', at);
+                var ended = end >= 0;
+                if (!ended) end = text.Length;
+                var stored = text.AsSpan(at, end - at);
+                var assembly = stored.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || stored.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                if (stored.Length >= 5 && (assembly || stored.Contains('%')))
+                {
+                    // Short enough to be a path, ended as a text is, and a path from its first character to its last.
+                    if (ended && stored.Length <= 32767 && ModulePath().IsMatch(stored))
+                    {
+                        var path = stored.ToString();
+                        if (seen.Add(path)) found.Add(path);
+                    }
+                    else if (assembly) unsure = true;
+                }
                 at = end + 1;
             }
         }
@@ -1996,7 +2024,9 @@ internal static partial class DotNetOrigin
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { all.Add(new ProcessLoads(Path.GetFileName(trace), [], Partial: true)); continue; }
             // What was read counts as all the process loaded only where it is whole by its own format.
             cut |= !Whole(bytes);
-            var modules = ModulePaths(bytes).Where(p => wanted.Contains(OriginPaths.NameOf(p)) || Percent(p)).Select(p => new LoadedModule(p, OriginPaths.HashOf(p))).ToList();
+            var modules = ModulePaths(bytes, out var unsure).Where(p => wanted.Contains(OriginPaths.NameOf(p)) || Percent(p)).Select(p => new LoadedModule(p, OriginPaths.HashOf(p))).ToList();
+            // A text in it that ends like an assembly and isn't a path as a whole: what the process loaded isn't known.
+            cut |= unsure;
             // One longer than is read is read as far as that, and said to be only a part. One that is whole and names nothing asked after is a process that loaded none of it.
             if (modules.Count > 0 || cut) all.Add(new ProcessLoads(Path.GetFileName(trace), modules, cut));
         }
@@ -2005,7 +2035,7 @@ internal static partial class DotNetOrigin
 
     /// <summary>
     /// The origin of a "dotnet test" step, from what was built in the copy, what each traced process loaded, the files
-    /// the runner said it tested ("Test run for …") and how many tests ran. Nothing here touches a disk or a process.
+    /// the runner said it tested ("Test run for …") and how many tests ran. Nothing here touches a process, and a disk only as <paramref name="hashOf"/> says.
     /// </summary>
     /// <remarks>
     /// The process that ran the tests is each one that loaded a test project's own build, by its contents (a project
@@ -2031,7 +2061,11 @@ internal static partial class DotNetOrigin
     /// before it ended, or the reading of it given up): <paramref name="tested"/> may then not be every file the runner
     /// named, and the step isn't shown to have tested the copy, whatever else is. Fewer names never read better.
     /// </param>
-    public static StepOrigin Decide(int step, BuildManifest build, IReadOnlyList<ProcessLoads> processes, IReadOnlyList<string> tested, int? executed, bool? windows = null, WorkChanged? work = null, bool cut = false)
+    /// <param name="hashOf">
+    /// What a file holds (<see cref="OriginPaths.HashOf"/> where not given), asked only of a file the runner named
+    /// that no process loaded from where it lies: the one thing here that a disk is asked.
+    /// </param>
+    public static StepOrigin Decide(int step, BuildManifest build, IReadOnlyList<ProcessLoads> processes, IReadOnlyList<string> tested, int? executed, bool? windows = null, WorkChanged? work = null, bool cut = false, Func<string, string?>? hashOf = null)
     {
         var onWindows = windows ?? OperatingSystem.IsWindows();
         var how = onWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -2070,13 +2104,27 @@ internal static partial class DotNetOrigin
         // an application loaded) only where its project's builds are certain: an uncertain one shows nothing anywhere.
         static bool Evidence(BuiltAssembly a) => a.Uncertain == null;
         bool Certain(string name, string hash) => Credit(name, hash) is { } owner && Evidence(owner);
+        // Each file the runner named is bound to what that very file holds, and not only to what it is called: the
+        // contents a process loaded from where it lies, or, where none did, the contents of the file itself (a runner may
+        // copy it elsewhere first, and the copy is then the same contents). A process has to have loaded those contents
+        // under that name; so two files of one name (a project built for two frameworks) each need their own process,
+        // and one seen doesn't stand in for the other. Where what a named file holds can't be read, or two named files
+        // hold the same, which process ran which isn't told apart, and neither is anyone's.
+        bool SamePath(string a, string b) => onWindows ? a.Replace('/', '\\').Equals(b.Replace('/', '\\'), StringComparison.OrdinalIgnoreCase) : a == b;
+        string? Contents(string file)
+        {
+            var there = processes.SelectMany(p => p.Modules).Where(m => SamePath(m.Path, file)).Select(m => m.Hash).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            return there.Count == 0 ? (hashOf ?? OriginPaths.HashOf)(file) : there is [var one] ? one : null;
+        }
         BuiltAssembly? RanAs(string file)
         {
             if (!OriginPaths.Inside(file, build.Folder, windows)) return null;
             var name = OriginPaths.NameOf(file);
             var loaded = processes.SelectMany(p => p.Modules).Where(m => OriginNames.Same(OriginPaths.NameOf(m.Path), name)).ToList();
             if (loaded.Count == 0 || loaded.Any(m => m.Hash == null)) return null;
-            return Credit(name, loaded[0].Hash) is { } owner && Evidence(owner) && loaded.All(m => Holds(owner, m.Hash)) ? owner : null;
+            if (Contents(file) is not { } contents || !loaded.Any(m => contents.Equals(m.Hash, StringComparison.OrdinalIgnoreCase))) return null;
+            if (tested.Any(other => !SamePath(other, file) && OriginPaths.Inside(other, build.Folder, windows) && contents.Equals(Contents(other), StringComparison.OrdinalIgnoreCase))) return null;
+            return Credit(name, contents) is { } owner && Evidence(owner) && loaded.All(m => Holds(owner, m.Hash)) ? owner : null;
         }
         // The projects that are the tests' own and no application's, each on what identifies that very project: its
         // file declares a test project, or the runner tested its output. Only these are ever passed over as owners
@@ -2173,12 +2221,19 @@ internal static partial class DotNetOrigin
             if (owners.Count > 1) return $"{path}, and more than one project in the copy builds an assembly whose name is {name} or may be taken for it ({string.Join(", ", owners.Select(Project))})";
             return owners is [var one] && !how.Equals(one.Name, name) ? $"{path}, a name that may be taken for {one.Name} and isn't it to the letter" : null;
         }
-        var confused = looked.SelectMany(p => p.Modules.Select(m => m.Path)).Concat(tested).Select(Confused).FirstOrDefault(c => c != null);
+        var confused = processes.SelectMany(p => p.Modules.Select(m => m.Path)).Concat(tested).Select(Confused).FirstOrDefault(c => c != null);
         // What a test process loaded, or the runner named, under the name of a project whose builds are uncertain,
         // whatever the work changed: the code the tests ran on is then not known to be the copy's. Asked of every
         // module of the process and every file named, as they came, before anything is left out for what it is called.
-        var doubtful = processes.Where(p => p.Modules.Any(TestBuild)).SelectMany(p => p.Modules.Select(m => m.Path)).Concat(tested)
+        var doubtful = processes.SelectMany(p => p.Modules.Select(m => m.Path)).Concat(tested)
             .Select(path => (Path: path, Of: build.Assemblies.FirstOrDefault(a => !Evidence(a) && OriginNames.Same(a.Name, OriginPaths.NameOf(path))))).FirstOrDefault(x => x.Of != null);
+
+        // What any other process of the step loaded under a project's own name that isn't that project's build in the
+        // copy (or couldn't be read to compare). Such a process is not held to be the tests' (it loaded no file of a
+        // test's name), so this isn't called the wrong code; but what part it had isn't known (a program the tests
+        // start runs the code they exercise), so the test process's own loads don't settle it either. A process that
+        // loaded the copy's build, or nothing of a project's name, is nothing against the step, and credits nothing.
+        var apart = processes.Except(looked).SelectMany(p => p.Modules).FirstOrDefault(m => exact.Contains(OriginPaths.NameOf(m.Path)) && (m.Hash == null || !Built(OriginPaths.NameOf(m.Path), m.Hash)));
 
         OriginFact loaded;
         // Other contents than the build: stale inside the copy, another checkout outside it. A file the runner named
@@ -2215,6 +2270,10 @@ internal static partial class DotNetOrigin
                 + "(a project whose file declares it one, or whose output the runner named and no other project's): which process ran the tests isn't known, so nothing that was loaded is known to be what the tests used."
                 + (build.Assemblies.FirstOrDefault(a => !Evidence(a) && (a.Test || tested.Any(t => a.Name.Equals(OriginPaths.NameOf(t), StringComparison.OrdinalIgnoreCase)))) is { } t
                     ? $" No build of {t.Name} is counted as one: {t.Uncertain}, so a build may put that file where the project's own build is expected. Run the tests by their project, and give that file or the assembly another name." : ""));
+        else if (apart != null)
+            loaded = OriginFact.NotShown($"Another process of the step loaded {apart.Path} ({Short(apart.Hash)}), which isn't what the copy built under that name"
+                + (Owners(OriginPaths.NameOf(apart.Path)).FirstOrDefault(b => b.Hashes.Count > 0) is { } built ? $" ({Short(built.Hashes[0])})" : "")
+                + ". It loaded no test file, and what part it had in the tests isn't known (a program the tests start runs the code they exercise): what the test process itself loaded doesn't settle which code the tests ran on.");
         else if (unloaded.FirstOrDefault(a => !Evidence(a)) is { } doubted)
             loaded = OriginFact.NotShown($"The work changed {Project(doubted)}, and {doubted.Uncertain}: a build may put that file where the project's own build is expected, "
                 + "so nothing loaded under that name is known to be what the project compiles to. Give that file or the assembly another name and the build can be told apart.");
