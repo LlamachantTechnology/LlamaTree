@@ -124,7 +124,11 @@ public sealed partial class EngineeringGitHubWatchTests
         Ended(ended, unlink ? PrWatchState.Stopped : PrWatchState.Paused, unlink ? PrWatchReason.Unlinked : PrWatchReason.ByPerson);
         // Nothing of the reading is shown or kept, and with a renewal due nothing more was asked.
         Assert.Null(ended.Snapshot);
-        Assert.All(Journal().Read().State.Cursors.Where(c => c.Name.StartsWith("github.pages.")), c => Assert.Equal("v1 none none", c.Value));
+        var cursors = Journal().Read().State.Cursors;
+        Assert.DoesNotContain(cursors, c => c.Name.StartsWith("github.pages."));
+        // Unlinked, nothing of it is named any more. Paused, what was asked is still counted in the journal, so a restart does not give the watch its requests back.
+        if (unlink) Assert.Empty(cursors);
+        else Assert.Equal($"v1 {scene.GitHub.Seen.Count} 0 -", cursors.Single(c => c.Name.StartsWith("github.watch.")).Value);
         if (timeToRenew) Assert.Equal(asked, scene.GitHub.Seen.Count);
         // The lease is the reading window's still: it reads the project's other pull requests.
         Assert.NotNull(owner!.Lease);
@@ -143,6 +147,77 @@ public sealed partial class EngineeringGitHubWatchTests
             Watching(reader.Resume(Person));
             Assert.Equal(PrFreshness.Current, (await reader.RefreshAsync(manual: true).WaitAsync(Soon)).Freshness);
         }
+    }
+
+    // ---- what is cleared when a pull request is unlinked ----
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Unlinked_the_cursors_of_a_pull_request_are_removed_from_the_journal_whichever_window_the_person_did_it_in(bool inTheOtherWindow)
+    {
+        var reader = Watch(out var owner);
+        reader.Start();
+        await reader.RefreshAsync();
+        var other = Watch(window: "window-2");
+        other.Start();
+        Assert.Equal(2, Journal().Read().State.Cursors.Count);   // the pages and the count
+
+        Ended((inTheOtherWindow ? other : reader).Unlink(Person), PrWatchState.Stopped, PrWatchReason.Unlinked);
+
+        // At once, as the person's, whoever holds the lease: nothing is left for the reading window to clear, and nothing "names nothing".
+        Assert.Empty(Journal().Read().State.Cursors);
+        Assert.Empty(Directory.GetFiles(new EngineeringTempStore(data.Path, clock).Folder, "*.entry"));
+        clock.Pass(TimeSpan.FromMinutes(2));
+        var asked = scene.GitHub.Seen.Count;
+        Ended(await reader.RefreshAsync(manual: true).WaitAsync(Soon) is { State: PrWatchState.Stopped } stopped ? stopped : reader.Sync(), PrWatchState.Stopped, PrWatchReason.Unlinked);
+        reader.Shutdown();
+        Assert.Equal((asked, 0, "window-1"), (scene.GitHub.Seen.Count, Journal().Read().State.Cursors.Count, owner!.Lease?.Holder));
+    }
+
+    [Fact]
+    public async Task A_cursor_that_names_nothing_from_before_cursors_could_be_removed_is_read_as_nothing()
+    {
+        var journal = Journal();
+        Journals.Ok(journal.Cursor(JournalPageStore.CursorName(Link.Fingerprint), 5, "v1 none none"));
+        Journals.Ok(journal.Cursor("github.watch." + Link.Fingerprint.Replace(':', '.'), 3, "v1 0 0 -"));
+
+        var watch = Watch();
+        Watching(watch.Start());
+        var read = await watch.RefreshAsync();
+
+        Assert.Equal((PrFreshness.Current, 6L), (read.Freshness, read.Sequence));
+        Assert.Equal(scene.GitHub.Seen.Count, watch.Requests);
+        Assert.Empty(scene.Conditional.Where(p => !p.EndsWith("/pulls/7")));
+    }
+
+    [Fact]
+    public async Task What_a_watch_asked_is_kept_while_the_person_has_it_paused_so_a_restart_does_not_give_it_back()
+    {
+        var first = Watch(out var owner);
+        first.Start();
+        await first.RefreshAsync();
+        var other = Watch(window: "window-2");
+        other.Start();
+        var done = false;
+        scene.Before = path =>
+        {
+            if (done || !path.Contains("/reviews")) return;
+            done = true;
+            other.Pause(Person);
+        };
+        Ended(await first.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Paused, PrWatchReason.ByPerson);
+        var asked = scene.GitHub.Seen.Count;
+        Assert.Equal(asked, first.Requests);
+        first.Shutdown();
+        owner!.Release();
+
+        var next = Watch(new PullRequestWatchOptions { MaxRequests = asked }, window: "window-3");
+        Ended(next.Start(), PrWatchState.Paused, PrWatchReason.ByPerson);
+        Watching(next.Resume(Person));
+        Assert.Equal(asked, next.Requests);
+        Ended(await next.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Stopped, PrWatchReason.BudgetExhausted);
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
     }
 
     // ---- how much a watch is first kept with ----

@@ -498,7 +498,7 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         Assert.Empty(Directory.GetFiles(temp.Folder, "*.entry"));   // other people's words are not kept for a pull request that is no longer linked
         Assert.Equal(PrWatchState.Stopped, watch.Resume(Person).State);
         // Nothing of its pages or its counting is named in the journal any more.
-        Assert.All(Journals.Open(data, clock).Read().State.Cursors, c => Assert.True(c.Value is "v1 none none" or "v1 0 0 -", c.Value));
+        Assert.Empty(Journals.Open(data, clock).Read().State.Cursors);
     }
 
     [Fact]
