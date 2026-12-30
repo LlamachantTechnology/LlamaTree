@@ -48,9 +48,8 @@ public class EngineeringGitHubFeedbackReadingTests
             x => x.Changes = new(HeadA, BaseSha, [new(Bookings, null, [new("RIGHT", 30, 50), new("LEFT", 10, 12)])])).Sort().Thread();
 
         Assert.Equal((PrLocated.Located, PrFeedbackDisposition.Propose), (At(40, 35).Located, At(40, 35).Disposition));
-        // Begun on the other side, on a line that side has in the change.
-        Assert.Equal(PrLocated.Located, At(40, 11, "LEFT").Located);
-        foreach (var off in new[] { At(40, 5), At(40, 99, "LEFT"), At(40, 45) })
+        // Begun on the other side, even on a line that side has in the change: which runs lie between is not known, and it is on none.
+        foreach (var off in new[] { At(40, 5), At(40, 11, "LEFT"), At(40, 99, "LEFT"), At(40, 45) })
             Assert.Equal((PrLocated.Unknown, PrFeedbackDisposition.AskPerson, PrFeedbackReason.LocationUnknown), (off.Located, off.Disposition, off.Reason));
     }
 
@@ -60,25 +59,7 @@ public class EngineeringGitHubFeedbackReadingTests
         return c;
     }
 
-    // ---- when a comment was written ----
-
-    [Fact]
-    public void Writing_on_a_thread_after_approving_is_by_when_the_comment_was_written_not_when_it_was_last_changed()
-    {
-        static FeedbackCase Approved() => new FeedbackCase().Review("801", Reviewer, CR).Thread("T1", "301", Reviewer).Review("803", Reviewer, PrReviewState.Approved, "", minute: 5);
-
-        // Written after the approval: the reviewer's word that it still stands.
-        Assert.Equal(PrFeedbackDisposition.Propose, Approved().Reply("T1", "302", Reviewer, "Still needed.", minute: 9).Sort().Thread().Disposition);
-        // Written before it and changed after: an edit is not a new word on the thread.
-        var edited = Approved().Reply("T1", "302", Reviewer, "Still needed.", minute: 2, edited: 9).Sort().Thread();
-        Assert.Equal((PrFeedbackDisposition.AskPerson, PrFeedbackReason.ReviewSuperseded), (edited.Disposition, edited.Reason));
-        // When it was written is not known (a reading kept from before that was read): it is not known to be after.
-        var ask = Approved().Reply("T1", "302", Reviewer, "Still needed.", minute: 9).Ask();
-        var kept = PullRequestFeedback.Sort(ask with { Observation = ask.Observation! with { ReviewComments = [.. ask.Observation.ReviewComments.Select(c => c with { CreatedAt = null })] } }).Thread();
-        Assert.Equal(PrFeedbackReason.ReviewSuperseded, kept.Reason);
-    }
-
-    // ---- the description ----
+    // (Writing on a thread after approving no longer makes it a request again: EngineeringGitHubFeedbackSecondReviewTests.)
 
     [Fact]
     public void The_pull_requests_description_is_quoted_text_beside_the_feedback_and_never_a_request()
@@ -98,7 +79,7 @@ public class EngineeringGitHubFeedbackReadingTests
         Assert.DoesNotContain("ghp_", q.Text + q.Block + q.Html);
         Assert.DoesNotContain('\u202e', q.Text);
         Assert.DoesNotContain('<', q.Block);
-        Assert.Equal([PrDisallowedAsk.Address, PrDisallowedAsk.Policy, PrDisallowedAsk.Secrets], s.DescriptionAsks);
+        Assert.Equal([PrMention.InstallRun, PrMention.Link, PrMention.Policy, PrMention.Secrets], s.DescriptionMentions);
         // Nothing else is other than without it: no piece, no draft and no question is made of it, and nothing is taken away by it.
         Assert.Equal(plain.Items.Select(i => (i.Ref, i.Disposition, i.Reason)), s.Items.Select(i => (i.Ref, i.Disposition, i.Reason)));
         Assert.Equal(plain.Proposals.Select(p => p.Key), s.Proposals.Select(p => p.Key));

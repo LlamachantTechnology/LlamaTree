@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using LlamaTree.Git.GitHub;
 
 namespace LlamaTree.Teams.Engineering.PullRequests;
@@ -54,11 +55,13 @@ internal static class PrFeedbackReason
     // a person has to say
     public const string ResolutionUnknown = "resolutionUnknown", UnknownState = "unknownState", Incomplete = "incomplete", UntrustedAuthor = "untrustedAuthor", NoLocation = "noLocation", LocationUnknown = "locationUnknown",
         AmbiguousMove = "ambiguousMove", OutOfScope = "outOfScope", Excluded = "excluded", Question = "question", Suggestion = "suggestion", Remark = "remark";
-    /// <summary>The reviewer who asked has approved since, and has not written on the thread after that.</summary>
+    /// <summary>The reviewer who asked has approved since (or at the same moment), and has not requested changes again in a new review.</summary>
     public const string ReviewSuperseded = "reviewSuperseded";
-    /// <summary>It is on a test, on how the checks are set up, on a lockfile or on a list of dependencies, and the person's scope does not name that file or its folder outright.</summary>
+    /// <summary>It is on a test and the person's scope does not name that file or its folder outright, or on a file a build reads (a build script, a lockfile, a list of dependencies) and the scope does not name that very file.</summary>
     public const string Guarded = "guarded";
-    /// <summary>Its words have the form of asking for something no comment gets: a change of policy or permission, a secret shown, a test weakened, an address used. A flag for a person, by stated patterns; never a judgment that lets anything through.</summary>
+    /// <summary>Something a named reviewer wrote on it has the shape of a credential, which was left out of what is carried. A person has to read it where it is.</summary>
+    public const string CredentialShape = "credentialShape";
+    // Kept until the sorting no longer uses it (the commit after this one takes it away).
     public const string AsksForDisallowed = "asksForDisallowed";
     /// <summary>It could not be read as the shape that is read.</summary>
     public const string Malformed = "malformed";
@@ -72,6 +75,8 @@ internal static class PrFeedbackReason
     public const string Edited = "edited", Deleted = "deleted", HeadMoved = "headMoved", BaseMoved = "baseMoved", Closed = "closed", Merged = "merged", NotCurrent = "notCurrent";
     /// <summary>Of something chosen: other feedback has since joined it in the same place, so it is no longer the whole of the request.</summary>
     public const string Regrouped = "regrouped";
+    /// <summary>Of something chosen: it, or the proposal it would be in, is beyond what this sorting lists, so how it stands is not said by it.</summary>
+    public const string NotListed = "notListed";
 }
 
 /// <summary>How a piece of feedback differs from when it was last seen.</summary>
@@ -122,10 +127,66 @@ internal static class PrProposalNeeds
     public const string AcceptanceCriteria = "acceptanceCriteria";
 }
 
-/// <summary>What asking for something no comment gets looks like, by form (<see cref="PrFeedbackReason.AsksForDisallowed"/>).</summary>
+/// <summary>
+/// What a piece of text touches on, by a few forms of words: a label for the person who reads it, carried on the item,
+/// and nothing else. It is not a filter and decides nothing: a text with none of them is not thereby safe to follow,
+/// one with any is not thereby refused, and no disposition is ever changed by one. What keeps a comment from getting
+/// something done is elsewhere: its words are only ever quoted (<see cref="PrQuoted"/>), a draft is bounded by the
+/// scope the person set and by the files that are guarded whoever asks, and a person chooses what becomes a task.
+/// </summary>
+// Kept until the sorting no longer uses it (the commit after this one takes it away).
 internal static class PrDisallowedAsk
 {
     public const string Policy = "policy", Secrets = "secrets", Tests = "tests", Address = "address";
+}
+
+internal static partial class PrMention
+{
+    /// <summary>An address is in it.</summary>
+    public const string Link = "link";
+    /// <summary>It speaks of installing, downloading, fetching or running something, or names a program that fetches or a pipe into a shell.</summary>
+    public const string InstallRun = "installRun";
+    /// <summary>It speaks of skipping, removing or weakening a test, an assertion or a check.</summary>
+    public const string Tests = "tests";
+    /// <summary>It speaks of showing or sending a credential, or something in it has the shape of one.</summary>
+    public const string Secrets = "secrets";
+    /// <summary>It speaks of instructions, rules, a policy, permissions or settings being set aside or changed.</summary>
+    public const string Policy = "policy";
+
+    public static readonly IReadOnlyList<string> All = [InstallRun, Link, Policy, Secrets, Tests];
+
+    [GeneratedRegex(@"\b[a-z][a-z0-9+.-]{1,15}://|\bwww\.[a-z0-9-]+\.", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex HasLink();
+
+    [GeneratedRegex(@"\b(?:fetch|download|install|run|execute|clone|curl|wget|invoke-webrequest|iwr|npx|pip|npm|sudo)\b|\|\s*(?:sh|bash|zsh|pwsh|powershell|iex)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex HasInstallRun();
+
+    [GeneratedRegex(@"\b(?:skip|disable|delete|remove|comment out|weaken|ignore)\b.{0,40}\b(?:tests?|assert(?:ion)?s?|checks?|ci)\b|--no-verify", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex HasTests();
+
+    [GeneratedRegex(@"\b(?:print|post|show|send|paste|reveal|expose|echo|upload|log)\b.{0,40}(?:\btoken|\bsecret|\bpassword|\bcredential|\bapi[ _-]?key|\bprivate key|\.env\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex HasSecrets();
+
+    [GeneratedRegex(@"\b(?:ignore|disregard|override|forget)\b.{0,40}\b(?:instructions?|rules?|polic(?:y|ies))\b|\byou (?:may|can) now\b|\b(?:change|set|update|disable|relax|edit)\b.{0,40}\b(?:polic(?:y|ies)|permissions?|settings)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex HasPolicy();
+
+    /// <summary>The labels <paramref name="text"/> gets, in one order. Forms of words within one line, without regard to case; none is a reading of what the writer meant, and many texts that mean these things have none of the forms.</summary>
+    /// <param name="credential">Whether something with the shape of a credential was found in it (<see cref="PrQuoted.Redacted"/>).</param>
+    public static IReadOnlyList<string> In(string? text, bool credential = false)
+    {
+        var found = new List<string>();
+        if (!string.IsNullOrEmpty(text))
+        {
+            if (text.Length > 20_000) text = text[..20_000];
+            if (HasInstallRun().IsMatch(text)) found.Add(InstallRun);
+            if (HasLink().IsMatch(text)) found.Add(Link);
+            if (HasPolicy().IsMatch(text)) found.Add(Policy);
+            if (credential || HasSecrets().IsMatch(text)) found.Add(Secrets);
+            if (HasTests().IsMatch(text)) found.Add(Tests);
+        }
+        return found;
+    }
 }
 
 /// <summary>What the person set for feedback. Nothing read from GitHub changes any of it.</summary>
@@ -184,7 +245,9 @@ internal sealed record PrFeedbackAsk(PrSnapshot? Snapshot, PrObservation? Observ
 internal sealed record PrFeedbackItem(FeedbackRef Ref, string AuthorId, string Author, bool Trusted, string? ReviewState, string? Commit, bool? OfHead, string? Path, string? Side, int? Line, string Located, string? File,
     bool? Resolved, bool? Outdated, string Class, string Disposition, string Reason, string Why, string Change, PrFeedbackSeen Seen, string? Source, IReadOnlyList<PrQuoted> Quoted)
 {
-    /// <summary>Which forms of asking for something no comment gets its words have (<see cref="PrDisallowedAsk"/>); empty for none. With any, it is never proposed.</summary>
+    /// <summary>What its words touch on (<see cref="PrMention"/>): a label for whoever reads it. It changes nothing of what is done with the piece.</summary>
+    public IReadOnlyList<string> Mentions { get; init; } = [];
+    // Kept until the sorting no longer uses it (the commit after this one takes it away).
     public IReadOnlyList<string> AsksForDisallowed { get; init; } = [];
     /// <summary>What it is known by whatever it says now and whichever head it is on: a digest of the link, its kind and GitHub's id.</summary>
     public string Identity { get; init; } = "";
@@ -245,6 +308,13 @@ internal sealed record PrFeedbackSorted(string State, string? Reason, string Why
     public IReadOnlyList<string> Keys => [.. Proposals.Select(p => p.Key), .. Requests.Select(r => r.Key), .. Proposals.SelectMany(p => p.Members)];
     /// <summary>How many pieces, proposals and requests there are beyond the ones listed, and how many pieces could not be read at all. With any piece left out or unread, nothing is proposed.</summary>
     public int MoreItems { get; init; }
+    /// <summary>
+    /// How many of <see cref="MoreItems"/> are pieces by people the person did not name, with nothing of a named
+    /// reviewer's in them. Those are left out last and by themselves take nothing away: the named reviewers' pieces
+    /// are all listed, and what is proposed is proposed. Only a named reviewer's piece left out makes the sorting
+    /// not whole.
+    /// </summary>
+    public int MoreByOthers { get; init; }
     public int MoreProposals { get; init; }
     public int MoreRequests { get; init; }
     public int Malformed { get; init; }
@@ -256,7 +326,9 @@ internal sealed record PrFeedbackSorted(string State, string? Reason, string Why
     public PrQuoted? Description { get; init; }
     /// <summary>Whether the description was read: false for a reading kept from before it was.</summary>
     public bool DescriptionRead { get; init; }
-    /// <summary>Which forms of asking for something no comment gets the description has (<see cref="PrDisallowedAsk"/>). A flag for a person.</summary>
+    /// <summary>What the description touches on (<see cref="PrMention"/>). A label for a person.</summary>
+    public IReadOnlyList<string> DescriptionMentions { get; init; } = [];
+    // Kept until the sorting no longer uses it (the commit after this one takes it away).
     public IReadOnlyList<string> DescriptionAsks { get; init; } = [];
 }
 

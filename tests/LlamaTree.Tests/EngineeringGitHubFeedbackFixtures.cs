@@ -146,8 +146,8 @@ internal static class FeedbackAsserts
         string Q(IEnumerable<PrQuoted> q) => string.Join(";", q.Select(x => $"{x.From}|{(quoted ? x.Text : "")}|{x.Digest}|{x.Cut}|{x.Path}|{x.Line}|{x.Redacted}|{x.AuthorId}|{(quoted ? x.Author : "")}|{x.Trusted}"));
         return string.Join("\n",
         [
-            s.State, s.Reason ?? "-", s.Why, s.Complete.ToString(), $"{s.DescriptionRead}|{string.Join(",", s.DescriptionAsks)}|{(s.Description == null ? "" : Q([s.Description]))}", $"{s.MoreItems}|{s.MoreProposals}|{s.MoreRequests}|{s.Malformed}", s.Link ?? "-", s.Head ?? "-", s.Base ?? "-", s.Snapshot ?? "-",
-            .. s.Items.Select(i => $"I {i.Ref}|{i.AuthorId}|{i.Author}|{i.Trusted}|{i.ReviewState}|{i.Commit}|{i.OfHead}|{i.Path}|{i.Side}|{i.Line}|{i.Located}|{i.File}|{i.Resolved}|{i.Outdated}|{i.Class}|{i.Disposition}|{i.Reason}|{i.Why}|{i.Change}|{i.Seen}|{i.Source}|{Q(i.Quoted)}|{string.Join(",", i.AsksForDisallowed)}|{i.Identity}"),
+            s.State, s.Reason ?? "-", s.Why, s.Complete.ToString(), $"{s.DescriptionRead}|{string.Join(",", s.DescriptionMentions)}|{(s.Description == null ? "" : Q([s.Description]))}", $"{s.MoreItems}|{s.MoreProposals}|{s.MoreRequests}|{s.Malformed}", s.Link ?? "-", s.Head ?? "-", s.Base ?? "-", s.Snapshot ?? "-",
+            .. s.Items.Select(i => $"I {i.Ref}|{i.AuthorId}|{i.Author}|{i.Trusted}|{i.ReviewState}|{i.Commit}|{i.OfHead}|{i.Path}|{i.Side}|{i.Line}|{i.Located}|{i.File}|{i.Resolved}|{i.Outdated}|{i.Class}|{i.Disposition}|{i.Reason}|{i.Why}|{i.Change}|{i.Seen}|{i.Source}|{Q(i.Quoted)}|{string.Join(",", i.Mentions)}|{i.Identity}"),
             .. s.Proposals.Select(p => $"P {p.Key}|{p.Link}|{p.Head}|{p.Base}|{p.Snapshot}|{string.Join(",", p.Feedback)}|{string.Join(",", p.Authors)}|{string.Join(",", p.PermittedFiles)}|{string.Join(",", p.Exclusions)}|{string.Join(",", p.Sources)}|{Q(p.Quoted)}|{string.Join(",", p.Needs)}|{p.New}|{p.Identity}|{string.Join(",", p.Members)}|{p.Carried}|{Q(p.AlsoSaid)}"),
             .. s.Requests.Select(r => $"R {r.Key}|{r.To}|{r.Reason}|{string.Join(",", r.Feedback)}|{r.Why}|{r.New}|{r.More}"),
             .. s.Gone.Select(g => "G " + g),
