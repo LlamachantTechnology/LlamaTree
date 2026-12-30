@@ -470,7 +470,9 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
     [InlineData("docs/azure-pipelines.md", false)]
     [InlineData("ci/Jenkinsfile.release", true)]
     [InlineData(".azure-pipelines.yml", true)]
-    [InlineData("templates/azure-pipeline-steps.yml", true)]
+    // By its whole name: a name that only begins like a pipeline's is an ordinary file.
+    [InlineData("templates/azure-pipeline-steps.yml", false)]
+    [InlineData("templates/azure-pipelines-steps.yml", true)]
     [InlineData("sub/.github/workflows/x.yml", true)]
     [InlineData("action.yml", true)]
     [InlineData("actions/setup/action.yaml", true)]
@@ -531,7 +533,7 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         var store = new EngineeringStore(data.Path);
         var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = f.H1, Checks = [profile] };
 
-        var (landing, evidence) = await PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, () => Task.FromResult<HeadsObservation?>(PrCheckout.Seen(f.H1, target)), new CheckRunner(store), "l1", DateTime.UtcNow);
+        var (landing, evidence) = await PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, () => Task.FromResult<HeadsObservation?>(PrCheckout.Seen(f.H1, target)), store, "l1", DateTime.UtcNow);
 
         var checkedAs = Assert.Single(evidence);
         Assert.Equal($"{target} {candidate}", f.Git(f.Owner, "show", "-s", "--format=%P", landing.Commit!));
@@ -636,7 +638,7 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         using var data = new TempFolder();
         var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = f.H1, Checks = [new CheckProfile { Id = "rule", Name = "Rule", Version = 1, Steps = [step] }] };
         Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> Land(string id, Func<Task<HeadsObservation?>>? current = null) =>
-            PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, current ?? (() => Task.FromResult<HeadsObservation?>(PrCheckout.Seen(f.H1, target))), new CheckRunner(new EngineeringStore(data.Path)), id, DateTime.UtcNow);
+            PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, current ?? (() => Task.FromResult<HeadsObservation?>(PrCheckout.Seen(f.H1, target))), new EngineeringStore(data.Path), id, DateTime.UtcNow);
 
         // The content of a file the checks would read, stood in for: of nothing this landing is of, and still refused.
         f.Git(f.Owner, "update-ref", "refs/replace/" + f.Git(f.Owner, "rev-parse", candidate + ":a.txt"), f.Git(f.Owner, "rev-parse", other + ":a.txt"));
@@ -786,7 +788,8 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         // As many such lines as the target has, but the first is gone and the last is where git's separator stood.
         var sloppy = await PullRequestCombinations.ResolveAsync(w, f.Owner, combination, f.CommitOn(f.Owner, candidate, ("a.txt", "Title\n5\nOther\n=======\n7\n=======\n")), grant);
         Assert.Equal(CombinationState.Conflict, sloppy.State);
-        Assert.Equal([HumanReview.MarkersLeft], sloppy.Review);
+        // As many as the file's own text has there, so which of them is the file's own can't be told: a person's, and never passed.
+        Assert.Equal([HumanReview.MarkerUnclear], sloppy.Review);
         // One more than the region has, with everything around it as it was.
         var extra = await PullRequestCombinations.ResolveAsync(w, f.Owner, combination, f.CommitOn(f.Owner, candidate, ("a.txt", "Title\n=======\n5\n=======\nOther\n=======\n7\n")), grant);
         Assert.Equal([HumanReview.MarkersLeft], extra.Review);
@@ -794,9 +797,17 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         var other = await PullRequestCombinations.ResolveAsync(w, f.Owner, combination, f.CommitOn(f.Owner, candidate, ("a.txt", "Title\n=======\n5\nOther\n=======\n>>>>>>>>> theirs\n7\n")), grant);
         Assert.Equal([HumanReview.MarkersLeft], other.Review);
 
-        // Both sides' lines, each underline where its side has it: the file's own.
+        // Both sides' lines, each underline where its side has it. One of the underlines is inside what was in
+        // conflict, where it can't be told from git's separator: that is a person's to look at, and is not called a mark left.
         var settled = await PullRequestCombinations.ResolveAsync(w, f.Owner, combination, f.CommitOn(f.Owner, candidate, ("a.txt", "Title\n=======\n5 and 7\nOther\n=======\n")), grant);
-        Assert.Equal(CombinationState.Resolved, settled.State);
+        Assert.Equal(CombinationState.Conflict, settled.State);
+        Assert.Equal([HumanReview.MarkerUnclear], settled.Review);
+        // With an underline of another length there, it is the file's own line and the resolution is taken.
+        var target2 = f.Advance("main", ("a.txt", "Title\n=======\n5\nOther\n=====\n"));
+        var pins2 = await PinsAsync("p2", target: target2);
+        var combination2 = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c2", pins2, candidate);
+        var plain = await PullRequestCombinations.ResolveAsync(w, f.Owner, combination2, f.CommitOn(f.Owner, candidate, ("a.txt", "Title\n=======\n5 and 7\nOther\n=====\n")), grant);
+        Assert.Equal(CombinationState.Resolved, plain.State);
     }
 
     [Fact]

@@ -649,7 +649,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var pins = await PinsAsync("p1", target: target);
         var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
         using var data = new TempFolder();
-        var checks = new CheckRunner(new EngineeringStore(data.Path));
+        var checks = new EngineeringStore(data.Path);
         var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = f.H1 };
         var before = f.Snapshot();
 
@@ -696,7 +696,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var pins = await PinsAsync("p1", target: target);
         var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
         using var data = new TempFolder();
-        var checks = new CheckRunner(new EngineeringStore(data.Path));
+        var checks = new EngineeringStore(data.Path);
         var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = f.H1 };
         var before = f.Snapshot();
 
@@ -879,7 +879,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         foreach (var path in new[]
         {
             ".github/workflows/build.yml", ".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS", ".gitlab-ci.yml", "azure-pipelines.yml", ".circleci/config.yml", "Jenkinsfile",
-            ".buildkite/pipeline.yml", ".lfsconfig", ".gitignore", "src/deep/.gitignore", ".gitattributes", "src/.gitattributes", ".gitmodules", ".GitHub/workflows/x.yml", "src/.GITATTRIBUTES",
+            ".buildkite/pipeline.yml", ".lfsconfig", ".gitattributes", "src/.gitattributes", ".gitmodules", ".GitHub/workflows/x.yml", "src/.GITATTRIBUTES",
         })
         {
             Assert.True(PullRequestCombinations.Protected(path), path);
@@ -1114,7 +1114,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         Assert.All(new[] { schedule, accept, publish.Check }, r => Assert.Equal((RevalidationState.Refused, false), (r.State, r.Proceed)));
         Assert.All(new[] { schedule, accept, publish.Check }, r => Assert.Contains(Trust, r.Why));
         Assert.Null(publish.Permit);
-        var (landing, _) = await PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, Still(f.H1, target), new CheckRunner(new EngineeringStore(data.Path)), "l1", DateTime.UtcNow);
+        var (landing, _) = await PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, Still(f.H1, target), new EngineeringStore(data.Path), "l1", DateTime.UtcNow);
         Assert.Equal(LandingOutcome.Unknown, landing.Outcome);
         Assert.Contains(Trust, landing.Note);
 

@@ -16,10 +16,13 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 internal sealed class MaySend
 {
     private readonly TimeProvider time;
+    private readonly long made;
 
     private MaySend(string commit, string branch, string expectedOld, string remote, string pushAddress, PrBinding binding, string runId, TimeProvider time)
     {
         this.time = time;
+        // The count of time passed, which only goes forward: what the permit's life is measured by.
+        made = time.GetTimestamp();
         (Commit, Branch, ExpectedOld, Remote, PushAddress, Host, Owner, Repository, Number, RunId, At) =
             (commit, branch, expectedOld, remote, pushAddress, binding.Address.Host, binding.Address.Owner, binding.Address.Repo, binding.Address.Number, runId, time.GetUtcNow().UtcDateTime);
     }
@@ -56,16 +59,23 @@ internal sealed class MaySend
     public int Number { get; }
     /// <summary>The run this was asked for.</summary>
     public string RunId { get; }
-    /// <summary>When it was made (UTC), by the clock the preparation was given and by nobody's word.</summary>
+    /// <summary>When it was made (UTC), by the clock the preparation was given and by nobody's word. For the record: how long it stands is not measured by the time of day (<see cref="StillGood"/>).</summary>
     public DateTime At { get; }
 
-    /// <summary>Whether this may still be gone by, by the same clock it was dated with: not before it was made, and no longer than <see cref="Life"/> after. Past that it is asked again.</summary>
-    public bool StillGood() => time.GetUtcNow().UtcDateTime is var now && now >= At && now - At <= Life;
+    /// <summary>
+    /// Whether this may still be gone by: no more than <see cref="Life"/> has passed since it was made, by the
+    /// count of time passed of the clock it was made with (<see cref="TimeProvider.GetTimestamp"/>), which only
+    /// goes forward. The time of day is not asked: setting it back gives no time back, and setting it forward
+    /// takes none away. Past that it is asked again.
+    /// </summary>
+    public bool StillGood() => time.GetElapsedTime(made) is var passed && passed >= TimeSpan.Zero && passed <= Life;
 
     /// <summary>What whoever sends still has to do, because nothing here can.</summary>
     private static readonly string[] Left =
     [
         "Send to the address given here (PushAddress), which is the repository the pull request is into as the remote's push address was read at this look: never to the remote's name, which the checkout's settings (a push address, a rewriting of addresses, the branch's own push settings) can send somewhere else.",
+        "That address was found to stand for itself under the settings git reads in this checkout (the system's, the person's, the repository's, the worktree's): none of them rewrites an address that begins as it does, and no remote is named by it. Start the git that sends in this checkout with those settings and no others: a setting given on a command line or through a variable was not looked at.",
+        "The address is over https, whatever the remote's own address is. A person whose remote is ssh needs a credential for https on that host for this to be sent; whether the ssh form of the address is offered instead is not decided here.",
         "Send exactly this commit to exactly this branch, and only while the branch is still at the expected commit (a lease on that value): never forced without it, and never from a ref of LlamaTree's own.",
         "Whether the account may push there, and what the host's rules for the branch require, are asked of the host by the sender.",
         "Whether the pull request is still open, and whether it is a draft, is not looked at here.",
@@ -99,7 +109,8 @@ internal sealed class MaySend
 
         // The remote the commits came through is, by its address now, the repository the pull request is into: a
         // name the pins carry is not taken on its word.
-        // And a push through it would go to that repository and nowhere else, read as git resolves it.
+        // And a push through it would go to that repository and nowhere else, read as git resolves it; and the
+        // address that is given to send to stands for itself under the settings (no rewriting begins it, no remote is named by it).
         var (pushTo, noRemote) = await PullRequestHeads.PushAddressAsync(options, repo, pins.Source.Remote, binding, ct);
         if (pushTo == null)
             return No(noRemote ?? $"The remote these pins were fetched through ({pins.Source.Remote}) is not {binding.BaseRepository} on {binding.Address.Host}, the repository the pull request is into, by the address this checkout has for it now. Nothing is prepared to be sent through it.");

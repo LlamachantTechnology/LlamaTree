@@ -66,6 +66,9 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         ("fetch.recurseSubmodules", "false"), ("submodule.recurse", "false"), ("protocol.ext.allow", "never"),
     ];
 
+    /// <summary>The names of the settings no command may ask for a value of its own for: <see cref="Safe"/>, the hooks' folder and the attributes file. Without regard to case, as git reads them.</summary>
+    private static readonly HashSet<string> SafeKeys = new([.. Safe.Select(s => s.Key), "core.hooksPath", "core.attributesFile"], StringComparer.OrdinalIgnoreCase);
+
     private static readonly object NothingLock = new();
     private static (string Root, string Hooks, string Empty)? nothing;
 
@@ -120,9 +123,11 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// <summary>
     /// Git in <paramref name="repo"/> and nowhere else, whatever started LlamaTree, and with nothing of the
     /// repository's or the person's choosing run by it, as far as git can be told (<see cref="SafeEnvironment"/>).
-    /// Where that can't be arranged, git is not started and the answer is a failure.
+    /// Where that can't be arranged, git is not started and the answer is a failure; and so is it where git can't
+    /// be started at all (the folder is gone, as a worktree's that was removed; there is no git to run). Nothing
+    /// but being cancelled is ever thrown from here.
     /// </summary>
-    /// <param name="settings">More settings for this command, after <see cref="Safe"/>.</param>
+    /// <param name="settings">More settings for this command. None of them may be one the safe set has (<see cref="SafeEnvironment"/>): then git is not started.</param>
     internal static async Task<GitResult> GitAsync(PullRequestHeadsOptions options, string repo, IEnumerable<string> args, CancellationToken ct = default, TimeSpan? timeout = null, int? max = null,
         IReadOnlyDictionary<string, string?>? environment = null, string? stdin = null, bool network = false, IReadOnlyList<(string Key, string Value)>? settings = null)
     {
@@ -131,7 +136,8 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         // is not started, and that is a failure like any other of git's. Only being cancelled is let through.
         try { env = SafeEnvironment(options, environment, network, settings); }
         catch (Exception ex) when (ex is not OperationCanceledException) { return new GitResult(1, [], "Git wasn't started: what it is to be started with couldn't be made ready. " + ex.Message); }
-        return await GitService.RunAsync(repo, args, stdin, ct, max, env, timeout ?? TimeSpan.FromMinutes(2));
+        try { return await GitService.RunAsync(repo, args, stdin, ct, max, env, timeout ?? TimeSpan.FromMinutes(2)); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return new GitResult(1, [], "Git wasn't started here: " + ex.Message); }
     }
 
     /// <summary>
@@ -144,10 +150,13 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// with nothing in it); the system's attributes aren't read; no credential is asked for; unless it is the fetch
     /// itself (<paramref name="network"/>) nothing that is missing is fetched on the side; and <see cref="Safe"/>
     /// with the hooks' folder and the attributes file of <see cref="Nothing"/> is given as settings. Throws when
-    /// <see cref="Nothing"/> does.
+    /// <see cref="Nothing"/> does, and when <paramref name="settings"/> names a setting that is one of those: a
+    /// later value would outrank the safe one, so it is refused and not overridden.
     /// </summary>
     internal static IReadOnlyDictionary<string, string?> SafeEnvironment(PullRequestHeadsOptions options, IReadOnlyDictionary<string, string?>? environment = null, bool network = false, IReadOnlyList<(string Key, string Value)>? settings = null)
     {
+        if (settings?.Select(s => s.Key).FirstOrDefault(SafeKeys.Contains) is { } taken)
+            throw new ArgumentException($"The setting {taken} is one every git command here is given a safe value for: a command may not ask for another.", nameof(settings));
         var (hooks, empty) = Nothing(options);
         var env = new Dictionary<string, string?>(StringComparer.Ordinal);
         foreach (var (name, value) in options.Isolation) env[name] = value;
@@ -195,8 +204,9 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         {
             return await RepoTrust.RefusalAsync(repo, action) is { } refusal ? (HeadsStatus.Untrusted, refusal) : (null, null);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // The folder is gone, there is no git, the settings can't be read: nothing is run, and that is said.
             return (HeadsStatus.Failed, "Git couldn't be started here.");
         }
     }
@@ -247,6 +257,16 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// settings rewrite pushes to, is read as git resolves it). The address returned is that repository's over
     /// https, written out from the host, owner and name of the pull request's repository (which every push address was found to be), for a push to be sent to by
     /// address and never by the remote's name. Else why not.
+    /// <para>
+    /// The address returned is itself read through the settings by the git that pushes to it, so it is returned
+    /// only where it stands for itself under the settings git reads in this checkout (the system's, the person's,
+    /// the repository's and the worktree's): refused where any "url.*.insteadOf" or "url.*.pushInsteadOf" is a
+    /// beginning of it (compared without regard to case, which is wider than git), where a remote is named by it
+    /// (in any of the ways of writing it: with or without ".git", a "/" at its end, in other capitals), and where
+    /// git itself, asked what it would make of it, says anything else. Whoever sends has to start git with those
+    /// settings and no more (<see cref="MaySend"/> says so). The address is over https whatever the remote's own
+    /// is: a person whose remote is ssh needs a credential for https to send to it.
+    /// </para>
     /// </summary>
     internal static async Task<(string? Address, string? Why)> PushAddressAsync(PullRequestHeadsOptions options, string repo, string remote, PrBinding binding, CancellationToken ct = default)
     {
@@ -263,7 +283,41 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         // The addresses themselves are not said: one may carry a password.
         if (addresses.Push.Count == 0 || addresses.Push.Any(a => !Is(a, binding)))
             return (null, $"A push through the remote {remote} would not go to {into}, or not only there: this checkout's settings (a push address of the remote's own, or a rewriting of addresses for pushes) send it somewhere else. Nothing is prepared to be sent.");
-        return ($"https://{binding.Address.Host}/{binding.Address.Owner}/{binding.Address.Repo}.git", null);
+        var address = $"https://{binding.Address.Host}/{binding.Address.Owner}/{binding.Address.Repo}.git";
+        return await RewrittenAsync(options, repo, address, ct) is { } rewritten ? (null, $"A push to {into} by its address would go somewhere else, or might: {rewritten} Nothing is prepared to be sent.") : (address, null);
+    }
+
+    /// <summary>An address without what doesn't change which repository it is: capitals, a "/" at its end, ".git".</summary>
+    private static string Spelled(string address)
+    {
+        var plain = address.Trim().TrimEnd('/');
+        if (plain.EndsWith(".git", StringComparison.OrdinalIgnoreCase)) plain = plain[..^4];
+        return plain.TrimEnd('/').ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Why <paramref name="address"/> does not stand for itself to a git that pushes to it from <paramref name="repo"/>,
+    /// or null when it does: no setting rewrites it, no remote is named by it, and git says of it what it is. What
+    /// it would be rewritten to is never said: an address may carry a password. Refused too when it can't be told.
+    /// </summary>
+    internal static async Task<string?> RewrittenAsync(PullRequestHeadsOptions options, string repo, string address, CancellationToken ct = default)
+    {
+        const string Unread = "this checkout's settings couldn't be read to see whether they rewrite that address.";
+        var listed = await GitAsync(options, repo, ["config", "--null", "--list"], ct, max: 4 << 20);
+        if (!listed.Ok || listed.Truncated) return Unread;
+        foreach (var entry in listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            // A key, a line feed, the value: the key's first and last part in small letters, what is between as it was written.
+            var (key, value) = entry.Split('\n', 2) is [var k, var v] ? (k, v) : (entry, "");
+            if (key.StartsWith("url.", StringComparison.OrdinalIgnoreCase) && (key.EndsWith(".insteadof", StringComparison.OrdinalIgnoreCase) || key.EndsWith(".pushinsteadof", StringComparison.OrdinalIgnoreCase))
+                && address.StartsWith(value.Trim(), StringComparison.OrdinalIgnoreCase))
+                return "the settings rewrite addresses that begin as that one does (url.*.insteadOf or url.*.pushInsteadOf, in this checkout's settings or the person's own).";
+            if (key.StartsWith("remote.", StringComparison.OrdinalIgnoreCase) && key.LastIndexOf('.') is var dot && dot > "remote.".Length && Spelled(key["remote.".Length..dot]) == Spelled(address))
+                return "this checkout has a remote that is named by that very address, so git would take the address for that remote's name.";
+        }
+        var asked = await GitAsync(options, repo, ["ls-remote", "--get-url", "--end-of-options", address], ct);
+        if (!asked.Ok) return "git couldn't say what it would make of that address.";
+        return asked.Text.Trim() == address ? null : "git, asked what it would make of that address, says another.";
     }
 
     // ---------------------------------------------------------------- a preparation that is being worked at

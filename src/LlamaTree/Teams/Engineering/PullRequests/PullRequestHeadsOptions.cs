@@ -25,6 +25,13 @@ internal sealed record PullRequestHeadsOptions
     /// <summary>The clock a permit to send is dated by and later asked against. Never a caller's word.</summary>
     public TimeProvider Time { get; init; } = TimeProvider.System;
 
+    /// <summary>
+    /// What the person named for this project beside the one list of files that are not an ordinary change
+    /// (<see cref="PullRequestProtected"/>): files no task changes, and files changed only where they are named.
+    /// Nothing by default; filled from the project's settings by whoever makes these options.
+    /// </summary>
+    public ProjectProtected Project { get; init; } = ProjectProtected.None;
+
     /// <summary>Who says what addresses a remote has: git, in the app.</summary>
     public IRemoteAddresses Addresses { get; init; } = GitRemoteAddresses.Instance;
 }

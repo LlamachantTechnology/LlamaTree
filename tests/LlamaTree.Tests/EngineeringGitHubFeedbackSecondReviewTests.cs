@@ -183,7 +183,6 @@ public class EngineeringGitHubFeedbackSecondReviewTests
     [InlineData("web/.husky/pre-push")]
     [InlineData("action.yml")]
     [InlineData(".pre-commit-config.yaml")]
-    [InlineData(".gitignore")]
     [InlineData(".lfsconfig")]
     [InlineData("bitbucket-pipelines.yml")]
     [InlineData(".azure-pipelines.yml")]
@@ -222,6 +221,7 @@ public class EngineeringGitHubFeedbackSecondReviewTests
     [InlineData("src/App/packages.lock.json")]
     [InlineData("package.json")]
     [InlineData("src/App/App.csproj")]
+    [InlineData(".gitignore")]
     public void A_file_a_build_reads_is_proposed_on_only_where_the_scope_names_that_very_file(string path)
     {
         Assert.Equal(PrFeedbackProtected.Build, PullRequestFeedback.Guard(path));

@@ -392,7 +392,7 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
         Assert.NotNull((await PullRequestCombinations.WriteOutAsync(f.Options, gone, f.H1, Path.Combine(f.Root, "out"))).Problem);
         Assert.All(await w.SweepAsync(gone, Run, () => Task.FromResult<IReadOnlyCollection<string>>([]), grace: TimeSpan.Zero), s => Assert.False(s.Removed));
         Assert.Null((await PullRequestHeads.RemoteOfAsync(f.Options, gone, f.Binding())).Remote);
-        Assert.Equal(CombinationState.Unknown, (await PullRequestCombinations.PrepareAsync(w, gone, Run, "c9", pins, f.H1)).State);
+        Assert.Contains((await PullRequestCombinations.PrepareAsync(w, gone, Run, "c9", pins, f.H1)).State, new[] { CombinationState.Unknown, CombinationState.Refused });
     }
 
     // ---- 6: which files are whose ----
@@ -491,6 +491,46 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task What_the_person_named_for_the_project_is_asked_by_the_same_two_questions()
+    {
+        // No fixed list knows what a project's own pipeline runs: here, scripts under tools and an installer's definition.
+        var project = new ProjectProtected(["tools/", "installer/LlamaTree.iss"], ["docs/site.config", "eng/"]);
+        var options = f.Options with { Project = project };
+        Assert.Same(ProjectProtected.None, PullRequestHeadsOptions.Default.Project);
+        foreach (var (path, expected) in new (string, string?)[]
+        {
+            ("tools/sign-checksums.cs", "ci"), ("tools/install/install.ps1", "ci"), ("TOOLS/package-macos.sh", "ci"), ("installer/LlamaTree.iss", "ci"), ("installer/other.iss", null), ("src/tools/x.cs", null), ("toolsmith/a.cs", null),
+            ("docs/site.config", "build"), ("eng/build.ps1", "build"), ("eng/common/tools.sh", "build"), ("docs/site.config.md", null), ("src/Program.cs", null),
+        })
+        {
+            Assert.Equal(expected, PullRequestProtected.Ci(path, project) ? "ci" : PullRequestProtected.Build(path, project) ? "build" : null);
+            Assert.Equal(expected == "ci", PullRequestCombinations.Protected(path, null, options));
+        }
+        // With nothing named, none of them is anything.
+        Assert.False(PullRequestProtected.Ci("tools/sign-checksums.cs") || PullRequestProtected.Build("eng/common/tools.sh"));
+
+        await PinsAsync("p1");
+        var signing = f.CommitOn(f.Owner, f.H1, ("tools/sign-checksums.cs", "// other\n"));
+        Assert.Null(await PullRequestCombinations.ScopeProblemAsync(f.Options, f.Owner, [new ChainCommit(signing, [f.H1])], ["tools/"]));
+        Assert.Contains("no task changes", await PullRequestCombinations.ScopeProblemAsync(options, f.Owner, [new ChainCommit(signing, [f.H1])], ["tools/", "tools/sign-checksums.cs"]));
+        var eng = f.CommitOn(f.Owner, f.H1, ("eng/versions.txt", "1\n"));
+        Assert.Contains("eng/versions.txt", await PullRequestCombinations.ScopeProblemAsync(options, f.Owner, [new ChainCommit(eng, [f.H1])], ["eng/"]));
+        Assert.Null(await PullRequestCombinations.ScopeProblemAsync(options, f.Owner, [new ChainCommit(eng, [f.H1])], ["eng/versions.txt"]));
+
+        // A conflict in a file the person named as never changed is a person's, whatever was granted.
+        var target = f.Advance("main", ("tools/run.txt", "5\n"));
+        var pins = await PinsAsync("p2", target: target);
+        var candidate = f.CommitOn(f.Owner, f.H1, ("tools/run.txt", "7\n"));
+        var grant = new ResolutionGrant(["tools/run.txt"]);
+        using var mine = new PullRequestHeads(f.State, options);
+        var combination = await PullRequestCombinations.PrepareAsync(mine, f.Owner, Run, "c2", pins, candidate, grant: grant);
+        Assert.Equal(CombinationState.Conflict, combination.State);
+        Assert.Contains(HumanReview.Protected, combination.Review);
+        Assert.False(PullRequestCombinations.Plan(combination, grant, options).TaskPermitted);
+        Assert.True(PullRequestCombinations.Plan(combination with { Conflicts = [.. combination.Conflicts.Select(c => c with { Human = [] })] }, grant).TaskPermitted);
+    }
+
     // ---- 7: what a caller's settings and a clock set back can do ----
 
     [Theory]
@@ -551,7 +591,7 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
     };
 
     private Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> Land(EngineeringStore store, EngineeringRun run, PullRequestPins pins, string candidate, Func<Task<HeadsObservation?>> current, string id) =>
-        PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, current, new CheckRunner(store), id, DateTime.UtcNow);
+        PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, current, store, id, DateTime.UtcNow);
 
     /// <summary>
     /// An object that stands in for another only while the checker writes the commit out: made after the landing
@@ -562,7 +602,8 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
     public async Task The_checker_writes_out_the_commits_own_bytes_though_an_object_stands_in_for_another_only_meanwhile()
     {
         var refs = Path.Combine(f.Owner, ".git", "refs", "replace");
-        var away = OperatingSystem.IsWindows() ? $"rmdir /s /q \"{refs}\"\r\nexit /b 0\r\n" : $"rm -rf \"{refs}\"\n";
+        // The checks are run on the base as well, where a.txt is as it began: the stand-in is taken away by the go at the two together.
+        var away = OperatingSystem.IsWindows() ? $"if not \"%A%\"==\"4\" rmdir /s /q \"{refs}\"\r\nexit /b 0\r\n" : $"[ \"$(cat a.txt)\" = \"4\" ] || rm -rf \"{refs}\"\n";
         var script = Script(away);
         var target = f.Advance("main", ("b.txt", "5\n"), script);
         var pins = await PinsAsync("p1", target: target);
@@ -587,6 +628,8 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
             Assert.Contains("the files are 7 and 5", store.ReadArtifact(Run, one.LogRef!));
         }
         Assert.NotEmpty(evidence);
+        // It was there while the commit was written out, and the check itself took it away.
+        Assert.False(Directory.Exists(refs));
         Assert.NotNull(landing.Commit);
     }
 }

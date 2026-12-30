@@ -54,7 +54,9 @@ internal static class HumanReview
     public const string AmbiguousDelete = "ambiguousDelete", Binary = "binary", Submodule = "submodule", Structural = "structural", Generated = "generated", Protected = "protected",
         OutsideScope = "outsideScope", NoGrant = "noGrant", ScopeExpansion = "scopeExpansion", OneSideWhole = "oneSideWhole", MarkersLeft = "markersLeft", Unexplained = "unexplained",
         // A file whose merging the repository's attributes hand to something else than git's own way with text; a file kept by Git LFS; a file whose kind was changed.
-        MergeAttribute = "mergeAttribute", Lfs = "lfs", ModeChange = "modeChange";
+        MergeAttribute = "mergeAttribute", Lfs = "lfs", ModeChange = "modeChange",
+        // A line that looks like a conflict's mark where the file's own text has one like it, so that it can't be told whether it was left; a git too old to place a conflict's marks.
+        MarkerUnclear = "markerUnclear", NewerGit = "needsNewerGit";
 }
 
 /// <summary>One path in conflict, with what each of the three inputs has there.</summary>
