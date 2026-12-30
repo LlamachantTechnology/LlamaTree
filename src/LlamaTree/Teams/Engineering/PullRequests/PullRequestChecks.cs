@@ -154,7 +154,12 @@ internal static class PullRequestChecks
 
     // ---------------------------------------------------------------- deciding
 
-    /// <summary>What the checks come to.</summary>
+    /// <summary>
+    /// What the checks come to. Where no link is handed over (<see cref="PrChecksAsk.Link"/> null) the reading is held
+    /// only to the link it says itself that it is of, and the number and id of the pull request that was read are held
+    /// against nothing here: a caller that hands over no link must ask <see cref="PrChecksDecision.IsOf"/> with the link
+    /// it keeps before it goes by the decision.
+    /// </summary>
     public static PrChecksDecision Decide(PrChecksAsk ask)
     {
         try { return Work(ask); }

@@ -90,8 +90,8 @@ internal static partial class PullRequestFeedback
 
     /// <summary>
     /// What <paramref name="path"/> is guarded as, by its name alone: a file of how the checks are set up, who owns
-    /// what or how git treats files ("ci"); a file a build reads ("build"), a lockfile or a list of dependencies
-    /// ("manifest"), which are <see cref="PrFeedbackProtected"/>'s to say; or a test ("tests"); null when none. Being
+    /// what or how git treats files ("ci"), or one a build or its dependencies are read from ("build"), which are
+    /// <see cref="PrFeedbackProtected"/>'s to say, by the one list; or a test ("tests"); null when none. Being
     /// a named reviewer does not get any of these changed.
     /// </summary>
     internal static string? Guard(string path)
