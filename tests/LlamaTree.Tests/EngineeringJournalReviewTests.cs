@@ -483,7 +483,8 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Assert.InRange(took, TimeSpan.FromSeconds(1.5), TimeSpan.FromSeconds(20));
         output.WriteLine($"refused as {refused.Code} after {took.TotalMilliseconds:0} ms: {refused.Message}");
         // Neither file is changed, lost or half written, and the next save goes through.
-        Assert.Equal((before, copy), (File.ReadAllBytes(journal.Path), File.ReadAllBytes(journal.Path + ".bak")));
+        Assert.Equal(before, File.ReadAllBytes(journal.Path));
+        Assert.Equal(copy, File.ReadAllBytes(journal.Path + ".bak"));
         Assert.Equal(2, Open(temp).Read().State.Cursor("page")!.Sequence);
         Ok(journal.Cursor("page", 3, "third"));
         Assert.Null(Open(temp).Read().State.Recovered);
@@ -497,7 +498,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Ok(writer.Cursor("page", 0, "value"));
         var done = false;
         var failures = new List<string>();
-        var readers = Enumerable.Range(0, 3).Select(_ => Task.Run(() =>
+        var readers = Enumerable.Range(0, 12).Select(_ => Task.Run(() =>
         {
             var (reader, last, reads) = (Open(temp), 0L, 0);
             while (!Volatile.Read(ref done) || reads < 50)

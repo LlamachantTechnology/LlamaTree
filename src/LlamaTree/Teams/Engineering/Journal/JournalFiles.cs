@@ -11,6 +11,15 @@ namespace LlamaTree.Teams.Engineering.Journal;
 /// every other open; on Linux and macOS .NET takes an advisory lock (flock) that every LlamaTree asks for, and that
 /// the system gives back when its holder dies. On a file system that has no such lock (some network shares) only
 /// the windows of one process are kept apart.
+/// <para>
+/// On Windows a file that someone has open is in the way for a moment, however it was opened: a reader's handle on
+/// the copy keeps the copy's name taken until the handle is closed (so ReplaceFile says it can't remove the replaced
+/// file, and has changed nothing), and a plain move onto a file that is open is denied outright. A scanner that
+/// opens every new file does the same. So a read, and each step of a save, waits such a refusal out for up to
+/// <see cref="Wait"/> and only then lets it be the answer; a folder that really can't be written is therefore said
+/// to be so after that long, not at once. Readers open sharing everything, which is as little in the way as a
+/// reader can be; it is the waiting that makes a save sure, not the sharing.
+/// </para>
 /// </remarks>
 internal class JournalFiles
 {
@@ -21,7 +30,7 @@ internal class JournalFiles
     /// </summary>
     public virtual byte[]? Read(string path)
     {
-        for (var started = System.Diagnostics.Stopwatch.GetTimestamp(); ; Thread.Sleep(5))
+        for (var started = System.Diagnostics.Stopwatch.GetTimestamp(); ; Thread.Sleep(Pause))
         {
             if (!File.Exists(path)) return null;
             try
@@ -33,12 +42,40 @@ internal class JournalFiles
             }
             catch (FileNotFoundException) { return null; }
             // Being replaced this moment (the open refused, or the file shorter than it was when opened).
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && ex is not DirectoryNotFoundException && System.Diagnostics.Stopwatch.GetElapsedTime(started) < ReadWait) { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && ex is not DirectoryNotFoundException && System.Diagnostics.Stopwatch.GetElapsedTime(started) < Wait) { }
         }
     }
 
-    /// <summary>How long a read waits for a file that is being put in place.</summary>
-    private static readonly TimeSpan ReadWait = TimeSpan.FromSeconds(2);
+    /// <summary>How long a read waits for a file that is being put in place, and a save for files that someone has open: then the refusal is the answer.</summary>
+    public static readonly TimeSpan Wait = TimeSpan.FromSeconds(2);
+
+    private const int Pause = 5;
+
+    /// <summary>
+    /// Whether a refusal is of the kind that passes: the file is open elsewhere, locked, or (which on Windows is said
+    /// of a file that is open, of a name whose file is being deleted, and of a file marked read-only alike) denied.
+    /// </summary>
+    private static bool Passing(Exception ex) => ex is UnauthorizedAccessException
+        || ex is IOException and not (FileNotFoundException or DirectoryNotFoundException or PathTooLongException) && (ex.HResult & 0xFFFF) is SharingViolation or LockViolation or NotRemoved or NotMoved;
+
+    // Win32 codes, as the low half of an HRESULT: ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, and ReplaceFile's
+    // ERROR_UNABLE_TO_REMOVE_REPLACED and ERROR_UNABLE_TO_MOVE_REPLACEMENT (both: every file still has its own name),
+    // and ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 (the file went to the copy's name, and the new one is still to be put in place).
+    private const int SharingViolation = 32, LockViolation = 33, NotRemoved = 1175, NotMoved = 1176, MovedToCopy = 1177;
+
+    /// <summary>Does <paramref name="step"/>, again after a pause for as long as it is refused in a way that passes and <paramref name="started"/> is less than <see cref="Wait"/> ago. Any other refusal, and the last one, is thrown.</summary>
+    private static void Patiently(long started, Action step)
+    {
+        for (; ; Thread.Sleep(Pause))
+        {
+            try
+            {
+                step();
+                return;
+            }
+            catch (Exception ex) when (Passing(ex) && System.Diagnostics.Stopwatch.GetElapsedTime(started) < Wait) { }
+        }
+    }
 
     /// <summary>Writes <paramref name="bytes"/> as <paramref name="path"/>, whole and flushed to the disk, in place of whatever was there under that name.</summary>
     public virtual void Write(string path, byte[] bytes)
@@ -53,28 +90,37 @@ internal class JournalFiles
     /// Gives <paramref name="temp"/> the name <paramref name="path"/> in one step. With <paramref name="backup"/>,
     /// what was under that name is kept there.
     /// </summary>
+    /// <remarks>
+    /// A refusal that passes (a reader has a file open, see the class) is waited out, each step tried again for up
+    /// to <see cref="Wait"/> in all; when it doesn't pass, the last refusal is thrown, with the file and its copy
+    /// as they were and the new file still under its other name. The copy is made by copying only where the file
+    /// system can't replace in one step at all, never because a file was open: copying then would put the file as
+    /// it is over the copy of the one before it, and lose that, for a save that may not go through.
+    /// </remarks>
     public virtual void Replace(string temp, string path, string? backup)
     {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         if (backup != null && File.Exists(path))
         {
             try
             {
-                File.Replace(temp, path, backup, ignoreMetadataErrors: true);
+                Patiently(started, () => File.Replace(temp, path, backup, ignoreMetadataErrors: true));
                 return;
             }
-            catch (IOException)
+            catch (IOException ex) when (!Passing(ex) && (ex.HResult & 0xFFFF) != MovedToCopy)
             {
-                // Some file systems can't replace in one step: the copy is kept by copying, then the file moved as
-                // below. (A replace that failed may already have moved the file to the copy.)
+                // This file system can't replace in one step: the copy is kept by copying, then the file moved as below.
                 if (File.Exists(path))
                 {
-                    File.Copy(path, backup, overwrite: true);
+                    Patiently(started, () => File.Copy(path, backup, overwrite: true));
                     // A copy takes the file's marks with it: one marked read-only would keep the next copy from being made.
                     if (OperatingSystem.IsWindows()) File.SetAttributes(backup, FileAttributes.Normal);
                 }
             }
+            // The file is under the copy's name already, and only the new one is still to be put in place: below.
+            catch (IOException ex) when ((ex.HResult & 0xFFFF) == MovedToCopy) { }
         }
-        File.Move(temp, path, overwrite: true);
+        Patiently(started, () => File.Move(temp, path, overwrite: true));
     }
 
     public virtual void Delete(string path) => File.Delete(path);
