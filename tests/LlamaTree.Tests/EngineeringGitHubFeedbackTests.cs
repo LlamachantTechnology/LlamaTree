@@ -404,7 +404,7 @@ public class EngineeringGitHubFeedbackTests
 
         for (var i = 0; i < 3; i++)
         {
-            List<T> Mix<T>(IReadOnlyList<T> items) => ChecksAsserts.Orders(items).ElementAt(i);
+            List<T> Mix<T>(IReadOnlyList<T> items) => ChecksAsserts.Orders(items).ElementAtOrDefault(i) ?? [.. items.Reverse()];
             var other = ask with
             {
                 Snapshot = s with { Threads = Mix(s.Threads), Approvals = Mix(s.Approvals), Sources = Mix(s.Sources) },
