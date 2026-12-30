@@ -982,4 +982,91 @@ public class EngineeringApplicationFactsTests
         Assert.Contains("4194304", read.Why);   // why says how large a record's file may be
         Assert.True(read.Why!.Length < 1000);
     }
+
+    // ---- evidence that is whole can be read back ----
+
+    public static TheoryData<string, string, int> Written() => new()
+    {
+        { "plain", "x", 250000 },
+        { "quotes", "\"", 125000 },                 // written as two in the canonical form, and as six in a file
+        { "backslashes", "\\", 125000 },
+        { "accents", "é", 250000 },                 // one character, written as six in a file
+        { "controls", "\u0001", 43000 },            // six in both
+        { "pairs", "\U0001F600", 120000 },          // two units, written as twelve in a file
+        { "mixed", "a\"é\u0001\U0001F600 <&>'+", 20000 },
+        { "asian", "証拠", 125000 },
+    };
+
+    [Theory]
+    [MemberData(nameof(Written))]
+    public void Evidence_that_is_whole_here_is_read_back_whatever_its_texts_are_made_of(string kind, string unit, int times)
+    {
+        var e = FactFixtures.Evidence();
+        var text = Canonical.Text(JsonValue.Create(string.Concat(Enumerable.Repeat(unit, times))));
+        Assert.True(text.Length <= AppEvidence.MaxValue, kind);
+        AppEvidence Many(int things, string? last = null) => e with
+        {
+            Assertions = [.. e.Assertions, .. Enumerable.Range(0, things).Select(i => new AppAssertion("contained", "json.n" + i, 10 + i, AssertionOutcome.Failed, "1", i == things - 1 && last != null ? last : text))],
+        };
+
+        // However many long things were seen: either it says here that it is too large, or it is read back as it was.
+        var (fit, refused) = (0, 0);
+        for (var things = 1; things <= 18; things++)
+        {
+            var made = Many(things);
+            var file = made.ToJson().ToJsonString();
+            var bytes = System.Text.Encoding.UTF8.GetByteCount(file);
+            var read = AppEvidence.Read(file);
+            if (made.Problem == null)
+            {
+                Assert.True(read.Value != null, $"{kind} x{things}: whole here, {bytes} bytes written, and refused: {read.Why}");
+                Assert.Equal(made.Fingerprint, read.Value!.Fingerprint);
+                fit++;
+            }
+            else
+            {
+                // And it says so only where the file really is too large: nothing that could be read is held back.
+                Assert.True(bytes > FactObject.MaxBytes, $"{kind} x{things}: {bytes} bytes written would be read, and here it is said to be: {made.Problem}");
+                Assert.Equal(FactProblem.NotJson, read.Problem);
+                Assert.Contains("4194304", made.Problem);
+                refused++;
+            }
+        }
+        Assert.True(fit >= 1 && refused >= 1, $"{kind}: {fit} fit and {refused} didn't; the limit wasn't crossed");
+    }
+
+    [Theory]
+    [InlineData("x")]
+    [InlineData("\"")]
+    [InlineData("é")]
+    public void Evidence_is_whole_to_the_very_byte_a_file_may_be(string unit)
+    {
+        var e = FactFixtures.Evidence();
+        var fill = Canonical.Text(JsonValue.Create(string.Concat(Enumerable.Repeat(unit, 262000 / (Canonical.Text(JsonValue.Create(unit)).Length - 2)))));
+        static string Plain(int characters) => Canonical.Text(JsonValue.Create(new string('x', characters)));
+        // Some things seen that are full of the character, some full of plain ones, and a last plain one of any length.
+        AppEvidence With(int filled, int plain, int last) => e with
+        {
+            Assertions = [.. e.Assertions, .. Enumerable.Range(0, filled + plain + 1).Select(i => new AppAssertion("contained", "json.n" + i, 10 + i, AssertionOutcome.Failed, "1",
+                i < filled ? fill : i < filled + plain ? Plain(262142) : Plain(last)))],
+        };
+        static int Bytes(AppEvidence made) => System.Text.Encoding.UTF8.GetByteCount(made.ToJson().ToJsonString());
+
+        // As many of each as go in, and the last one, each character of it one byte, to end exactly at the limit.
+        var (filled, plain) = (1, 0);
+        while (Bytes(With(filled + 1, 0, 0)) <= FactObject.MaxBytes) filled++;
+        while (Bytes(With(filled, plain + 1, 0)) <= FactObject.MaxBytes) plain++;
+        var room = FactObject.MaxBytes - Bytes(With(filled, plain, 0));
+        Assert.InRange(room, 0, 262141);
+
+        var exactly = With(filled, plain, room);
+        Assert.Equal(FactObject.MaxBytes, Bytes(exactly));
+        Assert.Null(exactly.Problem);
+        Assert.Equal(exactly.Fingerprint, FactFixtures.Whole(AppEvidence.Read(exactly.ToJson().ToJsonString())).Fingerprint);
+
+        var over = With(filled, plain, room + 1);
+        Assert.Equal(FactObject.MaxBytes + 1, Bytes(over));
+        Assert.Contains("4194304", over.Problem);
+        Assert.Equal(FactProblem.NotJson, AppEvidence.Read(over.ToJson().ToJsonString()).Problem);
+    }
 }
