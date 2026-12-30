@@ -26,6 +26,8 @@ internal static class HeadsStatus
     public const string NotCommit = "notCommit";
     /// <summary>Another window is at this very preparation.</summary>
     public const string Busy = "busy";
+    /// <summary>The preparation's id already keeps another commit: a name once given to a commit never moves to another.</summary>
+    public const string AlreadyPinned = "alreadyPinned";
     public const string TimedOut = "timedOut";
     public const string Failed = "failed";
 }
@@ -75,7 +77,7 @@ internal static partial class PullRequestRefs
     [GeneratedRegex(@"^pr-([A-Za-z0-9][A-Za-z0-9_]{0,39})-(head|base|candidate|merge|carried)$")]
     private static partial Regex Kept();
 
-    /// <summary>Whether <paramref name="id"/> can name a preparation or a combination: letters, digits and "_", so that it is found again in a ref's name.</summary>
+    /// <summary>Whether <paramref name="id"/> can name a preparation or a combination: small letters, digits and "_", so that it is found again in a ref's name, and so that two ids are never one file or one ref on a disk that doesn't tell capitals apart.</summary>
     public static bool Id(string? id) => id != null && IdPattern().IsMatch(id);
 
     /// <summary>Whether <paramref name="runId"/> is one of the app's ids for a run (as <see cref="CandidateBuilder.RefOf"/> takes them).</summary>
@@ -117,6 +119,13 @@ internal static partial class PullRequestRefs
         if (name.StartsWith(disposable, StringComparison.Ordinal)) return Id(name[disposable.Length..]) ? name[disposable.Length..] : null;
         var kept = CandidateBuilder.RefRoot + runId + "/";
         return name.StartsWith(kept, StringComparison.Ordinal) && Kept().Match(name[kept.Length..]) is { Success: true } m ? m.Groups[1].Value : null;
+    }
+
+    /// <summary>What a ref of the run's own that was made here keeps (head, base, candidate, merge, carried); null for any other ref.</summary>
+    public static string? Kind(string runId, string name)
+    {
+        var kept = CandidateBuilder.RefRoot + runId + "/";
+        return Run(runId) && name.StartsWith(kept, StringComparison.Ordinal) && Kept().Match(name[kept.Length..]) is { Success: true } m ? m.Groups[2].Value : null;
     }
 
     /// <summary>
@@ -216,10 +225,13 @@ internal sealed record HeadsFetch(string Status, string Message, PullRequestPins
 
 /// <summary>A pull request's head and base as they were last read from GitHub, and its test merge when GitHub named one.</summary>
 /// <param name="Merge">GitHub's own test merge M. Kept only to be told apart: it is never combined, tested as the combination, or published.</param>
-internal sealed record HeadsObservation(string Head, string Base, PrTestMerge? Merge = null)
+/// <param name="MergeKnown">Whether what was read says what the test merge is: true for a snapshot (where none named means GitHub has none now), false for a reading that never asked. Publication is prepared only on one that knows.</param>
+internal sealed record HeadsObservation(string Head, string Base, PrTestMerge? Merge = null, bool MergeKnown = false)
 {
+    /// <summary>A pull request as it was linked: its head and base, and nothing of its test merge.</summary>
     public static HeadsObservation Of(PrBinding binding) => new(binding.Head, binding.Base);
-    public static HeadsObservation Of(PrSnapshot snapshot) => new(snapshot.Head, snapshot.Base, snapshot.Merge);
+    /// <summary>A snapshot of the pull request: its head and base, and its test merge as GitHub has it (or that it has none).</summary>
+    public static HeadsObservation Of(PrSnapshot snapshot) => new(snapshot.Head, snapshot.Base, snapshot.Merge, true);
 }
 
 /// <summary>One ref looked at by a sweep.</summary>

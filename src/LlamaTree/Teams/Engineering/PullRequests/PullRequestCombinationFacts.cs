@@ -25,6 +25,8 @@ internal static class CombinationState
     public const string Refused = "refused";
     /// <summary>Git couldn't say.</summary>
     public const string Unknown = "unknown";
+    /// <summary>The repository's own settings can run programs and the person hasn't trusted it: nothing was run.</summary>
+    public const string Untrusted = "untrusted";
     /// <summary>The head or the base moved since: kept as what was so then, and nothing is decided on it any more.</summary>
     public const string Superseded = "superseded";
 }
@@ -50,7 +52,9 @@ internal static class ConflictKind
 internal static class HumanReview
 {
     public const string AmbiguousDelete = "ambiguousDelete", Binary = "binary", Submodule = "submodule", Structural = "structural", Generated = "generated", Protected = "protected",
-        OutsideScope = "outsideScope", NoGrant = "noGrant", ScopeExpansion = "scopeExpansion", OneSideWhole = "oneSideWhole", MarkersLeft = "markersLeft", Unexplained = "unexplained";
+        OutsideScope = "outsideScope", NoGrant = "noGrant", ScopeExpansion = "scopeExpansion", OneSideWhole = "oneSideWhole", MarkersLeft = "markersLeft", Unexplained = "unexplained",
+        // A file whose merging the repository's attributes hand to something else than git's own way with text; a file kept by Git LFS; a file whose kind was changed.
+        MergeAttribute = "mergeAttribute", Lfs = "lfs", ModeChange = "modeChange";
 }
 
 /// <summary>One path in conflict, with what each of the three inputs has there.</summary>
@@ -59,7 +63,10 @@ internal static class HumanReview
 /// <param name="Base">The blob both sides started from; null when there was none.</param>
 /// <param name="Ours">The blob the target has; null when it has none.</param>
 /// <param name="Theirs">The blob the candidate has; null when it has none.</param>
-internal sealed record ConflictPath(string Path, string Kind, IReadOnlyList<string> Human, string? Base, string? Ours, string? Theirs);
+/// <param name="OursMode">What kind of file the target has there (100644, 100755, 120000 for a link, 160000 for a submodule); null when it has none.</param>
+/// <param name="TheirsMode">The same for the candidate.</param>
+/// <param name="Found">What was found of the path itself that makes it a person's whatever is granted (<see cref="HumanReview"/>): the committed attributes call it generated, it is kept by Git LFS, its merging is handed to a driver.</param>
+internal sealed record ConflictPath(string Path, string Kind, IReadOnlyList<string> Human, string? Base, string? Ours, string? Theirs, string? OursMode = null, string? TheirsMode = null, IReadOnlyList<string>? Found = null);
 
 /// <summary>
 /// What the person granted for settling conflicts. Nothing read from GitHub, and nothing a worker says, makes one.
@@ -128,7 +135,7 @@ internal sealed record MergeApproval(string Combination, string Reference);
 /// <summary>How making an approved merge came out.</summary>
 internal static class MergeStatus
 {
-    public const string Made = "made", Refused = "refused", Failed = "failed";
+    public const string Made = "made", Refused = "refused", Failed = "failed", Untrusted = "untrusted";
 }
 
 /// <summary>
@@ -173,7 +180,9 @@ internal sealed record Revalidation(string Stage, string State, bool Proceed, st
 /// <summary>How carrying a change over to a rewritten head came out.</summary>
 internal static class CarryStatus
 {
-    public const string Carried = "carried", Conflict = "conflict", Refused = "refused", Unsupported = "unsupported", Failed = "failed";
+    public const string Carried = "carried", Conflict = "conflict", Refused = "refused", Unsupported = "unsupported", Failed = "failed", Untrusted = "untrusted";
+    /// <summary>The rewritten branch already has everything the change made: there is no commit to make and nothing to decide.</summary>
+    public const string NothingToCarry = "nothingToCarry";
 }
 
 /// <summary>
@@ -184,9 +193,52 @@ internal static class CarryStatus
 /// <param name="Diff">What it changes from the new head: the diff to show and decide on.</param>
 /// <param name="DiffDigest">A digest of <paramref name="Diff"/>.</param>
 /// <param name="EarlierDiffDigest">A digest of what the earlier candidate changed from the earlier head. That the two are the same decides nothing.</param>
+/// <param name="Squashed">The commits the change was made of, oldest first, each with who wrote it and what it said: one commit carries them over, so this is where their authors and messages are kept (the first <see cref="PullRequestCombinations.MaxSquashed"/>, each message cut at <see cref="PullRequestCombinations.MaxMessage"/> characters).</param>
 internal sealed record CarriedChange(string Status, string Message, string? Commit = null, string? Tree = null, string? Ref = null, string? Diff = null, string? DiffDigest = null, string? EarlierDiffDigest = null,
-    IReadOnlyList<string>? Conflicts = null)
+    IReadOnlyList<string>? Conflicts = null, IReadOnlyList<CarriedCommit>? Squashed = null)
 {
     /// <summary>Always, for a change that was carried: no earlier decision is carried with it.</summary>
     public bool NeedsDecision => Status == CarryStatus.Carried;
+}
+
+/// <summary>One commit of a change that was carried over as a single new one.</summary>
+/// <param name="Author">Who wrote it, as "name &lt;address&gt;", on one line.</param>
+/// <param name="Message">What it said, cut at a limit.</param>
+internal sealed record CarriedCommit(string Commit, string Author, string Message);
+
+/// <summary>
+/// What the run says of a candidate's history, for the rule every candidate is held to
+/// (<see cref="PullRequestCombinations.HistoryAsync"/>). None of it is read from GitHub or said by a worker.
+/// </summary>
+/// <param name="Approved">The merges the person approved (<see cref="PullRequestCombinations.ApproveMergeAsync"/>), as the run recorded them: the only merges a candidate's history may hold.</param>
+/// <param name="RunRefs">Refs of the run's own, by their full names, that may hold the candidate's commits: a worker's branch, the ref an attempt's result is kept by. Any other ref that holds one is the person's, or something made here for another purpose.</param>
+/// <param name="RunFolders">Worktrees of the run's own whose checked-out commit may be one of the candidate's.</param>
+internal sealed record CandidateTerms(IReadOnlyList<ApprovedMerge>? Approved = null, IReadOnlyCollection<string>? RunRefs = null, IReadOnlyCollection<string>? RunFolders = null)
+{
+    public static readonly CandidateTerms None = new();
+}
+
+/// <summary>One commit of a candidate's history above the pull request's head, newest first in a chain.</summary>
+internal sealed record ChainCommit(string Commit, IReadOnlyList<string> Parents);
+
+/// <summary>What writing a commit's files out came to.</summary>
+/// <param name="Problem">Why nothing was written; null when it was.</param>
+/// <param name="Note">What a worker in the folder has to know: the files are the commit's own bytes, with no filter, no line-ending conversion and no Git LFS download.</param>
+/// <param name="LfsPointers">How many files are Git LFS pointers: they are the pointers, not the files they stand for.</param>
+internal sealed record WrittenCopy(string? Problem, string Note = "", int LfsPointers = 0)
+{
+    public bool Ok => Problem == null;
+}
+
+/// <summary>
+/// What the one look before publication came to: <see cref="Check"/> says whether and why, as the other two looks
+/// do; <see cref="Permit"/> is there exactly when it may go on; <see cref="Remarks"/> is what whoever sends still
+/// has to do, because nothing here can.
+/// </summary>
+internal sealed record PublicationCheck(Revalidation Check, MaySend? Permit, IReadOnlyList<string> Remarks)
+{
+    public bool Proceed => Check.Proceed && Permit != null;
+    public string State => Check.State;
+    public string Why => Check.Why;
+    public PullRequestCombination? History => Check.History;
 }

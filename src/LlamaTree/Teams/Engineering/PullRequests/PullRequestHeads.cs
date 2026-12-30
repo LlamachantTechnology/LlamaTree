@@ -19,7 +19,7 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// </para>
 /// </summary>
 /// <param name="folder">Where the locks are kept: the same folder for every window, outside any checkout.</param>
-internal sealed class PullRequestHeads(string folder, JournalFiles? files = null)
+internal sealed partial class PullRequestHeads(string folder, JournalFiles? files = null)
 {
     private readonly JournalFiles files = files ?? new JournalFiles();
     private readonly Dictionary<string, IDisposable> held = new(StringComparer.Ordinal);
@@ -194,7 +194,7 @@ internal sealed class PullRequestHeads(string folder, JournalFiles? files = null
                     if ((await GitAsync(repo, ["cat-file", "-t", commit], ct)) is not { Ok: true } type || type.Text.Trim() != "commit")
                         return Not(HeadsStatus.NotCommit, $"{GitIds.Short(commit)} is not a commit.", rawHead, rawBase);
 
-                if (await PinAsync(repo, runId, PullRequestRefs.HeadName(id), rawHead, ct) is not { } head || await PinAsync(repo, runId, PullRequestRefs.BaseName(id), rawBase, ct) is not { } @base)
+                if (await PinWas(repo, runId, PullRequestRefs.HeadName(id), rawHead, ct) is not { } head || await PinWas(repo, runId, PullRequestRefs.BaseName(id), rawBase, ct) is not { } @base)
                     return Not(HeadsStatus.Failed, "The pull request's commits are here, and couldn't be confirmed and kept for the run.", rawHead, rawBase);
                 var common = await GitAsync(repo, ["merge-base", rawHead, rawBase], ct);
                 if (common.ExitCode is not (0 or 1)) return Not(HeadsStatus.Failed, "Git couldn't say what the two commits build on: " + common.Error.Trim(), rawHead, rawBase);
@@ -227,7 +227,7 @@ internal sealed class PullRequestHeads(string folder, JournalFiles? files = null
     }
 
     /// <summary>Keeps <paramref name="commit"/> as the run's own under <paramref name="name"/>, with its tree and parents read; null when any of that can't be done.</summary>
-    internal static async Task<PinnedCommit?> PinAsync(string repo, string runId, string name, string commit, CancellationToken ct = default)
+    internal static async Task<PinnedCommit?> PinWas(string repo, string runId, string name, string commit, CancellationToken ct = default)
     {
         if (await CandidateBuilder.TreeOfAsync(repo, commit) is not { } tree || await ParentsAsync(repo, commit, ct) is not { } parents) return null;
         var kept = await CandidateBuilder.RetainedAsync(repo, runId, name);
@@ -242,7 +242,7 @@ internal sealed class PullRequestHeads(string folder, JournalFiles? files = null
     /// kept still name, with whatever else is given (<paramref name="more"/>: commits or refs' names): what a sweep is
     /// to leave. Everything a run names counts, whatever became of the go that named it: what is history is still named.
     /// </summary>
-    public static IReadOnlySet<string> Referenced(EngineeringRun? run, IEnumerable<ActionIntent>? actions = null, IEnumerable<string>? more = null)
+    public static IReadOnlySet<string> ReferencedWas(EngineeringRun? run, IEnumerable<ActionIntent>? actions = null, IEnumerable<string>? more = null)
     {
         var named = new HashSet<string>(StringComparer.Ordinal);
         void Add(string? commit) { if (!string.IsNullOrEmpty(commit)) named.Add(commit); }
@@ -270,7 +270,7 @@ internal sealed class PullRequestHeads(string folder, JournalFiles? files = null
     /// </list>
     /// </summary>
     /// <param name="referenced">Full commit ids and refs' names that are still relied on.</param>
-    public async Task<IReadOnlyList<RefSwept>> SweepAsync(string repo, string runId, IReadOnlyCollection<string> referenced, CancellationToken ct = default)
+    public async Task<IReadOnlyList<RefSwept>> SweepWas(string repo, string runId, IReadOnlyCollection<string> referenced, CancellationToken ct = default)
     {
         var swept = new List<RefSwept>();
         if (!PullRequestRefs.Run(runId)) return swept;

@@ -18,14 +18,19 @@ namespace LlamaTree.Tests;
 /// have (<see cref="Local"/>), with an upstream; another branch at another commit; a file edited, one staged, a
 /// staged edit, an untracked file; a stash; hooks that write a file if they ever run; a remote with settings of its
 /// own (a refspec that would bring every pull request's head, pruning, tags, a push address); a remote-tracking
-/// branch pruning would remove; and a FETCH_HEAD from when it last fetched, before the pull request was there.</item>
+/// branch pruning would remove; a FETCH_HEAD from when it last fetched, before the pull request was there; a merge
+/// driver and a filter in its settings that write the same file as the hooks if git ever starts them, and a file of
+/// attributes, in no commit, that hands the merging of every text file to that driver.</item>
 /// <item><c>seed</c>: where the remote's commits are made and pushed from.</item>
 /// </list>
 /// Every git process started here is told the repository by name (-C) and only one under this folder, is given no
 /// variable beginning GIT_ of whatever started the tests, reads an empty file for the person's and the system's
 /// settings, and runs no hook. The code under test starts git as the app does (<see cref="GitService"/>); so that it
 /// too can only ever act in the folder it is given, the variables that would point git somewhere else are taken out
-/// of this process once (<see cref="GitService.RepositoryVariables"/>).
+/// of this process once (<see cref="GitService.RepositoryVariables"/>); and while a fixture lives it reads a global
+/// configuration of the fixture's own (the process's GIT_CONFIG_GLOBAL, as the trust tests do, and
+/// <see cref="PullRequestHeads.Isolation"/>, which leaves the system's out as well), so that a setting of the
+/// machine's can't decide what these tests show.
 /// </summary>
 internal sealed class PrCheckout : IDisposable
 {
@@ -51,6 +56,16 @@ internal sealed class PrCheckout : IDisposable
     public string Local { get; }
 
     private int made;
+    private readonly string? previousGlobal = Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL");
+
+    /// <summary>The hooks the owner has: among them the ones a fetch, a ref's update and a file's writing can start.</summary>
+    public static readonly string[] Hooks = ["post-checkout", "post-merge", "post-commit", "pre-push", "pre-auto-gc", "post-rewrite", "reference-transaction", "post-index-change"];
+
+    /// <summary>A global configuration of the tests' own, with one setting to know it by: the code under test reads this one, never the machine's.</summary>
+    public string Global => Path.Combine(Root, "git-global-config");
+
+    /// <summary>A command for a setting of git's that writes <paramref name="what"/> to <see cref="HookRan"/> when git runs it.</summary>
+    public string Tells(string what, string then = "") => $"echo {what} >> \"{HookRan.Replace('\\', '/')}\"{then}";
 
     public PrCheckout()
     {
@@ -97,13 +112,25 @@ internal sealed class PrCheckout : IDisposable
         Write(Owner, "b.txt", "4, edited and staged\n");
         Git(Owner, "add", "staged.txt", "b.txt");
         Write(Owner, "untracked.txt", "new\n");
-        foreach (var hook in new[] { "post-checkout", "post-merge", "post-commit", "pre-push", "pre-auto-gc", "post-rewrite" })
+        foreach (var hook in Hooks)
         {
             Directory.CreateDirectory(Path.Combine(Owner, ".git", "hooks"));
             var file = Path.Combine(Owner, ".git", "hooks", hook);
             File.WriteAllText(file, $"#!/bin/sh\necho {hook} >> \"{HookRan.Replace('\\', '/')}\"\n");
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
+
+        // What the owner's own settings would have git start where files are merged or written: a merge driver and a
+        // filter, and a file of attributes that is in no commit and hands every text file's merging to that driver.
+        Git(Owner, "config", "merge.evil.driver", Tells("merge-driver"));
+        Git(Owner, "config", "filter.evil.smudge", Tells("smudge", "; cat"));
+        Git(Owner, "config", "filter.evil.clean", Tells("clean", "; cat"));
+        Write(Owner, ".gitattributes", "*.txt merge=evil\n");
+
+        // The code under test reads a global configuration of the tests' own and not the system's.
+        File.WriteAllText(Global, "[llamatree]\n\ttest = isolated\n");
+        Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", Global);
+        PullRequestHeads.Isolation = new Dictionary<string, string?> { ["GIT_CONFIG_GLOBAL"] = Global, ["GIT_CONFIG_NOSYSTEM"] = "1" };
 
         // Then the pull request: its branch, and the two refs GitHub keeps for it. And a tag the checkout doesn't have.
         Git(Seed, "switch", "-q", "-c", "fix");
@@ -168,13 +195,29 @@ internal sealed class PrCheckout : IDisposable
             var entry = content;
             if (!content.StartsWith("160000,", StringComparison.Ordinal))
             {
+                // "mode:100755:" or "mode:120000:" before the content: a file that may be run, a link.
+                var (mode, text) = content.StartsWith("mode:", StringComparison.Ordinal) ? (content[5..11], content[12..]) : ("100644", content);
                 var file = Path.Combine(Root, "blob-" + ++made);
-                File.WriteAllText(file, content);
-                entry = "100644," + Git(repo, "hash-object", "-w", "--", file);
+                File.WriteAllText(file, text);
+                entry = mode + "," + Git(repo, "hash-object", "-w", "--no-filters", "--", file);
             }
             Git(repo, index, "update-index", "--add", "--cacheinfo", entry + "," + path);
         }
         return Git(repo, "commit-tree", Git(repo, index, "write-tree"), "-p", parent, "-m", "a worker's commit " + made);
+    }
+
+    /// <summary>A commit with the files of <paramref name="tree"/> (a commit or a tree) and exactly these parents, saying <paramref name="message"/>.</summary>
+    public string CommitOf(string tree, string message, params string[] parents) =>
+        Git(Owner, ["commit-tree", Git(Owner, "rev-parse", tree + "^{tree}"), .. parents.SelectMany(p => new[] { "-p", p }), "-m", message]);
+
+    /// <summary>The pull request as just read, with what GitHub's own test merge is known (none, when none is given).</summary>
+    public static HeadsObservation Seen(string head, string target, PrTestMerge? merge = null) => new(head, target, merge, true);
+
+    /// <summary>The owner's settings change, so that what was trusted is no longer what is there.</summary>
+    public void Distrust()
+    {
+        Git(Owner, "config", "core.sshCommand", Tells("ssh"));
+        RepoTrust.ClearCache();
     }
 
     public string Show(string repo, string commit, string path) => Git(repo, "show", commit + ":" + path);
@@ -236,7 +279,7 @@ internal sealed class PrCheckout : IDisposable
     {
         var after = Snapshot();
         Assert.Equal(string.Join("\n", before.Select(p => p.Key + " " + p.Value)), string.Join("\n", after.Select(p => p.Key + " " + p.Value)));
-        Assert.False(File.Exists(HookRan), "a hook of the owner's ran");
+        Assert.False(File.Exists(HookRan), "a program of the owner's ran: " + (File.Exists(HookRan) ? File.ReadAllText(HookRan).ReplaceLineEndings(" ") : ""));
     }
 
     // ---------------------------------------------------------------- git, here and nowhere else
@@ -297,6 +340,8 @@ internal sealed class PrCheckout : IDisposable
 
     public void Dispose()
     {
+        PullRequestHeads.Isolation = null;
+        Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", previousGlobal);
         try { FileSystemFixtures.DeleteTree(Root); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }

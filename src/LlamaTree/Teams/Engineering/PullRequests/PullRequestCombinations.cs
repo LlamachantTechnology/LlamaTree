@@ -16,7 +16,7 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// by a diff. Before work is scheduled, before a candidate's result is accepted and before publication is prepared,
 /// the head and base are held against what was last read from GitHub (the three "Before…" here).
 /// </summary>
-internal static class PullRequestCombinations
+internal static partial class PullRequestCombinations
 {
     /// <summary>What the message of every commit made here to be tested carries: found again whatever became of the ref that kept it.</summary>
     public const string Marker = "LlamaTree-Disposable:";
@@ -79,7 +79,7 @@ internal static class PullRequestCombinations
     /// <param name="id">A fresh id (<see cref="PullRequestRefs.Id"/>): an earlier combination keeps its own.</param>
     /// <param name="testMerge">M as last read from GitHub, when there is one.</param>
     /// <param name="grant">What was granted for settling conflicts: it decides only what is said of each conflict.</param>
-    public static async Task<PullRequestCombination> PrepareAsync(string repo, string runId, string id, PullRequestPins pins, string candidate, PrTestMerge? testMerge = null, ResolutionGrant? grant = null, CancellationToken ct = default)
+    public static async Task<PullRequestCombination> PrepareWas(string repo, string runId, string id, PullRequestPins pins, string candidate, PrTestMerge? testMerge = null, ResolutionGrant? grant = null, CancellationToken ct = default)
     {
         var (head, target) = (pins.Head.Commit, pins.Base.Commit);
         var none = new PullRequestCombination(id, runId, CombinationState.Unknown, head, candidate, null, target, pins.Base.Tree, null, null, [], null, testMerge?.Commit, [], null, null, [], "");
@@ -93,7 +93,7 @@ internal static class PullRequestCombinations
             return As(CombinationState.Refused, "The candidate is not a change to the pull request's head as it was pinned. " + apart);
         if (await CandidateBuilder.TreeOfAsync(repo, candidate) is not { } candidateTree) return As(CombinationState.Unknown, "Git couldn't read the candidate.");
         // The candidate is kept for as long as this combination is: by itself, whatever the combination comes to.
-        if (await PullRequestHeads.PinAsync(repo, runId, PullRequestRefs.CandidateName(id), candidate, ct) == null) return As(CombinationState.Unknown, "Git couldn't keep the candidate for the run.");
+        if (await PullRequestHeads.PinWas(repo, runId, PullRequestRefs.CandidateName(id), candidate, ct) == null) return As(CombinationState.Unknown, "Git couldn't keep the candidate for the run.");
         none = none with { CandidateTree = candidateTree };
 
         // The target first, then the candidate: what the pull request's merge into its base would be.
@@ -206,7 +206,7 @@ internal static class PullRequestCombinations
     /// <see cref="PullRequestCombination.Explanation"/> is the diff that shows what was chosen against both. Anything
     /// else leaves the conflict as it was, with why in <see cref="PullRequestCombination.Review"/>.
     /// </summary>
-    public static async Task<PullRequestCombination> ResolveAsync(string repo, PullRequestCombination combination, string resolved, ResolutionGrant? grant, CancellationToken ct = default)
+    public static async Task<PullRequestCombination> ResolveWas(string repo, PullRequestCombination combination, string resolved, ResolutionGrant? grant, CancellationToken ct = default)
     {
         PullRequestCombination Not(string note, params string[] review) => combination with { Note = note, Review = [.. combination.Review.Concat(review).Distinct(StringComparer.Ordinal)] };
         if (combination.State != CombinationState.Conflict || combination.AutoTree is not { } auto) return Not("There is no conflict here that a resolution could be proposed for.");
@@ -258,7 +258,7 @@ internal static class PullRequestCombinations
     /// <see cref="PullRequestRefs.MergeName"/>. It is not the combination that was tested (another commit, another
     /// place, another message) and it is a new candidate: it is tested and decided as one, from nothing.
     /// </summary>
-    public static async Task<ApprovedMerge> ApproveMergeAsync(string repo, PullRequestCombination combination, MergeApproval approval, CancellationToken ct = default)
+    public static async Task<ApprovedMerge> ApproveMergeWas(string repo, PullRequestCombination combination, MergeApproval approval, CancellationToken ct = default)
     {
         static ApprovedMerge Not(string message) => new(MergeStatus.Refused, message);
         if (combination.State is not (CombinationState.Clean or CombinationState.Resolved) || combination.Commit == null || combination.Tree is not { } tree)
@@ -270,7 +270,7 @@ internal static class PullRequestCombinations
         if (!made.Ok || !GitIds.Full(made.Text.Trim())) return new(MergeStatus.Failed, "Git couldn't record the merge: " + made.Error.Trim());
         var commit = made.Text.Trim();
         if (commit == combination.Commit) return new(MergeStatus.Failed, "The merge that was made is the combination that was tested, which is never published.");
-        if (await PullRequestHeads.PinAsync(repo, combination.RunId, PullRequestRefs.MergeName(combination.Id), commit, ct) is not { } pinned) return new(MergeStatus.Failed, "Git couldn't keep the merge for the run.");
+        if (await PullRequestHeads.PinWas(repo, combination.RunId, PullRequestRefs.MergeName(combination.Id), commit, ct) is not { } pinned) return new(MergeStatus.Failed, "Git couldn't keep the merge for the run.");
         return new(MergeStatus.Made, $"The merge {GitIds.Short(commit)} is a new candidate. Nothing shown of {GitIds.Short(combination.Candidate)}, or of the combination {GitIds.Short(combination.Commit)}, is shown of it: it is tested and decided as a candidate of its own.",
             commit, pinned.Tree, pinned.Parents, pinned.Ref);
     }
@@ -285,7 +285,7 @@ internal static class PullRequestCombinations
     /// and any commit that would be sent with it (those it holds and <paramref name="head"/> doesn't) that is one of
     /// these. What can't be checked is refused.
     /// </summary>
-    public static async Task<string?> PublishRefusalAsync(string repo, string commit, string head, PrTestMerge? testMerge = null, CancellationToken ct = default)
+    public static async Task<string?> PublishRefusalWas(string repo, string commit, string head, PrTestMerge? testMerge = null, CancellationToken ct = default)
     {
         const string Never = "A commit made to be tested is never published: only a candidate is.";
         if (!GitIds.Full(commit) || !GitIds.Full(head)) return "What is published, and what it is published onto, are named by full commit ids.";
@@ -346,7 +346,7 @@ internal static class PullRequestCombinations
     /// (<see cref="CandidateBuilder.CheckOutputAsync"/>; a repair always has a scope, and none here would mean anywhere).
     /// </summary>
     /// <param name="combination">A combination made earlier for these pins, when there is one: it becomes history when something moved.</param>
-    public static async Task<Revalidation> BeforeAcceptingAsync(string repo, PullRequestPins pins, string candidate, IReadOnlyList<string> scope, HeadsObservation now, PullRequestCombination? combination = null, CancellationToken ct = default)
+    public static async Task<Revalidation> BeforeAcceptingWas(string repo, PullRequestPins pins, string candidate, IReadOnlyList<string> scope, HeadsObservation now, PullRequestCombination? combination = null, CancellationToken ct = default)
     {
         if (await MovedAsync(RevalidationStage.Accepting, repo, pins, now, combination, ct) is { } moved) return moved;
         return await CandidateBuilder.CheckOutputAsync(repo, pins.Head.Commit, candidate, scope) is { } apart
@@ -361,7 +361,7 @@ internal static class PullRequestCombinations
     /// proposal, is settled first as an approved merge, which is a new candidate); and what would be sent is nothing
     /// that was made only to be tested (<see cref="PublishRefusalAsync"/>).
     /// </summary>
-    public static async Task<Revalidation> BeforePublicationAsync(string repo, PullRequestPins pins, PullRequestCombination combination, string publish, HeadsObservation now, CancellationToken ct = default)
+    public static async Task<Revalidation> BeforePublicationWas(string repo, PullRequestPins pins, PullRequestCombination combination, string publish, HeadsObservation now, CancellationToken ct = default)
     {
         static Revalidation No(string why) => new(RevalidationStage.Publication, RevalidationState.Refused, false, why);
         if (await MovedAsync(RevalidationStage.Publication, repo, pins, now, combination, ct) is { } moved) return moved;
@@ -374,7 +374,7 @@ internal static class PullRequestCombinations
             return No(combination.State is CombinationState.Conflict or CombinationState.Resolved
                 ? "The candidate and the target are in conflict. A resolution is a proposal: to bring the target into the pull request's branch it is approved as a merge, which is a new candidate and is tested as one."
                 : "There is no combination of that candidate with the target that could have been tested: " + combination.Note);
-        if (await PublishRefusalAsync(repo, publish, now.Head, now.Merge, ct) is { } never) return No(never);
+        if (await PublishRefusalWas(repo, publish, now.Head, now.Merge, ct) is { } never) return No(never);
         return new(RevalidationStage.Publication, RevalidationState.Current, true, "The pull request is where it was pinned, and the candidate is the one that was combined with its target.");
     }
 
@@ -387,7 +387,7 @@ internal static class PullRequestCombinations
     /// diff, and nothing decided of the earlier one is decided of it (<see cref="CarriedChange.NeedsDecision"/>).
     /// </summary>
     /// <param name="id">The id the carried commit is kept under: the newer preparation's.</param>
-    public static async Task<CarriedChange> CarryAsync(string repo, string runId, string id, PullRequestPins earlier, string candidate, PullRequestPins newer, CancellationToken ct = default)
+    public static async Task<CarriedChange> CarryWas(string repo, string runId, string id, PullRequestPins earlier, string candidate, PullRequestPins newer, CancellationToken ct = default)
     {
         static CarriedChange Not(string status, string message, IReadOnlyList<string>? conflicts = null) => new(status, message, Conflicts: conflicts);
         if (!PullRequestRefs.Run(runId) || !PullRequestRefs.Id(id)) return Not(CarryStatus.Refused, "A carried change is named by the app's own ids.");
@@ -407,7 +407,7 @@ internal static class PullRequestCombinations
         var commit = made.Text.Trim();
         if (await DiffAsync(repo, onto, commit, ct) is not { } diff || await DiffAsync(repo, from, candidate, ct) is not { } before)
             return Not(CarryStatus.Failed, "The carried change can't be shown as a diff, so there is nothing to decide on.");
-        if (await PullRequestHeads.PinAsync(repo, runId, PullRequestRefs.CarriedName(id), commit, ct) is not { } pinned) return Not(CarryStatus.Failed, "Git couldn't keep the carried change for the run.");
+        if (await PullRequestHeads.PinWas(repo, runId, PullRequestRefs.CarriedName(id), commit, ct) is not { } pinned) return Not(CarryStatus.Failed, "Git couldn't keep the carried change for the run.");
         static string Digest(string text) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
         return new(CarryStatus.Carried, $"The change is carried over as {GitIds.Short(commit)}, on {GitIds.Short(onto)}. It is a new candidate with a diff of its own: what was decided of {GitIds.Short(candidate)} is not decided of it.",
             commit, pinned.Tree, pinned.Ref, diff, Digest(diff), Digest(before));
@@ -424,7 +424,7 @@ internal static class PullRequestCombinations
     /// worktrees aren't involved, and no checkout hook runs. The folder is nobody's: it is thrown away
     /// (<see cref="Discard"/>) when what it was made for is done. Null when written; else why not.
     /// </summary>
-    public static async Task<string?> WriteOutAsync(string repo, string commit, string folder, CancellationToken ct = default)
+    public static async Task<string?> WriteOutWas(string repo, string commit, string folder, CancellationToken ct = default)
     {
         if (!GitIds.Full(commit) || await CandidateBuilder.TreeOfAsync(repo, commit) is not { } tree) return "That commit isn't in the repository.";
         string full;
@@ -487,6 +487,6 @@ internal static class PullRequestCombinations
     /// whatever anyone has checked out.
     /// </summary>
     /// <param name="branch">The branch the target is, to show; null when it has none.</param>
-    public static Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> LandingAsync(EngineeringRun run, string candidate, string target, string? branch, CheckRunner checks, string id, DateTime now, CancellationToken ct = default) =>
+    public static Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> LandingWas(EngineeringRun run, string candidate, string target, string? branch, CheckRunner checks, string id, DateTime now, CancellationToken ct = default) =>
         EngineeringLandings.PrepareAtAsync(run, candidate, () => Task.FromResult<(string? Tip, string? Branch)>((target, branch)), checks, id, now, ct);
 }

@@ -28,12 +28,23 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
 
     public void Dispose()
     {
+        foreach (var window in windows) window.Dispose();
         f.Dispose();
         RepoTrust.Store = previousStore;
         RepoTrust.ClearCache();
     }
 
-    private PullRequestHeads Window() => new(f.State);
+    private readonly List<PullRequestHeads> windows = [];
+
+    /// <summary>A window of the project: what it holds is let go of when the test is over.</summary>
+    private PullRequestHeads Window()
+    {
+        windows.Add(new PullRequestHeads(f.State));
+        return windows[^1];
+    }
+
+    private string RefAt(string name) => f.TryGit(f.Owner, null, "rev-parse", "--verify", "-q", name).Output;
+    private string[] Locks() => [.. Directory.EnumerateFiles(f.State, "pr-*.lock").Select(p => Path.GetFileName(p)!).Order(StringComparer.Ordinal)];
 
     // ---- the fetch ----
 
@@ -140,11 +151,16 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         var local = await CandidateBuilder.BaseAsync(f.Owner);
         Assert.Equal(f.Local, local.Commit);
         Assert.NotEqual(f.H1, local.Commit);
-        Assert.Equal(["a.txt", "b.txt", "staged.txt", "untracked.txt"], local.LocalEdits.Order(StringComparer.Ordinal));
+        Assert.Equal([".gitattributes", "a.txt", "b.txt", "staged.txt", "untracked.txt"], local.LocalEdits.Order(StringComparer.Ordinal));
 
         var pins = (await Window().FetchAsync(f.Owner, Run, "p1", f.Source())).Pins!;
         var copy = Path.Combine(f.Root, "worker");
-        Assert.Null(await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Head.Commit, copy));
+        // A file of someone's beside where the copy goes, named as an index of its might be: not written, not removed.
+        File.WriteAllText(copy + ".index", "someone's own");
+        var written = await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Head.Commit, copy);
+        Assert.Null(written.Problem);
+        Assert.Equal(0, written.LfsPointers);
+        Assert.Contains("no filter was run", written.Note);
 
         // The head's own files and no others: none of the person's commit, edits, staged or new files.
         Assert.Equal(f.H1, pins.Head.Commit);
@@ -153,11 +169,12 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         Assert.Equal("6\n", File.ReadAllText(Path.Combine(copy, "a.txt")));
         Assert.Equal("4\n", File.ReadAllText(Path.Combine(copy, "b.txt")));
         Assert.False(File.Exists(Path.Combine(copy, "local.txt")));
-        Assert.False(File.Exists(copy + ".index"));
+        Assert.Equal("someone's own", File.ReadAllText(copy + ".index"));
+        File.Delete(copy + ".index");
 
         // Never into the checkout, and never over something that is there.
-        Assert.Contains("inside the checkout", await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Head.Commit, Path.Combine(f.Owner, "copy")));
-        Assert.Contains("isn't empty", await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Base.Commit, copy));
+        Assert.Contains("inside a checkout", (await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Head.Commit, Path.Combine(f.Owner, "copy"))).Problem);
+        Assert.Contains("isn't empty", (await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Base.Commit, copy)).Problem);
         Assert.False(Directory.Exists(Path.Combine(f.Owner, "copy")));
         f.Untouched(before);
 
@@ -358,8 +375,9 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
 
         // And nothing made on it gets as far as being published.
         var candidate = f.CommitOn(f.Owner, f.H1, ("b.txt", "5\n"));
-        var combination = await PullRequestCombinations.PrepareAsync(f.Owner, Run, "c1", fetch.Pins, candidate);
-        var publish = await PullRequestCombinations.BeforePublicationAsync(f.Owner, fetch.Pins, combination, candidate, HeadsObservation.Of(binding));
+        var combination = await PullRequestCombinations.PrepareAsync(Window(), f.Owner, Run, "c1", fetch.Pins, candidate);
+        var publish = await PullRequestCombinations.BeforePublicationAsync(f.Owner, fetch.Pins, combination, candidate, ["b.txt"], binding, PrCheckout.Seen(f.H1, f.B0));
+        Assert.Null(publish.Permit);
         Assert.False(publish.Proceed);
         Assert.Equal(RevalidationState.Refused, publish.State);
         Assert.Equal(source.NotPublishable, publish.Why);
@@ -392,6 +410,19 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         var found = await PullRequestHeads.RemoteOfAsync(f.Owner, f.Binding());
         Assert.Equal("theirs", found.Remote);
         Assert.Null(found.Why);
+        // Asking changed nothing of the owner's, kept nothing, and started nothing.
+        Assert.Empty(f.OwnRefs());
+        f.Untouched(before);
+        // Several are that repository: origin when it is one of them, else the first by name.
+        f.Git(f.Owner, "remote", "add", "also", "https://github.com/up/repo");
+        await f.TrustAsync();
+        Assert.Equal("also", (await PullRequestHeads.RemoteOfAsync(f.Owner, f.Binding())).Remote);
+        f.Git(f.Owner, "remote", "remove", "also");
+        // A remote with two addresses is not one address to fetch from.
+        f.Git(f.Owner, "remote", "set-url", "--add", "theirs", "https://github.com/up/other.git");
+        await f.TrustAsync();
+        Assert.Null((await PullRequestHeads.RemoteOfAsync(f.Owner, f.Binding())).Remote);
+        f.Git(f.Owner, "remote", "set-url", "--delete", "theirs", "https://github.com/up/other.git");
 
         // None of the checkout's remotes is that repository: nothing is guessed, and no address is made up.
         f.Git(f.Owner, "remote", "remove", "theirs");
@@ -400,6 +431,8 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         Assert.Null(remote);
         Assert.Contains("up/repo", why);
         Assert.Equal(before["a.txt"], f.Snapshot()["a.txt"]);
+        Assert.Empty(f.OwnRefs());
+        Assert.False(File.Exists(f.HookRan));
     }
 
     // ---- what is kept, and for how long ----
@@ -433,10 +466,11 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
             Assert.Equal(pins.Head.Commit, await CandidateBuilder.RetainedAsync(f.Owner, Run, PullRequestRefs.HeadName("p1")));
         }
 
-        // Once nobody is at it, what nothing references goes.
-        var after = await second.SweepAsync(f.Owner, Run, []);
+        // Once nobody is at it, what nothing references goes, and no lock is left lying about.
+        var after = await second.SweepAsync(f.Owner, Run, [], grace: TimeSpan.Zero);
         Assert.All(after, s => Assert.True(s.Removed, s.Why));
         Assert.Empty(f.OwnRefs());
+        Assert.Empty(Locks());
         f.Untouched(before);
     }
 
@@ -449,11 +483,11 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         var candidate = f.CommitOn(f.Owner, f.H1, ("b.txt", "5\n"));
         var target = f.Advance("main", ("notes.txt", "more\n"));
         var later = (await window.FetchAsync(f.Owner, Run, "p2", f.Source(target: target))).Pins!;
-        var combination = await PullRequestCombinations.PrepareAsync(f.Owner, Run, "c1", later, candidate);
+        var combination = await PullRequestCombinations.PrepareAsync(window, f.Owner, Run, "c1", later, candidate);
         Assert.Equal(CombinationState.Clean, combination.State);
         // Refs of the run's own that this code didn't make, another run's, and one left by a fetch that never finished.
-        Assert.Null(await CandidateBuilder.RetainAsync(f.Owner, Run, "landing-l1", f.B0));
-        Assert.Null(await CandidateBuilder.RetainAsync(f.Owner, "run2", PullRequestRefs.HeadName("p1"), f.H1));
+        f.Git(f.Owner, "update-ref", CandidateBuilder.RefOf(Run, "landing-l1"), f.B0);
+        f.Git(f.Owner, "update-ref", CandidateBuilder.RefOf("run2", PullRequestRefs.HeadName("p1")), f.H1);
         f.Git(f.Owner, "update-ref", PullRequestRefs.Incoming(Run, "p9", "head"), f.B0);
         var before = f.Snapshot();
 
@@ -461,7 +495,9 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = pins.Head.Commit };
         var referenced = PullRequestHeads.Referenced(run, more: [combination.Ref!]);
         Assert.Equal([f.H1, combination.Ref!], referenced.Order(StringComparer.Ordinal));
-        var swept = await window.SweepAsync(f.Owner, Run, referenced);
+        // The run was saved, and long enough ago.
+        foreach (var id in new[] { "p1", "p2", "c1" }) window.Saved(Run, id);
+        var swept = await window.SweepAsync(f.Owner, Run, referenced, grace: TimeSpan.Zero);
 
         string Why(string name) => swept.Single(s => s.Ref == name).Why;
         Assert.Contains("still referenced", Why(pins.Head.Ref));
@@ -491,9 +527,32 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         await f.TrustAsync();
         var window = Window();
         var pins = (await window.FetchAsync(f.Owner, Run, "p1", f.Source())).Pins!;
+        window.Saved(Run, "p1");
+        var before = f.Snapshot();
+
+        // Between the moment the refs were listed and the moment one goes, something points it somewhere else.
+        var asked = new List<string>();
+        var swept = await window.SweepAsync(f.Owner, Run, [], grace: TimeSpan.Zero, beforeRemoving: name =>
+        {
+            asked.Add(name);
+            if (name == pins.Head.Ref) f.Git(f.Owner, "update-ref", name, f.B0);
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal([pins.Base.Ref, pins.Head.Ref], asked.Order(StringComparer.Ordinal));
+        var head = swept.Single(s => s.Ref == pins.Head.Ref);
+        Assert.False(head.Removed);
+        Assert.Equal(f.H1, head.Commit);
+        Assert.Contains("no longer what it was seen to be", head.Why);
+        Assert.True(swept.Single(s => s.Ref == pins.Base.Ref).Removed);
+        // It is where it was pointed, untouched; the other is gone.
+        Assert.Equal([$"{pins.Head.Ref} {f.B0}"], f.OwnRefs());
+        f.Untouched(before);
+        pins = (await window.FetchAsync(f.Owner, Run, "p3", f.Source())).Pins!;
+        f.Git(f.Owner, "update-ref", "-d", CandidateBuilder.RefOf(Run, "pr-p1-head"));
 
         // Whose a ref is, is read from its whole name: nothing else under LlamaTree's refs is this code's to remove.
-        Assert.Equal("p1", PullRequestRefs.Owner(Run, pins.Head.Ref));
+        Assert.Equal("p3", PullRequestRefs.Owner(Run, pins.Head.Ref));
         Assert.Equal("c1", PullRequestRefs.Owner(Run, PullRequestRefs.Disposable(Run, "c1")));
         Assert.Equal("p1", PullRequestRefs.Owner(Run, PullRequestRefs.Incoming(Run, "p1", "base")));
         Assert.Null(PullRequestRefs.Owner("run2", pins.Head.Ref));
@@ -503,7 +562,206 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         Assert.Null(PullRequestRefs.Owner(Run, PullRequestRefs.IncomingRoot + Run + "/p1/head/more"));
 
         // Fetched again under the same id, for the same commits: kept as it is, not made twice and not refused.
-        Assert.True((await window.FetchAsync(f.Owner, Run, "p1", f.Source())).Ok);
+        Assert.True((await window.FetchAsync(f.Owner, Run, "p3", f.Source())).Ok);
         Assert.Equal(2, f.OwnRefs().Length);
+    }
+
+    // ---- whose settings git is given ----
+
+    [Fact]
+    public async Task The_code_under_test_reads_a_global_configuration_of_the_tests_own()
+    {
+        // So that a hooks folder, a filter or an attributes file of the machine's can't decide what these tests show.
+        var mine = await PullRequestHeads.GitAsync(f.Owner, ["config", "--global", "--get", "llamatree.test"]);
+        Assert.Equal("isolated", mine.Text.Trim());
+        var where = await PullRequestHeads.GitAsync(f.Owner, ["config", "--show-origin", "--get", "llamatree.test"]);
+        Assert.Contains("git-global-config", where.Text);
+        // And what it is given on top outranks the repository's own: no hooks folder that could hold one.
+        Assert.Equal("/dev/null", (await PullRequestHeads.GitAsync(f.Owner, ["config", "--get", "core.hooksPath"])).Text.Trim());
+        Assert.Equal("/dev/null", (await PullRequestHeads.GitAsync(f.Owner, ["config", "--get", "core.attributesFile"])).Text.Trim());
+    }
+
+    // ---- a name once given ----
+
+    [Fact]
+    public async Task A_name_once_given_to_a_commit_never_moves()
+    {
+        await f.TrustAsync();
+        var window = Window();
+        var pins = (await window.FetchAsync(f.Owner, Run, "p1", f.Source())).Pins!;
+        var head = f.Advance("fix", ("notes.txt", "someone pushed\n"));
+        var kept = f.OwnRefs();
+        var before = f.Snapshot();
+
+        // The pull request moved, and it is fetched again under the id the first go had.
+        var again = await window.FetchAsync(f.Owner, Run, "p1", f.Source(head));
+
+        Assert.Equal(HeadsStatus.AlreadyPinned, again.Status);
+        Assert.False(again.Ok);
+        Assert.Null(again.Pins);
+        Assert.Contains("an id of its own", again.Message);
+        Assert.Equal(kept, f.OwnRefs());
+        Assert.Equal(f.H1, RefAt(pins.Head.Ref));
+        // Under an id of its own it is fetched, and the first is as it was.
+        var fresh = await window.FetchAsync(f.Owner, Run, "p2", f.Source(head));
+        Assert.True(fresh.Ok, fresh.Status + ": " + fresh.Message);
+        Assert.Equal((f.H1, head), (RefAt(pins.Head.Ref), RefAt(fresh.Pins!.Head.Ref)));
+        // Keeping by name is the same: the commit there is, or a refusal.
+        var same = await PullRequestHeads.PinAsync(f.Owner, Run, PullRequestRefs.HeadName("p1"), f.H1);
+        Assert.Equal((f.H1, pins.Head.Tree, pins.Head.Ref, null), (same.Pin!.Commit, same.Pin.Tree, same.Pin.Ref, same.Problem));
+        Assert.Equal(((PinnedCommit?)null, HeadsStatus.AlreadyPinned), await PullRequestHeads.PinAsync(f.Owner, Run, PullRequestRefs.HeadName("p1"), head));
+        Assert.Equal(f.H1, RefAt(pins.Head.Ref));
+        // Ids are written one way: capitals would be another name for the same file on some disks.
+        Assert.False(PullRequestRefs.Id("P1"));
+        Assert.Equal(HeadsStatus.Refused, (await window.FetchAsync(f.Owner, Run, "P1", f.Source(head))).Status);
+        f.Untouched(before);
+    }
+
+    // ---- what is cleared up, and when ----
+
+    [Fact]
+    public async Task What_a_window_made_is_not_cleared_up_before_the_run_that_names_it_is_saved_nor_while_it_is_young()
+    {
+        await f.TrustAsync();
+        var (maker, other) = (Window(), Window());
+        var target = f.Advance("main", ("b.txt", "5\n"));
+        var before = f.Snapshot();
+
+        // Fetched and combined; the run that will name all this isn't written yet.
+        var pins = (await maker.FetchAsync(f.Owner, Run, "p1", f.Source(target: target))).Pins!;
+        var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
+        var combination = await PullRequestCombinations.PrepareAsync(maker, f.Owner, Run, "c1", pins, candidate);
+        Assert.Equal(CombinationState.Clean, combination.State);
+        var merge = await PullRequestCombinations.ApproveMergeAsync(maker, f.Owner, combination, new MergeApproval(combination.Fingerprint, "decision-1"));
+        Assert.Equal(MergeStatus.Made, merge.Status);
+        var made = f.OwnRefs();
+        Assert.Equal(5, made.Length);
+
+        // Another window clears up meanwhile, told that nothing is referenced and to wait for nothing.
+        var early = await other.SweepAsync(f.Owner, Run, [], grace: TimeSpan.Zero);
+        Assert.Equal(5, early.Count);
+        Assert.All(early, s => Assert.False(s.Removed, s.Ref));
+        Assert.All(early, s => Assert.Contains("still at that preparation", s.Why));
+        Assert.Equal(made, f.OwnRefs());
+        Assert.All(await maker.SweepAsync(f.Owner, Run, [], grace: TimeSpan.Zero), s => Assert.False(s.Removed, s.Ref));
+        Assert.Equal(["pr-run1.c1.lock", "pr-run1.p1.lock"], Locks());
+
+        // The run is saved. From then on what it names decides, and what is young is left whatever is said.
+        maker.Saved(Run, "p1");
+        maker.Saved(Run, "c1");
+        Assert.Empty(Locks());
+        var young = await other.SweepAsync(f.Owner, Run, []);
+        Assert.All(young, s => Assert.False(s.Removed, s.Ref));
+        Assert.All(young, s => Assert.Contains("less than 10 minutes ago", s.Why));
+        Assert.Equal(made, f.OwnRefs());
+        Assert.Empty(Locks());
+
+        // Later, with a run that names the merge and its combination: those stay, the rest goes.
+        var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = f.B0 };
+        var later = await other.SweepAsync(f.Owner, Run, PullRequestHeads.Referenced(run, [merge, combination.Ref]), now: DateTime.UtcNow + PullRequestHeads.SweepGrace + TimeSpan.FromMinutes(1));
+        Assert.Equal(
+            [
+                $"refs/llamatree/disposable/{Run}/c1 {combination.Commit}",
+                $"refs/llamatree/engineering/{Run}/pr-c1-candidate {candidate}",   // a parent of the merge the record names
+                $"refs/llamatree/engineering/{Run}/pr-c1-merge {merge.Commit}",
+                $"refs/llamatree/engineering/{Run}/pr-p1-base {target}",           // the other parent
+            ],
+            f.OwnRefs());
+        Assert.Equal(pins.Head.Ref, Assert.Single(later, s => s.Removed).Ref);
+        // What couldn't be read whole removes nothing.
+        Assert.All(await other.SweepAsync(f.Owner, Run, [PullRequestHeads.Everything], grace: TimeSpan.Zero), s => Assert.False(s.Removed));
+        Assert.Equal(4, f.OwnRefs().Length);
+        Assert.Empty(Locks());
+        f.Untouched(before);
+    }
+
+    [Fact]
+    public void Everything_a_run_or_a_record_names_is_referenced_wherever_it_is_written()
+    {
+        static string Id(char c) => new(c, 40);
+        var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = Id('1') };
+        run.Attempts.Add(new EngineeringAttempt { InputCommits = [Id('2'), Id('3')] });
+        run.Operations.Add(new EngineeringOperation { InputCommit = Id('4') });
+        run.Diagnoses.Add(new EngineeringDiagnosis { Candidate = Id('5') });
+        var pin = new PinnedCommit(Id('6'), Id('7'), [Id('8')], CandidateBuilder.RefOf(Run, "pr-p1-head"));
+        var pins = new PullRequestPins(Run, "p1", f.Source(Id('6'), Id('9')), pin, pin with { Commit = Id('9') }, Id('a'));
+        var merge = new ApprovedMerge(MergeStatus.Made, "made", Id('b'), Id('c'), [Id('d'), Id('e')], CandidateBuilder.RefOf(Run, "pr-c1-merge"));
+        var carried = new CarriedChange(CarryStatus.Carried, "carried", Id('f'), Squashed: [new CarriedCommit(Id('0'), "someone", "said")]);
+        var sha256 = new string('a', 64);
+
+        var referenced = PullRequestHeads.Referenced(run, [pins, merge, carried, null, new { Nested = new[] { new { Deep = "it says " + sha256 + " in a sentence" } }, Ref = PullRequestRefs.Disposable(Run, "c1") }],
+            ["refs/heads/kept-by-name"]);
+
+        foreach (var c in "123456789abcdef0") Assert.Contains(Id(c), referenced);
+        Assert.Contains(sha256, referenced);
+        Assert.Contains(CandidateBuilder.RefOf(Run, "pr-p1-head"), referenced);
+        Assert.Contains(CandidateBuilder.RefOf(Run, "pr-c1-merge"), referenced);
+        Assert.Contains(PullRequestRefs.Disposable(Run, "c1"), referenced);
+        Assert.Contains("refs/heads/kept-by-name", referenced);
+        Assert.DoesNotContain(PullRequestHeads.Everything, referenced);
+        // Not an id: shorter, longer, or not of those characters.
+        Assert.Empty(PullRequestHeads.Referenced(null, [new { A = new string('a', 39), B = new string('a', 41), C = new string('g', 40), D = new string('A', 40) }]));
+    }
+
+    // ---- where a copy is written, and what is written ----
+
+    [Fact]
+    public async Task A_copy_is_written_in_no_checkout_of_the_repository_whichever_of_them_it_is_asked_from()
+    {
+        // Another worktree of the owner's repository: asked from there, the owner's own folder is still a checkout.
+        var linked = Path.Combine(f.Root, "linked");
+        f.Git(f.Owner, "worktree", "add", "-q", "--detach", linked, f.B0);
+        await f.TrustAsync();
+        var pins = (await Window().FetchAsync(f.Owner, Run, "p1", f.Source())).Pins!;
+        var before = f.Snapshot();
+
+        foreach (var (from, into) in new[]
+        {
+            (linked, Path.Combine(f.Owner, "copy")), (linked, Path.Combine(f.Owner, ".git", "copy")), (linked, Path.Combine(f.Owner, ".git", "worktrees", "copy")),
+            (linked, Path.Combine(linked, "copy")), (f.Owner, Path.Combine(linked, "deep", "copy")), (f.Owner, Path.Combine(f.Owner, ".git", "copy")),
+        })
+        {
+            var written = await PullRequestCombinations.WriteOutAsync(from, pins.Head.Commit, into);
+            Assert.True(written.Problem?.Contains("inside a checkout") == true, $"{from} -> {into}: {written.Problem}");
+            Assert.False(Directory.Exists(into), into);
+        }
+        // Beside them it is written, from either.
+        var copy = Path.Combine(f.Root, "copy");
+        Assert.Null((await PullRequestCombinations.WriteOutAsync(linked, pins.Head.Commit, copy)).Problem);
+        Assert.Equal("6\n", File.ReadAllText(Path.Combine(copy, "a.txt")));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(f.Root, "*.index"));
+        f.Untouched(before);
+        Assert.Equal(f.B0, f.Git(linked, "rev-parse", "HEAD"));
+        Assert.Equal("", f.Git(linked, "status", "--porcelain"));
+    }
+
+    [Fact]
+    public async Task A_copy_is_the_commits_own_bytes_with_no_filter_run_and_a_file_Git_LFS_keeps_is_its_pointer()
+    {
+        var pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n";
+        // The commit's own attributes ask for the owner's filter on every text file, for line endings to be changed, and for Git LFS.
+        var head = f.Advance("fix", (".gitattributes", "*.txt filter=evil text eol=crlf\n*.bin filter=lfs diff=lfs merge=lfs -text\n"), ("big.bin", pointer), ("a.txt", "6\nand a line\n"));
+        await f.TrustAsync();
+        var pins = (await Window().FetchAsync(f.Owner, Run, "p1", f.Source(head))).Pins!;
+        var before = f.Snapshot();
+        var copy = Path.Combine(f.Root, "copy");
+
+        var written = await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Head.Commit, copy);
+
+        Assert.Null(written.Problem);
+        Assert.Equal(1, written.LfsPointers);
+        Assert.Contains("Git LFS pointer", written.Note);
+        Assert.Equal(pointer, File.ReadAllText(Path.Combine(copy, "big.bin")));
+        Assert.Equal("6\nand a line\n", File.ReadAllText(Path.Combine(copy, "a.txt")));
+        f.Untouched(before);
+
+        // Attributes of the repository's own, in no commit: git can't be told to leave them out, so nothing is written.
+        PrCheckout.Write(f.Owner, ".git/info/attributes", "*.txt filter=evil\n");
+        await f.TrustAsync();
+        var other = Path.Combine(f.Root, "other");
+        var refused = await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Head.Commit, other);
+        Assert.Contains("info/attributes", refused.Problem);
+        Assert.False(Directory.Exists(other));
+        Assert.False(File.Exists(f.HookRan));
     }
 }
