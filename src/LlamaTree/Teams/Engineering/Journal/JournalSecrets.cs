@@ -48,7 +48,9 @@ internal static partial class JournalSecrets
     /// <remarks>
     /// This, <see cref="Kind"/> and <see cref="Armoured"/> are asked by other components (the scenario store and the
     /// quoting): their names, parameters and what they return stay as they are. Shapes are added to the pattern;
-    /// none is taken out or narrowed without those callers.
+    /// none is taken out or narrowed without those callers. (The pattern has a key block's first line in it
+    /// wherever it stands; <see cref="Kind"/> and <see cref="Armoured"/> tell a block from a mention of one, and
+    /// <see cref="IsIssued"/> and this pattern do not.)
     /// </remarks>
     public static Regex IssuedShapes => Issued();
 
@@ -57,7 +59,7 @@ internal static partial class JournalSecrets
 
     // A name that says what follows is a secret, and what follows. A part of a path is not such a name: nothing
     // before it may be a letter, a digit, "/" or (but for the name's own first words) "_" or "-".
-    [GeneratedRegex("""(?<![A-Za-z0-9/_\-])(?:[A-Za-z0-9]+[_\-])*(?<name>password|passwd|passphrase|pwd|pw|pass|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|account[_\-]?key|shared[_\-]?access[_\-]?key|client[_\-]?secret|credentials?|signature|sig|auth)(?<sep>[^\S\r\n]*[=:][^\S\r\n]*|[^\S\r\n]+(?:is|was)[^\S\r\n]+|[^\S\r\n]+)(?<value>[^\s&;]+)""",
+    [GeneratedRegex("""(?<![A-Za-z0-9/_\-])(?:[A-Za-z0-9]+[_\-])*(?<name>password|passwd|passphrase|pwd|pw|pass|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|account[_\-]?key|shared[_\-]?access[_\-]?key|client[_\-]?secret|credentials?|signature|sig|auth)(?<sep>[^\S\r\n]*[=:][^\S\r\n]*|[^\S\r\n]+(?:is|was)[^\S\r\n]+|[^\S\r\n]+)(?<value>[^\s&;]+)(?<more>[^\S\r\n]+[^\s]+)?""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Named();
 
@@ -67,15 +69,16 @@ internal static partial class JournalSecrets
     private static partial Regex Carried();
 
     // In free words besides: a Basic header's value, a cookie, and what follows a password's name with no sign between.
-    [GeneratedRegex("""(?i:\bbasic)\s+(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Z]))[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9])|(?i:\b(?:set-)?cookie)\s*[:=]""", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("""(?i:\bbasic)\s+(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Z]))[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9])|(?i:\b(?:set-)?cookie)\s*[:=]""", RegexOptions.CultureInvariant)]
     private static partial Regex Worded();
 
     // A run of the letters a key is written in, from 40: judged by what it is made of (see Wordy).
     [GeneratedRegex("""(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{40,}(?![A-Za-z0-9+/_\-])""", RegexOptions.CultureInvariant)]
     private static partial Regex Long();
 
-    // Hexadecimal from 32 with a secret's name shortly before it on the same line: directly before "=" or ":", or within three words.
-    [GeneratedRegex("""(?<![A-Za-z0-9])(?:pass(?:word|wd|phrase)?|pwd|pw|secret|token|key|api[_\-]?key|credentials?|auth[a-z]*|signature|sig)(?![A-Za-z0-9])[^\S\r\n]*(?:[:=][^\S\r\n]*|(?:[^\s:=]+[^\S\r\n]+){0,3})(?:0x)?[0-9a-fA-F]{32,}(?![A-Za-z0-9])""",
+    // Hexadecimal from 24 with a secret's name shortly before it on the same line: directly before "=" or ":", or within three words
+    // (none of which says it is a commit, a digest or an id: see NamedHexIn). After "sid" also with the two letters an account's id begins with.
+    [GeneratedRegex("""(?<![A-Za-z0-9])(?:pass(?:word|wd|phrase)?|pwd|pw|secret|token|key|api[_\-]?key|credentials?|auth[a-z]*|signature|sig|sid)(?![A-Za-z0-9])[^\S\r\n]*(?<between>[:=][^\S\r\n]*|(?:[^\s:=]+[^\S\r\n]+){0,3})(?:0x|[A-Z]{2})?[0-9a-fA-F]{24,}(?![A-Za-z0-9])""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NamedHex();
 
@@ -83,31 +86,133 @@ internal static partial class JournalSecrets
     [GeneratedRegex("""(?:^|\n)[A-Za-z0-9+/]{64}\r?\n(?:[A-Za-z0-9+/]{64}\r?\n)+[A-Za-z0-9+/]{1,64}={0,2}(?:\r?\n|$)""", RegexOptions.CultureInvariant)]
     private static partial Regex Body();
 
-    [GeneratedRegex("""-----BEGIN [A-Z0-9 ]+-----""", RegexOptions.CultureInvariant)]
-    private static partial Regex Begin();
+    // One line out of a key block's body: how a key written in DER begins in base64.
+    [GeneratedRegex("""(?<![A-Za-z0-9+/])(?:MII[A-Za-z0-9+/]{28,}|b3BlbnNzaC1rZXktdjE[A-Za-z0-9+/]{12,})""", RegexOptions.CultureInvariant)]
+    private static partial Regex Der();
 
-    [GeneratedRegex("""-----END [A-Z0-9 ]+-----""", RegexOptions.CultureInvariant)]
-    private static partial Regex End();
+    // Says that the run after it is an id of something, not a secret.
+    [GeneratedRegex("""\b(?:commit|sha\d*|digest|hash|checksum|revision|rev|tree|blob|object|id|etag|md5)\b""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SaysId();
+
+    // A name in a program: a word, or words joined by dots, with or without "()" at its end.
+    [GeneratedRegex("""^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?:\(\))?$|^[A-Za-z_][A-Za-z0-9_]*\(\)$""", RegexOptions.CultureInvariant)]
+    private static partial Regex Expression();
+
+    // Words in small letters joined by "-" or "_", the last with a digit or two at most ("github-app", "oauth2", "good1").
+    [GeneratedRegex("""^[a-z]+(?:[_\-][a-z]+)*[0-9]{0,2}$""", RegexOptions.CultureInvariant)]
+    private static partial Regex Plainly();
+
+    [GeneratedRegex("""^[A-Za-z]+[0-9]+$""", RegexOptions.CultureInvariant)]
+    private static partial Regex Numbered();
+
+    // A name in a program written as words run together, each beginning with a capital ("BookingIntervalOverlapValidator2Tests").
+    [GeneratedRegex("""^(?:[A-Z]?[a-z]{2,}|[A-Z]{2,4}(?![a-z])|[0-9]{1,3})+$""", RegexOptions.CultureInvariant)]
+    private static partial Regex Camel();
+
+    [GeneratedRegex("""^[0-9]{1,4}:[A-Za-z]+[0-9]*$""", RegexOptions.CultureInvariant)]
+    private static partial Regex HostsId();
+
+    private static readonly HashSet<string> Keywords = new(StringComparer.OrdinalIgnoreCase) { "none", "null", "nil", "true", "false", "undefined", "empty", "default", "optional", "required", "missing", "unset" };
+
+    private static readonly string[] Passwords = ["password", "passwd", "passphrase", "pwd", "pw", "pass"];
 
     /// <summary>
-    /// Where the key blocks in <paramref name="text"/> are: each from the start of its BEGIN line through its END
-    /// line, or to the end of the text where no END follows. All of each span is the credential, also the lines
+    /// A value after a secret's name that is not one: a word of a programming language that says "nothing" or
+    /// "yes", a name in a program (words joined by dots), or, after a name that is not a password's own, plain
+    /// small words. ("secret=None", "token = request.token", "auth: github-app", "sig: good1".)
+    /// </summary>
+    private static bool Harmless(string name, string value)
+    {
+        var v = value.TrimEnd('.', ',', ';', ')', '!', '?', '"', '\'');
+        if (v.Length == 0 || Keywords.Contains(v) || Expression().IsMatch(v) || Expression().IsMatch(value)) return true;
+        return !Passwords.Contains(name, StringComparer.OrdinalIgnoreCase) && Plainly().IsMatch(v);
+    }
+
+    /// <summary>
+    /// Whether a long run is one of a host's own ids written in base64: an older node id ("011:PullRequest123") or a
+    /// page's cursor ("cursor:…"). Stated limit: anyone can write a secret after the word "cursor:" and encode it, and
+    /// it then passes as one; what is kept that way is what its writer chose to hide, which no shape can tell.
+    /// </summary>
+    private static bool HostsOwn(string run)
+    {
+        var text = run.Replace('-', '+').Replace('_', '/');
+        Span<byte> bytes = stackalloc byte[512];
+        if (text.Length > 600 || !Convert.TryFromBase64String(text.PadRight((text.Length + 3) / 4 * 4, '='), bytes, out var n) || n == 0) return false;
+        // A page's cursor says so in its first word, and what follows may be bytes that are no text; an older id is text throughout.
+        if (bytes[..n].StartsWith("cursor:"u8)) return true;
+        foreach (var b in bytes[..n]) if (b is < 0x20 or > 0x7e) return false;
+        return HostsId().IsMatch(System.Text.Encoding.ASCII.GetString(bytes[..n]));
+    }
+
+    /// <summary>Whether a long run is a secret written in base32: small letters and the digits 2 to 7 only, with letters past "f" (so not hexadecimal) and digits among them (so not a word).</summary>
+    private static bool Base32(string run) =>
+        run.Length >= 32 && run.All(c => c is >= 'a' and <= 'z' or >= '2' and <= '7') && run.Any(c => c > 'f') && run.Count(char.IsAsciiDigit) >= 4;
+
+    [GeneratedRegex("""-----BEGIN (?<label>[A-Z0-9 ]+)-----""", RegexOptions.CultureInvariant)]
+    private static partial Regex Begin();
+
+    // A line of a key block's body: base64, or one of the headers an older block has ("Proc-Type: 4,ENCRYPTED").
+    [GeneratedRegex("""^[^\S\r\n]*(?:[A-Za-z0-9+/=]+|[A-Za-z\-]+: [A-Za-z0-9,\- ]+)[^\S\r\n]*$""", RegexOptions.CultureInvariant)]
+    private static partial Regex BodyLine();
+
+    /// <summary>
+    /// Where the key blocks in <paramref name="text"/> are. All of each span is the credential, also the lines
     /// between, which by themselves have no shape that is looked for: whoever takes a text apart line by line or
     /// word by word asks this first.
     /// </summary>
+    /// <remarks>
+    /// A block is a BEGIN line that stands alone on its line, through the END line of the same name that stands
+    /// alone on its; or, where a block was written on one line, from BEGIN through the END of the same name with
+    /// nothing but key material between. A BEGIN line alone on its line with no END of its own is a block that was
+    /// cut off: the span is that line and the lines of key material that follow it (base64 and a block's headers),
+    /// and stops at the first line that is not, so it never takes the rest of the text. A BEGIN line inside a
+    /// sentence ("the file starts with -----BEGIN CERTIFICATE----- and …") is a mention of one: no span, and no
+    /// credential (<see cref="Kind"/>).
+    /// </remarks>
     public static IReadOnlyList<(int Start, int Length)> Armoured(string? text)
     {
         var spans = new List<(int, int)>();
         if (string.IsNullOrEmpty(text)) return spans;
-        for (var begin = Begin().Match(text); begin.Success;)
+        var from = 0;
+        for (var begin = Begin().Match(text); begin.Success; begin = Begin().Match(text, Math.Max(from, begin.Index + begin.Length)))
         {
-            var end = End().Match(text, begin.Index + begin.Length);
-            var to = end.Success ? end.Index + end.Length : text.Length;
+            if (begin.Index < from) continue;
+            var end = "-----END " + begin.Groups["label"].Value + "-----";
+            var (lineStart, lineEnd) = (text.LastIndexOf('\n', begin.Index) + 1, LineEnd(text, begin.Index + begin.Length));
+            var alone = string.IsNullOrWhiteSpace(text[lineStart..begin.Index]) && string.IsNullOrWhiteSpace(text[(begin.Index + begin.Length)..lineEnd]);
+            if (!alone)
+            {
+                // On one line with its END, and nothing but key material between: a block someone joined up.
+                var close = text.IndexOf(end, begin.Index + begin.Length, StringComparison.Ordinal);
+                if (close < 0 || close > lineEnd) continue;
+                var between = text[(begin.Index + begin.Length)..close].Replace("\\n", "").Replace("\\r", "");
+                if (between.Length < 16 || !between.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/' or '=' or ' ')) continue;
+                spans.Add((begin.Index, close + end.Length - begin.Index));
+                from = close + end.Length;
+                continue;
+            }
+            // Line by line: through the END line of the same name, or to the first line that is not key material.
+            var to = lineEnd;
+            for (var at = Next(text, lineEnd); at < text.Length;)
+            {
+                var stop = LineEnd(text, at);
+                var line = text[at..stop];
+                if (line.Trim() == end) { to = stop; break; }
+                if (!BodyLine().IsMatch(line)) break;
+                to = stop;
+                at = Next(text, stop);
+            }
             spans.Add((begin.Index, to - begin.Index));
-            if (to >= text.Length) break;
-            begin = Begin().Match(text, to);
+            from = to;
         }
         return spans;
+
+        static int LineEnd(string text, int at)
+        {
+            var n = text.IndexOf('\n', at);
+            return n < 0 ? text.Length : n > 0 && text[n - 1] == '\r' && n - 1 >= at ? n - 1 : n;
+        }
+        static int Next(string text, int lineEnd) => lineEnd >= text.Length ? text.Length : text[lineEnd] == '\r' ? Math.Min(text.Length, lineEnd + 2) : lineEnd + 1;
     }
 
     /// <summary>A value that is an ordinary word, or a count, a ratio, a time: what stands after a colon in a sentence.</summary>
@@ -137,7 +242,10 @@ internal static partial class JournalSecrets
     /// <summary>Whether a long run is a key and not a name: it has digits and both cases, and some part of it between "-", "_", "/" and "+" does not read as a word or a number.</summary>
     private static bool KeyLike(string run)
     {
+        if (Base32(run)) return true;
         if (!run.Any(char.IsAsciiDigit) || !run.Any(char.IsAsciiLetterUpper) || !run.Any(char.IsAsciiLetterLower)) return false;
+        // A name in a program, however long, and one of a host's own ids in base64, are not keys.
+        if (run.Count(char.IsAsciiDigit) <= 3 && Camel().IsMatch(run) || HostsOwn(run)) return false;
         var span = run.AsSpan();
         while (true)
         {
@@ -155,14 +263,18 @@ internal static partial class JournalSecrets
             var (name, sep, value) = (m.Groups["name"].Value, m.Groups["sep"].Value, m.Groups["value"].Value);
             if (sep.Contains('='))
             {
-                if (value.Length >= 4) return true;
+                if (value.Length >= 4 && !Harmless(name, value)) return true;
             }
             else if (sep.Contains(':'))
             {
-                if (value.Length >= 4 && !Ordinary(value)) return true;
+                if (value.Length >= 4 && !Ordinary(value) && !Harmless(name, value)) return true;
             }
             // "the password is hunter2", "pass hunter2": in free words, after a password's own name, a word of letters and digits.
-            else if (words && name.StartsWith('p') | name.StartsWith('P') && value.Length >= 6 && value.Any(char.IsAsciiDigit) && value.Any(char.IsAsciiLetter)) return true;
+            // With no "is" between, the word begins with a letter ("pass 12of12 checks" is a count); and after the whole word
+            // "password" or "passphrase", where the sentence goes on, it is not a plain word with a number at its end
+            // ("the password reset2024 flow failed" names a flow).
+            else if (words && name.StartsWith('p') | name.StartsWith('P') && value.Length >= 6 && value.Any(char.IsAsciiDigit) && value.Any(char.IsAsciiLetter)
+                && (sep.Trim().Length > 0 || char.IsAsciiLetter(value[0]) && (name.Length < 8 || !m.Groups["more"].Success || !Numbered().IsMatch(value)))) return true;
         }
         foreach (Match m in Carried().Matches(text))
         {
@@ -175,7 +287,9 @@ internal static partial class JournalSecrets
 
     private static bool RunIn(string text)
     {
-        if (Worded().IsMatch(text) || NamedHex().IsMatch(text) || Body().IsMatch(text)) return true;
+        if (Worded().IsMatch(text) || Body().IsMatch(text) || Der().IsMatch(text)) return true;
+        foreach (Match m in NamedHex().Matches(text))
+            if (!SaysId().IsMatch(m.Groups["between"].Value)) return true;
         foreach (Match m in Long().Matches(text))
             if (KeyLike(m.Value)) return true;
         return false;
@@ -190,15 +304,22 @@ internal static partial class JournalSecrets
     public static SecretKind? Kind(string? text, bool words = false)
     {
         if (string.IsNullOrEmpty(text)) return null;
-        if (Issued().IsMatch(text)) return SecretKind.Issued;
+        // A key block's first line counts where it is one (see Armoured), not where a sentence mentions it.
+        foreach (Match m in Issued().Matches(text))
+            if (!m.Value.StartsWith("-----BEGIN ", StringComparison.Ordinal) || Armoured(text).Any(s => s.Start == m.Index)) return SecretKind.Issued;
         if (KeyedIn(text, words)) return SecretKind.Keyed;
         return words && RunIn(text) ? SecretKind.Run : null;
     }
 
-    /// <summary>As <see cref="In(string?)"/>, for free words: see <see cref="Kind"/>.</summary>
-    public static bool InWords(string? text) => Kind(text, words: true) != null;
+    /// <summary>
+    /// As <see cref="In(string?)"/>, for free words: see <see cref="Kind"/>. What the journal itself keeps is held
+    /// to this, which is stricter than <see cref="Kind"/> in one thing: a key block's first line counts wherever it
+    /// stands, also inside a sentence. The journal's words are a few of LlamaTree's own on one line, where nothing
+    /// has a reason to mention one; whoever quotes what people wrote asks <see cref="Kind"/> and <see cref="Armoured"/>.
+    /// </summary>
+    public static bool InWords(string? text) => IsIssued(text) || Kind(text, words: true) != null;
 
-    public static bool In(string? text) => Kind(text) != null;
+    public static bool In(string? text) => IsIssued(text) || Kind(text) != null;
 
     /// <summary>Whether any text anywhere in <paramref name="node"/> has such a shape.</summary>
     public static bool In(JsonNode? node) => node switch

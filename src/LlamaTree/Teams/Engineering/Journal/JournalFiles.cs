@@ -234,9 +234,6 @@ internal class JournalFiles
     /// that entry (nothing here writes such a file). On macOS and Linux the mode of the folder is set; the files in
     /// it are each written for this account alone already, and nobody else can reach into the folder.
     /// </remarks>
-    /// <summary>Shape only, for the tests of the sixth review: not looked at yet.</summary>
-    public virtual bool OwnAlone(string path) => true;
-
     public virtual void MakeFolder(string folder)
     {
         const UnixFileMode mine = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
@@ -259,6 +256,36 @@ internal class JournalFiles
             System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None,
             System.Security.AccessControl.AccessControlType.Allow));
         info.SetAccessControl(acl);
+    }
+
+    /// <summary>
+    /// Whether the file at <paramref name="path"/> can be read and written by this account and by nobody else, as
+    /// it is found: this looks and changes nothing. For whoever keeps a key or another secret in a file: one found
+    /// open to anyone else is not trusted and not quietly closed (whoever could read it has read it, whoever could
+    /// write it may have written it), but refused until a person has looked. A folder that holds no such file yet
+    /// may be made this account's alone (<see cref="MakeFolder"/>), which is what the journal does with its own.
+    /// A file that is not there, or whose access can't be read, is not this account's alone.
+    /// </summary>
+    /// <remarks>
+    /// On Windows: every entry of the file's access list, its own and those it takes from above, allows and names
+    /// this account. On macOS and Linux: the mode gives nothing to the group or to others. Who owns the file is not
+    /// looked at, and neither are the folders above it.
+    /// </remarks>
+    public virtual bool OwnAlone(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            if (!OperatingSystem.IsWindows())
+                return (File.GetUnixFileMode(path) & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) == 0;
+            var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+            var rules = new FileInfo(path).GetAccessControl().GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>().ToList();
+            return rules.Count > 0 && rules.All(r => r.IdentityReference.Equals(me) && r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or PlatformNotSupportedException)
+        {
+            return false;
+        }
     }
 
     // The windows of one process take their turn here first: the file's lock is then asked for by one of them at a time.

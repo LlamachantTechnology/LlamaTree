@@ -85,6 +85,14 @@ internal sealed class JournalSeal
 /// its folder (the constructor's <c>seenFolder</c>), so files that are gone, or both put back from an earlier
 /// time, are found to be so and recovered from. Without anything outside the folder that can't be told; and
 /// should the note be lost along with the journal, or put back with it, it is not told either.</para>
+/// <para>Stated limits of that. An older journal put back together with its older note (both sealed by this host,
+/// where there is a key) cannot be noticed by anything the same account can rewrite: every witness the journal
+/// could keep is a file that can be put back with it. So a sender never relies on the journal alone for what was
+/// sent: it always checks what the action expects of the host (<see cref="ActionIntent.Expected"/>) at the moment
+/// of sending, which a journal put back cannot make true again. And a journal removed whole, with its note, looks
+/// like a project nothing was kept for: such a journal gives no more leave than one started afresh until the
+/// person has said that the watches are as they want them (<see cref="JournalState.Unbegun"/>,
+/// <see cref="WatchesKnown"/>).</para>
 /// <para>What is not kept: credentials, logs, bodies of anything. Ids, digests, states and short words only, each
 /// list with a limit. What is given is looked at for the shape of a credential and refused when it has one
 /// (<see cref="JournalSecrets"/>); that is a guard against mistakes and not a guarantee, so callers give words of
@@ -101,7 +109,13 @@ internal sealed class EngineeringJournal
     /// 2: the file may be sealed with the host's key, and keeps what is needed to hold a lease's name, an action's
     /// pull request and the person's acts. A LlamaTree that writes version 1 would take a sealed file for a damaged
     /// one and one with those lists for one that isn't whole, and writing it again would drop them: so it is told
-    /// the file is newer, and leaves it. Version 1 is read here, and written as 2 at the next change.
+    /// the file is newer, and leaves it. Opened without a key, version 1 is read here and written as 2 at the next
+    /// change; opened with one, no unsealed file is read, of whatever version (no sealed journal was ever shipped
+    /// beside an unsealed one, so there is none "from before" to take over: a person starts afresh).
+    /// <para>Added since without a new number, each written only where it says something, and each ignored by nothing
+    /// that reads version 2 as it was shipped to nobody: <see cref="JournalState.Unbegun"/>,
+    /// <see cref="JournalState.PersonHigh"/>, <see cref="JournalState.Subjects"/>, when an operation was kept
+    /// (<see cref="ActionLink.At"/>) and <see cref="WatchHeld.FirstKeep"/>.</para>
     /// </summary>
     public const int Version = 2;
     public const string FolderName = "engineering-journal", FileName = "journal.json", LockName = "journal.lock";
@@ -155,9 +169,9 @@ internal sealed class EngineeringJournal
     /// <param name="seal">
     /// The host's key (<see cref="JournalSeal"/>). With it, the file and the last-seen note are sealed, and a file
     /// that is not sealed with it is not gone by: it counts as one that can't be read, so the copy before it is
-    /// used if that is sealed, and otherwise a person starts afresh. One exception, once: a file of version 1,
-    /// from before there were seals, is read while no sealed note of this journal exists and no sealed file lies
-    /// beside it, and is sealed at the next change; from then on the note is sealed and no unsealed file is read.
+    /// used if that is sealed, and otherwise a person starts afresh. There is no exception: whatever else is or is
+    /// not on disk (the note gone, unsealed or another key's; no copy; a file that says it is of an older version),
+    /// nothing unsealed is gone by with a key, and a note that says nothing never widens what is.
     /// Without a key nothing is sealed, a file that anyone wrote with a right digest is gone by, and a sealed
     /// file is neither read nor written (<see cref="JournalCode.Sealed"/>): the host always gives its key.
     /// </param>
@@ -256,8 +270,7 @@ internal sealed class EngineeringJournal
     private sealed record Loaded(JournalState State, string? Problem, string? Why, bool FromCopy, bool BadCopy = false);
 
     /// <summary>One of the journal's two files as it was read, and a digest of its bytes.</summary>
-    /// <param name="Unsealed">It has no seal and was read as a file from before there were seals.</param>
-    private sealed record FileRead(FactRead<JournalState> Read, string Sha, bool Unsealed = false);
+    private sealed record FileRead(FactRead<JournalState> Read, string Sha);
 
     /// <summary>How far the journal was last seen to have got, as the note kept outside its folder has it.</summary>
     /// <param name="Sealed">The note is sealed with this host's key: the journal has been sealed before.</param>
@@ -306,7 +319,8 @@ internal sealed class EngineeringJournal
             Invocations = [.. copy.Invocations.Select(i => i.State is InvocationState.Reserved or InvocationState.Started ? i with { State = InvocationState.Interrupted, Why = CutShort } : i)],
             AfreshAt = more ? copy.AfreshAt ?? revision : copy.AfreshAt,
             // And which pull requests were linked since, and how the person left each, is not known either.
-            WatchesLostAt = more ? copy.WatchesLostAt ?? revision : copy.WatchesLostAt,
+            // (Also when only the one change is lost: it may have been the person pausing a watch a window then keeps anew.)
+            WatchesLostAt = copy.WatchesLostAt ?? revision,
             Recovered = Short($"The journal could not be gone by as it was found, and {from} (revision {copy.Revision}) was used. What that could not know was marked as not known: actions not settled and drivers' goes not ended.{(more ? " More than one change is lost, so which operations were ever sent is no longer known here: the host is asked about each before it is kept." : "")} Nothing begins until the runs were asked what they hold and this was seen by the person. ({why})"),
         };
     }
@@ -326,8 +340,8 @@ internal sealed class EngineeringJournal
 
     private static bool Equal(string a, string b) => CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(a), Encoding.UTF8.GetBytes(b));
 
-    /// <param name="legacy">Whether a file of version 1 with no seal is read (a journal opened with a key, never yet seen sealed).</param>
-    private FileRead? ReadFile(string path, bool legacy)
+    /// <remarks>Opened with a key, a file is gone by only when it is sealed with that key, whatever else is or is not on disk beside it: nothing unsealed is ever read, of any version.</remarks>
+    private FileRead? ReadFile(string path)
     {
         var bytes = _files.Read(path);
         if (bytes == null) return null;
@@ -341,7 +355,6 @@ internal sealed class EngineeringJournal
             return state.Seal == null ? new FileRead(read, sha)
                 : new FileRead(new FactRead<JournalState>(null, JournalCode.Sealed, "The engineering journal is sealed with a host's key, and was opened here without one. It is neither read nor written this way: the host opens it with its key."), sha);
         if (state.Seal != null && Equal(state.Seal, JournalState.SealOf(_seal.Key, state.Digest!))) return new FileRead(read, sha);
-        if (state.Seal == null && legacy && state.Schema == 1) return new FileRead(read, sha, Unsealed: true);
         return new FileRead(new FactRead<JournalState>(null, NotSealedHere, "The engineering journal's file is not sealed with this host's key."), sha);
     }
 
@@ -353,14 +366,18 @@ internal sealed class EngineeringJournal
         : read.Problem == NotSealedHere ? "The journal's file is not sealed with this host's key: it was not written by this LlamaTree, or was changed since."
         : "The journal's file is not a whole journal.";
 
+    /// <summary>The highest number a note is believed to say: half of what a journal reaches, so that going on from it stays readable.</summary>
+    private const long MaxSeen = JournalState.MaxNumber / 2;
+
     private string SeenPath => System.IO.Path.Combine(_seenFolder, _project + ".json");
 
     /// <summary>How far this journal was last seen to have got; null when no note of it can be read (there is none, or it is not whole: then nothing is known from it).</summary>
     /// <remarks>
     /// Read whole or not at all: anything but an object with this project's key, two whole numbers a journal
-    /// reaches (<see cref="JournalState.MaxNumber"/>) and a digest says nothing, and is never an error. Opened with
-    /// a key, a note whose seal is wrong says nothing either; one with no seal is from before there were seals and
-    /// is gone by as far as it goes.
+    /// can be taken on from (<see cref="MaxSeen"/>: a number from the note is never carried to where the journal could
+    /// not be read back) and a digest says nothing, and is never an error. Opened with a key, a note says something
+    /// only when it is sealed with that key: one with no seal, or another's, says nothing. And a note that says
+    /// nothing never widens what is gone by: the files are then judged as they would be with no note at all.
     /// </remarks>
     private JournalSeen? Seen()
     {
@@ -370,12 +387,12 @@ internal sealed class EngineeringJournal
             using var note = System.Text.Json.JsonDocument.Parse(File.ReadAllText(SeenPath));
             var o = note.RootElement;
             static long? Number(System.Text.Json.JsonElement of, string name) =>
-                of.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.Number && v.TryGetInt64(out var n) && n is >= 0 and <= JournalState.MaxNumber ? n : null;
+                of.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.Number && v.TryGetInt64(out var n) && n is >= 0 and <= MaxSeen ? n : null;
             static string? Text(System.Text.Json.JsonElement of, string name) => of.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
             if (o.ValueKind != System.Text.Json.JsonValueKind.Object || Text(o, "project") != _project) return null;
             if (Number(o, "revision") is not { } revision || Number(o, "epoch") is not { } epoch || Text(o, "digest") is not { Length: > 0 and <= 100 } digest) return null;
-            if (!o.TryGetProperty("seal", out var seal)) return new JournalSeen(revision, epoch, digest);
             if (_seal == null) return new JournalSeen(revision, epoch, digest);
+            if (!o.TryGetProperty("seal", out var seal)) return null;
             return seal.ValueKind == System.Text.Json.JsonValueKind.String && Equal(seal.GetString()!, NoteSeal(revision, epoch, digest)) ? new JournalSeen(revision, epoch, digest, Sealed: true) : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or FormatException or ArgumentException or NotSupportedException)
@@ -391,7 +408,8 @@ internal sealed class EngineeringJournal
     {
         try
         {
-            if (!Directory.Exists(_seenFolder)) _files.MakeFolder(_seenFolder);
+            // Also when it was there already: a folder that took its access from above is made this account's alone, as the journal's is.
+            _files.MakeFolder(_seenFolder);
             var temp = SeenPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var note = new JsonObject { ["project"] = _project, ["revision"] = seen.Revision, ["epoch"] = seen.Epoch, ["digest"] = seen.Digest };
             if (_seal != null) note["seal"] = NoteSeal(seen.Revision, seen.Epoch, seen.Digest);
@@ -423,13 +441,9 @@ internal sealed class EngineeringJournal
     {
         // Before the files: a writer can then only have taken the journal further than this says, never left it behind.
         var seen = Seen();
-        var legacy = _seal != null && seen is not { Sealed: true };
-        var main = ReadFile(Path, legacy);
+        var main = ReadFile(Path);
         if (main?.Read.Problem is FactProblem.Newer or JournalCode.Sealed) return new Loaded(JournalState.Empty, main.Read.Problem == FactProblem.Newer ? JournalCode.Newer : JournalCode.Sealed, main.Read.Why, false);
-        var copy = ReadFile(Backup, legacy);
-        // A file from before there were seals is not read beside one that is sealed: whoever wrote the sealed one has sealed everything since.
-        if (main is { Unsealed: true, Read.Value: not null } && copy is { Unsealed: false, Read.Value: not null }) main = main with { Read = new FactRead<JournalState>(null, NotSealedHere, null) };
-        if (copy is { Unsealed: true, Read.Value: not null } && main is { Unsealed: false, Read.Value: not null }) copy = copy with { Read = new FactRead<JournalState>(null, NotSealedHere, null) };
+        var copy = ReadFile(Backup);
         // A whole journal that says it is another project's is not this one's, wherever it came from: neither read nor written over.
         var other = "The files in this project's journal folder say they are another project's journal. They are not gone by and not written over; put this project's own back, or a person says to start afresh.";
         if ((main?.Read.Value?.Project ?? _project) != _project) return new Loaded(JournalState.Empty, JournalCode.OtherProject, other, false);
@@ -574,6 +588,8 @@ internal sealed class EngineeringJournal
     /// <summary>Whether a change is the person's own: asked for with what the window's controls made when the person acted, and no other way.</summary>
     private static bool ByPerson(JournalWrite? how) => how?.By != null;
 
+    private static DateTime Latest(DateTime a, DateTime? b) => b is { } other && other > a ? other : a;
+
     /// <summary>How a change that only the person makes is asked for.</summary>
     private static JournalWrite As(JournalPerson by, JournalWrite? how) => (how ?? new JournalWrite()) with { Actor = ReferenceActor.Person, By = by };
 
@@ -642,7 +658,7 @@ internal sealed class EngineeringJournal
         null when s.GoneWatches.Contains(watch) => (JournalCode.ForgottenByPerson, "The person forgot this watch: it was stopped and then removed. Nothing was changed for it: whoever reads for it stops for good."),
         { State: WatchState.Paused, By: ReferenceActor.Person } => (JournalCode.PausedByPerson, "The person paused this watch. Nothing was changed for it: whoever reads for it stops now, and only the person sets it going again."),
         { State: WatchState.Stopped, By: ReferenceActor.Person } => (JournalCode.StoppedByPerson, "The person stopped this watch. Nothing was changed for it: whoever reads for it stops now, and only the person sets it going again."),
-        { State: WatchState.Held } or { PersonOnly: true } => (JournalCode.PersonOnly, "This watch was held back when the journal was recovered. Nothing was changed for it: only the person sets it going again."),
+        { State: WatchState.Held } or { PersonOnly: true } => (JournalCode.PersonOnly, "This watch is held back: the journal was recovered or lost, or began from nothing, and what the person wants of it is not known. Nothing was changed for it: only the person sets it going."),
         _ => null,
     };
 
@@ -674,7 +690,9 @@ internal sealed class EngineeringJournal
         return s.Watches.Select(w => w.Link.Fingerprint).Concat(s.GoneWatches).FirstOrDefault(f => f != except && Hex(f).Length >= 16 && letters.Contains(Hex(f), StringComparison.Ordinal));
     }
 
-    private const string WatchesLost = "The journal was lost and what the person had chosen for this pull request is not known: whether it was paused, stopped or unlinked. It is kept as held, and only the person sets it going.";
+    private const string WatchesLost = "The journal was lost, or brought back from a copy that lost a change, and what the person had chosen for this pull request is not known: whether it was paused, stopped or unlinked. It is kept as held, and only the person sets it going.";
+
+    private const string FirstKept = "Nothing was kept for this project before, as far as its journal can tell, and the person has not yet said that the watches are as they want them: a journal that was removed whole looks the same. The pull request is kept as held, and only the person sets it going.";
 
     private static string? Over(JournalState s) =>
         s.Leases.Count > JournalState.MaxLeases ? $"{JournalState.MaxLeases} leases"
@@ -695,7 +713,8 @@ internal sealed class EngineeringJournal
     /// </summary>
     /// <param name="asked">What is asked, for the digest a request id is kept with; null for a change that is never answered a second time as it was the first (leave to send, leave to start).</param>
     /// <param name="subject">What the change is done to, as the person's act for it names it (<see cref="JournalActs"/>).</param>
-    private JournalAnswer Change(JournalWrite? how, string what, JsonObject? asked, Func<JournalState, Step> change, bool afresh = false, string? subject = null)
+    /// <param name="counted">The change keeps a count of what was already done, and nothing that lets anything go on: it is taken also for a watch the person paused or stopped, or that is held.</param>
+    private JournalAnswer Change(JournalWrite? how, string what, JsonObject? asked, Func<JournalState, Step> change, bool afresh = false, string? subject = null, bool counted = false)
     {
         if (Check(how) is { } wrong) return wrong;
         long revision = 0;
@@ -718,6 +737,8 @@ internal sealed class EngineeringJournal
             }
             else if (loaded.Problem != null) return Refuse(loaded.Problem, loaded.Why!);
             var state = loaded.State;
+            // A journal that begins from nothing says so until the person has said the watches are as wanted (JournalState.Unbegun).
+            if (state.Revision == 0 && loaded.Problem == null && !loaded.FromCopy) state = state with { Unbegun = true };
             if (loaded.FromCopy)
             {
                 // Kept before anything else is decided on it, with the file that couldn't be read beside it and not thrown away.
@@ -732,14 +753,15 @@ internal sealed class EngineeringJournal
             {
                 if (by.Act != what || by.Subject != subject)
                     return Refuse(JournalCode.Invalid, "What the window's controls made when the person acted is of another act, or of the same act on something else. It is taken only for the change it names. Nothing was changed.", revision);
-                var age = Now - by.At;
+                // Against the latest time the person was ever seen to act here, where that is later than the clock: a clock set back makes nothing old fresh again.
+                var age = Latest(Now, state.PersonHigh) - by.At;
                 if (age > PersonActFor || age < -PersonActFor)
-                    return Refuse(JournalCode.PersonActSpent, "What the window's controls made when the person acted is more than two minutes from now by the journal's clock, and is not gone by any more: the person acts again. Nothing was changed.", revision);
+                    return Refuse(JournalCode.PersonActSpent, "What the window's controls made when the person acted is more than two minutes from now by the journal's clock (or from the last time the person was seen to act here, where that is later), and is not gone by any more: the person acts again. Nothing was changed.", revision);
             }
             if (how?.Under is { } under && (state.Lease(under.Name) is not { } lease || lease.Holder != under.Holder || lease.Epoch != under.Epoch))
                 return Refuse(JournalCode.LeaseLost, $"The lease \"{under.Name}\" is no longer this holder's: it ran out and was taken, or was given back. Nothing was changed under it.", revision);
             // The person needs no lease to pause or stop a watch, so its holder is told here, at its next write or renewal for that watch.
-            if (how?.Watch is { } watch && !ByPerson(how) && Fenced(state, watch) is { } fence) return Refuse(fence.Code, fence.Message, revision, watch);
+            if (how?.Watch is { } watch && !ByPerson(how) && Fenced(state, watch) is { } fence && !(counted && fence.Code != JournalCode.ForgottenByPerson)) return Refuse(fence.Code, fence.Message, revision, watch);
             // Only now what was answered before: whoever sends a request again is told first that it is fenced, when it is.
             var body = asked == null || how?.RequestId == null ? null : Canonical.Digest("journal." + what, asked);
             if (body != null && state.Receipts.LastOrDefault(r => r.Actor == how!.Actor && r.RequestId == how.RequestId) is { } answered)
@@ -753,15 +775,20 @@ internal sealed class EngineeringJournal
 
             var step = change(state);
             if (step.Code != null && step.State == null) return Refuse(step.Code, step.Message!, revision, step.Subject);
-            if (step.State == null) return new JournalAnswer(true, null, null, revision, Replayed: true, Subject: step.Subject, Lease: step.Lease);
+            // What the person did is used up by being taken, also where it changed nothing: it is kept all the same.
+            if (step.State == null && how?.By == null) return new JournalAnswer(true, null, null, revision, Replayed: true, Subject: step.Subject, Lease: step.Lease);
 
-            var next = step.State with { Revision = afresh ? step.State.Revision : revision + 1 };
+            var basis = step.State ?? state;
+            var next = basis with { Revision = afresh ? basis.Revision : revision + 1 };
             if (how?.By is { } did)
             {
-                // Kept with the change: which act, where it was said and when. Those that could still be used again are all kept; of the older, the newest.
+                // Kept with the change: which act, where it was said and when. Those that could still be taken (by the latest
+                // time the person was seen to act) are all kept, whatever their number; of the older, the newest.
+                var high = Latest(Latest(Now, state.PersonHigh), did.At);
                 var acts = next.PersonActs.Append(new PersonAct(did.Id, did.Act!, did.Subject, did.Surface, did.At, next.Revision)).ToList();
-                var old = acts.Count(a => Now - a.At > PersonActFor + PersonActFor);
-                next = next with { PersonActs = [.. acts.Skip(Math.Min(old, Math.Max(0, acts.Count - JournalState.MaxPersonActs)))] };
+                bool Takeable(PersonAct a) => high - a.At <= PersonActFor;
+                var drop = Math.Max(0, acts.Count - JournalState.MaxPersonActs);
+                next = next with { PersonHigh = high, PersonActs = [.. acts.Where(a => Takeable(a) || drop-- <= 0)] };
             }
             if (body != null && step.Code == null)
             {
@@ -773,7 +800,7 @@ internal sealed class EngineeringJournal
             if (next.PersonActs.Count > 4 * JournalState.MaxPersonActs) return Refuse(JournalCode.Full, "More was done by the person in two minutes than the journal keeps. Nothing was changed; try again shortly.", revision);
             Save(next);
             if (step.Code != null) return Refuse(step.Code, step.Message!, next.Revision, step.Subject);
-            return new JournalAnswer(true, null, null, next.Revision, Subject: step.Subject, Lease: step.Lease, Token: step.Token);
+            return new JournalAnswer(true, null, null, next.Revision, Replayed: step.State == null, Subject: step.Subject, Lease: step.Lease, Token: step.Token);
         }
         catch (UnauthorizedAccessException ex)
         {
@@ -837,11 +864,18 @@ internal sealed class EngineeringJournal
     /// taken or renewed, so names that nobody holds any more do not fill the journal.</para>
     /// </remarks>
     /// <para>A name that was once taken with a secret is taken only with that secret from then on, also once the
-    /// lease has run out or was given back (<see cref="JournalCode.NotHolder"/> otherwise): nobody sits on the name
-    /// the real holder works under. The secret is therefore the host's for that name, shared by its windows, each
+    /// lease has run out or was given back (<see cref="JournalCode.OtherSecret"/> otherwise, which says in words
+    /// that nothing is wrong with the journal, that the name is held under another secret, and what a reset gives
+    /// up): nobody sits on the name the real holder works under. The host's secret has to outlive a restart: kept
+    /// with the host's own data, where only this account reads; a host that makes up a new one each time it starts
+    /// is refused its own names after the first restart, until the person resets them. The lease named for a run
+    /// (<see cref="JournalLeases.Run"/>) is the exception to "from then on": what it is known by goes when it is
+    /// given back (<see cref="Release"/>) and when its run is forgotten (<see cref="ForgetRun"/>), so run after run
+    /// leaves nothing behind. The secret is therefore the host's for that name, shared by its windows, each
     /// of which has a holder's name of its own; what is kept of it is a salted digest
     /// (<see cref="JournalState.LeaseProofs"/>). The first to show a secret for a name sets it; should that have
-    /// been someone else, or the secret be lost, the person resets the name (<see cref="ResetLease"/>).</para>
+    /// been someone else, or the secret be lost, the person resets the name (<see cref="ResetLease"/>), which also
+    /// ends whoever holds it at that moment, so the name is free at once.</para>
     /// <para>How long: at most <see cref="MaxLeaseSeconds"/>; asked for longer, it is given for that long. The
     /// length is counted by the system's count of time passed, and what that does while the machine sleeps differs:
     /// on Windows the count goes on through sleep, so a lease whose holder slept through its length is seen to have
@@ -851,7 +885,7 @@ internal sealed class EngineeringJournal
     /// <para>A holder's name with this account's name in it is kept with that taken out
     /// (<see cref="JournalSecrets.Unnamed"/>): the lease that comes back says the name as kept.</para>
     /// </remarks>
-    /// <param name="secret">Null, or what the name is taken with, and what proves a holder is itself again after a restart: 32 to 200 characters on one line, at least 16 of them different, made up at random by the host and kept with its own data.</param>
+    /// <param name="secret">Null, or what the name is taken with, and what proves a holder is itself again after a restart: 32 to 200 characters on one line, at least 8 of them different (so a secret in hexadecimal, a GUID or base64 is taken whatever it happens to be made of), made up at random by the host and kept with its own data.</param>
     public JournalAnswer Acquire(string name, string holder, TimeSpan ttl, string? secret = null)
     {
         if (Secret(name, holder)) return SensitiveAnswer;
@@ -859,8 +893,8 @@ internal sealed class EngineeringJournal
         if (!Plain(name, JournalState.MaxName) || !Plain(holder, JournalState.MaxName)) return Refuse(JournalCode.Invalid, $"A lease and its holder are each named in at most {JournalState.MaxName} characters on one line.");
         if (ttl < TimeSpan.FromSeconds(1)) return Refuse(JournalCode.Invalid, "A lease lasts a second at least.");
         if (ttl > TimeSpan.FromSeconds(MaxLeaseSeconds)) ttl = TimeSpan.FromSeconds(MaxLeaseSeconds);
-        if (secret != null && (secret.Length < 32 || !Plain(secret, JournalState.MaxName) || secret.Distinct().Count() < 16))
-            return Refuse(JournalCode.Invalid, $"What a lease's name is taken with is 32 to {JournalState.MaxName} characters on one line, at least 16 of them different: made up at random, not thought up.");
+        if (secret != null && (secret.Length < 32 || !Plain(secret, JournalState.MaxName) || secret.Distinct().Count() < 8))
+            return Refuse(JournalCode.Invalid, $"What a lease's name is taken with is 32 to {JournalState.MaxName} characters on one line, at least 8 of them different: made up at random (in any alphabet: hexadecimal, a GUID, base64), not thought up.");
         var given = holder;
         holder = JournalSecrets.Unnamed(holder);
         return Change(null, "acquire", null, state =>
@@ -870,7 +904,7 @@ internal sealed class EngineeringJournal
             var held = state.Lease(name);
             var known = state.LeaseProofs.FirstOrDefault(p => p.Name == name)?.Proof ?? held?.Proof;
             if (known != null && (secret == null || !Proves(known, name, given, secret)))
-                return No(JournalCode.NotHolder, $"The lease \"{name}\" was taken with a secret before, and is taken only by whoever shows that secret. Nothing was changed.", name);
+                return No(JournalCode.OtherSecret, $"The lease \"{name}\" is held under another secret than the one shown: it was first taken with one, and is taken only by whoever shows that one. Nothing is wrong with the journal, and nothing was changed. Where the secret is lost, the person resets the name (ResetLease): that ends whatever is being done under it now, and whoever takes it next is the one it is known by from then on.", name);
             if (held != null && !dead.Contains(name) && !(known != null && held.Holder == holder))
                 return No(JournalCode.LeaseHeld, $"{held.Holder} holds \"{name}\" and has not been seen to stop renewing it for its whole length.", name);
             var proof = secret == null ? null : known is { } salted && salted.StartsWith("s1:", StringComparison.Ordinal) ? salted : Proof(name, secret);
@@ -892,9 +926,10 @@ internal sealed class EngineeringJournal
     {
         if (by == null) return NotThePerson;
         if (!Plain(name, JournalState.MaxName)) return Refuse(JournalCode.Invalid, "A lease is named.");
+        // The holding ends with it, under a number of its own: whoever held the name is refused from here on, and it is free at once.
         return Change(As(by, null), JournalActs.ResetLease, new JsonObject { ["name"] = name }, s =>
-            s.LeaseProofs.All(p => p.Name != name) && s.Lease(name)?.Proof == null ? Same(name)
-            : To(s with { LeaseProofs = [.. s.LeaseProofs.Where(p => p.Name != name)], Leases = [.. s.Leases.Select(l => l.Name == name ? l with { Proof = null } : l)] }, name), subject: name);
+            s.LeaseProofs.All(p => p.Name != name) && s.Lease(name) == null ? Same(name)
+            : To(s with { Epoch = s.Epoch + 1, LeaseProofs = [.. s.LeaseProofs.Where(p => p.Name != name)], Leases = [.. s.Leases.Where(l => l.Name != name)] }, name), subject: name);
     }
 
     /// <summary>
@@ -920,7 +955,10 @@ internal sealed class EngineeringJournal
 
     /// <summary>Gives the lease back. Refused (<see cref="JournalCode.LeaseLost"/>) when it is no longer the caller's: nobody gives back someone else's.</summary>
     public JournalAnswer Release(JournalLease lease) => Change(new JournalWrite(Under: lease), "release", null,
-        state => To(state with { Leases = [.. state.Leases.Where(l => l.Name != lease.Name)] }, lease.Name));
+        // A run's lease is for that run alone and its name is not taken again: what it was known by goes with it, so the names of runs that are over do not fill the list.
+        state => To(state with { Leases = [.. state.Leases.Where(l => l.Name != lease.Name)], LeaseProofs = RunLease(lease.Name) ? [.. state.LeaseProofs.Where(p => p.Name != lease.Name)] : state.LeaseProofs }, lease.Name));
+
+    private static bool RunLease(string name) => name.StartsWith(JournalLeases.Run(""), StringComparison.Ordinal);
 
     // ---------------------------------------------------------------- watches and cursors
 
@@ -962,6 +1000,12 @@ internal sealed class EngineeringJournal
     /// first kept by anyone else is kept as held and the answer is <see cref="JournalCode.PersonOnly"/>: it is
     /// there for the person to see, and nothing reads for it.</item>
     /// <item>LlamaTree pauses a watch that is watching, and sets going again one that LlamaTree paused.</item>
+    /// <item>In a journal that begins from nothing (<see cref="JournalState.Unbegun"/>: no file, no copy, no note,
+    /// which is also what a journal removed whole looks like), a first keep by anyone but the person, other than
+    /// as stopped, is held for the person (<see cref="WatchHeld.FirstKeep"/>, answered
+    /// <see cref="JournalCode.PersonOnly"/>), exactly as in a journal that lost what it knew. The person's own keep
+    /// is taken, and one act of the person's (<see cref="WatchesKnown"/>) says the watches are as they want them:
+    /// from then on a first keep is anyone's. One click on a new project.</item>
     /// </list>
     /// Refusals say whose it is: <see cref="JournalCode.PausedByPerson"/>, <see cref="JournalCode.StoppedByPerson"/>,
     /// and <see cref="JournalCode.PersonOnly"/> for everything else that is the person's.
@@ -993,6 +1037,9 @@ internal sealed class EngineeringJournal
                 // as wanted: nobody else keeps a watch as watching. It is kept, held, and the answer is no.
                 if (Unsettled(s) || s.WatchesLostAt != null)
                     return KeptNo(s with { Watches = [.. s.Watches, entry with { State = WatchState.Held, Why = WatchesLost, PersonOnly = true, Held = WatchHeld.LostJournal }] }, JournalCode.PersonOnly, WatchesLost, key);
+                // And in a journal that began from nothing, until the person has said so: the same, for its own reason.
+                if (s.Unbegun && state != WatchState.Stopped)
+                    return KeptNo(s with { Watches = [.. s.Watches, entry with { State = WatchState.Held, Why = FirstKept, PersonOnly = true, Held = WatchHeld.FirstKeep }] }, JournalCode.PersonOnly, FirstKept, key);
                 return To(s with { Watches = [.. s.Watches, entry] }, key);
             }
             if (kept.State == state && kept.Policy == policy && kept.Why == why) return Same(key);
@@ -1074,8 +1121,16 @@ internal sealed class EngineeringJournal
     /// stopped watch going. A watch that is not kept is <see cref="JournalCode.Unknown"/>, or
     /// <see cref="JournalCode.ForgottenByPerson"/> where the person forgot it: nothing is kept by this.
     /// </remarks>
+    /// <param name="of">
+    /// The link itself, where the caller has it. A pause by the person of a watch the journal has nothing of is then
+    /// kept (as paused by the person, with leave to observe and no more): pausing is always safe, and a pause that
+    /// held in one window only would be gone at the next start. Without it such a pause is <see cref="JournalCode.Unknown"/>,
+    /// as setting a watch going that was never kept always is (that is a first keep: <see cref="Watch"/>).
+    /// </param>
     public JournalAnswer SetWatchState(string link, string state, string? why, JournalPerson by, long? expected = null, PrLink? of = null)
     {
+        if (of != null && (of.Problem != null || of.Fingerprint != link)) return Refuse(JournalCode.Invalid, "The link given with a watch's state is whole, and is the one the state is set for.");
+        if (of != null && Secret(of.ToJson())) return SensitiveAnswer;
         if (by == null) return NotThePerson;
         if (SecretWords(why)) return SensitiveAnswer;
         if (JournalSecrets.Personal(why)) return PersonalAnswer;
@@ -1084,8 +1139,8 @@ internal sealed class EngineeringJournal
         return Change(As(by, null) with { Expected = expected }, JournalActs.SetState, new JsonObject { ["link"] = link, ["state"] = state, ["why"] = why }, subject: JournalActs.StateOf(link, state), change: s =>
         {
             if (s.Watch(link) is not { } kept)
-                return s.GoneWatches.Contains(link)
-                    ? No(JournalCode.ForgottenByPerson, "The person forgot this watch. Nothing is kept of it to change.", link)
+                return s.GoneWatches.Contains(link) ? No(JournalCode.ForgottenByPerson, "The person forgot this watch. Nothing is kept of it to change.", link)
+                    : state == WatchState.Paused && of != null ? To(s with { Watches = [.. s.Watches, new WatchEntry(of, WatchState.Paused, PrPolicy.Observe, why, ReferenceActor.Person)] }, link)
                     : No(JournalCode.Unknown, "No such watch is kept.", link);
             var next = kept with { State = state, Why = why, By = ReferenceActor.Person, PersonOnly = false, Held = null };
             return next == kept ? Same(link) : To(s with { Watches = [.. s.Watches.Select(w => w.Link.Fingerprint == link ? next : w)] }, link);
@@ -1128,8 +1183,47 @@ internal sealed class EngineeringJournal
                 return stopped == kept && cursors.Count == s.Cursors.Count ? Same(link) : To(s with { Watches = [.. s.Watches.Where(w => w.Link.Fingerprint != link), stopped], Cursors = cursors }, link);
             }
             var gone = s.GoneWatches.Where(g => g != link).Append(link).ToList();
-            return To(s with { Watches = [.. s.Watches.Where(w => w.Link.Fingerprint != link)], Cursors = cursors, GoneWatches = [.. gone.Skip(Math.Max(0, gone.Count - JournalState.MaxGoneWatches))] }, link);
+            return To(s with { Watches = [.. s.Watches.Where(w => w.Link.Fingerprint != link)], Cursors = cursors, Subjects = [.. s.Subjects.Where(x => x.Link != link)], GoneWatches = [.. gone.Skip(Math.Max(0, gone.Count - JournalState.MaxGoneWatches))] }, link);
         });
+    }
+
+    /// <summary>
+    /// What the host showed as belonging to a watched pull request at a whole reading of it: the ids of its review
+    /// threads and conversations, of its comments, or of its workflow runs. Said by the watch's reader, under the
+    /// watcher's lease (<see cref="JournalLeases.Watcher"/>) and for that watch as it is kept; each call replaces
+    /// what was kept of that kind for that watch. Leave to reply, to resolve a thread or to have a run go again is
+    /// given only for something that is in the set of a kept watch, and then that watch's pause, stop and policy
+    /// are the ones asked (<see cref="Dispatching"/>): which pull request an action is for is never the word of
+    /// whoever keeps or sends it.
+    /// </summary>
+    /// <param name="under">The watcher's lease.</param>
+    /// <param name="watch">The watch, by its link's fingerprint.</param>
+    /// <param name="kind">A <see cref="WatchSubjectKind"/>.</param>
+    /// <param name="ids">
+    /// The host's ids, as an action names what it is about (<see cref="ActionDestination.Subject"/>). At most
+    /// <see cref="WatchSubjects.Max"/>: a reading that showed more gives the newest, and what is left out gets no
+    /// leave until a reading has it. They are kept as marks (a digest's beginning), not as ids.
+    /// </param>
+    /// <remarks>
+    /// Refused as any write for the watch is: without the lease, for a watch that is not kept
+    /// (<see cref="JournalCode.Unknown"/>), and while the person has it paused, stopped or forgotten or it is held.
+    /// What was kept before stays then, which gives leave for nothing while the watch stands so.
+    /// </remarks>
+    public JournalAnswer SetSubjects(JournalLease under, string watch, string kind, IReadOnlyCollection<string> ids)
+    {
+        if (under == null || !FactRules.Id(watch) || !WatchSubjectKind.All.Contains(kind) || ids == null || ids.Count > WatchSubjects.Max || ids.Any(i => !FactRules.Id(i)))
+            return Refuse(JournalCode.Invalid, $"What belongs to a watched pull request is said under the watcher's lease, for the watch by its link's fingerprint, as at most {WatchSubjects.Max} of the host's ids of one kind (thread, comment or run).");
+        if (ids.Any(i => Secret(i))) return SensitiveAnswer;
+        var marks = ids.Select(i => WatchSubjects.Mark(kind, i)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+        var how = new JournalWrite(Under: under, Watch: watch);
+        return Change(how, "subjects", null, s =>
+        {
+            if (under.Name != JournalLeases.Watcher) return No(JournalCode.Unfenced, $"What belongs to a watched pull request is said only by the holder of the lease \"{JournalLeases.Watcher}\", acting under it. Nothing was changed.", watch);
+            if (Unfenced(s, how, watch, "Saying what belongs to a watched pull request") is { } fence) return fence;
+            if (s.SubjectsOf(watch, kind) is { } kept ? kept.Marks.SequenceEqual(marks) : marks.Count == 0) return Same(watch);
+            var others = s.Subjects.Where(x => x.Link != watch || x.Kind != kind);
+            return To(s with { Subjects = marks.Count == 0 ? [.. others] : [.. others, new WatchSubjects(watch, kind, marks)] }, watch);
+        }, subject: watch);
     }
 
     /// <summary>
@@ -1142,7 +1236,7 @@ internal sealed class EngineeringJournal
     {
         if (by == null) return NotThePerson;
         return Change(As(by, null), JournalActs.WatchesKnown, new JsonObject(), s =>
-            s.WatchesLostAt == null ? Same(null) : Unsettled(s) ? No(JournalCode.Recovering, SeenFirst) : To(s with { WatchesLostAt = null }, null));
+            s.WatchesLostAt == null && !s.Unbegun ? Same(null) : Unsettled(s) ? No(JournalCode.Recovering, SeenFirst) : To(s with { WatchesLostAt = null, Unbegun = false }, null));
     }
 
     /// <summary>
@@ -1158,30 +1252,35 @@ internal sealed class EngineeringJournal
     /// (<see cref="JournalCode.Unfenced"/> and the watch's own refusals). How a name is spelled makes no cursor a
     /// watch's; but a name that has a kept or forgotten watch's fingerprint in it, in any spelling, is refused
     /// unless that is the watch it is declared for (<see cref="JournalCode.Invalid"/>). The person keeps any cursor.
-    /// The value is looked at as free words are (<see cref="JournalSecrets.InWords"/>).
+    /// The value is looked at as free words are (<see cref="JournalSecrets.InWords"/>), but for the host's own ids
+    /// and page cursors, which are kept.
+    /// <para>Every cursor is kept under a lease, or by the person (<see cref="JournalCode.Unfenced"/> otherwise): a
+    /// list that nobody answers for is not filled by whoever asks.</para>
     /// </remarks>
-    /// <summary>Shapes only, for the tests of the sixth review: not answered yet, or as before.</summary>
-    public JournalAnswer SetSubjects(JournalLease under, string watch, string kind, IReadOnlyCollection<string> ids) => Refuse(JournalCode.Invalid, "Not answered yet.");
-    public static readonly TimeSpan PreparedFor = TimeSpan.FromMinutes(30);
-    public static string ContentDigest(string words) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(words)));
-
+    /// <param name="count">
+    /// For a count of what was spent (requests sent to the host, against its budget), which is not a reading: it is
+    /// written also while the person has the watch paused or stopped, or a recovery holds it, since what was sent
+    /// before the pause was sent. Still only under the watcher's lease for a kept watch, and never for one the
+    /// person forgot.
+    /// </param>
     public JournalAnswer Cursor(string name, long sequence, string value, JournalWrite? how = null, bool count = false)
     {
         if (Secret(name) || SecretWords(value)) return SensitiveAnswer;
         if (!Plain(name, JournalState.MaxName) || !Plain(value, JournalState.MaxCursor) || sequence < 0)
             return Refuse(JournalCode.Invalid, $"A cursor has a name of at most {JournalState.MaxName} characters, a number that is not negative and a value of at most {JournalState.MaxCursor} characters on one line.");
-        return Change(how, JournalActs.Cursor, new JsonObject { ["name"] = name, ["sequence"] = sequence, ["value"] = value }, subject: name, change: s =>
+        return Change(how, JournalActs.Cursor, new JsonObject { ["name"] = name, ["sequence"] = sequence, ["value"] = value }, subject: name, counted: count, change: s =>
         {
             var (declared, kept) = (how?.Watch, s.Cursor(name));
             if (!ByPerson(how))
             {
+                if (how?.Under == null) return No(JournalCode.Unfenced, "A cursor is kept by the person, or by the holder of a lease acting under it: a list nobody answers for is not filled. Nothing was changed.", name);
                 if (SpelledOf(s, name, declared) != null) return No(JournalCode.Invalid, "The cursor's name has a watched link's fingerprint in it, and that is not the watch it is written for. A watched link's cursor is written for its watch, and under no other's name.", name);
                 if (declared == null && kept?.Link != null) return No(JournalCode.Unfenced, "This is a watched link's cursor: it is written for its watch, which is named, under the watcher's lease. Nothing was changed.", name);
                 if (declared != null)
                 {
                     if (kept?.Link is { } theirs && theirs != declared) return No(JournalCode.Invalid, "The cursor is another watch's than the one it is written for.", name);
                     if (how!.Under?.Name != JournalLeases.Watcher) return No(JournalCode.Unfenced, $"A watched link's cursor is kept only by the holder of the lease \"{JournalLeases.Watcher}\", acting under it. Nothing was changed.", name);
-                    if (Unfenced(s, how, declared, "Keeping a watched link's cursor") is { } fence) return fence;
+                    if (Unfenced(s, how, declared, "Keeping a watched link's cursor") is { } fence && !(count && fence.Code is JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.PersonOnly && count)) return fence;
                 }
             }
             if (kept != null)
@@ -1406,8 +1505,39 @@ internal sealed class EngineeringJournal
         ActionOperation.Push => link.HeadRepositoryId == a.Destination.RepositoryId && link.HeadRef == a.Destination.Ref,
         ActionOperation.CreateDraft => link.PendingOperation == a.OperationId && link.HeadRepositoryId == a.Destination.RepositoryId && link.HeadRef == a.Destination.Ref
             && link.BaseRepositoryId == a.Destination.BaseRepositoryId && link.BaseRef == a.Destination.BaseRef,
-        _ => link.BaseRepositoryId == a.Destination.RepositoryId || link.HeadRepositoryId == a.Destination.RepositoryId,
+        // A thread, a comment and a workflow run are the pull request's in the repository it is into: a fork's own are not this pull request's.
+        _ => link.BaseRepositoryId == a.Destination.RepositoryId,
     };
+
+    /// <summary>
+    /// The kept watches a reply, a thread to resolve or a run to go again belongs to: those whose pull request the
+    /// host showed it under at the last whole reading (<see cref="SetSubjects"/>), or, for a reply, whose own
+    /// conversation it is. Not what whoever kept the action said.
+    /// </summary>
+    private static List<WatchEntry> Owners(JournalState s, ActionIntent a)
+    {
+        var subject = a.Destination.Subject;
+        string[] kinds = a.Operation switch
+        {
+            ActionOperation.Reply => [WatchSubjectKind.Thread, WatchSubjectKind.Comment],
+            ActionOperation.ResolveThread => [WatchSubjectKind.Thread],
+            ActionOperation.RetryWorkflow => [WatchSubjectKind.Run],
+            _ => [],
+        };
+        if (subject == null) return [];
+        return [.. s.Watches.Where(w => Fits(w.Link, a)
+            && (a.Operation == ActionOperation.Reply && w.Link.NodeId == subject || kinds.Any(k => s.SubjectsOf(w.Link.Fingerprint, k)?.Has(subject) == true)))];
+    }
+
+    private static string Called(WatchEntry w) => w.Link.Number is { } n ? "#" + n.ToString(System.Globalization.CultureInfo.InvariantCulture) : "the pull request being opened";
+
+    /// <summary>What stands in the way of sending <paramref name="operation"/> for <paramref name="w"/> by what the person chose for it; null when nothing does.</summary>
+    private static string? Against(WatchEntry w, string operation) =>
+        w is { State: WatchState.Paused, By: ReferenceActor.Person } ? JournalCode.PausedByPerson
+        : w is { State: WatchState.Stopped, By: ReferenceActor.Person } ? JournalCode.StoppedByPerson
+        : w.State == WatchState.Held || w.PersonOnly ? JournalCode.PersonOnly
+        : !Sends(w.Policy, operation) ? JournalCode.PolicyForbids
+        : null;
 
     /// <summary>
     /// The watched pull request an action is for, told from the action: the link it was kept with
@@ -1417,7 +1547,7 @@ internal sealed class EngineeringJournal
     /// </summary>
     private static string? LinkOf(JournalState s, ActionIntent a)
     {
-        if (s.ActionLinks.FirstOrDefault(l => l.OperationId == a.OperationId) is { } said) return said.Link;
+        if (s.Note(a.OperationId)?.Link is { } said) return said;
         if (a.Operation is not (ActionOperation.Push or ActionOperation.CreateDraft)) return null;
         var fits = s.Watches.Where(w => Fits(w.Link, a)).Select(w => w.Link.Fingerprint).ToList();
         return fits.Count == 1 ? fits[0] : null;
@@ -1428,17 +1558,37 @@ internal sealed class EngineeringJournal
     {
         ["operation"] = a.Operation, ["host"] = a.Destination.Host, ["repository"] = a.Destination.RepositoryId, ["ref"] = a.Destination.Ref, ["subject"] = a.Destination.Subject,
         ["baseRepository"] = a.Destination.BaseRepositoryId, ["baseRef"] = a.Destination.BaseRef, ["commit"] = a.Commit, ["bodyDigest"] = a.BodyDigest,
-        ["attempt"] = a.Operation == ActionOperation.RetryWorkflow ? a.Expected.FirstOrDefault(e => e.What == RemoteWhat.WorkflowAttempt && e.Name == a.Destination.Subject)?.Value : null,
+        // And the state it is sent against: the same thing against another state (a thread opened again, a branch moved on, a later go) is another operation.
+        ["expected"] = new JsonArray([.. a.Expected.OrderBy(e => e.What, StringComparer.Ordinal).ThenBy(e => e.Name, StringComparer.Ordinal).Select(e => (JsonNode)new JsonObject { ["what"] = e.What, ["name"] = e.Name, ["value"] = e.Value })]),
     });
+
+    /// <summary>
+    /// The digest of words to be posted, as an action names them (<see cref="ActionIntent.BodyDigest"/>), with what
+    /// makes no difference on a host taken out first: line ends are one kind, blanks at the end of a line and empty
+    /// lines at the end are dropped. The journal sees only the digest, so whoever makes an action makes its digest
+    /// with this: the same words with a space added are then the same operation.
+    /// </summary>
+    public static string ContentDigest(string words)
+    {
+        var lines = words.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n').Select(l => l.TrimEnd(' ', '\t')).ToList();
+        while (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
+        return "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', lines))));
+    }
+
+    /// <summary>How long an operation that was kept and never given leave to be sent stands in the way of the same thing under another id.</summary>
+    public static readonly TimeSpan PreparedFor = TimeSpan.FromMinutes(30);
+
+    /// <summary>Kept, never given leave to be sent, and kept longer ago than <see cref="PreparedFor"/> by the journal's clock (or at a time that is yet to come by it): it yields to the same thing asked for anew.</summary>
+    private bool Yields(JournalState s, ActionIntent a) => a.Status == DispatchStatus.Prepared && s.Note(a.OperationId)?.At is { } at && (Now - at > PreparedFor || at - Now > PreparedFor);
 
     private static bool Live(ActionIntent a) => a.Status is DispatchStatus.Prepared or DispatchStatus.Dispatched or DispatchStatus.Unknown or DispatchStatus.Confirmed;
 
     /// <summary>Why an action is not kept under this id: the very same thing is kept under another and is still to be sent, was sent, or is done; or was sent under another and forgotten. Null otherwise.</summary>
-    private static Step? Twice(JournalState s, ActionIntent intent)
+    private Step? Twice(JournalState s, ActionIntent intent)
     {
         var effect = Effect(intent);
-        if (s.Actions.FirstOrDefault(a => a.OperationId != intent.OperationId && Live(a) && Effect(a) == effect) is { } live)
-            return No(JournalCode.Conflict, $"The very same thing (this kind of action, to the same place, of the same content) is kept already as the operation {live.OperationId}, which is {live.Status}. Under a second id it is still the one operation: it is not kept, or sent, again.", live.OperationId);
+        if (s.Actions.FirstOrDefault(a => a.OperationId != intent.OperationId && Live(a) && !Yields(s, a) && Effect(a) == effect) is { } live)
+            return No(JournalCode.Conflict, $"The very same thing (this kind of action, to the same place, of the same content, against the same state there) is kept already as the operation {live.OperationId}, which is {live.Status}. Under a second id it is still the one operation: it is not kept, or sent, again.", live.OperationId);
         return JournalState.MarkedOther(s.GoneActions, ActionIntent.Record, effect)
             ? No(JournalCode.Forgotten, "The very same thing was sent before under another id, and forgotten. Under a second id it is still the one operation: it is not kept, or sent, again.", intent.OperationId)
             : null;
@@ -1454,6 +1604,18 @@ internal sealed class EngineeringJournal
     /// (<see cref="JournalCode.Conflict"/>, naming the operation that is kept): the kind of action, where it goes
     /// and what it sends make it the same operation, whatever it is called, while the one that is kept is unsent,
     /// sent or done (one that failed, was denied or was withdrawn stands in nobody's way).
+    /// <para>What it was sent against is part of what it is: the state the intent expects of the host
+    /// (<see cref="ActionIntent.Expected"/>: the thread's version, the branch's value, the run's attempt). The same
+    /// thing against the same state is the same operation; against a new state (a thread that was reopened) it is
+    /// another. Whoever makes the digest of a reply's words makes it with <see cref="ContentDigest"/>, so that
+    /// blanks at the ends of lines and how lines end make no second reply.</para>
+    /// <para>Kept only under the sender's lease (<see cref="JournalLeases.Sender"/>; <see cref="JournalCode.Unfenced"/>
+    /// otherwise), since what is kept stands in the way of the same thing under another id. One that was kept and
+    /// never given leave to be sent for longer than <see cref="PreparedFor"/> yields to the same thing kept anew: it
+    /// is then superseded, and is not sent.</para>
+    /// <para>In a journal that begins from nothing (<see cref="JournalState.Unbegun"/>) as in one started afresh,
+    /// an operation is kept only once the host was asked about that very one (<see cref="HostSaid"/>;
+    /// <see cref="JournalCode.AskHost"/> before).</para>
     /// </summary>
     /// <param name="link">
     /// The watched pull request the action is for (its link's fingerprint). Said for a reply, a thread to resolve
@@ -1471,6 +1633,9 @@ internal sealed class EngineeringJournal
         if (link != null) asking["link"] = link;
         return Change(how, JournalActs.Prepare, asking, subject: intent.OperationId, change: s =>
         {
+            // Kept by the sender alone: what is kept stands in the way of the same thing under another id, so nobody without the lease keeps anything.
+            if (how?.Under?.Name != JournalLeases.Sender)
+                return No(JournalCode.Unfenced, $"An action is kept only by the holder of the lease \"{JournalLeases.Sender}\", acting under it. Nothing was changed.", intent.OperationId);
             if (s.Action(intent.OperationId) is { } kept)
                 return kept.Payload == intent.Payload ? Same(kept.OperationId) : No(JournalCode.Conflict, "That operation is kept already, for something else. The same id is never taken for another action.", kept.OperationId);
             if (s.Forgotten.FirstOrDefault(t => t.Kind == ActionIntent.Record && t.Id == intent.OperationId) is { } gone)
@@ -1488,8 +1653,12 @@ internal sealed class EngineeringJournal
                 if (!Fits(watch.Link, intent)) return No(JournalCode.Invalid, "The action does not go where that watched pull request is: another host, repository or branch.", link);
             }
             var asked = JournalState.Mark(ActionIntent.Record, intent.OperationId, intent.Payload, null);
-            if (s.AfreshAt != null && !Fresh(s, asked)) return No(JournalCode.AskHost, AskFirst, intent.OperationId);
-            return To(Unasked(s, asked) with { Actions = [.. s.Actions, intent], ActionLinks = link == null ? s.ActionLinks : [.. s.ActionLinks, new ActionLink(intent.OperationId, link)] }, intent.OperationId);
+            if ((s.AfreshAt != null || s.Unbegun) && !Fresh(s, asked)) return No(JournalCode.AskHost, s.AfreshAt != null ? AskFirst : AskNew, intent.OperationId);
+            // What was kept long ago and never given leave yields to this: it is superseded, and is not sent.
+            var effect = Effect(intent);
+            var yielded = s.Actions.Where(a => Yields(s, a) && Effect(a) == effect).Select(a => a.OperationId).ToHashSet(StringComparer.Ordinal);
+            var actions = s.Actions.Select(a => yielded.Contains(a.OperationId) ? a with { Status = DispatchStatus.Superseded } : a);
+            return To(Unasked(s, asked) with { Actions = [.. actions, intent], ActionLinks = [.. s.ActionLinks, new ActionLink(intent.OperationId, link, Now)] }, intent.OperationId);
         });
     }
 
@@ -1507,6 +1676,8 @@ internal sealed class EngineeringJournal
         var times = s.AskedAt.Count == s.Asked.Count ? s.AskedAt : [.. s.Asked.Select(_ => DateTime.MinValue.ToUniversalTime())];
         return s with { Asked = [.. s.Asked.Where(m => m != mark)], AskedAt = [.. times.Where((_, i) => s.Asked[i] != mark)] };
     }
+
+    private const string AskNew = "Nothing was kept for this project before, as far as its journal can tell, and the person has not yet said that this is so (WatchesKnown): a journal that was removed whole looks the same. Until then, read the host for this very operation first, and say what it has (HostSaid): only then is it kept, or known to be done.";
 
     private const string AskFirst = "The journal no longer knows which operations were sent: it was started afresh, was found gone or older than it was last seen, or the person cleared what it remembered. Read the host for this very operation first, and say what it has (HostSaid): only then is it kept, or known to be done.";
 
@@ -1557,7 +1728,7 @@ internal sealed class EngineeringJournal
                 if (kept.Status == DispatchStatus.Unknown) return To(With(s, kept with { Status = DispatchStatus.Confirmed, Receipt = there }), kept.OperationId);
                 return No(JournalCode.WrongState, $"The operation is kept, and is {kept.Status}: what became of it is said with Settle.", kept.OperationId);
             }
-            if (s.AfreshAt == null)
+            if (s.AfreshAt == null && !s.Unbegun)
                 return No(JournalCode.WrongState, "This journal has not lost what it knew of its operations, and does not know this one: it is told nothing of it by what a host is said to have. An operation is kept first (Prepare). Nothing was changed.", intent.OperationId);
             if (s.Forgotten.Any(t => t.Kind == ActionIntent.Record && t.Id == intent.OperationId)) return No(JournalCode.Forgotten, "That operation was kept before, and forgotten. It is not kept a second time.", intent.OperationId);
             var marked = JournalState.Marked(s.GoneActions, ActionIntent.Record, intent.OperationId, intent.Payload, null);
@@ -1587,14 +1758,28 @@ internal sealed class EngineeringJournal
     /// under it (<see cref="JournalCode.Unfenced"/> under any other, or none), and only for the pull request the
     /// action is for, which the journal tells from the action and what was kept with it (<see cref="Prepare"/>), never
     /// from whoever asks: a watch named in <see cref="JournalWrite.Watch"/> that is another one is refused
-    /// (<see cref="JournalCode.Invalid"/>). That watch has to be kept, not paused, stopped or forgotten by the
+    /// (<see cref="JournalCode.Invalid"/>).
+    /// <para>Whose it is. A push is of every kept watch whose pull request has the branch it goes to as its head,
+    /// in the same repository: it moves the head of each, so each is asked, and while any one of them is paused or
+    /// stopped by the person, held, or under a policy that sends no push, the push is refused and the refusal names
+    /// them ("#12"); where all allow it, it is sent under the one named, or one that is watching. A reply, a thread
+    /// to resolve and a workflow run to run again are of the one kept watch under which the host showed that
+    /// thread, comment or run to the watch's reader (<see cref="SetSubjects"/>; a reply to the pull request's own
+    /// conversation by its node id needs no showing): what was said when the action was kept (<see cref="Prepare"/>)
+    /// has to agree with that and is never enough by itself, and one shown under no kept watch, such as a fork's
+    /// own thread or a run that is no pull request's, gets no leave (<see cref="JournalCode.Unfenced"/>).</para>
+    /// That watch has to be kept, not paused, stopped or forgotten by the
     /// person nor held by a recovery, watching (<see cref="JournalCode.NotWatching"/>), still the pull request the
     /// action goes to, and under a policy that lets this kind of thing be sent
     /// (<see cref="JournalCode.PolicyForbids"/>): off, observe and repair-locally send nothing; publish-repairs
     /// sends a push, a reply, a thread resolved and a workflow retried.
     /// <para>Opening a draft has a rule of its own, there being no pull request to watch yet: the sender's lease,
     /// and the person's own confirmation of that very draft as what allows it (a stored grant opens none:
-    /// <see cref="JournalCode.PersonOnly"/>); no watch's policy is asked. Where a watch is kept for the link that
+    /// <see cref="JournalCode.PersonOnly"/>). The confirmation is not the word in the intent alone, which whoever
+    /// keeps the intent writes: it is what the window's controls made when the person confirmed
+    /// (<see cref="JournalWrite.By"/>, a <see cref="JournalPerson"/> for <see cref="JournalActs.Dispatching"/> on the
+    /// operation's id), given as the person's with the sender's lease, so within two minutes of the click. No
+    /// watch's policy is asked. Where a watch is kept for the link that
     /// waits for this draft, it must not be paused, stopped or forgotten by the person, nor held.</para>
     /// <para>In a journal that no longer knows which operations were sent, an operation it doesn't hold is answered
     /// <see cref="JournalCode.AskHost"/>.</para>
@@ -1603,25 +1788,40 @@ internal sealed class EngineeringJournal
     {
         if (Unsettled(s)) return No(JournalCode.Recovering, SeenFirst);
         if (s.Action(operationId) is not { } kept)
-            return s.AfreshAt != null ? No(JournalCode.AskHost, AskFirst, operationId) : No(JournalCode.Unknown, "No action is kept under that id: nothing is sent that wasn't kept first.");
+            return s.AfreshAt != null ? No(JournalCode.AskHost, AskFirst, operationId) : s.Unbegun ? No(JournalCode.AskHost, AskNew, operationId) : No(JournalCode.Unknown, "No action is kept under that id: nothing is sent that wasn't kept first.");
         if (kept.Status != DispatchStatus.Prepared) return No(JournalCode.WrongState, $"The action is {kept.Status}, not kept and unsent. It is not sent on this: read the host for what became of it.", operationId);
         if (how?.Under?.Name != JournalLeases.Sender) return No(JournalCode.Unfenced, $"An action is sent only by the holder of the lease \"{JournalLeases.Sender}\", acting under it. Nothing was changed.", operationId);
-        var link = LinkOf(s, kept);
+        var link = kept.Operation == ActionOperation.CreateDraft ? LinkOf(s, kept) : s.Note(operationId)?.Link;
         if (how.Watch != null && link == null && s.Watch(how.Watch) == null && Fenced(s, how.Watch) == null) return No(JournalCode.Unknown, "No watch is kept for that link: nothing is sent for a pull request that is not watched. Nothing was changed.", how.Watch);
         if (how.Watch != null && link != null && how.Watch != link) return No(JournalCode.Invalid, "Which pull request an action is for is told from the action and what was kept with it, not by whoever asks: it is not for the watch named. Nothing was changed.", operationId);
         if (kept.Operation == ActionOperation.CreateDraft)
         {
             if (kept.Authorization.Kind != AuthorizationKind.Confirmation) return No(JournalCode.PersonOnly, "A draft is opened on the person's own confirmation of that very draft; a stored grant opens none. Nothing was sent.", operationId);
+            // That the person confirmed it is not a word in the action, which whoever keeps the action writes: it is what the window's controls made when the person did.
+            if (how.By == null) return No(JournalCode.PersonOnly, "A draft is opened with what the window's controls made when the person confirmed that very draft (JournalPerson, for this act on this operation), given with the sender's lease. Nothing was sent.", operationId);
             if (link != null && Fenced(s, link) is { } held) return No(held.Code, held.Message, link);
         }
         else
         {
-            if (link == null) return No(JournalCode.Unfenced, "Which watched pull request this action is for is not known: it is said when the action is kept (Prepare), or told from where a push goes. Nothing is sent for a pull request that is not watched.", operationId);
+            // Which pull requests it touches is told from the action and from what the host showed, never by whoever asks.
+            var touched = kept.Operation == ActionOperation.Push ? [.. s.Watches.Where(w => Fits(w.Link, kept))] : Owners(s, kept);
+            if (touched.Count == 0)
+                return No(JournalCode.Unfenced, kept.Operation == ActionOperation.Push
+                    ? "No watched pull request has the branch this push goes to as its head. Nothing is sent for a pull request that is not watched."
+                    : "The host has not shown what this is about (the thread, comment or workflow run) as belonging to a watched pull request: its watch's reader says what it read after each whole reading (SetSubjects). Nothing is sent on anyone's word for which pull request it is.", operationId);
+            if (link != null && touched.All(w => w.Link.Fingerprint != link))
+                return No(JournalCode.Invalid, "The action is not of the watched pull request it was said to be for: the host showed what it is about under another, or its branch is another's head. Nothing was sent.", link);
+            if (kept.Operation != ActionOperation.Push && touched.Count > 1)
+                return No(JournalCode.Invalid, "What this is about was shown under more than one watched pull request, so whose it is isn't known. Nothing was sent.", operationId);
+            if (how.Watch != null && touched.All(w => w.Link.Fingerprint != how.Watch))
+                return No(JournalCode.Invalid, "Which pull request an action is for is told from the action and from what the host showed, not by whoever asks: it is not for the watch named. Nothing was changed.", operationId);
+            // A push moves the head of every pull request from that branch: each of them is asked, and any one stands in its way.
+            var against = touched.Select(w => (Watch: w, Code: Against(w, kept.Operation))).Where(x => x.Code != null).ToList();
+            if (against.Count > 0)
+                return No(against[0].Code!, $"This is not sent: {string.Join("; ", against.Select(x => Called(x.Watch) + (x.Code == JournalCode.PausedByPerson ? " is paused by the person" : x.Code == JournalCode.StoppedByPerson ? " is stopped by the person" : x.Code == JournalCode.PersonOnly ? " is held for the person" : $" is kept with the policy \"{x.Watch.Policy}\", under which this is not sent")))}. Only the person changes that. Nothing was sent.", against[0].Watch.Link.Fingerprint);
+            link ??= how.Watch ?? touched.FirstOrDefault(w => w.State == WatchState.Watching)?.Link.Fingerprint ?? touched[0].Link.Fingerprint;
             if (Unfenced(s, how, link, "Sending an action") is { } fence) return fence;
-            var watch = s.Watch(link)!;
-            if (!Fits(watch.Link, kept)) return No(JournalCode.Invalid, "The action does not go where that watched pull request is: another host, repository or branch.", link);
-            if (Idle(watch) is { } idle) return idle;
-            if (!Sends(watch.Policy, kept.Operation)) return No(JournalCode.PolicyForbids, $"The watch is kept with the policy \"{watch.Policy}\", under which this is not sent. Only the person allows it more. Nothing was sent.", link);
+            if (Idle(s.Watch(link)!) is { } idle) return idle;
         }
         var token = Guid.NewGuid().ToString("N");
         return To(With(s, kept with { Status = DispatchStatus.Dispatched }) with { Sent = [.. s.Sent.Where(n => n.OperationId != operationId), new DispatchNote(operationId, TokenDigest(token), null)] }, operationId, token: token);
@@ -1887,7 +2087,7 @@ internal sealed class EngineeringJournal
             if (kind == WatchRecord)
             {
                 var gone = s.GoneWatches.Where(g => g != id).Append(id).ToList();
-                next = next with { GoneWatches = [.. gone.Skip(Math.Max(0, gone.Count - JournalState.MaxGoneWatches))] };
+                next = next with { GoneWatches = [.. gone.Skip(Math.Max(0, gone.Count - JournalState.MaxGoneWatches))], Subjects = [.. next.Subjects.Where(x => x.Link != id)] };
             }
             return To(left == null ? next : next with { Forgotten = [.. s.Forgotten, left] }, id);
         });
@@ -1911,8 +2111,15 @@ internal sealed class EngineeringJournal
             if (s.Invocations.FirstOrDefault(i => i.RunId == runId && i.State is InvocationState.Reserved or InvocationState.Started && i.RunId == runId) is { } open)
                 return No(JournalCode.WrongState, $"The go {open.Reservation} of that run is {open.State}: the run is not over while a go of it is still to end. End it first.", open.Reservation);
             bool Its(Tombstone t) => t.Kind == AppInvocation.Record && t.Run == runId;
-            if (!s.Invocations.Any(i => i.RunId == runId) && !s.Forgotten.Any(Its)) return Same(runId);
-            return To(s with { Invocations = [.. s.Invocations.Where(i => i.RunId != runId)], Forgotten = [.. s.Forgotten.Where(t => !Its(t))] }, runId);
+            // The run's lease and what it was known by go with the run, unless it is held now (one that ran out is nobody's).
+            var lease = JournalLeases.Run(runId);
+            var gone = (s.Lease(lease) is not { } held || RanOut(held)) && (s.Lease(lease) != null || s.LeaseProofs.Any(p => p.Name == lease));
+            if (!s.Invocations.Any(i => i.RunId == runId) && !s.Forgotten.Any(Its) && !gone) return Same(runId);
+            return To(s with
+            {
+                Invocations = [.. s.Invocations.Where(i => i.RunId != runId)], Forgotten = [.. s.Forgotten.Where(t => !Its(t))],
+                LeaseProofs = gone ? [.. s.LeaseProofs.Where(p => p.Name != lease)] : s.LeaseProofs, Leases = gone ? [.. s.Leases.Where(l => l.Name != lease)] : s.Leases,
+            }, runId);
         });
     }
 
