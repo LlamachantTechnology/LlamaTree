@@ -295,6 +295,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Refused(JournalCode.Invalid, journal.SetWatchPolicy(Key, "anything", Me));
         Refused(JournalCode.Unknown, journal.SetWatchPolicy("sha256:" + new string('0', 64), PrPolicy.Off, Me));
         Assert.False(journal.Read().State.WatchForgotten(Key));
+        Ok(journal.Watch(Link, WatchState.Stopped, PrPolicy.RepairLocally, "Unlinked.", Person));   // only a stopped watch is forgotten
         Ok(journal.Forget(EngineeringJournal.WatchRecord, Key, Person));
         Refused(JournalCode.ForgottenByPerson, journal.SetWatchPolicy(Key, PrPolicy.Off, Me));
         Assert.True(journal.Read().State.WatchForgotten(Key));

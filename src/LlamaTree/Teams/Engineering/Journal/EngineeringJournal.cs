@@ -816,8 +816,42 @@ internal sealed class EngineeringJournal
         });
     }
 
-    /// <summary>A shape only as yet: what a watch may do, changed by itself. Refused.</summary>
-    public JournalAnswer SetWatchPolicy(string watch, string policy, JournalPerson? by, long? expected = null, JournalWrite? how = null) => Refuse(JournalCode.Invalid, "Not built yet.");
+    /// <summary>
+    /// Changes what a kept watch may do (<see cref="PrPolicy"/>) and nothing else of it: whether it is watching, paused
+    /// or stopped, why, and whose doing that was (<see cref="WatchEntry.By"/>, <see cref="WatchEntry.PersonOnly"/>)
+    /// stay as they were. So the person allows more on a watch LlamaTree paused or stopped without taking that pause
+    /// or stop over, which <see cref="Watch"/> cannot do since it writes the whole entry.
+    /// </summary>
+    /// <param name="watch">The fingerprint of the watch's link.</param>
+    /// <param name="by">
+    /// The person's own act, where the person asks. Allowing a watch more than it is kept with is the person's alone
+    /// (<see cref="JournalCode.PersonOnly"/> without it). Allowing it less is anyone's, also on a watch the person
+    /// paused or stopped: less leave moves nothing of the person's.
+    /// </param>
+    /// <param name="expected">The journal's revision as the caller read it: on another, <see cref="JournalCode.StaleRevision"/>.</param>
+    /// <remarks>
+    /// No lease is needed, as for the person's other acts on a watch; one given in <paramref name="how"/> is held to
+    /// as on any write. A watch that is not kept is <see cref="JournalCode.Unknown"/>, or
+    /// <see cref="JournalCode.ForgottenByPerson"/> where the person forgot it; a policy that is the watch's already
+    /// changes nothing and is answered as done.
+    /// </remarks>
+    public JournalAnswer SetWatchPolicy(string watch, string policy, JournalPerson? by, long? expected = null, JournalWrite? how = null)
+    {
+        if (string.IsNullOrEmpty(watch) || !PrPolicy.All.Contains(policy)) return Refuse(JournalCode.Invalid, "What a watch may do is one of the policies there are, for a watch named by its link's fingerprint.");
+        var asked = (by != null ? As(by, how) : how ?? new JournalWrite()) with { Watch = null };
+        if (expected != null) asked = asked with { Expected = expected };
+        return Change(asked, "watchPolicy", new JsonObject { ["link"] = watch, ["policy"] = policy }, s =>
+        {
+            if (s.Watch(watch) is not { } kept)
+                return s.GoneWatches.Contains(watch)
+                    ? No(JournalCode.ForgottenByPerson, "The person forgot this watch. Nothing is kept of it to change.", watch)
+                    : No(JournalCode.Unknown, "No such watch is kept.", watch);
+            if (kept.Policy == policy) return Same(watch);
+            if (Allows(policy) > Allows(kept.Policy) && by == null)
+                return No(JournalCode.PersonOnly, $"The watch is kept with the policy \"{kept.Policy}\", and \"{policy}\" allows more. Only the person allows a watch more; nothing was changed.", watch);
+            return To(s with { Watches = [.. s.Watches.Select(w => w.Link.Fingerprint == watch ? w with { Policy = policy } : w)] }, watch);
+        });
+    }
 
     /// <summary>
     /// Keeps where a reading got to: the host's own opaque value, with the number of the reading it came from. One
