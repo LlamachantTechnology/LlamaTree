@@ -308,6 +308,7 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
             };
             if (a.WorkflowId != null) go["workflowId"] = a.WorkflowId;
             if (a.RunNumber != null) go["runNumber"] = a.RunNumber;
+            if (a.StartedAt is { } began) go["startedAt"] = FactRules.Time(began);
             return (JsonNode)go;
         })]),
         ["threads"] = new JsonArray([.. Threads.OrderBy(t => t.Id, StringComparer.Ordinal).Select(t => (JsonNode)new JsonObject { ["id"] = t.Id, ["version"] = t.Version, ["resolved"] = t.Resolved, ["outdated"] = t.Outdated })]),
@@ -351,7 +352,7 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
             o.List("sources", s => new PrSourceStatus(s.Text("source"), s.Text("state"), s.TextOrNull("reason"), s.TextOrNull("why"))),
             o.List("approvals", a => new PrApproval(a.Text("reviewId"), a.Text("authorId"), a.Text("state"), a.TextOrNull("commit"))),
             o.List("checks", c => new PrCheck(c.Text("source"), c.Text("id"), c.Text("producer"), c.Text("name"), c.Text("commit"), c.Text("status"), c.TextOrNull("conclusion"), c.TextOrNull("runId"), c.IntOrNull("attempt", int.MinValue)) { NameDigest = c.TextIfAny("nameDigest") }),
-            o.List("attempts", a => new PrRunAttempt(a.Text("runId"), a.Int("attempt", int.MinValue), a.Text("workflow"), a.Text("event"), a.Text("commit"), a.Text("status"), a.TextOrNull("conclusion")) { WorkflowId = a.TextIfAny("workflowId"), RunNumber = a.IntIfAny("runNumber", int.MinValue) }),
+            o.List("attempts", a => new PrRunAttempt(a.Text("runId"), a.Int("attempt", int.MinValue), a.Text("workflow"), a.Text("event"), a.Text("commit"), a.Text("status"), a.TextOrNull("conclusion")) { WorkflowId = a.TextIfAny("workflowId"), RunNumber = a.IntIfAny("runNumber", int.MinValue), StartedAt = a.TextIfAny("startedAt") != null ? a.Time("startedAt") : null }),
             o.List("threads", t => new PrThread(t.Text("id"), t.Text("version"), t.BoolOrNull("resolved"), t.BoolOrNull("outdated"))),
             held ? o.Text("completeness") : o.TextIfAny("completeness") ?? "", o.Long("sequence"), o.Time("fetchedAt"), o.TextOrNull("projectList"));
         if (snapshot.Completeness.Length == 0) snapshot = snapshot with { Completeness = CompletenessOf(snapshot.Sources) };
