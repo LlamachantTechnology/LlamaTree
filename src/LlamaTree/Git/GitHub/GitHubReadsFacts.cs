@@ -479,6 +479,9 @@ internal sealed record GitHubSubjects(IReadOnlyList<string> Threads, IReadOnlyLi
     /// <summary>The most ids of one kind.</summary>
     public const int Max = 2000;
 
+    /// <summary>The pull request's own node id, as the reading found it and held it to the link's; null when the pull request was not read whole.</summary>
+    public string? PullRequest { get; init; }
+
     /// <summary>Whether these are all the ids there are: every source they come from was read whole, and none was cut at <see cref="Max"/>.</summary>
     public bool Whole => NotWhole.Count == 0 && Capped.Count == 0;
 

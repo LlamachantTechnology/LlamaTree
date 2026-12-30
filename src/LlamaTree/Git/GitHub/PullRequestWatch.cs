@@ -103,6 +103,14 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// </remarks>
     public PrWatchSubjects? Handed { get; private set; }
 
+    internal static string? JournalKind(string kind) => kind switch
+    {
+        PrSubjectKind.Thread => WatchSubjectKind.Thread,
+        PrSubjectKind.ReviewComment or PrSubjectKind.ConversationComment => WatchSubjectKind.Comment,
+        PrSubjectKind.Run => WatchSubjectKind.Run,
+        _ => null,
+    };
+
     /// <summary>Told every time <see cref="Status"/> changes, also in the middle of a reading. A listener that throws is passed over: it stops nothing.</summary>
     public event Action<PrWatchStatus>? Changed;
 

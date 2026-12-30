@@ -340,7 +340,7 @@ public partial class EngineeringGitHubSnapshotTests
     public async Task Only_so_many_workflow_runs_and_so_many_failed_checks_are_looked_into_and_the_rest_are_said_not_to_be()
     {
         var scene = new PrScene();
-        scene.Route($"{R}/actions/runs?head_sha={HeadA}&per_page=100", () => new JsonObject { ["total_count"] = 2, ["workflow_runs"] = new JsonArray(Run(9001, 1, HeadA, "completed", "failure"), Run(9002, 1, HeadA, "completed", "success", name: "Docs")) });
+        scene.Route($"{R}/actions/runs?head_sha={HeadA}&per_page=100", () => new JsonObject { ["total_count"] = 2, ["workflow_runs"] = new JsonArray(Run(9000, 1, HeadA, "completed", "success", name: "Docs"), Run(9001, 1, HeadA, "completed", "failure")) });
         scene.Route($"{R}/commits/{HeadA}/check-runs?per_page=100&filter=all", () => new JsonObject
         {
             ["total_count"] = 2, ["check_runs"] = new JsonArray(CheckRun(11, "build", HeadA, "completed", "failure", annotations: 2), CheckRun(12, "test", HeadA, "completed", "failure", annotations: 1)),
@@ -351,7 +351,12 @@ public partial class EngineeringGitHubSnapshotTests
 
         var snapshot = Read(reading);
         Short(snapshot, PrSource.Actions, PrSourceState.Truncated, "runLimit");
-        Assert.DoesNotContain(scene.GitHub.Paths, p => p.Contains("/actions/runs/9002"));
+        // The one that is looked into is the newest by its number, though the list had the other first (since the eleventh round of the watch).
+        Assert.DoesNotContain(scene.GitHub.Paths, p => p.Contains("/actions/runs/9000"));
+        Assert.Contains(scene.GitHub.Paths, p => p.Contains("/actions/runs/9001"));
+        // The ids of the runs are all there are all the same: the list of them was read whole.
+        Assert.Equal("9001,9000", string.Join(",", reading.Observation!.Subjects!.Runs));
+        Assert.DoesNotContain(PrSource.Actions, reading.Observation.Subjects.NotWhole);
         var notes = reading.Observation!.Details.Single(d => d.Source == PrDetail.Annotations);
         Assert.Equal((PrSourceState.Truncated, "checkLimit"), (notes.State, notes.Reason));
         Assert.Single(scene.GitHub.Paths, p => p.Contains("/annotations"));

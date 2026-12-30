@@ -200,9 +200,11 @@ public sealed partial class EngineeringGitHubWatchTests
     // The journal keeps nothing of a reading for a watch the person paused, but the count of what was asked it does keep (since its
     // seventh round): paused in the window that reads or from another, a restart has all that the reading the pause cut short asked.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task What_a_watch_asked_before_the_person_paused_it_is_kept_over_a_restart_but_for_a_reading_another_windows_pause_cut_short(bool pausedHere)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task What_a_watch_asked_is_counted_over_a_restart_whichever_window_the_person_paused_it_in_and_whether_or_not_the_window_was_closed_in_order(bool pausedHere, bool closedInOrder)
     {
         var first = Watch(out var owner);
         first.Start();
@@ -221,7 +223,9 @@ public sealed partial class EngineeringGitHubWatchTests
         var asked = scene.GitHub.Seen.Count;
         Assert.True(asked > whole);
         Assert.Equal(asked, first.Requests);   // in the window that asked, nothing is lost
-        first.Shutdown();
+        // The count was written when the reading ended, not by an orderly end: a window that is simply gone has lost nothing either.
+        Assert.StartsWith($"v2 {asked} ", Journal().Read().State.Cursors.Single(c => c.Name.StartsWith("github.watch.")).Value);
+        if (closedInOrder) first.Shutdown();
         owner!.Release();
 
         var next = Watch(new PullRequestWatchOptions { MaxRequests = asked }, window: "window-3");

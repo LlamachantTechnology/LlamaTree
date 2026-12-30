@@ -181,15 +181,24 @@ public sealed partial class EngineeringGitHubWatchTests
 
         var watch = Watch(window: "window-2");
         var status = watch.Start();
-        // Said for what it is, in the journal's own words: the journal is read well, and its lease is held under another secret.
+        // Said for what it is and for what the person does about it: nothing is wrong with the journal, nothing was to be kept, and no call is named.
         Ended(status, PrWatchState.Paused, PrWatchReason.OtherSecret);
-        Assert.Equal((JournalCode.OtherSecret, "held_under_another_secret"), (status.NotKept, status.NotKept));
-        Assert.Contains("secret", status.Why);
-        Assert.DoesNotContain("can't be read", status.Why);
-        Assert.StartsWith(new PullRequestWatchOwner(Journals.Open(data, clock), "window-2") is var asked && asked.Take() == JournalCode.OtherSecret ? asked.Said! : "no words", status.Why!);
+        Assert.Null(status.NotKept);
+        Assert.Contains("the person takes the reading over", status.Why);
+        foreach (var untrue in new[] { "can't be read", "This holds for this window only", "ResetLease", "lease", "secret" }) Assert.DoesNotContain(untrue, status.Why);
         Assert.DoesNotContain(PrWatchReason.OtherSecret, PrWatchReason.PersonOnly);
         clock.Pass(TimeSpan.FromMinutes(30));
-        await watch.RefreshAsync(manual: true).WaitAsync(Soon);
+        var still = await watch.RefreshAsync(manual: true).WaitAsync(Soon);
         Assert.Empty(scene.GitHub.Seen);
+        Assert.Equal((PrWatchReason.OtherSecret, status.StoppedAt), (still.Reason, still.StoppedAt));
+
+        // The person takes the reading over, and the window that had it lets go: this watch then goes on by itself, at its next refresh, with no word from the host.
+        Journals.Ok(Journals.Open(data, clock).ResetLease(JournalLeases.Watcher, Journals.Acting(JournalActs.ResetLease, JournalLeases.Watcher, clock)));
+        host.Release();
+        clock.Pass(TimeSpan.FromMinutes(2));
+        var read = await watch.RefreshAsync().WaitAsync(Soon);
+        if (read.State == PrWatchState.Watching && read.Freshness != PrFreshness.Current) read = await watch.RefreshAsync(manual: true).WaitAsync(Soon);
+        Watching(read);
+        Assert.Equal(PrFreshness.Current, read.Freshness);
     }
 }

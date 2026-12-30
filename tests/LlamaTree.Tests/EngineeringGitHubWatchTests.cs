@@ -85,7 +85,10 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
     /// <summary>Set by a test of a project whose journal is new: nobody has said in it yet that the watches are as the person wants them.</summary>
     private bool unbegun;
 
-    private EngineeringJournal Opening() => unbegun ? Journals.Unbegun(data, clock) : Journals.Open(data, clock);
+    /// <summary>Set by a test that has something happen between two things the journal does with its files.</summary>
+    private MovingFiles? files;
+
+    private EngineeringJournal Opening() => unbegun ? Journals.Unbegun(data, clock) : Journals.Open(data, clock, files);
 
     private static void Watching(PrWatchStatus status, string? reason = null)
     {

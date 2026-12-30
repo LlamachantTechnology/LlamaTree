@@ -122,6 +122,9 @@ internal sealed record PullRequestWatchOptions
     public TimeSpan MaxLimitWait { get; init; } = TimeSpan.FromHours(2);
     /// <summary>How long into a reading the lease is renewed again, between two requests.</summary>
     public TimeSpan RenewEvery { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>How often a person's pause is written again when the journal changed between its being read and the write (a reading under way renews its lease and keeps its count): three times unless said.</summary>
+    public int PauseTries { get; init; } = 3;
     /// <summary>How many times in one refresh a reading is begun again because the pull request moved under it.</summary>
     public int MaxMoves { get; init; } = 3;
     /// <summary>
@@ -181,7 +184,17 @@ internal sealed record PrSubjectsLeftOut(string Kind, int AtLeast);
 /// </param>
 /// <param name="LeftOut">Of the kinds kept, those with more ids than the journal takes, and how many were left out (the oldest).</param>
 /// <param name="Refused">The journal's code where it refused a kind; null when it refused none.</param>
-internal sealed record PrWatchSubjects(IReadOnlyList<string> Kept, IReadOnlyList<string> NotReplaced, IReadOnlyList<PrSubjectsLeftOut> LeftOut, string? Refused);
+internal sealed record PrWatchSubjects(IReadOnlyList<string> Kept, IReadOnlyList<string> NotReplaced, IReadOnlyList<PrSubjectsLeftOut> LeftOut, string? Refused)
+{
+    public IReadOnlyList<string> NoPlace { get; init; } = [];
+    public string? Why => null;
+}
+
+internal static class PrSubjectKind
+{
+    public const string Thread = "thread", ReviewComment = "reviewComment", ConversationComment = "conversationComment", Run = "run";
+    public const string PullRequest = "pullRequest";
+}
 
 internal sealed record PrWatchStatus(string State, string? Reason, string? Why, string Freshness, bool Refreshing, PrSnapshot? Snapshot, PrObservation? Observation, DateTimeOffset? ObservedAt, long Sequence,
     DateTimeOffset? NextRefreshAt, int Failures, DateTimeOffset? StoppedAt)
@@ -197,6 +210,13 @@ internal sealed record PrWatchStatus(string State, string? Reason, string? Why, 
 
     /// <summary>How much may be done about the pull request now (a <see cref="PrPolicy"/>): the lower of what the journal keeps and what this window allows. Null before <see cref="PullRequestWatch.Start()"/>.</summary>
     public string? Policy { get; init; }
+
+    /// <summary>
+    /// What became, in the journal, of the ids of the reading that is shown (<see cref="PrWatchSubjects"/>): which kinds it has now,
+    /// which it left as they were, how many ids were left out, and <see cref="PrWatchSubjects.Why"/> in words for the person. Null
+    /// until a reading was shown under the lease.
+    /// </summary>
+    public PrWatchSubjects? Handed { get; init; }
 
     public static readonly PrWatchStatus NotStarted = new(PrWatchState.NotStarted, null, null, PrFreshness.None, false, null, null, null, 0, null, 0, null);
 }
