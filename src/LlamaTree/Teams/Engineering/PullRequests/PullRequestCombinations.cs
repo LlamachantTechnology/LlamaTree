@@ -331,6 +331,8 @@ internal static partial class PullRequestCombinations
         if (beside.Count > 0)
             return Not($"The proposed resolution changes {beside.Count} file{(beside.Count == 1 ? "" : "s")} that were not in conflict ({string.Join(", ", beside.Take(10))}{(beside.Count > 10 ? "…" : "")}). That is more than settling the conflict: a person has to look.", HumanReview.ScopeExpansion);
         async Task<string?> TextAsync(string? blob) => blob != null && await Git(options, repo, ["cat-file", "blob", blob], ct, max: 8 << 20) is { Ok: true, Truncated: false } text ? text.Text : null;
+        // Every place git marked, with which side was taken there: what a diff against both sides doesn't show where one side was taken whole.
+        var places = new System.Text.StringBuilder();
         foreach (var path in combination.Conflicts)
         {
             if (!changed.Contains(path.Path)) return Not($"{path.Path} is as git left it, with the conflict still marked in it.", HumanReview.MarkersLeft);
@@ -361,8 +363,10 @@ internal static partial class PullRequestCombinations
                 default:
                     return Not($"Whether a line of {path.Path} as proposed that looks like a conflict marker is one that was left couldn't be told.", HumanReview.Unexplained);
             }
-            // Outside the places in conflict it is what git merged: nothing one side did elsewhere in the file is dropped or changed (BeyondAsync).
-            if (await BeyondAsync(options, repo, path, blob, ct) is { Why: { } beyond, Review: var reason }) return Not(beyond, reason ?? HumanReview.Unexplained);
+            // Outside the places in conflict it is what git merged: nothing one side did elsewhere in the file, or to whether it may be run, is dropped or changed (SettledAsync).
+            var settled = await SettledAsync(options, repo, path, mode, blob, auto, ct);
+            if (settled.Why is { } beyond) return Not(beyond, settled.Review ?? HumanReview.Unexplained);
+            places.Append(settled.Places);
         }
 
         var kept = PullRequestRefs.Disposable(combination.RunId, id);
@@ -382,8 +386,9 @@ internal static partial class PullRequestCombinations
         // of the working folder's: none of them can call a text a binary and so keep it out of what is shown.
         // And with no setting that can: every git here is started with the settings that leave what is a text to
         // the bytes (PullRequestHeads.Safe). "--text" is given too, though a diff against two parents goes by the settings alone.
-        var shown = await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "--cc", "--no-commit-id", "-p", "--text", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", commit], ct, max: 1 << 20);
-        var explanation = shown.Ok && !shown.Truncated ? options.DiffSeen?.Invoke(shown.Text) ?? shown.Text : "";
+        var shown = await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "--cc", "--no-commit-id", "-p", "--text", "--full-index", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", commit], ct, max: 1 << 20);
+        // Where a change is, by its numbers alone (Numbered), and every object by its whole id ("--full-index"): neither is left to a setting.
+        var explanation = shown.Ok && !shown.Truncated ? Numbered(options.DiffSeen?.Invoke(shown.Text) ?? shown.Text) : "";
         if (!shown.Ok || shown.Truncated || explanation.Trim().Length == 0)
             return Not("The proposed resolution can't be shown as a diff against both sides" + (shown.Truncated ? ": it is too much to show." : shown.ExitCode == 129 ? ": this git can't make a diff without the folder's attributes, which needs git 2.41 or later." : "."), HumanReview.Unexplained);
         // Every file in conflict here was read as text. A diff that says of one only that binary files differ shows nothing of it: that is never an explanation.
@@ -396,7 +401,7 @@ internal static partial class PullRequestCombinations
             return Not("Git couldn't keep the proposed resolution to be tested: " + keep.Error.Trim());
         return combination with
         {
-            Id = id, State = CombinationState.Resolved, Commit = commit, Tree = tree, Parents = [combination.Target, combination.Candidate], Ref = kept, Review = [], Explanation = explanation,
+            Id = id, State = CombinationState.Resolved, Commit = commit, Tree = tree, Parents = [combination.Target, combination.Candidate], Ref = kept, Review = [], Explanation = places.Length > 0 ? places + "\n" + explanation : explanation,
             Note = $"A resolution was proposed for {combination.Conflicts.Count} file{(combination.Conflicts.Count == 1 ? "" : "s")} and nothing else, as {GitIds.Short(commit)}: a commit made to be tested, which is never published. The diff shows what it chose against both sides.",
         };
     }
@@ -529,8 +534,9 @@ internal static partial class PullRequestCombinations
     private static async Task<string?> DiffAsync(PullRequestHeadsOptions options, string repo, string empty, string from, string to, CancellationToken ct)
     {
         string[] how = ["--no-commit-id", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--no-renames"];
-        if (await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "-p", .. how, GitService.PlainSubmoduleDiff, from, to, "--"], ct, max: 4 << 20) is not { Ok: true, Truncated: false } diff) return null;
-        var text = options.DiffSeen?.Invoke(diff.Text) ?? diff.Text;
+        if (await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "-p", "--full-index", .. how, GitService.PlainSubmoduleDiff, from, to, "--"], ct, max: 4 << 20) is not { Ok: true, Truncated: false } diff) return null;
+        // Where a change is, by its numbers alone, and every object by its whole id: neither is left to a setting (Numbered).
+        var text = Numbered(options.DiffSeen?.Invoke(diff.Text) ?? diff.Text);
         var said = text.Split('\n').Count(line => line.StartsWith("Binary files ", StringComparison.Ordinal));
         if (said == 0) return text;
         var counted = await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "--numstat", "-z", .. how, from, to, "--"], ct, max: 4 << 20);
