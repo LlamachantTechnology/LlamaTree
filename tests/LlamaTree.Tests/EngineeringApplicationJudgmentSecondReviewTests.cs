@@ -194,7 +194,8 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         Not(Only(Asked(Feature, twice, [], before, [Seen(Feature, before, "base-1") with { Completion = AppCompletion.Incomplete }])), "starting commit cut short");
         // A go of another task's, or one only looked at, is not a go at this.
         var foreign = Candidate() with { Goes = [.. twice.Goes!.Select(g => g with { TaskId = "t4" })] };
-        Not(Only(Asked(Feature, foreign, [], before, held)), "another task's goes");
+        // Nothing is a go at this then, and nothing was seen: it is still to be run, which is not for running again.
+        Not(Only(Asked(Feature, foreign, [], before, held)), "another task's goes", retry: false);
 
         // The starting commit goes wrong the same way: nothing new came with this change, and nothing is run again.
         var same = Starting().Troubled(Feature, "base-1", AppHostTrouble.Ended).Troubled(Feature, "base-2", AppHostTrouble.Ended);

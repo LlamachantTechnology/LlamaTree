@@ -67,26 +67,30 @@ internal static class AppJudge
     /// <summary>
     /// What exactly a failure is a judgment of, as a recorded exception has to name it
     /// (<see cref="ScenarioFact.Key"/>): a digest of the scenario, its version and the digest of all of it, the
-    /// commit the result is, every thing that failed (not the first alone) with how each stands to the starting
+    /// identity it is judged under (the scenario with everything it runs with: an exception for a failure with one
+    /// profile, driver or fixture never covers a failure with another), the commit the result is, every thing that failed (not the first alone) with how each stands to the starting
     /// commit (new or existing), and the starting commit with what it showed. So an exception for a defect that
     /// was there before never covers the same thing as a new regression, nor one more thing failing behind it, nor
     /// the same on another commit or another version. Being a digest it is no longer for more failing; what it is
-    /// of is given beside it in words (<see cref="AppScenarioResult.KeyParts"/>), each part bounded.
+    /// of is given beside it in words (<see cref="AppScenarioResult.KeyParts"/>), each part bounded. What was seen at
+    /// a thing that failed is no part of it, by design: a 404 where a 500 was seen before, at the same name, is the
+    /// same failure, and an exception recorded for the one covers the other.
     /// </summary>
+    /// <param name="identity">The <see cref="AppPinned.Identity"/> it is judged under.</param>
     /// <param name="failing">What failed, by name ("step/assertion") with its <see cref="AppFindingKind"/>. A set.</param>
     /// <param name="starting">The commit the run started from, where it was looked at, with the <see cref="AppFact"/> it showed.</param>
-    public static (string Key, IReadOnlyList<string> Parts) Key(string scenario, int version, string spec, string commit, IEnumerable<(string Name, string Kind)> failing, (string Commit, string State)? starting)
+    public static (string Key, IReadOnlyList<string> Parts) Key(string scenario, int version, string spec, string identity, string commit, IEnumerable<(string Name, string Kind)> failing, (string Commit, string State)? starting)
     {
         var failed = failing.Distinct().OrderBy(f => f.Name, StringComparer.Ordinal).ThenBy(f => f.Kind, StringComparer.Ordinal).ToList();
         var key = Canonical.Digest("appFailure", new JsonObject
         {
-            ["scenario"] = scenario, ["version"] = version, ["spec"] = spec, ["result"] = commit,
+            ["scenario"] = scenario, ["version"] = version, ["spec"] = spec, ["identity"] = identity, ["result"] = commit,
             ["starting"] = starting is { } s ? new JsonObject { ["commit"] = s.Commit, ["state"] = s.State } : null,
             ["failing"] = new JsonArray([.. failed.Select(f => (JsonNode)new JsonObject { ["name"] = f.Name, ["kind"] = f.Kind })]),
         });
         return (key,
         [
-            "scenario " + Show(scenario), "version " + Count(version), "specification " + Show(spec), "result " + Show(commit),
+            "scenario " + Show(scenario), "version " + Count(version), "specification " + Show(spec), "identity " + Show(identity), "result " + Show(commit),
             starting is { } from ? $"starting commit {Show(from.Commit)} {from.State}" : "starting commit not looked at",
             .. failed.Select(f => $"{Show(f.Name)} {f.Kind}"),
         ]);
@@ -263,8 +267,11 @@ internal static class AppJudge
         var otherProcess = process != null && e.Observed.Process != null && process != e.Observed.Process;
         var wrong = otherBuild || otherProcess;
         var put = e.Cleanup == AppCleanup.Complete && host.Cleanup == AppCleanup.Complete;
+        // A go in which the host itself saw the application not run as it should didn't go to its end, whatever its driver says of it.
+        var completion = host.Trouble != null && e.Completion == AppCompletion.Complete ? AppCompletion.Incomplete : e.Completion;
         AppAttempt Attempt(string outcome, IReadOnlyList<AppCompared> compared, bool whole = false) =>
-            new(e.EvidenceId, e.InvocationId, e.Fingerprint, outcome, reasons, compared, e.Observed.Process, e.Observed.Build, wrong, host.Sequence, e.Completion, whole);
+            new(e.EvidenceId, e.InvocationId, e.Fingerprint, outcome, reasons, compared, e.Observed.Process, e.Observed.Build, wrong, host.Sequence, completion, whole);
+        if (host.Trouble != null) Why(AppReason.Trouble, Troubled(host.Trouble));
         // A go whose observations are not compared at all: they are kept to be shown, and count for nothing.
         IReadOnlyList<AppCompared> Kept() => [.. expected.Select(x => seen.TryGetValue(x.Step + "/" + x.Id, out var a) ? new AppCompared(x.Step, x.Id, AppCompare.NotCounted, Show(x.Expected), Show(a.Actual), a.Outcome) : new AppCompared(x.Step, x.Id, AppCompare.Missing, Show(x.Expected), null, null))];
 
@@ -298,7 +305,7 @@ internal static class AppJudge
         }
 
         // Every thing the scenario expects, in the approved order, compared here with what was approved.
-        var ended = e.Completion == AppCompletion.Complete;
+        var ended = completion == AppCompletion.Complete;
         // A request that got no reply has no status, and then nothing of that step was seen: whatever else is written for it is not something that differs.
         var silent = spec.Driver != AppDriverName.Http ? []
             : e.Assertions.Where(a => a.Id == "status" && a.Outcome != AssertionOutcome.NotObserved && a.Actual == "null").Select(a => a.Step).ToHashSet(StringComparer.Ordinal);
@@ -357,9 +364,27 @@ internal static class AppJudge
         return (Attempt(outcome, compared, ended && put), null);
     }
 
-    /// <summary>What the host's go was for that is not what is asked about, in words; null when it is a go at exactly this.</summary>
+    /// <summary>How the host saw the application not run as it should, in words.</summary>
+    private static string Troubled(string trouble) => trouble switch
+    {
+        AppHostTrouble.Ended => "the host saw that the application ended while its driver was at it",
+        AppHostTrouble.NotReady => "the host started the application and it never became ready",
+        AppHostTrouble.Unresponsive => "the host saw the driver run out of time with the application no longer answering",
+        _ => $"the host saw the application not run as it should ({Shown(trouble)})",
+    } + ": by the host's own word, whatever was delivered.";
+
+    /// <summary>
+    /// What the host's go was for that is not what is asked about, in words; null when it is a go at exactly this: of
+    /// this run, task and go at the task, for this purpose, of this commit and tree, by this profile, for this
+    /// scenario with what it is pinned with. A go started only to look at something is a go at nothing.
+    /// </summary>
     private static string? Elsewhere(AppHostGo go, AppPinned pinned, AppTarget target) =>
-        go.Commit != target.Commit ? $"it built the commit {Shown(go.Commit)}, and {GitIds.Short(target.Commit)} is asked about."
+        go.Purpose == CheckPurpose.Diagnostic ? "it was started only to look at something. What such a go shows is for whoever asked to look, and is evidence of nothing."
+        : go.RunId != target.RunId ? "it was started for another run."
+        : go.TaskId != target.TaskId ? "it was started for another task of the run."
+        : go.AttemptId != target.AttemptId ? "it was started for another go at the task."
+        : go.Purpose != target.Purpose ? $"it was started as {Shown(go.Purpose)}, and what is asked about is the {Shown(target.Purpose)}."
+        : go.Commit != target.Commit ? $"it built the commit {Shown(go.Commit)}, and {GitIds.Short(target.Commit)} is asked about."
         : go.Tree != target.Tree ? "the tree it built is not the tree that is asked about."
         : go.Profile != pinned.Spec.Profile ? $"it built and started by the profile {Shown(go.Profile)}, and the scenario is approved with {pinned.Spec.Profile}."
         : go.Identity != pinned.Identity ? "it was started for another scenario, or for this one with other things pinned, than the one that is asked about."
@@ -387,12 +412,19 @@ internal static class AppJudge
         private static string Some(SortedSet<string> seen) => seen.Count <= 3 ? string.Join(" or ", seen) : $"{string.Join(" or ", seen.Take(3))} or {Count(seen.Count - 3)} more";
     }
 
-    private sealed record Side(string State, string Quality, IReadOnlyList<AppAttempt> Attempts, IReadOnlyList<AppRejected> Rejected, IReadOnlyList<AppWhy> Reasons, IReadOnlyList<Tally> Tallies)
+    private sealed record Side(string State, string Quality, IReadOnlyList<AppAttempt> Attempts, IReadOnlyList<AppRejected> Rejected, IReadOnlyList<AppWhy> Reasons, IReadOnlyList<Tally> Tallies, IReadOnlyList<AppHostGo> Troubles)
     {
+        /// <summary>Whether the application was seen to run to the scenario's end here: a go on what the host built and started for it that went to its end, was put away, and came to something, held or failed.</summary>
+        public bool Ran => Attempts.Any(Settles);
+        /// <summary>The goes of this in which the host itself saw <paramref name="trouble"/>.</summary>
+        public IReadOnlyList<string> In(string trouble) => [.. Troubles.Where(g => g.Trouble == trouble).Select(g => g.InvocationId)];
         public IEnumerable<Tally> Failing => Tallies.Where(t => t.Failed.Count > 0 && !t.Contradicted);
         public bool Fails(string name) => Failing.Any(t => t.Name == name);
         public bool Holds(string name) => Tallies.Any(t => t.Name == name && t.Held.Count > 0 && t.Failed.Count == 0);
     }
+
+    /// <summary>Whether <paramref name="a"/> settles what came before it: whole, and come to something. A go that went to its end and didn't see everything settles nothing.</summary>
+    private static bool Settles(AppAttempt a) => a.Whole && a.Outcome is AppFact.Passed or AppFact.Failed;
 
     private static readonly string[] ForeignParts = [AppStale.Run, AppStale.Task, AppStale.Purpose], RegisteredParts = [AppStale.Profile, AppStale.Driver, AppStale.Environment];
     private static readonly string[] Untrusted = [AppReason.Unreadable, AppReason.DuplicateResult, AppReason.UnexpectedAssertion, AppReason.WrongOrder, AppReason.ExpectedDiffers];
@@ -423,7 +455,9 @@ internal static class AppJudge
             }
             if (o.Scenario != null && o.Scenario != e.Scenario)
                 rejected.Add(Reject(e.EvidenceId, e.InvocationId, AppReason.Foreign, $"It says it is of the scenario {e.Scenario}, and the go it was delivered by was started for {o.Scenario}.", [AppStale.Scenario]));
-            else if (o.Invocation != null && o.Invocation != e.InvocationId)
+            else if (string.IsNullOrEmpty(o.Invocation))
+                rejected.Add(Reject(e.EvidenceId, e.InvocationId, AppReason.TargetUnproven, $"Whoever passed it on doesn't say which go delivered it. Which go that was is the host's to say: the id a delivery carries is its own word, and picks no go of the host's.", []));
+            else if (o.Invocation != e.InvocationId)
                 rejected.Add(Reject(e.EvidenceId, e.InvocationId, AppReason.Foreign, $"It says it is of the go {e.InvocationId}, and the go it was delivered by is {o.Invocation}.", []));
             else whole.TryAdd(e.Fingerprint, e);
         }
@@ -477,7 +511,7 @@ internal static class AppJudge
                 };
             }
 
-        // What was seen counts as held or failed only from a go that went to its end. What differed elsewhere is kept apart, to be shown.
+        // What was seen counts as held or failed only from a go that went to its end, by its own word and by the host's. What differed elsewhere is kept apart, to be shown.
         var tallies = expected.Select(x => new Tally(x)).ToList();
         foreach (var a in attempts)
             foreach (var c in a.Assertions)
@@ -503,8 +537,16 @@ internal static class AppJudge
 
         // A go that met something else than the host started, or left something behind, says the machine was not as it should be then.
         // What passed is gone by only once a later go by the host went whole: later by the host's count of its goes, never by what was delivered when.
-        var open = attempts.Where(a => a.WrongBuild || a.Reasons.Any(r => r.Code == AppReason.FailedCleanup))
-            .Where(a => !attempts.Any(b => b.Whole && b.Sequence > a.Sequence)).ToList();
+        // A go the host couldn't put away is one whatever was delivered for it, or wasn't, and whatever it was a go at: it is the host's own word of its own machine.
+        var open = (target.Goes ?? []).Where(g => g.Cleanup != AppCleanup.Complete).Select(g => (g.InvocationId, g.Sequence))
+            .Concat(attempts.Where(a => a.WrongBuild || a.Reasons.Any(r => r.Code == AppReason.FailedCleanup)).Select(a => (a.InvocationId, a.Sequence)))
+            .Where(g => !attempts.Any(b => Settles(b) && b.Sequence > g.Sequence))
+            .Select(g => g.InvocationId).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+        // Where the host itself saw the application not run as it should, in goes that are goes at this.
+        var troubles = (target.Goes ?? []).Where(g => g.Trouble != null && Elsewhere(g, pinned, target) == null)
+            .GroupBy(g => g.InvocationId, StringComparer.Ordinal).Where(g => g.Count() == 1).Select(g => g.Single()).OrderBy(g => g.InvocationId, StringComparer.Ordinal).ToList();
+        foreach (var g in troubles.Where(g => !attempts.Any(a => a.InvocationId == g.InvocationId)))
+            reasons.Add(Because(AppReason.Trouble, $"In the go {g.InvocationId} {where}: {Troubled(g.Trouble!)}"));
 
         var contradicted = tallies.Where(t => t.Contradicted).ToList();
         var disputed = attempts.Any(a => a.Assertions.Any(c => c.Result == AppCompare.Disputed));
@@ -521,9 +563,9 @@ internal static class AppJudge
             state = untrusted || open.Count > 0 ? AppFact.Inconclusive : AppFact.Passed;
             if (corrupt) reasons.Add(Because(AppReason.Unattributed, $"Something delivered {where} can't be read and names no scenario: it may be of this one, so the go that passed is not all that is known."));
             if (open.Count > 0)
-                reasons.Add(Because(AppReason.Unsuperseded, $"In the go {Names(open.Select(a => a.InvocationId))} {where} something else answered than the host started, or something it started was left: and no later go by the host went to its end, on what the host built and started for it, with everything put away. What passed beside it is not gone by until one does."));
+                reasons.Add(Because(AppReason.Unsuperseded, $"In the go {Names(open)} {where} something else answered than the host started, or something it started was left: and no later go by the host went to its end, on what the host built and started for it, with everything put away, and came to something. What passed beside it is not gone by until one does."));
         }
-        else if (attempts.Any(a => a.Outcome == AppFact.Inconclusive) || untrusted || kept.Any(r => r.Code is AppReason.NotRegistered or AppReason.TargetUnproven or AppReason.NotTheHosts)) state = AppFact.Inconclusive;
+        else if (attempts.Any(a => a.Outcome == AppFact.Inconclusive) || untrusted || troubles.Count > 0 || kept.Any(r => r.Code is AppReason.NotRegistered or AppReason.TargetUnproven or AppReason.NotTheHosts)) state = AppFact.Inconclusive;
         else if (attempts.Count > 0) state = AppFact.Cancelled;
         else if (kept.Any(r => r.Code == AppReason.Stale)) state = AppFact.Stale;
         else
@@ -538,10 +580,15 @@ internal static class AppJudge
             : state is AppFact.Inconclusive or AppFact.Cancelled ? AppEvidenceQuality.Unreliable
             : rests.Any(a => a.Assertions.All(c => c.Result is AppCompare.Held or AppCompare.Failed) && a.Reasons.All(r => r.Code == AppReason.OutcomeDisagrees)) ? AppEvidenceQuality.Complete
             : AppEvidenceQuality.Incomplete;
-        return new Side(state, quality, attempts, kept, reasons, tallies);
+        return new Side(state, quality, attempts, kept, reasons, tallies, troubles);
     }
 
     // ---------------------------------------------------------------- one scenario
+
+    /// <summary>The step a finding that the application itself doesn't run is named by ("application/ended"). A scenario may have a step of this name, and nothing a driver is asked to see there is called as an <see cref="AppHostTrouble"/> is (status, capture.x, json.x and the like), so the two names never meet.</summary>
+    private const string Application = "application";
+    /// <summary>In how many goes of their own something has to be seen before it is a finding a repair is given for.</summary>
+    private const int Enough = 2;
 
     private static string IntentText(string intent) => intent switch { AppIntent.BugFix => "bug fix", AppIntent.Refactor => "refactor", _ => "feature" };
 
@@ -554,14 +601,18 @@ internal static class AppJudge
     private static IReadOnlyList<AppHeld> Held(AppJudgeRequest request, string id) => [.. (request.Approved ?? []).Where(h => h.Id == id)];
 
     /// <summary>What keeps <paramref name="spec"/> from being one the run approved, in words; null when it is exactly one of them.</summary>
-    private static string? Unapproved(AppJudgeRequest request, AppSpec spec)
+    private static string? Unapproved(AppJudgeRequest request, AppPinned pinned)
     {
+        var spec = pinned.Spec;
         if (request.Approved == null) return "The run doesn't say which scenarios it approved, so nothing says this is one of them.";
         var held = Held(request, spec.Id);
         return held.Count == 0 ? $"{Shown(spec.Id)} is not a scenario the run approved."
             : held.Count > 1 ? $"The run's references name {Shown(spec.Id)} more than once: which of them is meant isn't known."
             : held[0].Version != spec.Version ? $"The run approved version {Count(held[0].Version)} of {Shown(spec.Id)}, and what was asked about is version {Count(spec.Version)}."
             : held[0].Digest != spec.Digest || held[0].Required != spec.Required ? $"The run approved other content under the name {Shown(spec.Id)} and the version {Count(spec.Version)} than what was asked about: it is not the scenario that was approved."
+            : held[0].Identity == null ? $"The run recorded nothing of what it was approved to run with (profile, driver, fixture), so nothing says what was asked about is that. An approval kept before that was noted is not judged on: {Shown(spec.Id)} is approved again first."
+            : held[0].Identity != pinned.Identity ? $"The run recorded that {Shown(spec.Id)} was approved to run with something else (another profile, driver or fixture) than what is asked about. Nothing seen with anything else counts for it."
+            : pinned.Identity != AppPinned.IdentityOf(spec.Digest, pinned.Environment) ? $"What {Shown(spec.Id)} is said to be pinned with is not what its identity is of: it is not the scenario the run approved to run with something else, nor any other."
             : held[0].Voided ? "Its approval no longer counts: whoever approved it has since been given the change to write. It stays what it was, and it is not judged until someone who may approves it again."
             : null;
     }
@@ -596,9 +647,9 @@ internal static class AppJudge
         var held = Held(request, spec.Id);
         if (!spec.Pinned || spec.Problem != null || AppActions.Expected(spec).Count == 0)
             return Unjudged(asked, target, AppReason.NotApproved, "The scenario is not pinned and approved as its driver can be given it, so no evidence can be of it.", held);
-        if (Unapproved(request, spec) is { } unapproved) return Unjudged(asked, target, AppReason.NotApproved, unapproved, held);
+        if (Unapproved(request, pinned) is { } unapproved) return Unjudged(asked, target, AppReason.NotApproved, unapproved, held);
         if (target.Problem is { } unsaid) return Unjudged(asked, target, AppReason.TargetNotSaid, "What was asked about is not an identity. " + unsaid, held);
-        var environment = asked.Environment ?? pinned.Environment;
+        var environment = pinned.Environment;
         var side = Look(pinned, environment, target, observations, corrupt, "on the result");
         var unbound = request.Starting == null ? null : Unbound(request.Starting, target);
         var before = request.Starting != null && unbound == null ? Look(pinned, environment, request.Starting, baseline, baseCorrupt, "on the commit the run started from") : null;
@@ -619,6 +670,22 @@ internal static class AppJudge
             else if (t.Failed.Count == 0 && t.Loose.Count > 0)
                 findings.Add(new AppFinding(t.Expected.Step, t.Expected.Id, AppFindingKind.Unconfirmed, Show(t.Expected.Expected), t.LooseActual, null, t.Loose.Count));
         }
+        // An application the host itself saw not run, the same way in go after go: a finding against the result where it is seen to run on the
+        // commit the run started from, something that was there before where the host saw the same there, and otherwise trouble like any other.
+        // Never by a delivery's word: a driver that says it was cut short says nothing of why.
+        var down = new List<(string Trouble, IReadOnlyList<string> Goes, IReadOnlyList<string> There)>();
+        foreach (var trouble in AppHostTrouble.All)
+        {
+            var (goes, there) = (side.In(trouble), before?.In(trouble) ?? []);
+            if (goes.Count < Enough) continue;
+            if (there.Count >= Enough) down.Add((trouble, goes, there));
+            else if (there.Count == 0 && before?.Ran == true) down.Add((trouble, goes, []));
+        }
+        // A go that ran to the end and held beside goes in which the application went down: two things that don't agree.
+        var ranToo = down.Count > 0 && side.Attempts.Any(a => a.Outcome == AppFact.Passed);
+        if (!ranToo)
+            findings.InsertRange(0, down.Select(d => new AppFinding(Application, d.Trouble, d.There.Count > 0 ? AppFindingKind.Existing : AppFindingKind.New,
+                "the application runs to the end of the scenario", Troubled(d.Trouble), d.There.Count > 0 ? Troubled(d.Trouble) : null, d.Goes.Count)));
         var fresh = findings.Where(f => f.Kind == AppFindingKind.New).ToList();
         var old = findings.Where(f => f.Kind == AppFindingKind.Existing).ToList();
 
@@ -631,6 +698,25 @@ internal static class AppJudge
             state = AppFact.Inconclusive;
             reasons.RemoveAll(r => r.Code == AppReason.MissingEvidence);
             Why(AppReason.UnsupportedEnvironment, unavailable.Why ?? $"The {spec.Driver} driver is not on this machine in the version {spec.Id} was approved with.");
+        }
+        var (downNew, downOld) = (down.Where(d => d.There.Count == 0).ToList(), down.Where(d => d.There.Count > 0).ToList());
+        var stopped = !ranToo && downNew.Count > 0;
+        var stoppedBefore = !ranToo && !stopped && downOld.Count > 0 && state != AppFact.Failed;
+        if (ranToo)
+        {
+            state = AppFact.Inconclusive;
+            Why(AppReason.Contradictory, $"The application ran to the end of the scenario and held in {Names(side.Attempts.Where(a => a.Outcome == AppFact.Passed).Select(a => a.InvocationId))}, and in {Names(down.SelectMany(d => d.Goes))} it didn't run: {string.Join(" ", down.Select(d => Troubled(d.Trouble)))} Neither is picked: a person has to look at why they differ.");
+        }
+        else if (stopped || stoppedBefore)
+        {
+            // What each of those goes says for itself is said once, here, for all of them.
+            if (side.Troubles.All(g => down.Any(d => d.Trouble == g.Trouble))) reasons.RemoveAll(r => r.Code == AppReason.Trouble);
+            reasons.RemoveAll(r => r.Code == AppReason.MissingEvidence);
+            state = stopped ? AppFact.Failed : AppFact.Inconclusive;
+            foreach (var d in downNew)
+                Why(AppReason.DoesNotRun, $"In {Goes(d.Goes.Count)} on the result ({Names(d.Goes)}) {Troubled(d.Trouble)} On the commit the run started from it ran to the end of the scenario, and the host saw nothing of the kind there: the application doesn't run with this change.");
+            if (stoppedBefore)
+                Why(AppReason.PreexistingFailure, $"In {Goes(downOld.Sum(d => d.Goes.Count))} on the result ({Names(downOld.SelectMany(d => d.Goes))}) {string.Join(" ", downOld.Select(d => Troubled(d.Trouble)))} The host saw the same on the commit the run started from too ({Names(downOld.SelectMany(d => d.There))}): nothing new came with this change, and the application didn't run before it either.");
         }
         // What the kind of work asks of the starting commit decides what a pass on the result shows, and whose a failure is.
         var baselineNeeded = false;
@@ -675,7 +761,7 @@ internal static class AppJudge
             Why(AppReason.PreexistingFailure, $"Everything that fails on the result ({Names(old.Select(f => f.Name))}) failed on the commit the run started from too: nothing new came with this change, and the scenario describes no behaviour to keep. Change the scenario (a new version), or call the work a bug fix.");
         }
         // What can't be seen to hold can't pass, by any number of goes: said for what it is, before anything is run and after.
-        var unjudgeable = blind.Count > 0 && state != AppFact.Failed && !onlyOld;
+        var unjudgeable = blind.Count > 0 && state != AppFact.Failed && !onlyOld && !stoppedBefore && !ranToo;
         if (unjudgeable)
         {
             state = AppFact.Inconclusive;
@@ -686,7 +772,8 @@ internal static class AppJudge
         // ---- whether a repair may be given it: only a failure the change owes, on the right build, seen twice ----
         // A refactor owes what is new, and new is known only where the starting commit was seen to hold it; a bug fix and a feature owe every failure.
         var owed = spec.Intent == AppIntent.Refactor ? fresh : [.. fresh, .. old];
-        var proven = spec.Intent == AppIntent.Refactor ? [.. owed.Where(f => before?.Holds(f.Name) == true)] : owed;
+        // That the application doesn't run is new only where it was seen to run before, whatever the kind of work: it is owed and proven as it stands.
+        var proven = spec.Intent == AppIntent.Refactor ? [.. owed.Where(f => f.Step == Application || before?.Holds(f.Name) == true)] : owed;
         var twice = proven.Where(f => f.Seen >= 2).Select(f => f.Name).ToList();
         AppRepair Repair(bool eligible, string code, string why, bool retry = false) => new(eligible, code, why, eligible ? twice : [], retry);
         bool Has(string code) => reasons.Any(r => r.Code == code);
@@ -700,6 +787,7 @@ internal static class AppJudge
             AppFact.Stale => Repair(false, AppRepairCode.Stale, "No repair is started: what there is, is of something that has changed since. The scenario is to be run on what is asked about now.", true),
             AppFact.Cancelled => Repair(false, AppRepairCode.Cancelled, "No repair is started: the go was stopped, which says nothing of the application."),
             AppFact.Pending => Repair(false, baselineNeeded ? AppRepairCode.Baseline : AppRepairCode.Pending, baselineNeeded ? "No repair is started: the scenario is to be run on the commit the run started from first." : "No repair is started: nothing has been seen yet.", baselineNeeded),
+            _ when stoppedBefore => Repair(false, AppRepairCode.ExistingDefect, "No repair is started, and running it again changes nothing: the application didn't run before this change either, and that alone is no regression of it."),
             _ when onlyOld => Repair(false, AppRepairCode.ExistingDefect, "No repair is started, and running it again changes nothing: what fails failed before this change, and an old failure alone is no regression of it."),
             _ when unjudgeable => Repair(false, AppRepairCode.NotJudgeable, "No repair is started, and running it again changes nothing: this is for whoever designs the scenario, which has to expect something that can be seen (a new version)."),
             _ when Has(AppReason.Contradictory) => Repair(false, AppRepairCode.Contradictory, "No repair is started: the goes don't agree, and a person has to look at why before anyone is asked to change the code."),
@@ -709,19 +797,21 @@ internal static class AppJudge
             _ => Repair(false, AppRepairCode.Infrastructure, "No repair is started: this is trouble with what runs the test, never a writer's work. It may be run again, only as a new go from a new fixture.", true),
         };
 
-        var quality = state == side.State || side.State == AppFact.Passed || onlyOld ? side.Quality : AppEvidenceQuality.None;
+        var quality = stopped && side.State != AppFact.Failed ? AppEvidenceQuality.Complete : state == side.State || side.State == AppFact.Passed || onlyOld ? side.Quality : AppEvidenceQuality.None;
         var first = fresh.FirstOrDefault() ?? old.FirstOrDefault();
         var key = state == AppFact.Failed && first != null
-            ? Key(spec.Id, spec.Version, spec.Digest, target.Commit, [.. fresh.Concat(old).Select(f => (f.Name, f.Kind))], before == null ? null : (request.Starting!.Commit, before.State))
+            ? Key(spec.Id, spec.Version, spec.Digest, pinned.Identity, target.Commit, [.. fresh.Concat(old).Select(f => (f.Name, f.Kind))], before == null ? null : (request.Starting!.Commit, before.State))
             : ((string Key, IReadOnlyList<string> Parts)?)null;
 
         // ---- in words: the same for the same facts ----
-        string Kind(AppFinding f) => f.Kind == AppFindingKind.Existing ? $"it failed on the commit the run started from too ({f.Before} was seen there)"
+        string Kind(AppFinding f) => f.Step == Application ? (f.Kind == AppFindingKind.Existing ? "the host saw the same on the commit the run started from too" : "new with this change: on the commit the run started from it ran to the end of the scenario")
+            : f.Kind == AppFindingKind.Existing ? $"it failed on the commit the run started from too ({f.Before} was seen there)"
             : before?.Holds(f.Name) == true ? "new with this change: it held on the commit the run started from"
             : "nothing shows it failing on the commit the run started from";
         var said = new List<string> { Head(spec, target, state, spec.Required) };
         foreach (var f in findings)
-            said.Add(f.Kind == AppFindingKind.Corrected ? $"{f.Name} failed on the commit the run started from ({f.Before} was seen, {f.Expected} is expected) and holds on the result."
+            said.Add(f.Step == Application ? $"In {Goes(f.Seen)} on the result {f.Actual} {Kind(f)}."
+                : f.Kind == AppFindingKind.Corrected ? $"{f.Name} failed on the commit the run started from ({f.Before} was seen, {f.Expected} is expected) and holds on the result."
                 : f.Kind == AppFindingKind.Unconfirmed ? $"At {f.Name} the approved scenario expects {f.Expected} and {f.Actual} was seen, {(f.Seen == 1 ? "once" : Count(f.Seen) + " times")}, only in a delivery that is not gone by or in a go that didn't go to its end: it is shown, and it is no failure and nothing a repair is given for."
                 : $"At {f.Name} the approved scenario expects {f.Expected} and {f.Actual} was seen, in {Goes(f.Seen)}: {Kind(f)}.");
         if (state == AppFact.Passed)

@@ -60,6 +60,8 @@ internal static class AppReason
     public const string Unsuperseded = "unsuperseded";
     /// <summary>The host started the go for something else (another commit, tree, profile or scenario), lists it twice, or says another process answered than the delivery says.</summary>
     public const string NotTheHosts = "notTheHosts";
+    /// <summary>The host itself saw the application not run as it should in a go (<see cref="AppHostTrouble"/>): what that go shows counts for nothing by itself.</summary>
+    public const string Trouble = "applicationTrouble";
 
     // ---- the scenario and what was asked ----
     /// <summary>The scenario is not pinned and approved, or its driver can't be given it: evidence can't be of it.</summary>
@@ -112,6 +114,7 @@ internal static class AppReason
         Unattributed => "A result that can't be read may be of this scenario.",
         Unsuperseded => "A go met another build or left something running, and no later whole go came after it.",
         NotTheHosts => "A result is not of a go as the host started it.",
+        Trouble => "The host saw the application not run as it should in a go.",
         NotApproved => "The scenario is not approved as it would have to be.",
         DuplicateScenario => "Two scenarios were given under one name.",
         TargetNotSaid => "What was asked about is not said exactly.",
@@ -253,8 +256,9 @@ internal interface IAppVouched
 }
 
 /// <summary>
-/// What the host itself says of one go of a driver it started: which go, of what, and what answered. Made from the
-/// session the host ran (<see cref="Of"/>), never from anything a driver or an application delivered. Every go has a
+/// What the host itself says of one go of a driver it started: which go, of what, and what answered. Made only of
+/// a go the session host vouches for (<see cref="Of"/>): never of a session's report, which checks nothing and can be
+/// had before the session was driven or stopped, and never of anything a driver or an application delivered. Every go has a
 /// session of its own, and so a build of its own: two goes at one commit are built twice, and need not come to the
 /// same digest.
 /// </summary>
@@ -269,11 +273,9 @@ internal interface IAppVouched
 internal sealed record AppHostGo(string InvocationId, string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Tree, string Profile, string Identity, AppObserved Observed, long Sequence, string Cleanup, string? Trouble = null)
 {
     /// <summary>The host's entry for a go it vouches for; null for one it doesn't, which is then no go at all.</summary>
-    public static AppHostGo? Of(IAppVouched? vouched) => null;   // shape only: it isn't there yet
-
-    /// <summary>What <paramref name="report"/> says of the go the host ran for <paramref name="request"/>, as the host's <paramref name="sequence"/>th.</summary>
-    public static AppHostGo Of(AppSessionRequest request, AppSessionReport report, long sequence) =>
-        new(report.InvocationId, request.RunId ?? "", request.TaskId ?? "", request.AttemptId ?? "", request.Purpose ?? "", report.Build?.Commit ?? "", report.Build?.Tree ?? "", request.Pinned.Spec.Profile, request.Pinned.Identity, report.Observed, sequence, report.Cleanup);
+    public static AppHostGo? Of(IAppVouched? vouched) => vouched == null ? null
+        : new(vouched.InvocationId, vouched.RunId, vouched.TaskId, vouched.AttemptId, vouched.Purpose, vouched.Commit, vouched.Tree, vouched.Profile, vouched.Identity,
+            new AppObserved(vouched.Process, vouched.Build), vouched.Sequence, vouched.Cleanup, vouched.Trouble);
 }
 
 /// <summary>
@@ -302,8 +304,11 @@ internal sealed record AppTarget(string RunId, string TaskId, string AttemptId, 
 internal sealed record AppHeld(string Id, int Version, string Digest, bool Required, bool Voided, string? Identity = null)
 {
     /// <summary>What <paramref name="run"/> is held to or warned by now.</summary>
-    public static IReadOnlyList<AppHeld> Of(EngineeringRun run) =>
-        [.. EngineeringReferences.Approved(run).Select(r => new AppHeld(r.Id, r.Version, r.Digest, r.Required, EngineeringReferences.Voided(run, r)))];
+    public static IReadOnlyList<AppHeld> Of(EngineeringRun run)
+    {
+        var record = AppRunRecord.Of(run);
+        return [.. record.Approved.Select(r => new AppHeld(r.Id, r.Version, r.Digest, r.Required, EngineeringReferences.Voided(run, r), record.Identities.GetValueOrDefault(AppRunRecord.Key(r.Id, r.Version))))];
+    }
 }
 
 /// <summary>
@@ -311,8 +316,7 @@ internal sealed record AppHeld(string Id, int Version, string Digest, bool Requi
 /// name and by nothing else (<see cref="AppCollection.Of"/>): nobody who asks can call a held-back case disclosed.
 /// </summary>
 /// <param name="Scenario">The scenario, pinned and approved.</param>
-/// <param name="Environment">The environment registered for it on this run; null for the one it was pinned with (<see cref="AppPinned.Environment"/>).</param>
-internal sealed record AppAsked(AppPinned Scenario, string? Environment = null);
+internal sealed record AppAsked(AppPinned Scenario);
 
 /// <summary>
 /// One thing that was delivered as evidence: the evidence, or why it can't be read. What the host itself knows of
@@ -363,7 +367,7 @@ internal sealed record AppCompared(string Step, string Id, string Result, string
 /// <param name="Reasons">What its evidence is worth.</param>
 /// <param name="WrongBuild">Whether something else answered than the host built and started for this go (another build, or another process): it blocks, and nothing it saw is compared.</param>
 /// <param name="Sequence">Where the go comes among the host's goes (<see cref="AppHostGo.Sequence"/>).</param>
-/// <param name="Completion">An <see cref="AppCompletion"/>, as the go says of itself. What a go that didn't go to its end saw counts neither as held nor as failed.</param>
+/// <param name="Completion">An <see cref="AppCompletion"/>, as the go says of itself; incomplete where the host saw the application not run as it should, whatever the go says. What a go that didn't go to its end saw counts neither as held nor as failed.</param>
 /// <param name="Whole">Whether it is a go that settles what came before it: what the host built and started for it answered, it went to its end, and everything it started was put away, by the driver's word and by the host's.</param>
 internal sealed record AppAttempt(string EvidenceId, string InvocationId, string Fingerprint, string Outcome, IReadOnlyList<AppWhy> Reasons, IReadOnlyList<AppCompared> Assertions,
     string? Process, string? Build, bool WrongBuild, long Sequence, string Completion, bool Whole);

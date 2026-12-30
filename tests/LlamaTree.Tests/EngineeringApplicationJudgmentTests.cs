@@ -585,7 +585,7 @@ public class EngineeringApplicationJudgmentTests
         Assert.Equal(result.Key, result.Fact.Key);
         Assert.Equal(
         [
-            "scenario booking.overlap", "version 1", "specification " + Feature.Spec.Digest, "result " + Result, "starting commit not looked at",
+            "scenario booking.overlap", "version 1", "specification " + Feature.Spec.Digest, "identity " + Feature.Identity, "result " + Result, "starting commit not looked at",
             "unchanged/json.count new",
         ], result.KeyParts);
         // The same failure delivered in another order, or seen in one more go, is the same judgment.
