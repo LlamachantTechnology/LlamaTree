@@ -222,8 +222,10 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     }
 
     /// <summary>
-    /// Keeps them, when they changed and this window holds the lease. Written for the watch, so not while the person has it paused or
-    /// stopped: the count is in this window meanwhile, and is kept at the next write that is taken.
+    /// Keeps them, when they changed and this window holds the lease. Written for the watch; where the journal refuses that because the
+    /// person paused the watch or a recovery holds it, the numbers are kept all the same, under the lease and for no watch (which the
+    /// journal takes from a holder): they are of requests that were sent, and a restart is not to give them back. Not once the person
+    /// stopped the watch: then its counting is being removed.
     /// </summary>
     private void Persist()
     {
@@ -233,21 +235,27 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             string value;
             lock (gate) value = $"v1 {spent.ToString(CultureInfo.InvariantCulture)} {(limitedUntil > Now ? limitedUntil.ToUnixTimeSeconds() : 0).ToString(CultureInfo.InvariantCulture)} {limitedFor ?? "-"}";
             if (value == keptAs || Owner.Journal.Read() is not { Problem: null } view) return;
-            if (Owner.Journal.Cursor(CounterName, (view.State.Cursor(CounterName)?.Sequence ?? 0) + 1, value, new JournalWrite(Under: lease, Watch: Link.Fingerprint)).Ok) keptAs = value;
+            var number = (view.State.Cursor(CounterName)?.Sequence ?? 0) + 1;
+            var answer = Owner.Journal.Cursor(CounterName, number, value, new JournalWrite(Under: lease, Watch: Link.Fingerprint));
+            if (answer.Code is JournalCode.PausedByPerson or JournalCode.PersonOnly) answer = Owner.Journal.Cursor(CounterName, number, value, new JournalWrite(Under: lease));
+            if (answer.Ok) keptAs = value;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
     }
 
-    /// <summary>Forgets what was kept of the pull request's pages and of its counting. Whoever can, does: it needs no lease.</summary>
-    private void Forget()
+    /// <summary>
+    /// Forgets what was kept of the pull request's pages and of its counting, and removes their cursors from the journal: as the
+    /// person where the person unlinks here (<paramref name="by"/>; no lease is needed, and it is not refused for a watch the person
+    /// stopped), and under the lease where this window holds it and finds the watch unlinked from another. Whoever can, does.
+    /// </summary>
+    private void Forget(PrPersonAct? by = null)
     {
         try
         {
-            Reads.Store.Drop(Link.Fingerprint);
-            // Not written for the watch: this is the clearing up after the person stopped it.
-            // SWITCH HERE to removing the cursor once the journal can (it is adding a way to): until then it names nothing.
-            if (Owner?.Journal.Read() is { Problem: null } view && view.State.Cursor(CounterName) is { } kept && kept.Value != "v1 0 0 -")
-                Owner.Journal.Cursor(CounterName, kept.Sequence + 1, keptAs = "v1 0 0 -", Owner.Lease is { } lease ? new JournalWrite(Under: lease) : null);
+            Reads.Store.Forget(Link.Fingerprint, by != null);
+            keptAs = null;
+            var how = by != null ? new JournalWrite(Actor: ReferenceActor.Person) : Owner?.Lease is { } lease ? new JournalWrite(Under: lease) : null;
+            if (Owner != null && how != null) Owner.Journal.DropCursor(CounterName, how);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
     }
@@ -508,11 +516,13 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         if (refused == null) renewed = Mono;
         else if (refused == JournalCode.LeaseLost)
         {
+            Interlocked.Add(ref spent, -requests);   // what was about to be asked is not asked
             lock (gate) lostLease = true;
             throw new OperationCanceledException("The watcher's lease is another window's now.");
         }
         else if (Fence(refused))
         {
+            Interlocked.Add(ref spent, -requests);
             lock (gate) fenced = true;
             throw new OperationCanceledException("The person paused or stopped this watch, or a recovery holds it.");
         }
@@ -791,7 +801,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         if (Status is { State: PrWatchState.Stopped, Reason: PrWatchReason.Unlinked, NotKept: null }) return Status;
         GiveUp();
         var refused = Keep(WatchState.Stopped, PrWatchReason.Unlinked, by);
-        Forget();
+        Forget(by);
         return Halt(PrWatchState.Stopped, PrWatchReason.Unlinked, notKept: refused);
     }
 

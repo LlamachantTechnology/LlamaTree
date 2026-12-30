@@ -250,4 +250,6 @@ internal sealed class HandPageStore : IGitHubPageStore
     }
 
     public void Drop(string scope) => Kept = GitHubKept.None;
+
+    public void Forget(string scope, bool byPerson) => Kept = GitHubKept.None;
 }
