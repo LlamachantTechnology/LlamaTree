@@ -52,9 +52,10 @@ public class EngineeringGitHubClientReviewTests
             Assert.Equal(GitHubStatus.Invalid, (await client.PullRequestAsync("github.com", "up", "repo", 7)).Status);
             Assert.Equal(GitHubStatus.Invalid, (await client.OpenPullRequestsAsync("github.com", "up", "repo", "alice", "fix")).Status);
             Assert.Equal(GitHubStatus.Invalid, (await client.CanReadReviewsAsync("github.com", "up", "repo", 7)).Status);
-            // The one question an object of any content answers. With a name twice in it, the answer is read when no credential
-            // is looked for in it and is not read when one is (the looking reads it into a form that takes a name once).
-            Assert.Equal(anObjectWithANameTwice && token == null ? GitHubStatus.Ok : GitHubStatus.Invalid, (await client.CanReadChecksAsync("github.com", "up", "repo", HeadA)).Status);
+            // The one question an object of any content answers. With a name twice in it the answer is no answer to go by, with a
+            // credential and without: it is gone through whole either way, and a name is taken once (settled in the review of G2).
+            _ = anObjectWithANameTwice;
+            Assert.Equal(GitHubStatus.Invalid, (await client.CanReadChecksAsync("github.com", "up", "repo", HeadA)).Status);
         }
     }
 

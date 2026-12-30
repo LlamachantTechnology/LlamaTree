@@ -138,6 +138,9 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// <summary>What the journal keeps as why: the code, the sentence, and when.</summary>
     private string Kept(string reason) => $"{reason}: {Sentence(reason)} ({Now.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)}Z)";
 
+    /// <summary>What the journal is given as why, for <paramref name="reason"/> at <paramref name="now"/>.</summary>
+    internal static string KeptWhy(string reason, DateTimeOffset now) => $"{reason}: {Sentence(reason)} ({now.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)}Z)";
+
     private static (string? Code, DateTimeOffset? At) Parse(string? why)
     {
         if (why == null) return (null, null);

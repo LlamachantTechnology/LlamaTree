@@ -32,6 +32,8 @@ internal static class PrWatchReason
     // stopped
     public const string Closed = "closed", Merged = "merged", Deleted = "deleted", Unlinked = "unlinked", Revoked = "revoked", BudgetExhausted = "budgetExhausted", Shutdown = "shutdown", Off = "off";
     // still watching: what the last reading ran into
+    /// <summary>Shapes only, until the watch goes by the journal as it is now.</summary>
+    public const string JournalBusy = "journalBusy", JournalUnavailable = "journal_unavailable";
     public const string Offline = "offline", RateLimited = "rateLimited", Moving = "moving", Unread = "unread", Late = "late", Refused = "refused";
 
     public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, Journal, Held, WaitTooLong];
@@ -158,6 +160,9 @@ internal sealed class LinkedPullRequest(PullRequestLinker linker, PrLocal local)
 internal sealed class PullRequestWatchOwner(EngineeringJournal journal, string holder, TimeSpan? ttl = null)
 {
     public const string LeaseName = "watch";
+
+    /// <summary>A shape only: the journal is opened here and now.</summary>
+    public PullRequestWatchOwner(Func<EngineeringJournal> open, string holder, TimeSpan? ttl = null) : this(open(), holder, ttl) { }
 
     public EngineeringJournal Journal { get; } = journal;
     public string Holder { get; } = holder;

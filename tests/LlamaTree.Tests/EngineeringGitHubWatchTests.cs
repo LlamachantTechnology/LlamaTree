@@ -668,8 +668,38 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         Ended(Watch(new PullRequestWatchOptions { Policy = PrPolicy.PublishRepairs }, window: "window-2").Start(), PrWatchState.Paused, PrWatchReason.Held);
         Assert.Equal((asked, WatchState.Held, PrPolicy.Observe), (scene.GitHub.Seen.Count, Kept()!.State, Kept()!.Policy));
 
-        Watching(second.Resume(Person));
+        // The person sets it going, and that is kept. The copy still has the first window's lease, which is its holder's until
+        // it runs out (the lost change may have been anything but its giving back): this window waits for it, and reads then.
+        Watching(second.Resume(Person), PrWatchReason.NotOwner);
         Assert.Equal(WatchState.Watching, Kept()!.State);
+        await second.RefreshAsync(manual: true);
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
+        clock.Pass(TimeSpan.FromMinutes(11));
+        Assert.Equal(PrFreshness.Current, (await second.RefreshAsync()).Freshness);
+    }
+
+    [Fact]
+    public async Task A_watch_held_back_whose_lease_ran_out_is_held_all_the_same_and_reads_at_once_when_the_person_sets_it_going()
+    {
+        var first = Watch(out var owner);
+        first.Start();
+        await first.RefreshAsync();
+        owner!.Release();
+        var journal = Journals.Open(data, clock);
+        var whole = File.ReadAllBytes(journal.Path);
+        File.WriteAllBytes(journal.Path, whole[..(whole.Length / 2)]);
+        // The copy's lease is honoured for as long as it lasts, and that has passed.
+        clock.Pass(TimeSpan.FromMinutes(11));
+
+        var second = Watch(window: "window-2");
+        Ended(second.Start(), PrWatchState.Paused, PrWatchReason.Held);
+        var asked = scene.GitHub.Seen.Count;
+        await second.RefreshAsync(manual: true);
+        Ended(second.Resume(), PrWatchState.Paused, PrWatchReason.Held);
+        Assert.Equal((asked, WatchState.Held), (scene.GitHub.Seen.Count, Kept()!.State));
+
+        Watching(second.Resume(Person));
+        Assert.Equal(("window-2", WatchState.Watching), (Journals.Open(data, clock).Read().State.Leases.Single().Holder, Kept()!.State));
         Assert.Equal(PrFreshness.Current, (await second.RefreshAsync()).Freshness);
     }
 

@@ -83,6 +83,9 @@ internal sealed class MemoryPageStore : IGitHubPageStore
 internal sealed class JournalPageStore(EngineeringJournal journal, EngineeringTempStore temp, PullRequestWatchOwner? owner = null) : IGitHubPageStore
 {
     /// <summary>What the temporary store is told the pages are for.</summary>
+    /// <summary>A shape only.</summary>
+    public JournalPageStore(PullRequestWatchOwner owner, EngineeringTempStore temp) : this(owner.Journal, temp, owner) { }
+
     public const string Purpose = "github-pages";
     /// <summary>How long pages are kept: as long as the temporary store keeps anything.</summary>
     public static readonly TimeSpan Lifetime = EngineeringTempStore.MaxLifetime;
