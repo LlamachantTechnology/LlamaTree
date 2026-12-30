@@ -1,0 +1,498 @@
+using System.Reflection;
+using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering;
+using LlamaTree.Teams.Engineering.ApplicationTests;
+using LlamaTree.Teams.Engineering.Facts;
+using static LlamaTree.Tests.AppJudging;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// What the third review of judging application evidence found (third review of A7 of LT-244-P56-01): when an
+/// application "does not run", what a crashing candidate comes to with and without a starting commit, what the
+/// kind of work owes there, what is no longer seen, a driver that can't say what was not there, one bad delivery,
+/// who makes a host's go, one machine under both commits, and a key that stays the same.
+/// </summary>
+public class EngineeringApplicationJudgmentThirdReviewTests
+{
+    private static readonly AppPinned Feature = Pinned(AppIntent.Feature), BugFix = Pinned(AppIntent.BugFix), Refactor = Pinned(AppIntent.Refactor);
+
+    /// <summary>Asked with exactly the goes the test lists, each at the place in the host's count the test gives it.</summary>
+    private static AppJudgment Asked(AppPinned pinned, AppTarget target, IEnumerable<AppEvidence> seen, AppTarget? starting = null, IEnumerable<AppEvidence>? before = null, bool fresh = false) =>
+        Ask(new AppJudgeRequest(true, [new AppAsked(pinned, fresh)], target with { Goes = target.Goes ?? [] }, [.. seen.Select(Delivered)],
+            starting == null ? null : starting with { Goes = starting.Goes ?? [] }, starting == null ? null : [.. (before ?? []).Select(Delivered)]));
+
+    private static (bool Eligible, string Code, bool Retry) Repair(AppScenarioResult result) => (result.Repair.Eligible, result.Repair.Code, result.Repair.Retry);
+
+    private static IEnumerable<(string Name, string Kind, int Seen)> Found(AppScenarioResult result) => result.Findings.Select(f => (f.Name, f.Kind, f.Seen));
+
+    // ---- J-1: when an application "does not run" ----
+
+    [Fact]
+    public void An_application_does_not_run_only_by_its_last_goes_with_the_starting_commit_seen_to_run_since()
+    {
+        var down = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Unresponsive, 1).Troubled(Feature, "go-2", AppHostTrouble.Unresponsive, 2);
+
+        // The starting commit ran only before any of them: nothing shows the machine working since, so this is no finding, and what settles it is a go at the starting commit.
+        var earlier = Starting().Go(Feature, "base-1", 0);
+        var early = Only(Asked(Feature, down, [], earlier, [Seen(Feature, earlier, "base-1")]));
+        Assert.True(early.State == AppFact.Inconclusive, early.Explanation);
+        Assert.Equal((false, AppRepairCode.Baseline, false), Repair(early));
+        Assert.Empty(early.Findings);
+        Assert.Null(early.Key);
+        Assert.Contains("on the commit the run started from", early.Repair.Why);
+
+        // It ran after the first of them: the machine worked then, the application didn't. A finding.
+        foreach (var place in new long[] { 2, 3 })
+        {
+            var target = place == 2 ? Candidate().Troubled(Feature, "go-1", AppHostTrouble.Unresponsive, 1).Troubled(Feature, "go-2", AppHostTrouble.Unresponsive, 3) : down;
+            var since = Starting().Go(Feature, "base-1", place);
+            var result = Only(Asked(Feature, target, [], since, [Seen(Feature, since, "base-1")]));
+            Assert.True(result.State == AppFact.Failed, result.Explanation);
+            Assert.Equal((true, AppRepairCode.Eligible, false), Repair(result));
+            Assert.Equal([("application/unresponsive", AppFindingKind.New, 2)], Found(result));
+        }
+
+        // Not ready in the first go and in the sixth, with four goes between in which the driver had nothing to run with: the last goes are not the same trouble twice.
+        var apart = Candidate().Troubled(Feature, "go-1", AppHostTrouble.NotReady, 1).Hosting(Feature, "go-2", "go-3", "go-4", "go-5").Troubled(Feature, "go-6", AppHostTrouble.NotReady);
+        var after = Starting().Go(Feature, "base-1", 7);
+        var flaky = Only(Asked(Feature, apart, new[] { "go-2", "go-3", "go-4", "go-5" }.Select(go => Seen(Feature, apart, go) with { Completion = AppCompletion.Unavailable }), after, [Seen(Feature, after, "base-1")]));
+        Assert.True(flaky.State == AppFact.Inconclusive, flaky.Explanation);
+        Assert.DoesNotContain(AppReason.DoesNotRun, Codes(flaky));
+        Assert.Empty(flaky.Findings);
+        Assert.False(flaky.Repair.Eligible);
+
+        // A go at the result that went to the scenario's end, and failed something there, shows the application running: that failure is what there is.
+        var ran = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended, 1).Troubled(Feature, "go-2", AppHostTrouble.Ended, 2).Go(Feature, "go-3", 3);
+        var since4 = Starting().Go(Feature, "base-1", 4);
+        var runs = Only(Asked(Feature, ran, [Seen(Feature, ran, "go-3", (Count, "2"))], since4, [Seen(Feature, since4, "base-1")]));
+        Assert.Equal(AppFact.Failed, runs.State);
+        Assert.Equal([(Count, AppFindingKind.New, 1)], Found(runs));
+        Assert.DoesNotContain(AppReason.DoesNotRun, Codes(runs));
+        Assert.Equal((false, AppRepairCode.Repeat, true), Repair(runs));
+
+        // The last goes, one after the other in the host's count: an earlier go that went wrong another way doesn't break them, a later one does.
+        var trailing = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended, 1).Troubled(Feature, "go-2", AppHostTrouble.NotReady, 2).Troubled(Feature, "go-3", AppHostTrouble.Ended, 3).Troubled(Feature, "go-4", AppHostTrouble.Ended, 4);
+        var since5 = Starting().Go(Feature, "base-1", 5);
+        Assert.Equal([("application/ended", AppFindingKind.New, 2)], Found(Only(Asked(Feature, trailing, [], since5, [Seen(Feature, since5, "base-1")]))));
+        var broken = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended, 1).Troubled(Feature, "go-2", AppHostTrouble.Ended, 2).Troubled(Feature, "go-3", AppHostTrouble.NotReady, 3);
+        var notSame = Only(Asked(Feature, broken, [], since4, [Seen(Feature, since4, "base-1")]));
+        Assert.True(notSame.State == AppFact.Inconclusive, notSame.Explanation);
+        Assert.Empty(notSame.Findings);
+        Assert.Equal((false, AppRepairCode.Infrastructure, true), Repair(notSame));
+    }
+
+    // ---- J-2: a crashing candidate neither passes nor is run again for ever ----
+
+    [Fact]
+    public void A_pass_beside_goes_in_which_the_application_went_down_is_for_a_person_whatever_the_kind_of_work()
+    {
+        // Five goes in which the application ended under its driver, and one that held: a feature, with no starting commit asked about.
+        var target = Candidate();
+        for (var i = 1; i <= 5; i++) target = target.Troubled(Feature, "go-" + i, AppHostTrouble.Ended, i);
+        target = target.Go(Feature, "go-6", 6);
+        foreach (var starting in new[] { null, Starting().Go(Feature, "base-1", 7) })
+        {
+            var result = Only(Asked(Feature, target, [Seen(Feature, target, "go-6")], starting, starting == null ? null : [Seen(Feature, starting, "base-1")]));
+            Assert.True(result.State == AppFact.Inconclusive, result.Explanation);
+            Assert.Contains(AppReason.Contradictory, Codes(result));
+            Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(result));
+        }
+        // Once is enough to not agree with a pass.
+        var once = Candidate().Troubled(Feature, "go-1", AppHostTrouble.NotReady, 1).Go(Feature, "go-2", 2);
+        Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(Only(Asked(Feature, once, [Seen(Feature, once, "go-2")]))));
+        // A go that didn't go whole in some other way says nothing of the application: the pass stands.
+        var other = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Other, 1).Go(Feature, "go-2", 2);
+        Assert.Equal(AppFact.Passed, Only(Asked(Feature, other, [Seen(Feature, other, "go-2")])).State);
+    }
+
+    [Fact]
+    public void An_application_that_never_runs_is_asked_of_the_starting_commit_and_then_of_a_person_never_run_again_for_ever()
+    {
+        var down = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended, 1).Troubled(Feature, "go-2", AppHostTrouble.Ended, 2).Troubled(Feature, "go-3", AppHostTrouble.Ended, 3);
+
+        // No starting commit was asked about: whether it ran before is what is needed, and running the result again is not.
+        var unasked = Only(Asked(Feature, down, []));
+        Assert.True(unasked.State == AppFact.Inconclusive, unasked.Explanation);
+        Assert.Equal((false, AppRepairCode.Baseline, false), Repair(unasked));
+        Assert.Contains("on the commit the run started from", unasked.Repair.Why);
+
+        // The starting commit ran once, before, and ended once: another go there is what settles it.
+        var mixed = Starting().Go(Feature, "base-1", 0).Troubled(Feature, "base-2", AppHostTrouble.Ended, 4);
+        Assert.Equal((false, AppRepairCode.Baseline, false), Repair(Only(Asked(Feature, down, [], mixed, [Seen(Feature, mixed, "base-1")]))));
+        // It ended once there and never ran: the same.
+        var once = Starting().Troubled(Feature, "base-1", AppHostTrouble.Ended, 4);
+        Assert.Equal((false, AppRepairCode.Baseline, false), Repair(Only(Asked(Feature, down, [], once, []))));
+
+        // Trouble that is never twice the same, or is none of the application's: run again while that may help, and after four goes with none whole it is for a person.
+        Assert.Equal(4, AppJudge.Patience);
+        var since = Starting().Go(Feature, "base-1", 9);
+        AppEvidence[] held = [Seen(Feature, since, "base-1")];
+        var varied = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended, 1).Troubled(Feature, "go-2", AppHostTrouble.NotReady, 2).Troubled(Feature, "go-3", AppHostTrouble.Unresponsive, 3);
+        Assert.Equal((false, AppRepairCode.Infrastructure, true), Repair(Only(Asked(Feature, varied, [], since, held))));
+        var fourth = Only(Asked(Feature, varied.Troubled(Feature, "go-4", AppHostTrouble.Other, 4), [], since, held));
+        Assert.True(fourth.State == AppFact.Inconclusive, fourth.Explanation);
+        Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(fourth));
+        Assert.Contains(AppReason.NeverWhole, Codes(fourth));
+        Assert.Contains("4 goes", fourth.Explanation);
+        var others = Candidate();
+        for (var i = 1; i <= 9; i++) others = others.Troubled(Feature, "go-" + i, AppHostTrouble.Other, i);
+        Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(Only(Asked(Feature, others, [], since, held))));
+        // Goes that were started and delivered nothing are goes that didn't go whole.
+        Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(Only(Asked(Feature, Candidate().Hosting(Feature, "go-1", "go-2", "go-3", "go-4"), []))));
+        // One whole go among them, and it is not that.
+        var whole = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Other, 1).Troubled(Feature, "go-2", AppHostTrouble.Other, 2).Troubled(Feature, "go-3", AppHostTrouble.Other, 3).Go(Feature, "go-4", 4);
+        Assert.Equal(AppFact.Passed, Only(Asked(Feature, whole, [Seen(Feature, whole, "go-4")])).State);
+        // The same of the starting commit: four goes there and none whole, and what is waited for never comes.
+        var passed = Candidate().Go(Refactor, "go-1", 1);
+        var never = Starting();
+        for (var i = 1; i <= 4; i++) never = never.Troubled(Refactor, "base-" + i, AppHostTrouble.Other, 1 + i);
+        var waiting = Only(Asked(Refactor, passed, [Seen(Refactor, passed, "go-1")], never, []));
+        Assert.NotEqual(AppFact.Passed, waiting.State);
+        Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(waiting));
+    }
+
+    // ---- J-3: what the kind of work owes where the application didn't run before either ----
+
+    [Fact]
+    public void An_application_that_did_not_run_before_either_is_owed_by_a_bug_fix_and_by_a_feature_only_for_a_scenario_of_its_own()
+    {
+        AppScenarioResult Both(AppPinned pinned, bool fresh = false)
+        {
+            var before = Starting().Troubled(pinned, "base-1", AppHostTrouble.Ended, 1).Troubled(pinned, "base-2", AppHostTrouble.Ended, 2);
+            var target = Candidate().Troubled(pinned, "go-1", AppHostTrouble.Ended, 3).Troubled(pinned, "go-2", AppHostTrouble.Ended, 4);
+            return Only(Asked(pinned, target, [], before, [], fresh));
+        }
+
+        // A bug fix: the application going down is the bug, and it still does. The change owes it, as it owes an assertion that failed before and fails still.
+        var bug = Both(BugFix);
+        Assert.True(bug.State == AppFact.Failed, bug.Explanation);
+        Assert.Equal((true, AppRepairCode.Eligible, false), Repair(bug));
+        Assert.Equal([("application/ended", AppFindingKind.Existing, 2)], Found(bug));
+        Assert.Equal("application/ended", bug.Fact.Assertion);
+
+        // A refactor: nothing new came with it.
+        var refactor = Both(Refactor);
+        Assert.Equal((AppFact.Inconclusive, AppReason.PreexistingFailure), (refactor.State, Assert.Single(Codes(refactor))));
+        Assert.Equal((false, AppRepairCode.ExistingDefect, false), Repair(refactor));
+
+        // A feature: the same, unless the scenario was written for this change, which then has to make it run.
+        var feature = Both(Feature);
+        Assert.Equal((AppFact.Inconclusive, AppReason.PreexistingFailure), (feature.State, Assert.Single(Codes(feature))));
+        Assert.Equal((false, AppRepairCode.ExistingDefect, false), Repair(feature));
+        var own = Both(Feature, fresh: true);
+        Assert.True(own.State == AppFact.Failed, own.Explanation);
+        Assert.Equal((true, AppRepairCode.Eligible, false), Repair(own));
+    }
+
+    // ---- J-4: what is no longer seen ----
+
+    private static readonly AppPinned Capturing = Pinned(o => { o["intent"] = AppIntent.Feature; o["steps"]![0]!["capture"] = new JsonObject { ["id"] = "id" }; });
+    private const string Kept = "contained/capture.id";
+
+    [Fact]
+    public void What_the_starting_commit_showed_and_the_result_no_longer_shows_in_go_after_go_is_a_failure()
+    {
+        var before = Starting().Go(Capturing, "base-1", 1);
+        static AppEvidence Had(AppTarget at, string go) => Seen(Capturing, at, go, (Kept, "\"b-1\"")).With(Kept, a => a with { Outcome = AssertionOutcome.Held });
+        AppEvidence[] held = [Had(before, "base-1")];
+        Assert.Equal(AppFact.Passed, Only(Asked(Capturing, Candidate().Go(Capturing, "go-1", 2), [Had(Candidate(), "go-1")])).State);
+        var target = Candidate().Go(Capturing, "go-1", 2).Go(Capturing, "go-2", 3).Go(Capturing, "go-3", 4).Go(Capturing, "go-4", 5);
+
+        // The field a step keeps is gone from the reply: null, or said not to be there.
+        foreach (var absent in new[] { false, true })
+        {
+            AppEvidence Gone(string go) => Seen(Capturing, target, go, (Kept, "null")).With(Kept, a => a with { Outcome = AssertionOutcome.Failed, Absent = absent });
+            var twice = Only(Asked(Capturing, target with { Goes = [.. target.Goes!.Take(2)] }, [Gone("go-1"), Gone("go-2")], before, held));
+            Assert.True(twice.State == AppFact.Failed, twice.Explanation);
+            Assert.Equal([(Kept, AppFindingKind.New, 2)], Found(twice));
+            Assert.Equal((true, AppRepairCode.Eligible, false), Repair(twice));
+            Assert.Contains(AppReason.NoLongerSeen, Codes(twice));
+            Assert.Equal(Kept, twice.Fact.Assertion);
+            Assert.NotNull(twice.Key);
+            // Once is not go after go.
+            var once = Only(Asked(Capturing, target with { Goes = [.. target.Goes!.Take(1)] }, [Gone("go-1")], before, held));
+            Assert.Equal((AppFact.Inconclusive, false, true), (once.State, once.Repair.Eligible, once.Repair.Retry));
+            // Nothing shows it was ever seen: no finding, and after four goes it is for a person.
+            var two = Only(Asked(Capturing, target with { Goes = [.. target.Goes!.Take(2)] }, [Gone("go-1"), Gone("go-2")]));
+            Assert.Equal((AppFact.Inconclusive, false, true), (two.State, two.Repair.Eligible, two.Repair.Retry));
+            Assert.Empty(two.Findings);
+            var four = Only(Asked(Capturing, target, [Gone("go-1"), Gone("go-2"), Gone("go-3"), Gone("go-4")]));
+            Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(four));
+            // It was seen on the result and then no longer: goes that don't agree.
+            var first = Only(Asked(Capturing, target with { Goes = [.. target.Goes!.Take(3)] }, [Had(target, "go-1"), Gone("go-2"), Gone("go-3")], before, held));
+            Assert.Equal(AppFact.Inconclusive, first.State);
+            Assert.Contains(AppReason.Contradictory, Codes(first));
+        }
+
+        // A step that got no reply in go after go, where it was answered before the change.
+        var base2 = Starting().Go(Feature, "base-1", 1);
+        var goes = Candidate().Go(Feature, "go-1", 2).Go(Feature, "go-2", 3);
+        AppEvidence Silent(string go) => Seen(Feature, goes, go, (Status, "null"), (Code, "null")).With(Status, a => a with { Outcome = AssertionOutcome.Failed }).With(Code, a => a with { Outcome = AssertionOutcome.Failed });
+        var silent = Only(Asked(Feature, goes, [Silent("go-1"), Silent("go-2")], base2, [Seen(Feature, base2, "base-1")]));
+        Assert.True(silent.State == AppFact.Failed, silent.Explanation);
+        Assert.Equal([(Status, AppFindingKind.New, 2), (Code, AppFindingKind.New, 2)], Found(silent));
+        Assert.True(silent.Repair.Eligible);
+
+        // A page whose count is written as no count is.
+        var page = Pinned(AppSpecs.Page());
+        (string, string)[] all = [("book/visible.1", "1"), ("again/visible.1", "1"), ("again/visible.2", "1"), ("again/absent.1", "0"), ("look/visible.1", "1")];
+        var pageBase = Starting().Go(page, "base-1", 1);
+        var pageGoes = Candidate().Go(page, "go-1", 2).Go(page, "go-2", 3);
+        static AppEvidence Honest(AppEvidence e) => e with { Assertions = [.. e.Assertions.Select(a => a with { Outcome = AssertionOutcome.Held })] };
+        AppEvidence Odd(string go) => Honest(Seen(page, pageGoes, go, [.. all.Select(a => a.Item1 == "look/visible.1" ? (a.Item1, "\"1\"") : a)]));
+        var odd = Only(Asked(page, pageGoes, [Odd("go-1"), Odd("go-2")], pageBase, [Honest(Seen(page, pageBase, "base-1", all))]));
+        Assert.True(odd.State == AppFact.Failed, odd.Explanation);
+        Assert.Equal([("look/visible.1", AppFindingKind.New, 2)], Found(odd));
+    }
+
+    [Fact]
+    public void A_value_longer_than_evidence_keeps_is_too_long_at_that_thing_and_the_rest_of_the_delivery_is_read()
+    {
+        var before = Starting().Go(Feature, "base-1", 1);
+        var target = Candidate().Go(Feature, "go-1", 2).Go(Feature, "go-2", 3);
+        string Long(string go) => Seen(Feature, target, go).With(Count, a => a with { Actual = "\"" + new string('x', 5000) + "\"", Outcome = AssertionOutcome.Failed }).ToJson().ToJsonString();
+        Assert.Null(AppEvidence.Read(Long("go-1")).Value);
+
+        var read = AppObservation.Read(Long("go-1"), "go-1", Scenario);
+
+        // Read, with what was too long said for the thing it was seen at: how long, and a digest of it.
+        Assert.NotNull(read.Evidence);
+        Assert.Null(read.Problem);
+        Assert.Equal(Count, Assert.Single(read.TooLong!).Key);
+        Assert.Contains("5002 characters", read.TooLong![Count]);
+        Assert.Contains("sha256:", read.TooLong[Count]);
+        Assert.Equal("go-1", read.Evidence!.InvocationId);
+        // The rest of it is compared like any other delivery's, and that one thing is neither held nor failed.
+        AppJudgment Judged(params string[] goes) => Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], target, [.. goes.Select(go => AppObservation.Read(Long(go), go, Scenario))], before, [Delivered(Seen(Feature, before, "base-1"))]));
+        var one = Only(Judged("go-1"));
+        Assert.Empty(one.Rejected);
+        var attempt = Assert.Single(one.Attempts);
+        Assert.Equal(AppCompare.TooLong, attempt.Assertions.Single(c => c.Name == Count).Result);
+        Assert.All(attempt.Assertions.Where(c => c.Name != Count), c => Assert.Equal(AppCompare.Held, c.Result));
+        Assert.Equal(AppFact.Inconclusive, one.State);
+        Assert.Contains(AppReason.TooLong, Codes(one));
+        Assert.DoesNotContain(AppReason.Unreadable, Codes(one));
+        // Where the starting commit showed something that could be compared, twice of this is a failure like anything no longer seen.
+        var two = Only(Judged("go-1", "go-2"));
+        Assert.True(two.State == AppFact.Failed, two.Explanation);
+        Assert.Equal([(Count, AppFindingKind.New, 2)], Found(two));
+        Assert.Contains("5002 characters", two.Findings[0].Actual);
+        // Anything else wrong with the delivery, and it is the unreadable delivery it was.
+        var cut = Long("go-1");
+        var broken = AppObservation.Read(cut[..^1], "go-1", Scenario);
+        Assert.Equal((null, null), (broken.Evidence, broken.TooLong));
+        Assert.NotNull(broken.Problem);
+        var unknown = JsonNode.Parse(cut)!.AsObject();
+        unknown["verdict"] = "passed";
+        Assert.Null(AppObservation.Read(unknown.ToJsonString(), "go-1", Scenario).Evidence);
+    }
+
+    // ---- J-5: a driver that can't say what was not there ----
+
+    [Fact]
+    public void A_null_from_a_driver_that_does_not_say_it_tells_missing_from_null_is_neither_where_the_scenario_tells_them_apart()
+    {
+        // The comparison: by default nothing was said, and then a null is not known to be either.
+        foreach (var expects in new[] { """{"absent":true}""", "null", """{"type":"null"}""" })
+            foreach (var marked in new[] { false, true })
+            {
+                Assert.True(AppJudge.Compare(AppDriverName.Http, "json.code", expects, "null", absent: marked) == AppCompare.NotComparable, $"{expects} marked {marked}, nothing said");
+                Assert.True(AppJudge.Compare(AppDriverName.Http, "header.retry-after", expects, "null", absent: marked) == AppCompare.NotComparable, $"header {expects} marked {marked}, nothing said");
+                Assert.True(AppJudge.Compare(AppDriverName.Desktop, "value.BookingResult", expects, "null", absent: marked) == AppCompare.NotComparable, $"desktop {expects} marked {marked}, nothing said");
+            }
+        // Said, each is what the evidence says it was.
+        Assert.Equal(AppCompare.Held, AppJudge.Compare(AppDriverName.Http, "json.code", """{"absent":true}""", "null", absent: true, says: true));
+        Assert.Equal(AppCompare.Failed, AppJudge.Compare(AppDriverName.Http, "json.code", """{"absent":true}""", "null", says: true));
+        Assert.Equal(AppCompare.Held, AppJudge.Compare(AppDriverName.Http, "json.code", "null", "null", says: true));
+        Assert.Equal(AppCompare.Failed, AppJudge.Compare(AppDriverName.Http, "json.code", "null", "null", absent: true, says: true));
+        // Where nothing and null come to the same, and where something is there, nothing needs saying.
+        Assert.Equal(AppCompare.Failed, AppJudge.Compare(AppDriverName.Http, "json.code", "\"overlap\"", "null"));
+        Assert.Equal(AppCompare.Failed, AppJudge.Compare(AppDriverName.Http, "json.code", """{"absent":true}""", "\"overlap\""));
+        Assert.Equal(AppCompare.Held, AppJudge.Compare(AppDriverName.Http, "json.code", "\"overlap\"", "\"overlap\""));
+        // Where there is always something, nothing was seen, said or not.
+        foreach (var says in new[] { false, true })
+        {
+            Assert.Equal(AppCompare.NotObserved, AppJudge.Compare(AppDriverName.Http, "status", "409", "null", absent: true, says: says));
+            Assert.Equal(AppCompare.NotObserved, AppJudge.Compare(AppDriverName.Http, "capture.id", """{"field":"id"}""", "null", absent: true, says: says));
+            Assert.Equal(AppCompare.NotObserved, AppJudge.Compare(AppDriverName.Browser, "absent.1", """{"role":"alert"}""", "null", absent: true, says: says));
+        }
+
+        // A whole go: the field is truly not there, and the driver writes null and calls it held, twice. Not a failure a writer is given, and not a pass.
+        foreach (var expects in new[] { """{ "absent": true }""", "null", """{ "type": "null" }""" })
+        {
+            var pinned = Pinned(s =>
+            {
+                s["intent"] = AppIntent.Feature;
+                s["steps"]![1]!["expect"]!["json"]!["count"] = JsonNode.Parse(expects);
+            });
+            var target = Candidate().Hosting(pinned, "go-1", "go-2");
+            AppEvidence Old(string go) => Seen(pinned, target, go, (Count, "null")).With(Count, a => a with { Outcome = AssertionOutcome.Held });
+            var result = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target, [Unmarked(Old("go-1")), Unmarked(Old("go-2"))])));
+            Assert.True(result.State == AppFact.Inconclusive, $"{expects}: {result.State} {result.Explanation}");
+            Assert.Contains(AppReason.NotComparable, Codes(result));
+            Assert.Empty(result.Findings);
+            Assert.False(result.Repair.Eligible);
+            Assert.Contains("doesn't say that it tells", result.Explanation);
+            // The marker itself from a driver that doesn't say it can use it is no more.
+            var marked = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target, [Unmarked(Old("go-1").With(Count, a => a with { Absent = true }))])));
+            Assert.Equal(AppFact.Inconclusive, marked.State);
+            // From a driver that says it can, each is what it says.
+            var said = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target, [Delivered(Old("go-1").With(Count, a => a with { Absent = expects.Contains("absent") }))])));
+            Assert.True(said.State == AppFact.Passed, $"{expects}, said: {said.State} {said.Explanation}");
+        }
+    }
+
+    // ---- J-6: one bad delivery ----
+
+    [Fact]
+    public void A_bad_delivery_counts_against_the_go_that_delivered_it_and_a_later_whole_go_settles_it()
+    {
+        var target = Candidate().Hosting(Feature, "go-1", "go-2", "go-3");
+        var whole = Seen(Feature, target, "go-1").ToJson().ToJsonString();
+        AppJudgment Raw(params AppObservation[] delivered) => Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], target, delivered));
+        var cut = AppObservation.Read(whole[..(whole.Length / 2)], "go-1", Scenario);
+        var surplus = Delivered(Seen(Feature, target, "go-1") with { Assertions = [.. Seen(Feature, target, "go-1").Assertions, new AppAssertion("contained", "json.extra", 50, AssertionOutcome.Held, "1", "1")] });
+        var disputed = Delivered(Seen(Feature, target, "go-1").With(Count, a => a with { Outcome = AssertionOutcome.Failed }));
+        AppObservation[] twice = [Delivered(Seen(Feature, target, "go-1")), Delivered(Seen(Feature, target, "go-1", (Count, "2")))];
+
+        foreach (var (what, bad) in new (string, AppObservation[])[] { ("cut short", [cut]), ("surplus", [surplus]), ("disputed", [disputed]), ("twice", twice) })
+        {
+            // The go that delivered it shows nothing, and by itself is run again.
+            var alone = Only(Raw(bad));
+            Assert.True(alone.State == AppFact.Inconclusive, $"{what}: {alone.State}");
+            Assert.Equal((false, true), (alone.Repair.Eligible, alone.Repair.Retry));
+            // A later go that went whole and held: that is the pass it is. What was delivered badly is still shown.
+            var then = Only(Raw([.. bad, Delivered(Seen(Feature, target, "go-2"))]));
+            Assert.True(then.State == AppFact.Passed, $"{what}, then a whole go: {then.State} {then.Explanation}");
+            Assert.Equal(what == "disputed" ? 0 : bad.Length, then.Rejected.Count);
+            // A pass before it is not gone by until a later go settles it: the bad delivery is the later word of that machine.
+            var late = bad.Select(o => o.Evidence == null ? AppObservation.Read(whole[..(whole.Length / 2)], "go-2", Scenario) : AppObservation.Of(o.Evidence with { InvocationId = "go-2", EvidenceId = o.Evidence.EvidenceId + "-late", Observed = new AppObserved(Started("go-2"), Built(Result, "go-2")) }, "go-2", says: o.Says)).ToArray();
+            var before = Only(Raw([Delivered(Seen(Feature, target, "go-1")), .. late]));
+            Assert.True(before.State == AppFact.Inconclusive, $"{what}, after a pass: {before.State} {before.Explanation}");
+            Assert.Contains(AppReason.Unsuperseded, Codes(before));
+            Assert.Contains("go-2", before.Explanation);
+            Assert.True(before.Repair.Retry);
+            var settled = Only(Raw([Delivered(Seen(Feature, target, "go-1")), .. late, Delivered(Seen(Feature, target, "go-3"))]));
+            Assert.True(settled.State == AppFact.Passed, $"{what}, settled: {settled.State} {settled.Explanation}");
+        }
+
+        // Something that can't be read and that nobody says the scenario or the go of is reported, and counts against nothing.
+        var nobodys = new AppObservation(null, FactProblem.Invalid, "It is cut short.");
+        var judgment = Raw(nobodys, Delivered(Seen(Feature, target, "go-1")));
+        Assert.Equal(AppFact.Passed, Only(judgment).State);
+        Assert.Equal(AppReason.Unreadable, Assert.Single(judgment.Unplaced).Code);
+        // The same placed at a scenario by the host and at no go the host lists: said there, and against no go.
+        var noGo = Only(Raw(AppObservation.Read(whole[..(whole.Length / 2)], "go-9", Scenario), Delivered(Seen(Feature, target, "go-1"))));
+        Assert.Equal((AppFact.Passed, AppReason.Unreadable), (noGo.State, Assert.Single(noGo.Rejected).Code));
+    }
+
+    // ---- J-7: who makes a host's go ----
+
+    [Fact]
+    public void A_hosts_go_is_made_by_vouching_and_in_no_other_way()
+    {
+        var type = typeof(AppHostGo);
+        Assert.True(type.IsSealed);
+        // Nothing outside it can make one, and none is made from another by changing a part of it.
+        Assert.All(type.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic), c => Assert.True(c.IsPrivate, c.ToString()));
+        Assert.Null(type.GetMethod("<Clone>$", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic));
+        Assert.All(type.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic), p => Assert.True(p.SetMethod == null, p.Name));
+        var makers = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic).Where(m => m.ReturnType == type).ToList();
+        Assert.Equal(typeof(IAppVouched), Assert.Single(Assert.Single(makers).GetParameters()).ParameterType);
+
+        Assert.Null(AppHostGo.Of(null));
+        var vouched = Vouching(Feature, Candidate(), "go-1", 3) with { Trouble = AppHostTrouble.Ended, Cleanup = AppCleanup.Uncertain, Process = null };
+        var go = AppHostGo.Of(vouched)!;
+        Assert.Equal((vouched.InvocationId, vouched.RunId, vouched.TaskId, vouched.AttemptId, vouched.Purpose, vouched.Commit, vouched.Tree, vouched.Profile, vouched.Identity),
+            (go.InvocationId, go.RunId, go.TaskId, go.AttemptId, go.Purpose, go.Commit, go.Tree, go.Profile, go.Identity));
+        Assert.Equal((vouched.Build, vouched.Process, vouched.Sequence, vouched.Cleanup, vouched.Trouble), (go.Observed.Build, go.Observed.Process, go.Sequence, go.Cleanup, go.Trouble));
+        // Two entries for one go are two entries: the host listing a go twice is still seen.
+        Assert.NotSame(AppHostGo.Of(vouched), AppHostGo.Of(vouched));
+    }
+
+    // ---- J-8: one machine under both commits ----
+
+    [Fact]
+    public void A_go_the_host_could_not_put_away_holds_back_a_pass_and_a_failure_at_either_commit_until_a_later_go_settles_it()
+    {
+        // The starting commit's go that was left is the last word of the machine: the result's pass before it is not gone by, whatever the kind of work.
+        var passed = Candidate().Go(Feature, "go-1", 3);
+        var left = Starting().Go(Feature, "base-1", 1).Go(Feature, "base-2", 5, v => v with { Cleanup = AppCleanup.Failed });
+        var result = Only(Asked(Feature, passed, [Seen(Feature, passed, "go-1")], left, [Seen(Feature, left, "base-1")]));
+        Assert.True(result.State == AppFact.Inconclusive, result.Explanation);
+        Assert.Equal([AppReason.Unsuperseded], Codes(result));
+        Assert.Contains("base-2", result.Explanation);
+        Assert.True(result.Repair.Retry);
+        // Left before the result's go, which went whole after it: settled.
+        var earlier = Starting().Go(Feature, "base-1", 1).Go(Feature, "base-2", 2, v => v with { Cleanup = AppCleanup.Failed });
+        Assert.Equal(AppFact.Passed, Only(Asked(Feature, passed, [Seen(Feature, passed, "go-1")], earlier, [Seen(Feature, earlier, "base-1")])).State);
+        // A whole go at the starting commit settles what was left at the result, too: it is one machine.
+        var unclean = Candidate().Go(Feature, "go-1", 1).Go(Feature, "go-2", 2, v => v with { Cleanup = AppCleanup.Uncertain });
+        var since = Starting().Go(Feature, "base-1", 3);
+        Assert.Equal(AppFact.Inconclusive, Only(Asked(Feature, unclean, [Seen(Feature, unclean, "go-1")])).State);
+        Assert.Equal(AppFact.Passed, Only(Asked(Feature, unclean, [Seen(Feature, unclean, "go-1")], since, [Seen(Feature, since, "base-1")])).State);
+
+        // A failure is held back the same way: the machine that voids a pass doesn't make a finding.
+        var failing = Candidate().Go(Feature, "go-1", 1).Go(Feature, "go-2", 2).Go(Feature, "go-3", 3, v => v with { Cleanup = AppCleanup.Failed });
+        AppEvidence[] fails = [Seen(Feature, failing, "go-1", (Count, "2")), Seen(Feature, failing, "go-2", (Count, "2"))];
+        var held = Only(Asked(Feature, failing, fails));
+        Assert.True(held.State == AppFact.Inconclusive, held.Explanation);
+        Assert.Contains(AppReason.Unsuperseded, Codes(held));
+        Assert.Equal((false, true, null), (held.Repair.Eligible, held.Repair.Retry, held.Key));
+        Assert.NotEqual(NextAction.Repair, Decide(Asked(Feature, failing, fails)).Next);
+        // What was seen to fail is still shown.
+        Assert.Equal([(Count, AppFindingKind.New, 2)], Found(held));
+        // A later whole go that fails the same settles it, and the failure is what it was.
+        var again = failing.Go(Feature, "go-4", 4);
+        var settled = Only(Asked(Feature, again, [.. fails, Seen(Feature, again, "go-4", (Count, "2"))]));
+        Assert.Equal((AppFact.Failed, true), (settled.State, settled.Repair.Eligible));
+        // Left before the goes that failed: they came after it, whole, and stand.
+        var first = Candidate().Go(Feature, "go-0", 0, v => v with { Cleanup = AppCleanup.Failed }).Go(Feature, "go-1", 1).Go(Feature, "go-2", 2);
+        Assert.Equal((AppFact.Failed, true), (Only(Asked(Feature, first, fails)).State, Only(Asked(Feature, first, fails)).Repair.Eligible));
+    }
+
+    // ---- J-9: a key that stays the same ----
+
+    [Fact]
+    public void A_failures_key_is_the_same_whatever_the_starting_commit_showed_and_names_the_commit_apart()
+    {
+        var target = Candidate().Go(Feature, "go-1", 2).Go(Feature, "go-2", 3);
+        AppEvidence[] fails = [Seen(Feature, target, "go-1", (Count, "2")), Seen(Feature, target, "go-2", (Count, "2"))];
+        var before = Starting().Go(Feature, "base-1", 1);
+        AppScenarioResult[] same =
+        [
+            Only(Asked(Feature, target, fails)),
+            Only(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1")])),
+            Only(Asked(Feature, target, fails, before, [])),
+            Only(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1") with { Completion = AppCompletion.Incomplete }])),
+            Only(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1", (Count, "2"))])),
+        ];
+        Assert.All(same, r => Assert.Equal(AppFact.Failed, r.State));
+        // One failure, one key: what the starting commit showed is said beside it, and is no part of it.
+        Assert.Single(same.Select(r => r.Key).Distinct());
+        Assert.Single(same.Select(r => r.StableKey).Distinct());
+        Assert.True(Canonical.IsDigest(same[0].StableKey), same[0].StableKey);
+        Assert.NotEqual(same[0].Key, same[0].StableKey);
+        Assert.Equal(same[0].Key, same[0].Fact.Key);
+        Assert.Contains("starting commit not looked at", same[0].KeyParts);
+        Assert.Contains($"starting commit {Starts} passed", same[1].KeyParts);
+        Assert.Contains($"starting commit {Starts} failed", same[4].KeyParts);
+        Assert.All(same, r => Assert.Contains("result " + Result, r.KeyParts));
+        Assert.All(same, r => Assert.Contains(Count, r.KeyParts));
+        // An exception recorded for it covers it whatever the starting commit showed since.
+        var exception = new LocalException(same[0].Key!, "The count is fixed in the next change.");
+        Assert.False(Decide(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1", (Count, "2"))]), exception).Withholds(Withholding.Offer));
+
+        // The same failure on another commit: the key an exception names by default is another, and the stable one is the same.
+        var moved = Candidate(Hex('d'), Hex('3')).Go(Feature, "go-1", 2).Go(Feature, "go-2", 3);
+        var there = Only(Asked(Feature, moved, [Seen(Feature, moved, "go-1", (Count, "2")), Seen(Feature, moved, "go-2", (Count, "2"))]));
+        Assert.Equal(same[0].StableKey, there.StableKey);
+        Assert.NotEqual(same[0].Key, there.Key);
+        Assert.True(Decide(Asked(Feature, moved, [Seen(Feature, moved, "go-1", (Count, "2")), Seen(Feature, moved, "go-2", (Count, "2"))]), exception).Withholds(Withholding.Offer));
+        // One more thing failing, another identity, another version: another failure, by both keys.
+        var more = Only(Asked(Feature, target, [Seen(Feature, target, "go-1", (Count, "2"), (Code, "\"x\"")), Seen(Feature, target, "go-2", (Count, "2"), (Code, "\"x\""))]));
+        Assert.NotEqual(same[0].StableKey, more.StableKey);
+        Assert.NotEqual(same[0].Key, more.Key);
+    }
+}

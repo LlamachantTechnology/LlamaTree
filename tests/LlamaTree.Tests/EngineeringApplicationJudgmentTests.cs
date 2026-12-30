@@ -95,8 +95,12 @@ public class EngineeringApplicationJudgmentTests
         Assert.Equal([AppReason.OutcomeDisagrees], Codes(result));
         Assert.Equal(AppCompare.Disputed, result.Attempts[0].Assertions.Single(c => c.Name == Count).Result);
         Assert.False(result.Repair.Eligible);
-        // A later go that passes doesn't make it one: what the driver said it saw fail is still there.
-        Assert.Equal(AppFact.Inconclusive, One(Seen(Feature, Candidate(), "go-1").With(Count, a => a with { Outcome = AssertionOutcome.Failed }), Seen(Feature, Candidate(), "go-2")).State);
+        // It counts against its own go: a pass before it is held back, and a later go that went whole and passed settles it.
+        var target = Candidate().Hosting(Feature, "go-1", "go-2");
+        var after = Only(Judge(Feature, target, [Seen(Feature, target, "go-1"), Seen(Feature, target, "go-2").With(Count, a => a with { Outcome = AssertionOutcome.Failed })]));
+        Assert.Equal((AppFact.Inconclusive, true), (after.State, after.Repair.Retry));
+        Assert.Contains(AppReason.Unsuperseded, Codes(after));
+        Assert.Equal(AppFact.Passed, Only(Judge(Feature, target, [Seen(Feature, target, "go-1").With(Count, a => a with { Outcome = AssertionOutcome.Failed }), Seen(Feature, target, "go-2")])).State);
     }
 
     [Fact]
@@ -224,10 +228,10 @@ public class EngineeringApplicationJudgmentTests
             Assert.True(result.State == AppFact.Inconclusive, $"Row {i}: {result.State}");
             Assert.Equal(AppReason.Unreadable, Assert.Single(result.Rejected).Code);
 
-            // Of nobody knows which scenario, beside a whole go that passed: it may be of this one, so the pass is not all that is known.
+            // Of nobody knows which scenario, beside a whole go that passed: it is reported, and it counts against no scenario and no go.
             var loose = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Read(delivered, "go-1"), Delivered(Seen(Feature, Candidate(), "go-2"))]));
-            Assert.True(Only(loose).State == AppFact.Inconclusive, $"Row {i}: {Only(loose).State}");
-            Assert.Contains(AppReason.Unattributed, Codes(Only(loose)));
+            Assert.True(Only(loose).State == AppFact.Passed, $"Row {i}: {Only(loose).State}");
+            Assert.Empty(Only(loose).Reasons);
             Assert.Equal(AppReason.Unreadable, Assert.Single(loose.Unplaced).Code);
         }
         // The control: the same text unchanged is read and passes.
@@ -333,7 +337,7 @@ public class EngineeringApplicationJudgmentTests
         // Nor where the host itself didn't see what it built or which process it started for the go.
         foreach (var unseen in new[] { new AppObserved(e.Observed.Process, null), new AppObserved(null, e.Observed.Build) })
         {
-            var blind = Candidate() with { Goes = [Hosted(Feature, Candidate(), "go-1", 1) with { Observed = unseen }] };
+            var blind = Candidate() with { Goes = [Hosted(Feature, Candidate(), "go-1", 1, v => v with { Process = unseen.Process, Build = unseen.Build })] };
             Assert.Equal((AppFact.Inconclusive, AppReason.TargetUnproven), (Only(Judge(Feature, blind, [e])).State, Assert.Single(Codes(Only(Judge(Feature, blind, [e]))))));
         }
     }
@@ -348,9 +352,12 @@ public class EngineeringApplicationJudgmentTests
 
         var result = One(cut);
 
-        Assert.Equal((AppFact.Failed, AppEvidenceQuality.Incomplete), (result.State, result.Quality));
-        Assert.Equal([AppReason.FailedCleanup, AppReason.MissingAssertion], Codes(result));
-        Assert.Equal((Status, "409", "201"), (result.Fact.Assertion, result.Fact.Expected, result.Fact.Actual));
+        // The mismatch is kept and shown. It is not gone by as a failure yet: the go that saw it left something behind, and a later whole go has to see it again.
+        Assert.Equal((AppFact.Inconclusive, AppEvidenceQuality.Unreliable), (result.State, result.Quality));
+        Assert.Equal([AppReason.FailedCleanup, AppReason.MissingAssertion, AppReason.Unsuperseded], Codes(result));
+        Assert.Equal((false, true), (result.Repair.Eligible, result.Repair.Retry));
+        var finding = Assert.Single(result.Findings);
+        Assert.Equal((Status, "409", "201"), (finding.Name, finding.Expected, finding.Actual));
         Assert.Contains("unchanged/status is not reported.", result.Explanation);
         Assert.Contains("Something it started is known to be still there.", result.Explanation);
     }
@@ -574,7 +581,7 @@ public class EngineeringApplicationJudgmentTests
     }
 
     [Fact]
-    public void A_failures_key_is_of_the_scenario_everything_that_failed_how_each_stood_before_and_the_commit()
+    public void A_failures_key_is_of_the_scenario_everything_that_failed_and_the_commit_and_not_of_what_the_starting_commit_showed()
     {
         AppEvidence[] two = [Seen(Feature, Candidate(), "go-2", (Count, "2")), Seen(Feature, Candidate(), "go-1", (Count, "2"))];
         var judgment = Judge(Feature, Candidate(), two);
@@ -585,8 +592,8 @@ public class EngineeringApplicationJudgmentTests
         Assert.Equal(result.Key, result.Fact.Key);
         Assert.Equal(
         [
-            "scenario booking.overlap", "version 1", "specification " + Feature.Spec.Digest, "identity " + Feature.Identity, "result " + Result, "starting commit not looked at",
-            "unchanged/json.count new",
+            "scenario booking.overlap", "version 1", "specification " + Feature.Spec.Digest, "identity " + Feature.Identity, "unchanged/json.count",
+            "result " + Result, "starting commit not looked at",
         ], result.KeyParts);
         // The same failure delivered in another order, or seen in one more go, is the same judgment.
         Assert.Equal(result.Key, Only(Judge(Feature, Candidate(), two.Reverse())).Key);
@@ -610,21 +617,25 @@ public class EngineeringApplicationJudgmentTests
         var second = Pinned(s => { s["intent"] = AppIntent.Feature; s["version"] = 2; });
         var reversioned = Only(Judge(second, Candidate(), [Seen(second, Candidate(), "go-1", (Count, "2")), Seen(second, Candidate(), "go-2", (Count, "2"))]));
         Assert.Equal(5, new[] { result.Key, first.Key, Only(both).Key, Only(moved).Key, reversioned.Key }.Distinct().Count());
+        // The commit is apart from the failure itself: the same failure on another commit has the same stable key.
+        Assert.Equal(result.StableKey, Only(moved).StableKey);
+        Assert.Equal(4, new[] { result.StableKey, first.StableKey, Only(both).StableKey, reversioned.StableKey }.Distinct().Count());
         var old = Decide(moved, new LocalException(result.Key, "The count is fixed in the next change."));
         Assert.Equal(ResultLabel.ChecksPassed, old.Label);
         Assert.True(old.Withholds(Withholding.Offer));
 
-        // What the starting commit showed is in it: an exception for a defect that was there before never covers the same thing as a new regression.
+        // What the starting commit showed is no part of it: a starting commit run later, or one that shows something else then, leaves an exception standing.
+        // It is said beside the key, for whoever wants to bind an exception to it as well.
         AppEvidence[] failedBefore = [Seen(Feature, Starting(), "base-1", (Count, "2")), Seen(Feature, Starting(), "base-2", (Count, "2"))];
         var existing = Judge(Feature, Candidate(), two, failedBefore);
         var regression = Judge(Feature, Candidate(), two, [Seen(Feature, Starting(), "base-1")]);
         Assert.Equal((AppFindingKind.Existing, AppFindingKind.New), (Assert.Single(Only(existing).Findings).Kind, Assert.Single(Only(regression).Findings).Kind));
-        Assert.Equal(3, new[] { result.Key, Only(existing).Key, Only(regression).Key }.Distinct().Count());
-        Assert.Contains("unchanged/json.count existing", Only(existing).KeyParts);
+        Assert.Single(new[] { result.Key, Only(existing).Key, Only(regression).Key }.Distinct());
+        Assert.Single(new[] { result.StableKey, Only(existing).StableKey, Only(regression).StableKey }.Distinct());
         Assert.Contains($"starting commit {Starts} failed", Only(existing).KeyParts);
         Assert.Contains($"starting commit {Starts} passed", Only(regression).KeyParts);
         Assert.False(Decide(existing, new LocalException(Only(existing).Key, "It was there before this change.")).Withholds(Withholding.Offer));
-        Assert.True(Decide(regression, new LocalException(Only(existing).Key, "It was there before this change.")).Withholds(Withholding.Offer));
+        Assert.False(Decide(regression, new LocalException(Only(existing).Key, "It was there before this change.")).Withholds(Withholding.Offer));
 
         // However many things fail, and whatever they are called, the key is no longer.
         Assert.Equal(result.Key!.Length, Only(both).Key!.Length);
@@ -686,7 +697,7 @@ public class EngineeringApplicationJudgmentTests
             (AppDriverName.Http, "json.items", """{"items":[1,2],"order":"any"}""", "[2,1]", AppCompare.Held),
             (AppDriverName.Http, "json.items", """{"items":[1,2],"order":"exact"}""", "[2,1]", AppCompare.Failed),
             (AppDriverName.Http, "header.content-type", "\"application/json\"", "\"application/json\"", AppCompare.Held),
-            // "null" that was seen is a field that is there as null: it holds where null is expected, and fails where nothing is.
+            // "null" that was seen, from a driver that says it tells the two apart (as every row here is), is a field that is there as null: it holds where null is expected, and fails where nothing is.
             (AppDriverName.Http, "json.code", """{"absent":true}""", "null", AppCompare.Failed),
             (AppDriverName.Http, "json.code", "null", "null", AppCompare.Held),
             (AppDriverName.Http, "json.code", """{"type":"null"}""", "null", AppCompare.Held),
@@ -717,7 +728,7 @@ public class EngineeringApplicationJudgmentTests
             (AppDriverName.Desktop, "hidden.BookingError", "true", "false", AppCompare.Failed),
         ];
         foreach (var ((driver, id, expected, actual, result), i) in table.Select((t, i) => (t, i)))
-            Assert.True(AppJudge.Compare(driver, id, expected, actual) == result, $"Row {i}: {driver} {id} {expected} against {actual} is {AppJudge.Compare(driver, id, expected, actual)}");
+            Assert.True(AppJudge.Compare(driver, id, expected, actual, says: true) == result, $"Row {i}: {driver} {id} {expected} against {actual} is {AppJudge.Compare(driver, id, expected, actual, says: true)}");
 
         // What was looked for and was not there (the evidence says so itself) is compared as nothing being there.
         (string Driver, string Id, string Expected, string Result)[] notThere =
@@ -734,7 +745,7 @@ public class EngineeringApplicationJudgmentTests
             (AppDriverName.Browser, "absent.1", """{"role":"alert"}""", AppCompare.NotObserved),
         ];
         foreach (var (driver, id, expected, result) in notThere)
-            Assert.True(AppJudge.Compare(driver, id, expected, "null", absent: true) == result, $"{driver} {id} {expected} against nothing there is {AppJudge.Compare(driver, id, expected, "null", absent: true)}");
+            Assert.True(AppJudge.Compare(driver, id, expected, "null", absent: true, says: true) == result, $"{driver} {id} {expected} against nothing there is {AppJudge.Compare(driver, id, expected, "null", absent: true, says: true)}");
     }
 
     [Fact]
@@ -770,6 +781,15 @@ public class EngineeringApplicationJudgmentTests
             var both = Only(Judge(pinned, Candidate(), [Go("go-1", true), Go("go-2", false)]));
             Assert.Equal(AppFact.Inconclusive, both.State);
             Assert.Contains(AppReason.Contradictory, Codes(both));
+            // From a driver that doesn't say it tells the two apart a null is neither, whatever it marks and whatever it calls it: no pass, and no failure for a writer.
+            foreach (var marked in new[] { false, true })
+            {
+                var unsaid = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], Candidate(), [Unmarked(Go("go-1", marked)), Unmarked(Go("go-2", marked))])));
+                Assert.True(unsaid.State == AppFact.Inconclusive, $"{expects}, marked {marked}, nothing said: {unsaid.State}");
+                Assert.Contains(AppReason.NotComparable, Codes(unsaid));
+                Assert.Empty(unsaid.Findings);
+                Assert.All(unsaid.Attempts, a => Assert.Equal(AppCompare.NotComparable, a.Assertions.Single(c => c.Name == Code).Result));
+            }
             // Something that is there where nothing or null is expected fails as before.
             var there = Only(Judge(pinned, Candidate(), [Seen(pinned, Candidate(), "go-1", (Code, "\"overlap\"")), Seen(pinned, Candidate(), "go-2", (Code, "\"overlap\""))]));
             Assert.Equal((AppFact.Failed, Code, true), (there.State, there.Fact.Assertion, there.Repair.Eligible));

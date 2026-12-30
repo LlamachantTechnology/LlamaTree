@@ -45,6 +45,12 @@ internal static class AppJudge
     /// <summary>How much of one thing that was seen or expected is shown, of one reason, and of everything said of one scenario.</summary>
     public const int MaxShown = 240, MaxWhy = 1200, MaxExplanation = 8000;
 
+    /// <summary>In how many goes of their own something has to be seen before it is a finding a repair is given for.</summary>
+    public const int Enough = 2;
+
+    /// <summary>How many goes are started at one thing with none of them going whole before it is for a person.</summary>
+    public const int Patience = 4;
+
     /// <summary>What <paramref name="request"/> comes to.</summary>
     public static AppJudgment Judge(AppJudgeRequest request)
     {
@@ -133,7 +139,7 @@ internal static class AppJudge
     /// (a status, a count, what a step keeps) nothing was seen, whatever is said of it.</item>
     /// </list>
     /// </summary>
-    public static string Compare(string driver, string id, string expected, string actual, IReadOnlyDictionary<string, string>? captured = null, bool absent = false)
+    public static string Compare(string driver, string id, string expected, string actual, IReadOnlyDictionary<string, string>? captured = null, bool absent = false, bool says = false)
     {
         try
         {
@@ -572,8 +578,6 @@ internal static class AppJudge
 
     /// <summary>The step a finding that the application itself doesn't run is named by ("application/ended"). A scenario may have a step of this name, and nothing a driver is asked to see there is called as an <see cref="AppHostTrouble"/> is (status, capture.x, json.x and the like), so the two names never meet.</summary>
     private const string Application = "application";
-    /// <summary>In how many goes of their own something has to be seen before it is a finding a repair is given for.</summary>
-    private const int Enough = 2;
 
     private static string IntentText(string intent) => intent switch { AppIntent.BugFix => "bug fix", AppIntent.Refactor => "refactor", _ => "feature" };
 

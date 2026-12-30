@@ -45,6 +45,15 @@ public class EngineeringApplicationJudgmentReviewTests
         Assert.Null(result.Key);
         Assert.NotEqual(NextAction.Repair, Decide(judgment).Next);
 
+        // However often: after four goes with none of them whole it is still no failure, and it is a person's to look at, never run again by itself for ever.
+        string[] four = ["go-1", "go-2", "go-3", "go-4"];
+        var often = Only(Judge(Feature, Candidate(), four.Select(go => Fallen(Feature, Candidate(), go))));
+        Assert.Equal((AppFact.Inconclusive, null), (often.State, often.Key));
+        Assert.Empty(often.Findings);
+        Assert.Contains(AppReason.NeverWhole, Codes(often));
+        Assert.Equal((false, AppRepairCode.NeedsPerson, false), (often.Repair.Eligible, often.Repair.Code, often.Repair.Retry));
+        Assert.NotEqual(NextAction.Repair, Decide(Judge(Feature, Candidate(), four.Select(go => Fallen(Feature, Candidate(), go)))).Next);
+
         // Something that does differ, seen in a go that didn't go to its end: shown, and not yet a failure of the application.
         AppEvidence[] cut = [Seen(Feature, Candidate(), "go-1", (Status, "201")) with { Completion = AppCompletion.Incomplete }, Seen(Feature, Candidate(), "go-2", (Status, "201")) with { Completion = AppCompletion.Interrupted }];
         var unfinished = Only(Judge(Feature, Candidate(), cut));
@@ -150,7 +159,7 @@ public class EngineeringApplicationJudgmentReviewTests
         // The same for a go that left something running, by the driver's word or by the host's.
         var left = Only(Both(target, pass, Seen(Feature, target, "go-2") with { Cleanup = AppCleanup.Failed }));
         Assert.Equal((AppFact.Inconclusive, AppReason.FailedCleanup, AppReason.Unsuperseded), (left.State, Codes(left)[0], Codes(left)[1]));
-        var hostLeft = target with { Goes = [target.Goes![0], target.Goes[1] with { Cleanup = AppCleanup.Uncertain }] };
+        var hostLeft = target with { Goes = [target.Goes![0], target.Goes[1].Changed(v => v with { Cleanup = AppCleanup.Uncertain })] };
         Assert.Equal(AppFact.Inconclusive, Only(Both(hostLeft, pass, Seen(Feature, target, "go-2"))).State);
         Assert.Equal(AppFact.Passed, Only(Both(target, Seen(Feature, target, "go-1") with { Cleanup = AppCleanup.Failed }, Seen(Feature, target, "go-2"))).State);
 

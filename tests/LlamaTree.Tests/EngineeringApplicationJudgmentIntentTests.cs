@@ -169,7 +169,7 @@ public class EngineeringApplicationJudgmentIntentTests
                 Assert.Equal((Count, "1", "2"), (result.Fact.Assertion, result.Fact.Expected, result.Fact.Actual));
                 Assert.Equal((true, AppRepairCode.Eligible), (result.Repair.Eligible, result.Repair.Code));
                 Assert.Equal([Count], result.Repair.Assertions);
-                Assert.Equal([Status + " existing", Count + " new"], result.KeyParts.Skip(6));
+                Assert.Equal([Status, Count], result.KeyParts.Skip(4).Take(2));
                 Assert.Contains("At unchanged/json.count the approved scenario expects 1 and 2 was seen, in 2 goes: new with this change: it held on the commit the run started from.", result.Explanation);
                 Assert.Contains("At contained/status the approved scenario expects 409 and 201 was seen, in 2 goes: it failed on the commit the run started from too (201 was seen there).", result.Explanation);
             }

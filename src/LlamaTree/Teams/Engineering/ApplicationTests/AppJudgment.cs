@@ -62,6 +62,12 @@ internal static class AppReason
     public const string NotTheHosts = "notTheHosts";
     /// <summary>The host itself saw the application not run as it should in a go (<see cref="AppHostTrouble"/>): what that go shows counts for nothing by itself.</summary>
     public const string Trouble = "applicationTrouble";
+    /// <summary>What was seen at one thing is longer than evidence keeps: it is known to have been there, and can't be compared.</summary>
+    public const string TooLong = "tooLong";
+    /// <summary>Something the commit the run started from showed is no longer seen on the result, in go after go that went to its end.</summary>
+    public const string NoLongerSeen = "noLongerSeen";
+    /// <summary>Go after go was started at it and none went whole: more of the same settles nothing.</summary>
+    public const string NeverWhole = "neverWhole";
 
     // ---- the scenario and what was asked ----
     /// <summary>The scenario is not pinned and approved, or its driver can't be given it: evidence can't be of it.</summary>
@@ -115,6 +121,9 @@ internal static class AppReason
         Unsuperseded => "A go met another build or left something running, and no later whole go came after it.",
         NotTheHosts => "A result is not of a go as the host started it.",
         Trouble => "The host saw the application not run as it should in a go.",
+        TooLong => "Something that was seen is longer than evidence keeps.",
+        NoLongerSeen => "Something the commit the run started from showed is no longer seen on the result.",
+        NeverWhole => "Go after go was started and none went whole.",
         NotApproved => "The scenario is not approved as it would have to be.",
         DuplicateScenario => "Two scenarios were given under one name.",
         TargetNotSaid => "What was asked about is not said exactly.",
@@ -164,6 +173,8 @@ internal static class AppCompare
     public const string NotCounted = "notCounted";
     /// <summary>It was not as expected, in a go that didn't go to its end: shown, and no failure of the application.</summary>
     public const string Unconfirmed = "unconfirmed";
+    /// <summary>What was seen is longer than evidence keeps (<see cref="AppObservation.TooLong"/>): there, and not compared.</summary>
+    public const string TooLong = "tooLong";
 }
 
 /// <summary>How one failure, or one thing put right, stands to the commit the run started from.</summary>
@@ -199,6 +210,15 @@ internal static class AppRepairCode
     public const string Baseline = "baseline";
     /// <summary>The scenario only warns.</summary>
     public const string Optional = "optional";
+    /// <summary>Go after go was started and none went whole: a person has to look at the machine or the scenario, and nothing is run again by itself.</summary>
+    public const string NeedsPerson = "needsPerson";
+}
+
+/// <summary>What a driver says of itself that it is able to say in evidence.</summary>
+internal static class AppSays
+{
+    /// <summary>It tells a field that was looked for and was not there from one that is there as null (<see cref="AppAssertion.Absent"/>).</summary>
+    public const string Absent = "absent";
 }
 
 /// <summary>
@@ -317,7 +337,8 @@ internal sealed record AppHeld(string Id, int Version, string Digest, bool Requi
 /// name and by nothing else (<see cref="AppCollection.Of"/>): nobody who asks can call a held-back case disclosed.
 /// </summary>
 /// <param name="Scenario">The scenario, pinned and approved.</param>
-internal sealed record AppAsked(AppPinned Scenario);
+/// <param name="New">Whether the scenario was written for this run's change: there was nothing for it to hold of before the run started.</param>
+internal sealed record AppAsked(AppPinned Scenario, bool New = false);
 
 /// <summary>
 /// One thing that was delivered as evidence: the evidence, or why it can't be read. What the host itself knows of
@@ -327,17 +348,23 @@ internal sealed record AppAsked(AppPinned Scenario);
 internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = null, string? Why = null, string? Scenario = null, string? Invocation = null)
 {
     /// <summary>Evidence as the go <paramref name="invocation"/> delivered it: which go that was is the caller's to say, always, and never read from the delivery.</summary>
-    public static AppObservation Of(AppEvidence evidence, string invocation, string? scenario = null) => new(evidence, null, null, scenario, invocation);
+    public static AppObservation Of(AppEvidence evidence, string invocation, string? scenario = null, IReadOnlyList<string>? says = null) => new(evidence, null, null, scenario, invocation) { Says = says };
+
+    /// <summary>What the driver that delivered it says it is able to say (<see cref="AppSays"/>); null where it says nothing, and then it can say none of it.</summary>
+    public IReadOnlyList<string>? Says { get; init; }
+
+    /// <summary>The things seen ("step/assertion") whose value is longer than evidence keeps, each with how long it was and a digest of it, in words. Said only by <see cref="Read"/>.</summary>
+    public IReadOnlyDictionary<string, string>? TooLong { get; init; }
 
     /// <summary>
     /// What was delivered as <paramref name="delivered"/>, read strictly (<see cref="AppEvidence.Read"/>): something
     /// cut short, with anything after its end, of a version there is none of, with a property or an id twice, or with
     /// a property a verdict would be written in, is no evidence, and is kept as that with why.
     /// </summary>
-    public static AppObservation Read(string? delivered, string invocation, string? scenario = null)
+    public static AppObservation Read(string? delivered, string invocation, string? scenario = null, IReadOnlyList<string>? says = null)
     {
         var read = AppEvidence.Read(delivered);
-        return read.Value is { } evidence ? Of(evidence, invocation, scenario) : new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation);
+        return read.Value is { } evidence ? Of(evidence, invocation, scenario, says) : new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation);
     }
 }
 
@@ -409,6 +436,9 @@ internal sealed record AppScenarioResult(string Id, int Version, bool Required, 
 {
     /// <summary>What <see cref="Key"/> is the digest of, each part in words, to show beside it: the key itself says nothing to a reader.</summary>
     public IReadOnlyList<string> KeyParts { get; init; } = [];
+
+    /// <summary>For a failure: the same on whatever commit and whatever the starting commit showed (<see cref="AppJudge.Key"/>).</summary>
+    public string? StableKey { get; init; }
 
     /// <summary>Whether whoever writes the change is given nothing of what it expects.</summary>
     public bool Withheld => Collection != AppCollection.Disclosed;

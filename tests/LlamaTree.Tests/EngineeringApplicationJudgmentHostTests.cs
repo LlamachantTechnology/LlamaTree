@@ -37,7 +37,7 @@ public class EngineeringApplicationJudgmentHostTests
         Assert.Equal((AppFact.Passed, 2), (passed.State, passed.Attempts.Count(a => a.Outcome == AppFact.Passed)));
 
         // Two goes may share one build as well, where the host started both from it: each still has a process of its own.
-        var shared = Candidate() with { Goes = [Hosted(Feature, Candidate(), "go-1", 1), Hosted(Feature, Candidate(), "go-2", 2) with { Observed = new AppObserved(Started("go-2"), Built(Result, "go-1")) }] };
+        var shared = Candidate() with { Goes = [Hosted(Feature, Candidate(), "go-1", 1), Hosted(Feature, Candidate(), "go-2", 2, v => v with { Build = Built(Result, "go-1") })] };
         var onOne = Only(Direct(shared, failing[0], failing[1] with { Observed = shared.Goes![1].Observed }));
         Assert.Equal((AppFact.Failed, true), (onOne.State, onOne.Repair.Eligible));
     }
@@ -97,10 +97,10 @@ public class EngineeringApplicationJudgmentHostTests
         Assert.NotEqual(Feature.Identity, other.Identity);
         AppHostGo[] elsewhere =
         [
-            entry with { Commit = Starts },
-            entry with { Tree = StartsTree },
-            entry with { Profile = "booking-page-v1" },
-            entry with { Identity = other.Identity },
+            entry.Changed(v => v with { Commit = Starts }),
+            entry.Changed(v => v with { Tree = StartsTree }),
+            entry.Changed(v => v with { Profile = "booking-page-v1" }),
+            entry.Changed(v => v with { Identity = other.Identity }),
         ];
         foreach (var listed in elsewhere)
         {
@@ -108,11 +108,11 @@ public class EngineeringApplicationJudgmentHostTests
             Assert.Equal((AppFact.Inconclusive, AppReason.NotTheHosts), (result.State, Assert.Single(result.Rejected).Code));
             Assert.Empty(result.Attempts);
         }
-        var twice = Only(Direct(Candidate() with { Goes = [entry, entry with { Sequence = 2, Observed = new AppObserved(Started("go-2"), Built(Result, "go-2")) }] }, e));
+        var twice = Only(Direct(Candidate() with { Goes = [entry, entry.Changed(v => v with { Sequence = 2, Process = Started("go-2"), Build = Built(Result, "go-2") })] }, e));
         Assert.Equal((AppFact.Inconclusive, AppReason.NotTheHosts), (twice.State, Assert.Single(twice.Rejected).Code));
 
         // What the host says of a go it stopped without putting everything away overrules a delivery that says all is well.
-        var left = Only(Direct(Candidate() with { Goes = [entry with { Cleanup = AppCleanup.Failed }] }, e));
+        var left = Only(Direct(Candidate() with { Goes = [entry.Changed(v => v with { Cleanup = AppCleanup.Failed })] }, e));
         Assert.Equal((AppFact.Inconclusive, AppReason.FailedCleanup), (left.State, Assert.Single(Codes(left))));
     }
 
@@ -123,11 +123,17 @@ public class EngineeringApplicationJudgmentHostTests
         Assert.Null(AppHostGo.Of(null));
         // And an entry is made of nothing else: not of a session's report, which anyone can hold, pass along or collect before the session was stopped.
         Assert.DoesNotContain(typeof(AppHostGo).GetMethods(), m => m.GetParameters().Any(p => p.ParameterType == typeof(AppSessionReport) || p.ParameterType == typeof(AppSessionRequest)));
+        // Nor by anyone writing one out: it has no constructor to call, no member to set, and nothing to copy it with a change.
+        Assert.Empty(typeof(AppHostGo).GetConstructors());
+        Assert.DoesNotContain(typeof(AppHostGo).GetProperties(), p => p.SetMethod is { IsPublic: true });
+        Assert.Null(typeof(AppHostGo).GetMethod("<Clone>$"));
+        Assert.Equal([typeof(IAppVouched)], Assert.Single(typeof(AppHostGo).GetMethods(), m => m.IsStatic && m.ReturnType == typeof(AppHostGo)).GetParameters().Select(p => p.ParameterType));
 
         var vouched = Vouching(Feature, Candidate(), "go-1", 3);
         var go = AppHostGo.Of(vouched);
 
-        Assert.Equal(new AppHostGo("go-1", Run, TaskId, AttemptId, CheckPurpose.Candidate, Result, ResultTree, Profile, Feature.Identity, new AppObserved(Started("go-1"), Built(Result, "go-1")), 3, AppCleanup.Complete), go);
+        Assert.Equal(("go-1", Run, TaskId, AttemptId, CheckPurpose.Candidate, Result, ResultTree, Profile, Feature.Identity), (go!.InvocationId, go.RunId, go.TaskId, go.AttemptId, go.Purpose, go.Commit, go.Tree, go.Profile, go.Identity));
+        Assert.Equal((new AppObserved(Started("go-1"), Built(Result, "go-1")), 3, AppCleanup.Complete, null), (go.Observed, go.Sequence, go.Cleanup, go.Trouble));
         Assert.Equal(AppFact.Passed, Only(AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate() with { Goes = [go!] }, [Delivered(Seen(Feature, Candidate(), "go-1"))], Approved: Approving(Feature)))).State);
         // What the host saw go wrong, and what it couldn't put away, come with it.
         var ended = AppHostGo.Of(vouched with { Process = null, Trouble = AppHostTrouble.Ended, Cleanup = AppCleanup.Uncertain })!;

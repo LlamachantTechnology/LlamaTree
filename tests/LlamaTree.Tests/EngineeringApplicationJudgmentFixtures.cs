@@ -51,8 +51,19 @@ internal static class AppJudging
     public static string Started(string go) => Sha("process of " + go);
 
     /// <summary>What the host says of the go <paramref name="go"/> it started at <paramref name="target"/> for <paramref name="pinned"/>, as its <paramref name="sequence"/>th.</summary>
-    public static AppHostGo Hosted(AppPinned pinned, AppTarget target, string go, long sequence) =>
-        new(go, target.RunId, target.TaskId, target.AttemptId, target.Purpose, target.Commit, target.Tree, pinned.Spec.Profile, pinned.Identity, new AppObserved(Started(go), Built(target.Commit, go)), sequence, AppCleanup.Complete);
+    public static AppHostGo Hosted(AppPinned pinned, AppTarget target, string go, long sequence, Func<Vouched, Vouched>? change = null) =>
+        AppHostGo.Of((change ?? (v => v))(Vouching(pinned, target, go, sequence)))!;
+
+    /// <summary>The host's go <paramref name="go"/> had the host vouched for it otherwise: an entry is made only of what a host vouches for, so one is changed by vouching again.</summary>
+    public static AppHostGo Changed(this AppHostGo go, Func<Vouched, Vouched> change) =>
+        AppHostGo.Of(change(new Vouched(go.InvocationId, "session-" + go.InvocationId, go.RunId, go.TaskId, go.AttemptId, go.Purpose, go.Commit, go.Tree, go.Profile, go.Identity, go.Observed.Build, go.Observed.Process, go.Cleanup, go.Sequence, go.Trouble)))!;
+
+    /// <summary>The target with one more go, <paramref name="go"/>, at the place <paramref name="sequence"/> in the host's one count of its goes.</summary>
+    public static AppTarget Go(this AppTarget target, AppPinned pinned, string go, long sequence, Func<Vouched, Vouched>? change = null) =>
+        target with { Goes = [.. target.Goes ?? [], Hosted(pinned, target, go, sequence, change)] };
+
+    /// <summary>The place after the last of the goes of <paramref name="target"/>.</summary>
+    private static long Next(AppTarget target) => (target.Goes is { Count: > 0 } goes ? goes.Max(g => g.Sequence) : 0) + 1;
 
     /// <summary>A go as a session host vouches for it, for the tests: a value of the tests' own, which nothing but a test makes.</summary>
     public sealed record Vouched(string InvocationId, string SessionId, string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Tree, string Profile, string Identity,
@@ -63,19 +74,22 @@ internal static class AppJudging
         new(go, "session-" + go, target.RunId, target.TaskId, target.AttemptId, target.Purpose, target.Commit, target.Tree, pinned.Spec.Profile, pinned.Identity, Built(target.Commit, go), Started(go), AppCleanup.Complete, sequence);
 
     /// <summary>The target with one more go, <paramref name="go"/>, in which the host itself saw the application not run as it should (<paramref name="trouble"/>, an <see cref="AppHostTrouble"/>); what it started was put away.</summary>
-    public static AppTarget Troubled(this AppTarget target, AppPinned pinned, string go, string trouble) =>
-        target with { Goes = [.. target.Goes ?? [], Hosted(pinned, target, go, (target.Goes?.Count ?? 0) + 1) with { Trouble = trouble }] };
+    public static AppTarget Troubled(this AppTarget target, AppPinned pinned, string go, string trouble, long? sequence = null) =>
+        target.Go(pinned, go, sequence ?? Next(target), v => v with { Trouble = trouble });
 
-    /// <summary>What was delivered, as the go that delivered it: the caller says which go that was.</summary>
-    public static AppObservation Delivered(AppEvidence e) => AppObservation.Of(e, e.InvocationId);
+    /// <summary>What was delivered, as the go that delivered it: the caller says which go that was. The driver is one that tells a field that isn't there from one that is null, and says so.</summary>
+    public static AppObservation Delivered(AppEvidence e) => AppObservation.Of(e, e.InvocationId, says: [AppSays.Absent]);
+
+    /// <summary>The same from a driver that says nothing of what it is able to say.</summary>
+    public static AppObservation Unmarked(AppEvidence e) => AppObservation.Of(e, e.InvocationId);
 
     /// <summary>The target with <paramref name="goes"/> started by the host for <paramref name="pinned"/>, in that order, after any it has.</summary>
     public static AppTarget Hosting(this AppTarget target, AppPinned pinned, params string[] goes) =>
-        target with { Goes = [.. target.Goes ?? [], .. goes.Select((go, i) => Hosted(pinned, target, go, (target.Goes?.Count ?? 0) + i + 1))] };
+        target with { Goes = [.. target.Goes ?? [], .. goes.Select((go, i) => Hosted(pinned, target, go, Next(target) + i))] };
 
     /// <summary>The target with one more go, <paramref name="go"/>, which the host says was answered by what answered <paramref name="of"/>: nothing new was built or started for it.</summary>
     public static AppTarget Reusing(this AppTarget target, AppPinned pinned, string go, string of) =>
-        target with { Goes = [.. target.Goes ?? [], Hosted(pinned, target, go, (target.Goes?.Count ?? 0) + 1) with { Observed = new AppObserved(Started(of), Built(target.Commit, of)) }] };
+        target.Go(pinned, go, Next(target), v => v with { Process = Started(of), Build = Built(target.Commit, of) });
 
     /// <summary>The candidate that is asked about.</summary>
     public static AppTarget Candidate(string? commit = null, string? tree = null) =>
@@ -122,22 +136,25 @@ internal static class AppJudging
     /// What <paramref name="request"/> comes to, with what the tests leave unsaid said as a host would say it:
     /// where no go is listed for what is asked about (or for the starting commit), every go something was
     /// delivered for is one the host started for the scenario it is of, each with a build and a process of its own
-    /// (<see cref="Hosted"/>), in the order of their ids; and where the run's approved scenarios are not said, each
+    /// (<see cref="Hosted"/>), in the order of their ids, those at the starting commit before those at what is asked
+    /// about in the host's one count of its goes; and where the run's approved scenarios are not said, each
     /// scenario asked about is one the run approved exactly as it is (<see cref="Approving"/>). A test that is about
     /// what the host or the run says, says it itself.
     /// </summary>
     public static AppJudgment Ask(AppJudgeRequest request)
     {
-        AppTarget Said(AppTarget target, IReadOnlyList<AppObservation>? delivered) => target.Goes != null ? target : target with
+        AppTarget Said(AppTarget target, IReadOnlyList<AppObservation>? delivered, long after) => target.Goes != null ? target : target with
         {
             Goes =
             [
                 .. (delivered ?? []).Select(o => (Go: o.Invocation ?? o.Evidence?.InvocationId, Scenario: o.Scenario ?? o.Evidence?.Scenario)).Where(o => o.Go != null).Distinct()
                     .OrderBy(o => o.Go, StringComparer.Ordinal).ThenBy(o => o.Scenario, StringComparer.Ordinal)
-                    .Select((o, i) => request.Scenarios.FirstOrDefault(a => a.Scenario.Spec.Id == o.Scenario) is { } asked ? Hosted(asked.Scenario, target, o.Go!, i + 1) : null).OfType<AppHostGo>(),
+                    .Select((o, i) => request.Scenarios.FirstOrDefault(a => a.Scenario.Spec.Id == o.Scenario) is { } asked ? Hosted(asked.Scenario, target, o.Go!, after + i + 1) : null).OfType<AppHostGo>(),
             ],
         };
-        return AppJudge.Judge(request with { Approved = request.Approved ?? Approving([.. request.Scenarios.Select(a => a.Scenario)]), Target = Said(request.Target, request.Observations), Starting = request.Starting == null ? null : Said(request.Starting, request.Baseline) });
+        var starting = request.Starting == null ? null : Said(request.Starting, request.Baseline, 0);
+        var last = starting?.Goes is { Count: > 0 } goes ? goes.Max(g => g.Sequence) : 0;
+        return AppJudge.Judge(request with { Approved = request.Approved ?? Approving([.. request.Scenarios.Select(a => a.Scenario)]), Target = Said(request.Target, request.Observations, last), Starting = starting });
     }
 
     /// <summary>The run's references to <paramref name="scenarios"/>, each approved as it is and none of them voided.</summary>

@@ -29,7 +29,7 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         foreach (var cleanup in new[] { AppCleanup.Failed, AppCleanup.Uncertain, AppCleanup.NotRun })
         {
             // The later go left something, the host doesn't know what answered it, and nothing was delivered for it.
-            var left = two with { Goes = [two.Goes![0], two.Goes[1] with { Cleanup = cleanup, Observed = new AppObserved(null, null) }] };
+            var left = two with { Goes = [two.Goes![0], two.Goes[1].Changed(v => v with { Cleanup = cleanup, Process = null, Build = null })] };
             var silent = Only(Judge(Feature, left, [pass]));
             Assert.True(silent.State == AppFact.Inconclusive, $"{cleanup}, nothing delivered: {silent.State}");
             Assert.Equal([AppReason.Unsuperseded], Codes(silent));
@@ -42,7 +42,7 @@ public class EngineeringApplicationJudgmentSecondReviewTests
             Assert.Contains(AppReason.Unsuperseded, Codes(unproven));
         }
         // A go with the same place in the host's count is not a later one.
-        var tie = two with { Goes = [two.Goes![0] with { Sequence = -5, Cleanup = AppCleanup.Uncertain }, two.Goes[1] with { Sequence = -5 }] };
+        var tie = two with { Goes = [two.Goes![0].Changed(v => v with { Sequence = -5, Cleanup = AppCleanup.Uncertain }), two.Goes[1].Changed(v => v with { Sequence = -5 })] };
         Assert.Equal(AppFact.Inconclusive, Only(Judge(Feature, tie, [pass, Seen(Feature, tie, "go-2")])).State);
 
         // Only a later go that went whole and came to something releases it: one that went to its end and didn't look at everything settles nothing.
@@ -54,7 +54,7 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         Assert.Contains(AppReason.Unsuperseded, Codes(partial));
         // And one that did, does: also where the go before it delivered nothing.
         Assert.Equal(AppFact.Passed, Only(Judge(Feature, three, [pass, stale, Seen(Feature, three, "go-3")])).State);
-        var quiet = three with { Goes = [three.Goes![0], three.Goes[1] with { Cleanup = AppCleanup.Failed }, three.Goes[2]] };
+        var quiet = three with { Goes = [three.Goes![0], three.Goes[1].Changed(v => v with { Cleanup = AppCleanup.Failed }), three.Goes[2]] };
         Assert.Equal(AppFact.Inconclusive, Only(Judge(Feature, quiet, [pass])).State);
         Assert.Equal(AppFact.Passed, Only(Judge(Feature, quiet, [pass, Seen(Feature, quiet, "go-3")])).State);
     }
@@ -68,11 +68,11 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         AppEvidence[] fails = [Seen(Feature, Candidate(), "go-1", (Count, "2"))];
         AppHostGo[] elsewhere =
         [
-            entry with { RunId = "run2" },
-            entry with { TaskId = "t4" },
-            entry with { AttemptId = "a6" },
-            entry with { Purpose = CheckPurpose.Diagnostic },
-            entry with { Purpose = CheckPurpose.Baseline },
+            entry.Changed(v => v with { RunId = "run2" }),
+            entry.Changed(v => v with { TaskId = "t4" }),
+            entry.Changed(v => v with { AttemptId = "a6" }),
+            entry.Changed(v => v with { Purpose = CheckPurpose.Diagnostic }),
+            entry.Changed(v => v with { Purpose = CheckPurpose.Baseline }),
         ];
         foreach (var listed in elsewhere)
         {
@@ -126,7 +126,8 @@ public class EngineeringApplicationJudgmentSecondReviewTests
     [Fact]
     public void An_application_that_runs_on_the_starting_commit_and_not_on_the_result_is_a_failure_of_the_result()
     {
-        var before = Starting().Hosting(Feature, "base-1");
+        // The starting commit ran after the goes that went wrong: the machine was as it should be then.
+        var before = Starting().Go(Feature, "base-1", 9);
         AppEvidence[] held = [Seen(Feature, before, "base-1")];
         // The host saw the application end under its driver in go after go; the driver saw a 500 and then nothing.
         var target = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended).Troubled(Feature, "go-2", AppHostTrouble.Ended);
@@ -142,7 +143,7 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         var finding = result.Findings.Single(f => f.Kind == AppFindingKind.New);
         Assert.Equal(("application/ended", 2), (finding.Name, finding.Seen));
         Assert.Equal("application/ended", result.Fact.Assertion);
-        Assert.Contains("application/ended new", result.KeyParts);
+        Assert.Contains("application/ended", result.KeyParts);
         Assert.Contains("ended while its driver was at it", result.Explanation);
         Assert.Equal(NextAction.Repair, Decide(judgment).Next);
         // The same with nothing delivered at all: it is the host's word, and needs nobody else's.
@@ -157,20 +158,20 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         AppEvidence[] fails = [Seen(Feature, Candidate(), "go-1", (Status, "500")), Seen(Feature, Candidate(), "go-2", (Status, "500"))];
         Assert.NotEqual(result.Key, Only(Asked(Feature, Candidate(), fails, before, held)).Key);
         // A bug fix's starting commit runs to its end and fails there, as it should: the application runs there all the same.
-        var bugBefore = Starting().Hosting(BugFix, "base-1");
+        var bugBefore = Starting().Go(BugFix, "base-1", 9);
         var bugTarget = Candidate().Troubled(BugFix, "go-1", AppHostTrouble.Ended).Troubled(BugFix, "go-2", AppHostTrouble.Ended);
         Assert.Equal(AppFact.Failed, Only(Asked(BugFix, bugTarget, [], bugBefore, [Seen(BugFix, bugBefore, "base-1", (Status, "201"), (Code, "null"), (Count, "2"))])).State);
         // An optional scenario warns, as ever.
         var optional = Pinned(s => { s["intent"] = AppIntent.Feature; s["required"] = false; });
         var optionalTarget = Candidate().Troubled(optional, "go-1", AppHostTrouble.Ended).Troubled(optional, "go-2", AppHostTrouble.Ended);
-        var warned = Only(Asked(optional, optionalTarget, [], Starting().Hosting(optional, "base-1"), [Seen(optional, Starting(), "base-1")]));
+        var warned = Only(Asked(optional, optionalTarget, [], Starting().Go(optional, "base-1", 9), [Seen(optional, Starting(), "base-1")]));
         Assert.Equal((AppFact.Failed, false, AppRepairCode.Optional), (warned.State, warned.Repair.Eligible, warned.Repair.Code));
     }
 
     [Fact]
     public void Not_running_is_a_finding_only_by_the_hosts_word_in_goes_of_their_own_where_the_starting_commit_runs()
     {
-        var before = Starting().Hosting(Feature, "base-1");
+        var before = Starting().Go(Feature, "base-1", 9);
         AppEvidence[] held = [Seen(Feature, before, "base-1")];
         var twice = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended).Troubled(Feature, "go-2", AppHostTrouble.Ended);
         void Not(AppScenarioResult result, string what, bool retry = true)
@@ -188,12 +189,12 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         var plain = Candidate().Hosting(Feature, "go-1", "go-2", "go-3");
         Not(Only(Asked(Feature, plain, new[] { "go-1", "go-2", "go-3" }.Select(go => Seen(Feature, plain, go, (Status, "500")) with { Completion = AppCompletion.Incomplete }), before, held)), "the driver's word");
         Not(Only(Asked(Feature, plain, new[] { "go-1", "go-2", "go-3" }.Select(go => Seen(Feature, plain, go) with { Completion = AppCompletion.Unavailable, Assertions = [], Cleanup = AppCleanup.NotRun }), before, held)), "the driver's word for never started");
-        // Nothing shows the starting commit running: not asked about, not run, or cut short itself.
-        Not(Only(Asked(Feature, twice, [])), "no starting commit");
-        Not(Only(Asked(Feature, twice, [], before, [])), "starting commit not run");
-        Not(Only(Asked(Feature, twice, [], before, [Seen(Feature, before, "base-1") with { Completion = AppCompletion.Incomplete }])), "starting commit cut short");
+        // Nothing shows the starting commit running: not asked about, not run, or cut short itself. The result is not run again for that: the starting commit is what is asked next.
+        Not(Only(Asked(Feature, twice, [])), "no starting commit", retry: false);
+        Not(Only(Asked(Feature, twice, [], before, [])), "starting commit not run", retry: false);
+        Not(Only(Asked(Feature, twice, [], before, [Seen(Feature, before, "base-1") with { Completion = AppCompletion.Incomplete }])), "starting commit cut short", retry: false);
         // A go of another task's, or one only looked at, is not a go at this.
-        var foreign = Candidate() with { Goes = [.. twice.Goes!.Select(g => g with { TaskId = "t4" })] };
+        var foreign = Candidate() with { Goes = [.. twice.Goes!.Select(g => g.Changed(v => v with { TaskId = "t4" }))] };
         // Nothing is a go at this then, and nothing was seen: it is still to be run, which is not for running again.
         Not(Only(Asked(Feature, foreign, [], before, held)), "another task's goes", retry: false);
 
@@ -211,7 +212,7 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         Assert.Contains(AppReason.Contradictory, Codes(flaky));
         Assert.Equal((false, AppRepairCode.Contradictory), (flaky.Repair.Eligible, flaky.Repair.Code));
         // A refactor is held to the same: the application ran before the change and doesn't after it.
-        var refBefore = Starting().Hosting(Refactor, "base-1");
+        var refBefore = Starting().Go(Refactor, "base-1", 9);
         var refTarget = Candidate().Troubled(Refactor, "go-1", AppHostTrouble.Unresponsive).Troubled(Refactor, "go-2", AppHostTrouble.Unresponsive);
         var refactored = Only(Asked(Refactor, refTarget, [], refBefore, [Seen(Refactor, refBefore, "base-1")]));
         Assert.Equal((AppFact.Failed, true, "application/unresponsive"), (refactored.State, refactored.Repair.Eligible, refactored.Fact.Assertion));
