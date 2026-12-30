@@ -675,7 +675,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                         : new PrCheck(PrCheckSource.CheckRun, c.Id, c.Producer, c.Name, c.Commit, c.Status, c.Conclusion, null, null) { NameDigest = c.NameDigest }),
                     .. statuses.Select(s => new PrCheck(PrCheckSource.CommitStatus, s.Id, s.Producer, s.Context, head, s.Status, s.Conclusion, null, null) { NameDigest = s.NameDigest }),
                 ],
-                [.. attempts.Select(a => new PrRunAttempt(a.RunId, a.Attempt, a.Workflow, a.Event, a.Commit, a.Status, a.Conclusion) { WorkflowId = a.WorkflowId, RunNumber = a.RunNumber })],
+                [.. attempts.Select(a => new PrRunAttempt(a.RunId, a.Attempt, a.Workflow, a.Event, a.Commit, a.Status, a.Conclusion) { WorkflowId = a.WorkflowId, RunNumber = a.RunNumber, StartedAt = a.StartedAt })],
                 [.. threads.Select(t => new PrThread(t.Id, t.Version, t.Resolved, t.Outdated))],
                 request.Sequence, client.Time.GetUtcNow().UtcDateTime, project?.Digest);
             if (snapshot.Problem != null) return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "What GitHub answered does not come to a whole snapshot, and none was made of it.");
@@ -806,18 +806,20 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                         var inside = GitHubReadsJson.Object(node, "comments");
                         List<string> ids = inside is { } c ? [.. GitHubReadsJson.List(c, "nodes").Select(n => GitHubReadsJson.IdOrNull(n, "databaseId")).OfType<string>()] : [];
                         var thread = GitHubReadsJson.Id(node, "id");
+                        var count = inside is { } counted ? GitHubReadsJson.Int(counted, "totalCount") : null;
+                        var stopped = false;
                         // More comments in the thread than came with it (a hundred do): the rest are asked for where GitHub says they go on, up to as many as are read of one thread.
                         if (inside is { } paged && GitHubReadsJson.Object(paged, "pageInfo") is { } where && GitHubReadsJson.Bool(where, "hasNextPage") == true && GitHubReadsJson.Word(where, "endCursor") is { } from)
                         {
                             var (rest, cut) = await RestOfThreadAsync(thread, from, ids.Count);
                             ids = [.. ids.Concat(rest).Distinct(StringComparer.Ordinal)];
                             inner.Add(cut);
-                            if (cut == null && GitHubReadsJson.Int(paged, "totalCount") > ids.Count) longer = true;
+                            stopped = cut != null;
+                            if (cut == null && count > ids.Count) longer = true;
                         }
                         // More than were given, and nowhere said to go on from: what the thread holds, and so its version, is not all of it.
                         else if (inside is { } given && GitHubReadsJson.Int(given, "totalCount") > ids.Count) longer = true;
-                        threads.Add(new(thread, ids.FirstOrDefault(), ids, GitHubReadsJson.Bool(node, "isResolved"), GitHubReadsJson.Bool(node, "isOutdated"),
-                            VersionOf(ids, inside is { } counted ? GitHubReadsJson.Int(counted, "totalCount") : null, byId)));
+                        threads.Add(new(thread, ids.FirstOrDefault(), ids, GitHubReadsJson.Bool(node, "isResolved"), GitHubReadsJson.Bool(node, "isOutdated"), VersionOf(ids, count, byId)) { Cut = stopped || count > ids.Count, Total = count });
                     }
                     var info = GitHubReadsJson.Object(list, "pageInfo");
                     after = info is { } i && GitHubReadsJson.Bool(i, "hasNextPage") == true ? GitHubReadsJson.Word(i, "endCursor") : null;

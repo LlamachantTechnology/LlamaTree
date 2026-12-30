@@ -528,9 +528,42 @@ internal sealed record PrObservation(GitHubPullState Pull, IReadOnlyList<GitHubC
     /// <summary>The ids of what was read that may be answered or gone at again (<see cref="GitHubSubjects"/>); null when the reading made none.</summary>
     public GitHubSubjects? Subjects { get; init; }
 
-    public IReadOnlyList<GitHubReviewComment>? BeyondCut(GitHubThread thread) => null;
+    private bool Whole(string source) => !Cuts.Any(c => c.Source == source);
 
-    public IReadOnlyList<GitHubUnreadComment>? ReviewCommentsNotRead => null;
+    /// <summary>
+    /// The comments of a thread that the thread itself did not list (<see cref="GitHubThread.Cut"/>), as the list of review comments
+    /// has them, so with who wrote each: the ones that answer the thread's first comment and are not among its
+    /// <see cref="GitHubThread.CommentIds"/>. Empty for a thread read whole. Null when that is not known: the review comments were not
+    /// read whole themselves, the thread names no first comment, or GitHub's count of the thread is not there or is another number than
+    /// the listed and these together, so some of it is in neither. With a list here, "none of the rest is by these ids" is a plain look
+    /// at it. It rests on GitHub giving every answer in a thread the first comment's id as <c>in_reply_to_id</c> (an answer to an
+    /// answer is not possible there), which is as its documentation has it and is UNVERIFIED against GitHub itself.
+    /// </summary>
+    public IReadOnlyList<GitHubReviewComment>? BeyondCut(GitHubThread thread)
+    {
+        if (thread?.RootCommentId == null || thread.Total == null || !Whole(PrSource.ReviewComments)) return null;
+        var listed = thread.CommentIds.ToHashSet(StringComparer.Ordinal);
+        List<GitHubReviewComment> rest = [.. ReviewComments.Where(c => c.InReplyTo == thread.RootCommentId && !listed.Contains(c.Id))];
+        return listed.Count + rest.Count == thread.Total ? rest : null;
+    }
+
+    /// <summary>
+    /// The review comments the threads list that are not among <see cref="ReviewComments"/>: what a list of review comments cut short
+    /// left unread, each by its id and the thread it is in. Empty when nothing was left. Null when that is not known, which is whenever
+    /// the threads were not read whole themselves (<see cref="GitHubThread.Cut"/>, a limit, or GitHub's GraphQL API not asked or not
+    /// answered). So where there is a list, every comment left unread is in a thread that was listed whole, and what the thread says
+    /// of itself (resolved, outdated, its version) covers it; who wrote it and what it says are not known, since a thread is asked for
+    /// its comments' ids alone.
+    /// </summary>
+    public IReadOnlyList<GitHubUnreadComment>? ReviewCommentsNotRead
+    {
+        get
+        {
+            if (!Whole(PrSource.Threads) || Threads.Any(t => t.Cut)) return null;
+            var read = ReviewComments.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
+            return [.. Threads.SelectMany(t => t.CommentIds.Where(id => !read.Contains(id)).Select(id => new GitHubUnreadComment(id, t.Id)))];
+        }
+    }
 }
 
 /// <summary>Reads GitHub's answers into the records above. Anything an identity stands on that is missing or of the wrong sort is <see cref="FormatException"/>: then the whole of that source is unread, never part of it guessed.</summary>
