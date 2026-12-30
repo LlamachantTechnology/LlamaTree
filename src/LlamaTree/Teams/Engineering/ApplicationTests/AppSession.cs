@@ -190,11 +190,11 @@ internal sealed class AppAttendance
     /// </summary>
     public static readonly TimeSpan Life = TimeSpan.FromMinutes(2);
 
-    private readonly string? invocation, commit, identity;
+    private readonly string? invocation, commit, identity, release;
     private int used;
 
-    private AppAttendance(string surface, string? invocation, string? commit, string? identity) =>
-        (Surface, At, this.invocation, this.commit, this.identity) = (surface, DateTime.UtcNow, invocation, commit, identity);
+    private AppAttendance(string surface, string? invocation, string? commit, string? identity, string? release = null) =>
+        (Surface, At, this.invocation, this.commit, this.identity, this.release) = (surface, DateTime.UtcNow, invocation, commit, identity, release);
 
     /// <summary>Where the person said it (a control's name), kept in what the session reports.</summary>
     public string Surface { get; }
@@ -203,8 +203,22 @@ internal sealed class AppAttendance
     /// <summary>A word given for nothing in particular. No session takes it: it says only where something was said, and is kept for what shows that.</summary>
     public static AppAttendance ByPerson(string surface) => new(surface, null, null, null);
 
-    /// <summary>For the person's own controls only: their word that what was set aside under <paramref name="resource"/> may be used again, after they looked.</summary>
-    public static AppAttendance ToRelease(string surface, string resource) => new(surface, null, null, null);
+    /// <summary>
+    /// For the person's own controls only: their word that the one thing set aside under <paramref name="resource"/>
+    /// may be used again, given after they looked at what it names. Nothing that runs by itself calls this: what
+    /// is set aside stays so until a person says otherwise. It is no word for a go, and no session takes it.
+    /// </summary>
+    public static AppAttendance ToRelease(string surface, string resource) => new(surface, null, null, null, resource);
+
+    /// <summary>Why this is not the person's word to release <paramref name="resource"/>; null when it is, and then it has been used and is good for nothing more.</summary>
+    internal string? TakeToRelease(string resource, Func<TimeSpan, TimeSpan> clock)
+    {
+        if (release == null) return "The person's word was given for a go, or for nothing in particular, and not to release something that is set aside.";
+        if (release != resource) return "The person's word was given to release something else that is set aside. It is their word for what they looked at, and for nothing else.";
+        var age = clock(DateTime.UtcNow - At);
+        if (age < TimeSpan.Zero || age >= Life) return $"The person's word was given more than {Life.TotalMinutes:N0} minutes ago (or the clock was set back since): ask again.";
+        return Interlocked.Exchange(ref used, 1) == 0 ? null : "The person's word to release this was used already. It is good once: ask again.";
+    }
 
     /// <summary>
     /// For the person's own controls only: the handler of a click, a key or a typed command of the person's, for
@@ -511,8 +525,10 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
     /// The limit and the stop are looked at before each file and again as each piece of a file is read (a megabyte
     /// at a time), so one very large file is given up or stopped in the middle like the listing between two files.
     /// Only a file, a folder or a link is ever opened or gone into: a pipe with a name, a socket or a device in the
-    /// copy is refused as soon as it is seen (opening a pipe nobody writes to would wait for ever), and on Windows a
-    /// name the system keeps for a device, which opened by that name is the device.
+    /// copy is refused as soon as it is seen (opening a pipe nobody writes to would wait for ever). A file is opened
+    /// so that it can't wait and is asked what it is once open, so one swapped for a pipe between the look and the
+    /// open is refused too and never waited on (<see cref="AppSessionNative.OpenFile"/>). On Windows a name the
+    /// system keeps for a device ("NUL.txt", "COM1") is, in a folder, an ordinary file, and is listed as one.
     /// </remarks>
     /// <param name="reason">Why nothing is listed where that says nothing of what was built, as an <see cref="AppSessionReason"/>: it took too long (<see cref="AppSessionReason.ListTimeout"/>), there are more files than are listed (<see cref="AppSessionReason.TooManyFiles"/>), or something there is not a file, a folder or a link (<see cref="AppSessionReason.SpecialFile"/>). Null otherwise.</param>
     internal static AppBuildManifest? Listed(string copy, string entry, out string? why, out string? reason, CancellationToken ct, TimeSpan? within = null, Func<TimeSpan, TimeSpan>? clock = null)
@@ -534,7 +550,8 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
                     if (Late()) { (why, reason) = ($"the copy was not listed in time: {files.Count} files in {within!.Value.TotalSeconds:N0} s, and there are more", AppSessionReason.ListTimeout); return null; }
                     var name = Path.GetRelativePath(copy, e.FullName).Replace('\\', '/');
                     if (files.Count >= MaxFiles) { (why, reason) = ($"More than {MaxFiles} files are in the copy: too many to list, so what was started can't be said to be what was built.", AppSessionReason.TooManyFiles); return null; }
-                    if (e.Attributes.HasFlag(FileAttributes.ReparsePoint) || e.LinkTarget != null)
+                    // On Windows every link says so in what the folder keeps of it; asking further would be asking by a name that, for "NUL.txt" or "COM1", is a device.
+                    if (e.Attributes.HasFlag(FileAttributes.ReparsePoint) || !OperatingSystem.IsWindows() && e.LinkTarget != null)
                     {
                         FileSystemInfo? final = null;
                         try { final = e.ResolveLinkTarget(returnFinalTarget: true); }
@@ -555,7 +572,13 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
                         string? hash = null;
                         try
                         {
-                            using var stream = new FileStream(e.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
+                            // Opened so that it can neither wait nor be a device (by its whole name on Windows, without waiting elsewhere), and what was opened is a file.
+                            using var stream = AppSessionNative.OpenFile(e.FullName, out var swapped);
+                            if (stream == null)
+                            {
+                                (why, reason) = ($"{name} is {swapped}. It is not read, so the copy isn't listed, and nothing is started from a copy that isn't.", AppSessionReason.SpecialFile);
+                                return null;
+                            }
                             using var sha = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
                             for (int read; (read = stream.Read(buffer, 0, buffer.Length)) > 0;)
                             {
@@ -829,7 +852,7 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// whatever drive the program is on, and "C:x", which is wherever that drive's own folder is), or goes up with
     /// "..". An argument that names a file of more arguments ("@file", "-rsp:file") is refused whatever is in the
     /// file: nobody approved its contents, and nothing here reads them. One that holds something to be filled in
-    /// later ("$(Name)", "%NAME%") is refused too: what it comes to is decided by the builder or the system, from
+    /// later ("$(Name)", "@(Items)", "%(Detail)", "%NAME%") is refused too: what it comes to is decided by the builder or the system, from
     /// what the candidate's own files or the environment say, and is nothing the approval saw. Every argument is
     /// looked at as the builder will see it, with every quote in it taken away first, wherever it stands; and one
     /// in which a character is written as a percent sign and two hexadecimal digits ("%2e", "%5C", "%3A"), which
@@ -837,16 +860,17 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// </summary>
     /// <remarks>
     /// <para>A whole argument that begins with "/" is a path on every system, so a switch written "/p:…" is refused as one; the profile writes it "-p:…".</para>
-    /// <para>What stays open, because it is in the commit's own files and not in the command: a file of arguments
-    /// MSBuild reads by itself from beside a project (Directory.Build.rsp, MSBuild.rsp), a property in the
-    /// candidate's projects that says where packages or output go (RestorePackagesPath, OutDir set in a project
-    /// file), and a nuget.config of the candidate's that names other sources or folders. None of them is seen
-    /// here. The build runs as the person and is kept in by nothing the system enforces
+    /// <para>What stays open, said plainly, because it is in the commit's own files and not in the command: a file
+    /// of arguments or of properties MSBuild reads by itself from inside the copy (Directory.Build.rsp, MSBuild.rsp,
+    /// Directory.Build.props and .targets, Directory.Packages.props), a global.json or a nuget.config in the copy,
+    /// and a property in the candidate's projects that says where packages or output go (RestorePackagesPath,
+    /// OutDir set in a project file). They are the commit's own, are what it is built with, and none of them is
+    /// looked at here. The build runs as the person and is kept in by nothing the system enforces
     /// (<see cref="AppSessionEnvironment"/>): only a profile whose command turns those off ("-noAutoResponse", a
-    /// "--configfile" in the session's folder) closes them, and only as far as the builder honours it.</para>
+    /// "--configfile" in the session's folder) closes them, and only as far as the builder honours it. The same
+    /// files in a folder ABOVE the copy are nobody's to have put there, and are looked for before every build
+    /// and start (<see cref="ReadAbove"/>).</para>
     /// </remarks>
-    /// <summary>The first file a builder reads by itself that is found in a folder above <paramref name="copy"/>, up to <paramref name="top"/> or the top of the drive; null when there is none.</summary>
-    internal static string? ReadAbove(string copy, string? top = null, string? home = null) => null;
 
     internal static (string Reason, string Why)? Outside(AppCommand filled, string what, string root, string copy, string? also = null)
     {
@@ -863,8 +887,8 @@ internal sealed partial class AppSession : IAsyncDisposable
             // "%2e%2e" is "..", "%5C" a separator, "%3A" a drive's colon. No argument of a build or a start needs one, so one is refused outright.
             if (Escaped().IsMatch(argument))
                 return (AppSessionReason.Expansion, $"{what} holds {written}, in which a character is written as a percent sign and two digits (%2e, %5C, %3A …). The builder turns that back into the character after the argument was looked at, so what it names is not what was looked at, and nothing is started with it: the profile writes the character itself.");
-            if (argument.Contains("$(", StringComparison.Ordinal) || Expanded().IsMatch(argument))
-                return (AppSessionReason.Expansion, $"{what} holds {argument}, part of which is filled in later by the builder or the system ($(…) or %…%), from whatever they then hold. Nobody approved what it comes to, so nothing is started with it: the profile says every path itself.");
+            if (argument.Contains("$(", StringComparison.Ordinal) || argument.Contains("@(", StringComparison.Ordinal) || argument.Contains("%(", StringComparison.Ordinal) || Expanded().IsMatch(argument))
+                return (AppSessionReason.Expansion, $"{what} holds {argument}, part of which is filled in later by the builder or the system ($(…), @(…), %(…) or %…%), from whatever they then hold. Nobody approved what it comes to, so nothing is started with it: the profile says every path itself.");
             var texts = new List<string> { argument };
             for (var i = 0; i < argument.Length - 1; i++)
             {
@@ -872,10 +896,11 @@ internal sealed partial class AppSession : IAsyncDisposable
                 // An address (http://…) is not a path, though after its colon it looks like one where paths begin with "/".
                 if (argument[i] == ':' && argument.AsSpan(i + 1).StartsWith("//") && new[] { "http", "https", "ws", "wss" }.Any(s => argument.AsSpan(0, i).EndsWith(s, StringComparison.OrdinalIgnoreCase))) continue;
                 // A drive's colon ("C:\x", "C:x") where a text begins is part of the path, not the end of a switch's name: what follows it is not a path of its own.
-                if (argument[i] == ':' && i >= 1 && char.IsAsciiLetter(argument[i - 1]) && (i == 1 || Separates(argument[i - 2]) || argument[i - 2] is '"' or '\'')) continue;
+                if (argument[i] == ':' && i >= 1 && char.IsAsciiLetter(argument[i - 1]) && (i == 1 || Separates(argument[i - 2]) || argument[i - 2] is ' ' or '\t')) continue;
                 texts.Add(argument[(i + 1)..]);
             }
-            foreach (var text in texts)
+            // A value is what follows the blanks and tabs before it: the builder takes those away, and what is left is the path.
+            foreach (var text in texts.Select(t => t.TrimStart(' ', '\t')))
             {
                 if (text.Length == 0) continue;
                 try
@@ -895,6 +920,66 @@ internal sealed partial class AppSession : IAsyncDisposable
         }
         return null;
     }
+
+    /// <summary>
+    /// The names a builder, a runtime or a package tool reads by itself from the folders above where it works, going up: MSBuild (Directory.Build.props, .targets and
+    /// .rsp, Directory.Packages.props), the dotnet host (global.json), NuGet (nuget.config, in any case), editors and analysers (.editorconfig), npm, yarn and pnpm
+    /// (package.json, .npmrc, .yarnrc and what begins so, pnpm-workspace.yaml), cargo (Cargo.toml, the folder .cargo), go (go.work) and Python's tools (pyproject.toml).
+    /// </summary>
+    internal static readonly IReadOnlyList<string> ReadGoingUp =
+    [
+        "Directory.Build.props", "Directory.Build.targets", "Directory.Build.rsp", "Directory.Packages.props", "global.json", "nuget.config", ".editorconfig",
+        "package.json", ".npmrc", ".yarnrc", "pnpm-workspace.yaml", "Cargo.toml", ".cargo", "go.work", "pyproject.toml",
+    ];
+
+    /// <summary>
+    /// The first thing a builder reads by itself (<see cref="ReadGoingUp"/>, compared without regard to case) that
+    /// stands in a folder above <paramref name="copy"/>: every folder from the one the copy is in up to the top
+    /// of the drive (or <paramref name="top"/>, for a test). Null when there is none. The host puts nothing of the
+    /// kind anywhere, so one that is found is somebody else's: a build of an earlier candidate can have left it
+    /// in the sessions' folder for every build after it, and the builder would take it up without a word.
+    /// </summary>
+    /// <remarks>
+    /// <para>Not counted, in the person's own folder (<paramref name="home"/>) and only there: .npmrc, .yarnrc and
+    /// what begins so, and the folder .cargo. Those are the person's own settings for their tools, which the tools
+    /// read from there for every build anywhere, and not by going up from the copy; refusing for them would refuse
+    /// everyone who uses those tools.</para>
+    /// <para>What this does not close: the look is before the builder is started and before the application is,
+    /// not while they run, and what runs as the person can put such a file there the moment after. Inside the copy
+    /// the same names are the commit's own and are not looked at. A folder that can't be listed is asked for each
+    /// name by itself, which misses a name that only begins as one of them (.yarnrc.yml).</para>
+    /// </remarks>
+    internal static string? ReadAbove(string copy, string? top = null, string? home = null)
+    {
+        static bool Same(string a, string b) => string.Equals(Path.TrimEndingDirectorySeparator(a), Path.TrimEndingDirectorySeparator(b), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        static bool Read(string name) => ReadGoingUp.Contains(name, StringComparer.OrdinalIgnoreCase) || name.StartsWith(".yarnrc", StringComparison.OrdinalIgnoreCase);
+        static bool Own(string name) => name.Equals(".npmrc", StringComparison.OrdinalIgnoreCase) || name.Equals(".cargo", StringComparison.OrdinalIgnoreCase) || name.StartsWith(".yarnrc", StringComparison.OrdinalIgnoreCase);
+        home ??= Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        top = top == null ? null : Path.GetFullPath(top);
+        for (var folder = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(copy))); folder != null; folder = Path.GetDirectoryName(folder))
+        {
+            var theirs = home.Length > 0 && Same(folder, home);
+            try
+            {
+                foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
+                    if (Path.GetFileName(entry) is { } name && Read(name) && !(theirs && Own(name))) return entry;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                foreach (var name in ReadGoingUp)
+                    if (!(theirs && Own(name)) && Path.Combine(folder, name) is var asked && (File.Exists(asked) || Directory.Exists(asked))) return asked;
+            }
+            if (top != null && Same(folder, top)) break;
+        }
+        return null;
+    }
+
+    /// <summary>Why nothing is built or started now, as a reason and words, when something a builder reads by itself stands above the copy; null when nothing does.</summary>
+    private (string Reason, string Why)? Above() =>
+        ReadAbove(folders!.Copy, host.AboveTop) is not { } found ? null
+            : (AppSessionReason.ConfigAbove, $"{found} stands in a folder above the copy. A builder, a runtime or a package tool reads a file of that name by itself from the folders above where it works, "
+                + "so the build or the application would be run with what it says, which is in no commit and which nobody approved. The host puts nothing of the kind there. "
+                + "Nothing is built or started while it is there: look at who put it there, and take it away.");
 
     [GeneratedRegex("%[0-9A-Fa-f]{2}")]
     private static partial Regex Escaped();
@@ -1311,6 +1396,8 @@ internal sealed partial class AppSession : IAsyncDisposable
                     linked.Token.ThrowIfCancellationRequested();
                     // The journal's leave, asked again with the start of the builder in hand: the commit's build runs as the person, and is not run for a go that has no leave now.
                     if (Leave() is { } noLeave) { End(AppSessionOutcome.Refused, AppSessionReason.NotReserved, noLeave); return this; }
+                    // And the folders above the copy, for what the builder would read there by itself.
+                    if (Above() is { } above) { End(AppSessionOutcome.Refused, above.Reason, above.Why); return this; }
                     var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Builder, e));
                     if (started == null) { End(because == AppSessionReason.ExecutableChanged ? AppSessionOutcome.Refused : AppSessionOutcome.Unavailable, because!, problem!); return this; }
                     host.Created?.Invoke(this, AppSessionRole.Builder, started.Pid);
@@ -1405,6 +1492,8 @@ internal sealed partial class AppSession : IAsyncDisposable
                     begun = true;
                 }
                 host.BeforeStart?.Invoke(this);
+                // The folders above the copy once more, for what the application's runtime would read there by itself: the build ran since they were looked at.
+                if (Above() is { } above) { End(AppSessionOutcome.Refused, above.Reason, above.Why); return this; }
                 // Where this go comes among the host's: counted now, before the last look, because counting can wait (for another window that is counting) and nothing that waits
                 // is to stand between that look and the process. A go that is counted and then not started leaves a number nobody has.
                 try { sequence = host.Store.NextGo(); }
@@ -1654,6 +1743,7 @@ internal sealed partial class AppSession : IAsyncDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token);
         var limit = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);   // disposed below only when the driver has ended: one left behind still reads it
         var ended = false;
+        Task? driving = null;
         try
         {
             if (await IdentifyAsync("before it was driven", linked.Token) is { } before) { ended = true; End(before.Outcome, before.Reason, before.Why); return this; }
@@ -1667,7 +1757,7 @@ internal sealed partial class AppSession : IAsyncDisposable
             driven = true;
             limit.CancelAfter(Limits.Interaction);
             var sinceDriven = Stopwatch.StartNew();
-            var driving = Task.Run(() => driver(bound, limit.Token), CancellationToken.None);
+            driving = Task.Run(() => driver(bound, limit.Token), CancellationToken.None);
             var first = await Task.WhenAny(driving, app!.Exited, told.Task);
             var exited = first == app.Exited;
             if (first != driving)
@@ -1695,9 +1785,7 @@ internal sealed partial class AppSession : IAsyncDisposable
             {
                 // Told to stop, and it took no notice: nobody waits for it any longer. Whatever it throws one day is looked at here and dropped.
                 // From now on it is told nothing and its word is not taken (see Done); when it does end, what it left in the meantime is looked for (LeftStep).
-                lock (gate) (driverLeft, deaf) = (true, true);
-                AppSessions.Left[SessionId] = 0;
-                _ = driving.ContinueWith(t => { _ = t.Exception; LeftStep(1); }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                LeaveDriver(driving);
                 var (o, r, w) = stopped!.Value;
                 End(o, r, $"{w} The driver did not stop when it was told to and was left behind after {Limits.DriverStop.TotalSeconds:N0} s more: what it still holds open is not known, so the session and what it used are set aside.");
                 return this;
@@ -1732,10 +1820,32 @@ internal sealed partial class AppSession : IAsyncDisposable
         catch (OperationCanceledException) { End(AppSessionOutcome.Interrupted, AppSessionReason.Cancelled, "Stopped while the application was being driven."); }
         finally
         {
+            // However this ended, once a driver was started: one that is not seen to have ended is left behind, and said so, whatever was being waited for when the end
+            // came (a stop while the application was being asked who it is, a failure of the host's own). The session, its scenario and its port are then set aside as
+            // it is put away, and nothing the driver still reads is taken from under it.
+            if (driving is { IsCompleted: false }) LeaveDriver(driving);
+            else if (driving != null && !Left) ended = true;
             if (ended || !driven) limit.Dispose();
             Took("interactionMs", watch);
         }
         return this;
+    }
+
+    private bool Left { get { lock (gate) return driverLeft; } }
+
+    /// <summary>
+    /// Marks the driver as left behind, once: told to stop, it has not ended, and nobody waits for it any longer. From now on it is told nothing and its word is not
+    /// taken (<see cref="Done"/>); when it does end, whatever it throws is looked at and dropped, and what it left in the meantime is looked for (<see cref="LeftStep"/>).
+    /// </summary>
+    private void LeaveDriver(Task driving)
+    {
+        lock (gate)
+        {
+            if (driverLeft) return;
+            (driverLeft, deaf) = (true, true);
+        }
+        AppSessions.Left[SessionId] = 0;
+        _ = driving.ContinueWith(t => { _ = t.Exception; LeftStep(1); }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 
     /// <summary>Whether the driver is told and believed nothing any more: it was left behind, or the session is being put away.</summary>
@@ -1824,7 +1934,7 @@ internal sealed partial class AppSession : IAsyncDisposable
         if (launched != null)
             all.Add("The copy is held against what was built as the last thing before the application's process is made, and the files are not held against change in the moment between: "
                 + "it is looked at again when the application is ready, before the driver and after it.");
-        all.Add("What the commit's own files tell the builder is not looked at: a file of arguments it reads by itself (Directory.Build.rsp), where a project says packages or output go, a nuget.config of the commit's.");
+        all.Add("What the commit's own files tell the builder is not looked at: what it reads by itself from inside the copy (Directory.Build.rsp, Directory.Build.props and .targets, global.json, a nuget.config of the commit's), and where a project says packages or output go. Those are the commit's own. Files of those names in the folders above the copy are looked for before the build and before the start, and not while they run.");
         if (launched != null && readiness?.WorkingFolder is null or "notObservable")
             all.Add("The application's working folder is not seen on this system after the start: it was started in the copy, and whether it stayed there was not looked at. "
                 + "It is not counted against the go, because what answers is held to the started process by who listens and by the go's id, and the copy is held to the build file for file.");

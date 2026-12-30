@@ -130,8 +130,25 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// <summary>For a test: the folder at which the look above a copy for files a builder reads by itself ends, in place of the top of the drive.</summary>
     internal string? AboveTop { get; init; }
 
-    /// <summary>The person says that what was set aside under <paramref name="resource"/> may be used again. Why it was not released; null when it was.</summary>
-    public string? Release(string resource, AppAttendance? by) => "Nothing is released yet.";
+    /// <summary>
+    /// The person says that what was set aside under <paramref name="resource"/> may be used again, after looking
+    /// at what it names (<see cref="AppAttendance.ToRelease"/>). Why it was not released, in words; null when it
+    /// was. Only their word for that very thing, given just now and not used before, releases it; nothing that
+    /// runs by itself has such a word. The one thing that stands for files among what is set aside that can't be
+    /// read (<see cref="AppSessionStore.UnreadableAside"/>, which names them) is released by taking those files
+    /// away: the person has looked at them, and what they set aside, if anything, is theirs to have judged.
+    /// </summary>
+    public string? Release(string resource, AppAttendance? by)
+    {
+        if (by == null) return $"What is set aside ({resource}) is released only on a person's word for it, given after they looked. No word was given.";
+        try
+        {
+            if (!Store.Quarantined().Any(q => q.Resource == resource)) return $"Nothing is set aside under {resource}.";
+            if (by.TakeToRelease(resource, age => Clock?.Invoke("attendance", age) ?? age) is { } notTheirs) return notTheirs;
+            return (resource == AppSessionStore.UnreadableAside ? Store.ReleaseUnreadable() : Store.Release(resource)) ? null : $"Nothing is set aside under {resource} any more.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return $"What is set aside under {resource} couldn't be released: {ex.Message}"; }
+    }
 
     /// <summary>For a test: told as a session is about to become prepared, everything for it done.</summary>
     internal Action<AppSession>? Preparing { get; init; }
@@ -268,7 +285,12 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     {
         var all = new List<AppSessionRecovered>();
         var unread = new List<string>();
-        foreach (var (id, record) in Store.Records())
+        var records = Store.Records();
+        // With no key to go by, no record can be told from one the host did not write: every one would read as junk. Nothing is removed, ended or noted then, and the
+        // key is said as the reason. The records stay as they are for when the key is the host's again.
+        if (records.Count > 0 && Store.NoKey() is { } noKey)
+            return [new AppSessionRecovered(AppSessionStore.UnreadableRecords, null, null, AppRecovery.Quarantined, $"{records.Count} record(s) of sessions were not looked at, and nothing was ended, removed or noted: {noKey}")];
+        foreach (var (id, record) in records)
         {
             ct.ThrowIfCancellationRequested();
             if (Live.ContainsKey(id)) { all.Add(new AppSessionRecovered(id, record?.InvocationId, record?.Reservation, AppRecovery.Live, "This LlamaTree has it.")); continue; }
@@ -426,19 +448,23 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// <summary>
     /// Removes <paramref name="folder"/> and everything in it, trying again for <paramref name="within"/> while something holds it. Whether it is gone. A link in it is removed as a
     /// link: nothing it points at is listed, marked or removed. The same when the folder itself is a link. Nothing is marked beforehand: a file's marks (read only, hidden) are changed
-    /// only when removing that very file has just failed for them, and never on a file that has another name somewhere else (a hard link), whose marks are that other name's too. Such a
-    /// file's name here is removed without touching the marks where Windows can do that (10 1809 and later, on NTFS); where it can't, the name stays, and the folder is not gone.
+    /// only when removing that very file has just failed for them. A file that has another name somewhere else (a hard link), whose marks are that other name's too, is removed as
+    /// a name without its marks changed where Windows can do that (10 1809 and later, on NTFS), and elsewhere with the mark taken off for the moment of removing and put back through
+    /// the same opening of the file, so what the other name shows is as it was. Every path is taken by its whole name, so one longer than 260 characters, and a name that ends in
+    /// a dot or a blank, are removed like any other.
     /// </summary>
     internal bool Remove(string folder, TimeSpan within)
     {
         if (Removing?.Invoke(folder) == false) return false;
         var watch = Stopwatch.StartNew();
+        // By its whole name, on Windows: a path of any length, and names that end in a dot or a blank, are then what they are written as.
+        var whole = AppSessionNative.Whole(folder);
         while (true)
             try
             {
-                if (!Directory.Exists(folder)) return true;
-                if (IsLink(folder)) { Directory.Delete(folder); return true; }
-                RemoveTree(folder);
+                if (!Directory.Exists(whole)) return true;
+                if (IsLink(whole)) { Directory.Delete(whole); return true; }
+                RemoveTree(whole);
                 return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -465,14 +491,15 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
         }
     }
 
+    /// <summary>
+    /// Removes one name. A file that has another name somewhere else is removed here as a name like any other, and is no failure by being so: only its marks are not to
+    /// change, so where the name can't be removed as it is (it is marked read only), it is removed in a way that leaves the mark, or puts it back.
+    /// </summary>
     private static void RemoveFile(string file)
     {
         try { File.Delete(file); return; }
-        catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows()) { /* marked read only, perhaps: looked at below, now that removing it has failed */ }
-        if (AppSessionNative.RemoveName(file)) return;
-        if (AppSessionNative.Names(file) != 1)
-            throw new UnauthorizedAccessException($"{file} couldn't be removed as it is, and it has another name somewhere else, or how many names it has can't be told: its marks are not changed to remove it.");
-        File.SetAttributes(file, FileAttributes.Normal);
-        File.Delete(file);
+        catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows()) { /* marked read only, perhaps: now that removing it as it is has failed */ }
+        if (AppSessionNative.RemoveName(file) || AppSessionNative.RemoveNameAndPutMarksBack(file)) return;
+        throw new UnauthorizedAccessException($"{file} couldn't be removed.");
     }
 }

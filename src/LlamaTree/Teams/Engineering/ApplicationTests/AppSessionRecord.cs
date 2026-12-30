@@ -181,16 +181,17 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
         lock (gate)
         {
             if (key != null) return key;
-            AppOwnOnly.MakeFolder(Host);
             var path = Path.Combine(Host, "sessions.key");
+            // The folder, and a key that is there, are looked at before anything is made or changed, and refused as they are when they are anyone else's to use.
+            AppOwnOnly.MakeFolder(Host, $"what the host keeps, its key ({path}) first of all");
             for (var attempt = 0; ; attempt++)
             {
                 try
                 {
                     if (File.Exists(path))
                     {
-                        if (AppOwnOnly.Others(path) is { } others)
-                            throw new IOException($"{path} is not taken for this installation's key: {others}. A key others can read vouches for nothing. It is not replaced by itself, because everything kept under it would stop counting: look at who made it, and remove it or keep it for this account alone.");
+                        if (AppOwnOnly.Wider(path) is { } others)
+                            throw new KeyRefused($"{path} is not taken for this installation's key: {others}. A key anyone else can read, write or take over vouches for nothing. It is not changed or replaced by itself, because everything kept under it would stop counting and whoever could read it would still have it: look at who made it; if it is yours and nobody else had it, {AppOwnOnly.HowToKeep(path, isFolder: false)}; otherwise move it away, and what was kept under it stops counting.");
                         if (File.ReadAllBytes(path) is { Length: 32 } kept) return key = kept;
                         throw new IOException($"{path} is not this installation's key: it is not 32 bytes. It is not replaced by itself, because everything kept under it would stop counting.");
                     }
@@ -200,9 +201,19 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
                     Counted(count => { if (!File.Exists(count)) WriteCount(count, 0); return 0; });
                     return key = made;
                 }
-                catch (IOException) when (attempt < 5) { Thread.Sleep(20); }   // another window is writing it this moment: read what it wrote
+                catch (IOException ex) when (ex is not KeyRefused && attempt < 5) { Thread.Sleep(20); }   // another window is writing it this moment: read what it wrote
             }
         }
+    }
+
+    /// <summary>The key is there and is not taken: not a moment's trouble with a file, so it is not tried again.</summary>
+    private sealed class KeyRefused(string why) : IOException(why);
+
+    /// <summary>Why this installation has no key to go by, in words that name the key; null when it has one (which is then made, if there was none).</summary>
+    internal string? NoKey()
+    {
+        try { Key(); return null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return ex.Message.Contains("sessions.key", StringComparison.Ordinal) ? ex.Message : $"This installation's key ({Path.Combine(Host, "sessions.key")}) can't be had: {ex.Message}"; }
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> Given = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -212,7 +223,7 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
     /// <summary>Does <paramref name="with"/> the count's file while no other window of the installation has its turn: the turn is a file beside it, held by one at a time.</summary>
     private long Counted(Func<string, long> with)
     {
-        AppOwnOnly.MakeFolder(Host);
+        AppOwnOnly.MakeFolder(Host, $"what the host keeps (its count of goes, beside its key, {Path.Combine(Host, "sessions.key")})");
         for (var attempt = 0; ; attempt++)
         {
             FileStream turn;
@@ -276,7 +287,10 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
                 if (there)
                 {
                     var text = new FileInfo(path).Length <= 32 ? File.ReadAllText(path, Encoding.ASCII) : "";
-                    if (long.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var count) && count < long.MaxValue) kept = count;
+                    if (long.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var count)) kept = count;
+                    // The count is at its end. It does not begin again, from the clock or from anything: a number given after this one would be lower than it.
+                    if (kept == long.MaxValue || Given.TryGetValue(path, out var given) && given == long.MaxValue)
+                        throw new IOException($"The host's count of goes ({path}) is at its end and gives no further number, so no go is started. It is not begun again by itself; a person has to look at how it came to be so.");
                 }
                 var next = kept is { } before ? before + 1 : there || Used() ? DateTime.UtcNow.Ticks : 1;
                 if (Given.TryGetValue(path, out var last) && next <= last) next = last + 1;
@@ -288,7 +302,7 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
 
     private void WriteWhole(string path, string text)
     {
-        AppOwnOnly.MakeFolder(Host);   // this account's alone, by a list of its own; what is made under it takes who may use it from there
+        AppOwnOnly.MakeFolder(Host, $"what the host keeps (beside its key, {Path.Combine(Host, "sessions.key")})");   // this account's alone, by a list of its own; what is made under it takes who may use it from there
         Files.MakeFolder(Path.GetDirectoryName(path)!);
         var next = path + "." + Guid.NewGuid().ToString("N")[..8] + ".new";
         File.WriteAllText(next, text, new UTF8Encoding(false));
@@ -355,17 +369,21 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
     {
         if (!Directory.Exists(Aside)) return [];
         var all = new List<AppQuarantine>();
-        var unread = 0;
+        var unread = new List<string>();
         foreach (var file in Directory.EnumerateFiles(Aside, "*.json").Order(StringComparer.Ordinal))
             try
             {
-                if (new FileInfo(file).Length > 64 * 1024) { unread++; continue; }
+                if (new FileInfo(file).Length > 64 * 1024) { unread.Add(file); continue; }
                 using var doc = JsonDocument.Parse(File.ReadAllText(file));
                 var o = doc.RootElement;
-                all.Add(new AppQuarantine(o.GetProperty("resource").GetString()!, o.GetProperty("session").GetString()!, o.GetProperty("why").GetString()!, o.GetProperty("at").GetDateTime()));
+                // A file that names nothing where the resource, the session or the reason is to be sets something aside and doesn't say what: it is not nothing.
+                if (o.GetProperty("resource").GetString() is not { Length: > 0 } resource || o.GetProperty("session").GetString() is not { } session || o.GetProperty("why").GetString() is not { } said) { unread.Add(file); continue; }
+                all.Add(new AppQuarantine(resource, session, said, o.GetProperty("at").GetDateTime()));
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException or FormatException) { unread++; }
-        if (unread > 0) all.Add(new AppQuarantine(UnreadableAside, "", $"{unread} file(s) among what is set aside can't be read, so what they set aside can't be told. Look in {Aside}.", DateTime.MinValue));
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException or FormatException) { unread.Add(file); }
+        if (unread.Count > 0)
+            all.Add(new AppQuarantine(UnreadableAside, "", $"{unread.Count} file(s) among what is set aside can't be read, so what they set aside can't be told: {string.Join(", ", unread.Take(20).Select(Path.GetFileName))}{(unread.Count > 20 ? " and more" : "")}, in {Aside}. Look at them; when you have, releasing this takes them away.", DateTime.MinValue));
+        unreadable = unread;
         return all;
     }
 
@@ -373,6 +391,20 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
     /// A person's word that <paramref name="resource"/> may be used again: they looked, and nothing of the session
     /// that used it is left. False when it wasn't set aside. Nothing in LlamaTree calls this by itself.
     /// </summary>
+    private List<string> unreadable = [];
+
+    /// <summary>
+    /// Takes away the files among what is set aside that couldn't be read when they were last looked at
+    /// (<see cref="Quarantined"/>, which is asked again here): for the person, who has looked at them. Whether
+    /// there were any. One that can be read by now is left.
+    /// </summary>
+    public bool ReleaseUnreadable()
+    {
+        if (!Quarantined().Any(q => q.Resource == UnreadableAside)) return false;
+        foreach (var file in unreadable) File.Delete(file);
+        return true;
+    }
+
     public bool Release(string resource)
     {
         var path = AsideOf(resource);
@@ -390,22 +422,38 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
 /// with nothing inherited, that names this account and nobody else. On macOS and Linux it is the mode: the folder
 /// for its owner alone (0700), the file too (0600).
 /// </summary>
+/// <remarks>
+/// What is found is looked at before anything of it is changed (<see cref="Wider"/>). A folder or a key that is
+/// there already and is anyone else's to use in any way, or belongs to anyone else, is not tightened and then
+/// trusted: whoever could use it until now may have read the key or put something there, and tightening it would
+/// only hide that it was so. It is refused as it is, with how to put it right, until a person has looked.
+/// </remarks>
 internal static class AppOwnOnly
 {
     private const UnixFileMode Folder = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, Kept = UnixFileMode.UserRead | UnixFileMode.UserWrite;
 
-    /// <summary>The folder, made if it isn't there, and this account's alone from now on, whatever it was: what is made in it afterwards takes that from it.</summary>
-    public static void MakeFolder(string folder)
+    /// <summary>
+    /// The folder, made if it isn't there, for this account alone. One that is there already is looked at first
+    /// and changed only if it was nobody else's: then what it merely took from the folder above is replaced by a
+    /// list of its own. One that anyone else could use, or that belongs to someone else, is left exactly as it is,
+    /// and this throws (<see cref="IOException"/>) saying who and how to put it right.
+    /// </summary>
+    /// <param name="what">What the folder is for, for the words of a refusal.</param>
+    public static void MakeFolder(string folder, string what)
     {
+        var there = Directory.Exists(folder);
+        if (there && Wider(folder) is { } wider)
+            throw new IOException($"{folder} is not used for {what}: {wider}. Whoever that is could have read or changed what is kept there, so nothing in it is gone by and nothing is made in it. "
+                + $"It is not changed by itself. Look at who made it and what is in it; if it is yours, {HowToKeep(folder, isFolder: true)}, or move it away, and start again.");
         if (!OperatingSystem.IsWindows())
         {
-            if (!Directory.Exists(folder)) Directory.CreateDirectory(folder, Folder);
+            if (!there) Directory.CreateDirectory(folder, Folder);
             else if (File.GetUnixFileMode(folder) != Folder) File.SetUnixFileMode(folder, Folder);
             return;
         }
         var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
         var info = new DirectoryInfo(folder);
-        if (info.Exists)
+        if (there)
         {
             var now = info.GetAccessControl();
             var rules = now.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>().ToList();
@@ -416,13 +464,18 @@ internal static class AppOwnOnly
         mine.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(me, System.Security.AccessControl.FileSystemRights.FullControl,
             System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None,
             System.Security.AccessControl.AccessControlType.Allow));
-        if (info.Exists) info.SetAccessControl(mine);
+        if (there) info.SetAccessControl(mine);
         else
         {
             if (info.Parent is { Exists: false } above) above.Create();
             System.IO.FileSystemAclExtensions.Create(info, mine);
         }
     }
+
+    /// <summary>How a person keeps <paramref name="path"/> for their account alone, in words, for a refusal.</summary>
+    public static string HowToKeep(string path, bool isFolder) => OperatingSystem.IsWindows()
+        ? $"take everyone else off it (icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:{(isFolder ? "(OI)(CI)F" : "F")}\", and /setowner \"%USERNAME%\" if it is someone else's)"
+        : $"keep it for your account alone (chmod {(isFolder ? "700" : "600")} \"{path}\", and chown it if it is someone else's)";
 
     /// <summary>Makes <paramref name="file"/>, which must not be there, holding <paramref name="bytes"/>, this account's alone from the moment it exists.</summary>
     public static void WriteNew(string file, byte[] bytes)
@@ -445,25 +498,32 @@ internal static class AppOwnOnly
     }
 
     /// <summary>
-    /// Who else than this account may read <paramref name="file"/>, in words; null when nobody may. The system
-    /// itself and this computer's administrators are not counted: nothing a file says keeps them out. Everyone
-    /// else who is allowed to read it counts, whether the file says so itself or takes it from the folder above.
-    /// On macOS and Linux: anything its mode gives its group or everyone.
+    /// Who else than this account <paramref name="path"/> (a file or a folder) is for, in words; null when nobody.
+    /// On Windows: it belongs to someone other than this account, the system itself or this computer's
+    /// administrators; or anyone but those three is allowed anything at all on it, to read it or not (to write
+    /// it, remove it, say who may use it, take it over), whether the list says so itself or takes it from the
+    /// folder above. The system and the administrators are not counted because nothing a list says keeps them
+    /// out. On macOS and Linux: its mode gives its group or everyone anything, or it belongs to another account.
+    /// Nothing is changed by asking.
     /// </summary>
-    public static string? Others(string file)
+    public static string? Wider(string path)
     {
         if (!OperatingSystem.IsWindows())
         {
-            var mode = File.GetUnixFileMode(file);
-            return (mode & ~Kept) == 0 ? null : $"its mode ({mode}) lets others than its owner use it";
+            var mode = File.GetUnixFileMode(path);
+            if ((mode & ~Folder) != 0) return $"its mode ({mode}) lets others than its owner use it";
+            return AppSessionNative.OwnedByAnother(path) == true ? "it belongs to another account" : null;
         }
         var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
-        var (system, administrators) = (new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null), new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null));
-        const System.Security.AccessControl.FileSystemRights reads = System.Security.AccessControl.FileSystemRights.ReadData;
-        var others = new FileInfo(file).GetAccessControl().GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>()
-            .Where(r => r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow && (r.FileSystemRights & reads) != 0 && !r.IdentityReference.Equals(me) && !r.IdentityReference.Equals(system) && !r.IdentityReference.Equals(administrators))
+        var fixedOnes = new[] { me, new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null), new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null) };
+        System.Security.AccessControl.FileSystemSecurity acl = Directory.Exists(path) ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
+        var said = new List<string>();
+        if (acl.GetOwner(typeof(System.Security.Principal.SecurityIdentifier)) is { } owner && !fixedOnes.Contains(owner)) said.Add($"it belongs to {Named(owner)}");
+        var others = acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>()
+            .Where(r => r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow && r.FileSystemRights != 0 && !fixedOnes.Contains(r.IdentityReference))
             .Select(r => Named(r.IdentityReference)).Distinct(StringComparer.Ordinal).ToList();
-        return others.Count == 0 ? null : $"{string.Join(", ", others)} may read it";
+        if (others.Count > 0) said.Add($"{string.Join(", ", others)} may use it");
+        return said.Count == 0 ? null : string.Join(", and ", said);
     }
 
     private static string Named(System.Security.Principal.IdentityReference who)
