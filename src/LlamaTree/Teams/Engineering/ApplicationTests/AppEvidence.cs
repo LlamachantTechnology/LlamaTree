@@ -67,10 +67,34 @@ internal static class AppSays
 /// <summary>
 /// That what is kept of a text that was seen is only its beginning, with what tells the whole apart: the text was
 /// too long to keep (<see cref="FactObject.MaxText"/>).
+/// <para>What a driver that cuts a text holds to:</para>
+/// <list type="bullet">
+/// <item>What may be kept is <see cref="FactObject.MaxText"/> characters of the beginning as it is written in the
+/// canonical form: its two quotes counted, and each character as it is written there (a quote or a backslash as two,
+/// a control character as six, anything else as itself). So a plain text is cut at 3998 characters or fewer, and a
+/// text full of control characters far sooner.</item>
+/// <item>As much is kept as may be: the beginning as written is at least <see cref="LeastKept"/> characters
+/// (<see cref="FactObject.MaxText"/> less <see cref="Slack"/>). A driver that adds characters until the next would
+/// go past the bound always ends within that, since no character adds more than six. A shorter beginning is refused,
+/// so nobody is shown one character and a digest of something that failed.</item>
+/// <item>It is cut between two characters, never inside one: a beginning that ends in half of a surrogate pair is
+/// no text, and is refused.</item>
+/// <item><see cref="Characters"/> counts the whole text in UTF-16 code units, as a .NET or a JavaScript string
+/// counts its length: a character outside the first plane is two.</item>
+/// <item><see cref="Sha256"/> is the SHA-256 of the whole text in UTF-8, with no mark before it.</item>
+/// <item>Nothing is normalised, here or there: the text is counted, cut and digested as the application gave it.
+/// The same letters composed (NFC) and decomposed (NFD) are two texts, with two lengths and two digests.</item>
+/// </list>
 /// </summary>
-/// <param name="Characters">How long the whole text was, in UTF-16 code units, as a .NET or JavaScript string counts them. More than the beginning that is kept.</param>
+/// <param name="Characters">How long the whole text was, in UTF-16 code units. More than the beginning that is kept.</param>
 /// <param name="Sha256">The SHA-256 of the whole text as the driver had it, in UTF-8, as "sha256:" and lowercase hex.</param>
-internal sealed record AppCut(long Characters, string Sha256);
+internal sealed record AppCut(long Characters, string Sha256)
+{
+    /// <summary>How far short of <see cref="FactObject.MaxText"/> the beginning of a cut text may be, as it is written: room for the one character that would have gone past it.</summary>
+    public const int Slack = 8;
+    /// <summary>The least that is kept of a cut text, as it is written in the canonical form with its quotes.</summary>
+    public const int LeastKept = FactObject.MaxText - Slack;
+}
 
 /// <summary>One thing a scenario expects, and what was seen for it.</summary>
 /// <param name="Step">The step it belongs to (<see cref="AppStep.Id"/>).</param>
@@ -121,6 +145,20 @@ internal sealed record ArtifactRef(string Id, string Digest);
 /// digest and its versions, the environment, the profile and driver by version, and the build that was observed.
 /// It holds facts and no verdict: what they come to is worked out from them each time, by the host, and a driver or
 /// the application under test has nowhere here to say "passed".
+/// <para>What a driver that writes one holds to, beyond a value for every member:</para>
+/// <list type="bullet">
+/// <item>Three members may be left out, and each left out, or null, is not said: "says" of the evidence, and
+/// "absent" and "cut" of a thing seen. Said or not, the record is one thing with one fingerprint: "says" that is
+/// empty and "absent" that is false are written back as nothing.</item>
+/// <item>"says" lists what the driver can say (<see cref="AppSays"/>), each word once. A driver says a field was
+/// not there ("absent": true, with "actual": null) only if it lists "absent"; from one that does, null with no
+/// "absent" is a field that was there.</item>
+/// <item>No value is longer than <see cref="FactObject.MaxText"/> characters as it is written in the canonical
+/// form. A text that is, is kept as its beginning with "cut" (<see cref="AppCut"/>, which says how it is cut,
+/// counted and digested); anything else that long is not evidence, and is refused.</item>
+/// <item>Anything quoted from it in why it was refused is written so that nothing in it acts: a line break as a
+/// space, and a character that isn't seen or turns the direction of text as its number.</item>
+/// </list>
 /// </summary>
 /// <param name="EvidenceId">The host's id for this piece of evidence.</param>
 /// <param name="InvocationId">The id the host gave this one go of the driver: another go that saw the same is other evidence.</param>
@@ -149,7 +187,7 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
     /// <summary>What keeps this from being whole evidence, in words; null when it is.</summary>
     public string? Problem =>
         !FactRules.Id(EvidenceId) || !FactRules.Id(RunId) || !FactRules.Id(TaskId) || !FactRules.Id(AttemptId) || !FactRules.Id(InvocationId) ? "The evidence, the run, the task, the go at the task and the driver's go are each named by an id."
-        : !CheckPurpose.All.Contains(Purpose) ? $"\"{Purpose}\" is not something a go is for."
+        : !CheckPurpose.All.Contains(Purpose) ? $"\"{AppText.Shown(Purpose, 80)}\" is not something a go is for."
         : !GitIds.Full(Commit) || !GitIds.Full(Tree) || !GitIds.Full(Base) || Target != null && !GitIds.Full(Target) ? "The commit, its tree, the base and the target are full object ids: a short name or a branch is not an identity."
         : Purpose == CheckPurpose.Landing != (LandingId != null) ? "Which landing it is of is said exactly for a go at what would land."
         : LandingId != null && (!FactRules.Id(LandingId) || Target == null) ? "A go at what would land names the landing and the tip of the branch it would land on."
@@ -157,21 +195,22 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         : !Canonical.IsDigest(Spec) || !Canonical.IsDigest(Environment) ? "The scenario and the environment are named by their digests: a name alone can come to mean another thing."
         : Observed.Process != null && !Canonical.IsDigest(Observed.Process) || Observed.Build != null && !Canonical.IsDigest(Observed.Build) ? "The process and the build that were observed are named by digests."
         : Assertions.Any(a => !FactRules.Name(a.Step) || !FactRules.Name(a.Id) || a.Ordinal <= 0 || !AssertionOutcome.All.Contains(a.Outcome)) ? "Each thing seen names its step and itself, where it came in order, and whether it held, failed or wasn't looked at."
-        : FactRules.Twice(Assertions, a => a.Step + "/" + a.Id) is { } twice ? $"{twice} is reported twice: which of the two was seen isn't known."
+        : FactRules.Twice(Assertions, a => a.Step + "/" + a.Id) is { } twice ? $"{AppText.Shown(twice, 80)} is reported twice: which of the two was seen isn't known."
         : FactRules.Twice(Assertions, a => a.Ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture)) is { } place ? $"Two things are said to have come at {place} in the order of doing."
         : Assertions.Any(a => !Canonical.IsCanonical(a.Expected) || !Canonical.IsCanonical(a.Actual)) ? $"What was expected and what was seen are each kept as JSON in the canonical form, with no number that can't be kept exactly: {Canonical.NumberRule}"
         : Assertions.Any(a => a.Outcome == AssertionOutcome.NotObserved && a.Actual != "null") ? "Something that wasn't looked at has nothing that was seen for it."
         : Assertions.Any(a => a.Absent && a.Outcome == AssertionOutcome.NotObserved) ? "Something that wasn't looked at can't have been found not to be there."
         : Assertions.Any(a => a.Absent && a.Actual != "null") ? "Something that was not there has nothing that was seen for it."
-        : Says.FirstOrDefault(w => !AppSays.All.Contains(w)) is { } word ? $"\"{(word.Length > 80 ? word[..80] + "…" : word)}\" is not something this LlamaTree knows a driver to say."
-        : FactRules.Twice(Says, w => w) is { } again ? $"The driver is said twice to say \"{again}\"."
+        : Says.FirstOrDefault(w => !AppSays.All.Contains(w)) is { } word ? $"\"{AppText.Shown(word, 80)}\" is not something this LlamaTree knows a driver to say."
+        : FactRules.Twice(Says, w => w) is { } again ? $"The driver is said twice to say \"{AppText.Shown(again, 80)}\"."
         : !Says.Contains(AppSays.Absent) && Assertions.Any(a => a.Absent) ? "Something is said not to have been there by a driver that doesn't say it can tell that from null (\"says\" has no \"absent\")."
         : Assertions.Any(a => a.Cut != null && (a.Outcome == AssertionOutcome.NotObserved || a.Absent)) ? "Something that wasn't looked at, or was not there, has nothing that was cut."
         : Assertions.Any(a => a.Cut != null && a.ActualText == null) ? "Only a text is kept as its beginning: what was cut is seen as a text."
         : Assertions.Any(a => a.Cut != null && a.Cut.Characters <= a.ActualText!.Length) ? "A text that was cut was longer than the beginning that is kept of it."
+        : Assertions.Any(a => a.Cut != null && a.Actual.Length < AppCut.LeastKept) ? $"A text that was cut is kept as far as may be: its beginning, as it is written with its quotes, is {AppCut.LeastKept} to {FactObject.MaxText} characters."
         : Assertions.Any(a => a.Cut != null && !Canonical.IsDigest(a.Cut.Sha256)) ? "A text that was cut is named by the digest of the whole of it."
-        : !AppCompletion.All.Contains(Completion) ? $"\"{Completion}\" is not a way a go ends."
-        : !AppCleanup.All.Contains(Cleanup) ? $"\"{Cleanup}\" is not something that can be said of what was put away."
+        : !AppCompletion.All.Contains(Completion) ? $"\"{AppText.Shown(Completion, 80)}\" is not a way a go ends."
+        : !AppCleanup.All.Contains(Cleanup) ? $"\"{AppText.Shown(Cleanup, 80)}\" is not something that can be said of what was put away."
         : Artifacts.Any(a => !FactRules.Id(a.Id) || !Canonical.IsDigest(a.Digest)) || FactRules.Twice(Artifacts, a => a.Id) != null ? "Each thing kept beside it is named by an id, once, and the digest of its contents."
         : null;
 
@@ -224,15 +263,16 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
     }
 
     /// <summary>
-    /// Whether one thing seen says it was not there: "absent", which may be left out and is otherwise true or false
-    /// and nothing like them (null is not a way to say no). Anything else left in it is no part of this version of
-    /// the record, and is refused as that.
+    /// Whether one thing seen says it was not there: "absent", which may be left out (or null, as "says" and "cut"
+    /// may) and is otherwise true or false and nothing like them. Anything else left in it is no part of this
+    /// version of the record, and is refused as that.
     /// </summary>
     private static bool NotThere(FactObject seen)
     {
         var absent = false;
         foreach (var p in seen.Rest())
-            if (p.Name != "absent") throw new FactRefused(FactProblem.Unknown, $"The application evidence: \"{(p.Name.Length > 80 ? p.Name[..80] + "…" : p.Name)}\", said of something that was seen, is not part of this version of the record.");
+            if (p.Name != "absent") throw new FactRefused(FactProblem.Unknown, $"The application evidence: \"{AppText.Shown(p.Name, 80)}\", said of something that was seen, is not part of this version of the record.");
+            else if (p.Value.ValueKind == System.Text.Json.JsonValueKind.Null) absent = false;
             else if (p.Value.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False) absent = p.Value.GetBoolean();
             else throw seen.Invalid("absent", "is neither true nor false.");
         return absent;
@@ -248,7 +288,14 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
     }
 
     /// <summary>The evidence kept as <paramref name="json"/>, or why it isn't read.</summary>
-    public static FactRead<AppEvidence> Read(string? json) => FactObject.Read(json, "The application evidence", Schema, o =>
+    public static FactRead<AppEvidence> Read(string? json)
+    {
+        var read = Strictly(json);
+        // Why it was refused quotes what was written (a name, a word, a number as it stood): nothing in it is left to act.
+        return read.Why == null ? read : read with { Why = AppText.Shown(read.Why, int.MaxValue) };
+    }
+
+    private static FactRead<AppEvidence> Strictly(string? json) => FactObject.Read(json, "The application evidence", Schema, o =>
     {
         var (id, run, task, attempt, invocation, purpose) = (o.Text("evidenceId"), o.Text("run"), o.Text("task"), o.Text("attempt"), o.Text("invocation"), o.Text("purpose"));
         var (commit, tree, @base, target, landing) = (o.Text("commit"), o.Text("tree"), o.Text("base"), o.TextOrNull("target"), o.TextOrNull("landingId"));
