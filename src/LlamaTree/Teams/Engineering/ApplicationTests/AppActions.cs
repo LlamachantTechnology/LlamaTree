@@ -341,7 +341,7 @@ internal static class AppText
     /// every text of a scenario, the same for each (the remarks of the type say which, and why).
     /// </summary>
     /// <param name="sent">
-    /// That the text is a value the scenario sends or expects back, and not a name, a label, an id or a reason:
+    /// That the text is a value the scenario sends or expects back, or the application's own writing that something is found by (a label, a name, an item, a title), and not an id, the name of a field or a reason:
     /// then what ordinary writing holds is let through too (the soft hyphen, the space of no width, the marks of
     /// direction that are no override, the Arabic signs that are drawn, a mark of byte order at the very start,
     /// the tags of a flag). All of it is written out where the value is shown (<see cref="Shown"/>, <see cref="Json"/>).
@@ -444,7 +444,7 @@ internal static class AppText
 internal static partial class AppSecrets
 {
     // ---------------------------------------------------------------- the shapes that are known
-    // What a provider issued is asked of the journal's classifier (JournalSecrets.IsIssued over IssuedShapes, and Armoured): that
+    // What a provider issued is asked of the journal's classifier (JournalSecrets.IsIssued over IssuedShapes): that
     // is the one list of issued shapes, and none is kept here. What is kept here is not such a list: the few
     // forms in which a text carries a password or a key by how it is built (a sign-in in an address, a
     // connection string, a signed address, an Authorization value), which the journal counts among what stands
@@ -456,7 +456,7 @@ internal static partial class AppSecrets
     /// <summary>One form: what it is called, how it is found, and (where the pattern alone would take a word for one) what else has to hold of what was found.</summary>
     private sealed record Shape(string Kind, Regex Pattern, Func<string, Match, bool>? Holds = null);
 
-    private const string Issued = "a token a provider issued, by how it begins and how long it is", Block = "the first line of a key block";
+    private const string Issued = "a token a provider issued, by how it begins and how long it is", Block = "a private key, as a key block";
 
     private static readonly Regex Placeholder = new(@"^(?:required|optional|none|null|nil|empty|true|false|yes|no|redacted|hidden|masked|placeholder|change[-_ ]?me|example|sample|dummy|password|secret|your[-_ ]?\w+|x{3,}|\*+|\.{3,}|<.*>|\{.*\}|\[.*\]|\$\{?\w+\}?|%\w+%)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
@@ -500,14 +500,22 @@ internal static partial class AppSecrets
         return Convert.TryFromBase64String(value, bytes, out var written) && written >= 3 && bytes.AsSpan(0, written).IndexOf((byte)':') > 0 && !bytes.AsSpan(0, written).ContainsAnyExceptInRange((byte)0x20, (byte)0x7E);
     }
 
+    private static readonly Regex BeginLine = new(@"-----(?:BEGIN|END) [A-Z0-9 ]+-----", Linear);
+    /// <summary>
+    /// A private key with key material under its first line: "PRIVATE KEY" alone or after what kind it is (RSA, EC, DSA, OPENSSH, ENCRYPTED), or "PGP
+    /// PRIVATE KEY BLOCK"; then line ends (written out as "\n" too) and the headers a block may have; then sixteen characters or more of what a key is
+    /// written in, with no blank among them. A first line alone, or in a sentence, holds no key.
+    /// </summary>
+    private static readonly Regex PrivateKey = new(@"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:\s|\\n|\\r)*(?:[A-Za-z][A-Za-z0-9\-]*: [^\n\\]*(?:\s|\\n|\\r)+)*[A-Za-z0-9+/=]{16,}", Linear);
+
     /// <summary>Whether what stands where a password would is one: not a word that says one is needed, and nothing left to be filled in.</summary>
     private static bool Said(string text, Match m) => !Placeholder.IsMatch(m.Groups["pw"].Value.Trim());
 
     /// <summary>
     /// What kind of credential <paramref name="text"/> has in it, in words ("a token a provider issued…"), or
     /// null when it has none that is known. Never the text. What a provider issued is what the journal's
-    /// classifier says is (<see cref="JournalSecrets.IsIssued"/> and <see cref="JournalSecrets.Armoured"/>, the
-    /// first line of a key block among them): its list is the one list of issued shapes, and what it misses or
+    /// classifier says is (<see cref="JournalSecrets.IsIssued"/>, but for its taking every first line of a block for one: a key block is one here only as a private key with its key in it):
+    /// its list is the one list of issued shapes, and what it misses or
     /// takes a word for is its to put right. Besides those, the forms kept here: a sign-in in an address, a connection
     /// string with its password or key, an address signed for its holder, and an Authorization value.
     /// </summary>
@@ -515,8 +523,15 @@ internal static partial class AppSecrets
     {
         if (string.IsNullOrEmpty(text)) return null;
         // Its list of issued shapes alone, and not all it classifies: what it counts as standing under a secret's name a scenario has to be able to say.
-        if (JournalSecrets.Armoured(text).Count > 0) return Block;
-        if (JournalSecrets.IsIssued(text)) return text.Contains("-----BEGIN ", StringComparison.Ordinal) ? Block : Issued;
+        // A key block is a credential when it is a private key's and has the key in it. The first line of a public key, of a certificate or of a request
+        // for one says nothing secret, and neither does a sentence that quotes such a line, nor a private key's first line with nothing under it. (The
+        // journal's classifier takes every "-----BEGIN …-----" for one; so it is asked of the text with those lines taken out, and the blocks are judged here.)
+        if (text.Contains("-----BEGIN ", StringComparison.Ordinal))
+        {
+            if (PrivateKey.IsMatch(text)) return Block;
+            text = BeginLine.Replace(text, " ");
+        }
+        if (JournalSecrets.IsIssued(text)) return Issued;
         foreach (var shape in Shapes)
             for (var m = shape.Pattern.Match(text); m.Success; m = m.NextMatch())
                 if (shape.Holds == null || shape.Holds(text, m)) return shape.Kind;
@@ -532,11 +547,13 @@ internal static partial class AppSecrets
     private static readonly string[] Ends =
     [
         "password", "passwd", "passcode", "passphrase", "secret", "token", "credential", "sessionid", "sessid", "connectsid", "authorization", "signature", "clientassertion", "samlresponse", "samlassertion",
-        "connectionstring", "connstring", "connstr", "databaseurl", "databaseuri", "dburl", "cardnumber",
+        "connectionstring", "connstring", "connstr", "databaseurl", "databaseuri", "dburl", "cardnumber", "seedphrase", "recoveryphrase", "privkey", "sessionkey",
         "apikey", "privatekey", "secretkey", "accesskey", "signingkey", "encryptionkey", "masterkey", "sharedkey", "sshkey", "licensekey", "subscriptionkey", "authkey", "functionskey", "functionkey", "accountkey", "consumerkey", "hmackey", "storagekey", "clientkey",
     ];
     /// <summary>Names short enough to end other words ("spin"): they say it as the whole name or as its last word ("pwd", "db_pw", "userOtp").</summary>
-    private static readonly string[] Alone = ["pwd", "pw", "otp", "totp", "jwt", "cvv", "cvc", "bearer", "creds", "ssn"];
+    private static readonly string[] Alone = ["pwd", "pw", "otp", "totp", "jwt", "cvv", "cvc", "bearer", "creds", "ssn", "csrf", "xsrf", "psk", "mnemonic"];
+    /// <summary>"2fa" as a word of a name ("2fa", "user2FA", "2fa_code"): digits are dropped from a name's words, so it is looked for as written.</summary>
+    private static readonly Regex TwoFactor = new(@"(?<![A-Za-z0-9])2[fF][aA](?![a-z])|(?<=[a-z])2FA(?![a-z])", RegexOptions.CultureInvariant);
     /// <summary>Names that are ordinary words as a part of a longer name ("trainingSession", "mapPin", "fortuneCookie") and say it only as the whole of one.</summary>
     private static readonly string[] Whole = ["pin", "session", "cookie", "cookies", "setcookie", "dsn", "sig", "sid", "auth"];
     /// <summary>Words that stand after such a name and leave it one ("passwordConfirm", "token_new", "passwordHash", "private_key_pem", "id_token_hint").</summary>
@@ -548,7 +565,7 @@ internal static partial class AppSecrets
     /// <summary>Whose PIN a name says ("loginPin", "cardPin"): any other word before "pin" names a pin on a map or a board.</summary>
     private static readonly string[] Pins = ["login", "user", "card", "security", "account", "sim", "atm", "debit", "bank", "access", "parental", "unlock", "device"];
     /// <summary>Which code a name says ("verificationCode", "recoveryCodes", "mfaCode"): any other code is a country's, a colour's, a status.</summary>
-    private static readonly string[] Codes = ["verification", "recovery", "mfa", "auth", "authorization", "otp", "totp", "pin", "security", "backup", "sms", "tfa", "pass", "access"];
+    private static readonly string[] Codes = ["verification", "recovery", "mfa", "auth", "authorization", "otp", "totp", "pin", "security", "backup", "sms", "tfa", "pass", "access", "reset", "factor", "twofactor", "onetime"];
     /// <summary>What "pass" follows when it is no password ("firstPass", "boardingPass", "bypass" is one word).</summary>
     private static readonly string[] Passes = ["first", "second", "single", "multi", "low", "high", "band", "boarding", "season", "did", "is", "has", "must", "can", "test"];
 
@@ -577,26 +594,35 @@ internal static partial class AppSecrets
     /// encryptionkey, masterkey, sharedkey, sshkey, licensekey, subscriptionkey, authkey, functionskey,
     /// accountkey ("newPassword", "refresh_token", "X-Api-Key", "aws_secret_access_key", "X-Hub-Signature-256",
     /// "Ocp-Apim-Subscription-Key", "PHPSESSID", "connect.sid", "DATABASE_URL", "passwordHash");</item>
-    /// <item>the whole of it, or its last word, is pwd, pw, otp, totp, jwt, cvv, cvc, bearer, creds or ssn, or its
-    /// first word is otp ("otpCode");</item>
+    /// <item>the whole of it, or its last word, is pwd, pw, otp, totp, jwt, cvv, cvc, bearer, creds, ssn, csrf, xsrf,
+    /// psk or mnemonic, or its first word is otp ("otpCode"); or it holds "2fa" as a word and does not begin with
+    /// what is done with it ("2fa", "user2FA", and not "enable2fa"); or it ends in seedphrase, recoveryphrase,
+    /// privkey or sessionkey;</item>
     /// <item>the whole of it is pin, session, cookie, cookies, dsn, sig, sid or auth (with "Set-" or "X-" before it or not);</item>
     /// <item>its last word is "pass" after another word ("user_pass", "DB_PASS"), "pin" after whose it is
     /// ("loginPin", "cardPin") or before "code" ("pinCode"), or "code" after which code ("verificationCode",
-    /// "recoveryCodes", "mfaCode", "authCode").</item>
+    /// "recoveryCodes", "mfaCode", "authCode", "resetCode", "oneTimeCode", "twoFactorCode", "securityCode",
+    /// "passCode"): no other code is one.</item>
     /// </list>
     /// <para>It is not "any word in the name", and some names that end so say something else and are shown: a
     /// password's name after what is done with one ("forgotPassword", "resetPassword", "showPasswordText"); a
     /// token's after a place in a list or a piece of a text ("nextPageToken", "pageToken", "continuationToken",
     /// "designTokens"); "topSecret"; a cookie, a pin or a session inside a longer name
     /// ("acceptCookies", "mapPin", "trainingSession"); and "tokenCount", "sortKey", "key", "pass", "code",
-    /// "authorizationStatus", "passwordPolicy". A name in another language says nothing here, nor one written
+    /// "authorizationStatus", "passwordPolicy". Two things this leaves as they are, knowingly: what stands under
+    /// "key" alone is shown, also when it is a key ("key": "my-api-key-1"), since "key" is the name of every
+    /// second thing; and every text of a list under "tokens" alone is masked, also when they are the words of a
+    /// sentence, since "tokens" is what a sign-in's are called. A name in another language says nothing here, nor one written
     /// with a letter of another writing that looks the same.</para>
     /// </remarks>
     public static bool Named(string? name)
     {
         if (string.IsNullOrEmpty(name) || name.Length > 200) return false;
         // Letters of full width, and other forms that only show an ordinary letter differently, are read as the letter.
-        if (name.Any(c => c > 0x7E)) name = name.Normalize(NormalizationForm.FormKC);
+        // (A name with half of a pair standing alone in it can't be read that way, and is read as it is: nothing here throws on a text someone wrote.)
+        if (name.Any(c => c > 0x7E))
+            try { name = name.Normalize(NormalizationForm.FormKC); }
+            catch (ArgumentException) { }
         var words = Parts(name);
         if (words.Count == 0) return false;
         static string One(string word) => word.Length > 1 && word[^1] == 's' ? word[..^1] : word;
@@ -609,6 +635,8 @@ internal static partial class AppSecrets
         // A setting's section that holds them, whatever each is called under it ("ConnectionStrings__Default", "ConnectionStrings:Main").
         if (whole.StartsWith("connectionstring", StringComparison.Ordinal)) return true;
         if (Alone.Contains(whole) || Alone.Contains(last) || Alone.Contains(One(last)) || words[0] == "otp") return true;
+        // "2fa", unless the name says something done with it or said of it ("enable2fa", "has2FA").
+        if (TwoFactor.IsMatch(name) && !Does.Contains(words[0])) return true;
         // With what only says how it is carried before it: "Set-Cookie", "X-Session".
         var bare = string.Concat(words.SkipWhile(w => w is "x" or "http" or "set"));
         if (Whole.Contains(whole) || Whole.Contains(bare)) return true;
@@ -616,7 +644,7 @@ internal static partial class AppSecrets
         return last == "pass" && !Passes.Contains(before)
             || last == "pin" && Pins.Contains(before)
             || last is "code" or "number" && before == "pin" && words.Count == 2
-            || One(last) == "code" && Codes.Contains(before);
+            || One(last) == "code" && (Codes.Contains(before) || before == "time" && words.Count > 2 && words[^3] == "one");
     }
 
     /// <summary>
@@ -688,15 +716,22 @@ internal static partial class AppSecrets
         /// is shown: every text that the remarks of <see cref="AppSecrets"/> say is masked, masked, and every
         /// character that is not seen written out (<see cref="AppText.Json"/>), and every text that was written
         /// to look like a mask marked as written (<see cref="Literal(string)"/>). It is still JSON. Null stays
-        /// null. A text that is no JSON can't be looked at name by name, and none of it is shown: it is masked whole.
+        /// null. A text that is no JSON, or that can't be taken name by name (a name twice, a lone half of a pair, a number too long to keep), is not looked at and none of it is shown: it is masked whole. It never throws.
         /// </summary>
         public string? Shown(string? json)
         {
             if (json == null) return null;
-            JsonNode? node;
-            try { node = Literal(JsonNode.Parse(json)); }
-            catch (JsonException) { return Mask(json); }
-            return AppText.Json(Canonical.Text(node is JsonObject step ? Step(step) : Sent(node, false)));
+            // Nothing here throws on a text someone wrote. What is no JSON, and what is JSON this can't take name by name (a name twice in one object, half
+            // of a pair standing alone in a text, a number that can't be kept as it is written), is masked whole: none of it is shown.
+            try
+            {
+                var node = Literal(JsonNode.Parse(json));
+                return AppText.Json(Canonical.Text(node is JsonObject step ? Step(step) : Sent(node, false)));
+            }
+            catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException))
+            {
+                return Mask(json);
+            }
         }
 
         /// <summary>
@@ -1051,21 +1086,35 @@ internal static class AppActions
             var made = new List<string>();
             using (var given = JsonDocument.Parse(step.Arguments))
                 if (Given(spec, where, action, given.RootElement, captured, made) is { } refused) return refused;
+            var status = false;
             if (step.Expect != null)
             {
                 using var expect = JsonDocument.Parse(step.Expect);
                 if (Expects(driver, where, expect.RootElement, captured) is { } refused) return refused;
+                status = expect.RootElement.TryGetProperty("status", out _);
             }
+            // A value that is kept and is not there is a failure of the change only where the reply was seen to be answered; and what says it was
+            // answered is its status, looked at. A step that keeps a value and expects no status leaves "answered without it" and "not answered" the same.
+            if (made.Count > 0 && !status)
+                return new AppRefusal(AppRefused.InvalidExpectation, $"{where} keeps a value of the reply (\"{made[0]}\") and expects no status. A step that keeps a value says which status the reply has (\"expect\": {{ \"status\": 201 }}): a value that is missing from a reply that was answered is a failure of the change, and that it was answered is seen by its status.");
             foreach (var name in made) captured.Add(name);
         }
         // What a person reads before approving is what is there: no text of a step, a name or a value, holds a character that is not seen.
         // Any of them may hold the joiners and selectors writing needs, and a value that is sent or expected back what ordinary writing holds besides
         // (AppText says which); all of it is written out where it is shown.
+        // What something is found by as people read it (a label, a name, an item of a list, a title, the text it shows) is the application's own writing,
+        // and is matched as the application writes it: it may hold what a value may. An id, a role and the name of a field may not.
         foreach (var (where, text, name, sent) in Texts(spec))
-            if (AppText.Hidden(text, sent && name != null) is { } hidden)
+            if (AppText.Hidden(text, name != null && (sent || ReadBy.Contains(name))) is { } hidden)
                 return new AppRefusal(AppRefused.HiddenCharacter, $"{where} holds a character that is not seen or that changes how the text beside it reads ({hidden}). What is approved is what is read: write the text without it.");
+        // Everything a scenario expects is reported under a name of its own, and a record of what was seen holds such a name to MaxExpectedId characters.
+        if (Named(spec).FirstOrDefault(x => x.Id.Length > MaxExpectedId) is { } longer)
+            return new AppRefusal(AppRefused.InvalidExpectation, $"Step \"{longer.Step}\": \"{longer.Id[..60]}…\" is {longer.Id.Length.ToString(CultureInfo.InvariantCulture)} characters, and what a step expects is reported under a name of at most {MaxExpectedId} (\"json.\" and the field, \"header.\" and the header, \"capture.\" and the name, \"value.\" and the id). Name the field more shortly, or expect the object above it.");
         return null;
     }
+
+    /// <summary>The longest name something a step expects is reported under (<see cref="Expected"/>): what a record of what was seen holds the name of an assertion to.</summary>
+    public const int MaxExpectedId = 200;
 
     /// <summary>
     /// Every text a scenario's steps hold, with where it stands ("steps.ID.body.name", "steps.ID.expect.json.code"):
@@ -1074,6 +1123,9 @@ internal static class AppActions
     /// scenario sends or expects back as a value (a request's <c>body</c>, a <c>value</c> typed or set, the reply's
     /// <c>json</c>, a window's <c>values</c>), and not what something is found or named by.
     /// </summary>
+    /// <summary>What a step finds something by as a person reads it on the page or in the window: the application's own text, matched exactly, and shown with what is not seen in it written out.</summary>
+    private static readonly string[] ReadBy = ["label", "name", "item", "title", "text", "contains", "placeholder"];
+
     public static IEnumerable<(string Where, string Text, string? Name, bool Sent)> Texts(AppSpec spec)
     {
         var found = new List<(string, string, string?, bool)>();
@@ -1356,10 +1408,12 @@ internal static class AppActions
     /// browser "visible.N" and "absent.N", counted from 1 as written; for a desktop "value.ID", "visible.ID" and
     /// "hidden.ID". Empty for a scenario its driver can't be given.
     /// </summary>
-    public static IReadOnlyList<AppExpected> Expected(AppSpec spec)
+    public static IReadOnlyList<AppExpected> Expected(AppSpec spec) => Problem(spec) != null ? [] : Named(spec);
+
+    /// <summary>As <see cref="Expected"/>, of a scenario whose steps were looked at already.</summary>
+    private static List<AppExpected> Named(AppSpec spec)
     {
         var all = new List<AppExpected>();
-        if (Problem(spec) != null) return all;
         foreach (var step in spec.Steps)
         {
             using (var given = JsonDocument.Parse(step.Arguments))

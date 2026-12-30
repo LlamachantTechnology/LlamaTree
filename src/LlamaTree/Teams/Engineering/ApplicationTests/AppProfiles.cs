@@ -133,7 +133,8 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         return null;
     }
     /// <summary>A ".." that is a part of a path: before a separator, or the whole of what stands after one. "Please wait.." and "1..5" are none.</summary>
-    private static readonly Regex Upwards = new(@"(^|[^.])\.\.[/\\]|(^|[/\\=:])\.\.$", RegexOptions.CultureInvariant);
+    /// <remarks>Read as a program reads its arguments: with double quotes taken away (".." in quotes, and a quote between the points and the separator, come to the same part), with blanks around it (which Windows and a build drop), and where a list goes on after it (";", ",").</remarks>
+    private static readonly Regex Upwards = new(@"(^|[^.])\.\.\s*[/\\]|(^|[/\\=:;,\s])\.\.\s*($|[;,])", RegexOptions.CultureInvariant);
 
     /// <summary>Whether the executable is said as a path inside the copy.</summary>
     public bool InCopy => Executable.StartsWith(CopyPrefix, StringComparison.Ordinal);
@@ -151,7 +152,10 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
     /// is looked for on the machine here (that is <see cref="AppTrusted.Load"/>'s and <see cref="AppTrusted.Launch"/>'s):
     /// this is what can be said of it as written.
     /// </summary>
-    public AppRefusal? Problem(string what)
+    public AppRefusal? Problem(string what) => Problem(what, alone: false);
+
+    /// <summary>As <see cref="Problem(string)"/>; with <paramref name="alone"/>, of the executable by itself: what a runtime or a tool known by name may be given is not asked, since nothing is given yet (a name being resolved, before a profile's arguments are written).</summary>
+    internal AppRefusal? Problem(string what, bool alone)
     {
         AppRefusal Target(string why) => new(AppRefused.LaunchTarget, $"{what} names its executable as \"{Shown(Executable)}\", {why} It is one file: its full path on this machine with the digest of its contents, or {{copy}}/ and a path that stays inside the copy.");
         if (Executable.Length is 0 or > MaxText || string.IsNullOrWhiteSpace(Executable)) return new AppRefusal(AppRefused.LaunchTarget, $"{what} names no executable, or one longer than {MaxText} characters.");
@@ -177,14 +181,14 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         if (Device(file)) return Target("which is the name of a device and not of a file.");
         // The scripts people name most, each with what a profile names in its place.
         if (AppRuntimes.Scripted(file) is { } scripted) return new AppRefusal(AppRefused.Shell, $"{what} names {Shown(file)}, {scripted}");
-        if (Shells.Contains(program) || Scripts.Any(s => file.EndsWith(s, StringComparison.Ordinal) || program.EndsWith(s, StringComparison.Ordinal)))
+        if (Shells.Contains(program) || Shells.Contains(AppRuntimes.Unversioned(program)) || Scripts.Any(s => file.EndsWith(s, StringComparison.Ordinal) || program.EndsWith(s, StringComparison.Ordinal)))
             return new AppRefusal(AppRefused.Shell, $"{what} would start a shell, a script for one, or something whose work is to start another program ({Shown(file)}), which runs whatever it is given. A profile names the program itself.");
         if (Arguments.Select(Unfilled).FirstOrDefault(u => u != null) is { } unfilled)
             return new AppRefusal(AppRefused.UndeclaredSubstitution, $"{what} has {Shown(unfilled)} in an argument, which has the shape of something to be filled in and is none of what the host fills in ({string.Join(", ", AppPlaceholder.All.Select(p => "{" + p + "}"))}). It would reach the program as it is written.");
-        if (Arguments.FirstOrDefault(Upwards.IsMatch) is { } upwards)
+        if (Arguments.FirstOrDefault(a => Upwards.IsMatch(a.Replace("\"", ""))) is { } upwards)
             return new AppRefusal(AppRefused.LaunchTarget, $"{what} has an argument with a \"..\" part in it (\"{Shown(upwards)}\"), which would lead out of the folder it names.");
         // What a runtime or a tool known by name is given before the file or the command it runs: a list for each, and anything not on it refused.
-        if (AppRuntimes.Problem(what, program, Arguments, name => Shells.Contains(Program(name + ".exe")), Executable) is { } given) return given;
+        if (!alone && AppRuntimes.Problem(what, program, Arguments, name => Program(name + ".exe") is var named && (Shells.Contains(named) || Shells.Contains(AppRuntimes.Unversioned(named))), Executable) is { } given) return given;
         if (remote) return Target("which is on another machine.");
         if (InCopy)
         {
@@ -317,7 +321,8 @@ internal static class AppExecutables
                 var final = JournalPaths.Final(candidate);
                 if (known.Any(c => AppPlaces.Within(final, c)) || !Native(final) || DigestOf(final) is not { } digest) continue;
                 var found = new AppCommand(final, [], digest);
-                return found.Problem("The program found") is { } refused ? AppOutcome<AppFileRef>.No(refused) : new AppOutcome<AppFileRef>(new AppFileRef(final, digest));
+                // Of the file alone: what a runtime may be given is asked of the profile's command once its arguments are written, not of a name with none.
+                return found.Problem("The program found", alone: true) is { } refused ? AppOutcome<AppFileRef>.No(refused) : new AppOutcome<AppFileRef>(new AppFileRef(final, digest));
             }
         }
         return AppOutcome<AppFileRef>.No(AppRefused.LaunchTarget, $"No program called {name} was found along PATH outside the folders the work is done in.");
@@ -934,7 +939,8 @@ internal static class AppRuntimes
     private static readonly Regex Package = new(@"^(@[a-z0-9][a-z0-9._\-]*/)?[a-z0-9][A-Za-z0-9._\-]*(/[A-Za-z0-9._\-]+)*$", RegexOptions.CultureInvariant);
     private static readonly Regex ListensHere = new(@"^((localhost|127\.0\.0\.1|\[::1\])(:([0-9]+|\{port\}))?|[0-9]+|\{port\})$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     /// <summary>A place said by a drive (with a slash after it or not: "D:out" is a place on D), from the root, from a home folder or as a file's address, at the start of a text or of a piece of one: after ";", ",", a blank, "=", a quote, "|" or "(", with "optional:" or "file:" before it or not.</summary>
-    private static readonly Regex OutsidePath = new(@"(?:^|[;,\s=""'|(])(?:optional:)?(?:file:(?://)?)?(?:[A-Za-z]:|[\\/]|~)", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    /// <remarks>And after a colon, as "name:PLACE" says one ("html:C:/out", "xml:/tmp/x", "jar:file:C:/x.jar!/", "unix:/tmp/x.sock"): a drive with a slash, one slash from the root (two are an address's), or a home folder.</remarks>
+    private static readonly Regex OutsidePath = new(@"(?:^|[;,\s=""'|(])(?:optional:)?(?:file:(?://)?)?(?:[A-Za-z]:|[\\/]|~)|:(?:file:(?://)?)?(?:[A-Za-z]:[\\/]|[\\/](?![\\/])|~[\\/])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     /// <summary>An address something is fetched or loaded from, on any machine but this one.</summary>
     private static readonly Regex Fetched = new(@"(?:^|[;,\s=""'|(:])(?:https?|ftp|ldaps?|rmi|iiop|jar|jrt|jndi|dns|nfs|smb|ws|wss)://(?!(?:localhost|127\.0\.0\.1|\[::1\])(?:[:/]|$))", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
@@ -947,28 +953,67 @@ internal static class AppRuntimes
     private static bool Elsewhere(string value)
     {
         value = value.Replace("file:/dev/./urandom", "", StringComparison.Ordinal).Replace("file:/dev/urandom", "", StringComparison.Ordinal);
-        return OutsidePath.IsMatch(value) || Fetched.IsMatch(value);
+        // "classpath:/x" is a file inside the program's own jar, said from the jar's root: no place on a disk.
+        value = value.Replace("classpath:/", "classpath:", StringComparison.Ordinal).Replace("classpath*:/", "classpath*:", StringComparison.Ordinal);
+        if (OutsidePath.IsMatch(value) || Fetched.IsMatch(value)) return true;
+        // And as it reads once what is percent-encoded in it is read ("file:%43:/x" is a file on C).
+        if (!Encoded.IsMatch(value)) return false;
+        var read = Uri.UnescapeDataString(value);
+        return read != value && (OutsidePath.IsMatch(read) || Fetched.IsMatch(read));
     }
+
+    /// <summary>The path an application is served under: a part of its address, said from "/", and no place on a disk.</summary>
+    private static bool Served(string value) => UrlPath.IsMatch(value) && !value.Contains("//", StringComparison.Ordinal) && !value.Split('/').Contains("..");
+    private static readonly Regex UrlPath = new(@"^/[A-Za-z0-9_\-./]*$", RegexOptions.CultureInvariant);
+    /// <summary>System properties that say the path an application is served under.</summary>
+    private static readonly Regex JavaServed = new(@"^(server\.servlet\.context-path|spring\.mvc\.servlet\.path|spring\.webflux\.base-path|spring\.data\.rest\.base-path|management\.endpoints\.web\.base-path|management\.server\.base-path|server\.error\.path|springdoc\.(api-docs|swagger-ui)\.path)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     /// <summary>Environment variables by which a runtime or a tool is told what code to load, which program to start, where to look for either, or through what to reach the network: none is set from a profile's command.</summary>
     private static readonly Regex EnvLoads = new(
-        @"^(DOTNET_STARTUP_HOOKS|DOTNET_ADDITIONAL_DEPS|DOTNET_SHARED_STORE|DOTNET_ROOT\w*|DOTNET_HOST_PATH|DOTNET_MULTILEVEL_LOOKUP|DOTNET_ROLL_FORWARD\w*|DOTNET_gc\w*|DOTNET_Diagnostic\w*|DOTNET_Startup\w*|COMPlus_\w*|CORECLR_\w*|COR_\w*|COREHOST_\w*|ASPNETCORE_HOSTINGSTARTUP\w*|MSBUILD\w*|MSBuild\w*|NUGET_\w*"
-        + @"|NODE_OPTIONS|NODE_PATH|NODE_REPL_EXTERNAL_MODULE|NODE_EXTRA_CA_CERTS|NODE_TLS_REJECT_UNAUTHORIZED|NPM_CONFIG_\w*|YARN_\w*|PNPM_\w*|BUN_\w*|DENO_\w*|COREPACK_\w*"
-        + @"|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONINSPECT|PYTHONBREAKPOINT|PYTHONWARNINGS|PYTHONUSERBASE|PYTHONEXECUTABLE|PYTHONPYCACHEPREFIX|PIP_\w*|UV_\w*|VIRTUAL_ENV|CONDA_\w*"
-        + @"|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|JAVA_OPTS|JAVA_HOME|CLASSPATH|MAVEN_OPTS|MAVEN_ARGS|GRADLE_OPTS|GRADLE_USER_HOME|RUBYOPT|RUBYLIB|GEM_PATH|GEM_HOME|BUNDLE_\w*|PERL5OPT|PERL5LIB|PERL5DB|PERLLIB|PHPRC|PHP_INI_SCAN_DIR"
-        + @"|LD_\w*|DYLD_\w*|PATH|PATHEXT|COMSPEC|SHELL|BASH_ENV|ENV|PROMPT_COMMAND|IFS|GIT_\w*|PAGER|EDITOR|VISUAL|BROWSER|SSH_\w*|\w*_PROXY|SSL_CERT_\w*|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE"
-        + @"|TMP|TEMP|TMPDIR|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA|SYSTEMROOT|WINDIR|XDG_\w*)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+        // .NET: what is loaded at the start, where the runtime, its parts and the build's are looked for, a garbage collector or a compiler of someone's own (DOTNET_GCName, DOTNET_AltJit). The collector's settings (DOTNET_gcServer, DOTNET_GCHeapHardLimit) load nothing and are set.
+        @"^(DOTNET_STARTUP_HOOKS|DOTNET_ADDITIONAL_DEPS|DOTNET_SHARED_STORE|DOTNET_ROOT\w*|DOTNET_HOST_PATH|DOTNET_MULTILEVEL_LOOKUP|DOTNET_ROLL_FORWARD\w*|DOTNET_GC(Name|Path)|DOTNET_Diagnostic\w*|DOTNET_Startup\w*|DOTNET_AltJit\w*|DOTNET_Jit(Name|Path)|DOTNET_MSBUILD_SDK_RESOLVER_\w*|DOTNET_CLI_HOME|DOTNET_TOOLS_PATH|DOTNET_BUNDLE_EXTRACT_BASE_DIR"
+        + @"|COMPlus_\w*|CORECLR_\w*|COR_\w*|COREHOST_\w*|ASPNETCORE_HOSTINGSTARTUP\w*|MSBUILD\w*|MSBuild\w*|NUGET_\w*|DEVPATH|MONO_\w*"
+        + @"|NODE_OPTIONS|NODE_PATH|NODE_REPL_EXTERNAL_MODULE|NODE_EXTRA_CA_CERTS|NODE_TLS_REJECT_UNAUTHORIZED|NODE_REDIRECT_WARNINGS|NODE_COMPILE_CACHE|NPM_CONFIG_\w*|npm_execpath|npm_node_execpath|YARN_\w*|PNPM_\w*|BUN_\w*|DENO_\w*|COREPACK_\w*|TS_NODE_\w*|ELECTRON_RUN_AS_NODE"
+        + @"|\w*_BINARY_PATH|\w*_EXECUTABLE_PATH|CHROME_(BIN|PATH)|PLAYWRIGHT_BROWSERS_PATH|PRISMA_\w*ENGINE\w*"
+        + @"|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONINSPECT|PYTHONBREAKPOINT|PYTHONWARNINGS|PYTHONUSERBASE|PYTHONEXECUTABLE|PYTHONPYCACHEPREFIX|PYTHONPLATLIBDIR|PYTHON_PRESITE|PYTEST_ADDOPTS|PYTEST_PLUGINS|GUNICORN_CMD_ARGS|PIP_\w*|UV_(?!THREADPOOL_SIZE$)\w*|VIRTUAL_ENV|CONDA_\w*|PIPENV_\w*|POETRY_\w*|PDM_\w*"
+        // Java: every name a launcher reads options from (JAVA_OPTIONS is the one servers and containers read), and which Java a build tool starts (JAVA_HOME: the wrappers start $JAVA_HOME/bin/java, so it says which program runs).
+        + @"|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|JDK_JAVAC_OPTIONS|JAVA_OPTS|JAVA_OPTIONS|JAVA_HOME|JRE_HOME|JAVACMD|CLASSPATH|LOADER_PATH|CATALINA_OPTS|SBT_OPTS|ANT_OPTS|MAVEN_OPTS|MAVEN_ARGS|MAVEN_CONFIG|MAVEN_HOME|M2_HOME|GRADLE_OPTS|GRADLE_HOME|GRADLE_USER_HOME"
+        + @"|RUBYOPT|RUBYLIB|GEM_PATH|GEM_HOME|BUNDLE_\w*|PERL5OPT|PERL5LIB|PERL5DB|PERL5SHELL|PERLLIB|PHPRC|PHP_INI_SCAN_DIR|COMPOSER_\w*"
+        + @"|GOFLAGS|GOPROXY|GONOPROXY|GOPRIVATE|GOSUMDB|GONOSUMDB|GONOSUMCHECK|GOINSECURE|GOTOOLCHAIN|GOPATH|GOROOT|GOBIN|GOENV|GOMODCACHE|CC|CXX|AR|LD|CGO_\w*|RUSTC\w*|RUSTFLAGS|RUSTDOC\w*|CARGO_HOME|CARGO_BUILD_\w*|CARGO_TARGET_\w*|CARGO_REGISTR\w*|CARGO_ENCODED_RUSTFLAGS"
+        + @"|LUA_(INIT|PATH|CPATH)\w*|R_(PROFILE|LIBS|ENVIRON)\w*|R_HOME|JULIA_(LOAD_PATH|DEPOT_PATH|PROJECT)|ERL_\w*FLAGS|ERL_LIBS|ELIXIR_ERL_OPTIONS|TCLLIBPATH|OPENSSL_(CONF|MODULES|ENGINES)|GCONV_PATH|LOCPATH|HOSTALIASES"
+        // git's own names, and not every name that begins as they do: GIT_SHA, GIT_COMMIT, GIT_BRANCH and their like are what a build is told of itself.
+        + @"|LD_\w*|DYLD_\w*|PATH|PATHEXT|COMSPEC|SHELL|BASH_ENV|BASH_FUNC_\w*|ZDOTDIR|PROMPT_COMMAND|IFS|PSModulePath|__COMPAT_LAYER|GIT_(?!(?:SHA|COMMIT|COMMIT_SHA|COMMIT_HASH|COMMIT_ID|BRANCH|REF|TAG|REV|REVISION|HASH|DESCRIBE|VERSION)$)\w*|PAGER|MANPAGER|LESSOPEN|LESSCLOSE|EDITOR|VISUAL|SSH_\w*"
+        // A proxy by the names programs read one from, and not every name that ends as they do (TRUST_PROXY, API_PROXY); NO_PROXY only says what goes straight.
+        + @"|(HTTPS?|ALL|FTP|SOCKS[0-9]?|RSYNC|GLOBAL_AGENT_\w*)_PROXY|SSL_CERT_\w*|SSLKEYLOGFILE|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|AWS_CA_BUNDLE|DOCKER_HOST|KUBECONFIG"
+        // Where a tool reads its settings and its plug-ins from (HOME: ~/.npmrc, ~/.gitconfig, ~/.m2/settings.xml). Where temporary files go (TEMP, TMP, TMPDIR) says nothing of what is loaded, and is held, like any value, to a place inside the copy.
+        + @"|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA|SYSTEMROOT|WINDIR|XDG_\w*)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    /// <summary>What BROWSER may say: that none is opened. Anything else is a program some development servers start.</summary>
+    private static readonly Regex NoBrowser = new(@"^(none|false|0|off)?$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex EnvName = new(@"^[A-Za-z_][A-Za-z0-9_]*$", RegexOptions.CultureInvariant);
     /// <summary>System properties by which the Java machine, a launcher or a build tool is told what code to load or start, opened to other machines, or sent through a proxy: none is set from a profile's command.</summary>
     private static readonly Regex JavaLoads = new(
-        @"^(java\.system\.class\.loader|java\.security\.(manager|policy|auth\.login\.config|properties)|java\.rmi\.server\.\w+|java\.ext\.dirs|java\.endorsed\.dirs|java\.class\.path|jdk\.module\.\w+|java\.compiler|java\.util\.logging\.(manager|config\.class)|java\.protocol\.handler\.pkgs|java\.naming\.\w+(\.\w+)*"
+        @"^(java\.system\.class\.loader|java\.security\.(manager|policy|auth\.login\.config|properties)|java\.rmi\.server\.\w+|java\.ext\.dirs|java\.endorsed\.dirs|java\.class\.path|jdk\.module\.\w+|jdk\.net\.hosts\.file|java\.nio\.file\.spi\.\w+|java\.net\.useSystemProxies|java\.compiler|java\.util\.logging\.(manager|config\.class)|java\.protocol\.handler\.pkgs|java\.naming\.\w+(\.\w+)*"
         + @"|jdk\.attach\.\w+|jdk\.internal\.\S*|sun\.boot\.\S*|sun\.misc\.\S*|com\.sun\.management(\.\S*)?|com\.sun\.jndi\.\S*|loader\.(main|home|config\.\w+|system)|spring-boot\.run\.(jvmArguments|agents|agent|fork)|spring\.cloud\.bootstrap\.location"
-        + @"|exec\.\S*|argLine|jvmArguments|jvmArgs|maven\.ext\.class\.path|maven\.home|org\.gradle\.(jvmargs|java\.home|projectcachedir)|(https?|ftp|socks)\.?(proxyHost|proxyPort|nonProxyHosts)|socksProxyHost|socksProxyPort|javax\.net\.ssl\.trustStore\w*|log4j2?\.configurationFactory|log4j\.configuratorClass)$",
+        + @"|exec\.\S*|argLine|(\w+\.)*jvmArguments|jvmArgs|jvm|maven\.compiler\.(fork|executable|compilerArgument\w*|compilerArgs)|maven\.ext\.class\.path|maven\.home|org\.gradle\.(jvmargs|java\.home|projectcachedir)|(https?|ftp|socks)\.?(proxyHost|proxyPort)|socksProxyHost|socksProxyPort|log4j2?\.configurationFactory|log4j\.configuratorClass)$",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex Loopback = new(@"^https?://(localhost|127\.0\.0\.1|\[::1\])(:([0-9]+|\{port\}))?/?$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex PythonWarning = new(@"^(ignore|default|all|always|module|once|error)(:[^:]*(:[A-Za-z]*(:[^:]*(:[0-9]*)?)?)?)?$", RegexOptions.CultureInvariant);
     private static readonly Regex JavaLog = new(@"^[A-Za-z0-9*+,=]*(:(stdout|stderr|file=(?<file>[^:]+))?(:[A-Za-z,]*(:[A-Za-z0-9,=]*)?)?)?$", RegexOptions.CultureInvariant);
-    private static readonly Regex JavaPlace = new(@"^(HeapDumpPath|ErrorFile|LogFile)=(?<file>.+)$", RegexOptions.CultureInvariant);
+    private static readonly Regex JavaPlace = new(@"^(HeapDumpPath|ErrorFile|LogFile|SharedArchiveFile|ArchiveClassesAtExit|CRaCCheckpointTo)=(?<file>.+)$", RegexOptions.CultureInvariant);
+    private static readonly Regex JavaWord = new(@"^NativeMemoryTracking=(off|summary|detail)$", RegexOptions.CultureInvariant);
+    /// <summary>A recording the machine makes of itself: for how long, under what name, and into a file of the copy.</summary>
+    private static bool Recording(string value)
+    {
+        if (!value.StartsWith("StartFlightRecording", StringComparison.Ordinal)) return false;
+        var rest = value["StartFlightRecording".Length..];
+        if (rest.Length == 0) return true;
+        return rest[0] is '=' or ':' && rest[1..].Split(',').All(p => p.Split('=', 2) is [var name, var said]
+            && (name is "duration" or "delay" or "maxage" or "maxsize" or "name" or "disk" or "dumponexit" or "path-to-gc-roots" && Word.IsMatch(said) || name == "settings" && (Word.IsMatch(said) || Inside(said)) || name == "filename" && Inside(said)));
+    }
+    private static readonly Regex PluginOff = new(@"^no:[A-Za-z0-9_.\-]+$", RegexOptions.CultureInvariant);
+    private static readonly Regex Binaries = new(@"^(:all:|:none:|[A-Za-z0-9_.\-]+(,[A-Za-z0-9_.\-]+)*)$", RegexOptions.CultureInvariant);
+    private static readonly Regex CompilerFlags = new(@"^([A-Za-z0-9_./]+=)?(\s*-[A-Za-z0-9]+(=[0-9]+)?)*\s*$", RegexOptions.CultureInvariant);
+    private static readonly string[] Reporters = ["spec", "tap", "dot", "junit", "lcov"];
     private static readonly Regex WorkspaceFilter = new(@"^[!^]?\.{0,3}[@A-Za-z0-9_*][@A-Za-z0-9_.*/\-]*\.{0,3}$", RegexOptions.CultureInvariant);
     private static readonly Regex Address = new(@"^[A-Za-z][A-Za-z0-9+.\-]+:", RegexOptions.CultureInvariant);
     private static readonly Regex PythonModule = new(@"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$", RegexOptions.CultureInvariant);
@@ -981,21 +1026,24 @@ internal static class AppRuntimes
         var eq = value.IndexOf('=');
         if (eq < 0) return Word.IsMatch(value) ? null : "is neither NAME=value nor one plain word";
         if (eq == 0 || !EnvName.IsMatch(value[..eq])) return "is not NAME=value";
+        if (value[..eq].Equals("BROWSER", StringComparison.OrdinalIgnoreCase)) return NoBrowser.IsMatch(value[(eq + 1)..]) ? null : "sets BROWSER to something other than none, which is a program a development server starts";
         return EnvLoads.IsMatch(value[..eq]) ? $"sets {value[..eq]}, by which a runtime or a tool is told what code to load, which program to start, where to look for them, or how to reach the network" : null;
     }
     private static readonly Regex PythonX = new(@"^(dev|utf8(=[01])?|faulthandler|importtime(=[0-9])?|tracemalloc(=[0-9]+)?|showrefcount|no_debug_ranges|frozen_modules(=(on|off))?|int_max_str_digits=[0-9]+|warn_default_encoding|perf|gil=[01]|cpu_count=([0-9]+|default))$", RegexOptions.CultureInvariant);
     private static readonly Regex JavaXX = new(@"^([+\-][A-Za-z0-9]+|[A-Za-z0-9]+=[0-9]+(\.[0-9]+)?[kKmMgG%]?)$", RegexOptions.CultureInvariant);
     private static readonly Regex JavaModule = new(@"^[A-Za-z0-9_.]+(/[A-Za-z0-9_.$]+)?$", RegexOptions.CultureInvariant);
-    private static readonly Regex PhpSetting = new(@"^(memory_limit|max_execution_time|display_errors|display_startup_errors|error_reporting|date\.timezone|upload_max_filesize|post_max_size|opcache\.enable|opcache\.enable_cli|short_open_tag|variables_order|log_errors)(=[A-Za-z0-9_\-/.|&~^ ]*)?$", RegexOptions.CultureInvariant);
-    private static readonly Regex TestLogger = new(@"^(trx|console|html|junit|github|githubactions)(;[A-Za-z]+=[A-Za-z0-9_.\-]+)*$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex PhpSetting = new(@"^(xdebug\.mode|memory_limit|max_execution_time|display_errors|display_startup_errors|error_reporting|date\.timezone|upload_max_filesize|post_max_size|opcache\.enable|opcache\.enable_cli|short_open_tag|variables_order|log_errors)(=[A-Za-z0-9_\-/.|&~^ ]*)?$", RegexOptions.CultureInvariant);
+    private static readonly Regex TestLogger = new(@"^(trx|console|html|junit|github|githubactions)(;[A-Za-z]+=[^;=]+)*$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex GoLinker = new(@"^(\s*(-s|-w|-X\s+[A-Za-z0-9_./\-]+=[A-Za-z0-9_.+\-]*))*\s*$", RegexOptions.CultureInvariant);
     private static readonly Regex ScriptName = new(@"^[A-Za-z0-9_.\-]{2,}(:[A-Za-z0-9_.\-]+)+$", RegexOptions.CultureInvariant);
     private static readonly string[] Schemes = ["npm", "jsr", "node", "file", "data", "http", "https", "blob", "bun", "git", "github", "ssh", "ws", "wss"];
     private static readonly Regex PropertyName = new(@"^[A-Za-z_][A-Za-z0-9_.\-]*$", RegexOptions.CultureInvariant);
     /// <summary>Properties a build runs a command by, finds a tool or a file to import by, or fetches from: none is set from a profile's command.</summary>
-    private static readonly Regex PropertyRuns = new(@"^(_\w*|command|\w*event|runcommand|runarguments|runworkingdirectory|startprogram|startarguments|startaction|\w*tool(path|exe)|\w*toolsdirectory|custom(before|after)\w*|\w*directorybuild\w*|directorypackagespropspath|import\w*|msbuild\w*|restore\w*sources?|restoreconfigfile|restorepackagespath|nugetpackageroot|additionallibpaths|referencepath|assemblysearchpaths|\w*dependson|\w*targets|\w*targetspath|\w*props|\w*assembly|\w*tasks\w*|apphost\w*|\w*analyzers?|\w*sdks?path|\w*compiler\w*(path|exe)|\w*hook\w*)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex PropertyRuns = new(@"^(_\w*|command|\w*event|runcommand|runarguments|runworkingdirectory|startprogram|startarguments|startaction|\w*tool(path|exe)|\w*toolsdirectory|custom(before|after)\w*|\w*directorybuild\w*|directorypackagespropspath|import\w*|msbuild\w*|restore\w*sources?|restoreconfigfile|restorepackagespath|nugetpackageroot|additionallibpaths|referencepath|assemblysearchpaths|\w*dependson|\w*targets|\w*targetspath|\w*props|\w*assembly|\w*tasks\w*|apphost\w*|\w*analyzers?|\w*sdks?path|\w*compiler\w*(path|exe)|\w*hook\w*|nmake\w*|\w*commandline|\w*toolspath|msdeploy\w*|\w*responsefiles?|otherflags|dotnet_\w*)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly string[] Targets = ["build", "rebuild", "clean", "restore", "publish", "pack", "test", "vstest", "compile"];
     private static readonly Regex Encoded = new(@"%[0-9A-Fa-f]{2}", RegexOptions.CultureInvariant);
+    /// <summary>Properties that only turn the build's own checks of the code on or off, though their names end as those that bring an analyzer in: set to true or false and nothing else.</summary>
+    private static readonly Regex PropertySwitch = new(@"^(RunAnalyzers|RunAnalyzersDuringBuild|RunAnalyzersDuringLiveAnalysis|RunCodeAnalysis|EnableNETAnalyzers)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     /// <summary>
     /// Whether <paramref name="path"/> names a file or a folder inside the copy, as it is written: "{copy}" and a
@@ -1027,6 +1075,7 @@ internal static class AppRuntimes
         {
             't' or 'd' => Free() ? null : outside,
             'J' => value.Split('=')[0] is var property && JavaLoads.IsMatch(property) ? $"sets {property}, by which the Java machine or what it starts is told what code to load, is opened to other machines, or is sent through a proxy"
+                : JavaServed.IsMatch(property) && value.Length > property.Length && Served(value[(property.Length + 1)..]) ? null
                 : Free() ? null : outside,
             'v' => Variable(value) ?? (Free() ? null : outside),
             'A' => "loads code into the Java machine itself, beside the program: an agent sees and changes everything the machine runs, and a debugger's port takes commands from whoever reaches it. A profile starts the program as it is; an agent a project needs is said by its own files (Launcher-Agent-Class in the jar), and a debugger is attached by a person",
@@ -1035,6 +1084,17 @@ internal static class AppRuntimes
             'W' => PythonWarning.IsMatch(value) ? null : "is more than what to do with warnings (a category that is not Python's own is a module it would load)",
             'L' => JavaLog.Match(value) is { Success: true } log && (!log.Groups["file"].Success || Inside(log.Groups["file"].Value)) ? null : "is not what to log, with a file inside the copy to log to or none",
             'k' => WorkspaceFilter.IsMatch(value) && !value.Split('/').Contains("..") ? null : "is not a workspace by its name (a folder is said by --prefix, --dir or --cwd, inside the copy)",
+            // pnpm's filter: a workspace by its name, or by its folder, which is said from "./" and stays inside the copy.
+            'K' => WorkspaceFilter.IsMatch(value) && !value.Split('/').Contains("..") || value.StartsWith("./", StringComparison.Ordinal) && Inside(value) ? null : "is not a workspace by its name or by its folder inside the copy (./apps/web)",
+            'c' => (value.StartsWith("./", StringComparison.Ordinal) || value.StartsWith("{copy}/", StringComparison.Ordinal)) && Inside(value) ? null
+                : "is not a file inside the copy, said from \"./\" or {copy}/ (./node_modules/ts-node/esm.mjs): code loaded before the program by a bare name is looked for in every folder above the copy and in this account's own, and is whatever is found there",
+            'R' => Reporters.Contains(value) || (value.StartsWith("./", StringComparison.Ordinal) || value.StartsWith("{copy}/", StringComparison.Ordinal)) && Inside(value) ? null : $"is neither a reporter that comes with node ({string.Join(", ", Reporters)}) nor a file inside the copy",
+            'S' => PlainScript.IsMatch(value) && !(value.IndexOf(':') is > 0 and var colon && Schemes.Contains(value[..colon].ToLowerInvariant())) ? null : "is no script's name as package.json writes one",
+            'N' => PluginOff.IsMatch(value) ? null : "names a plugin to load (only \"no:NAME\", which turns one off, is given)",
+            'B' => Binaries.IsMatch(value) ? null : "is neither :all:, :none: nor packages by their names",
+            'Z' => CompilerFlags.IsMatch(value) ? null : "is more than switches of the compiler (-N, -l, -m)",
+            'G' => value.Split(';', StringSplitOptions.RemoveEmptyEntries).All(p => p.Split('=', 2) is var said && Word.IsMatch(said[0]) && (said.Length == 1 || (said[0].Equals("logfile", StringComparison.OrdinalIgnoreCase) ? Inside(said[1]) : Word.IsMatch(said[1])))) ? null
+                : "is more than what to log and a file inside the copy to log to (logfile=build.log;verbosity=diagnostic)",
             'w' => Word.IsMatch(value) ? null : "is not one plain word",
             'n' => Size.IsMatch(value) ? null : "is not a number",
             'p' or 'f' => Inside(value) ? null : outside,
@@ -1046,15 +1106,17 @@ internal static class AppRuntimes
             'a' => ListensHere.IsMatch(value) ? null : "is an address other than this computer's own (localhost, 127.0.0.1, [::1], or a port alone)",
             'y' => PythonModule.IsMatch(value) ? null : "is not a module's name",
             'X' => PythonX.IsMatch(value) ? null : "is not a setting of the interpreter that is known",
-            'x' => JavaXX.IsMatch(value) || JavaPlace.Match(value) is { Success: true } place && Inside(place.Groups["file"].Value) ? null : "is not a switch of the machine that is on or off, a number, or a file inside the copy for a dump or a log (a command to run when something happens is none)",
+            'x' => JavaXX.IsMatch(value) || JavaWord.IsMatch(value) || Recording(value) || JavaPlace.Match(value) is { Success: true } place && Inside(place.Groups["file"].Value) ? null : "is not a switch of the machine that is on or off, a number, or a file inside the copy for a dump or a log (a command to run when something happens is none)",
             'F' => !JavaModule.IsMatch(value) ? "is not a module and its class"
                 : JavaOwn.IsMatch(value) ? "is a tool that comes with Java itself (a prompt that takes code, a server of files, a compiler), and not the program of the copy" : null,
             'h' => PhpSetting.IsMatch(value) ? null : "is not one of the settings a profile may give (memory_limit, display_errors and their like)",
-            'l' => TestLogger.IsMatch(value) ? null : "is not one of the loggers that come with the tool (trx, console, html)",
+            'l' => TestLogger.IsMatch(value) && value.Split(';').Skip(1).All(p => p[(p.IndexOf('=') + 1)..] is var said && (Word.IsMatch(said) || Inside(said))) ? null : "is not one of the loggers that come with the tool (trx, console, html), with a file inside the copy to write to or none",
             'g' => GoLinker.IsMatch(value) ? null : "is more than -s, -w and -X name=value",
             'M' => Properties(value),
-            'T' => value.Split(';', ',').Select(t => t.Trim().Trim('"', '\'').Trim()).All(t => Targets.Contains(t.ToLowerInvariant())) ? null : $"is a target other than the usual ones ({string.Join(", ", Targets)})",
-            'E' => (value.StartsWith('.') || value.StartsWith("{copy}", StringComparison.Ordinal)) && Inside(value) ? null
+            // A target, or a project of the solution and its target ("Api:Rebuild").
+            'T' => value.Split(';', ',').Select(t => t.Trim().Trim('"', '\'').Trim()).All(t => t.Split(':') is { Length: 1 or 2 } named && Targets.Contains(named[^1].ToLowerInvariant()) && (named.Length == 1 || PropertyName.IsMatch(named[0]))) ? null : $"is a target other than the usual ones ({string.Join(", ", Targets)})",
+            // A folder or a file of the copy: said from "." or {copy}, or with a folder before its name ("wheels/app-1.0-py3-none-any.whl"), which no package of an index is named by.
+            'E' => (value.StartsWith('.') || value.StartsWith("{copy}", StringComparison.Ordinal) || value.Contains('/')) && Inside(value) ? null
                 : "is not a folder of the copy: a package named here is fetched from an index, whatever it holds that day (pip itself among them). What is installed for a profile is what the copy's own files say (-r and a file of the copy, or a folder of the copy)",
             _ => null,
         };
@@ -1065,19 +1127,28 @@ internal static class AppRuntimes
     {
         if (Encoded.IsMatch(value)) return "is percent-encoded, which a build reads as other characters than are written";
         if (value.Contains("$(", StringComparison.Ordinal) || value.Contains("@(", StringComparison.Ordinal) || value.Contains("%(", StringComparison.Ordinal)) return "has something in it the build works out for itself ($(…), @(…), %(…)), so that what is set is not what is written";
+        // As the build reads it, in the build's order: double quotes are taken away first, wherever they stand (they only keep blanks and ";" together on the
+        // way in: C":/x/" is C:/x/, and ."./x is ../x); then ";" and "," part one property from the next; then the blanks around a name and a value are
+        // dropped. Each value is looked at as it stands after all three. A quote that is still there after that is one the build keeps or reads its own way.
+        if (value.Contains("\\\"", StringComparison.Ordinal)) return "has a quote the build keeps in the value (\\\"), so that what is set is not what is read here";
+        var read = value.Replace("\"", "");
+        if (read.Contains('\'')) return "still holds a quote once it is read as a build reads it";
         string? name = null;
-        foreach (var piece in value.Split(';', ','))
+        foreach (var piece in read.Split(';', ','))
         {
             var eq = piece.IndexOf('=');
             // A piece with no "=" goes on with the value before it ("DefineConstants=A;B").
             if (eq < 0 && name == null) return "names no property (NAME=value)";
+            var set = (eq >= 0 ? piece[(eq + 1)..] : piece).Trim();
             if (eq >= 0)
             {
-                name = piece[..eq].Trim().Trim('"', '\'').Trim();
+                name = piece[..eq].Trim();
                 if (!PropertyName.IsMatch(name)) return "names a property by something that is no name";
-                if (PropertyRuns.IsMatch(name)) return $"sets {name}, by which a build runs a command, finds a tool or a file to bring in, or fetches from somewhere";
+                var switched = PropertySwitch.IsMatch(name) && set.ToLowerInvariant() is "true" or "false";
+                if (!switched && PropertyRuns.IsMatch(name)) return $"sets {name}, by which a build runs a command, finds a tool or a file to bring in, or fetches from somewhere";
             }
-            if (Elsewhere(eq >= 0 ? piece[(eq + 1)..] : piece)) return $"sets {name} to a place outside the copy";
+            if (Elsewhere(set)) return $"sets {name} to a place outside the copy";
+            if (set.Split('/', '\\').Any(part => part.Trim() == "..")) return $"sets {name} to a place with a \"..\" part in it, which leads out of the folder it is read from";
         }
         return null;
     }
@@ -1095,7 +1166,8 @@ internal static class AppRuntimes
     /// the first argument stands that is no option (the count when there is none); <c>Given</c> is the value of an
     /// option that itself says what is run ("-m module", "-jar file"), after which everything is that program's own.
     /// </summary>
-    private static (int At, string? Given, AppRefusal? Refused) Options(string what, string program, IReadOnlyList<string> arguments, int from, Table table, bool slash = false)
+    /// <param name="own">That what the table does not know is not the program's but its script's own (what stands after a script's name, for a manager that hands it on): it is passed over, and names no place outside the copy.</param>
+    private static (int At, string? Given, AppRefusal? Refused) Options(string what, string program, IReadOnlyList<string> arguments, int from, Table table, bool slash = false, bool own = false)
     {
         for (var i = from; i < arguments.Count; i++)
         {
@@ -1114,6 +1186,11 @@ internal static class AppRuntimes
                     (name, joined, found) = (begun.Key, option[begun.Key.Length..], begun.Value);
                 // Several one-letter switches written as one ("-uB").
                 else if (table.Clusters && option[1] != '-' && option.Length > 2 && option.Skip(1).All(c => table.Named.TryGetValue("-" + c, out var one) && one.Mode == ' ')) continue;
+                else if (own)
+                {
+                    if (Elsewhere(written)) return (i, null, new AppRefusal(AppRefused.LaunchTarget, $"{what} gives {program} \"{Shown(written)}\", which names a place outside the copy, or something fetched from another machine."));
+                    continue;
+                }
                 else return (i, null, No("is not among the options a profile may give it there"));
             }
             string? value = null;
@@ -1141,7 +1218,7 @@ internal static class AppRuntimes
                     break;
             }
             if (Wrong(found.Kind, value) is { } wrong)
-                return (i, null, found.Kind is 'A' or 'I' ? No(wrong) : found.Kind is 'p' or 'P' or 'f' or 'm' or 'E' ? new AppRefusal(AppRefused.LaunchTarget, $"{what} gives {program} \"{Shown(name)}\" with \"{Shown(value)}\", which {wrong}.") : No($"is given \"{Shown(value)}\", which {wrong}"));
+                return (i, null, found.Kind is 'A' or 'I' ? No(wrong) : found.Kind is 'p' or 'P' or 'f' or 'm' or 'E' || found.Kind is 'c' or 'R' && (value.Contains(':') || value.StartsWith('/') || value.StartsWith('.') || value.StartsWith('\\')) ? new AppRefusal(AppRefused.LaunchTarget, $"{what} gives {program} \"{Shown(name)}\" with \"{Shown(value)}\", which {wrong}.") : No($"is given \"{Shown(value)}\", which {wrong}"));
             if (found.Kind is 'y' or 'f' or 'F') return (i + 1, value, null);
         }
         return (arguments.Count, null, null);
@@ -1159,8 +1236,10 @@ internal static class AppRuntimes
         + "--experimental-specifier-resolution=w --experimental-fetch --no-experimental-fetch --experimental-global-webcrypto --no-experimental-global-webcrypto --experimental-websocket --no-experimental-websocket "
         + "--experimental-json-modules --experimental-wasm-modules --experimental-sqlite --no-experimental-sqlite --no-addons --frozen-intrinsics --disable-proto=w --trace-exit --trace-sigint "
         + "--unhandled-rejections=w --max-old-space-size=n --max-semi-space-size=n --stack-size=n --stack-trace-limit=n --max-http-header-size=n --title=t --conditions=w -C=w --dns-result-order=w --disable-warning=w "
-        + "--env-file=p --env-file-if-exists=p --require=m -r=m --import=m --loader=m --experimental-loader=m --inspect?a --inspect-brk?a --inspect-wait?a --inspect-port=a "
-        + "--watch --watch-preserve-output --watch-path=p --test --test-only --test-reporter=m --test-reporter-destination=p --test-name-pattern=t --test-skip-pattern=t --test-concurrency=n --test-timeout=n --test-shard=t "
+        + "--optimize-for-size --heapsnapshot-signal=w --heapsnapshot-near-heap-limit=n --report-on-fatalerror --report-uncaught-exception --report-on-signal --report-compact --report-dir=p --report-directory=p --report-filename=p --run=S "
+        // What is loaded before the program is a file of the copy, said as one: a bare name is looked for above the copy and in this account's own folders.
+        + "--env-file=p --env-file-if-exists=p --require=c -r=c --import=c --loader=c --experimental-loader=c --inspect?a --inspect-brk?a --inspect-wait?a --inspect-port=a "
+        + "--watch --watch-preserve-output --watch-path=p --test --test-only --test-reporter=R --test-reporter-destination=p --test-name-pattern=t --test-skip-pattern=t --test-concurrency=n --test-timeout=n --test-shard=t "
         + "-v --version -h --help", spelled: Dashes);
     /// <summary>A package manager's own script, as an installation of node has it: npm's beside node, and the ones corepack keeps for pnpm and yarn.</summary>
     private static readonly Regex ManagerScript = new(@"/node_modules/(?:npm/bin/(?<m>npm|npx)-cli\.js|corepack/dist/(?<m>pnpm|yarn|yarnpkg|npm|npx|pnpx|corepack)\.js)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
@@ -1217,14 +1296,16 @@ internal static class AppRuntimes
     [
         "timeit", "code", "codeop", "pdb", "bdb", "trace", "cprofile", "profile", "pstats", "ensurepip", "idlelib", "turtledemo", "turtle", "webbrowser", "runpy", "asyncio", "pydoc", "tarfile", "zipfile", "zipapp", "shutil",
         "sqlite3", "pickle", "pickletools", "smtpd", "smtplib", "ftplib", "telnetlib", "poplib", "imaplib", "nntplib", "urllib", "xmlrpc", "site", "antigravity", "tkinter", "lib2to3", "ctypes", "compileall", "py_compile", "this",
-        "ipython", "ptpython", "bpython", "jupyter", "jupyterlab", "notebook", "ipykernel", "pipx", "pipenv", "poetry", "conda", "easy_install", "setuptools", "twine", "wheel", "build", "hatch", "pdm", "tox", "nox", "invoke", "fabric", "ansible",
+        "pty", "debugpy", "pudb", "ipdb", "rpdb", "wdb", "ipython", "ptpython", "bpython", "jupyter", "jupyterlab", "notebook", "ipykernel", "pipx", "pipenv", "poetry", "conda", "easy_install", "setuptools", "twine", "wheel", "build", "hatch", "pdm", "tox", "nox", "invoke", "fabric", "ansible",
     ];
     private static readonly Table Venv = new("--clear --upgrade --system-site-packages --symlinks --copies --without-pip --prompt=t -h --help");
     private static readonly Table HttpServer = new("-b=a --bind=a -d=p --directory=p -p=w --protocol=w -h --help");
     private static readonly Table Pytest = new(
         "-q --quiet -v -vv --verbose -x --exitfirst -s -l --showlocals --lf --last-failed --ff --failed-first --nf --new-first --sw --stepwise -k=t -m=t --maxfail=n --tb=w -r+w --durations=n --no-header --no-summary --co --collect-only "
         + "--strict-markers --strict-config --rootdir=p -c=p --config-file=p --junitxml=p --junit-xml=p --basetemp=p --cov?t --cov-report=t --cov-fail-under=n --cov-config=p --no-cov -n=w --dist=w --timeout=n --color=w --import-mode=w "
-        + "--ignore=p --ignore-glob=t --deselect=t --pyargs --cache-clear -W=W --disable-warnings --log-level=w --log-cli-level=w --capture=w --show-capture=w --runxfail --doctest-modules -h --help --version");
+        + "--ignore=p --ignore-glob=t --deselect=t --pyargs --cache-clear -W=W --disable-warnings --log-level=w --log-cli-level=w --capture=w --show-capture=w --runxfail --doctest-modules -h --help --version "
+        // Of the plugins people test with: -p only turns one off (a plugin named is code that is loaded), the settings module is one of the copy's, and the address a browser is sent to is this computer's.
+        + "-p=N --ds=y --base-url=u --headed --browser=w --browser-channel=w --slowmo=n --reruns=n");
     private static readonly Table Unittest = new("-v --verbose -q --quiet -f --failfast -b --buffer -c --catch --locals --durations=n -k=t -s=p --start-directory=p -p=t --pattern=t -t=p --top-level-directory=p -h --help");
     private static readonly Table Ruby = new("-w -W -W*w -v --version -U --yjit --jit --verbose -h --help -E+w --encoding=w --external-encoding=w --internal-encoding=w -I+p -C+p -r+m --disable=w --enable=w --disable-gems --backtrace-limit=n");
     private static readonly Table Perl = new("-w -W -T -t -v -C -C*w -I+p");
@@ -1240,11 +1321,11 @@ internal static class AppRuntimes
         + "-ntp --no-transfer-progress -C --strict-checksums -c --lax-checksums -am --also-make -amd --also-make-dependents -D*J --define=J -P+t --activate-profiles=t -pl=t --projects=t -rf=t --resume-from=t -T=w --threads=w "
         + "-f=p --file=p -l=p --log-file=p -s=p --settings=p -gs=p --global-settings=p -t=p --toolchains=p --color=w");
     private static readonly Regex MavenGoal = new(@"^[A-Za-z0-9_.\-]+(:[A-Za-z0-9_.\-]+)?(@[A-Za-z0-9_.\-]+)?$", RegexOptions.CultureInvariant);
-    private static readonly Regex MavenNever = new(@"^(exec|antrun|groovy|gmaven|gmavenplus|scm|wagon|release|deploy|site-deploy|jshell)\b|^dependency:(get|copy|unpack)\b|^install:install-file\b", RegexOptions.CultureInvariant);
+    private static readonly Regex MavenNever = new(@"^(exec|antrun|groovy|gmaven|gmavenplus|scripting|scm|wagon|release|deploy|site-deploy|jshell|jib|docker|dockerfile|sonar|wrapper)\b|^dependency:(get|copy|unpack)\b|^install:install-file\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Table Gradle = new(
         "-q --quiet -i --info -d --debug -w --warn -s --stacktrace -S --full-stacktrace --console=w --no-daemon --daemon --offline --parallel --no-parallel --build-cache --no-build-cache --configuration-cache --no-configuration-cache "
         + "--continue --dry-run -m --refresh-dependencies --rerun-tasks --no-scan --stop --status --version -v -h --help --warning-mode=w --max-workers=n -x=t --exclude-task=t -p=p --project-dir=p -b=p --build-file=p -c=p --settings-file=p "
-        + "-g=p --gradle-user-home=p --project-cache-dir=p --include-build=p -D*J --system-prop=J -P*d --project-prop=d --args=t --tests=t --profile -t --continuous -I=I --init-script=I");
+        + "-g=p --gradle-user-home=p --project-cache-dir=p --include-build=p --configuration=w --no-watch-fs --watch-fs --configure-on-demand --no-configure-on-demand -D*J --system-prop=J -P*d --project-prop=d --args=t --tests=t --profile -t --continuous -I=I --init-script=I");
     private static readonly Regex GradleTask = new(@"^:?[A-Za-z0-9_.\-]+(:[A-Za-z0-9_.\-]+)*$", RegexOptions.CultureInvariant);
     private static readonly Table Julia = new("--project?p --threads=w -t=w --procs=n -p=n --startup-file=w --history-file=w --color=w -q --quiet --optimize=w -O -O*w -v --version -h --help");
     private static readonly Table Rscript = new("--vanilla --no-save --no-restore --no-environ --no-site-file --no-init-file --verbose --version --default-packages=w");
@@ -1259,9 +1340,12 @@ internal static class AppRuntimes
         + "--tl?w -tl?w -terminallogger?w --list-tests --blame --blame-hang --blame-crash --blame-hang-timeout=w -q --quiet --non-interactive --no-hot-reload -h --help "
         + "--launch-profile=t -lp=t --project=p --file=p --output=p -o=p --artifacts-path=p --settings=p -s=p --test-adapter-path=p --results-directory=p --filter=t --collect=t --logger=l -l=l --environment=v -e=v --urls=u "
         + "-p=M --property=M -property=M -restoreproperty=M -rp=M -t=T -target=T -targets=T -bl?p -binarylogger?p "
+        + "--locked-mode --use-lock-file --force-evaluate --no-cache --no-http-cache --ignore-failed-sources --disable-parallel --configfile=p --packages=p --source=p --version-suffix=w --diag=p --no-progress --no-ansi --include-symbols --include-source "
+        + "-fl -filelogger -flp=G -fileloggerparameters=G "
         + "-m?n -maxcpucount?n -nr=w -nodereuse=w -restore -graph?w -ds?w -detailedsummary?w -warnaserror?t -warnasmessage?t -nowarn=t -clp=t -consoleloggerparameters=t", ignoreCase: true, colon: true);
     private static readonly Table ToolRestore = new("--configfile=p --tool-manifest=p --no-cache --disable-parallel --ignore-failed-sources -v=w --verbosity=w -h --help");
-    private static readonly Table Ef = new("--project=p -p=p --startup-project=p -s=p --context=w -c=w --configuration=w --framework=w --runtime=w --no-build --verbose -v --no-color --prefix-output --json --msbuildprojectextensionspath=p -h --help");
+    private static readonly Table Ef = new("--project=p -p=p --startup-project=p -s=p --context=w -c=w --configuration=w --framework=w --runtime=w --no-build --verbose -v --no-color --prefix-output --json --msbuildprojectextensionspath=p --connection=t -h --help");
+    private static readonly Table Format = new("--verify-no-changes --no-restore --severity=w -v=w --verbosity=w --include=t --exclude=t --diagnostics=t --exclude-diagnostics=t -h --help");
     private static readonly string[] EfDoes = ["database update", "migrations list", "migrations has-pending-model-changes", "dbcontext info", "dbcontext list"];
 
     private static readonly Table Git = new("-C=p --git-dir=p --work-tree=p --namespace=w --no-pager -P --no-replace-objects --literal-pathspecs --no-optional-locks --bare --version");
@@ -1277,18 +1361,26 @@ internal static class AppRuntimes
     private static readonly string[] DenoDoes = ["run", "test", "serve", "task", "bench", "check"];
 
     private static readonly Table Bun = new(
-        "--bun -b --watch --hot --smol --silent --no-install --prefer-offline --if-present --env-file=p --port=n --cwd=p -c=p --config?p -r=m --preload=m --require=m --import=m --inspect?a --inspect-brk?a --inspect-wait?a "
+        "--bun -b --watch --hot --smol --silent --no-install --prefer-offline --if-present --env-file=p --port=n --cwd=p -c=p --config?p -r=c --preload=c --require=c --import=c --inspect?a --inspect-brk?a --inspect-wait?a "
         + "--conditions=w --tsconfig-override=p --no-clear-screen --timeout=n --bail?n --coverage --rerun-each=n --only --todo -t=t --test-name-pattern=t -u --update-snapshots");
     private static readonly Regex Script = new(@"\.(m?js|cjs|jsx|m?ts|cts|tsx)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     // The manager's own options, wherever they stand up to "--": a folder is one of the copy, a workspace is said by its name, and what a script is run with (--script-shell) is not among them.
-    private static readonly Table Manager = new(
-        "--silent -s --prefix=p --cwd=p -C=p --dir=p --workspace=k -w=k --workspaces --include-workspace-root --workspace-root --filter=k -F=k -r --recursive --parallel --stream --no-bail --aggregate-output --if-present "
-        + "--loglevel=w --reporter=w --no-color --color?w --offline --prefer-offline --ignore-scripts");
-    private static readonly Table Install = new(
-        "--frozen-lockfile --immutable --immutable-cache --prefer-offline --offline --no-audit --no-fund --ignore-scripts --production --prod -P --dev -D --omit=w --include=w --legacy-peer-deps --no-optional --silent -s --loglevel=w "
-        + "--no-progress --prefer-frozen-lockfile --no-frozen-lockfile --no-save --check-cache --prefix=p --cwd=p -C=p --dir=p --no-color --reporter=w --strict-peer-dependencies --no-strict-peer-dependencies --shamefully-hoist "
-        + "--lockfile-only --package-lock-only --no-package-lock --foreground-scripts --workspaces --workspace=k -w=k --filter=k -F=k -r --recursive");
+    // Each manager has its own: an option one of them takes with a value is to another a switch, or nothing it knows, and what it then reads as the
+    // command is the word after it ("npm --filter install run x" is npm told to install; "pnpm -w exec x" is pnpm at the workspace's root told to exec).
+    private static readonly Table Npm = new(
+        "--silent -s --prefix=p --workspace=k -w=k --workspaces -ws --include-workspace-root --if-present --loglevel=w --no-color --color?w --offline --prefer-offline --ignore-scripts");
+    private static readonly Table Pnpm = new(
+        "--silent -s -C=p --dir=p --workspace-root -w --filter=K -F=K --filter-prod=K -r --recursive --parallel --stream --no-bail --aggregate-output --if-present --loglevel=w --reporter=w --no-color --color?w --offline --prefer-offline --ignore-scripts");
+    private static readonly Table Yarn = new("--silent -s --cwd=p --verbose --json --non-interactive --no-color --offline --prefer-offline --ignore-scripts");
+    private const string InstallAll = "--prefer-offline --offline --ignore-scripts --silent -s --loglevel=w --no-color --no-progress --no-optional ";
+    private static readonly Table NpmInstall = new(InstallAll
+        + "--no-audit --no-fund --production --omit=w --include=w --legacy-peer-deps --strict-peer-deps --no-save --prefix=p --package-lock-only --no-package-lock --foreground-scripts --workspaces -ws --workspace=k -w=k --include-workspace-root --no-bin-links --dry-run");
+    private static readonly Table PnpmInstall = new(InstallAll
+        + "--frozen-lockfile --prefer-frozen-lockfile --no-frozen-lockfile --fix-lockfile --lockfile-only --prod -P --dev -D -C=p --dir=p --reporter=w --strict-peer-dependencies --no-strict-peer-dependencies --shamefully-hoist --filter=K -F=K -r --recursive --workspace-root -w");
+    private static readonly Table YarnInstall = new(InstallAll
+        + "--frozen-lockfile --immutable --immutable-cache --check-cache --production?w --prod --cwd=p --no-lockfile --pure-lockfile --non-interactive --check-files --mode=w --inline-builds --network-timeout=n --verbose --json");
+    private static readonly Table BunInstall = new(InstallAll + "--frozen-lockfile --production -p --no-save --dry-run --cwd=p --verbose --no-cache --omit=w --no-summary --lockfile-only");
     /// <summary>A script of package.json by its name, as it is written there.</summary>
     private static readonly Regex PlainScript = new(@"^[A-Za-z0-9][A-Za-z0-9_.:\-]*$", RegexOptions.CultureInvariant);
     /// <summary>What pnpm and yarn do themselves under a bare word: none of them is a script of the copy, and several fetch a program and start it, or change what is installed.</summary>
@@ -1298,12 +1390,13 @@ internal static class AppRuntimes
         "store", "cache", "patch", "patch-commit", "patch-remove", "import", "rebuild", "rb", "prune", "dedupe", "audit", "outdated", "why", "list", "ls", "ll", "la", "login", "logout", "whoami", "owner", "token", "deploy", "fetch", "server",
         "setup", "self-update", "global", "policies", "plugin", "bin", "info", "version", "versions", "generate-lock-entry", "licenses", "autoclean", "check", "tag", "team", "access", "unplug", "constraints", "explain", "search", "stage",
         "workspaces", "workspace", "doctor", "root", "help", "completion", "approve-builds", "ignored-builds", "catalog", "recursive", "multi", "m", "it", "install-test", "cit", "clean-install", "explore", "edit", "repo", "docs", "bugs", "fund",
+        "unpublish", "deprecate", "undeprecate", "set-script", "show", "dislink", "v", "s", "se", "i", "add-user", "issues", "exec-env",
         "home", "hook", "org", "pkg", "profile", "query", "sbom", "shrinkwrap", "star", "unstar", "view", "prefix", "diff", "dist-tag", "ping", "adduser", "find-dupes", "ddp", "runtime", "rt", "licenses", "cat-file", "cat-index", "find-hash",
     ];
 
     private static readonly Table Pip = new(
         "-q --quiet -v --verbose --no-input --disable-pip-version-check --no-cache-dir --no-color --isolated --require-virtualenv --version -V -r=p --requirement=p -e=E --editable=E -c=p --constraint=p --no-deps --user -U --upgrade "
-        + "--require-hashes --only-binary=w --no-binary=w --prefer-binary -t=p --target=p --break-system-packages --no-build-isolation --no-index --force-reinstall --ignore-installed -I --no-warn-script-location --compile --no-compile --pre");
+        + "--require-hashes --only-binary=B --no-binary=B --progress-bar=w --timeout=n --retries=n --root-user-action=w --prefer-binary -t=p --target=p --break-system-packages --no-build-isolation --no-index --force-reinstall --ignore-installed -I --no-warn-script-location --compile --no-compile --pre");
     private static readonly Table Uv = new(
         "--frozen --locked --no-sync --no-dev --all-extras --extra=w --group=w --no-group=w --all-groups --no-install-project --offline --no-cache -q --quiet -v --project=p --directory=p --env-file=p --isolated --python=w -p=w "
         + "--no-progress --no-config --native-tls --color=w -n --no-project --active");
@@ -1315,13 +1408,14 @@ internal static class AppRuntimes
     private static readonly Regex ScriptFile = new(@"\.(cmd|bat|ps1|psm1|sh|bash|zsh|vbs|vbe|wsf|wsh|hta|lnk|scr|pif|com)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Table Cargo = new(
         "--release -r --locked --frozen --offline -q --quiet -v --verbose --all-features --no-default-features --features=t -F=t --bin=w --example=w --test=w --bench=w --package=w -p=w --workspace --all --all-targets --lib --bins "
-        + "--tests --examples --profile=w --target=w --target-dir=p --manifest-path=p -j=n --jobs=n --color=w --message-format=w --no-run --no-fail-fast --keep-going --exclude=w");
-    private static readonly string[] CargoDoes = ["build", "b", "run", "r", "test", "t", "check", "c", "bench", "fetch", "clean"];
+        + "--tests --examples --profile=w --target=w --target-dir=p --manifest-path=p -j=n --jobs=n --color=w --message-format=w --no-run --no-fail-fast --keep-going --exclude=w -vv --doc --timings");
+    private static readonly string[] CargoDoes = ["build", "b", "run", "r", "test", "t", "check", "c", "bench", "fetch", "clean", "clippy", "doc"];
 
     private static readonly Table Go = new(
         "-race -v -x -a -n -cover -short -json -failfast -trimpath -benchmem -fullpath -count=n -run=t -skip=t -bench=t -benchtime=w -timeout=w -tags=t -ldflags=g -o=p -mod=w -modfile=p -buildvcs?w -p=n -C=p -parallel=n -cpu=t "
-        + "-coverprofile=p -covermode=w -coverpkg=t -vet=w -shuffle=w -buildmode=w -e -compat=w", spelled: OneDash);
-    private static readonly string[] GoDoes = ["run", "build", "test", "vet", "version", "env", "list", "fmt", "mod"], GoMod = ["download", "tidy", "verify", "vendor", "graph", "why"];
+        + "-coverprofile=p -covermode=w -coverpkg=t -vet=w -shuffle=w -buildmode=w -e -compat=w -gcflags=Z -asmflags=Z -m -u -deps -f=t", spelled: OneDash);
+    // "go generate" is not among them: it runs the commands written in the source's own comments (//go:generate), any program with any arguments, and no list here could say which.
+    private static readonly string[] GoDoes = ["run", "build", "test", "vet", "version", "env", "list", "fmt", "mod", "work"], GoMod = ["download", "tidy", "verify", "vendor", "graph", "why"], GoWork = ["sync"];
 
     private static readonly Regex Interpreters = new(
         @"^(lua[0-9.]*|luajit|rterm|r|tclsh[0-9.]*|wish[0-9.]*|awk|gawk|mawk|groovy|jshell|jrunscript|csi|fsi|dotnet-script|irb|ipython[0-9.]*|jython|jruby|ts-node|tsx|electron|scala|kotlin|elixir|iex|erl|escript|racket|guile|sbcl|runghc|runhaskell|ghci|swift|dart"
@@ -1343,6 +1437,17 @@ internal static class AppRuntimes
     /// its options do. Null for a program that is not known at all.
     /// </summary>
     private static string? Kind(string program) =>
+        Exactly(program) is { } kind and not "near" ? kind
+        // Any program known here is that program with a version written after its name too ("go1.22.3", "pytest-3", "julia-1.10", "dotnet8").
+        : Unversioned(program) is var bare && bare != program && Exactly(bare) is { } of and not "near" ? of
+        : Exactly(program);
+
+    private static readonly Regex VersionAfter = new(@"[\-_]?v?[0-9][0-9._\-]*$", RegexOptions.CultureInvariant);
+
+    /// <summary>A program's name without a version written after it ("bash-5.2" is bash, "go1.22.3" is go); the name itself when it ends in none, or is nothing but one.</summary>
+    public static string Unversioned(string program) => VersionAfter.Replace(program, "") is { Length: > 0 } bare ? bare : program;
+
+    private static string? Exactly(string program) =>
         Regex.IsMatch(program, "^node(js)?" + Versioned + "$", RegexOptions.CultureInvariant) ? "node"
         : Regex.IsMatch(program, "^((python|pypy)" + Versioned + "(t|w|d|_d)?|pyw?)$", RegexOptions.CultureInvariant) ? "python"
         : Regex.IsMatch(program, "^ruby" + Versioned + "w?$", RegexOptions.CultureInvariant) ? "ruby"
@@ -1370,6 +1475,8 @@ internal static class AppRuntimes
     /// <param name="executable">The executable as the profile writes it, where the program is the profile's own and not one another program starts: a package manager's script is known by standing beside the node it is given to.</param>
     public static AppRefusal? Problem(string what, string program, IReadOnlyList<string> arguments, Func<string, bool> shell, string? executable = null)
     {
+        // Under the name it is known by here: what is said of "go1.22.3" is said of go.
+        if (Exactly(program) is null or "near" && Unversioned(program) is var bare && bare != program && Exactly(bare) is not (null or "near")) program = bare;
         AppRefusal No(string why) => Shell(what, program, why);
         AppRefusal Away(string given) => new(AppRefused.LaunchTarget, $"{what} gives {program} \"{Shown(given)}\", which names a place outside the copy (inside it is {{copy}}/…, or a path from the working folder with no drive, no \"..\" and no address), or something fetched from another machine.");
         List<string> After(int at) => [.. arguments.Skip(at)];
@@ -1389,13 +1496,24 @@ internal static class AppRuntimes
             return Positional(arguments[at]);
         }
         // Whatever a program of the project's own is given: no argument names a place outside the copy, or something to fetch.
-        AppRefusal? Free(int from) => arguments.Skip(from).FirstOrDefault(Elsewhere) is { } away ? Away(away) : null;
-        // The options of a table wherever they stand from there on, up to "--" (after which everything is the script's own); what is no option names no place outside the copy.
-        AppRefusal? Rest(int from, Table table)
+        AppRefusal? Free(int from)
         {
             for (var at = from; at < arguments.Count; at++)
             {
-                var (next, _, refused) = Options(what, program, arguments, at, table);
+                var given = arguments[at];
+                // The path an application is served under is a part of its address ("--root-path /api"), and no place on a disk.
+                if (given is "--root-path" or "--url-path-prefix" && at + 1 < arguments.Count && Served(arguments[at + 1])) at++;
+                else if (given.StartsWith("--root-path=", StringComparison.Ordinal) && Served(given["--root-path=".Length..])) continue;
+                else if (Elsewhere(given)) return Away(given);
+            }
+            return null;
+        }
+        // The options of a table wherever they stand from there on, up to "--" (after which everything is the script's own); what is no option names no place outside the copy.
+        AppRefusal? Rest(int from, Table table, bool own = false)
+        {
+            for (var at = from; at < arguments.Count; at++)
+            {
+                var (next, _, refused) = Options(what, program, arguments, at, table, own: own);
                 if (refused != null) return refused;
                 if (next > at && arguments[next - 1] == "--" || next >= arguments.Count) return null;
                 at = next;
@@ -1445,7 +1563,9 @@ internal static class AppRuntimes
                 }
                 if (at < arguments.Count && ManagerScript.IsMatch(arguments[at].Replace('\\', '/')))
                     return No($"gives node a package manager's script that is not the one beside it (\"{Shown(arguments[at])}\"). It is taken as the manager when node is said by its full path and the script is in that node's own folder (…/node_modules/npm/bin/npm-cli.js, …/node_modules/corepack/dist/pnpm.js; where node is in a \"bin\" folder, under the \"lib\" folder beside it), or inside the copy.");
-                return Runs(Node, without: ["--test"]);
+                // Under --test every argument that is no option is a file node itself runs, wherever it stands: each is one of the copy.
+                if (arguments.Take(at).Contains("--test")) return Files(0, Node);
+                return Runs(Node, without: ["--test", "--run"]);
             }
             case "python":
             {
@@ -1455,7 +1575,10 @@ internal static class AppRuntimes
                 return module != null ? Module(module, at) : Runs(Python, from);
             }
             case "pytest": return Files(0, Pytest, Test);
-            case "framework": return Free(0);
+            case "framework":
+                if (program is "flask" or "django-admin" && arguments.FirstOrDefault(a => a is "shell" or "dbshell" or "shell_plus") is { } prompt)
+                    return No($"has {program} open a prompt that takes code (\"{prompt}\").");
+                return Free(0);
             case "ruby": return Runs(Ruby);
             case "perl": return Runs(Perl);
             case "php": return Runs(Php, without: ["-S", "--server"]);
@@ -1463,7 +1586,8 @@ internal static class AppRuntimes
             {
                 var (at, given, refused) = Options(what, program, arguments, 0, Java);
                 if (refused != null || given != null || at >= arguments.Count) return refused ?? (given != null ? null : Runs(Java));
-                var main = arguments[at];
+                // java takes a class written with "/" for the same class written with ".".
+                var main = arguments[at].Replace('/', '.') is var dotted && (JavaOwn.IsMatch(dotted) || dotted is MavenMain or GradleMain) ? dotted : arguments[at];
                 if (JavaOwn.IsMatch(main)) return No($"has java run \"{Shown(main)}\", which is a tool that comes with Java itself (a prompt that takes code, a server of files, a compiler), and not the program of the copy.");
                 // A project's wrapper, started as the line its script runs: what follows the class is Maven's or Gradle's.
                 if (main is MavenMain) return Problem(what, "mvn", After(at + 1), shell);
@@ -1537,6 +1661,12 @@ internal static class AppRuntimes
                     }
                     return null;
                 }
+                if (does == "format")
+                {
+                    // Only to say whether the code is written as the project asks: without that it writes the copy's files over.
+                    if (!arguments.Skip(at + 1).Contains("--verify-no-changes")) return No("has dotnet format write the copy's files over. A profile has it say whether they are as the project asks (--verify-no-changes), and change nothing.");
+                    return Files(at + 1, Format);
+                }
                 if (!DotnetDoes.Contains(does))
                     return No($"has dotnet do \"{Shown(does)}\", which is not among what a profile has it do ({string.Join(", ", DotnetDoes)}, tool restore, ef database update, or run an assembly of the copy): a tool that is fetched, an interpreter that takes code and a command of someone else's are none of them.");
                 if (does != "watch") return Build(at + 1, does is "run" or "test");
@@ -1577,7 +1707,7 @@ internal static class AppRuntimes
                 if (refused != null) return refused;
                 if (at >= arguments.Count) return No("gives bun nothing to run.");
                 var does = arguments[at];
-                if (does is "install" or "i" or "ci") return Installs(at + 1);
+                if (does is "install" or "i" or "ci") return Installs(at + 1, BunInstall);
                 if (does is not ("run" or "test")) return Script.IsMatch(does) || does.IndexOfAny(['/', '\\']) >= 0 ? Positional(does) : No($"has bun do \"{Shown(does)}\", which is not among what a profile has it do (run, test, install, or a file of the copy). A script of the copy is run as \"bun run NAME\".");
                 (at, _, refused) = Options(what, program, arguments, at + 1, Bun);
                 if (refused != null) return refused;
@@ -1607,7 +1737,11 @@ internal static class AppRuntimes
                 var (at, _, refused) = Options(what, program, arguments, 0, Uv);
                 if (refused != null) return refused;
                 var does = at < arguments.Count ? arguments[at] : "";
-                if (does == "pip") return at + 1 < arguments.Count && arguments[at + 1] == "install" ? Problem(what, "pip", After(at + 1), shell) : No("has uv pip do something other than install, from the copy's own files.");
+                if (does == "pip")
+                    return at + 1 < arguments.Count && arguments[at + 1] == "install" ? Problem(what, "pip", After(at + 1), shell)
+                        // "uv pip sync FILE": exactly what the copy's own file says.
+                        : at + 2 < arguments.Count && arguments[at + 1] == "sync" ? Files(at + 2, Pip)
+                        : No("has uv pip do something other than install or sync, from the copy's own files.");
                 if (does is not ("sync" or "run" or "venv")) return No("has uv do something other than sync, venv, pip install from the copy's own files, or run a program of the project. What fetches a tool and starts it (uvx, uv tool run, uv run --with) is none of them.");
                 (at, _, refused) = Options(what, program, arguments, at + 1, Uv);
                 if (refused != null) return refused;
@@ -1665,6 +1799,7 @@ internal static class AppRuntimes
                 if (!GoDoes.Contains(does)) return No($"has go do \"{Shown(does)}\", which is not among what a profile has it do ({string.Join(", ", GoDoes)}).");
                 if (does is "version") return null;
                 if (does == "mod" && (at + 1 >= arguments.Count || !GoMod.Contains(arguments[++at]))) return No($"has go mod do something other than {string.Join(", ", GoMod)}.");
+                if (does == "work" && (at + 1 >= arguments.Count || !GoWork.Contains(arguments[++at]))) return No($"has go work do something other than {string.Join(", ", GoWork)}.");
                 for (at++; at < arguments.Count; at++)
                 {
                     (at, _, refused) = Options(what, program, arguments, at, Go);
@@ -1694,20 +1829,23 @@ internal static class AppRuntimes
         // npm, pnpm and yarn: the manager's own options wherever they stand up to "--", each on its list and a folder inside the copy; then what it does.
         AppRefusal? Manages(int from)
         {
-            var (at, _, refused) = Options(what, program, arguments, from, Manager);
+            var (table, install) = program switch { "npm" => (Npm, NpmInstall), "pnpm" => (Pnpm, PnpmInstall), _ => (Yarn, YarnInstall) };
+            // pnpm and yarn hand whatever stands after a script's name on to the script; npm reads it as its own up to "--".
+            var hands = program != "npm";
+            var (at, _, refused) = Options(what, program, arguments, from, table);
             if (refused != null) return refused;
             if (at > from && arguments[at - 1] == "--") return No($"has \"--\" before {program} is told what to do.");
             if (at >= arguments.Count) return program == "yarn" && from == 0 ? null : No($"gives {program} nothing to do.");
             var does = arguments[at];
-            if (does is "install" or "i" or "ci") return Installs(at + 1);
-            if (does is "start" or "test" or "t" or "stop" or "restart") return Rest(at + 1, Manager);
+            if (does is "install" or "i" or "ci") return Installs(at + 1, install);
+            if (does is "start" or "test" or "t" or "stop" or "restart") return Rest(at + 1, table, hands);
             if (does is "run" or "run-script")
             {
                 var began = at + 1;
-                (at, _, refused) = Options(what, program, arguments, began, Manager);
+                (at, _, refused) = Options(what, program, arguments, began, table);
                 if (refused != null) return refused;
                 if (at >= arguments.Count || at > began && arguments[at - 1] == "--") return No($"has {program} run nothing.");
-                return ScriptNamed(arguments[at]) ?? Rest(at + 1, Manager);
+                return ScriptNamed(arguments[at]) ?? Rest(at + 1, table, hands);
             }
             if (program == "yarn" && does == "workspace")
             {
@@ -1715,7 +1853,7 @@ internal static class AppRuntimes
                 return Wrong('k', arguments[at + 1]) is { } wrong ? No($"gives yarn workspace \"{Shown(arguments[at + 1])}\", which {wrong}.") : Manages(at + 2);
             }
             // pnpm and yarn run a script of the copy by its bare name: any word that is none of their own commands.
-            if (program != "npm" && !ManagerOwn.Contains(does)) return ScriptNamed(does) ?? Rest(at + 1, Manager);
+            if (program != "npm" && !ManagerOwn.Contains(does)) return ScriptNamed(does) ?? Rest(at + 1, table, hands);
             return No($"has {program} do \"{Shown(does)}\", which is not among what a profile has it do (run NAME, start, test, install, ci{(program == "npm" ? "" : ", or a script of the copy by its name")}). What fetches a program and starts it, and what changes which packages are installed, is none of them{(program == "npm" ? $", and a script of the copy is run as \"{program} run NAME\"" : "")}.");
 
             // A script of package.json by its name: nothing that is a path, an address or a line for a shell.
@@ -1757,15 +1895,17 @@ internal static class AppRuntimes
             var root = name.Split('.')[0];
             if (PythonNever.Contains(root) || root is "http" or "pip" or "uv" or "venv" or "virtualenv" or "pytest" or "_pytest" or "unittest")
                 return No($"has python run the module \"{Shown(module)}\", which comes with Python or is a tool of its own and runs code from its arguments, stops at a prompt, fetches, or reads and writes wherever it is told. A profile names a module of the copy or of what the project is started with (uvicorn, gunicorn, flask, django), pytest, unittest, venv, http.server, or pip install from the copy's own files.");
-            if (root is "django" or "flask" && arguments.Skip(at).FirstOrDefault(a => !a.StartsWith('-')) is "shell" or "dbshell" or "shell_plus")
-                return No($"has {root} open a prompt that takes code (\"{Shown(arguments.Skip(at).First(a => !a.StartsWith('-')))}\").");
+            if (root is "django" or "flask" && arguments.Skip(at).FirstOrDefault(a => a is "shell" or "dbshell" or "shell_plus") is { } prompt)
+                return No($"has {root} open a prompt that takes code (\"{prompt}\").");
+            // "coverage run -m MODULE": the module it runs is held to what python itself would be held to.
+            if (root == "coverage" && After(at) is var rest && rest.IndexOf("-m") is >= 0 and var m && m + 1 < rest.Count) return Module(rest[m + 1], at + m + 2);
             return Free(at);
         }
 
         // What a package manager installs for a profile is what the copy's own files say: no package is named.
-        AppRefusal? Installs(int from)
+        AppRefusal? Installs(int from, Table install)
         {
-            var (at, _, refused) = Options(what, program, arguments, from, Install);
+            var (at, _, refused) = Options(what, program, arguments, from, install);
             return refused ?? (at < arguments.Count ? No($"names something for {program} to fetch and install (\"{Shown(arguments[at])}\"). What is installed for a profile is what the copy's own files say, and nothing more.") : null);
         }
 

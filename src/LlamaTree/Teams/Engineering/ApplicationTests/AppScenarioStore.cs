@@ -738,6 +738,15 @@ internal sealed record AppRequirement(string Scenario, int Version, string Diges
     ];
 }
 
+/// <summary>An approval that was given and is not among the versions yet, with what the run is told to record it (<see cref="AppScenarioStore.Pending"/>).</summary>
+/// <param name="Change">The change it was given for.</param>
+/// <param name="Kept">What is kept of the approval: who gave it (<see cref="AppKept.ApprovedBy"/>), on which revision of the run (<see cref="AppKept.Revision"/>), and from where.</param>
+/// <param name="Reference">What the run is told, with what the scenario runs with (<see cref="AppKept.Identity"/>) in it.</param>
+/// <param name="Age">How long ago it was given, by the store's clock.</param>
+/// <param name="Behind">How many revisions this reading of the run is past the one the approval was made on.</param>
+/// <param name="Recorded">That this reading of the run holds it already: it is completed, not told again.</param>
+internal sealed record AppPending(AppProposal Change, AppKept Kept, ScenarioRef Reference, TimeSpan Age, int Behind, bool Recorded);
+
 /// <summary>A version found in the store that the run never approved, and where it was put out of the way.</summary>
 /// <param name="Where">The folder it was moved to, beside the collection's scenarios; null when it could not be moved, and then it is still refused wherever it is read.</param>
 internal sealed record AppSetAside(string Scenario, int Version, string? Where, string Why);
@@ -753,6 +762,22 @@ internal sealed record AppReconciled(IReadOnlyList<AppKept> Completed, IReadOnly
     public IReadOnlyList<AppKept> Restored { get; init; } = [];
     /// <summary>Changes (by proposal id) whose approval this reading of the run does not hold and may simply not have seen yet: left as they are.</summary>
     public IReadOnlyList<string> Waiting { get; init; } = [];
+    /// <summary>The same changes as <see cref="Waiting"/>, each with what its approval is, how long it has waited and why, so that whoever reconciles can act: tell the run (<see cref="AppScenarioStore.Pending"/>), or take the approval back (<see cref="AppScenarioStore.Abandon"/>).</summary>
+    public IReadOnlyList<AppWaiting> Held { get; init; } = [];
+}
+
+/// <summary>An approval that waits with its change: for the run to record it, or for a file of it to be let go.</summary>
+/// <param name="Approval">The id the approval was given under; null when what is kept of it can't be read.</param>
+/// <param name="Revision">The revision of the run the approval was made on.</param>
+/// <param name="Age">How long ago it was given, by this store's clock; never less than nothing.</param>
+/// <param name="Behind">How many revisions the reading it was reconciled with is past the one it was made on: 0 while the run has not moved, which no amount of waiting changes. An approval waits for ever if the run is never told: past an age the caller sets, the run is told again (<see cref="AppScenarioStore.Pending"/> gives what to tell it) or the approval is taken back.</param>
+/// <param name="Why"><see cref="NotRecorded"/> or <see cref="Busy"/>.</param>
+internal sealed record AppWaiting(string Proposal, string Scenario, int Version, string? Approval, AppWho? By, int? Revision, DateTime? At, TimeSpan? Age, int? Behind, string Why)
+{
+    /// <summary>The run has not recorded the approval, and this reading of it is no later than the one the approval was made on: it may not have been told yet, or never was.</summary>
+    public const string NotRecorded = "notRecorded";
+    /// <summary>The approval could not be moved (among the versions, or aside): something else has a file of it open. A handle held under the same account blocks for as long as it is held, and nothing is done around it.</summary>
+    public const string Busy = "busy";
 }
 
 /// <summary>
@@ -852,17 +877,32 @@ internal sealed record AppReconciled(IReadOnlyList<AppKept> Completed, IReadOnly
 /// <para>Whether a scenario is required is part of what is approved, and fixed there: nothing here changes it but
 /// another approved version, and a machine that lacks a driver reports the scenario unavailable
 /// (<see cref="AppRequirement"/>).</para>
-/// <para>Whose folder it is. The folder says which run its scenarios are of (<see cref="OfFile"/>, written under
-/// the lock when a store of that run first changes anything in it), and every call of every store made over it
-/// reads that: a store told another run reads and changes nothing there (<see cref="AppRefused.NotAllowed"/>).
-/// Where a folder has no such word yet, the run's own file beside it (run.json) is asked. A folder with neither
-/// (one made by an earlier LlamaTree, with nothing beside it) is taken by the first store that changes it.</para>
+/// <para>Whose folder it is. The folder says which run its scenarios are of (<see cref="OfFile"/>), and it says
+/// so from the moment it is there: it is made under another name with its word in it and then given its own
+/// (<see cref="Begin"/>, which the run's host calls when it makes the run's folder; the first change of a store
+/// makes it the same way where the host has not). Every call of every store made over the folder reads that
+/// word: a store told another run reads and changes nothing there (<see cref="AppRefused.NotAllowed"/>). Where
+/// a folder has none, the run's own file beside it (run.json) is asked, and a store of the run it names gives
+/// the folder its word with its first change, written whole and then named. A folder that holds scenarios and
+/// has neither, or whose word can't be read (empty, cut short, of another kind), is read and changed by no
+/// store, the run's own among them, until it is given its word again by <see cref="Begin"/>: by the owner, or
+/// by LlamaTree itself where run.json names this run.</para>
+/// <para>What a file or folder does to a call. No call throws for anything that is on the disk or for a handle
+/// something else holds: a file or folder that can't be read, moved or written is answered as busy
+/// (<see cref="AppRefused.Busy"/>), and one that holds something of another kind than was kept (a text where a
+/// number is) reads as not there or not as kept, with what it was in words. Busy has no end the store can
+/// set: a handle held open under the same account blocks whatever has to move that file for as long as it is
+/// held, nothing is done around it, and every call that meets it fails closed and says so.</para>
 /// <para>An approval is never taken apart. Whatever takes one away (<see cref="Reject"/>, <see cref="Abandon"/>,
 /// <see cref="Clear"/>, <see cref="Reconcile"/>) moves its folder aside whole, under one name
 /// (<see cref="SetAsideFolder"/>: the scenario, the version, a number of its own), where <see cref="Reconcile"/>
 /// finds it again should the run name it; where it can't be moved (something else has a file of it open) it is
 /// left where it is, and the call says so (<see cref="AppRefused.Busy"/>) or, in <see cref="Reconcile"/>, counts
-/// it as waiting.</para>
+/// it as waiting, with why (<see cref="AppReconciled.Held"/>).</para>
+/// <para>An approval the run is never told. It waits, and no reading of a run that has not moved ends that:
+/// <see cref="AppReconciled.Held"/> says how long each has waited and how far the run is past it, and
+/// <see cref="Pending"/> gives, after any restart, what the run is told to record it. Whoever reconciles tells
+/// the run again or, past an age of its choosing, takes the approval back (<see cref="Abandon"/>).</para>
 /// <para>What whoever shows an approved version has to show, since nothing here can: <see cref="AppKept.Weakens"/>,
 /// each place by name. It is the only record that a version asks less than the one before it and that the
 /// approver said they knew; and such an approval may be a test designer's, which here is every worker that does
@@ -924,39 +964,154 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     private static AppOutcome<T> No<T>(string code, string why) where T : class => AppOutcome<T>.No(code, why);
 
     /// <summary>Why nothing is read from or written to this store at all; null when it is where it may be and of a collection there is.</summary>
-    private AppRefusal? Unusable() =>
+    private AppRefusal? Unusable() => Unplaced() ?? (Other() is { } other ? new AppRefusal(AppRefused.NotAllowed, Foreign(other)) : null);
+
+    /// <summary>As <see cref="Unusable"/>, without asking the folder which run it is of: what is wrong with the store as it was made.</summary>
+    private AppRefusal? Unplaced() =>
         !AppActor.Told(run) ? new AppRefusal(AppRefused.NotAllowed, "This store was not told which run its scenarios are of. A store is of one run, said when it is made, and does nothing without one.")
         : string.IsNullOrWhiteSpace(runFolder) ? new AppRefusal(FactProblem.Invalid, "This store was not told where its run's folder is.")
         : !AppCollection.All.Contains(collection) ? new AppRefusal(FactProblem.Invalid, $"\"{collection}\" is not a collection of scenarios ({string.Join(", ", AppCollection.All)}).")
         : AppPlaces.Misplaced(Root, _checkouts, "The approved scenarios") is { } misplaced ? new AppRefusal(AppRefused.Misplaced, misplaced)
-        : Other() is { } other ? new AppRefusal(AppRefused.NotAllowed, $"This store was told its scenarios are of one run, and the folder it was given says {other}. A folder's scenarios are of the run that first kept any there, and a store told another run reads and changes nothing in it.")
         : null;
 
-    /// <summary>
-    /// What the folder says against this store's run, in words; null when it says the same or nothing. The
-    /// folder's own word (<see cref="OfFile"/>) counts first; where a folder has none yet (nothing was kept in it,
-    /// or it was made by an earlier LlamaTree), the run's own file beside it is asked, when there is one that can
-    /// be read. A folder with neither says nothing, and the first store to change anything in it gives it its word.
-    /// </summary>
-    private string? Other()
+    private static string Foreign((string Says, bool Mendable) other) =>
+        $"This store was told its scenarios are of one run, and the folder it was given says {other.Says}. A folder's scenarios are of the run it was made for, and a store reads and changes nothing in a folder that does not say it is its run's."
+        + (other.Mendable ? $" Where the folder is this run's and its word ({OfFile}) is gone or damaged, the owner, from the window, gives it its word again, or LlamaTree itself does where the run's own file beside the folder names this run (Begin)." : "");
+
+    /// <summary>What <paramref name="path"/> says under <paramref name="member"/>: a text (State 1), nothing that is a text (State 0, the file damaged or of another kind), or no file (State -1). A byte order mark before it is passed over.</summary>
+    private (int State, string? Text) Said(string path, string member)
     {
-        static string? Said(string path, string member)
-        {
-            using var read = JsonDocument.Parse(File.ReadAllBytes(path));
-            return read.RootElement.ValueKind == JsonValueKind.Object && read.RootElement.TryGetProperty(member, out var said) && said.ValueKind == JsonValueKind.String ? said.GetString() : null;
-        }
-        var of = Path.Combine(Root, OfFile);
         try
         {
-            if (File.Exists(of)) return Said(of, "run") is { } kept && kept == run ? null : "they are of another, or can't be read to say";
+            if (_files.Read(path) is not { } bytes) return (-1, null);
+            using var read = JsonDocument.Parse(bytes.AsMemory(bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0));
+            return read.RootElement.ValueKind == JsonValueKind.Object && read.RootElement.TryGetProperty(member, out var said) && said.ValueKind == JsonValueKind.String ? (1, said.GetString()) : (0, null);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return "nothing that can be read"; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or NotSupportedException) { return (0, null); }
+    }
+
+    /// <summary>Whether the folder holds anything a store keeps: anything at all but the file it is locked by and what a write left unfinished.</summary>
+    private bool Holds()
+    {
         try
         {
-            var own = Path.Combine(runFolder, "run.json");
-            return File.Exists(own) && Said(own, "runId") is { } id && id != run ? "it is the folder of another run" : null;
+            return Directory.Exists(Root) && Directory.EnumerateFileSystemEntries(Root).Select(e => Path.GetFileName(e)!).Any(n => n != LockFile && !n.EndsWith(".tmp", StringComparison.Ordinal));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return null; }   // the run's own file is not this store's to judge
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+    }
+
+    /// <summary>
+    /// What the folder says against this store's run, in words, and whether that is something a person or the
+    /// host can put right (<see cref="Begin"/>); null when it says it is this run's. The folder's own word
+    /// (<see cref="OfFile"/>) counts first, and it is there from the moment the folder is: the folder is made with
+    /// it in it. Where a folder has none (it was made by an earlier LlamaTree, or the word was taken away), the
+    /// run's own file beside it is asked. A folder with neither, or whose word can't be read, is read and changed
+    /// by nobody, this run's own stores among them, until it is given its word again; one that holds nothing yet
+    /// says nothing against anyone, and the first change makes it with its word.
+    /// </summary>
+    private (string Says, bool Mendable)? Other()
+    {
+        var of = Said(Path.Combine(Root, OfFile), "run");
+        if (of.State == 1) return of.Text == run ? null : ("they are of another run", false);
+        var own = Said(Path.Combine(runFolder, "run.json"), "runId");
+        if (own.State == 1 && own.Text != run) return ("it is the folder of another run", false);
+        if (of.State == 0) return ("nothing that can be read of which run they are of", true);
+        return own.State == 1 || !Holds() ? null : ("nothing of which run they are of", true);
+    }
+
+    private byte[] Word() => new UTF8Encoding(false).GetBytes(new JsonObject { ["schema"] = Schema, ["run"] = run }.ToJsonString());
+
+    /// <summary>Makes the folder with its word in it, in one step, where there is no folder: it is all there under its name or not there.</summary>
+    private void Found()
+    {
+        Directory.CreateDirectory(runFolder);
+        if (Directory.Exists(Root)) return;
+        var temp = Root + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            _files.MakeFolder(temp);
+            _files.Write(Path.Combine(temp, OfFile), Word());
+            Directory.Move(temp, Root);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && Directory.Exists(Root)) { }   // another store made it first
+        finally
+        {
+            if (Directory.Exists(temp)) Remove(temp);
+        }
+    }
+
+    /// <summary>Gives a folder that is there without its word its word: written whole under another name and then given its own, and only if nothing has it.</summary>
+    private void Word(string of)
+    {
+        var temp = Path.Combine(Root, "of." + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            _files.Write(temp, Word());
+            File.Move(temp, of, overwrite: false);
+        }
+        catch (IOException) when (File.Exists(of)) { }
+        finally
+        {
+            try { File.Delete(temp); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    /// <summary>
+    /// Makes this run's folder of scenarios with its word in it (<see cref="OfFile"/>), or gives a folder of this
+    /// run's that has lost its word, or whose word can't be read, its word again. For the run's host when it makes
+    /// the run's folder, and the one repair there is: by LlamaTree itself only where the run's own file beside the
+    /// folder (run.json) names this run, and by the owner, from the window, unless that file names another. A
+    /// folder whose word names another run is nobody's to take this way. The word that was damaged is kept beside
+    /// the new one, under another name. Answers the run's id.
+    /// </summary>
+    public AppOutcome<string> Begin(AppActor by, AppRunRecord record) => Safely(() =>
+    {
+        if (Unplaced() is { } unplaced) return AppOutcome<string>.No(unplaced);
+        if (record?.Run == null || record.Run != run) return No<string>(AppRefused.NotAllowed, "That record is no reading of the run these scenarios are of. Nothing was changed.");
+        if (by == null || by.Role is not (AppActorRole.Host or AppActorRole.Owner) || !by.Fits || by.Run != null && by.Run != run)
+            return No<string>(AppRefused.NotAllowed, "A run's folder of scenarios is made, and given its word again, by LlamaTree itself or by the owner. Nothing was changed.");
+        Found();
+        return Under(() =>
+        {
+            var path = Path.Combine(Root, OfFile);
+            var (of, own) = (Said(path, "run"), Said(Path.Combine(runFolder, "run.json"), "runId"));
+            if (of.State == 1) return of.Text == run ? new AppOutcome<string>(run) : No<string>(AppRefused.NotAllowed, Foreign(("they are of another run", false)) + " Nothing was changed.");
+            if (own.State == 1 && own.Text != run) return No<string>(AppRefused.NotAllowed, Foreign(("it is the folder of another run", false)) + " Nothing was changed.");
+            if (own.State != 1 && by.Role != AppActorRole.Owner && Holds())
+                return No<string>(AppRefused.NotAllowed, "The folder holds scenarios and does not say which run they are of, and the run's own file beside it does not say either. LlamaTree itself does not take such a folder for this run: the owner does, from the window. Nothing was changed.");
+            if (of.State == 0)
+            {
+                // Kept, not destroyed: whoever looks into it afterwards finds what it held.
+                try { File.Move(path, Path.Combine(Root, "of.damaged." + Guid.NewGuid().ToString("N") + ".tmp")); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return No<string>(AppRefused.Busy, "The folder's damaged word could not be moved out of the way (something else has it open). Nothing was changed: try again.");
+                }
+            }
+            Word(path);
+            return Said(path, "run") is (1, var now) && now == run ? new AppOutcome<string>(run) : No<string>(AppRefused.Busy, "The folder's word could not be written. Nothing else was changed: try again.");
+        });
+    });
+
+    /// <summary>
+    /// Nothing a file or a folder does makes a call of the store throw: one that is held open by something else,
+    /// or not this account's to change, is answered as busy (<see cref="AppRefused.Busy"/>), and one that holds
+    /// something of another kind than was kept is answered as unreadable (<see cref="AppRefused.Unreadable"/>),
+    /// each with what it was in words. What the call had done by then stays done and nothing is destroyed:
+    /// <see cref="Reconcile"/> brings what was half done back in step.
+    /// </summary>
+    private static AppOutcome<T> Safely<T>(Func<AppOutcome<T>> call) where T : class
+    {
+        try { return call(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return No<T>(AppRefused.Busy, $"A file or folder of this run's scenarios could not be read, moved or written: something else has it open, or it is not this account's to change ({AppText.Shown(ex.Message, 300)}). Nothing was destroyed, and what was asked was not finished: try again, and bring the store back in step (reconcile) before anything is run.");
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentException or NotSupportedException)
+        {
+            return No<T>(AppRefused.Unreadable, $"Something kept with this run's scenarios is not of the kind that was kept there, or a name given is none a file can have ({AppText.Shown(ex.Message, 300)}). Nothing was destroyed, and what was asked was not finished.");
+        }
     }
 
     private AppRefusal? Closed(AppActor reader) =>
@@ -1055,10 +1210,13 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
         try
         {
             using var read = Text(Path.Combine(Top, SeenFile)) is { } text ? JsonDocument.Parse(text) : null;
-            return read != null && read.RootElement.ValueKind == JsonValueKind.Object && read.RootElement.TryGetProperty("revision", out var r) && r.TryGetInt32(out var seen) && seen > 0 ? seen : 0;
+            return read != null && read.RootElement.ValueKind == JsonValueKind.Object && read.RootElement.TryGetProperty("revision", out var r) && Whole(r) is { } seen and > 0 ? seen : 0;
         }
-        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException) { return 0; }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { return 0; }
     }
+
+    /// <summary>The whole number <paramref name="written"/> is, when it is a number and a whole one that fits; null for anything of another kind (a text, null, a list), which is never asked for its number.</summary>
+    private static int? Whole(JsonElement written) => written.ValueKind == JsonValueKind.Number && written.TryGetInt32(out var n) ? n : null;
 
     private void See(int revision, bool whatever = false)
     {
@@ -1182,7 +1340,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// why. For showing and for writing a change against: what the store holds is not thereby what a run is held
     /// to (<see cref="Use"/>).
     /// </summary>
-    public AppOutcome<AppKept> Read(AppActor reader, string id, int? version = null)
+    public AppOutcome<AppKept> Read(AppActor reader, string id, int? version = null) => Safely(() => ReadWhole(reader, id, version));
+
+    private AppOutcome<AppKept> ReadWhole(AppActor reader, string id, int? version)
     {
         if (Closed(reader) is { } closed) return AppOutcome<AppKept>.No(closed);
         var chain = Chain(id);
@@ -1196,7 +1356,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// writing changes against. If one of them can't be read as it was kept, that is the answer: none is left out
     /// quietly. Not what a run is held to: for anything that is run or judged by, <see cref="Current"/>.
     /// </summary>
-    public AppOutcome<IReadOnlyList<AppKept>> Latest(AppActor reader)
+    public AppOutcome<IReadOnlyList<AppKept>> Latest(AppActor reader) => Safely(() => LatestWhole(reader));
+
+    private AppOutcome<IReadOnlyList<AppKept>> LatestWhole(AppActor reader)
     {
         if (Closed(reader) is { } closed) return AppOutcome<IReadOnlyList<AppKept>>.No(closed);
         var all = new List<AppKept>();
@@ -1264,7 +1426,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// (<see cref="AppRefused.NotAsRecorded"/>), and a scenario or a version in the store the run never approved
     /// (<see cref="AppRefused.UnapprovedForRun"/>).
     /// </summary>
-    public AppOutcome<IReadOnlyList<AppKept>> Current(AppActor reader, AppRunRecord record)
+    public AppOutcome<IReadOnlyList<AppKept>> Current(AppActor reader, AppRunRecord record) => Safely(() => CurrentWhole(reader, record));
+
+    private AppOutcome<IReadOnlyList<AppKept>> CurrentWhole(AppActor reader, AppRunRecord record)
     {
         if (Closed(reader, record) is { } closed) return AppOutcome<IReadOnlyList<AppKept>>.No(closed);
         var mine = record.Approved.Where(r => AppCollection.Of(r.Id) == collection).OrderBy(r => r.Id, StringComparer.Ordinal).ToList();
@@ -1290,7 +1454,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// longer what is kept under that version: what was approved was that program and that seed, and another needs
     /// another approval. Whether the approval still counts is the run's to say (<see cref="EngineeringReferences.Voided"/>).
     /// </summary>
-    public AppOutcome<AppPinned> Use(AppActor reader, string id, AppTrusted trusted, AppRunRecord record)
+    public AppOutcome<AppPinned> Use(AppActor reader, string id, AppTrusted trusted, AppRunRecord record) => Safely(() => UseWhole(reader, id, trusted, record));
+
+    private AppOutcome<AppPinned> UseWhole(AppActor reader, string id, AppTrusted trusted, AppRunRecord record)
     {
         if (Closed(reader, record) is { } closed) return AppOutcome<AppPinned>.No(closed);
         // A name of the other collection is no scenario of this one, whatever the run holds of it: the answer is the one for a name nobody ever used.
@@ -1312,7 +1478,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     {
         var folder = ProposalFolder(id);
         if (id.Length != 32 || id.AsSpan().IndexOfAnyExcept("0123456789abcdef") >= 0 || !Directory.Exists(folder)) return No<AppProposal>(AppRefused.UnknownProposal, "No such change is waiting to be approved.");
-        var (scenario, written) = (Text(Path.Combine(folder, ScenarioFile)), Text(Path.Combine(folder, ProposalFile)));
+        string? scenario, written;
+        try { (scenario, written) = (Text(Path.Combine(folder, ScenarioFile)), Text(Path.Combine(folder, ProposalFile))); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return No<AppProposal>(AppRefused.Unreadable, $"The proposed change can't be read: {AppText.Shown(ex.Message, 300)}"); }
         var read = AppActions.Read(scenario);
         if (read.Value is not { } spec) return No<AppProposal>(AppRefused.ChangedSinceKept, $"The proposed change is not as it was kept: {read.Why}");
         var proposal = FactObject.Read(written, "The proposed change", Schema, o =>
@@ -1337,7 +1505,43 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     private IEnumerable<AppProposal> Waiting() => Folders(Path.Combine(Top, ProposalsFolder)).Select(id => OpenProposal(id).Value).OfType<AppProposal>();
 
     /// <summary>The changes waiting to be approved, oldest first, for someone the collection is given to (nothing for anyone else).</summary>
-    public IReadOnlyList<AppProposal> Proposals(AppActor reader) => Closed(reader) != null ? [] : [.. Waiting().OrderBy(p => p.At).ThenBy(p => p.Id, StringComparer.Ordinal)];
+    public IReadOnlyList<AppProposal> Proposals(AppActor reader)
+    {
+        try { return Closed(reader) != null ? [] : [.. Waiting().OrderBy(p => p.At).ThenBy(p => p.Id, StringComparer.Ordinal)]; }
+        // The folder of changes itself can't be listed this moment: nothing is shown, and nothing was changed.
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException or InvalidOperationException) { return []; }
+    }
+
+    private TimeSpan Since(DateTime at) => _time.GetUtcNow().UtcDateTime - at is var age && age > TimeSpan.Zero ? age : TimeSpan.Zero;
+
+    /// <summary>
+    /// The approvals that were given and are not among the versions yet, oldest first, each with what the run is
+    /// told to record it (<see cref="AppPending.Reference"/>, as <see cref="AppApproved.Reference"/> was when it
+    /// was given, and from whom and on which revision): read from what is kept with the change, so that a host
+    /// that stopped between an approval and telling the run can finish telling it after a start, and need not ask
+    /// the approver again. For the owner, a test designer and LlamaTree itself; whoever writes the change is shown none.
+    /// </summary>
+    /// <remarks>
+    /// Nothing here is evidence of an approval to the run: the run's own command takes or refuses what it is told,
+    /// from the approver named, as it does any other time. An approval whose files are not as they were kept is
+    /// not among these (it is abandoned, or cleared).
+    /// </remarks>
+    public AppOutcome<IReadOnlyList<AppPending>> Pending(AppActor reader, AppRunRecord record) => Safely(() =>
+    {
+        if (Closed(reader, record) is { } closed) return AppOutcome<IReadOnlyList<AppPending>>.No(closed);
+        if (reader.Role == AppActorRole.Writer) return No<IReadOnlyList<AppPending>>(AppRefused.NotAllowed, "What an approval tells the run is shown to the owner, a test designer and LlamaTree itself.");
+        var all = new List<AppPending>();
+        foreach (var p in Waiting().Where(w => w.Approving != null).OrderBy(w => w.At).ThenBy(w => w.Id, StringComparer.Ordinal))
+        {
+            if (Intent(p).Value is not { } given) continue;
+            var (reference, _) = ScenarioRef.Of(given.Spec);
+            if (reference == null) continue;
+            reference.Identity = given.Identity;
+            var recorded = record.Scenario(given.Spec.Id) is { } held && Is(given, held, record) && record.Identity(held) != null;
+            all.Add(new AppPending(p with { Approving = given.Spec.Authority!.Approval }, given, reference, Since(given.At), Math.Max(0, record.Revision - given.Revision), recorded));
+        }
+        return new AppOutcome<IReadOnlyList<AppPending>>(all);
+    });
 
     /// <summary>
     /// What an approver is shown of the change <paramref name="proposal"/>: how it differs from the approved
@@ -1351,7 +1555,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// approved, shows nothing (<see cref="AppRefused.NotAsRecorded"/>, <see cref="AppRefused.UnapprovedForRun"/>),
     /// so that a version put there by hand is never what a change is made to look small against.
     /// </remarks>
-    public AppOutcome<AppPreview> Diff(AppActor reader, string proposal, AppTrusted trusted, AppRunRecord record)
+    public AppOutcome<AppPreview> Diff(AppActor reader, string proposal, AppTrusted trusted, AppRunRecord record) => Safely(() => DiffWhole(reader, proposal, trusted, record));
+
+    private AppOutcome<AppPreview> DiffWhole(AppActor reader, string proposal, AppTrusted trusted, AppRunRecord record)
     {
         if (Closed(reader, record) is { } closed) return AppOutcome<AppPreview>.No(closed);
         var read = OpenProposal(proposal);
@@ -1397,20 +1603,30 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
 
     private AppOutcome<T> Locked<T>(Func<AppOutcome<T>> change) where T : class
     {
-        Directory.CreateDirectory(runFolder);
+        Found();
+        return Under(() =>
+        {
+            // Asked again here, under the lock: a store told another run, or a folder that does not say whose it is, changes nothing. A folder of this
+            // run's that an earlier LlamaTree made without its word (the run's own file beside it names this run, or nothing is kept in it yet) is given it first.
+            if (Unusable() is { } unusable) return AppOutcome<T>.No(unusable);
+            if (!File.Exists(Path.Combine(Root, OfFile)))
+            {
+                Word(Path.Combine(Root, OfFile));
+                if (Unusable() is { } taken) return AppOutcome<T>.No(taken);
+            }
+            return change();
+        });
+    }
+
+    /// <summary>Under the store's lock, which another window or process holds for a short turn: that is waited for a moment, and then said (<see cref="AppRefused.Busy"/>).</summary>
+    private AppOutcome<T> Under<T>(Func<AppOutcome<T>> change) where T : class
+    {
         _files.MakeFolder(Root);
-        // Another window or process is saving: its turn is short, and is waited for a moment.
         for (var go = 0; go < 40; go++)
         {
             if (_files.Lock(Path.Combine(Root, LockFile)) is { } held)
                 using (held)
-                {
-                    // The folder is given its word for its run before anything is changed in it, and a store told another run changes nothing (asked again here, under the lock).
-                    if (!File.Exists(Path.Combine(Root, OfFile)))
-                        _files.Write(Path.Combine(Root, OfFile), new UTF8Encoding(false).GetBytes(new JsonObject { ["schema"] = Schema, ["run"] = run }.ToJsonString()));
-                    if (Unusable() is { } unusable) return AppOutcome<T>.No(unusable);
                     return change();
-                }
             Thread.Sleep(50);
         }
         return No<T>(AppRefused.Busy, "Another window or process is changing this run's scenarios. Nothing was changed: read them again and try again.");
@@ -1453,7 +1669,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// <param name="base">The digest of the approved version this was written against, as the editor read it; null for a new scenario.</param>
     /// <param name="example">The acceptance example this scenario helps explain, if any, which has to be one of <paramref name="examples"/> (the run's own, by name). Explanation only.</param>
     /// <param name="record">The run's record, when whoever asks has read it: the change is then written against the version the run holds, also when the store has lost that version. Without it, against the newest version the store holds; either way it is held to the run's record when it is shown and approved.</param>
-    public AppOutcome<AppProposal> Propose(AppActor by, string? json, string? reason, string? @base, string? example = null, IReadOnlyCollection<string>? examples = null, AppRunRecord? record = null)
+    public AppOutcome<AppProposal> Propose(AppActor by, string? json, string? reason, string? @base, string? example = null, IReadOnlyCollection<string>? examples = null, AppRunRecord? record = null) => Safely(() => ProposeWhole(by, json, reason, @base, example, examples, record));
+
+    private AppOutcome<AppProposal> ProposeWhole(AppActor by, string? json, string? reason, string? @base, string? example, IReadOnlyCollection<string>? examples, AppRunRecord? record)
     {
         if (Closed(by) is { } closed) return AppOutcome<AppProposal>.No(closed);
         if (by.Role == AppActorRole.Host || !by.Fits) return No<AppProposal>(AppRefused.NotAllowed, "A change to a run's scenarios is asked for by the owner, a test designer or a writer, who is named. LlamaTree itself asks for none.");
@@ -1526,7 +1744,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// was made on, and what says where the run stands (<see cref="AppRunRecord.Stage"/>). No caller says the
     /// stage: a record that was not read from a run says writing has begun.
     /// </param>
-    public AppOutcome<AppApproved> Approve(AppActor by, string proposal, string shown, string approval, AppTrusted trusted, AppRunRecord record, bool weakens = false)
+    public AppOutcome<AppApproved> Approve(AppActor by, string proposal, string shown, string approval, AppTrusted trusted, AppRunRecord record, bool weakens = false) => Safely(() => ApproveWhole(by, proposal, shown, approval, trusted, record, weakens));
+
+    private AppOutcome<AppApproved> ApproveWhole(AppActor by, string proposal, string shown, string approval, AppTrusted trusted, AppRunRecord record, bool weakens)
     {
         if (Closed(by, record) is { } closed) return AppOutcome<AppApproved>.No(closed);
         var stage = record.Stage;
@@ -1588,7 +1808,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// among the approved ones once the run has recorded it and <see cref="Complete"/> is called.
     /// </summary>
     /// <param name="record">The run's record as whoever defines it read it; it says where the run stands (<see cref="AppRunRecord.Stage"/>), and nothing else does.</param>
-    public AppOutcome<AppApproved> Define(AppActor by, string? json, string approval, AppTrusted trusted, AppRunRecord record, string? reason = null, string? example = null, IReadOnlyCollection<string>? examples = null)
+    public AppOutcome<AppApproved> Define(AppActor by, string? json, string approval, AppTrusted trusted, AppRunRecord record, string? reason = null, string? example = null, IReadOnlyCollection<string>? examples = null) => Safely(() => DefineWhole(by, json, approval, trusted, record, reason, example, examples));
+
+    private AppOutcome<AppApproved> DefineWhole(AppActor by, string? json, string approval, AppTrusted trusted, AppRunRecord record, string? reason, string? example, IReadOnlyCollection<string>? examples)
     {
         if (Closed(by, record) is { } closed) return AppOutcome<AppApproved>.No(closed);
         if (by.Role is not (AppActorRole.Owner or AppActorRole.TestDesigner) || !by.Fits)
@@ -1610,10 +1832,10 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// stands is the record's to say, and a caller that says otherwise is refused. To be taken away once nothing calls it.
     /// </summary>
     [Obsolete("Where the run stands is said by the run's record (AppRunRecord.Of(run)), not by the caller: call Define without a stage.")]
-    public AppOutcome<AppApproved> Define(AppActor by, string? json, string approval, AppTrusted trusted, string stage, AppRunRecord record) =>
+    public AppOutcome<AppApproved> Define(AppActor by, string? json, string approval, AppTrusted trusted, string stage, AppRunRecord record) => Safely(() =>
         Closed(by, record) is { } closed ? AppOutcome<AppApproved>.No(closed)
         : stage != record.Stage ? No<AppApproved>(AppRefused.SameReviewer, $"The caller says the run is at \"{AppText.Shown(stage, 40)}\", and the run's record says {record.Stage}. Where a run stands is the run's to say; nothing was changed.")
-            : Define(by, json, approval, trusted, record);
+            : Define(by, json, approval, trusted, record));
 
     /// <summary>
     /// Puts the version an approval was given for among the approved versions, once the run has recorded that
@@ -1621,7 +1843,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// and it has to hold exactly this scenario, version, digest and approval. Until it does nothing is kept
     /// (<see cref="AppRefused.UnapprovedForRun"/>).
     /// </summary>
-    public AppOutcome<AppKept> Complete(AppActor by, string proposal, AppRunRecord record)
+    public AppOutcome<AppKept> Complete(AppActor by, string proposal, AppRunRecord record) => Safely(() => CompleteWhole(by, proposal, record));
+
+    private AppOutcome<AppKept> CompleteWhole(AppActor by, string proposal, AppRunRecord record)
     {
         if (Closed(by, record) is { } closed) return AppOutcome<AppKept>.No(closed);
         if (by.Role == AppActorRole.Writer) return No<AppKept>(AppRefused.NotAllowed, "Whoever writes the change puts nothing among what is approved.");
@@ -1672,6 +1896,11 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
         {
             return No<AppKept>(AppRefused.AlreadyThere, $"Version {kept.Spec.Version} of {id} is there already, and is not written over.");
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Moved whole or not at all: the approval is where it was, and the run's record of it stands.
+            return No<AppKept>(AppRefused.Busy, $"The approval of version {kept.Spec.Version} of {id} could not be put among the versions (something else has a file of it open). Nothing was changed, and the run's record of it stands: try again, or reconcile.");
+        }
         Remove(ProposalFolder(p.Id));
         return new AppOutcome<AppKept>(kept);
     }
@@ -1690,7 +1919,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// on without (a reading later than the one it was given on); someone else's that the run may still record is
     /// the owner's or LlamaTree's to take back (<see cref="AppRefused.ApprovalPending"/>).
     /// </remarks>
-    public AppOutcome<AppProposal> Abandon(AppActor by, string proposal, AppRunRecord record)
+    public AppOutcome<AppProposal> Abandon(AppActor by, string proposal, AppRunRecord record) => Safely(() => AbandonWhole(by, proposal, record));
+
+    private AppOutcome<AppProposal> AbandonWhole(AppActor by, string proposal, AppRunRecord record)
     {
         if (Closed(by, record) is { } closed) return AppOutcome<AppProposal>.No(closed);
         if (by.Role == AppActorRole.Writer) return No<AppProposal>(AppRefused.NotAllowed, "An approval is taken back by the owner, a test designer or LlamaTree itself.");
@@ -1741,7 +1972,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// <see cref="SetAsideFolder"/>, and is put back, by this same call, whenever a reading of the run names it by
     /// digest and approval.</para>
     /// </remarks>
-    public AppOutcome<AppReconciled> Reconcile(AppActor by, AppRunRecord record)
+    public AppOutcome<AppReconciled> Reconcile(AppActor by, AppRunRecord record) => Safely(() => ReconcileWhole(by, record));
+
+    private AppOutcome<AppReconciled> ReconcileWhole(AppActor by, AppRunRecord record)
     {
         if (Closed(by, record) is { } closed) return AppOutcome<AppReconciled>.No(closed);
         if (by.Role is not (AppActorRole.Host or AppActorRole.Owner) || !by.Fits) return No<AppReconciled>(AppRefused.NotAllowed, "A run's scenarios are brought back in step with it by LlamaTree itself, or by the owner.");
@@ -1751,7 +1984,7 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
             // older than it, for ever. The person, from the window, says this reading is the run's, and the note is set to it. Nothing done below destroys anything.
             if (by.Role != AppActorRole.Owner && Stale(record) is { } stale) return AppOutcome<AppReconciled>.No(stale);
             See(record.Revision, whatever: by.Role == AppActorRole.Owner);
-            var (completed, dropped, aside, missing, restored, waiting) = (new List<AppKept>(), new List<string>(), new List<AppSetAside>(), new List<ScenarioRef>(), new List<AppKept>(), new List<string>());
+            var (completed, dropped, aside, missing, restored, waiting, ages) = (new List<AppKept>(), new List<string>(), new List<AppSetAside>(), new List<ScenarioRef>(), new List<AppKept>(), new List<string>(), new List<AppWaiting>());
             var mine = record.Approved.Where(r => AppCollection.Of(r.Id) == collection).ToList();
             // What was put among the versions and the run never approved goes first, newest first: nothing is completed on top of it.
             foreach (var id in Names().Order(StringComparer.Ordinal).ToList())
@@ -1807,18 +2040,27 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
             foreach (var p in Waiting().Where(w => w.Approving != null).OrderBy(w => w.At).ToList())
             {
                 var kept = Completed(p, record);
+                var given = Intent(p).Value;
                 if (kept.Value != null) completed.Add(kept.Value);
-                else if (Intent(p).Value is { } given && record.Revision <= given.Revision) waiting.Add(p.Id);   // this reading may not have seen it yet
+                // The run holds it and it could not be moved among the versions now: it waits where it is, and is said.
+                else if (kept.Code == AppRefused.Busy) Wait(p, given, AppWaiting.Busy);
+                else if (given != null && record.Revision <= given.Revision) Wait(p, given, AppWaiting.NotRecorded);   // this reading may not have seen it yet
                 // The run went on without it: set aside whole, where a later reading that names it after all finds it. One that can't be set aside now waits.
                 else if (Aside(Path.Combine(ProposalFolder(p.Id), ApprovedFolder), p.Spec.Id, V(p.Spec.Version)) != null) dropped.Add(p.Id);
-                else waiting.Add(p.Id);
+                else Wait(p, given, AppWaiting.Busy);
+            }
+            void Wait(AppProposal p, AppKept? given, string why)
+            {
+                waiting.Add(p.Id);
+                ages.Add(new AppWaiting(p.Id, p.Spec.Id, p.Spec.Version, given?.Spec.Authority?.Approval ?? p.Approving, given?.ApprovedBy, given?.Revision, given?.At,
+                    given == null ? null : Since(given.At), given == null ? null : Math.Max(0, record.Revision - given.Revision), why));
             }
             // A change whose version is among the versions already (LlamaTree stopped between keeping it and clearing it away) waits for nothing.
             foreach (var p in Waiting().ToList())
                 if (Chain(p.Spec.Id).Value is { } versions && versions.Any(v => v.Proposal == p.Id)) Remove(ProposalFolder(p.Id));
             foreach (var recorded in mine.OrderBy(r => r.Id, StringComparer.Ordinal))
                 if (Recorded(recorded, record).Value == null) missing.Add(recorded);
-            return new AppOutcome<AppReconciled>(new AppReconciled(completed, dropped, aside, missing) { Restored = restored, Waiting = waiting });
+            return new AppOutcome<AppReconciled>(new AppReconciled(completed, dropped, aside, missing) { Restored = restored, Waiting = waiting, Held = ages });
         });
     }
 
@@ -1862,7 +2104,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     /// <see cref="Abandon"/>).
     /// </summary>
     /// <remarks>It takes no record of the run, so it can't tell that who is asking was read from the run before the run changed: who may turn down what is decided by the actor as it is given.</remarks>
-    public AppOutcome<AppProposal> Reject(AppActor by, string proposal)
+    public AppOutcome<AppProposal> Reject(AppActor by, string proposal) => Safely(() => RejectWhole(by, proposal));
+
+    private AppOutcome<AppProposal> RejectWhole(AppActor by, string proposal)
     {
         if (Closed(by) is { } closed) return AppOutcome<AppProposal>.No(closed);
         if (by.Role == AppActorRole.Host || !by.Fits) return No<AppProposal>(AppRefused.NotAllowed, "A change is turned down by the owner or a test designer, or taken back by whoever asked for it, each as who they are. Nothing was changed.");
@@ -1893,29 +2137,41 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
 
     /// <summary>
     /// The owner turns down every change that is waiting, or every one <paramref name="of"/> asked for (by the
-    /// actor's id): always possible, whatever is waiting and however much of it, and whether or not it can still
-    /// be read. Nothing approved is touched, and an approval given for one of them is set aside, not destroyed
-    /// (<see cref="Reject"/>); a change whose approval can't be set aside stays. The changes that could be read
-    /// and were cleared come back.
+    /// actor's id), whatever is waiting and however much of it, and whether or not it can still be read. Nothing
+    /// approved is touched, and an approval given for one of them is set aside, not destroyed
+    /// (<see cref="Reject"/>). The changes that could be read and were cleared come back.
     /// </summary>
-    public AppOutcome<IReadOnlyList<AppProposal>> Clear(AppActor by, string? of = null)
+    /// <remarks>
+    /// Not always all of them: a change whose approval can't be set aside (something else has a file of it open)
+    /// stays whole, approval and all, and then the answer holds both what was cleared and, under
+    /// <see cref="AppRefused.Busy"/>, how many stayed, which and why. A handle held open under the same account
+    /// blocks for as long as it is held; nothing is removed around it, and the call fails closed.
+    /// </remarks>
+    public AppOutcome<IReadOnlyList<AppProposal>> Clear(AppActor by, string? of = null) => Safely(() => ClearWhole(by, of));
+
+    private AppOutcome<IReadOnlyList<AppProposal>> ClearWhole(AppActor by, string? of)
     {
         if (Closed(by) is { } closed) return AppOutcome<IReadOnlyList<AppProposal>>.No(closed);
         if (by.Role != AppActorRole.Owner || !by.Fits) return No<IReadOnlyList<AppProposal>>(AppRefused.NotAllowed, "Everything that is waiting is cleared by the owner only. A change is turned down one at a time by a test designer, or taken back by whoever asked for it.");
         return Locked(() =>
         {
-            var cleared = new List<AppProposal>();
+            var (cleared, stayed) = (new List<AppProposal>(), new List<string>());
             foreach (var id in Folders(Path.Combine(Top, ProposalsFolder)).ToList())
             {
                 var read = OpenProposal(id).Value;
                 if (of != null && read?.By.Id != of) continue;
                 // Under the one name Reconcile looks for: the scenario and version the approval itself says, where the change can't be read to say them.
                 var (scenario, was) = read != null ? (read.Spec.Id, V(read.Spec.Version)) : Approved(Path.Combine(ProposalFolder(id), ApprovedFolder));
-                if (Unapproved(id, scenario, was, by) != null) continue;
+                if (Unapproved(id, scenario, was, by) != null)
+                {
+                    stayed.Add(read != null ? $"{id} (version {read.Spec.Version} of {AppText.Shown(read.Spec.Id, 80)})" : id);
+                    continue;
+                }
                 if (read != null) cleared.Add(read);
                 Remove(ProposalFolder(id));
             }
-            return new AppOutcome<IReadOnlyList<AppProposal>>(cleared);
+            return stayed.Count == 0 ? new AppOutcome<IReadOnlyList<AppProposal>>(cleared)
+                : new AppOutcome<IReadOnlyList<AppProposal>>(cleared, AppRefused.Busy, $"{cleared.Count} cleared, and {stayed.Count} stayed: the approval given for {(stayed.Count == 1 ? "it" : "each")} could not be set aside (something else has a file of it open), and a change is not removed with its approval in it. Still waiting: {string.Join(", ", stayed.Take(10))}{(stayed.Count > 10 ? ", …" : "")}. Try again.");
         });
     }
 
@@ -1932,11 +2188,11 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
             {
                 using var read = JsonDocument.Parse(text);
                 if (read.RootElement.ValueKind == JsonValueKind.Object && read.RootElement.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String && FactRules.Name(id.GetString()!)
-                    && read.RootElement.TryGetProperty("version", out var version) && version.TryGetInt32(out var n) && n is > 0 and <= MaxVersions && !Own.Contains(id.GetString()!, StringComparer.OrdinalIgnoreCase))
+                    && read.RootElement.TryGetProperty("version", out var version) && Whole(version) is { } n and > 0 and <= MaxVersions && !Own.Contains(id.GetString()!, StringComparer.OrdinalIgnoreCase))
                     return (id.GetString()!, V(n));
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException) { }
         return ("unread", "approval");
     }
 
