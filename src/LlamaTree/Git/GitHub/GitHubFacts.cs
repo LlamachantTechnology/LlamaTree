@@ -190,16 +190,29 @@ internal static class GitHubJson
     /// <summary>
     /// Text to show that someone else wrote, or that has such text in it: the one way anything GitHub sent reaches
     /// the screen. On one line; nothing that isn't seen (control characters, the marks that turn the direction of
-    /// writing round, every other character that only formats, in whichever plane, and half a surrogate pair); no
-    /// longer than <paramref name="max"/>. The two joiners that scripts and emoji are written with are kept.
+    /// writing round, every other character that only formats, in whichever plane, half a surrogate pair, and the
+    /// letters and marks that are known to show as nothing: <see cref="Filler"/>); every kind of space is a plain
+    /// space; no longer than <paramref name="max"/>. The two joiners that scripts and emoji are written with are kept,
+    /// and so is the mark that makes an emoji of a character. A character made to look like another (a Cyrillic "а")
+    /// is not told apart here: what is shown is checked by its ids, not by how names read.
     /// The credential is not looked for here: the client takes it out of an answer as it reads it
     /// (<see cref="CredentialScrub"/>), which is the only place that knows it.
     /// </summary>
+    /// <summary>
+    /// A letter, a symbol or a mark that Unicode doesn't class as formatting and that still shows as nothing: the
+    /// Hangul fillers (U+115F, U+1160, U+3164, U+FFA0), the blank Braille pattern (U+2800), the Khmer inherent vowels
+    /// (U+17B4, U+17B5), the combining grapheme joiner (U+034F), the Mongolian variation selectors and vowel separator
+    /// (U+180B to U+180F), and the variation selectors but the two that choose between text and emoji (U+FE00 to
+    /// U+FE0D, U+E0100 to U+E01EF). A list, so not every such character there is or will be.
+    /// </summary>
+    private static bool Filler(int c) => c is 0x034F or 0x115F or 0x1160 or 0x17B4 or 0x17B5 or (>= 0x180B and <= 0x180F) or 0x2800 or 0x3164 or 0xFFA0
+        or (>= 0xFE00 and <= 0xFE0D) or (>= 0xE0100 and <= 0xE01EF);
+
     internal static string Shown(string? text, int max = MaxTitle)
     {
-        static bool Unseen(System.Text.Rune r) => r.Value is not (0x200C or 0x200D) && System.Text.Rune.GetUnicodeCategory(r) is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format
+        static bool Unseen(System.Text.Rune r) => Filler(r.Value) || r.Value is not (0x200C or 0x200D) && System.Text.Rune.GetUnicodeCategory(r) is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format
             or System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator or System.Globalization.UnicodeCategory.PrivateUse
-            or System.Globalization.UnicodeCategory.Surrogate or System.Globalization.UnicodeCategory.OtherNotAssigned;
+            or System.Globalization.UnicodeCategory.Surrogate or System.Globalization.UnicodeCategory.OtherNotAssigned or System.Globalization.UnicodeCategory.SpaceSeparator;
         var kept = new System.Text.StringBuilder();
         // By whole characters: half a pair reads as U+FFFD here, which is shown as what it is.
         foreach (var rune in (text ?? "").EnumerateRunes()) kept.Append(Unseen(rune) ? " " : rune.ToString());

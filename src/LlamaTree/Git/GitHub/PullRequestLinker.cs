@@ -21,16 +21,19 @@ namespace LlamaTree.Git.GitHub;
 /// </summary>
 internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.GitRead? git = null)
 {
-    /// <summary>How git is asked something of a checkout.</summary>
+    /// <summary>How git is asked something of a checkout. The app's own is <see cref="GitService.RunAsync"/>, which refuses while the checkout's settings are not trusted; a test gives one that fails where it says.</summary>
     internal delegate Task<GitResult> GitRead(string root, string[] args, CancellationToken ct);
 
-    /// <summary>Not there yet (second review of G1).</summary>
+    /// <summary>
+    /// How many repositories on GitHub.com a checkout's remotes may name between them for all of them to be looked
+    /// through. With more, a branch is not said to have no pull request, and a repository is looked for among the
+    /// first of them only.
+    /// </summary>
     public const int MaxRemotes = 4;
 
-    /// <summary>Not there yet (second review of G1).</summary>
-    internal static Task<LocalRemote> RemoteAsync(string root, string? branch, GitRead git, CancellationToken ct = default) => RemoteAsync(root, branch, ct);
+    private static readonly GitRead Git = (root, args, ct) => GitService.RunAsync(root, args, ct: ct);
 
-    private readonly GitRead? unused = git;
+    private readonly GitRead git = git ?? Git;
 
     private static readonly string[] Tabs = ["files", "commits", "checks", "changes"];
 
@@ -70,17 +73,31 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
     /// the repository's own settings are not trusted: the answer then is <see cref="PrReason.Untrusted"/>, and when
     /// its settings change after that it is asked about again. Nothing is sent anywhere by this.
     /// <para>
-    /// Where it is pushed is found as git finds it: <c>branch.&lt;name&gt;.pushRemote</c>, else
-    /// <c>remote.pushDefault</c>, else the branch's remote, else origin; at that remote's push address (pushurl and
-    /// pushInsteadOf included). Under which name is by <c>push.default</c>: its own name for current and matching, and
-    /// for simple (git's default) unless the branch's upstream is on that same remote under another name, which git
-    /// then doesn't push by itself; its upstream's name for upstream. Where that doesn't settle it, nothing is guessed:
-    /// <see cref="LocalRemote.PushReason"/> says why (a push refspec on the remote, push.default = nothing, an
-    /// upstream of another name under simple, several push addresses, a remote that isn't there or isn't on
-    /// GitHub.com). A branch someone pushed by hand somewhere else than its settings say is not known of here.
+    /// Where it is pushed is said only when it is known for a fact, by two things together. A setting names the
+    /// remote: <c>branch.&lt;name&gt;.pushRemote</c>, else <c>remote.pushDefault</c>, else the remote of the branch's
+    /// upstream. (Not origin for want of any of these: that is where git would push, not where anything was pushed.)
+    /// And git has its own record of the branch on that remote (<c>refs/remotes/&lt;remote&gt;/&lt;name&gt;</c>, which
+    /// a push or a fetch leaves), under the name <c>push.default</c> settles: the branch's own for current and
+    /// matching, and for simple (git's default) unless its upstream is on that same remote under another name, which
+    /// git then doesn't push by itself; its upstream's name for upstream. The repository is the one at that remote's
+    /// push address (pushurl, pushInsteadOf and insteadOf included).
+    /// </para>
+    /// <para>
+    /// Otherwise nothing is guessed and <see cref="LocalRemote.PushReason"/> says why: no upstream and no push remote
+    /// (also an upstream that is a branch here), no record of the branch on the remote, a push refspec on the remote,
+    /// push.default = nothing, an upstream of another name under simple, several push addresses, a remote that isn't
+    /// there or isn't on GitHub.com, or a setting that couldn't be read (<see cref="PrReason.SettingsUnread"/>: git
+    /// failing is not the setting being unset). A branch someone pushed by hand somewhere else than these say is not
+    /// known of here; <see cref="DiscoverAsync"/> looks in the checkout's other remotes for that.
     /// </para>
     /// </summary>
-    public static async Task<LocalRemote> RemoteAsync(string root, string? branch, CancellationToken ct = default)
+    public static Task<LocalRemote> RemoteAsync(string root, string? branch, CancellationToken ct = default) => RemoteAsync(root, branch, Git, true, ct);
+
+    /// <summary>The same, asked of git through <paramref name="git"/>.</summary>
+    internal static Task<LocalRemote> RemoteAsync(string root, string? branch, GitRead git, CancellationToken ct = default) => RemoteAsync(root, branch, git, true, ct);
+
+    /// <param name="pushed">Whether where the branch is pushed is asked for too. Only looking for a branch's pull request goes by that; what is read of a link that is there does not.</param>
+    private static async Task<LocalRemote> RemoteAsync(string root, string? branch, GitRead git, bool pushed, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         try
@@ -92,17 +109,18 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
         {
             return new(PrOutcome.Incomplete, PrReason.NoRemote, "Git couldn't be started here, so which repository this is isn't known.");
         }
-        async Task<string> Setting(string name) => (await GitService.RunAsync(root, ["config", "--get", name], ct: ct)).Text.Trim();
 
         var remote = "";
         if (branch != null)
         {
             if (!FactRules.Ref("refs/heads/" + branch)) return new(PrOutcome.Incomplete, PrReason.NoBranch, "That is not a branch's name.");
-            remote = await Setting($"branch.{branch}.remote");
+            if (await SettingAsync(git, root, $"branch.{branch}.remote", ct) is not { } set)
+                return new(PrOutcome.Incomplete, PrReason.SettingsUnread, "Git couldn't read this checkout's settings, so which repository this branch belongs to isn't known.");
+            remote = set;
         }
         if (remote == ".") remote = "";   // its upstream is a branch here: it has no remote of its own
         var fetched = remote.Length == 0 ? "origin" : remote;
-        var url = await GitService.RunAsync(root, ["remote", "get-url", "--end-of-options", fetched], ct: ct);
+        var url = await git(root, ["remote", "get-url", "--end-of-options", fetched], ct);
         ct.ThrowIfCancellationRequested();
         if (!url.Ok || url.Text.Trim().Length == 0)
             return new(PrOutcome.Incomplete, PrReason.NoRemote, "This checkout has no remote, so there is no repository on GitHub to look for a pull request in.");
@@ -112,8 +130,8 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
                 return new(PrOutcome.Incomplete, PrReason.NameRefused, Unnamed("This checkout's remote"));
             case { IsGitHub: true } host:
                 var found = new LocalRemote(PrOutcome.Found, PrReason.Verified, $"This checkout's remote is {host.Owner}/{host.Repo} on {host.Host}.", host);
-                if (branch == null) return found with { Push = host };
-                var (push, under, reason, why) = await PushedAsync(root, branch, remote, host, Setting, ct);
+                if (branch == null || !pushed) return found;
+                var (push, under, reason, why) = await PushedAsync(git, root, branch, remote, host, ct);
                 return found with { Push = push, PushBranch = under, PushReason = reason, PushMessage = why };
             case { }:
                 return new(PrOutcome.Unsupported, PrReason.AzureDevOps, "This checkout's remote is on Azure DevOps. Its pull request can be opened from the branch as before; linking one to a run is for GitHub.com.");
@@ -122,29 +140,52 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
         }
     }
 
+    /// <summary>
+    /// A setting's value; "" when it isn't set, which git says by ending with 1 and nothing written; null when git
+    /// couldn't say (any other ending, a refusal for want of trust, a time limit): that is not the setting being unset,
+    /// and nothing is decided as though it were.
+    /// </summary>
+    private static async Task<string?> SettingAsync(GitRead git, string root, string name, CancellationToken ct, bool all = false)
+    {
+        var read = await git(root, ["config", all ? "--get-all" : "--get", name], ct);
+        ct.ThrowIfCancellationRequested();
+        if (read.NeedsTrust || read.TimedOut || read.Truncated) return null;
+        return read.ExitCode == 0 ? read.Text.Trim() : read.ExitCode == 1 && read.Text.Trim().Length == 0 ? "" : null;
+    }
+
     private static bool Named(RepoHost host) => GitHubNames.Owner(host.Owner) && GitHubNames.Repo(host.Repo);
+
+    private static bool Same(RepoHost a, RepoHost b) => a.Host == b.Host && GitHubNames.Same(a.Owner, b.Owner) && GitHubNames.Same(a.Repo, b.Repo);
 
     private static string Unnamed(string what) =>
         what + " names an owner or a repository on GitHub.com that LlamaTree doesn't put into an address (it takes letters, digits, \"-\", \"_\" and, in a repository's name, \".\"). Nothing was asked.";
 
-    /// <summary>Where <paramref name="branch"/> is pushed and under which name, or why that isn't known.</summary>
-    /// <param name="remote">branch.&lt;name&gt;.remote, empty when it has none.</param>
-    private static async Task<(RepoHost? Push, string? Branch, string? Reason, string? Message)> PushedAsync(string root, string branch, string remote, RepoHost fetched, Func<string, Task<string>> setting, CancellationToken ct)
+    /// <summary>Where <paramref name="branch"/> is pushed and under which name, when that is known for a fact; or why it isn't.</summary>
+    /// <param name="remote">branch.&lt;name&gt;.remote, empty when it has none (or one that is this checkout itself).</param>
+    private static async Task<(RepoHost? Push, string? Branch, string? Reason, string? Message)> PushedAsync(GitRead git, string root, string branch, string remote, RepoHost fetched, CancellationToken ct)
     {
         const string Paste = " Paste the pull request's address instead.";
-        var name = await setting($"branch.{branch}.pushRemote");
-        if (name.Length == 0) name = await setting("remote.pushDefault");
-        if (name.Length == 0) name = remote.Length > 0 ? remote : "origin";
+        (RepoHost?, string?, string?, string?) Unread() => (null, null, PrReason.SettingsUnread, "Git couldn't read this checkout's settings, so where this branch is pushed isn't known." + Paste);
+        (RepoHost?, string?, string?, string?) Open(string why) => (null, null, PrReason.PushMapping, why + Paste);
+
+        if (await SettingAsync(git, root, $"branch.{branch}.pushRemote", ct) is not { } name) return Unread();
+        if (name.Length == 0)
+        {
+            if (await SettingAsync(git, root, "remote.pushDefault", ct) is not { } everywhere) return Unread();
+            name = everywhere.Length > 0 ? everywhere : remote;
+        }
+        // Nothing names a remote for it. Origin is where git would push it were it pushed, not somewhere it is known to be.
+        if (name.Length == 0)
+            return Open("This branch has no upstream and no remote set to push it to, so where it was pushed, if it was, isn't known.");
         if (name.Length > 200 || name.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)))
             return (null, null, PrReason.NoRemote, "The remote this branch is pushed to can't be read from the checkout's settings." + Paste);
 
-        var urls = await GitService.RunAsync(root, ["remote", "get-url", "--push", "--all", "--end-of-options", name], ct: ct);
+        var urls = await git(root, ["remote", "get-url", "--push", "--all", "--end-of-options", name], ct);
         ct.ThrowIfCancellationRequested();
         var addresses = urls.Ok ? urls.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
         if (addresses.Length == 0)
             return (null, null, PrReason.NoRemote, "The remote this branch's settings say it is pushed to isn't there, so which repository a pull request from it would be from isn't known." + Paste);
-        if (addresses.Length > 1)
-            return (null, null, PrReason.PushMapping, "This branch is pushed to more than one address, so which repository a pull request from it would be from isn't known." + Paste);
+        if (addresses.Length > 1) return Open("This branch is pushed to more than one address, so which repository a pull request from it would be from isn't known.");
         RepoHost push;
         switch (PullRequestService.ParseRemote(addresses[0]))
         {
@@ -156,73 +197,142 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
         }
 
         // A push refspec on the remote can send the branch under any name. It is not worked out here.
-        var mapped = await GitService.RunAsync(root, ["config", "--get-all", $"remote.{name}.push"], ct: ct);
-        if (mapped.Text.Trim().Length > 0)
-            return (null, null, PrReason.PushMapping, "The remote this branch is pushed to has a push refspec in its settings, so under which name the branch is there isn't known." + Paste);
+        if (await SettingAsync(git, root, $"remote.{name}.push", ct, all: true) is not { } mapped) return Unread();
+        if (mapped.Length > 0) return Open("The remote this branch is pushed to has a push refspec in its settings, so under which name the branch is there isn't known.");
+        if (await SettingAsync(git, root, $"branch.{branch}.merge", ct) is not { } merge) return Unread();
+        if (await SettingAsync(git, root, "push.default", ct) is not { } mode) return Unread();
 
-        var merge = await setting($"branch.{branch}.merge");
         // Its upstream on the very remote it is pushed to, when it has one there.
         var upstream = remote == name && merge.Length > 0 ? merge : null;
         var own = "refs/heads/" + branch;
-        switch ((await setting("push.default")).ToLowerInvariant())
+        string under;
+        switch (mode.ToLowerInvariant())
         {
             case "current" or "matching":
-                return (push, branch, null, null);
             case "" or "simple" when upstream == null || upstream == own:
-                return (push, branch, null, null);
+                under = branch;
+                break;
             case "" or "simple":
-                return (null, null, PrReason.PushMapping, "This branch's upstream has another name than the branch, and git doesn't push it by itself then (push.default is simple), so under which name it was pushed isn't known." + Paste);
+                return Open("This branch's upstream has another name than the branch, and git doesn't push it by itself then (push.default is simple), so under which name it was pushed isn't known.");
             case "upstream" or "tracking" when upstream != null && upstream.StartsWith("refs/heads/", StringComparison.Ordinal) && FactRules.Ref(upstream):
-                return (push, upstream["refs/heads/".Length..], null, null);
+                under = upstream["refs/heads/".Length..];
+                break;
             default:
-                return (null, null, PrReason.PushMapping, "This checkout's push.default doesn't say under which name the branch is pushed, so that isn't known." + Paste);
+                return Open("This checkout's push.default doesn't say under which name the branch is pushed, so that isn't known.");
         }
+
+        // The settings say where it would go. That it is there is git's own record of it, which a push or a fetch leaves.
+        var recorded = await git(root, ["show-ref", "--verify", "--quiet", $"refs/remotes/{name}/{under}"], ct);
+        ct.ThrowIfCancellationRequested();
+        return recorded.Ok ? (push, under, null, null)
+            : Open("Git has no record in this checkout of this branch on the remote its settings name (it was not pushed there from here, or not fetched since), so whether it is there isn't known.");
+    }
+
+    /// <summary>
+    /// Every repository on GitHub.com the checkout has a remote for, by its fetch address and its push addresses as
+    /// git gives them (insteadOf and pushInsteadOf applied), each once. <c>Unread</c>: git couldn't list them.
+    /// <c>Unnamed</c>: one is on GitHub.com under a name that isn't put into an address, so it can't be asked about.
+    /// </summary>
+    private static async Task<(List<RepoHost> Repositories, bool Unread, bool Unnamed)> RemotesAsync(GitRead git, string root, string host, CancellationToken ct)
+    {
+        var listed = await git(root, ["remote", "-v"], ct);
+        ct.ThrowIfCancellationRequested();
+        var repositories = new List<RepoHost>();
+        if (!listed.Ok) return (repositories, true, false);
+        var unnamed = false;
+        foreach (var line in listed.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            // "name<tab>address (fetch)" or "(push)".
+            var tab = line.IndexOf('\t');
+            var end = line.LastIndexOf(" (", StringComparison.Ordinal);
+            if (tab < 0 || end <= tab) continue;
+            if (PullRequestService.ParseRemote(line[(tab + 1)..end]) is not { IsGitHub: true } at || at.Host != host) continue;
+            if (!Named(at)) unnamed = true;
+            else if (!repositories.Any(r => Same(r, at))) repositories.Add(at);
+        }
+        return (repositories, false, unnamed);
     }
 
     private static PrResolution Not(string outcome, string reason, string message, IReadOnlyList<PrCandidate>? candidates = null) => PrResolution.Not(outcome, reason, message, candidates);
 
-    /// <summary>The checkout's repositories on GitHub, or why nothing is asked.</summary>
-    private static async Task<(LocalRemote? Remote, PrResolution? Stop)> HereAsync(PrLocal local, CancellationToken ct)
+    /// <summary>The checkout's repository on GitHub, or why nothing is asked.</summary>
+    private async Task<(LocalRemote? Remote, PrResolution? Stop)> HereAsync(PrLocal local, bool pushed, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (!FactRules.Id(local.LocalRepository) || local.RunId != null && !FactRules.Id(local.RunId))
             return (null, Not(PrOutcome.Incomplete, PrReason.LocalIdentity, "The repository here and the run are named by an id (not a path, and with no spaces): a link keeps them."));
-        var remote = await RemoteAsync(local.Root, local.Branch, ct);
+        var remote = await RemoteAsync(local.Root, local.Branch, git, pushed, ct);
         return remote.Host != null ? (remote, null) : (null, Not(remote.Outcome, remote.Reason, remote.Message));
     }
 
+    /// <summary>What was read in the course of one question, so that nothing is read twice for it.</summary>
+    private sealed class Asked
+    {
+        public Dictionary<string, GitHubRepository> Repositories { get; } = [];
+        public (List<RepoHost> Repositories, bool Unread, bool Unnamed)? Remotes { get; set; }
+    }
+
+    private async Task<(List<RepoHost> Repositories, bool Unread, bool Unnamed)> RemotesAsync(Asked asked, PrLocal local, string host, CancellationToken ct) =>
+        asked.Remotes ??= await RemotesAsync(git, local.Root, host, ct);
+
     /// <summary>A repository read once in the course of one question, and that it answered under the name it was asked by.</summary>
-    private async Task<(GitHubRepository? Repository, PrResolution? Stop)> RepoAsync(Dictionary<string, GitHubRepository> read, string host, string owner, string repo, string what, CancellationToken ct)
+    private async Task<(GitHubRepository? Repository, PrResolution? Stop)> RepoAsync(Asked asked, string host, string owner, string repo, string what, CancellationToken ct)
     {
         var key = $"{host}/{owner}/{repo}".ToLowerInvariant();
-        if (read.TryGetValue(key, out var known)) return (known, null);
-        var asked = await client.RepositoryAsync(host, owner, repo, ct);
-        if (!asked.Ok) return (null, Failed(asked, what));
-        if (Renamed(asked.Value!.Ref, owner, repo)) return (null, Moved());
-        return (read[key] = asked.Value, null);
+        if (asked.Repositories.TryGetValue(key, out var known)) return (known, null);
+        var answer = await client.RepositoryAsync(host, owner, repo, ct);
+        if (!answer.Ok) return (null, Failed(answer, what));
+        if (Renamed(answer.Value!.Ref, owner, repo)) return (null, Moved());
+        return (asked.Repositories[key] = answer.Value, null);
     }
 
     /// <summary>
-    /// The checkout's own repositories as GitHub has them: the one its branch is fetched from and, when that is known
-    /// and another, the one it is pushed to. A pull request belongs here when the repository it is into is one of
-    /// these or what one of these is a fork of (<see cref="Reachable"/>): that one rule decides both what is found
-    /// and what a link is later validated against.
+    /// Finds the repository with GitHub's id <paramref name="nodeId"/> from the checkout: among the repositories its
+    /// remotes name and what those are forks of. The remote of the branch first, and when that is it (or its parent,
+    /// or its source) nothing else is read; else the checkout's other GitHub remotes, at most <see cref="MaxRemotes"/>
+    /// in all. Where the branch is pushed plays no part. This one rule decides both which pull requests are found and
+    /// what a link is later validated against, so what was found can be validated for as long as the checkout keeps
+    /// the remote it was found through.
     /// </summary>
-    private async Task<(List<GitHubRepository>? Homes, PrResolution? Stop)> HomesAsync(Dictionary<string, GitHubRepository> read, LocalRemote remote, CancellationToken ct)
+    /// <returns>
+    /// The repository as it is named now, and every repository of the checkout's that was read on the way. With no
+    /// repository: <c>Stop</c> when that can't be told (a remote that couldn't be read, more remotes than are looked
+    /// through), and neither when the checkout has no such repository.
+    /// </returns>
+    private async Task<(GitHubRepoRef? Into, List<GitHubRepository> Homes, PrResolution? Stop)> ReachAsync(Asked asked, PrLocal local, LocalRemote remote, string nodeId, CancellationToken ct)
     {
         var homes = new List<GitHubRepository>();
-        foreach (var at in new[] { remote.Host, remote.Push })
+        PrResolution? failed = null;
+        var over = false;
+        async Task<GitHubRepoRef?> TryAsync(RepoHost at)
         {
-            if (at == null) continue;
-            var (repository, stop) = await RepoAsync(read, at.Host, at.Owner, at.Repo, "such repository as this checkout's remote", ct);
-            if (stop != null) return (null, stop);
-            if (homes.All(h => h.Ref.NodeId != repository!.Ref.NodeId)) homes.Add(repository!);
+            var (repository, stop) = await RepoAsync(asked, at.Host, at.Owner, at.Repo, "such repository as this checkout's remote", ct);
+            if (repository == null)
+            {
+                failed ??= stop;
+                // Asked too often, turned down, or no answer: the next would end the same, so it isn't sent.
+                over = stop!.Outcome is PrOutcome.RateLimited or PrOutcome.Offline || stop.Reason == PrReason.CredentialRejected;
+                return null;
+            }
+            if (homes.All(h => h.Ref.NodeId != repository.Ref.NodeId)) homes.Add(repository);
+            return new[] { repository.Ref, repository.Parent, repository.Source }.FirstOrDefault(r => r?.NodeId == nodeId);
         }
-        return (homes, null);
-    }
 
-    /// <summary>Every repository a pull request this checkout can be linked to may be into, by what GitHub says of the checkout's own.</summary>
-    private static IEnumerable<GitHubRepoRef> Reachable(IEnumerable<GitHubRepository> homes) => homes.SelectMany(h => new[] { h.Ref, h.Parent, h.Source }).OfType<GitHubRepoRef>();
+        if (await TryAsync(remote.Host!) is { } first) return (first, homes, null);
+        if (over) return (null, homes, failed);
+        var (remotes, unread, _) = await RemotesAsync(asked, local, remote.Host!.Host, ct);
+        var others = remotes.Where(r => !Same(r, remote.Host)).ToList();
+        foreach (var other in others.Take(MaxRemotes - 1))
+        {
+            if (await TryAsync(other) is { } found) return (found, homes, null);
+            if (over) break;
+        }
+        if (failed != null) return (null, homes, failed);
+        if (unread) return (null, homes, Not(PrOutcome.Incomplete, PrReason.SettingsUnread, "Git couldn't list this checkout's remotes, so whether one of them is the pull request's repository isn't known."));
+        if (others.Count > MaxRemotes - 1)
+            return (null, homes, Not(PrOutcome.Incomplete, PrReason.Truncated, $"This checkout has remotes for more than {MaxRemotes} repositories on GitHub, and the pull request's is not among the first of them. The rest were not looked through."));
+        return (null, homes, null);
+    }
 
     /// <summary>GitHub calls it a fork and doesn't say of what: what it could be linked to can't all be known.</summary>
     private static bool Orphan(GitHubRepository r) => r.Fork && r.Parent == null && r.Source == null;
@@ -232,75 +342,103 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
     /// <summary>The pull request whose page the person pasted the address of, read and checked.</summary>
     public async Task<PrResolution> FromUrlAsync(PrLocal local, string url, CancellationToken ct = default)
     {
-        var (remote, stop) = await HereAsync(local, ct);
+        var (remote, stop) = await HereAsync(local, false, ct);
         if (stop != null) return stop;
-        return ParseUrl(url) is { } address ? await BindAsync(local, remote!, address, [], null, ct)
+        return ParseUrl(url) is { } address ? await BindAsync(local, remote!, address, new Asked(), null, ct)
             : Not(PrOutcome.Unsupported, PrReason.NotPullRequestUrl, "That is not the address of a pull request's page (https://github.com/owner/repository/pull/number).");
     }
 
     /// <summary>The pull request the person chose from the ones listed (<see cref="PrCandidate.Address"/>), read again by its number and checked.</summary>
     public async Task<PrResolution> ChooseAsync(PrLocal local, PrAddress address, CancellationToken ct = default)
     {
-        var (remote, stop) = await HereAsync(local, ct);
+        var (remote, stop) = await HereAsync(local, false, ct);
         if (stop != null) return stop;
-        return FactRules.Host(address.Host) && GitHubNames.Owner(address.Owner) && GitHubNames.Repo(address.Repo) && address.Number > 0 ? await BindAsync(local, remote!, address, [], null, ct)
+        return FactRules.Host(address.Host) && GitHubNames.Owner(address.Owner) && GitHubNames.Repo(address.Repo) && address.Number > 0 ? await BindAsync(local, remote!, address, new Asked(), null, ct)
             : Not(PrOutcome.Unsupported, PrReason.NotPullRequestUrl, "That is not a pull request's address.");
     }
 
     /// <summary>
-    /// The open pull requests from the branch <see cref="PrLocal.Branch"/> as it is where it is pushed
-    /// (<see cref="LocalRemote.Push"/>, under <see cref="LocalRemote.PushBranch"/>): into that repository, into what
-    /// it is a fork of, and into the repository the branch is fetched from. A pull request counts only when GitHub
-    /// says its branch is in that very repository, by id: another fork's branch of the same name is another pull
-    /// request, whatever a list filtered by names returns. None is <see cref="PrOutcome.Absent"/> only when every one
-    /// of those lists was read whole and GitHub said of a fork what it is a fork of; one is read by its number and
-    /// checked; more than one are listed, and none is chosen. Where the branch is pushed not being known is
-    /// <see cref="PrOutcome.Incomplete"/> (or unsupported, for another service), never absent.
+    /// The open pull requests from the branch <see cref="PrLocal.Branch"/>. Nothing is said of it unless where it is
+    /// pushed is known for a fact (<see cref="RemoteAsync(string, string?, CancellationToken)"/>): otherwise the
+    /// outcome is <see cref="PrOutcome.Incomplete"/> (or unsupported, for another service), never absent.
+    /// <para>
+    /// Asked for: the branch as it is pushed, and, as a branch pushed by hand leaves no setting, a branch of its
+    /// name in every other repository on GitHub.com the checkout has a remote for (at most <see cref="MaxRemotes"/>
+    /// repositories in all; with more, incomplete). Each into every one of those repositories and into what each is a
+    /// fork of. A pull request counts only when GitHub says its branch is in the very repository asked for, by id:
+    /// another fork's branch of the same name is another pull request, whatever a list filtered by names returns.
+    /// </para>
+    /// <para>
+    /// None is <see cref="PrOutcome.Absent"/> only when every one of those lists was read whole, and the answer says
+    /// which they were (<see cref="PrResolution.LookedFor"/>, <see cref="PrResolution.LookedIn"/>). One is found only
+    /// when every list was read too: with a list unread or cut short, or a fork that doesn't say what it is a fork of,
+    /// what was seen is listed as found so far and none is taken for the one. More than one are listed, and none is chosen.
+    /// </para>
     /// </summary>
     public async Task<PrResolution> DiscoverAsync(PrLocal local, CancellationToken ct = default)
     {
-        var (remote, stop) = await HereAsync(local, ct);
+        var (remote, stop) = await HereAsync(local, true, ct);
         if (stop != null) return stop;
         if (local.Branch is not { Length: > 0 } || local.Branch.StartsWith('(') || !FactRules.Ref("refs/heads/" + local.Branch))
             return Not(PrOutcome.Incomplete, PrReason.NoBranch, "There is no branch to look for a pull request from (HEAD is detached). Paste the pull request's address instead.");
         if (remote!.Push is not { } pushed || remote.PushBranch is not { } branch)
-            return Not(remote.PushReason is PrReason.AzureDevOps or PrReason.UnknownHost ? PrOutcome.Unsupported : PrOutcome.Incomplete, remote.PushReason ?? PrReason.NoRemote,
+            return Not(remote.PushReason is PrReason.AzureDevOps or PrReason.UnknownHost ? PrOutcome.Unsupported : PrOutcome.Incomplete, remote.PushReason ?? PrReason.PushMapping,
                 remote.PushMessage ?? "Where this branch is pushed isn't known. Paste the pull request's address instead.");
 
-        var read = new Dictionary<string, GitHubRepository>();
-        var (from, stopped) = await RepoAsync(read, pushed.Host, pushed.Owner, pushed.Repo, "such repository", ct);
-        if (stopped != null) return stopped;
-        var (homes, lost) = await HomesAsync(read, remote, ct);
-        if (lost != null) return lost;
+        var asked = new Asked();
+        var (remotes, unread, unnamed) = await RemotesAsync(asked, local, pushed.Host, ct);
+        if (unread) return Not(PrOutcome.Incomplete, PrReason.SettingsUnread, "Git couldn't list this checkout's remotes, so not every repository the branch may be in was looked in. Paste the pull request's address instead.");
+        if (unnamed) return Not(PrOutcome.Incomplete, PrReason.NameRefused, Unnamed("One of this checkout's remotes"));
+        // Where it is pushed first, then where it is fetched from, then the rest.
+        var places = new List<RepoHost> { pushed };
+        foreach (var other in remotes.Prepend(remote.Host!))
+            if (!places.Any(p => Same(p, other))) places.Add(other);
+        if (places.Count > MaxRemotes)
+            return Not(PrOutcome.Incomplete, PrReason.Truncated, $"This checkout has remotes for more than {MaxRemotes} repositories on GitHub, so not every one the branch may be in was looked in. Paste the pull request's address instead.");
 
-        // Into the repository the branch is in, what that is a fork of, and the repository the branch is fetched from.
+        var homes = new List<GitHubRepository>();
+        foreach (var place in places)
+        {
+            var (repository, lost) = await RepoAsync(asked, place.Host, place.Owner, place.Repo, "such repository as this checkout's remote", ct);
+            if (lost != null) return lost;
+            if (homes.All(h => h.Ref.NodeId != repository!.Ref.NodeId)) homes.Add(repository!);
+        }
+        // The branch as it is pushed, and a branch of its name in each other remote.
+        var heads = new List<(GitHubRepoRef From, string Branch)> { (homes[0].Ref, branch) };
+        foreach (var home in homes.Skip(1))
+            foreach (var name in new[] { branch, local.Branch }.Distinct())
+                heads.Add((home.Ref, name));
         var into = new List<GitHubRepoRef>();
-        foreach (var other in new[] { from!.Ref, from.Parent, from.Source }.Concat(homes!.Select(h => h.Ref)))
-            if (other != null && into.All(r => r.NodeId != other.NodeId)) into.Add(other);
+        foreach (var target in homes.SelectMany(h => new[] { h.Ref, h.Parent, h.Source }))
+            if (target != null && into.All(r => r.NodeId != target.NodeId)) into.Add(target);
+
         var candidates = new List<PrCandidate>();
         var more = false;
-        foreach (var target in into)
-        {
-            var list = await client.OpenPullRequestsAsync(pushed.Host, target.Owner, target.Name, from.Ref.Owner, branch, ct);
-            // One list that can't be read leaves what is in it unknown: neither none nor only one can be said.
-            if (!list.Ok) return Failed(list, $"list of pull requests of {target.FullName}", candidates);
-            more |= list.More;
-            foreach (var pull in list.Value!.Items)
+        foreach (var (from, name) in heads)
+            foreach (var target in into)
             {
-                if (pull.State != "open" || pull.Head.Ref != branch || pull.Head.Repo?.NodeId != from.Ref.NodeId || pull.Base.Repo?.NodeId != target.NodeId) continue;
-                if (Candidate(pushed.Host, pull) is not { } candidate)
-                    return Not(PrOutcome.Incomplete, PrReason.Unread, $"GitHub's list of pull requests of {target.FullName} has one in it that can't be read whole.", candidates);
-                if (candidates.All(c => c.BaseRepositoryId != candidate.BaseRepositoryId || c.Number != candidate.Number)) candidates.Add(candidate);
+                var list = await client.OpenPullRequestsAsync(pushed.Host, target.Owner, target.Name, from.Owner, name, ct);
+                // One list that can't be read leaves what is in it unknown: neither none nor only one can be said.
+                if (!list.Ok) return Failed(list, $"list of pull requests of {target.FullName}", candidates);
+                more |= list.More;
+                foreach (var pull in list.Value!.Items)
+                {
+                    if (pull.State != "open" || pull.Head.Ref != name || pull.Head.Repo?.NodeId != from.NodeId || pull.Base.Repo?.NodeId != target.NodeId) continue;
+                    if (Candidate(pushed.Host, pull) is not { } candidate)
+                        return Not(PrOutcome.Incomplete, PrReason.Unread, $"GitHub's list of pull requests of {target.FullName} has one in it that can't be read whole.", candidates);
+                    if (candidates.All(c => c.BaseRepositoryId != candidate.BaseRepositoryId || c.Number != candidate.Number)) candidates.Add(candidate);
+                }
             }
-        }
-        if (more) return Not(PrOutcome.Incomplete, PrReason.Truncated, "GitHub has more pull requests for this branch than were read, so which one it is can't be said. Paste the pull request's address instead.", candidates);
+        var soFar = candidates.Count switch { 0 => "", 1 => " One was found so far; it is not known to be the only one.", _ => $" {candidates.Count} were found so far." };
+        if (more) return Not(PrOutcome.Incomplete, PrReason.Truncated, "GitHub has more pull requests for this branch than were read, so which one it is can't be said." + soFar + " Paste the pull request's address instead.", candidates);
+        // A fork's pull requests are mostly into what it is a fork of. Not told what that is, that list was not read.
+        if (homes.FirstOrDefault(Orphan) is { } orphan)
+            return Not(PrOutcome.Incomplete, PrReason.Unread, $"GitHub says {orphan.Ref.FullName} is a fork and doesn't say of what, so the repository a pull request from it would be into was not looked in." + soFar + " Paste the pull request's address instead.", candidates);
         return candidates.Count switch
         {
-            // A fork's pull requests are mostly into what it is a fork of. Not told what that is, its list was not read.
-            0 when Orphan(from) => Not(PrOutcome.Incomplete, PrReason.Unread, $"GitHub says {from.Ref.FullName} is a fork and doesn't say of what, so the repository a pull request from it would be into was not looked in. Paste the pull request's address instead."),
-            0 => Not(PrOutcome.Absent, PrReason.NoneOpen, $"GitHub lists no open pull request from {from.Ref.FullName}'s branch {branch}."),
-            1 => await BindAsync(local, remote, candidates[0].Address, read, null, ct),
-            _ => Not(PrOutcome.Ambiguous, PrReason.SeveralOpen, $"{candidates.Count} open pull requests are from {from.Ref.FullName}'s branch {branch}. Choose one: none is chosen for you.", candidates),
+            0 => PrResolution.NoneOpen([.. heads.Select(h => $"{h.From.Owner}:{h.Branch}")], [.. into.Select(r => r.FullName)]),
+            1 => await BindAsync(local, remote, candidates[0].Address, asked, null, ct),
+            _ => Not(PrOutcome.Ambiguous, PrReason.SeveralOpen, $"{candidates.Count} open pull requests are from this branch ({string.Join(", ", heads.Select(h => $"{h.From.Owner}:{h.Branch}"))}). Choose one: none is chosen for you.", candidates),
         };
     }
 
@@ -308,11 +446,12 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
 
     /// <summary>
     /// Checks a link a run already has against GitHub as it is now. Found, with that very link, when everything it
-    /// names is still so. The repository is looked for by the id the link names, among exactly the repositories a
-    /// pull request is found into (the checkout's own, fetched from and pushed to, and what those are forks of): so
-    /// whatever was found can be validated, a repository renamed or moved is still found, and one of the same name
-    /// with another id (or a pull request of the same number with another id, another branch or another repository
-    /// behind it) is not the one linked: <see cref="PrReason.RepositoryChanged"/> or <see cref="PrReason.PullRequestChanged"/>, to be linked again by the person.
+    /// names is still so. It goes by what the link binds and nothing else: the repository it is into is looked for by
+    /// the id the link names, from the checkout's remotes (<see cref="ReachAsync"/>, the rule a pull request is found
+    /// by), and where the branch is pushed today plays no part. So whatever was found can be validated, a repository
+    /// renamed or moved is still found, and one of the same name with another id (or a pull request of the same number
+    /// with another id, another branch or another repository behind it) is not the one linked:
+    /// <see cref="PrReason.RepositoryChanged"/> or <see cref="PrReason.PullRequestChanged"/>, to be linked again by the person.
     /// </summary>
     public async Task<PrResolution> ValidateAsync(PrLocal local, PrLink link, CancellationToken ct = default)
     {
@@ -341,17 +480,16 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
         if (expected.LocalRepository != local.LocalRepository || expected.RunId != local.RunId)
             return Not(PrOutcome.Incomplete, PrReason.LocalIdentity, "That link is of another checkout or another run than this one.");
         if (!client.Allows(expected.Host)) return Not(PrOutcome.Unsupported, PrReason.HostNotAllowed, "That link is on a host LlamaTree doesn't ask.");
-        var (remote, stop) = await HereAsync(local, ct);
+        var (remote, stop) = await HereAsync(local, false, ct);
         if (stop != null) return stop;
         if (remote!.Host!.Host != expected.Host) return Not(PrOutcome.Incomplete, PrReason.RepositoryChanged, "This checkout's remote is on another host than the link.");
-        var read = new Dictionary<string, GitHubRepository>();
-        var (homes, stopped) = await HomesAsync(read, remote, ct);
-        if (stopped != null) return stopped;
-        // By id, never by name, and among the same repositories a pull request is found into (BindAsync).
-        var into = Reachable(homes!).FirstOrDefault(r => r.NodeId == expected.BaseRepositoryId);
+        var asked = new Asked();
+        // By id, never by name, and by the same rule a pull request is found by (BindAsync).
+        var (into, _, lost) = await ReachAsync(asked, local, remote, expected.BaseRepositoryId, ct);
+        if (lost != null) return lost;
         if (into == null)
-            return Not(PrOutcome.Incomplete, PrReason.RepositoryChanged, "The repository this checkout's remote names now is not the one the link was made for, by GitHub's id for it, nor a fork of it. Link the pull request again.");
-        var bound = await BindAsync(local, remote, new PrAddress(expected.Host, into.Owner, into.Name, number), read, expected.PendingOperation, ct);
+            return Not(PrOutcome.Incomplete, PrReason.RepositoryChanged, "None of the repositories this checkout's remotes name now is the one the link was made for, by GitHub's id for it, nor a fork of it. Link the pull request again.");
+        var bound = await BindAsync(local, remote, new PrAddress(expected.Host, into.Owner, into.Name, number), asked, expected.PendingOperation, ct);
         if (bound.Binding is not { } now) return bound;
         var want = expected.State == PrLinkState.Confirmed ? expected : expected.Confirm(number, now.Link.NodeId!);
         if (now.Link == want) return bound;
@@ -369,7 +507,7 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
 
     /// <param name="repositories">The repositories read already in the course of this question.</param>
     /// <param name="pendingOperation">The operation the link was pending under, which a link keeps.</param>
-    private async Task<PrResolution> BindAsync(PrLocal local, LocalRemote remote, PrAddress address, Dictionary<string, GitHubRepository> repositories, string? pendingOperation, CancellationToken ct)
+    private async Task<PrResolution> BindAsync(PrLocal local, LocalRemote remote, PrAddress address, Asked repositories, string? pendingOperation, CancellationToken ct)
     {
         if (!client.Allows(address.Host))
             return Not(PrOutcome.Unsupported, PrReason.HostNotAllowed, "That pull request is on a host LlamaTree doesn't ask. It asks GitHub.com only (GitHub Enterprise is not on its list).");
@@ -401,16 +539,16 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
         if ((pull.Head.Repo?.Owner ?? pull.Head.Owner) is not { Length: > 0 } headOwner) return Unread("it doesn't say whose branch it is from");
         if (Candidate(address.Host, pull) is not { } candidate) return Unread("a branch's name is not one a ref can have");
 
-        var (homes, lost) = await HomesAsync(repositories, remote, ct);
+        // What is taken is what can be found again from the checkout by GitHub's ids (AgainAsync looks the same way):
+        // a pull request into a repository one of the checkout's remotes names, or into what one of those is a fork
+        // of. One from this repository into a repository GitHub doesn't name from here (a fork of this one) is not: a
+        // link to it could never be validated.
+        var (reached, homes, lost) = await ReachAsync(repositories, local, remote, into.NodeId, ct);
         if (lost != null) return lost;
-        // What is taken is what can be found again from the checkout by GitHub's ids (AgainAsync looks among the same):
-        // a pull request into one of the checkout's own repositories, or into what one of them is a fork of. One from
-        // this repository into a repository GitHub doesn't name from here (a fork of this one) is not: a link to it
-        // could never be validated.
-        if (Reachable(homes!).All(r => r.NodeId != into.NodeId))
-            return homes!.Any(Orphan) ? Unread("GitHub says this checkout's repository is a fork and doesn't say of what, so whether the pull request belongs to it can't be told") : Other();
-        var relation = homes!.Any(h => h.Ref.NodeId == into.NodeId) ? PrRelation.Base
-            : homes!.Any(h => h.Ref.NodeId == pull.Head.Repo?.NodeId) ? PrRelation.Head
+        if (reached == null)
+            return homes.Any(Orphan) ? Unread("GitHub says this checkout's repository is a fork and doesn't say of what, so whether the pull request belongs to it can't be told") : Other();
+        var relation = homes.Any(h => h.Ref.NodeId == into.NodeId) ? PrRelation.Base
+            : homes.Any(h => h.Ref.NodeId == pull.Head.Repo?.NodeId) ? PrRelation.Head
             : PrRelation.Fork;
 
         if (pull.State != "open" || pull.Merged == true)
@@ -462,13 +600,20 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
     // ---------------------------------------------------------------- what may be done
 
     /// <summary>
-    /// What can be read of a pull request that was found, each thing tried by itself: the pull request, the checks
-    /// and Actions runs of its head commit, and its reviews. Every request is a GET. What would change something
-    /// (a comment, a pull request, a retry, a push) is never tried here and is reported as not known, whatever could be read.
+    /// What can be read of a pull request that was found, each thing tried by itself and in turn: the pull request,
+    /// the checks and Actions runs of its head commit, and its reviews. Every request is a GET. What would change
+    /// something (a comment, a pull request, a retry, a push) is never tried here and is reported as not known,
+    /// whatever could be read.
     /// <para>
-    /// Asked only for the checkout the binding was made for, and only while that checkout's settings are trusted and
-    /// its remote is still on the binding's host: otherwise nothing is sent, and every capability is not known, with
-    /// the reason (<see cref="PrReason.Untrusted"/>, <see cref="PrReason.LocalIdentity"/>…).
+    /// Asked only for the checkout the binding was made for, only while that checkout's settings are trusted, and only
+    /// while one of its remotes still reaches the repository the pull request is into, by GitHub's id for it (read
+    /// first; that repository's name as it is now is the one asked by). Otherwise nothing more is sent, and every
+    /// capability is not known, with the reason (<see cref="PrReason.Untrusted"/>, <see cref="PrReason.LocalIdentity"/>,
+    /// <see cref="PrReason.RepositoryChanged"/>…).
+    /// </para>
+    /// <para>
+    /// At the first answer that GitHub was asked too often or turned the credential down, nothing further is sent:
+    /// what was not tried is not known, for that reason.
     /// </para>
     /// </summary>
     public async Task<IReadOnlyList<CapabilityFact>> ProbeAsync(PrLocal local, PrBinding binding, CancellationToken ct = default)
@@ -477,30 +622,45 @@ internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.G
         ct.ThrowIfCancellationRequested();
         if (binding.Link.LocalRepository != local.LocalRepository || binding.Link.RunId != local.RunId)
             return NotAsked(PrReason.LocalIdentity, "That pull request was found for another checkout or another run than this one.");
-        var remote = await RemoteAsync(local.Root, local.Branch, ct);
+        var remote = await RemoteAsync(local.Root, local.Branch, git, false, ct);
         if (remote.Host == null) return NotAsked(remote.Reason, remote.Message);
-        if (remote.Host.Host != binding.Address.Host || !client.Allows(binding.Address.Host))
+        if (remote.Host.Host != binding.Link.Host || binding.Address.Host != binding.Link.Host || !client.Allows(binding.Link.Host))
             return NotAsked(PrReason.RepositoryChanged, "This checkout's remote is on another host than the pull request.");
+        var (into, _, lost) = await ReachAsync(new Asked(), local, remote, binding.Link.BaseRepositoryId, ct);
+        if (lost != null) return NotAsked(lost.Reason, lost.Message);
+        if (into == null)
+            return NotAsked(PrReason.RepositoryChanged, "None of the repositories this checkout's remotes name now is the one the pull request is into, by GitHub's id for it, nor a fork of it.");
 
-        var a = binding.Address;
-        var pull = await client.PullRequestAsync(a.Host, a.Owner, a.Repo, a.Number, ct);
-        var checks = await client.CanReadChecksAsync(a.Host, a.Owner, a.Repo, binding.Head, ct);
-        var actions = await client.CanReadActionsAsync(a.Host, a.Owner, a.Repo, binding.Head, ct);
-        var reviews = await client.CanReadReviewsAsync(a.Host, a.Owner, a.Repo, a.Number, ct);
+        var (host, number) = (binding.Link.Host, binding.Address.Number);
+        // In turn. Once GitHub says it was asked too often, or turns the credential down, the rest would end the same
+        // (and each would have the stored credential looked up again): they are not sent.
+        (string Status, string Message)? halt = null;
+        async Task<(string Status, string Message, bool Tried)> AskAsync<T>(Func<Task<GitHubAnswer<T>>> ask) where T : class
+        {
+            if (halt is { } over) return (over.Status, over.Message, false);
+            var answer = await ask();
+            if (answer.Status is GitHubStatus.RateLimited or GitHubStatus.Unauthorized) halt = (answer.Status, answer.Message);
+            return (answer.Status, answer.Message, true);
+        }
+        var pull = await AskAsync(() => client.PullRequestAsync(host, into.Owner, into.Name, number, ct));
+        var checks = await AskAsync(() => client.CanReadChecksAsync(host, into.Owner, into.Name, binding.Head, ct));
+        var actions = await AskAsync(() => client.CanReadActionsAsync(host, into.Owner, into.Name, binding.Head, ct));
+        var reviews = await AskAsync(() => client.CanReadReviewsAsync(host, into.Owner, into.Name, number, ct));
 
-        static string State(string status) => status switch { GitHubStatus.Ok => CapabilityState.Available, GitHubStatus.Unauthorized or GitHubStatus.Forbidden => CapabilityState.Denied, _ => CapabilityState.Unknown };
-        static CapabilityFact One(string capability, string status, string message, string what) =>
-            new(capability, State(status), status, status == GitHubStatus.Ok ? $"{what} read just now." : $"{what} not read. {message}");
+        static string State((string Status, string Message, bool Tried) a) =>
+            !a.Tried ? CapabilityState.Unknown : a.Status switch { GitHubStatus.Ok => CapabilityState.Available, GitHubStatus.Unauthorized or GitHubStatus.Forbidden => CapabilityState.Denied, _ => CapabilityState.Unknown };
+        static CapabilityFact One(string capability, (string Status, string Message, bool Tried) a, string what) =>
+            new(capability, State(a), a.Status, !a.Tried ? $"Not tried: {what} not read after GitHub's last answer. {a.Message}" : a.Status == GitHubStatus.Ok ? $"{what} read just now." : $"{what} not read. {a.Message}");
         // One capability, two things to read: it is there when both are, and says which wasn't. A refusal says more than a not-known.
-        var (worse, which) = State(checks.Status) == CapabilityState.Denied ? (checks, "Checks were") : State(actions.Status) == CapabilityState.Denied ? (actions, "Actions runs were")
-            : !checks.Ok ? (checks, "Checks were") : (actions, actions.Ok ? "Checks and Actions runs were" : "Actions runs were");
+        var (worse, which) = State(checks) == CapabilityState.Denied ? (checks, "Checks were") : State(actions) == CapabilityState.Denied ? (actions, "Actions runs were")
+            : checks.Status != GitHubStatus.Ok ? (checks, "Checks were") : (actions, actions.Status == GitHubStatus.Ok ? "Checks and Actions runs were" : "Actions runs were");
         return
         [
             .. GitHubCapability.All.Select(capability => capability switch
             {
-                GitHubCapability.MetadataRead => One(capability, pull.Status, pull.Message, "The pull request was"),
-                GitHubCapability.ChecksRead => One(capability, worse.Status, worse.Message, which),
-                GitHubCapability.ReviewRead => One(capability, reviews.Status, reviews.Message, "Reviews were"),
+                GitHubCapability.MetadataRead => One(capability, pull, "The pull request was"),
+                GitHubCapability.ChecksRead => One(capability, worse, which),
+                GitHubCapability.ReviewRead => One(capability, reviews, "Reviews were"),
                 _ => CapabilityFact.Unprobed(capability),
             }),
         ];

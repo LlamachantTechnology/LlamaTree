@@ -35,11 +35,32 @@ public sealed class EngineeringGitHubLinkReviewTests : IDisposable
         RepoTrust.ClearCache();
     }
 
-    private void Remote(string name, string ownerAndRepo) => repo.Git("remote", "add", name, $"https://github.com/{ownerAndRepo}.git");
+    /// <summary>A remote with git's record of the branches these tests ask about on it; on origin they have their upstream too, as after git push -u.</summary>
+    private void Remote(string name, string ownerAndRepo)
+    {
+        repo.Git("remote", "add", name, $"https://github.com/{ownerAndRepo}.git");
+        foreach (var branch in new[] { "main", "fix", "work" }) Pushed(branch, name, upstream: name == "origin" && branch != "work");
+    }
 
     private PrLocal Local(string? branch = "main") => new(repo.Root, branch, "repo-identity-1", "run1");
 
-    private PullRequestLinker Linker(FakeGitHub github) => new(new GitHubClient(github, credentials));
+    /// <summary>Lists of open pull requests a test said nothing of are empty (a branch of the same name is also asked for in each other remote).</summary>
+    private PullRequestLinker Linker(FakeGitHub github)
+    {
+        if (github.Otherwise == null && github.Always == null) github.WithEveryOtherListEmpty();
+        return new(new GitHubClient(github, credentials));
+    }
+
+    /// <summary>What a push of the branch to the remote leaves: git's record of it there (and, with <paramref name="upstream"/>, its upstream).</summary>
+    private void Pushed(string branch, string remote, bool upstream = true)
+    {
+        if (upstream)
+        {
+            repo.Git("config", $"branch.{branch}.remote", remote);
+            repo.Git("config", $"branch.{branch}.merge", "refs/heads/" + branch);
+        }
+        repo.Git("update-ref", $"refs/remotes/{remote}/{branch}", "HEAD");
+    }
 
     /// <summary>The usual way of working on a fork: fetched from the repository the work is for, pushed to one's own.</summary>
     private void ForkedFromUpstream()
@@ -66,8 +87,10 @@ public sealed class EngineeringGitHubLinkReviewTests : IDisposable
 
         Assert.Equal(("up", "alice", "fix", null), (remote.Host?.Owner, remote.Push?.Owner, remote.PushBranch, remote.PushReason));
         Assert.Equal((PrOutcome.Found, 7, Alice.Node, false), (found.Outcome, found.Link?.Number, found.Link?.HeadRepositoryId, found.KnownAbsent));
-        // Nothing was asked about a branch of upstream's own called fix: there is none, and that is not this branch.
-        Assert.DoesNotContain(github.Paths, p => p.Contains("head=up%3A"));
+        // The fork's branch is what is found. A branch of upstream's own called fix is asked for too (a branch pushed there
+        // by hand would leave no setting), and a pull request from it would have been listed beside this one, not taken for it.
+        Assert.Equal(2, github.Paths.Count(p => p.Contains("head=alice%3Afix")));
+        Assert.Equal(2, github.Paths.Count(p => p.Contains("head=up%3Afix")));
         github.AssertOnlyReadsOfGitHub();
     }
 
@@ -80,7 +103,10 @@ public sealed class EngineeringGitHubLinkReviewTests : IDisposable
 
         var absent = await Linker(github).DiscoverAsync(Local("fix"));
         Assert.Equal((PrOutcome.Absent, PrReason.NoneOpen, true), (absent.Outcome, absent.Reason, absent.KnownAbsent));
-        Assert.Equal([OpenFrom("alice", "repo", "alice", "fix"), OpenFrom("up", "repo", "alice", "fix")], github.Paths.Where(p => p.Contains("/pulls?")));
+        // The branch as it is pushed, and a branch of its name of the checkout's other remote, each into both.
+        Assert.Equal([OpenFrom("alice", "repo", "alice", "fix"), OpenFrom("up", "repo", "alice", "fix"), OpenFrom("alice", "repo", "up", "fix"), OpenFrom("up", "repo", "up", "fix")], github.Paths.Where(p => p.Contains("/pulls?")));
+        Assert.Equal(["alice:fix", "up:fix"], absent.LookedFor);
+        Assert.Equal(["alice/repo", "up/repo"], absent.LookedIn);
 
         var hidden = await Linker(github.On(OpenFrom("up", "repo", "alice", "fix"), HttpStatusCode.NotFound)).DiscoverAsync(Local("fix"));
         Assert.Equal((PrOutcome.AccessUnknown, false), (hidden.Outcome, hidden.KnownAbsent));
@@ -99,7 +125,7 @@ public sealed class EngineeringGitHubLinkReviewTests : IDisposable
         var absent = await Linker(github).DiscoverAsync(Local("fix"));
 
         Assert.Equal((PrOutcome.Absent, true), (absent.Outcome, absent.KnownAbsent));
-        Assert.Equal([OpenFrom("other", "thing", "other", "fix"), OpenFrom("up", "repo", "other", "fix")], github.Paths.Where(p => p.Contains("/pulls?")));
+        Assert.Equal([OpenFrom("other", "thing", "other", "fix"), OpenFrom("up", "repo", "other", "fix"), OpenFrom("other", "thing", "up", "fix"), OpenFrom("up", "repo", "up", "fix")], github.Paths.Where(p => p.Contains("/pulls?")));
     }
 
     [Fact]
@@ -179,7 +205,10 @@ public sealed class EngineeringGitHubLinkReviewTests : IDisposable
     [Fact]
     public void Only_a_branch_with_no_open_pull_request_is_known_absent_never_a_number_that_isnt_there()
     {
-        Assert.True(PrResolution.Not(PrOutcome.Absent, PrReason.NoneOpen, "none").KnownAbsent);
+        Assert.True(PrResolution.NoneOpen(["alice:fix"], ["alice/repo", "up/repo"]).KnownAbsent);
+        // Not without saying what was looked for and where.
+        Assert.False(PrResolution.Not(PrOutcome.Absent, PrReason.NoneOpen, "none").KnownAbsent);
+        Assert.Throws<ArgumentException>(() => PrResolution.NoneOpen([], ["up/repo"]));
         Assert.False(PrResolution.Not(PrOutcome.Absent, PrReason.NoSuchNumber, "no #4000").KnownAbsent);
         Assert.False(PrResolution.Not(PrOutcome.Absent, PrReason.Unread, "?").KnownAbsent);
         Assert.False(PrResolution.Not(PrOutcome.Incomplete, PrReason.NoneOpen, "?").KnownAbsent);

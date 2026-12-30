@@ -37,11 +37,28 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
     }
 
     /// <summary>The checkout's origin is this repository on GitHub. Nothing is fetched: only its address is kept.</summary>
-    private void Origin(string ownerAndRepo) => repo.Git("remote", "add", "origin", $"https://github.com/{ownerAndRepo}.git");
+    private void Origin(string ownerAndRepo)
+    {
+        repo.Git("remote", "add", "origin", $"https://github.com/{ownerAndRepo}.git");
+        // As after git push -u origin: the two branches these tests ask about have their upstream there, and git has its record of them there.
+        foreach (var branch in new[] { "main", "fix" }) Pushed(repo, branch, "origin");
+    }
+
+    private static void Pushed(TempRepo repo, string branch, string remote)
+    {
+        repo.Git("config", $"branch.{branch}.remote", remote);
+        repo.Git("config", $"branch.{branch}.merge", "refs/heads/" + branch);
+        repo.Git("update-ref", $"refs/remotes/{remote}/{branch}", "HEAD");
+    }
 
     private PrLocal Local(string? branch = "main", string localRepository = "repo-identity-1", string? run = "run1") => new(repo.Root, branch, localRepository, run);
 
-    private PullRequestLinker Linker(FakeGitHub github, TimeProvider? time = null) => new(new GitHubClient(github, credentials, time));
+    /// <summary>Lists of open pull requests a test said nothing of are empty (a branch of the same name is also asked for in each other remote).</summary>
+    private PullRequestLinker Linker(FakeGitHub github, TimeProvider? time = null)
+    {
+        if (github.Otherwise == null && github.Always == null) github.WithEveryOtherListEmpty();
+        return new(new GitHubClient(github, credentials, time));
+    }
 
     private static void NothingToActOn(PrResolution r)
     {
@@ -245,7 +262,7 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
     private string WithBranchOn(string branch, string ownerAndRepo)
     {
         repo.Git("remote", "add", "r-" + branch, $"https://github.com/{ownerAndRepo}.git");
-        repo.Git("config", $"branch.{branch}.remote", "r-" + branch);
+        Pushed(repo, branch, "r-" + branch);
         return repo.Root;
     }
 
@@ -281,12 +298,18 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
 
         Assert.Equal(PrOutcome.Found, found.Outcome);
         Assert.Equal((7, Alice.Node, PrRelation.Head), (found.Link!.Number, found.Link.HeadRepositoryId, found.Binding!.Relation));
-        // It was looked for in the fork and in the repository it was forked from, and then read by its number.
-        Assert.Equal(["/repos/alice/repo", OpenFrom("alice", "repo", "alice", "fix"), OpenFrom("up", "repo", "alice", "fix"), "/repos/up/repo", "/repos/up/repo/pulls/7"], github.Paths);
+        // It was looked for in the fork and in the repository it was forked from; so was a branch of that name of the
+        // checkout's other remote (a branch pushed by hand leaves no setting); and then it was read by its number.
+        Assert.Equal(["/repos/alice/repo", "/repos/up/repo", OpenFrom("alice", "repo", "alice", "fix"), OpenFrom("up", "repo", "alice", "fix"),
+            OpenFrom("alice", "repo", "up", "fix"), OpenFrom("up", "repo", "up", "fix"), "/repos/up/repo/pulls/7"], github.Paths);
 
         // And from bob's checkout, the same list is bob's pull request.
         WithBranchOn("bobs", "bob/repo");
         repo.Git("config", "branch.fix.remote", "r-bobs");
+        repo.Git("update-ref", "refs/remotes/r-bobs/fix", "HEAD");
+        // With alice's fork still a remote here, her fix would be listed beside bob's and neither taken: a checkout of bob's alone.
+        Assert.Equal(PrOutcome.Ambiguous, (await Linker(github.On(OpenFrom("bob", "repo", "bob", "fix"), List()).On(OpenFrom("up", "repo", "bob", "fix"), both)).DiscoverAsync(Local("fix"))).Outcome);
+        repo.Git("remote", "remove", "r-fix");
         github.On(OpenFrom("bob", "repo", "bob", "fix"), List()).On(OpenFrom("up", "repo", "bob", "fix"), both);
         var bobs = await Linker(github).DiscoverAsync(Local("fix"));
         Assert.Equal((9, Bob.Node), (bobs.Link!.Number, bobs.Link.HeadRepositoryId));
@@ -725,7 +748,8 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
         var mixed = Network().On(checks, HttpStatusCode.Forbidden).On(actions, none.DeepClone()).On(reviews, new JsonArray());
         var some = await Probed(mixed);
         Assert.Equal((CapabilityState.Available, CapabilityState.Denied, GitHubStatus.Forbidden, CapabilityState.Available), (some[GitHubCapability.MetadataRead].State, some[GitHubCapability.ChecksRead].State, some[GitHubCapability.ChecksRead].Reason, some[GitHubCapability.ReviewRead].State));
-        Assert.Equal(["/repos/up/repo/pulls/7", checks, actions, reviews], mixed.Paths);
+        // The repository first: that the checkout still reaches it, by its id.
+        Assert.Equal(["/repos/up/repo", "/repos/up/repo/pulls/7", checks, actions, reviews], mixed.Paths);
         mixed.AssertOnlyReadsOfGitHub();
 
         // Checks are read and Actions runs are not: the one capability is not there, and says which half.
@@ -734,10 +758,10 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
         Assert.Contains("Actions", half[GitHubCapability.ChecksRead].Message);
 
         // Not found, asked too often and no answer tell nothing: unknown, each with why.
-        var told = await Probed(Network().On(checks, HttpStatusCode.TooManyRequests).On(reviews, HttpStatusCode.NotFound).On("/repos/up/repo/pulls/7", HttpStatusCode.BadGateway));
+        var told = await Probed(Network().On(checks, HttpStatusCode.NotFound).On(reviews, HttpStatusCode.TooManyRequests).On("/repos/up/repo/pulls/7", HttpStatusCode.BadGateway));
         Assert.Equal((CapabilityState.Unknown, GitHubStatus.ServerError), (told[GitHubCapability.MetadataRead].State, told[GitHubCapability.MetadataRead].Reason));
-        Assert.Equal((CapabilityState.Unknown, GitHubStatus.RateLimited), (told[GitHubCapability.ChecksRead].State, told[GitHubCapability.ChecksRead].Reason));
-        Assert.Equal((CapabilityState.Unknown, GitHubStatus.NotFound), (told[GitHubCapability.ReviewRead].State, told[GitHubCapability.ReviewRead].Reason));
+        Assert.Equal((CapabilityState.Unknown, GitHubStatus.NotFound), (told[GitHubCapability.ChecksRead].State, told[GitHubCapability.ChecksRead].Reason));
+        Assert.Equal((CapabilityState.Unknown, GitHubStatus.RateLimited), (told[GitHubCapability.ReviewRead].State, told[GitHubCapability.ReviewRead].Reason));
         Assert.All(GitHubCapability.All.Except(GitHubCapability.Reads), c => Assert.Equal(CapabilityState.Unknown, told[c].State));
     }
 
@@ -758,6 +782,7 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
                 var sent = request.Headers.Authorization!.ToString();
                 var routed = with(sent, Network().On(OpenFrom("alice", "repo", "alice", "fix"), List()));
                 routed.Always = null;
+                routed.WithEveryOtherListEmpty();
                 return new HttpMessageInvoker(routed).SendAsync(new HttpRequestMessage(request.Method, request.RequestUri), ct);
             };
             return github;

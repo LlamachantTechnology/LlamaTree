@@ -99,7 +99,7 @@ public class EngineeringGitHubScrubTests
         var shown = GitHubJson.Shown($"Fix{unseen}{unseen}{unseen} approved by up/repo{unseen}");
 
         Assert.DoesNotContain(unseen, shown);
-        Assert.Equal("Fix   approved by up/repo", shown);
+        Assert.Equal("Fix    approved by up/repo", shown);
         // What scripts and emoji are written with stays.
         Assert.Equal("نمی\u200cخواهم 👩\u200d💻 é 日本", GitHubJson.Shown("نمی\u200cخواهم 👩\u200d💻 é 日本"));
     }

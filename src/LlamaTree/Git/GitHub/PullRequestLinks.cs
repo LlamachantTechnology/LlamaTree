@@ -63,7 +63,7 @@ internal sealed record PrLocal(string Root, string? Branch, string LocalReposito
 /// <param name="Outcome"><see cref="PrOutcome.Found"/> (a GitHub repository, in <paramref name="Host"/>), <see cref="PrOutcome.Unsupported"/> or <see cref="PrOutcome.Incomplete"/>.</param>
 /// <param name="Reason">A <see cref="PrReason"/>.</param>
 /// <param name="Host">The remote, when it is one a pull request can be linked on.</param>
-/// <param name="Push">The repository the branch is pushed to, when that is on GitHub too: where a pull request from the branch has its head.</param>
+/// <param name="Push">The repository the branch is pushed to, when that is known for a fact (a setting names the remote, and git has a record of the branch there) and it is on GitHub too: where a pull request from the branch has its head. Null when it wasn't asked for.</param>
 /// <param name="PushBranch">The name the branch is pushed under there.</param>
 /// <param name="PushReason">Why where the branch is pushed isn't known (a <see cref="PrReason"/>); null when it is.</param>
 /// <param name="PushMessage">That, in words.</param>
@@ -197,19 +197,30 @@ internal sealed class PrResolution
     /// <summary>Every capability, each by itself. Only reading the pull request is decided by looking for it.</summary>
     public IReadOnlyList<CapabilityFact> Capabilities { get; }
 
-    /// <summary>Not there yet (second review of G1).</summary>
+    /// <summary>
+    /// When the branch has no open pull request (<see cref="KnownAbsent"/>): whose branches were asked for, as
+    /// "owner:branch": the one the branch is pushed as, and a branch of its name in each other GitHub remote of the
+    /// checkout. Empty for every other outcome. For showing to the person before anything is made on the strength of it.
+    /// </summary>
     public IReadOnlyList<string> LookedFor { get; private init; } = [];
-    /// <summary>Not there yet (second review of G1).</summary>
+    /// <summary>
+    /// When the branch has no open pull request: every repository whose list of open pull requests was read whole,
+    /// as "owner/name". Those and no others: not forks of them that are no remote of the checkout (they can't be
+    /// enumerated), nor a repository between a fork and the one GitHub names as its parent or its source.
+    /// </summary>
     public IReadOnlyList<string> LookedIn { get; private init; } = [];
 
     /// <summary>The link to confirm, or null: there is none to watch, repair or act on unless one pull request was found.</summary>
     public PrLink? Link => Binding?.Link;
     /// <summary>
-    /// The branch has no open pull request: every list one could be in was read whole, and none is from it. This is
-    /// what a draft may later be made on, so it is false for every way of not finding out, and false too for a number
-    /// that isn't there (<see cref="PrReason.NoSuchNumber"/>), which says nothing of the branch.
+    /// The branch has no open pull request, as far as can be known: where it is pushed is known for a fact (a setting
+    /// names the remote, and git has a record of the branch there), and the lists in <see cref="LookedIn"/> were each
+    /// read whole for <see cref="LookedFor"/> with none from it. This is what a draft may later be made on, so it is
+    /// false for every way of not finding out, and false too for a number that isn't there
+    /// (<see cref="PrReason.NoSuchNumber"/>), which says nothing of the branch. It covers what those two lists say
+    /// and no more: show them to the person before making anything.
     /// </summary>
-    public bool KnownAbsent => Outcome == PrOutcome.Absent && Reason == PrReason.NoneOpen;
+    public bool KnownAbsent => Outcome == PrOutcome.Absent && Reason == PrReason.NoneOpen && LookedFor.Count > 0 && LookedIn.Count > 0;
 
     /// <summary>
     /// The person's confirmation of what was found, as the command a run takes: sent only when they have said yes to
@@ -228,6 +239,13 @@ internal sealed class PrResolution
     public static PrResolution Not(string outcome, string reason, string message, IReadOnlyList<PrCandidate>? candidates = null, DateTimeOffset? resetAt = null, CapabilityFact? metadata = null) =>
         outcome == PrOutcome.Found || !PrOutcome.All.Contains(outcome) ? throw new ArgumentException("A pull request is found only with its binding.", nameof(outcome))
         : new(outcome, reason, message, null, candidates ?? [], resetAt, metadata == null ? CapabilityFact.NoneProbed() : [.. CapabilityFact.NoneProbed().Select(c => c.Capability == metadata.Capability ? metadata : c)]);
+
+    /// <summary>No open pull request from any of <paramref name="lookedFor"/> into any of <paramref name="lookedIn"/>, each list read whole: the one outcome that is <see cref="KnownAbsent"/>.</summary>
+    public static PrResolution NoneOpen(IReadOnlyList<string> lookedFor, IReadOnlyList<string> lookedIn) =>
+        lookedFor.Count == 0 || lookedIn.Count == 0 ? throw new ArgumentException("There is none only of what was looked for, where it was looked for.")
+        : new(PrOutcome.Absent, PrReason.NoneOpen,
+            $"GitHub lists no open pull request from {string.Join(", ", lookedFor)} into {string.Join(", ", lookedIn)}. Not looked in: forks of {(lookedIn.Count == 1 ? "that repository" : "those")} that are no remote of this checkout, and any repository between a fork and what GitHub names as its parent.",
+            null, [], null, CapabilityFact.NoneProbed()) { LookedFor = [.. lookedFor], LookedIn = [.. lookedIn] };
 
     private static IReadOnlyList<CapabilityFact> Metadata(string state, string reason, string message) =>
         [.. CapabilityFact.NoneProbed().Select(c => c.Capability == GitHubCapability.MetadataRead ? new CapabilityFact(c.Capability, state, reason, message) : c)];
