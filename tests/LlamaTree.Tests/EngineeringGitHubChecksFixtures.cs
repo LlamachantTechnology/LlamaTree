@@ -17,6 +17,9 @@ internal sealed class ChecksCase
     public string Head { get; set; } = HeadA;
     public string Base { get; set; } = BaseSha;
     public string Lifecycle { get; set; } = PrLifecycle.Open;
+    public bool Draft { get; set; }
+    /// <summary>Why a detail was not read whole, where it is not that there was more than is read.</summary>
+    public Dictionary<string, string> DetailReason { get; } = [];
     public List<PrCheck> Checks { get; } = [];
     public List<PrRunAttempt> Attempts { get; } = [];
     public List<GitHubCheckRun> Runs { get; } = [];
@@ -162,7 +165,7 @@ internal sealed class ChecksCase
         return this;
     }
 
-    public PrSnapshot Snapshot(long sequence = 1) => PrSnapshot.Of(PrScene.Link.Fingerprint, Head, Base, null, Lifecycle, false,
+    public PrSnapshot Snapshot(long sequence = 1) => PrSnapshot.Of(PrScene.Link.Fingerprint, Head, Base, null, Lifecycle, Draft,
         [
             .. PrSource.Observed.Select(s => Short.GetValueOrDefault(s) ?? PrScene.Whole(s)),
             PolicyStatus ?? (PolicyRead ? PrScene.Whole(PrSource.Policy) : new PrSourceStatus(PrSource.Policy, PrSourceState.Denied, "http403", "What GitHub requires of the branch is not known.")),
@@ -173,13 +176,13 @@ internal sealed class ChecksCase
     public PrObservation Observation()
     {
         var side = new GitHubRepoRef(Up.Id, Up.Node, Up.Owner, Up.Name);
-        var pull = new GitHubPull(Number, NodeId, Lifecycle == PrLifecycle.Open ? "open" : "closed", Lifecycle == PrLifecycle.Merged, false, "A fix", "https://github.com/up/repo/pull/7",
+        var pull = new GitHubPull(Number, NodeId, Lifecycle == PrLifecycle.Open ? "open" : "closed", Lifecycle == PrLifecycle.Merged, Draft, "A fix", "https://github.com/up/repo/pull/7",
             new GitHubPullSide("fix", Head, "alice", new GitHubRepoRef(Alice.Id, Alice.Node, Alice.Owner, Alice.Name)), new GitHubPullSide("main", Base, "up", side));
         return new(new GitHubPullState(pull, null, true), [.. Runs], [.. Suites], [.. Annotations], [.. Statuses], [.. WorkflowRuns], [], [], [], [], [], PolicyRead ? Policy : null, ProjectHanded ?? Project,
             [
                 AnnotationsRead ? PrScene.Whole(PrDetail.Annotations) : new PrSourceStatus(PrDetail.Annotations, PrSourceState.Truncated, "checkLimit", "Not all of them were read."),
                 .. new[] { PrDetail.CheckSuites, PrDetail.CombinedStatus }.Where(d => !DetailShort.TryGetValue(d, out var state) || state != null)
-                    .Select(d => DetailShort.TryGetValue(d, out var state) ? new PrSourceStatus(d, state!, "pageLimit", "It was not read to the end.") : PrScene.Whole(d)),
+                    .Select(d => DetailShort.TryGetValue(d, out var state) ? new PrSourceStatus(d, state!, DetailReason.GetValueOrDefault(d) ?? "pageLimit", "It was not read to the end.") : PrScene.Whole(d)),
             ]) { Link = ObservedLink, Cuts = CutsSaid ? [.. Short.Values.Select(c => new GitHubCut(c.Source, c.State, c.Reason ?? c.State, Clears.GetValueOrDefault(c.Source) ?? GitHubClears.Of(c.Reason)))] : [] };
     }
 

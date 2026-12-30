@@ -130,6 +130,8 @@ internal static class PrChecksReason
     /// <summary>Both lists are known (or the project keeps none) and nothing is required: nothing is said to have passed.</summary>
     public const string NothingRequired = "nothingRequired";
     public const string AllRequiredPassed = "allRequiredPassed";
+    /// <summary>Everything required is met, and at least one of the checks GitHub alone requires is met by a skip (or, where that is turned on, by ending neutral) and not by a pass. It counts as GitHub counts it, and is never worded as passed.</summary>
+    public const string RequiredMetBySkip = "requiredMetBySkip";
 
     /// <summary>The code for something required being in <paramref name="state"/> (a <see cref="PrCheckState"/>): "requiredFailed", "requiredMissing", ….</summary>
     public static string Required(string state) => "required" + (state.Length == 0 ? "" : char.ToUpperInvariant(state[0]) + state[1..]);
@@ -204,6 +206,9 @@ internal sealed record PrCheckFact(string Key, string Source, string Producer, s
 {
     /// <summary>The digest of its name as GitHub gave it, where every delivery of it has one and the same; null where that is not known. What a name is compared by: <see cref="Name"/> is the name made fit to show.</summary>
     public string? NameDigest { get; init; }
+    /// <summary><see cref="Workflow"/> and <see cref="Producer"/> as they may be shown (<see cref="PrShown.Name"/>). The two themselves are GitHub's text as it came, for comparing, and are never put on a page or into a sentence.</summary>
+    public string WorkflowShown { get; init; } = "";
+    public string ProducerShown { get; init; } = "";
     /// <summary><see cref="Name"/> as it is put into a sentence or shown to a person (<see cref="PrShown.Name"/>): the name itself is data to compare, and is someone else's text.</summary>
     public string Shown => PrShown.Name(Name);
 }
@@ -327,6 +332,10 @@ internal sealed record PrChecksDecision(string State, string Reason, IReadOnlyLi
     /// <see cref="AlsoRequired"/> are there is not known, and that is all it says.
     /// </summary>
     public bool ReviewsRead { get; init; }
+    /// <summary>Whether the pull request is a draft. It changes nothing of what the checks come to, and is said in a note.</summary>
+    public bool Draft { get; init; }
+    /// <summary><see cref="Disagreements"/> as they may be shown (<see cref="PrShown.Name"/>), in the same order.</summary>
+    public IReadOnlyList<string> DisagreementsShown { get; init; } = [];
 
     /// <summary><see cref="Why"/> for a page that takes HTML (<see cref="PrShown.Html"/>); <see cref="Why"/> itself is for what shows Markdown or plain text.</summary>
     public string WhyHtml => PrShown.Html(Why);
@@ -335,4 +344,8 @@ internal sealed record PrChecksDecision(string State, string Reason, IReadOnlyLi
 }
 
 /// <summary>A workflow run GitHub could not start: its id, the go, and the workflow's name and event as GitHub gave them (a name is someone else's text).</summary>
-internal sealed record PrUnstartedRun(string RunId, int Attempt, string? Workflow, string? Event);
+internal sealed record PrUnstartedRun(string RunId, int Attempt, string? Workflow, string? Event)
+{
+    /// <summary><see cref="Workflow"/> as it may be shown (<see cref="PrShown.Name"/>).</summary>
+    public string WorkflowShown { get; init; } = "";
+}

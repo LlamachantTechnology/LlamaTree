@@ -65,6 +65,12 @@ internal static class PrFeedbackReason
     public const string CredentialUnknown = "credentialUnknown";
     /// <summary>The file it is on, or the file that one was renamed from or to, is one no comment gets changed (<see cref="PullRequestProtected"/>), though the other name is an ordinary one.</summary>
     public const string ProtectedRename = "protectedRename";
+    /// <summary>More was written on it by the reviewers the person named than a proposal carries (<see cref="PullRequestFeedback.MaxQuotedPerItem"/> comments of one thread, <see cref="PullRequestFeedback.MaxQuoted"/> of one proposal): what was asked last may take back what was asked first, and that is not read out of words here. The lead's.</summary>
+    public const string LongThread = "longThread";
+    /// <summary>The comment it begins with was last changed by another account than its author's: it is not known to be the named reviewer's words.</summary>
+    public const string EditedByAnother = "editedByAnother";
+    /// <summary>The comment it begins with is hidden on GitHub (minimised).</summary>
+    public const string Minimized = "minimized";
     /// <summary>It could not be read as the shape that is read.</summary>
     public const string Malformed = "malformed";
     // the lead has to decide
@@ -220,6 +226,9 @@ internal sealed record PrChanges(string Head, string Base, IReadOnlyList<PrChang
 /// <summary>A piece of feedback as it was when last seen: enough to say how it differs now.</summary>
 internal sealed record PrFeedbackSeen(string Kind, string Id, string Version, bool? Resolved, string? State, string Bodies, int Comments, bool Answered);
 
+/// <summary>What GitHub says of one comment on a line beside its words, where the reading has it: whether it was last changed by another account than its author's, and whether it is hidden there (minimised). Neither is a named reviewer's request.</summary>
+internal sealed record PrCommentFact(string CommentId, bool EditedByAnother = false, bool Minimized = false);
+
 /// <summary>What is asked.</summary>
 /// <param name="Freshness">A <see cref="PrFreshness"/>, as the watch says it.</param>
 /// <param name="Changes">The change's files and hunks, when they are at hand. Without them no comment is known to be on a current hunk.</param>
@@ -228,7 +237,11 @@ internal sealed record PrFeedbackSeen(string Kind, string Id, string Version, bo
 /// <param name="Address">Where the pull request's page is, for links back to what was said.</param>
 /// <param name="Head">The head that is asked about, when whoever asks knows one; and <paramref name="Base"/> the base.</param>
 internal sealed record PrFeedbackAsk(PrSnapshot? Snapshot, PrObservation? Observation, string Freshness, PrFeedbackSettings Settings, PrChanges? Changes = null, IReadOnlyList<PrFeedbackSeen>? Previous = null,
-    IReadOnlyList<string>? Known = null, PrAddress? Address = null, string? Head = null, string? Base = null, PrLink? Link = null);
+    IReadOnlyList<string>? Known = null, PrAddress? Address = null, string? Head = null, string? Base = null, PrLink? Link = null)
+{
+    /// <summary>What GitHub says of single comments on lines beside their words (<see cref="PrCommentFact"/>), by the comment's id; null or empty where the reading has none. Until the reader's own records carry the two facts, whoever asks hands them over here.</summary>
+    public IReadOnlyList<PrCommentFact>? Marked { get; init; }
+}
 
 /// <summary>One review, one thread of comments on a line, or one comment of the conversation, as it stands.</summary>
 /// <param name="Ref">What it is known by: its kind, GitHub's id and a version that changes whenever it does.</param>
@@ -255,6 +268,12 @@ internal sealed record PrFeedbackItem(FeedbackRef Ref, string AuthorId, string A
     public IReadOnlyList<string> Mentions { get; init; } = [];
     /// <summary>What it is known by whatever it says now and whichever head it is on: a digest of the link, its kind and GitHub's id.</summary>
     public string Identity { get; init; } = "";
+    /// <summary><see cref="Path"/> and <see cref="File"/> as they may be shown (<see cref="PrShown.Name"/>); "" where there is none. The two themselves are GitHub's text as it came, for comparing and for git, and are never put on a page or into a sentence.</summary>
+    public string PathShown { get; init; } = "";
+    public string FileShown { get; init; } = "";
+    /// <summary>How many comments of the reviewers the person named are on it, and how many comments of anyone on it are not among <see cref="Quoted"/>.</summary>
+    public int NamedComments { get; init; }
+    public int QuotedMore { get; init; }
 }
 
 /// <summary>
@@ -282,6 +301,14 @@ internal sealed record PrTaskProposal(string Key, string Link, string Head, stri
     public bool Carried { get; init; }
     /// <summary>What others wrote on the same threads: attributed, shown beside, and no part of what is asked. Never put into a task's text.</summary>
     public IReadOnlyList<PrQuoted> AlsoSaid { get; init; } = [];
+    /// <summary><see cref="PermittedFiles"/> as they may be shown (<see cref="PrShown.Name"/>), in the same order. <see cref="PermittedFiles"/> is for comparing and for git, and is never put on a page or into a sentence.</summary>
+    public IReadOnlyList<string> PermittedFilesShown { get; init; } = [];
+    /// <summary>Whether the pull request is a draft. Whether anything is done for a draft is for whoever acts to decide; it is said here so that it is decided knowingly.</summary>
+    public bool Draft { get; init; }
+    /// <summary>How many comments of the named reviewers on its threads are not among <see cref="Quoted"/>. The first and the latest of each thread are carried before any between.</summary>
+    public int NotCarried { get; init; }
+    /// <summary>What whoever takes it up is told beside, in LlamaTree's words: that it is a draft, how much is not carried.</summary>
+    public IReadOnlyList<string> Notes { get; init; } = [];
 }
 
 /// <summary>Something a person or the lead is asked to decide. No code is changed for it.</summary>
@@ -291,6 +318,9 @@ internal sealed record PrDecisionRequest(string Key, string To, string Reason, I
 {
     /// <summary>How many more pieces it is about than <see cref="Feedback"/> lists.</summary>
     public int More { get; init; }
+    /// <summary>For the lead: GitHub's number for every named reviewer who wrote on the pieces it is about, and how many comments of theirs are on them (all of them, carried or not).</summary>
+    public IReadOnlyList<string> Authors { get; init; } = [];
+    public int Comments { get; init; }
     public const string Lead = "lead", Person = "person";
 }
 
@@ -348,6 +378,8 @@ internal sealed record PrFeedbackSorted(string State, string? Reason, string Why
     public bool DescriptionRead { get; init; }
     /// <summary>What the description touches on (<see cref="PrMention"/>). A label for a person.</summary>
     public IReadOnlyList<string> DescriptionMentions { get; init; } = [];
+    /// <summary>Whether the pull request is a draft.</summary>
+    public bool Draft { get; init; }
 }
 
 /// <summary>How feedback chosen earlier (for a proposal, for a repair) stands against a later sorting.</summary>

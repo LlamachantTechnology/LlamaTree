@@ -15,6 +15,14 @@ internal static class PrShown
 {
     /// <summary>The most of a name that is shown.</summary>
     public const int MaxName = 80;
+    /// <summary>The most of one text that is looked through for a credential's shape. What is longer is taken to be cut there: what is beyond was not looked at, and that is said.</summary>
+    public const int MaxLooked = 8192;
+
+    /// <summary>For tests alone: what is asked in place of the journal's detector whether a text has a credential's shape, in the flow of control that set it. It may throw.</summary>
+    internal static readonly AsyncLocal<Func<string, bool>?> DetectorInTests = new();
+
+    /// <summary>A sentence of LlamaTree's cut to <paramref name="max"/> characters. The one cut for every sentence that may have a name in it.</summary>
+    public static string Cut(string? text, int max) => text == null ? "" : text.Length <= max ? text : text[..(char.IsHighSurrogate(text[max - 2]) ? max - 2 : max - 1)] + "…";
 
     private static bool Unseen(Rune rune) =>
         Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned

@@ -64,6 +64,8 @@ internal static class PrRepairHold
     public const string NotRequired = "notRequired";
     /// <summary>It is not one delivery of one check (several results stand), so there is nothing single to repair for.</summary>
     public const string NoSingleCheck = "noSingleCheck";
+    /// <summary>What there is to show of this one check could not be sorted: it is listed all the same, as a failure nothing is known of.</summary>
+    public const string NotSorted = "notSorted";
 }
 
 /// <summary>The checks of the base's own commit, as someone read them, for comparing with.</summary>
@@ -115,9 +117,17 @@ internal sealed record PrFailureFact(string Check, string Name, string Producer,
 {
     /// <summary><see cref="Name"/> as it is put into a sentence or shown to a person (<see cref="PrShown.Name"/>): the name itself is data to compare, someone else's text, and is never shown as it is.</summary>
     public string Shown => PrShown.Name(Name);
+    /// <summary><see cref="Producer"/> as it may be shown (<see cref="PrShown.Name"/>).</summary>
+    public string ProducerShown { get; init; } = "";
 }
 
 /// <summary>Every check that did not pass, sorted.</summary>
 /// <param name="Binding">The <see cref="PrChecksDecision.Binding"/> it was worked out from: it is of that and of nothing later.</param>
 /// <param name="Current">Whether that decision was of a reading to go by. When not, nothing is eligible.</param>
-internal sealed record PrTriage(string Binding, bool Current, IReadOnlyList<PrFailureFact> Failures);
+internal sealed record PrTriage(string Binding, bool Current, IReadOnlyList<PrFailureFact> Failures)
+{
+    /// <summary>Whether the pull request is a draft, as the decision said.</summary>
+    public bool Draft { get; init; }
+    /// <summary>Why the failures could not be sorted at all, where they could not: then <see cref="Failures"/> being empty says nothing of there being none. Null otherwise.</summary>
+    public string? Problem { get; init; }
+}
