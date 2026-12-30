@@ -131,6 +131,12 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// </summary>
     public AppVouchedGo? Vouched(AppGoObserved? go) => AppVouchedGo.Of(this, go);
 
+    /// <summary>The host's word about a go whose application it started, however the go ended; null for one that started nothing, and for a report this host does not vouch for.</summary>
+    public IAppVouched? Started(AppSessionReport? report) => null;
+
+    /// <summary>For a test: what asking the application who it is came to, changed on its way in.</summary>
+    internal Func<string, string>? Challenged { get; init; }
+
     /// <summary>
     /// Builds once, for several sessions to start from (<see cref="AppSessionRequest.Build"/>): the commit copied
     /// out and built as any session builds it, and never started. It runs the commit's build as the person, so it

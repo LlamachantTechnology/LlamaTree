@@ -25,6 +25,27 @@ public partial class EngineeringApplicationSessionTests
     private static ScenarioRef WithIdentity(ScenarioRef a, string? identity) =>
         new() { Id = a.Id, Version = a.Version, Digest = a.Digest, Required = a.Required, Role = a.Role, Approval = a.Approval, At = a.At, By = a.By, Identity = identity };
 
+    /// <summary>
+    /// What the host says of a go whose application it started and that did not end whole: which go, of what, how it
+    /// was put away and what the host saw of the application (<paramref name="trouble"/>), with no build and no
+    /// process; under the host's check value, and never to be had as a whole go.
+    /// </summary>
+    private static void StartedAs(AppSessions host, AppSessionReport report, AppSessionRequest request, string? trouble)
+    {
+        var started = host.Started(report);
+        Assert.NotNull(started);
+        Assert.Equal((report.InvocationId, report.SessionId, request.Commit, request.Pinned.Spec.Profile, request.Pinned.Identity, (string?)null, (string?)null, report.Cleanup, trouble),
+            (started.InvocationId, started.SessionId, started.Commit, started.Profile, started.Identity, started.Build, started.Process, started.Cleanup, started.Trouble));
+        Assert.True(started.Sequence > 0 && started.Tree.Length == 40 && started.Purpose == request.Purpose && started.RunId == (request.RunId ?? ""), "the rest of what it says");
+        Assert.True(report.Go == null && host.Vouched(report.NotWhole) == null, "A go that did not end whole was to be had as a whole one.");
+        foreach (var altered in new[]
+        {
+            report.NotWhole! with { Whole = true }, report.NotWhole with { Trouble = trouble == AppHostTrouble.Ended ? null : AppHostTrouble.Ended }, report.NotWhole with { Cleanup = AppCleanup.Failed },
+            report.NotWhole with { Sequence = report.NotWhole.Sequence + 1 }, report.NotWhole with { Build = "sha256:" + new string('0', 64) },
+        })
+            Assert.True(host.Started(report with { NotWhole = altered }) == null && host.Vouched(altered) == null);
+    }
+
     // ---------------------------------------------------------------- 1: a limit, however the driver ends
 
     [BookingSampleFact]
@@ -132,6 +153,7 @@ public partial class EngineeringApplicationSessionTests
         {
             var (stage, report) = await PreparedWithAsync(host, Asked(plain with { InvocationId = NewGo(), Approved = WithIdentity(plain.Approved, identity) }));
             Assert.Equal((AppSessionStage.Created, AppSessionOutcome.Refused, AppSessionReason.NotApproved, ""), (stage, report.Outcome, report.Reason, report.Root));
+            Assert.Null(host.Started(report));   // nothing was started, so the host has nothing to say of a go
             await using var build = await host.BuildOnceAsync(Asked(plain with { InvocationId = NewGo(), Approved = WithIdentity(plain.Approved, identity) }));
             Assert.Equal((AppSessionOutcome.Refused, AppSessionReason.NotApproved, (AppSessionBuild?)null), (build.Report.Outcome, build.Report.Reason, build.Report.Build));
         }

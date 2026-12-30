@@ -242,6 +242,10 @@ internal sealed record AppGoObserved(string InvocationId, string SessionId, stri
     public string? AttemptId { get; init; }
     /// <summary>Where the go comes among the goes this installation's host started (<see cref="AppSessionStore.NextGo"/>): taken as its application was started, and greater for a later one.</summary>
     public long Sequence { get; init; }
+    /// <summary>Whether the go went as a go does: its driver ran to its end, in time, against the one application. False for a go that was started and did not, which says no build and no process.</summary>
+    public bool Whole { get; init; } = true;
+    /// <summary>For a go that did not end whole: an <see cref="AppHostTrouble"/> where the host itself saw the application not run as it should; null otherwise.</summary>
+    public string? Trouble { get; init; }
 
     /// <summary>Everything the host's check value is made of: every part of the go but the value itself.</summary>
     internal JsonObject Signed() => new()
@@ -265,7 +269,7 @@ internal sealed record AppGoObserved(string InvocationId, string SessionId, stri
 /// tree, the profile and the approved identity, which build and which process answered, how the session was put
 /// away, what the go was for and whose it was, and where it comes among the host's goes.
 /// </summary>
-internal sealed class AppVouchedGo
+internal sealed class AppVouchedGo : IAppVouched
 {
     private AppVouchedGo(AppGoObserved go) => Go = go;
 
@@ -283,18 +287,21 @@ internal sealed class AppVouchedGo
     /// <summary>The <see cref="AppPinned.Identity"/> it ran under.</summary>
     public string Identity => Go.Identity ?? "";
     /// <summary>Which build answered (<see cref="AppObserved.Build"/>) and as which process (<see cref="AppObserved.Process"/>).</summary>
-    public string Build => Go.Build;
-    public string Process => Go.Process;
-    public AppObserved Observed => new(Go.Process, Go.Build);
+    public string? Build => Go.Build.Length > 0 ? Go.Build : null;
+    public string? Process => Go.Process.Length > 0 ? Go.Process : null;
+    public AppObserved Observed => new(Process, Build);
     /// <summary>An <see cref="AppCleanup"/>.</summary>
     public string Cleanup => Go.Cleanup ?? AppCleanup.NotRun;
     /// <summary>A <see cref="CheckPurpose"/>.</summary>
     public string Purpose => Go.Purpose ?? "";
-    public string? RunId => Go.RunId;
-    public string? TaskId => Go.TaskId;
-    public string? AttemptId => Go.AttemptId;
+    public string RunId => Go.RunId ?? "";
+    public string TaskId => Go.TaskId ?? "";
+    public string AttemptId => Go.AttemptId ?? "";
     /// <summary>The host's own count (<see cref="AppGoObserved.Sequence"/>): a later go has a greater one.</summary>
     public long Sequence => Go.Sequence;
+    /// <summary>Whether the go ended whole (<see cref="AppGoObserved.Whole"/>), and where it didn't, what the host saw of the application (<see cref="AppGoObserved.Trouble"/>).</summary>
+    public bool Whole => Go.Whole;
+    public string? Trouble => Go.Trouble;
 }
 
 /// <summary>
@@ -560,6 +567,8 @@ internal sealed record AppSessionReport(string SessionId, string InvocationId, s
     public IReadOnlyList<string> Unverified { get; init; } = [];
     /// <summary>Which build answered this go and as which process, in a form the host vouches for; null unless the driver ran to its end, within its time, against the one application and it was that application before and after. Read after the session was stopped, it says how the session was put away (<see cref="AppGoObserved.Cleanup"/>). Whoever judges goes is given it through <see cref="AppSessions.Vouched"/> and by no other way.</summary>
     public AppGoObserved? Go { get; init; }
+    /// <summary>For a go whose application was started and that did not end whole: what the host says of it, in the same vouched form, with no build and no process. Null for a whole go, for one that started nothing, and before the session was stopped.</summary>
+    public AppGoObserved? NotWhole { get; init; }
 
     public JsonObject ToJson() => new()
     {

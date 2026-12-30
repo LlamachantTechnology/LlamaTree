@@ -323,7 +323,7 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         Assert.NotNull(vouched);
         Assert.Equal((request.InvocationId, report.SessionId, request.Commit, report.Build.Tree, request.Pinned.Spec.Profile, request.Pinned.Identity, report.Observed.Build, report.Observed.Process),
             (vouched.InvocationId, vouched.SessionId, vouched.Commit, vouched.Tree, vouched.Profile, vouched.Identity, vouched.Build, vouched.Process));
-        Assert.Equal((AppCleanup.Complete, CheckPurpose.Diagnostic, (string?)null, (string?)null, (string?)null), (vouched.Cleanup, vouched.Purpose, vouched.RunId, vouched.TaskId, vouched.AttemptId));
+        Assert.Equal((AppCleanup.Complete, CheckPurpose.Diagnostic, "", "", ""), (vouched.Cleanup, vouched.Purpose, vouched.RunId, vouched.TaskId, vouched.AttemptId));   // a person's own look is no run's
         Assert.True(vouched.Sequence > 0);
         foreach (var altered in new[]
         {
@@ -332,6 +332,11 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         })
             Assert.True(host.Vouched(altered) == null && !host.Vouches(altered));
         Assert.Null(host.Vouched(null));
+        // The host's word about every go it started is, for a go that ended whole, that same go.
+        var byHost = host.Started(report);
+        Assert.Equal((go.InvocationId, go.Build, go.Process, (string?)null, AppCleanup.Complete, vouched.Sequence), (byHost?.InvocationId, byHost?.Build, byHost?.Process, byHost?.Trouble, byHost?.Cleanup, byHost?.Sequence ?? 0));
+        Assert.Null(report.NotWhole);
+        Assert.Null(host.Started(null));
         Assert.Null(new AppSessions(Sessions, Path.Combine(temp.Path, "another host")).Vouched(go));
         NothingLeft(host, report);
         // Nobody's working folder was built in: the repository's own has no build in it.
@@ -796,7 +801,8 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         var host = Host();
         // A fixture the profile offers and the service has no seed for: it says so and ends with 2.
         var called = false;
-        var report = await RunAsync(host, await RequestAsync(scenario: Approved(fixture: "empty")), (_, _) => { called = true; return Task.CompletedTask; });
+        var request = await RequestAsync(scenario: Approved(fixture: "empty"));
+        var report = await RunAsync(host, request, (_, _) => { called = true; return Task.CompletedTask; });
         Assert.True(report.Outcome == AppSessionOutcome.StartupFailed, report.Why + report.BuildOutput);
         Assert.Equal((AppSessionReason.EarlyExit, AppCompletion.Unavailable, AppCleanup.Complete, 2), (report.Reason, report.Completion, report.Cleanup, report.ExitCode));
         Assert.Contains("booking-service:", report.Why);
@@ -804,6 +810,8 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         Assert.False(called);
         Assert.Null(report.Observed.Process);
         Assert.NotNull(report.Observed.Build);   // what was built is known; that it ran is not
+        // The host's own word about the go it started: the application never became ready.
+        StartedAs(host, report, request, AppHostTrouble.NotReady);
         NothingLeft(host, report);
         await AnswersAsync(decoy);
     }
@@ -823,6 +831,7 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         Assert.True(report.BuildOutputDropped > 0, "The build printed less than was kept.");
         Assert.True(report.BuildOutput.Length < 2 * (200 + 300) + 200, report.BuildOutput.Length.ToString());
         Assert.Equal(0, report.Build!.ExitCode);   // kept short, and not held up
+        StartedAs(host, report, request, AppHostTrouble.NotReady);
         NothingLeft(host, report);
     }
 
@@ -1214,7 +1223,8 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
     {
         var host = Host();
         // The driver ends the application's process (its own session's, by the number it was given) and goes on waiting.
-        var report = await RunAsync(host, await RequestAsync(), async (bound, ct) =>
+        var request = await RequestAsync();
+        var report = await RunAsync(host, request, async (bound, ct) =>
         {
             using var p = Process.GetProcessById(bound.ProcessId);
             Assert.True(bound.Owns(bound.ProcessId) && !bound.Owns(Environment.ProcessId));
@@ -1223,14 +1233,28 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         });
         Assert.True(report.Outcome == AppSessionOutcome.Incomplete, report.Why + report.BuildOutput);
         Assert.Equal((AppSessionReason.ExitedDuringExercise, AppCompletion.Incomplete, AppCleanup.Complete), (report.Reason, report.Completion, report.Cleanup));
+        // The host's own word about the go: the application ended under its driver.
+        StartedAs(host, report, request, AppHostTrouble.Ended);
         // It was the one application before the driver began, and was not looked at again after: so it is not vouched for.
         Assert.True(report.Observed.Process == null && report.Go == null);
         NothingLeft(host, report);
 
-        report = await RunAsync(host, await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) }), (_, ct) => Task.Delay(TimeSpan.FromSeconds(60), ct));
+        request = await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) });
+        report = await RunAsync(host, request, (_, ct) => Task.Delay(TimeSpan.FromSeconds(60), ct));
         Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCleanup.Complete), (report.Outcome, report.Reason, report.Cleanup));
         Assert.True(report.Observed.Process == null && report.Go == null);
         NothingLeft(host, report);
+        // A driver out of time with the application still answering who it is: a go the host started, and nothing the host saw wrong with the application.
+        StartedAs(host, report, request, null);
+
+        // A driver out of time, and the application, asked who it is then, has stopped answering: the host says that of it.
+        var silent = false;
+        var deaf = new AppSessions(Sessions, HostData) { Challenged = answer => silent ? "notYet" : answer };
+        request = await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) });
+        report = await RunAsync(deaf, request, (_, ct) => { silent = true; return Task.Delay(TimeSpan.FromSeconds(60), ct); });
+        Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCleanup.Complete), (report.Outcome, report.Reason, report.Cleanup));
+        StartedAs(deaf, report, request, AppHostTrouble.Unresponsive);
+        NothingLeft(deaf, report);
     }
 
     [BookingSampleFact]
@@ -1262,6 +1286,7 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         report = await RunAsync(host, await RequestAsync(), Nothing);
         Assert.Equal((AppSessionOutcome.BuildFailed, AppSessionReason.BuildTimeout), (report.Outcome, report.Reason));
         Assert.Null(report.Launch);
+        Assert.Null(host.Started(report));   // a build that failed started no application: no go of the host's
         NothingLeft(host, report);
         // An application that says who it is as its time is up was not ready in time.
         host = Late("startup");
