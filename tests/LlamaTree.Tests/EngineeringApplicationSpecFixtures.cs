@@ -31,13 +31,30 @@ internal static class AppSpecs
     /// <summary>What a run recorded of the scenarios approved for it: the last approval of each name, as <see cref="EngineeringReferences.Approved"/> gives it.</summary>
     internal sealed class RunRecord
     {
-        public List<ScenarioRef> Approved { get; } = [];
+        /// <summary>Every approval the run took, oldest first.</summary>
+        public List<ScenarioRef> History { get; } = [];
+        /// <summary>What the run's side keeps of what each was approved to run with.</summary>
+        public Dictionary<string, string> Identities { get; } = [];
+        /// <summary>The revision of the run's references: one more with every approval taken.</summary>
+        public int Revision { get; set; }
 
-        /// <summary>The run takes the approval <paramref name="reference"/>, from <paramref name="by"/>.</summary>
+        public IReadOnlyList<ScenarioRef> Approved => [.. History.GroupBy(s => s.Id, StringComparer.Ordinal).Select(g => g.Last())];
+
+        /// <summary>The run as a window reads it now. A window that keeps this and uses it later has an older reading.</summary>
+        public AppRunRecord Now => new(Revision, Approved, new Dictionary<string, string>(Identities), [.. History]);
+
+        /// <summary>The run takes the approval <paramref name="given"/>, from <paramref name="by"/>, with what it was approved to run with.</summary>
+        public void Take(AppApproved given, AppActor by)
+        {
+            Take(given.Reference, by);
+            Identities[given.Identity.Key] = given.Identity.Value;
+        }
+
+        /// <summary>The run takes the approval <paramref name="reference"/> alone, as a reference carries it today: nothing of what it runs with.</summary>
         public void Take(ScenarioRef reference, AppActor by)
         {
-            Approved.RemoveAll(a => a.Id == reference.Id);
-            Approved.Add(new ScenarioRef { Id = reference.Id, Version = reference.Version, Digest = reference.Digest, Required = reference.Required, Role = reference.Role, Approval = reference.Approval, By = by.Id });
+            History.Add(new ScenarioRef { Id = reference.Id, Version = reference.Version, Digest = reference.Digest, Required = reference.Required, Role = reference.Role, Approval = reference.Approval, By = by.Id });
+            Revision++;
         }
     }
 
@@ -47,9 +64,9 @@ internal static class AppSpecs
     /// </summary>
     public static AppOutcome<AppApproved> Approving(AppScenarioStore store, RunRecord run, AppActor by, string proposal, string approval, AppTrusted trusted, string stage, bool weakens = false)
     {
-        var shown = store.Diff(by, proposal, trusted);
+        var shown = store.Diff(by, proposal, trusted, run.Now);
         if (shown.Value is not { } preview) return AppOutcome<AppApproved>.No(shown.Code!, shown.Why!);
-        var approved = store.Approve(by, proposal, preview.Identity, approval, trusted, stage, weakens);
+        var approved = store.Approve(by, proposal, preview.Identity, approval, trusted, stage, run.Now, weakens);
         if (approved.Value is not { } given) return approved;
         return Recording(store, run, given, by);
     }
@@ -57,15 +74,15 @@ internal static class AppSpecs
     /// <summary>The run records <paramref name="given"/> and the store keeps it.</summary>
     public static AppOutcome<AppApproved> Recording(AppScenarioStore store, RunRecord run, AppApproved given, AppActor by)
     {
-        run.Take(given.Reference, by);
-        var kept = store.Complete(Host, given.Kept.Proposal, run.Approved);
+        run.Take(given, by);
+        var kept = store.Complete(Host, given.Kept.Proposal, run.Now);
         return kept.Value != null ? new AppOutcome<AppApproved>(given) : AppOutcome<AppApproved>.No(kept.Code!, kept.Why!);
     }
 
     /// <summary>The booking scenario (or <paramref name="json"/>) defined while the run is planned, recorded by the run and kept.</summary>
     public static AppApproved Defined(AppScenarioStore store, RunRecord run, string? json = null, AppActor? by = null, string approval = "approval-1", string? example = null, IReadOnlyCollection<string>? examples = null)
     {
-        var given = Ok(store.Define(by ?? Owner, json ?? Booking(), approval, Trusted(), AppStage.Planning, example: example, examples: examples));
+        var given = Ok(store.Define(by ?? Owner, json ?? Booking(), approval, Trusted(), AppStage.Planning, run.Now, example: example, examples: examples));
         return Ok(Recording(store, run, given, by ?? Owner));
     }
 

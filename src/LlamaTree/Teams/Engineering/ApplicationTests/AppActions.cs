@@ -102,6 +102,8 @@ internal static class AppRefused
     public const string UnapprovedForRun = "unapproved_for_run";
     /// <summary>The run approved a scenario in a version the store doesn't hold, or holds with other content or another approval. The run's record is what counts: nothing else is used in its place.</summary>
     public const string NotAsRecorded = "not_as_recorded";
+    /// <summary>Codes of what the second review asks for, named here so that the tests of it compile; nothing answers with them yet.</summary>
+    public const string StaleRecord = "stale_record", IdentityNotRecorded = "identity_not_recorded";
 }
 
 /// <summary>A refusal: the code (an <see cref="AppRefused"/> or a <see cref="FactProblem"/>) and why, in words.</summary>
