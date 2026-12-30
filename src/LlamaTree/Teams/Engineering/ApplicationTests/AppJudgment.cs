@@ -199,8 +199,6 @@ internal static class AppRepairCode
     public const string Baseline = "baseline";
     /// <summary>The scenario only warns.</summary>
     public const string Optional = "optional";
-    /// <summary>The scenario can't be judged as it is written: for whoever designs it, and running it again changes nothing.</summary>
-    public const string NotJudgeable = "notJudgeable";
 }
 
 /// <summary>
@@ -221,7 +219,10 @@ internal static class AppHostTrouble
     public const string NotReady = "notReady";
     /// <summary>The driver's time ran out with the application no longer answering.</summary>
     public const string Unresponsive = "unresponsive";
+    /// <summary>The go didn't go whole in some other way the host saw. It is said, and is never by itself a finding against the result.</summary>
+    public const string Other = "other";
 
+    /// <summary>The ways of not running that are a finding against the result when seen go after go; <see cref="Other"/> is none of them.</summary>
     public static readonly IReadOnlyList<string> All = [Ended, NotReady, Unresponsive];
 }
 

@@ -767,7 +767,7 @@ public class EngineeringApplicationJudgmentTests
             Assert.Contains(wantsAbsent ? "and null was seen" : "and absent was seen", fails.Explanation);
             Assert.Contains(fails.Attempts[0].Assertions, c => c.Name == Code && c.Actual == (wantsAbsent ? "null" : "absent") && c.Result == AppCompare.Failed);
             // One go that says it wasn't there and one that says it was null are two goes that don't agree.
-            var both = Only(Judge(pinned, Candidate(), [Go("go-1", true), Go("go-2", false, AssertionOutcome.Failed)]));
+            var both = Only(Judge(pinned, Candidate(), [Go("go-1", true), Go("go-2", false)]));
             Assert.Equal(AppFact.Inconclusive, both.State);
             Assert.Contains(AppReason.Contradictory, Codes(both));
             // Something that is there where nothing or null is expected fails as before.

@@ -125,9 +125,12 @@ internal static class AppJudge
     /// where it says none; "absent.N" holds for none. Anything else can't be compared.</item>
     /// <item>Everything else (a header, a field of the reply, a control's value, whether a control is visible or
     /// hidden) is compared by <see cref="AppExpect.Holds"/> as it is.</item>
-    /// <item>Evidence writes "null" both for a field that isn't there and for one that is there as null. Where what
-    /// is expected tells the two apart (<see cref="Judgeable"/>), a "null" that was seen can't be compared, and is
-    /// neither held nor failed; something that is there is compared, and fails.</item>
+    /// <item>Evidence says of a "null" whether it is a field that is there as null or one that was looked for and
+    /// was not there (<see cref="AppAssertion.Absent"/>, here <paramref name="absent"/>), and each is compared as
+    /// what it is: not there holds only where the scenario expects it not to be there (<c>{"absent": true}</c>), and
+    /// there as null holds where null is expected (<c>null</c>, <c>{"type": "null"}</c>). Only the evidence's own
+    /// word makes it absent; with nothing said a "null" is a null that was there. Where there is always something
+    /// (a status, a count, what a step keeps) nothing was seen, whatever is said of it.</item>
     /// </list>
     /// </summary>
     public static string Compare(string driver, string id, string expected, string actual, IReadOnlyDictionary<string, string>? captured = null, bool absent = false)
@@ -147,30 +150,11 @@ internal static class AppJudge
                 if (id.StartsWith("absent.", StringComparison.Ordinal)) return Is(found == 0);
                 return Is(found == (w.ValueKind == JsonValueKind.Object && w.TryGetProperty("count", out var count) ? AppExpect.Whole(count) : 1));
             }
-            if (!nothing) return Is(AppExpect.Holds(w, h, captured));
-            if (driver == AppDriverName.Http && id == "status") return AppCompare.NotObserved;
-            var (notThere, isNull) = (AppExpect.Holds(w, null, captured), AppExpect.Holds(w, h, captured));
-            return notThere != isNull ? AppCompare.NotComparable : Is(notThere);
+            if (nothing && driver == AppDriverName.Http && id == "status") return AppCompare.NotObserved;
+            // Not there only by the evidence's own word, and then with nothing seen (the record refuses anything else).
+            return Is(absent && nothing ? AppExpect.Holds(w, null, captured) : AppExpect.Holds(w, h, captured));
         }
         catch (JsonException) { return AppCompare.NotComparable; }
-    }
-
-    /// <summary>
-    /// Whether <paramref name="expected"/> can be seen to hold from what evidence is able to say. It can't where
-    /// it tells a field that isn't there from one that is there as null (absent, null, the type null): evidence
-    /// writes "null" for both (<see cref="AppAssertion.Actual"/>), so such an expectation can fail, when something
-    /// else is there, and can never be seen to hold. Running the scenario again changes nothing about that.
-    /// </summary>
-    public static bool Judgeable(string driver, string id, string expected)
-    {
-        if (driver == AppDriverName.Browser || id.StartsWith("capture.", StringComparison.Ordinal) || driver == AppDriverName.Http && id == "status") return true;
-        try
-        {
-            using var want = JsonDocument.Parse(expected);
-            using var nothing = JsonDocument.Parse("null");
-            return AppExpect.Holds(want.RootElement, null, null) == AppExpect.Holds(want.RootElement, nothing.RootElement, null);
-        }
-        catch (JsonException) { return true; }
     }
 
     /// <summary>What a scenario in <paramref name="state"/> (an <see cref="AppFact"/>) did, as a verb.</summary>
@@ -231,6 +215,9 @@ internal static class AppJudge
 
     private static string Name(AppAssertion a) => a.Step + "/" + a.Id;
 
+    /// <summary>What a go saw of one thing, as it is shown: a field that was not there is "absent", which is not the "null" of one that is there as null.</summary>
+    private static string Saw(AppAssertion a) => a.Absent ? "absent" : Show(a.Actual);
+
     private static string Digest(string? digest) => digest is { Length: > 19 } ? Shown(digest[..19]) : Shown(digest);
 
     // ---------------------------------------------------------------- one go
@@ -273,7 +260,7 @@ internal static class AppJudge
             new(e.EvidenceId, e.InvocationId, e.Fingerprint, outcome, reasons, compared, e.Observed.Process, e.Observed.Build, wrong, host.Sequence, completion, whole);
         if (host.Trouble != null) Why(AppReason.Trouble, Troubled(host.Trouble));
         // A go whose observations are not compared at all: they are kept to be shown, and count for nothing.
-        IReadOnlyList<AppCompared> Kept() => [.. expected.Select(x => seen.TryGetValue(x.Step + "/" + x.Id, out var a) ? new AppCompared(x.Step, x.Id, AppCompare.NotCounted, Show(x.Expected), Show(a.Actual), a.Outcome) : new AppCompared(x.Step, x.Id, AppCompare.Missing, Show(x.Expected), null, null))];
+        IReadOnlyList<AppCompared> Kept() => [.. expected.Select(x => seen.TryGetValue(x.Step + "/" + x.Id, out var a) ? new AppCompared(x.Step, x.Id, AppCompare.NotCounted, Show(x.Expected), Saw(a), a.Outcome) : new AppCompared(x.Step, x.Id, AppCompare.Missing, Show(x.Expected), null, null))];
 
         if (e.Completion == AppCompletion.Unavailable)
         {
@@ -326,24 +313,22 @@ internal static class AppJudge
                 Why(AppReason.MissingAssertion, $"{name} wasn't looked at.");
                 continue;
             }
-            var result = silent.Contains(x.Step) ? AppCompare.NotObserved : Compare(spec.Driver, x.Id, x.Expected, a.Actual, captured);
+            var result = silent.Contains(x.Step) ? AppCompare.NotObserved : Compare(spec.Driver, x.Id, x.Expected, a.Actual, captured, a.Absent);
             if (result == AppCompare.Held && x.Id.StartsWith("capture.", StringComparison.Ordinal)) captured[x.Id["capture.".Length..]] = a.Actual;
             if (result == AppCompare.NotObserved)
                 Why(AppReason.MissingAssertion, silent.Contains(x.Step) ? $"{name} wasn't seen: the step {x.Step} got no reply." : $"{name} wasn't seen: nothing came back where there is always something.");
             else if (result == AppCompare.NotComparable)
-                Why(AppReason.NotComparable, Judgeable(spec.Driver, x.Id, x.Expected)
-                    ? $"What was seen at {name} ({Show(a.Actual)}) can't be compared with what is expected ({Show(x.Expected)}): it is not written as that kind of thing is."
-                    : $"What was seen at {name} ({Show(a.Actual)}) can't be compared with what is expected ({Show(x.Expected)}): it is written in a way that doesn't say which of two things was seen.");
+                Why(AppReason.NotComparable, $"What was seen at {name} ({Saw(a)}) can't be compared with what is expected ({Show(x.Expected)}): it is not written as that kind of thing is.");
             // Seen to differ in a go that didn't go to its end: shown, and no failure of the application.
             else if (result == AppCompare.Failed && !ended) result = AppCompare.Unconfirmed;
             else if (result == AppCompare.Failed && a.Outcome == AssertionOutcome.Held)
-                Why(AppReason.OutcomeDisagrees, $"The driver says {name} held. It saw {Show(a.Actual)}, and the approved scenario expects {Show(x.Expected)}: it failed.");
+                Why(AppReason.OutcomeDisagrees, $"The driver says {name} held. It saw {Saw(a)}, and the approved scenario expects {Show(x.Expected)}: it failed.");
             else if (result == AppCompare.Held && a.Outcome == AssertionOutcome.Failed)
             {
                 result = AppCompare.Disputed;
-                Why(AppReason.OutcomeDisagrees, $"The driver says {name} failed, and what it says it saw ({Show(a.Actual)}) is what the approved scenario expects: the two don't agree, so it is neither held nor failed.");
+                Why(AppReason.OutcomeDisagrees, $"The driver says {name} failed, and what it says it saw ({Saw(a)}) is what the approved scenario expects: the two don't agree, so it is neither held nor failed.");
             }
-            compared.Add(new AppCompared(x.Step, x.Id, result, Show(x.Expected), Show(a.Actual), a.Outcome));
+            compared.Add(new AppCompared(x.Step, x.Id, result, Show(x.Expected), Saw(a), a.Outcome));
         }
         if (e.Completion == AppCompletion.Incomplete) Why(AppReason.Incomplete, "It ended before its end.");
         if (e.Completion == AppCompletion.Interrupted) Why(AppReason.Interrupted, "It was stopped before its end.");
@@ -654,8 +639,6 @@ internal static class AppJudge
         var unbound = request.Starting == null ? null : Unbound(request.Starting, target);
         var before = request.Starting != null && unbound == null ? Look(pinned, environment, request.Starting, baseline, baseCorrupt, "on the commit the run started from") : null;
         var unavailable = request.Availability?.FirstOrDefault(r => r.Scenario == spec.Id && r.Version == spec.Version && r.Digest == spec.Digest && r.State == AppAvailable.Unavailable);
-        // What the scenario expects that evidence has no way to say was seen.
-        var blind = AppActions.Expected(spec).Where(x => !Judgeable(spec.Driver, x.Id, x.Expected)).Select(x => x.Step + "/" + x.Id).ToList();
 
         // Each failure and each thing put right by its name, in the approved order: all of them on both sides.
         var findings = new List<AppFinding>();
@@ -760,14 +743,6 @@ internal static class AppJudge
             state = AppFact.Inconclusive;
             Why(AppReason.PreexistingFailure, $"Everything that fails on the result ({Names(old.Select(f => f.Name))}) failed on the commit the run started from too: nothing new came with this change, and the scenario describes no behaviour to keep. Change the scenario (a new version), or call the work a bug fix.");
         }
-        // What can't be seen to hold can't pass, by any number of goes: said for what it is, before anything is run and after.
-        var unjudgeable = blind.Count > 0 && state != AppFact.Failed && !onlyOld && !stoppedBefore && !ranToo;
-        if (unjudgeable)
-        {
-            state = AppFact.Inconclusive;
-            reasons.RemoveAll(r => r.Code == AppReason.MissingEvidence);
-            Why(AppReason.NotComparable, $"{Names(blind)} expects something that tells a field that isn't there from one that is there as null, and evidence writes both the same way: the scenario can't be judged as it is written, until evidence can say which of the two was seen. Running it again changes nothing.");
-        }
 
         // ---- whether a repair may be given it: only a failure the change owes, on the right build, seen twice ----
         // A refactor owes what is new, and new is known only where the starting commit was seen to hold it; a bug fix and a feature owe every failure.
@@ -789,7 +764,6 @@ internal static class AppJudge
             AppFact.Pending => Repair(false, baselineNeeded ? AppRepairCode.Baseline : AppRepairCode.Pending, baselineNeeded ? "No repair is started: the scenario is to be run on the commit the run started from first." : "No repair is started: nothing has been seen yet.", baselineNeeded),
             _ when stoppedBefore => Repair(false, AppRepairCode.ExistingDefect, "No repair is started, and running it again changes nothing: the application didn't run before this change either, and that alone is no regression of it."),
             _ when onlyOld => Repair(false, AppRepairCode.ExistingDefect, "No repair is started, and running it again changes nothing: what fails failed before this change, and an old failure alone is no regression of it."),
-            _ when unjudgeable => Repair(false, AppRepairCode.NotJudgeable, "No repair is started, and running it again changes nothing: this is for whoever designs the scenario, which has to expect something that can be seen (a new version)."),
             _ when Has(AppReason.Contradictory) => Repair(false, AppRepairCode.Contradictory, "No repair is started: the goes don't agree, and a person has to look at why before anyone is asked to change the code."),
             _ when unavailable != null && side.Attempts.Count == 0 => Repair(false, AppRepairCode.DriverUnavailable, "No repair is started: the driver isn't on this machine, which is nothing a writer can put right. The scenario stays required."),
             _ when side.Attempts.Any(a => a.WrongBuild) => Repair(false, AppRepairCode.WrongBuild, "No repair is started: another build answered, which shows nothing of the one asked about. The scenario is to be run again, in a new go, against the build that was asked about.", true),
