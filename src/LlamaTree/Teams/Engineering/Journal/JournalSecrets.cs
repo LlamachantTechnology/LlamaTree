@@ -45,7 +45,7 @@ internal static partial class JournalSecrets
     public const int MatchTimeout = 2000;
 
     // What a provider issued, by how it begins or is built. Case counts: these are made by programs.
-    [GeneratedRegex("""(?<![A-Za-z0-9])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{10,}|AKIA[0-9A-Z]{16}(?![A-Za-z0-9])|xox[abprs]-[A-Za-z0-9\-]{10,}|sk-(?=[A-Za-z0-9_\-]{0,200}[0-9])(?=[A-Za-z0-9_\-]{0,200}[A-Z])[A-Za-z0-9_\-]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|ya29\.[A-Za-z0-9_\-.]{10,}|npm_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z_\-]{30,}|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{4,}|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})|https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|-----BEGIN [A-Z0-9 ]+-----""",
+    [GeneratedRegex("""(?<![A-Za-z0-9])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{10,}|A[KS]IA[0-9A-Z]{16}(?![A-Za-z0-9])|xox[abprs]-[A-Za-z0-9\-]{10,}|sk-(?=[A-Za-z0-9_\-]{0,200}[0-9])(?=[A-Za-z0-9_\-]{0,200}[A-Z])[A-Za-z0-9_\-]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|ya29\.[A-Za-z0-9_\-.]{10,}|npm_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z_\-]{30,}|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{4,}|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})|https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----""",
         RegexOptions.CultureInvariant, MatchTimeout)]
     private static partial Regex Issued();
 
@@ -65,7 +65,7 @@ internal static partial class JournalSecrets
     public static Regex IssuedShapes => Issued();
 
     // The shapes of Issued() but for a signed token of three parts and a key block's first line, which are looked for apart (Signed, Begin).
-    [GeneratedRegex("""(?<![A-Za-z0-9])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{10,}|AKIA[0-9A-Z]{16}(?![A-Za-z0-9])|xox[abprs]-[A-Za-z0-9\-]{10,}|sk-(?=[A-Za-z0-9_\-]{0,200}[0-9])(?=[A-Za-z0-9_\-]{0,200}[A-Z])[A-Za-z0-9_\-]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|ya29\.[A-Za-z0-9_\-.]{10,}|npm_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z_\-]{30,})|https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}""",
+    [GeneratedRegex("""(?<![A-Za-z0-9])(?:(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{10,}|A[KS]IA[0-9A-Z]{16}(?![A-Za-z0-9])|xox[abprs]-[A-Za-z0-9\-]{10,}|sk-(?=[A-Za-z0-9_\-]{0,200}[0-9])(?=[A-Za-z0-9_\-]{0,200}[A-Z])[A-Za-z0-9_\-]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|ya29\.[A-Za-z0-9_\-.]{10,}|npm_[A-Za-z0-9]{30,}|AIza[0-9A-Za-z_\-]{30,})|https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}""",
         RegexOptions.CultureInvariant, MatchTimeout)]
     private static partial Regex IssuedPlain();
 
@@ -132,7 +132,7 @@ internal static partial class JournalSecrets
     private static partial Regex Worded();
 
     // A run of the letters a key is written in, from 40: judged by what it is made of (see Wordy).
-    [GeneratedRegex("""(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{40,}(?![A-Za-z0-9+/_\-])""", RegexOptions.CultureInvariant, MatchTimeout)]
+    [GeneratedRegex("""(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{32,}(?![A-Za-z0-9+/_\-])""", RegexOptions.CultureInvariant, MatchTimeout)]
     private static partial Regex Long();
 
     // Hexadecimal from 24 with a secret's name shortly before it on the same line: directly before "=" or ":", or within three words
@@ -157,6 +157,9 @@ internal static partial class JournalSecrets
             // (Longer than any name but "auth" and letters, which the pattern took at any length.)
             || w.Length > 64 && w.StartsWith("auth", StringComparison.OrdinalIgnoreCase) && !w.ContainsAnyExcept(Letters);
 
+        static bool Seeded(ReadOnlySpan<char> w) => w.Equals("otp", StringComparison.OrdinalIgnoreCase) || w.Equals("totp", StringComparison.OrdinalIgnoreCase) || w.Equals("seed", StringComparison.OrdinalIgnoreCase)
+            || w.Equals("secret", StringComparison.OrdinalIgnoreCase) || w.Equals("mfa", StringComparison.OrdinalIgnoreCase) || w.Equals("2fa", StringComparison.OrdinalIgnoreCase);
+
         for (var i = 1; i < text.Length; i++)
         {
             if (!Alnum(text[i])) continue;
@@ -167,8 +170,12 @@ internal static partial class JournalSecrets
             if (!Blank(before) && before is not (':' or '=')) continue;
             var run = text.AsSpan(start, i + 1 - start);
             var hex = run.Length >= 24 && !run.ContainsAnyExcept(HexDigits)
-                || run.Length >= 26 && !run[2..].ContainsAnyExcept(HexDigits) && (char.IsAsciiLetter(run[0]) && char.IsAsciiLetter(run[1]) || run[0] == '0' && run[1] is 'x' or 'X');
-            if (!hex) continue;
+                || run.Length >= 26 && !run[2..].ContainsAnyExcept(HexDigits) && (char.IsAsciiLetter(run[0]) && char.IsAsciiLetter(run[1]) || run[0] == '0' && run[1] is 'x' or 'X')
+                // From 16 where it has digits and letters both: "token deadbeefcafe1234". (A number of 16 digits, or a word of the letters a to f, is neither.)
+                || run.Length >= 16 && !run.ContainsAnyExcept(HexDigits) && run.ContainsAnyInRange('0', '9') && run.ContainsAnyExceptInRange('0', '9');
+            // A seed for one-time passwords: 16 or more of base32's capitals and digits, after a name that says so. (One that stands alone is not told from a word in capitals, and passes.)
+            var seed = !hex && run.Length >= 16 && !run.ContainsAnyExcept(Base32Capitals);
+            if (!hex && !seed) continue;
 
             // Directly after a name and ":" or "=".
             var at = start;
@@ -179,7 +186,7 @@ internal static partial class JournalSecrets
                 while (end > 0 && Blank(text[end - 1])) end--;
                 var from = end;
                 while (from > 0 && Alnum(text[from - 1])) from--;
-                if (Name(text.AsSpan(from, end - from))) return true;   // (what stands between is ":" or "=": nothing that says it is an id)
+                if (seed ? Seeded(text.AsSpan(from, end - from)) : Name(text.AsSpan(from, end - from))) return true;   // (what stands between is ":" or "=": nothing that says it is an id)
                 continue;
             }
             if (at == start) continue;   // after ":" or "=" that follows no name
@@ -202,7 +209,7 @@ internal static partial class JournalSecrets
                     var n = k;
                     while (n + 1 < word.Length && Alnum(word[n + 1])) n++;
                     // The end of the word with at most three words after it, or inside the word with at most two.
-                    if ((n + 1 == word.Length ? words <= 3 : words <= 2) && Name(word[k..(n + 1)]))
+                    if ((n + 1 == word.Length ? words <= 3 : words <= 2) && (seed ? Seeded(word[k..(n + 1)]) : Name(word[k..(n + 1)])))
                     {
                         (name, after) = (first + k, first + n + 1);
                         break;
@@ -224,6 +231,7 @@ internal static partial class JournalSecrets
     }
 
     private static readonly System.Buffers.SearchValues<char> HexDigits = System.Buffers.SearchValues.Create("0123456789abcdefABCDEF");
+    private static readonly System.Buffers.SearchValues<char> Base32Capitals = System.Buffers.SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567");
     private static readonly System.Buffers.SearchValues<char> Letters = System.Buffers.SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
 
     // The body of a key block with its first line gone: three lines or more of base64, the first of them full (64).
@@ -251,7 +259,7 @@ internal static partial class JournalSecrets
 
     /// <summary>
     /// A name in a program written as words run together, each beginning with a capital
-    /// ("BookingIntervalOverlapValidator2Tests"): words of a capital or none and two small letters or more, two to
+    /// ("BookingIntervalOverlapValidator2Tests"): words of a capital and small letters, or of two small letters or more, two to
     /// four capitals that no small letter follows, and digits. Read in one pass (as a pattern,
     /// <c>^(?:[A-Z]?[a-z]{2,}|[A-Z]{2,4}(?![a-z])|[0-9]{1,3})+$</c>, it tried every way to cut a long word up).
     /// </summary>
@@ -271,7 +279,8 @@ internal static partial class JournalSecrets
             var small = Count(run, at + capitals, char.IsAsciiLetterLower);
             if (capitals == 0 && small == 0) return false;
             // Before small letters the last capital is their word's, and the capitals before it are words of two to four: so not one alone.
-            if (small > 0 ? small < 2 || capitals == 2 : capitals < 2) return false;
+            // (A capital and one small letter is a word too: "Of", "To", "Is". Two small letters at least where no capital begins them.)
+            if (small > 0 ? capitals == 0 && small < 2 || capitals == 2 : capitals < 2) return false;
             at += capitals + small;
         }
         return true;
@@ -304,6 +313,10 @@ internal static partial class JournalSecrets
     private static bool HostsOwn(string run)
     {
         if (run.Length > 600) return false;
+        // A node id of the newer make: what it is of in capitals ("PR", "PRRT", "IC"), "_", and numbers packed and written in base64,
+        // which begin "kwDO", "kgDO", "kwHO" or "kgHO". (The same stated limit: a secret written after such a beginning passes as one.)
+        if (run.Length <= 80 && run.IndexOf('_') is >= 1 and <= 6 and var bar && run.AsSpan(0, bar).IndexOfAnyExceptInRange('A', 'Z') < 0
+            && run.AsSpan(bar + 1) is { Length: >= 8 } packed && packed[0] == 'k' && packed[1] is 'w' or 'g' && packed[2] is 'D' or 'H' && packed[3] == 'O') return true;
         var text = run.Replace('-', '+').Replace('_', '/');
         Span<byte> bytes = stackalloc byte[512];
         if (!Convert.TryFromBase64String(text.PadRight((text.Length + 3) / 4 * 4, '='), bytes, out var n) || n == 0) return false;
@@ -317,7 +330,10 @@ internal static partial class JournalSecrets
     private static bool Base32(string run) =>
         run.Length >= 32 && run.All(c => c is >= 'a' and <= 'z' or >= '2' and <= '7') && run.Any(c => c > 'f') && run.Count(char.IsAsciiDigit) >= 4;
 
-    [GeneratedRegex("""-----BEGIN (?<label>[A-Z0-9 ]+)-----""", RegexOptions.CultureInvariant, MatchTimeout)]
+    // The first line of a private key's block, of any make ("RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY",
+    // "PGP PRIVATE KEY BLOCK"). A public key, a certificate, a request for one and a signed message begin so too and are no
+    // secrets: they are not looked for (since the eighth review; the scenario store and the quoting go by this one rule).
+    [GeneratedRegex("""-----BEGIN (?<label>(?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----""", RegexOptions.CultureInvariant, MatchTimeout)]
     private static partial Regex Begin();
 
     // A line of a key block's body: base64, or one of the headers an older block has ("Proc-Type: 4,ENCRYPTED").
@@ -509,8 +525,9 @@ internal static partial class JournalSecrets
     {
         if (Worded().IsMatch(text) || Body().IsMatch(text) || Der().IsMatch(text)) return true;
         if (NamedHexIn(text)) return true;
+        // (From 32 characters a run is looked at for base32 alone, and from 40 for everything a key is told by.)
         foreach (Match m in Long().Matches(text))
-            if (KeyLike(m.Value)) return true;
+            if (m.Length >= 40 ? KeyLike(m.Value) : Base32(m.Value)) return true;
         return false;
     }
 

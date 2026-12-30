@@ -13,6 +13,12 @@ namespace LlamaTree.Teams.Engineering.Journal;
 /// On Windows the name is asked of the system for the opened folder (GetFinalPathNameByHandle), which follows
 /// junctions and links at every level, gives a substituted or mapped drive as what it stands for, and gives every
 /// part by its long name. Elsewhere links are followed part by part (<see cref="OriginPaths.Real(string, bool?)"/>).
+/// One thing the system may refuse: to take this process through a junction or link at all. Windows does so for a
+/// process that asked to be kept from redirections it has no reason to trust (a junction made by an account with
+/// fewer rights than the process has: "the path cannot be traversed because it contains an untrusted mount
+/// point"). Nothing can then be opened by that spelling, by this or by anything else in the process, so it has no
+/// final name and comes to no journal (<see cref="NotFollowed"/>, <see cref="Identity"/>); the folder is given by a
+/// name with no such junction in it.
 /// Whether two names differ only by the case of their letters: on Windows they are taken as one. Elsewhere each part
 /// of a folder's name is given as its own folder lists it (<see cref="Listed"/>), so that on a volume that does not
 /// tell capitals apart (macOS by default) two spellings of one folder come to the one name the volume has for it,
@@ -21,9 +27,6 @@ namespace LlamaTree.Teams.Engineering.Journal;
 /// </remarks>
 internal static class JournalPaths
 {
-    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
-    internal static bool NotFollowed(string path) => false;
-
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
 
@@ -50,10 +53,30 @@ internal static class JournalPaths
     }
 
     /// <summary>
+    /// Whether the system refuses to take this process through a junction or link on the way to <paramref name="path"/>
+    /// (Windows: an untrusted mount point). Told apart from "no final name just now" so that the person is told what
+    /// to do about it: reach the folder by its own name.
+    /// </summary>
+    internal static bool NotFollowed(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        const uint shareAll = 7, openExisting = 3, backupSemantics = 0x02000000;
+        const int untrustedMountPoint = 448;
+        try
+        {
+            using var handle = CreateFile(path, 0, shareAll, IntPtr.Zero, openExisting, backupSemantics, IntPtr.Zero);
+            return handle.IsInvalid && Marshal.GetLastPInvokeError() == untrustedMountPoint;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { return false; }
+    }
+
+    private const string NotThrough = "The folder is reached through a junction or link that Windows does not let this program go through (an untrusted mount point: one made by an account with fewer rights than the program runs with). Give the folder by its own name, without the junction.";
+
+    /// <summary>
     /// <paramref name="path"/> in full, by the one name it has however it was reached. For a path that isn't there
     /// (yet), the nearest folder above it that is there is named so, and the rest is as given.
     /// </summary>
-    public static string Final(string path)   // (see NotFollowed below)
+    public static string Final(string path)
     {
         var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (!OperatingSystem.IsWindows()) return Path.TrimEndingDirectorySeparator(OriginPaths.Real(full, links: true));
@@ -190,7 +213,7 @@ internal static class JournalPaths
         try { full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)); }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { why = "The repository's folder is not a path."; return null; }
         if (At(full) != Thing.Folder) { why = "The repository's folder is not there, or can't be reached now."; return null; }
-        if (Surely(full) is not { } start) { why = "The system gives no final name for the repository's folder now."; return null; }
+        if (Surely(full) is not { } start) { why = NotFollowed(full) ? NotThrough : "The system gives no final name for the repository's folder now."; return null; }
         for (var at = start; !string.IsNullOrEmpty(at); at = Path.GetDirectoryName(at))
         {
             var git = Path.Combine(at, ".git");
@@ -260,7 +283,7 @@ internal static class JournalPaths
         string full;
         try { full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)); }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { why = "The main checkout's folder is not a path."; return null; }
-        if (At(full) != Thing.Folder || Surely(full) is not { } top) { why = "The main checkout's folder is not there, or can't be reached now."; return null; }
+        if (At(full) != Thing.Folder || Surely(full) is not { } top) { why = NotFollowed(full) ? NotThrough : "The main checkout's folder is not there, or can't be reached now."; return null; }
         var git = Path.Combine(top, ".git");
         if (At(git) == Thing.File)
         {

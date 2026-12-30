@@ -106,7 +106,12 @@ internal sealed record RemoteReceipt(string What, string Name, string Value, Dat
 /// </summary>
 /// <param name="OperationId">The host's durable id for this operation, made before anything is sent.</param>
 /// <param name="Operation">An <see cref="ActionOperation"/>.</param>
-/// <param name="Expected">What must be so on the host. A set, by what and name; never empty.</param>
+/// <param name="Expected">
+/// What must be so on the host. A set, by what and name; never empty, and for each kind of action what that kind
+/// needs and nothing else: a push, the ref it goes to and at most one other ref; a draft, its branch at its commit
+/// and no pull request between its branches; a reply and a thread to resolve, that thread's version; a retry, the
+/// go that failed. Values are kept as written, for whoever sends it to check at that moment.
+/// </param>
 /// <param name="Commit">The commit it sends or is about, in full; null for an action with none.</param>
 /// <param name="BodyDigest">The digest of the very words it posts; null for an action with none.</param>
 /// <param name="Decisions">The ids of the decisions it rests on (<see cref="DecisionBinding.Key"/>). A set.</param>
@@ -125,8 +130,6 @@ internal sealed record ActionIntent(string OperationId, string Operation, Action
     public const int Schema = 1;
     /// <summary>What kind of record this is, in its fingerprint.</summary>
     public const string Record = "actionIntent";
-    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
-    public const int MaxDecisions = 32, MaxDecisionsLength = 4000;
 
     /// <summary>
     /// The name a pull request is expected or seen under before its number is known: both repositories by the host's
@@ -136,6 +139,12 @@ internal sealed record ActionIntent(string OperationId, string Operation, Action
 
     /// <summary>A branch as a full ref: refs/heads/ and a name.</summary>
     private static bool Branch(string? reference) => FactRules.Ref(reference) && reference!.StartsWith("refs/heads/", StringComparison.Ordinal) && reference.Length > "refs/heads/".Length;
+
+    /// <summary>
+    /// The most decisions one action names, and the most characters they have together: an action rests on a few
+    /// decisions by their ids, and is kept by the thousand.
+    /// </summary>
+    public const int MaxDecisions = 32, MaxDecisionsLength = 4000;
 
     private static bool Count(string? text, out int n) => int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out n) && n > 0;
 
@@ -162,6 +171,7 @@ internal sealed record ActionIntent(string OperationId, string Operation, Action
             if (!AuthorizationKind.All.Contains(Authorization.Kind)) return $"\"{Authorization.Kind}\" allows nothing on a host: only the person's confirmation of this action, or a grant they stored.";
             if (!FactRules.Id(Authorization.Reference)) return "The confirmation or grant that allows it is not named.";
             if (Decisions.Any(d => !FactRules.Words(d)) || FactRules.Twice(Decisions, d => d) != null) return "A decision it rests on is not named, once.";
+            if (Decisions.Count > MaxDecisions || Decisions.Sum(d => d.Length) > MaxDecisionsLength) return $"It names more decisions than an action rests on: at most {MaxDecisions}, of {MaxDecisionsLength} characters together.";
             if (!DispatchStatus.All.Contains(Status)) return $"\"{Status}\" is not somewhere an action stands.";
             if (Status == DispatchStatus.Confirmed != (Receipt != null)) return "It is confirmed exactly when what was read back from the host is kept with it.";
             if (Receipt != null && (!RemoteWhat.All.Contains(Receipt.What) || !FactRules.Id(Receipt.Name) || !FactRules.Id(Receipt.Value))) return "What was read back is not known by what it is, its name and a value.";
@@ -171,6 +181,7 @@ internal sealed record ActionIntent(string OperationId, string Operation, Action
                     if (Destination.Ref == null || Commit == null) return "A push is of one commit to one ref.";
                     if (!Branch(Destination.Ref)) return "A push goes to a branch (refs/heads/…), and to nothing else: not a tag, not a pull request's own ref.";
                     if (!Expects(RemoteWhat.Ref, Destination.Ref)) return "A push says what the very ref it goes to must be at, or that it must not be there.";
+                    if (Expected.Count > 2 || Expected.Any(e => e.What != RemoteWhat.Ref)) return "A push expects something of the ref it goes to and of at most one other ref (the branch its pull request is into), and of nothing else: what else is expected would make the same push another action.";
                     if (!Seen(RemoteWhat.Ref, Destination.Ref) || Receipt != null && Receipt.Value != Commit) return "A push is confirmed by the very branch it went to being read back at the very commit it sent, and by nothing else.";
                     break;
                 case ActionOperation.CreateDraft:
@@ -180,21 +191,25 @@ internal sealed record ActionIntent(string OperationId, string Operation, Action
                     var pull = PullName(Destination.BaseRepositoryId!, Destination.BaseRef!, Destination.RepositoryId, Destination.Ref);
                     if (!Expected.Any(e => e.What == RemoteWhat.PullRequest && e.Name == pull && e.Value == null)) return "A draft says that no pull request from its very branch into its very base is there yet: without that, a second one could be made.";
                     if (Expected.Any(e => e.What == RemoteWhat.PullRequest && e.Name != pull)) return "A draft expects nothing of a pull request between other branches than its own.";
+                    if (Expected.Count != 2) return "A draft expects its branch at its commit and no pull request between its branches, and nothing else: what else is expected would make the same draft another action.";
                     if (!Seen(RemoteWhat.PullRequest, pull)) return "A draft is confirmed by the pull request from its very branch into its very base being read back, and by nothing else.";
                     break;
                 case ActionOperation.Reply:
                     if (Destination.Subject == null || BodyDigest == null) return "A reply is to one thread or conversation, with the very words approved for it.";
                     if (!Expects(RemoteWhat.Thread, Destination.Subject, there: true)) return "A reply says which version of what it answers it was written for.";
+                    if (Expected.Count != 1) return "A reply expects the version of what it answers, and nothing else: what else is expected would make the same reply another action.";
                     if (!Seen(RemoteWhat.Comment, Destination.Subject)) return "A reply is confirmed by a comment being read back under the very thread it answers, and by nothing else.";
                     break;
                 case ActionOperation.RetryWorkflow:
                     if (Destination.Subject == null) return "A retry is of one workflow run.";
                     if (Expected.FirstOrDefault(e => e.What == RemoteWhat.WorkflowAttempt && e.Name == Destination.Subject) is not { } failed || !Count(failed.Value, out var go)) return "A retry says which go at the run failed, by its number.";
+                    if (Expected.Count != 1) return "A retry expects which go at its run failed, and nothing else: what else is expected would make the same retry another action.";
                     if (!Seen(RemoteWhat.WorkflowAttempt, Destination.Subject) || Receipt != null && (!Count(Receipt.Value, out var later) || later <= go)) return "A retry is confirmed by the very run being read back at a later go than the one that failed, and by nothing else.";
                     break;
                 case ActionOperation.ResolveThread:
                     if (Destination.Subject == null) return "A thread to resolve is named by its id.";
                     if (!Expects(RemoteWhat.Thread, Destination.Subject, there: true)) return "Resolving a thread says which version of it was seen.";
+                    if (Expected.Count != 1) return "Resolving a thread expects the version of that thread, and nothing else: what else is expected would make the same thing another action.";
                     if (!Seen(RemoteWhat.Thread, Destination.Subject)) return "A thread is confirmed resolved by that very thread being read back, and by nothing else.";
                     break;
             }

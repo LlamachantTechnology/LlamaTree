@@ -83,8 +83,19 @@ internal static class JournalCode
     public const string NotHolder = OtherSecret;
     /// <summary>The main checkout is known under another project's key than the one its files now give: unavailable until the person says which it is (<see cref="JournalProjects"/>).</summary>
     public const string ProjectMoved = "projectMoved";
-    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
-    public const string ProjectsLost = "projectsLost", TimeAhead = "journal_time_ahead";
+    /// <summary>
+    /// What is remembered of which journal each checkout has is gone or was written anew, and journals are there that
+    /// it names for no checkout (<see cref="ProjectAnswer.Old"/>): this checkout may have been one of theirs. The
+    /// person says which (<see cref="JournalProjects.Say"/>).
+    /// </summary>
+    public const string ProjectsLost = "projectsLost";
+    /// <summary>
+    /// The latest time the person was seen to act here is ahead of this computer's clock by more than an act is good
+    /// for: the clock was ahead once, or is behind now. What lowers leave is taken all the same (a pause, a stop, an
+    /// ending, a lease's reset). For the rest the person sets the journal's time back
+    /// (<see cref="EngineeringJournal.SetPersonTime"/>) and acts again.
+    /// </summary>
+    public const string TimeAhead = "journal_time_ahead";
     /// <summary>The journal's file is sealed with a host's key, and this journal was opened without one: it is neither read nor written here.</summary>
     public const string Sealed = "sealed_journal";
     /// <summary>The files in the journal's folder say they are another project's journal. They are neither read nor written here.</summary>
@@ -112,7 +123,7 @@ internal static class JournalCode
 /// and for nothing later.</para>
 internal sealed class JournalPerson
 {
-    private JournalPerson(string surface, string? act, string? subject, DateTime at) => (Surface, Act, Subject, At, Id) = (surface, act, subject, at, Guid.NewGuid().ToString("N"));
+    private JournalPerson(string surface, string? act, string? subject, DateTime at, long? seen = null) => (Surface, Act, Subject, At, Id, Seen) = (surface, act, subject, at, Guid.NewGuid().ToString("N"), seen);
 
     /// <summary>Where the person said it (a control's name).</summary>
     public string Surface { get; }
@@ -123,6 +134,13 @@ internal sealed class JournalPerson
     public DateTime At { get; }
     /// <summary>A name of its own for this one act, by which the journal knows it was used.</summary>
     public string Id { get; }
+    /// <summary>
+    /// The revision of the journal (or of what is remembered of the projects) the window had read when the person
+    /// acted; null when the control did not say. Asked for only after the journal's time was set back
+    /// (<see cref="EngineeringJournal.SetPersonTime"/>): what was made before that is then told by this, and not by
+    /// a time that no longer says anything.
+    /// </summary>
+    public long? Seen { get; }
 
     /// <summary>
     /// For the person's own controls only: the handler of a click, a key or a typed command of the person's, for the
@@ -131,11 +149,9 @@ internal sealed class JournalPerson
     /// <param name="act">A <see cref="JournalActs"/>.</param>
     /// <param name="subject">What the act is done to, written as <see cref="JournalActs"/> says for that act.</param>
     /// <param name="time">The clock the journal goes by, when that is not the system's.</param>
+    /// <param name="seen">The revision the window last read (<see cref="Seen"/>).</param>
     public static JournalPerson AtControls(string surface, string act, string? subject = null, TimeProvider? time = null, long? seen = null) =>
-        new(surface, act ?? throw new ArgumentNullException(nameof(act)), subject, (time ?? TimeProvider.System).GetUtcNow().UtcDateTime) { Seen = seen };
-
-    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
-    public long? Seen { get; init; }
+        new(surface, act ?? throw new ArgumentNullException(nameof(act)), subject, (time ?? TimeProvider.System).GetUtcNow().UtcDateTime, seen);
 
     /// <summary>As it was before an act was named: one that names none. The journal refuses it for every change (<see cref="JournalCode.Invalid"/>); it is here so that what was written against it says so when it runs.</summary>
     public static JournalPerson AtControls(string surface) => new(surface, null, null, DateTime.UtcNow);
@@ -169,13 +185,12 @@ internal static class JournalActs
     public const string Reconcile = "reconcile", Acknowledge = "acknowledge", StartAfresh = "afresh";
     /// <summary><see cref="JournalProjects.Say"/>: subject <see cref="ProjectAs"/>.</summary>
     public const string ProjectIs = "projectIs";
-    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
-    public const string PersonTime = "personTime", RetireJournal = "retireJournal";
-    public static string ProjectFrom(string key, string journal) => key + " from " + journal;
-    public static string TimeAt(long revision) => "at " + revision.ToString(System.Globalization.CultureInfo.InvariantCulture);
-    public static string Sending(string operationId, string payload) => operationId + " " + payload;
     /// <summary><see cref="EngineeringJournal.ResetLease"/>: the lease's name.</summary>
     public const string ResetLease = "resetLease";
+    /// <summary><see cref="EngineeringJournal.SetPersonTime"/> and <see cref="JournalProjects.SetTime"/>: subject <see cref="TimeAt"/>, of the revision it is done at.</summary>
+    public const string PersonTime = "personTime";
+    /// <summary><see cref="JournalProjects.Retire"/>: the old journal's folder name.</summary>
+    public const string RetireJournal = "retireJournal";
     /// <summary>The other changes, where the person makes one (<see cref="JournalWrite.ByPerson"/>): each with the id of what it is about (the intent, the operation, the reservation).</summary>
     public const string Reserve = "reserve", Repair = "repair", Prepare = "prepare", HostSaid = "hostSaid", Dispatching = "dispatching", Settle = "settle",
         ReserveInvocation = "reserveInvocation", BeginInvocation = "beginInvocation", EndInvocation = "endInvocation";
@@ -190,6 +205,12 @@ internal static class JournalActs
     public static string Ending(string link, bool forget) => link + (forget ? " forget" : " stop");
     /// <summary>The subject of saying which project a main checkout is: the key its files give now, and whether the journal it had is carried over to it.</summary>
     public static string ProjectAs(string key, bool carryOver) => key + (carryOver ? " carry" : " anew");
+    /// <summary>The subject of saying that a main checkout goes on with an old journal that is named for no checkout any more: the key its files give now, and that journal's folder name.</summary>
+    public static string ProjectFrom(string key, string journal) => key + " from " + journal;
+    /// <summary>The subject of setting the time back: the revision the journal (or what is remembered of the projects) is at when it is done, so that it is done once and at no later revision.</summary>
+    public static string TimeAt(long revision) => "at " + revision.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    /// <summary>The subject of the person's leave to send an operation (<see cref="Dispatching"/>): its id and the digest of all it sends (<see cref="ActionIntent.Payload"/>), so that it is leave for what the person saw and for nothing else kept under that id.</summary>
+    public static string Sending(string operationId, string payload) => operationId + " " + payload;
     /// <summary>The subject of forgetting one thing of a kind.</summary>
     public static string Forgetting(string kind, string id) => kind + " " + id;
 }
@@ -224,13 +245,22 @@ internal static class WatchSubjectKind
 {
     /// <summary>A review thread, or a conversation, by the host's id.</summary>
     public const string Thread = "thread";
-    /// <summary>A comment, by the host's id.</summary>
-    public const string Comment = "comment";
+    /// <summary>A comment on a review (on a line of the changes), by the host's id for such comments.</summary>
+    public const string ReviewComment = "reviewComment";
+    /// <summary>A comment in the pull request's conversation, by the host's id for such comments: another set of ids than a review's comments have.</summary>
+    public const string ConversationComment = "conversationComment";
     /// <summary>A workflow run, by the host's id.</summary>
     public const string Run = "run";
-    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
-    public const string ReviewComment = "reviewComment", ConversationComment = "conversationComment", PullRequest = "pullRequest";
-    public static readonly IReadOnlyList<string> All = [Thread, Comment, Run];
+    /// <summary>The pull request itself, by the host's own id for it (its node id), as a whole reading showed it: what a reply in its conversation is to.</summary>
+    public const string PullRequest = "pullRequest";
+    /// <summary>
+    /// As it was before the two kinds of comment were told apart. No longer said (<see cref="EngineeringJournal.SetSubjects"/>
+    /// refuses it, naming the two) and nothing is given leave by it; a journal that keeps a set of it is still read.
+    /// </summary>
+    public const string Comment = "comment";
+    public static readonly IReadOnlyList<string> All = [Thread, ReviewComment, ConversationComment, Run, PullRequest];
+    /// <summary>The kinds a kept journal may have: <see cref="All"/>, and the one from before.</summary>
+    public static readonly IReadOnlyList<string> Kept = [.. All, Comment];
 }
 
 /// <summary>
@@ -331,11 +361,7 @@ internal static class WatchHeld
 
 /// <summary>Where a reading got to: an opaque value from the host (a validator, a page's cursor) with the number of the reading it came from.</summary>
 /// <param name="Link">Null, or the watched link it is a cursor of (the link's fingerprint), as whoever first wrote it for that watch declared: what makes it a watched link's cursor is this, and not how its name is spelled.</param>
-internal sealed record CursorEntry(string Name, long Sequence, string Value, string? Link = null)
-{
-    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
-    public string? Lease => null;
-}
+internal sealed record CursorEntry(string Name, long Sequence, string Value, string? Link = null, string? Lease = null);
 
 /// <summary>Where one go of a driver at a scenario stands.</summary>
 internal static class InvocationState
@@ -541,10 +567,27 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     /// <summary>The latest time the journal's clock or a person's act showed when the person acted: what a person's act is held against, so that a clock set back makes no old act fresh again.</summary>
     public DateTime? PersonHigh { get; init; }
 
-    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
-    public long? PersonTimeSetAt => null;
-    public DateTime? PersonTimeWas => null;
-    public const int ReservedBytes = 1024 * 1024, MaxWatchCursors = 8, MaxLeaseCursors = 100, MaxUnleasedRepairs = 50;
+    /// <summary>
+    /// The revision at which the person last set the journal's time back (<see cref="EngineeringJournal.SetPersonTime"/>),
+    /// and the time it had been at before (the latest of them): until this computer's clock has passed that time,
+    /// what the person does that gives leave is taken only when it says it was made at or after that revision
+    /// (<see cref="JournalPerson.Seen"/>). Null in a journal whose time was never set back.
+    /// </summary>
+    public long? PersonTimeSetAt { get; init; }
+    public DateTime? PersonTimeWas { get; init; }
+
+    /// <summary>
+    /// The room in the file that is the person's alone (of <see cref="Facts.FactObject.MaxBytes"/>): anything else is
+    /// refused (<see cref="JournalCode.Full"/>) once the file would reach into it, so that the person's pause, stop,
+    /// ending or lowering of leave is kept in a journal that everything else has filled.
+    /// </summary>
+    public const int ReservedBytes = 1024 * 1024;
+    /// <summary>Of <see cref="MaxWatches"/>, those only the person's pause can still be kept in.</summary>
+    public const int ReservedWatches = 20;
+    /// <summary>The most cursors one watch has, and the most that are kept under one lease's name for no watch.</summary>
+    public const int MaxWatchCursors = 8, MaxLeaseCursors = 100;
+    /// <summary>The most repairs there are in a journal for another to be reserved by someone who acts under no lease.</summary>
+    public const int MaxUnleasedRepairs = 50;
 
     /// <summary>What the host showed as belonging to each watched pull request (<see cref="EngineeringJournal.SetSubjects"/>).</summary>
     public IReadOnlyList<WatchSubjects> Subjects { get; init; } = [];
@@ -701,6 +744,8 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         if (WatchesLostAt != null) o["watchesLostAt"] = WatchesLostAt.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
         if (Unbegun) o["unbegun"] = "yes";
         if (PersonHigh != null) o["personHigh"] = FactRules.Time(PersonHigh.Value);
+        if (PersonTimeSetAt != null) o["personTimeSetAt"] = PersonTimeSetAt.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (PersonTimeWas != null) o["personTimeWas"] = FactRules.Time(PersonTimeWas.Value);
         // One text for a watch and a kind: the link, the kind, and the marks run together.
         if (Subjects.Count > 0) o["subjects"] = new JsonArray([.. Subjects.OrderBy(x => x.Link + " " + x.Kind, StringComparer.Ordinal).Select(x => (JsonNode)(x.Link + " " + x.Kind + " " + string.Concat(x.Marks.Order(StringComparer.Ordinal))))]);
         if (Schema < 2) return o;
@@ -742,6 +787,7 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     {
         var o = new JsonObject { ["name"] = c.Name, ["sequence"] = c.Sequence, ["value"] = c.Value };
         if (c.Link != null) o["link"] = c.Link;
+        if (c.Lease != null) o["lease"] = c.Lease;
         return o;
     }
 
@@ -812,7 +858,7 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
             var link = w.Object("link");
             return new WatchEntry(Part(link, PrLink.Read(Raw(link))), state, policy, why, by, personOnly != null, held);
         });
-        var cursors = o.List("cursors", c => new CursorEntry(c.Text("name", MaxName), c.Long("sequence"), c.Text("value", MaxValue), c.TextIfAny("link", 400)));
+        var cursors = o.List("cursors", c => new CursorEntry(c.Text("name", MaxName), c.Long("sequence"), c.Text("value", MaxValue), c.TextIfAny("link", 400), c.TextIfAny("lease", MaxName)));
         var repairs = o.List("repairs", r => Part(r, RepairIntent.Read(Raw(r))));
         var actions = o.List("actions", a => Part(a, ActionIntent.Read(Raw(a))));
         var invocations = o.List("invocations", AppInvocation.Read);
@@ -846,21 +892,25 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         var actionLinks = Since2("actionLinks", l => new ActionLink(l.Text("operation", 400), l.TextOrNull("link", 400), When(l, "at")));
         var unbegun = o.TextIfAny("unbegun", 10) is { } born ? born == "yes" ? true : throw o.NotWhole("\"unbegun\" says something that isn't known.") : false;
         var personHigh = When(o, "personHigh");
+        long? personTimeSetAt = null;
+        if (o.TextIfAny("personTimeSetAt", 20) is { } setAt)
+            personTimeSetAt = long.TryParse(setAt, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var set) ? set : throw o.NotWhole("\"personTimeSetAt\" is not a revision.");
+        var personTimeWas = When(o, "personTimeWas");
         var subjects = o.Texts("subjects", optional: true, max: 500 + WatchSubjects.Max * WatchSubjects.MarkLength).Select(text =>
         {
-            if (text.Split(' ') is not [var link, var kind, var marks] || link.Length == 0 || !WatchSubjectKind.All.Contains(kind) || marks.Length == 0 || marks.Length % WatchSubjects.MarkLength != 0
+            if (text.Split(' ') is not [var link, var kind, var marks] || link.Length == 0 || !WatchSubjectKind.Kept.Contains(kind) || marks.Length == 0 || marks.Length % WatchSubjects.MarkLength != 0
                 || marks.Length > WatchSubjects.Max * WatchSubjects.MarkLength || marks.AsSpan().IndexOfAnyExcept("0123456789abcdef") >= 0)
                 throw o.NotWhole("What belongs to a watched pull request is not kept as a link, a kind there is and marks.");
             return new WatchSubjects(link, kind, [.. Enumerable.Range(0, marks.Length / WatchSubjects.MarkLength).Select(i => marks.Substring(i * WatchSubjects.MarkLength, WatchSubjects.MarkLength))]);
         }).ToList();
-        if (subjects.Count > 3 * MaxWatches || FactRules.Twice(subjects, x => x.Link + " " + x.Kind) != null) throw o.NotWhole("It keeps what belongs to a watched pull request twice, or for more watches than a journal has.");
+        if (subjects.Count > WatchSubjectKind.Kept.Count * MaxWatches || FactRules.Twice(subjects, x => x.Link + " " + x.Kind) != null) throw o.NotWhole("It keeps what belongs to a watched pull request twice, or for more watches than a journal has.");
         var personActs = Since2("personActs", a => new PersonAct(a.Text("id", 80), a.Text("act", 80), a.TextOrNull("subject", MaxValue), a.Text("surface", MaxName), a.Time("at"), a.Long("revision")));
         if (leaseProofs.Count > MaxLeaseNames || actionLinks.Count > MaxActions || FactRules.Twice(leaseProofs, p => p.Name) != null || FactRules.Twice(actionLinks, l => l.OperationId) != null || FactRules.Twice(personActs, a => a.Id) != null)
             throw o.NotWhole("It keeps something of leases, actions or the person's acts twice, or more of it than a journal does.");
         var digest = o.Text("digest", 80);
         var seal = o.TextIfAny("seal", 100);
         var state = new JournalState(revision, epoch, leases, watches, cursors, repairs, actions, invocations, receipts, recovered) {
-            AskedAt = askedAt, WatchesLostAt = watchesLostAt, Unbegun = unbegun, PersonHigh = personHigh, Subjects = subjects, LeaseProofs = leaseProofs, ActionLinks = actionLinks, PersonActs = personActs, Schema = schema, Digest = digest, Seal = seal,
+            AskedAt = askedAt, WatchesLostAt = watchesLostAt, Unbegun = unbegun, PersonHigh = personHigh, PersonTimeSetAt = personTimeSetAt, PersonTimeWas = personTimeWas, Subjects = subjects, LeaseProofs = leaseProofs, ActionLinks = actionLinks, PersonActs = personActs, Schema = schema, Digest = digest, Seal = seal,
             Forgotten = forgotten, Seen = seen, Starts = starts, Sent = sent, Unreconciled = unreconciled, GoneActions = goneActions, GoneRepairs = goneRepairs, Cleared = cleared, Clearings = clearings,
             Project = project, AfreshAt = afreshAt, Asked = asked, GoneWatches = goneWatches,
         };
