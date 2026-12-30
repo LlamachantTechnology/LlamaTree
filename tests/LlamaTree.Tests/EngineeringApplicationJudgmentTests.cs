@@ -627,8 +627,10 @@ public class EngineeringApplicationJudgmentTests
         // What the starting commit showed is no part of it: a starting commit run later, or one that shows something else then, leaves an exception standing.
         // It is said beside the key, for whoever wants to bind an exception to it as well.
         AppEvidence[] failedBefore = [Seen(Feature, Starting(), "base-1", (Count, "2")), Seen(Feature, Starting(), "base-2", (Count, "2"))];
-        var existing = Judge(Feature, Candidate(), two, failedBefore);
-        var regression = Judge(Feature, Candidate(), two, [Seen(Feature, Starting(), "base-1")]);
+        // (The scenario is one written for this run: a failure that was there before is the change's then, and has a key.)
+        AppJudgment Fresh(params AppEvidence[] before) => Ask(new AppJudgeRequest(true, [new AppAsked(Feature, true)], Candidate(), [.. two.Select(Delivered)], Starting(), [.. before.Select(Delivered)]));
+        var existing = Fresh(failedBefore);
+        var regression = Fresh(Seen(Feature, Starting(), "base-1"));
         Assert.Equal((AppFindingKind.Existing, AppFindingKind.New), (Assert.Single(Only(existing).Findings).Kind, Assert.Single(Only(regression).Findings).Kind));
         Assert.Single(new[] { result.Key, Only(existing).Key, Only(regression).Key }.Distinct());
         Assert.Single(new[] { result.StableKey, Only(existing).StableKey, Only(regression).StableKey }.Distinct());

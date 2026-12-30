@@ -31,7 +31,7 @@ public class EngineeringApplicationJudgmentThirdReviewTests
     [Fact]
     public void An_application_does_not_run_only_by_its_last_goes_with_the_starting_commit_seen_to_run_since()
     {
-        var down = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Unresponsive, 1).Troubled(Feature, "go-2", AppHostTrouble.Unresponsive, 2);
+        var down = Candidate().Troubled(Feature, "go-1", AppHostTrouble.NotReady, 1).Troubled(Feature, "go-2", AppHostTrouble.NotReady, 2);
 
         // The starting commit ran only before any of them: nothing shows the machine working since, so this is no finding, and what settles it is a go at the starting commit.
         var earlier = Starting().Go(Feature, "base-1", 0);
@@ -45,12 +45,12 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         // It ran after the first of them: the machine worked then, the application didn't. A finding.
         foreach (var place in new long[] { 2, 3 })
         {
-            var target = place == 2 ? Candidate().Troubled(Feature, "go-1", AppHostTrouble.Unresponsive, 1).Troubled(Feature, "go-2", AppHostTrouble.Unresponsive, 3) : down;
+            var target = place == 2 ? Candidate().Troubled(Feature, "go-1", AppHostTrouble.NotReady, 1).Troubled(Feature, "go-2", AppHostTrouble.NotReady, 3) : down;
             var since = Starting().Go(Feature, "base-1", place);
             var result = Only(Asked(Feature, target, [], since, [Seen(Feature, since, "base-1")]));
             Assert.True(result.State == AppFact.Failed, result.Explanation);
             Assert.Equal((true, AppRepairCode.Eligible, false), Repair(result));
-            Assert.Equal([("application/unresponsive", AppFindingKind.New, 2)], Found(result));
+            Assert.Equal([("application/notReady", AppFindingKind.New, 2)], Found(result));
         }
 
         // Not ready in the first go and in the sixth, with four goes between in which the driver had nothing to run with: the last goes are not the same trouble twice.
@@ -128,7 +128,7 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         Assert.Equal(4, AppJudge.Patience);
         var since = Starting().Go(Feature, "base-1", 9);
         AppEvidence[] held = [Seen(Feature, since, "base-1")];
-        var varied = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended, 1).Troubled(Feature, "go-2", AppHostTrouble.NotReady, 2).Troubled(Feature, "go-3", AppHostTrouble.Unresponsive, 3);
+        var varied = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended, 1).Troubled(Feature, "go-2", AppHostTrouble.NotReady, 2).Troubled(Feature, "go-3", AppHostTrouble.Ended, 3);
         Assert.Equal((false, AppRepairCode.Infrastructure, true), Repair(Only(Asked(Feature, varied, [], since, held))));
         var fourth = Only(Asked(Feature, varied.Troubled(Feature, "go-4", AppHostTrouble.Other, 4), [], since, held));
         Assert.True(fourth.State == AppFact.Inconclusive, fourth.Explanation);
@@ -312,7 +312,7 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         var whole = new string('x', 5000);
         static string Json(string text) => JsonValue.Create(text)!.ToJsonString();
         static AppCut Of(string text) => new(text.Length, "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text))));
-        var (kept, cut) = (Json(whole[..3000]), Of(whole));
+        var (kept, cut) = (Json(whole[..3998]), Of(whole));
         string At(string id, string expected, string? actual = null, AppCut? of = null, string driver = AppDriverName.Http) => AppJudge.Compare(driver, id, expected, actual ?? kept, says: true, cut: of ?? cut);
 
         // A text expected exactly holds exactly when it is as long as the whole was and has its digest.
@@ -323,15 +323,22 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         // As long and another text; another length; the beginning that was kept is not how it begins; and only the beginning, which is not the text.
         Assert.Equal(AppCompare.Failed, At("json.code", Json(whole[..4999] + "y")));
         Assert.Equal(AppCompare.Failed, At("json.code", Json(whole + "x")));
-        Assert.Equal(AppCompare.Failed, At("json.code", Json(whole), Json(new string('y', 3000))));
-        Assert.Equal(AppCompare.Failed, At("json.code", Json(whole[..3000])));
+        Assert.Equal(AppCompare.Failed, At("json.code", Json(whole), Json(new string('y', 3998))));
+        Assert.Equal(AppCompare.Failed, At("json.code", Json(whole[..3998])));
         Assert.Equal(AppCompare.Failed, At("json.code", Json(whole), of: cut with { Sha256 = Of("another").Sha256 }));
         // Anything else expected is settled by its being a text.
         Assert.Equal(AppCompare.Held, At("json.code", """{"type":"string"}"""));
-        foreach (var other in new[] { """{"type":"number"}""", """{"absent":true}""", "null", "7", "true", """{"items":[],"order":"any"}""", """{"captured":"none"}""" })
+        foreach (var other in new[] { """{"type":"number"}""", """{"absent":true}""", "null", "7", "true", """{"items":[],"order":"any"}""" })
             Assert.True(At("json.code", other) == AppCompare.Failed, other);
-        // What a step keeps is used by later steps whole, and the whole of it is not there: not compared. A page's count is no text at all.
-        Assert.Equal(AppCompare.NotComparable, At("capture.id", """{"field":"id"}"""));
+        // What refers to something no step kept is not compared, cut or not.
+        Assert.Equal(AppCompare.NotComparable, At("json.code", """{"captured":"none"}"""));
+        // What a step keeps is a text, and a text that was cut is one: kept, as its beginning with how long it was and its digest. A page's count is no text at all.
+        Assert.Equal(AppCompare.Held, At("capture.id", """{"field":"id"}"""));
+        // Given back later, it is the same exactly when it was cut the same: as long, with the same digest.
+        var keptAs = new Dictionary<string, string> { ["id"] = kept };
+        Assert.Equal(AppCompare.Held, AppJudge.Compare(AppDriverName.Http, "json.id", """{"captured":"id"}""", kept, keptAs, says: true, cut: cut, cuts: new Dictionary<string, AppCut> { ["id"] = cut }));
+        Assert.Equal(AppCompare.Failed, AppJudge.Compare(AppDriverName.Http, "json.id", """{"captured":"id"}""", kept, keptAs, says: true, cut: cut with { Characters = 5001 }, cuts: new Dictionary<string, AppCut> { ["id"] = cut }));
+        Assert.Equal(AppCompare.Failed, AppJudge.Compare(AppDriverName.Http, "json.id", """{"captured":"id"}""", "\"short\"", keptAs, says: true, cuts: new Dictionary<string, AppCut> { ["id"] = cut }));
         Assert.Equal(AppCompare.NotComparable, At("visible.1", """{"role":"alert"}""", driver: AppDriverName.Browser));
 
         // A whole delivery with such a text is read like any other (the record keeps it), and the thing is compared, not left out.
@@ -358,7 +365,7 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         Assert.True(passed.State == AppFact.Passed, passed.Explanation);
 
         // A text too long that isn't said to be cut is refused, as it was, and nothing reads it another way: a bad delivery, which counts against its own go.
-        var raw = Seen(Feature, target, "go-2").With(Count, a => a with { Actual = Json(whole), Outcome = AssertionOutcome.Failed }).ToJson().ToJsonString();
+        var raw = Seen(Feature, target, "go-2").With(Count, a => a with { Actual = Json(whole), Outcome = AssertionOutcome.Held }).ToJson().ToJsonString();
         var refused = AppObservation.Read(raw, "go-2", Scenario);
         Assert.Null(refused.Evidence);
         Assert.NotNull(refused.Problem);
@@ -366,6 +373,13 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         Assert.Equal(AppFact.Inconclusive, after.State);
         Assert.Equal([AppReason.Unreadable, AppReason.Unsuperseded], Codes(after));
         Assert.Equal(AppFact.Passed, Only(Judged(Delivered(Seen(Feature, target, "go-1")), refused, Delivered(Seen(Feature, target, "go-3")))).State);
+        // Where its driver called that thing failed, a pass after it is two things that don't agree: what a refused delivery said failed doesn't go away with it.
+        var failing = JsonNode.Parse(raw)!;
+        failing["assertions"]!.AsArray().Single(a => a!["step"]!.GetValue<string>() + "/" + a["id"]!.GetValue<string>() == Count)!["outcome"] = AssertionOutcome.Failed;
+        var saidFailed = AppObservation.Read(failing.ToJsonString(), "go-2", Scenario);
+        Assert.Null(saidFailed.Evidence);
+        Assert.Equal([Count], saidFailed.Said);
+        Assert.Contains(AppReason.Contradictory, Codes(Only(Judged(Delivered(Seen(Feature, target, "go-1")), saidFailed, Delivered(Seen(Feature, target, "go-3"))))));
         // Nothing of the stand-in is left: an observation says nothing of lengths of its own.
         Assert.Null(typeof(AppObservation).GetProperty("TooLong"));
     }
@@ -448,8 +462,10 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             Assert.True(alone.State == AppFact.Inconclusive, $"{what}: {alone.State}");
             Assert.Equal((false, true), (alone.Repair.Eligible, alone.Repair.Retry));
             // A later go that went whole and held: that is the pass it is. What was delivered badly is still shown.
+            // Not where one of the bad deliveries said something failed: a pass after that is two things that don't agree, for a person.
             var then = Only(Raw([.. bad, Delivered(Seen(Feature, target, "go-2"))]));
-            Assert.True(then.State == AppFact.Passed, $"{what}, then a whole go: {then.State} {then.Explanation}");
+            Assert.True(then.State == (what == "twice" ? AppFact.Inconclusive : AppFact.Passed), $"{what}, then a whole go: {then.State} {then.Explanation}");
+            Assert.Equal(what == "twice", Codes(then).Contains(AppReason.Contradictory));
             Assert.Equal(what == "disputed" ? 0 : bad.Length, then.Rejected.Count);
             // A pass before it is not gone by until a later go settles it: the bad delivery is the later word of that machine.
             var late = bad.Select(o => o.Evidence == null ? AppObservation.Read(whole[..(whole.Length / 2)], "go-2", Scenario) : AppObservation.Of(o.Evidence with { InvocationId = "go-2", EvidenceId = o.Evidence.EvidenceId + "-late", Observed = new AppObserved(Started("go-2"), Built(Result, "go-2")) }, "go-2")).ToArray();
@@ -459,7 +475,7 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             Assert.Contains("go-2", before.Explanation);
             Assert.True(before.Repair.Retry);
             var settled = Only(Raw([Delivered(Seen(Feature, target, "go-1")), .. late, Delivered(Seen(Feature, target, "go-3"))]));
-            Assert.True(settled.State == AppFact.Passed, $"{what}, settled: {settled.State} {settled.Explanation}");
+            Assert.True(settled.State == (what == "twice" ? AppFact.Inconclusive : AppFact.Passed), $"{what}, settled: {settled.State} {settled.Explanation}");
         }
 
         // Something that can't be read and that nobody says the scenario or the go of is reported, and counts against nothing.
@@ -547,11 +563,11 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         var before = Starting().Go(Feature, "base-1", 1);
         AppScenarioResult[] same =
         [
-            Only(Asked(Feature, target, fails)),
-            Only(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1")])),
-            Only(Asked(Feature, target, fails, before, [])),
-            Only(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1") with { Completion = AppCompletion.Incomplete }])),
-            Only(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1", (Count, "2"))])),
+            Only(Asked(Feature, target, fails, null, null, fresh: true)),
+            Only(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1")], fresh: true)),
+            Only(Asked(Feature, target, fails, before, [], fresh: true)),
+            Only(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1") with { Completion = AppCompletion.Incomplete }], fresh: true)),
+            Only(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1", (Count, "2"))], fresh: true)),
         ];
         Assert.All(same, r => Assert.Equal(AppFact.Failed, r.State));
         // One failure, one key: what the starting commit showed is said beside it, and is no part of it.
@@ -567,7 +583,7 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         Assert.All(same, r => Assert.Contains(Count, r.KeyParts));
         // An exception recorded for it covers it whatever the starting commit showed since.
         var exception = new LocalException(same[0].Key!, "The count is fixed in the next change.");
-        Assert.False(Decide(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1", (Count, "2"))]), exception).Withholds(Withholding.Offer));
+        Assert.False(Decide(Asked(Feature, target, fails, before, [Seen(Feature, before, "base-1", (Count, "2"))], fresh: true), exception).Withholds(Withholding.Offer));
 
         // The same failure on another commit: the key an exception names by default is another, and the stable one is the same.
         var moved = Candidate(Hex('d'), Hex('3')).Go(Feature, "go-1", 2).Go(Feature, "go-2", 3);
@@ -579,5 +595,15 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         var more = Only(Asked(Feature, target, [Seen(Feature, target, "go-1", (Count, "2"), (Code, "\"x\"")), Seen(Feature, target, "go-2", (Count, "2"), (Code, "\"x\""))]));
         Assert.NotEqual(same[0].StableKey, more.StableKey);
         Assert.NotEqual(same[0].Key, more.Key);
+        AppScenarioResult Failing(AppPinned pinned)
+        {
+            var at = Candidate().Go(pinned, "go-1", 2).Go(pinned, "go-2", 3);
+            return Only(Asked(pinned, at, [Seen(pinned, at, "go-1", (Count, "2")), Seen(pinned, at, "go-2", (Count, "2"))]));
+        }
+        var elsewhere = Failing(Feature with { Environment = Sha("other environment"), Identity = AppPinned.IdentityOf(Feature.Spec.Digest, Sha("other environment")) });
+        var second = Failing(Pinned(s => { s["intent"] = AppIntent.Feature; s["version"] = 2; }));
+        Assert.Equal((AppFact.Failed, AppFact.Failed), (elsewhere.State, second.State));
+        Assert.Equal(3, new[] { same[0].StableKey, elsewhere.StableKey, second.StableKey }.Distinct().Count());
+        Assert.Equal(3, new[] { same[0].Key, elsewhere.Key, second.Key }.Distinct().Count());
     }
 }

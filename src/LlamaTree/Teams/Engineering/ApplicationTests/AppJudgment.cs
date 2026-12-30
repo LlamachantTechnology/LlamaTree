@@ -66,6 +66,8 @@ internal static class AppReason
     public const string NeverWhole = "neverWhole";
     /// <summary>In go after go the application ended while its driver was running, and none went whole: the driver can end the application itself, so the host's word for it shows nothing of the change.</summary>
     public const string EndedUnderDriver = "endedUnderDriver";
+    /// <summary>In go after go the application stopped answering while its driver was running, and none went whole: a driver can make an application stop answering, so the host's word for it shows nothing of the change.</summary>
+    public const string UnresponsiveUnderDriver = "unresponsiveUnderDriver";
 
     // ---- the scenario and what was asked ----
     /// <summary>The scenario is not pinned and approved, or its driver can't be given it: evidence can't be of it.</summary>
@@ -121,6 +123,7 @@ internal static class AppReason
         NoLongerSeen => "Something the commit the run started from showed is no longer seen on the result.",
         NeverWhole => "Go after go was started and none went whole.",
         EndedUnderDriver => "The application ended each time while its driver was running.",
+        UnresponsiveUnderDriver => "The application stopped answering each time while its driver was running.",
         NotApproved => "The scenario is not approved as it would have to be.",
         DuplicateScenario => "Two scenarios were given under one name.",
         TargetNotSaid => "What was asked about is not said exactly.",
@@ -371,6 +374,9 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
 {
     /// <summary>Evidence as the go <paramref name="invocation"/> delivered it: which go that was is the caller's to say, always, and never read from the delivery.</summary>
     public static AppObservation Of(AppEvidence evidence, string invocation, string? scenario = null) => new(evidence, null, null, scenario, invocation);
+
+    /// <summary>For a delivery that can't be read as evidence: the things its driver calls failed, as far as that can be made out of it.</summary>
+    public IReadOnlyList<string>? Said { get; init; }
 
     /// <summary>
     /// What was delivered as <paramref name="delivered"/>, read strictly (<see cref="AppEvidence.Read"/>): something

@@ -31,6 +31,9 @@ public class EngineeringApplicationJudgmentSecondReviewTests
             // The later go left something, the host doesn't know what answered it, and nothing was delivered for it.
             var left = two with { Goes = [two.Goes![0], two.Goes[1].Changed(v => v with { Cleanup = cleanup, Process = null, Build = null })] };
             var silent = Only(Judge(Feature, left, [pass]));
+            // A go in which nothing was started left nothing, where nothing was delivered for it either.
+            if (cleanup == AppCleanup.NotRun) Assert.Equal(AppFact.Passed, silent.State);
+            if (cleanup == AppCleanup.NotRun) continue;
             Assert.True(silent.State == AppFact.Inconclusive, $"{cleanup}, nothing delivered: {silent.State}");
             Assert.Equal([AppReason.Unsuperseded], Codes(silent));
             Assert.Contains("go-2", silent.Explanation);
@@ -213,9 +216,9 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         Assert.Equal((false, AppRepairCode.Contradictory), (flaky.Repair.Eligible, flaky.Repair.Code));
         // A refactor is held to the same: the application ran before the change and doesn't after it.
         var refBefore = Starting().Go(Refactor, "base-1", 9);
-        var refTarget = Candidate().Troubled(Refactor, "go-1", AppHostTrouble.Unresponsive).Troubled(Refactor, "go-2", AppHostTrouble.Unresponsive);
+        var refTarget = Candidate().Troubled(Refactor, "go-1", AppHostTrouble.NotReady).Troubled(Refactor, "go-2", AppHostTrouble.NotReady);
         var refactored = Only(Asked(Refactor, refTarget, [], refBefore, [Seen(Refactor, refBefore, "base-1")]));
-        Assert.Equal((AppFact.Failed, true, "application/unresponsive"), (refactored.State, refactored.Repair.Eligible, refactored.Fact.Assertion));
+        Assert.Equal((AppFact.Failed, true, "application/notReady"), (refactored.State, refactored.Repair.Eligible, refactored.Fact.Assertion));
     }
 
     // ---- the key, and which go delivered what ----

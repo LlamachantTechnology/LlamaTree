@@ -153,7 +153,7 @@ internal static class AppJudging
             ],
         };
         var starting = request.Starting == null ? null : Said(request.Starting, request.Baseline, 0);
-        var last = starting?.Goes is { Count: > 0 } goes ? goes.Max(g => g.Sequence) : 0;
+        var last = starting?.Goes is { Count: > 0 } goes ? goes.Max(g => g?.Sequence ?? 0) : 0;
         return AppJudge.Judge(request with { Approved = request.Approved ?? Approving([.. request.Scenarios.Select(a => a.Scenario)]), Target = Said(request.Target, request.Observations, last), Starting = starting });
     }
 

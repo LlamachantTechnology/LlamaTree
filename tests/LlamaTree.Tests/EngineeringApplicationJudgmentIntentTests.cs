@@ -242,12 +242,12 @@ public class EngineeringApplicationJudgmentIntentTests
         Assert.Equal(3, noted.Findings.Count(f => f.Kind == AppFindingKind.Corrected));
         Assert.Equal(AppFact.Passed, Only(Judge(Feature, Candidate(), [Seen(Feature, Candidate(), "go-1")], [Seen(Feature, Starting(), "base-1")])).State);
 
-        // Every failure on the result is the feature's, the required negative case among them.
+        // Every failure that came with the change is the feature's, the required negative case among them; what failed before as after is shown and is not its to repair.
         var fails = Only(Judge(Feature, Candidate(), Twice(Feature, Candidate(), "go", Accepted), Twice(Feature, Starting(), "base", (Count, "2"))));
         Assert.Equal(AppFact.Failed, fails.State);
         Assert.Equal([(Code, AppFindingKind.New), (Status, AppFindingKind.New), (Count, AppFindingKind.Existing)], Kinds(fails));
         Assert.Equal((true, AppRepairCode.Eligible), (fails.Repair.Eligible, fails.Repair.Code));
-        Assert.Equal([Status, Code, Count], fails.Repair.Assertions);
+        Assert.Equal([Status, Code], fails.Repair.Assertions);
     }
 
     // ---- the starting commit is judged as the result is ----

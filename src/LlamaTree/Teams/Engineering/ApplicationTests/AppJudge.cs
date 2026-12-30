@@ -187,7 +187,7 @@ internal static class AppJudge
     /// steps, and the whole is not there: that is not compared.</item>
     /// </list>
     /// </summary>
-    public static string Compare(string driver, string id, string expected, string actual, IReadOnlyDictionary<string, string>? captured = null, bool absent = false, bool says = false, AppCut? cut = null)
+    public static string Compare(string driver, string id, string expected, string actual, IReadOnlyDictionary<string, string>? captured = null, bool absent = false, bool says = false, AppCut? cut = null, IReadOnlyDictionary<string, AppCut>? cuts = null)
     {
         try
         {
