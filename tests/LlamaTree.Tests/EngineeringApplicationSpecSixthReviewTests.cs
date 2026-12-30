@@ -408,8 +408,13 @@ public class EngineeringApplicationSpecSixthReviewTests
             "node --test {copy}/a.test.js C:/elsewhere/evil.test.js", "node --test a.test.js C:/elsewhere/evil.test.js", "node --test {copy}/a.test.js ../evil.test.js", "node --test {copy}/a.test.js --import C:/evil.mjs",
             "node --import C:/evil.mjs {copy}/s.js", "node --require C:/evil.js {copy}/s.js", "node -r C:/evil.js {copy}/s.js", "node --loader C:/evil.mjs {copy}/s.js", "node --experimental-loader C:/evil.mjs {copy}/s.js",
             "node --import=./../evil.mjs {copy}/s.js", "node --import file:///C:/evil.mjs {copy}/s.js", "node --import data:text/javascript,1 {copy}/s.js",
-            // A bare name is whatever package of that name node finds, in the copy or above it: the file is said.
-            "node --require evil-global-package {copy}/s.js", "node --loader ts-node/esm {copy}/s.ts", "node -r dotenv/config {copy}/s.js", "node --import tsx {copy}/s.ts");
+            // What is no package's name is no package: a path that is not said from the copy, an address, a name with a place in it.
+            "node -r ../evil {copy}/s.js", "node -r dotenv/../../evil {copy}/s.js", "node --import node:child_process {copy}/s.js", "node -r dotenv\\config {copy}/s.js", "node --import /evil {copy}/s.js", "node -r C:evil {copy}/s.js",
+            "node --import @scope {copy}/s.js", "node -r .hidden {copy}/s.js", "node --loader https://evil.test/l.mjs {copy}/s.js");
+        // A package by its bare name is found in node_modules, and what lies above the copy is the session's to record and hold.
+        AllPass("node -r dotenv/config {copy}/s.js", "node --require dotenv/config {copy}/s.js", "node --import tsx {copy}/s.ts", "node --import=tsx {copy}/s.ts", "node --loader ts-node/esm {copy}/s.ts", "node --experimental-loader ts-node/esm {copy}/s.ts",
+            "node --import=@scope/register {copy}/s.js", "node -r source-map-support/register {copy}/dist/index.js", "node -r newrelic {copy}/server.js", "node --test --import tsx {copy}/a.test.ts",
+            "pnpm --filter=@scope/name dev", "pnpm --filter @scope/name dev", "npm --workspace=@scope/name run dev", "yarn workspace @scope/name dev");
         AllPass(
             "node --test", "node --test {copy}/a.test.js", "node --test a.test.js test/b.test.js", "node --test --test-reporter spec {copy}/a.test.js", "node --import ./register.mjs {copy}/s.js", "node --require {copy}/setup.js {copy}/s.js",
             "node -r ./node_modules/dotenv/config.js {copy}/s.js", "node --import {copy}/node_modules/tsx/dist/loader.mjs {copy}/s.ts", "node --max-old-space-size=2048 --optimize-for-size {copy}/server.js", "node --run dev");
@@ -442,10 +447,10 @@ public class EngineeringApplicationSpecSixthReviewTests
     {
         // Each of these says what code is run, where a tool or its settings are read from, or through whom a program talks.
         var loads = "JAVA_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS JAVA_TOOL_OPTIONS JAVA_HOME NODE_OPTIONS NODE_PATH LD_PRELOAD DYLD_INSERT_LIBRARIES PYTHONSTARTUP PYTHONPATH PYTHONHOME RUBYOPT PERL5OPT GIT_SSH_COMMAND GIT_EXTERNAL_DIFF GIT_ASKPASS GIT_CONFIG_COUNT "
-            + "DOTNET_STARTUP_HOOKS DOTNET_GCName DOTNET_AltJitName CORECLR_PROFILER_PATH HOME PATH HTTP_PROXY https_proxy ALL_PROXY GOFLAGS RUSTC_WRAPPER CARGO_HOME PYTEST_ADDOPTS MAVEN_OPTS GRADLE_OPTS PSModulePath UV_INDEX_URL";
+            + "COMPlus_GCName COMPlus_AltJitName COMPlus_JitPath COMPlus_gcServerX_PATH DOTNET_STARTUP_HOOKS DOTNET_GCName DOTNET_AltJitName CORECLR_PROFILER_PATH HOME PATH HTTP_PROXY https_proxy ALL_PROXY GOFLAGS RUSTC_WRAPPER CARGO_HOME PYTEST_ADDOPTS MAVEN_OPTS GRADLE_OPTS PSModulePath UV_INDEX_URL";
         Assert.All(loads.Split(' '), name => Assert.True(Variable(name + "=x") != null, name + " is taken"));
         // And these say nothing of the kind, whatever they begin or end with.
-        var ordinary = "ENV NODE_ENV TRUST_PROXY NO_PROXY USE_PROXY API_PROXY GIT_SHA GIT_COMMIT GIT_COMMIT_SHA GIT_BRANCH GIT_REF DOTNET_gcServer DOTNET_gcConcurrent DOTNET_GCHeapHardLimit DOTNET_ENVIRONMENT TEMP TMP TMPDIR UV_THREADPOOL_SIZE ASPNETCORE_ENVIRONMENT PORT HOMEPAGE PATH_BASE JAVA_OPTS_EXTRA_NOTE";
+        var ordinary = "COMPlus_gcServer COMPlus_gcConcurrent COMPlus_GCHeapHardLimit COMPlus_TieredCompilation COMPlus_TieredPGO DOTNET_TieredCompilation ENV NODE_ENV TRUST_PROXY NO_PROXY USE_PROXY API_PROXY GIT_SHA GIT_COMMIT GIT_COMMIT_SHA GIT_BRANCH GIT_REF DOTNET_gcServer DOTNET_gcConcurrent DOTNET_GCHeapHardLimit DOTNET_ENVIRONMENT TEMP TMP TMPDIR UV_THREADPOOL_SIZE ASPNETCORE_ENVIRONMENT PORT HOMEPAGE PATH_BASE JAVA_OPTS_EXTRA_NOTE";
         Assert.All(ordinary.Split(' '), name => Assert.True(Variable(name + "=1") is not { } refused, name + " is refused: " + Variable(name + "=1")?.Why));
         // BROWSER names a program to start, and is taken only where it says to start none.
         Assert.All(new[] { "none", "false", "0" }, none => Assert.Null(Variable("BROWSER=" + none)));
@@ -596,6 +601,25 @@ public class EngineeringApplicationSpecSixthReviewTests
             Assert.True(Browser(p => Step(p, 1)["label"] = text) == AppRefused.HiddenCharacter, AppText.Shown(text) + " in a label");
         // A name that says a secret says it with such a character in it or without.
         Assert.Contains("(not shown #1", AppSecrets.Shown("""{"action":"fill","id":"s","label":"Pass\u00ADword","value":"hunter2"}"""));
+    }
+
+    // ---------------------------------------------------------------- a program there are no rules for
+
+    [Fact]
+    public void An_approver_is_shown_each_program_of_the_profile_that_nothing_here_has_rules_for()
+    {
+        // The command rules are a guard for the runtimes that are known. A program that is on no list is given whatever the profile says: whoever approves is told so, by name.
+        static IReadOnlyList<string> Notes(Action<JsonObject> change)
+        {
+            using var place = new Place();
+            var (store, trusted) = (place.Store(), Trusted(change));
+            var proposed = Ok(store.Propose(Designer, Booking(), "A first one.", null, record: place.Run.Now));
+            return [.. Items(Get(Ok(store.Diff(Owner, proposed.Id, trusted, place.Run.Now)), "Notes")).Cast<string>()];
+        }
+        var name = Path.GetFileNameWithoutExtension(Tool);
+        Assert.Contains("runs a program LlamaTree has no rules for: " + name, Notes(_ => { }));
+        Assert.All(Notes(_ => { }), note => Assert.DoesNotContain(Path.GetDirectoryName(Tool)!, note));
+        Assert.Equal(Notes(_ => { }).Distinct().Count(), Notes(_ => { }).Count);
     }
 
     // ---------------------------------------------------------------- what the judge needs of a scenario
