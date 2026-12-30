@@ -359,3 +359,175 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         Assert.Null(await PullRequestHeads.TreeAsync(f.Options, repo, two));
     }
 }
+
+/// <summary>What the sixth reading found of the one list and of a project's own lists; nothing here starts git.</summary>
+public sealed class EngineeringGitHubHeadSeventhReviewListTests
+{
+    private static string? ClassOf(string path) => PullRequestProtected.Ci(path) ? "ci" : PullRequestProtected.Build(path) ? "build" : null;
+
+    [Theory]
+    // Taken for more than they are: an ordinary file where the name alone, deep in a repository, says nothing.
+    [InlineData("src/Jenkinsfile.cs", null)]
+    [InlineData("docs/Jenkinsfile.md", null)]
+    [InlineData("samples/action.yml", null)]
+    [InlineData("src/actions/deploy/action.yaml", null)]
+    [InlineData("src/azure-pipelines/readme.txt", null)]
+    [InlineData("src/eng/pipelines/x.yml", null)]
+    [InlineData("src/CODEOWNERS", null)]
+    [InlineData("tools/mise.toml", null)]
+    [InlineData(".idea/workspace.xml", null)]
+    [InlineData(".vscode/extensions.json", null)]
+    [InlineData("docs/BUILD.md", null)]
+    // And what they stay.
+    [InlineData("Jenkinsfile.md", "ci")]
+    [InlineData("ci/Jenkinsfile.release", "ci")]
+    [InlineData("ci/Jenkinsfile.groovy", "ci")]
+    [InlineData("action.yml", "ci")]
+    [InlineData(".github/actions/setup/action.yml", "ci")]
+    [InlineData("azure-pipelines/templates/steps.yml", "ci")]
+    [InlineData("eng/pipelines/official.yml", "ci")]
+    [InlineData("src/azure-pipelines.yml", "ci")]
+    [InlineData("CODEOWNERS", "ci")]
+    [InlineData("docs/CODEOWNERS", "ci")]
+    [InlineData(".github/CODEOWNERS", "ci")]
+    [InlineData("mise.toml", "ci")]
+    [InlineData("tools/.mise.toml", "ci")]
+    [InlineData("src/deep/.gitattributes", "ci")]
+    [InlineData("web/package.json", "build")]
+    [InlineData("src/global.json", "build")]
+    [InlineData("tests/unit/conftest.py", "build")]
+    [InlineData("pkg/setup.py", "build")]
+    [InlineData("tools/tasks.py", "build")]
+    // What was missing: run in CI or by itself on a person's machine.
+    [InlineData(".travis.yaml", "ci")]
+    [InlineData("appveyor.yaml", "ci")]
+    [InlineData(".appveyor.yaml", "ci")]
+    [InlineData(".drone.yaml", "ci")]
+    [InlineData(".woodpecker.yaml", "ci")]
+    [InlineData(".woodpecker/build.yaml", "ci")]
+    [InlineData("buildkite.yml", "ci")]
+    [InlineData("buildkite.yaml", "ci")]
+    [InlineData(".buildkite/pipeline.yaml", "ci")]
+    [InlineData(".devcontainer.json", "ci")]
+    [InlineData(".idea/runConfigurations/Run.xml", "ci")]
+    [InlineData("app/.idea/runConfigurations/Tests.xml", "ci")]
+    [InlineData(".vscode/settings.json", "ci")]
+    [InlineData("web/.vscode/launch.json", "ci")]
+    // What was missing: what a build or its tools are chosen and told by.
+    [InlineData(".tool-versions", "build")]
+    [InlineData(".nvmrc", "build")]
+    [InlineData("web/.python-version", "build")]
+    [InlineData("rust-toolchain", "build")]
+    [InlineData("rust-toolchain.toml", "build")]
+    [InlineData("gradle/wrapper/gradle-wrapper.properties", "build")]
+    [InlineData("app/gradle/wrapper/gradle-wrapper.properties", "build")]
+    [InlineData(".mvn/wrapper/maven-wrapper.properties", "build")]
+    [InlineData("src/App/App.csproj.user", "build")]
+    [InlineData("WORKSPACE", "build")]
+    [InlineData("MODULE.bazel", "build")]
+    [InlineData("BUILD", "build")]
+    [InlineData("pkg/BUILD.bazel", "build")]
+    [InlineData("tools/defs.bzl", "build")]
+    [InlineData("flake.nix", "build")]
+    [InlineData("flake.lock", "build")]
+    [InlineData("default.nix", "build")]
+    [InlineData("nix/shell.nix", "build")]
+    [InlineData("cmake/FindThing.cmake", "build")]
+    public void The_one_list_takes_no_source_file_for_a_pipeline_and_has_what_more_tools_read(string path, string? expected)
+    {
+        Assert.Equal(expected, ClassOf(path));
+        Assert.Equal(expected, ClassOf(path.ToUpperInvariant()));
+        Assert.Equal(expected, PrFeedbackProtected.ClassOf(path));
+    }
+
+    [Theory]
+    [InlineData("tools/*.sh", "pattern")]
+    [InlineData("tools/**", "pattern")]
+    [InlineData("**/deploy.sh", "pattern")]
+    [InlineData("*.iss", "pattern")]
+    [InlineData("tools/?.sh", "pattern")]
+    [InlineData("tools/[ab].sh", "pattern")]
+    [InlineData("!tools/x", "\"!\"")]
+    [InlineData("~/x", "\"~\"")]
+    [InlineData("~", "\"~\"")]
+    [InlineData("C:/x", "drive")]
+    [InlineData("c:", "drive")]
+    public void An_entry_that_looks_like_a_pattern_or_a_place_outside_the_repository_is_refused_with_words(string entry, string word)
+    {
+        foreach (var (lists, problems) in new[] { ProjectProtected.Of([entry], []), ProjectProtected.Of([], [entry]), ProjectProtected.Of([], [], [entry]) })
+        {
+            Assert.Null(lists);
+            Assert.Contains(word, Assert.Single(problems));
+        }
+    }
+
+    [Theory]
+    [InlineData("tools\u200B/")]
+    [InlineData("\uFEFFtools/")]
+    [InlineData("tools/x\u200D.sh")]
+    public void An_entry_of_the_first_two_lists_with_a_character_that_isnt_seen_is_refused(string entry)
+    {
+        Assert.Contains("isn't seen", Assert.Single(ProjectProtected.Of([entry], []).Problems));
+        Assert.Contains("isn't seen", Assert.Single(ProjectProtected.Of([], [entry]).Problems));
+    }
+
+    [Fact]
+    public void Entries_and_paths_are_compared_as_the_same_letters_however_a_mark_is_written_and_an_entry_is_in_one_list_only()
+    {
+        // "é" as one character in the entry, as a letter and a mark in the path, and the other way round.
+        var (composed, none) = ProjectProtected.Of(["caf\u00E9/"], ["docs/r\u00E9sum\u00E9.md"]);
+        Assert.Empty(none);
+        Assert.True(PullRequestProtected.Ci("cafe\u0301/menu.txt", composed));
+        Assert.True(PullRequestProtected.Build("docs/re\u0301sume\u0301.md", composed));
+        var (apart, _) = ProjectProtected.Of(["cafe\u0301/"], ["docs/re\u0301sume\u0301.md"]);
+        Assert.True(PullRequestProtected.Ci("caf\u00E9/menu.txt", apart));
+        Assert.True(PullRequestProtected.Ci("CAF\u00C9/menu.txt", apart));
+        Assert.True(PullRequestProtected.Build("docs/r\u00E9sum\u00E9.md", apart));
+        Assert.False(PullRequestProtected.Ci("cafe/menu.txt", apart));
+        var (plain, _) = ProjectProtected.Of([], [], ["notes/caf\u00E9:menu.md"]);
+        Assert.False(PullRequestProtected.Ci("notes/cafe\u0301:menu.md", plain));
+
+        // One entry in two lists, however each is written, says two things of the same file.
+        foreach (var (lists, problems) in new[]
+                 {
+                     ProjectProtected.Of(["tools/"], ["TOOLS/"]), ProjectProtected.Of(["caf\u00E9/x"], ["cafe\u0301/x"]),
+                     ProjectProtected.Of(["notes/12:30.md"], [], ["notes/12:30.md"]), ProjectProtected.Of([], ["notes/12:30.md"], ["notes/12:30.md"]),
+                 })
+        {
+            Assert.Null(lists);
+            Assert.Contains("two lists", Assert.Single(problems));
+        }
+        // The same entry twice in one list says one thing.
+        Assert.Empty(ProjectProtected.Of(["tools/", "tools/"], []).Problems);
+    }
+
+    [Theory]
+    // The part that makes the name another one is the part its class goes by.
+    [InlineData(".github./workflows/x.yml", "never changed")]
+    [InlineData(".gitattributes.", "never changed")]
+    [InlineData("src/.gitattributes::$DATA", "never changed")]
+    [InlineData(".git\u200Chub/workflows/x.yml", "never changed")]
+    [InlineData("Makefile.", "only where")]
+    [InlineData("web/package.json::$DATA", "only where")]
+    [InlineData("ci/Jenkinsfile:x", "never changed")]
+    // A short name can stand for any file whose name begins so.
+    [InlineData("GITHUB~1/workflows/x.yml", "\"~\"")]
+    [InlineData("docs/file~1.txt", "\"~\"")]
+    public void A_name_said_to_be_ordinary_is_one_only_when_what_it_would_be_written_onto_is_ordinary(string entry, string word)
+    {
+        var (lists, problems) = ProjectProtected.Of([], [], [entry]);
+        Assert.Null(lists);
+        Assert.Contains(word, Assert.Single(problems));
+        Assert.True(PullRequestProtected.Ci(entry));
+    }
+
+    [Fact]
+    public void A_name_said_to_be_ordinary_may_not_be_written_onto_what_the_project_itself_protects()
+    {
+        Assert.Contains("never changed", Assert.Single(ProjectProtected.Of(["tools/"], [], ["tools/run."]).Problems));
+        Assert.Contains("only where", Assert.Single(ProjectProtected.Of([], ["installer/setup.iss"], ["installer/setup.iss."]).Problems));
+        var (lists, problems) = ProjectProtected.Of(["tools/"], [], ["notes/12:30.md", "docs/readme.", "docs/\u0633\u0644\u200C\u0627\u0645.md"]);
+        Assert.Empty(problems);
+        foreach (var path in lists!.Plain) Assert.False(PullRequestProtected.Ci(path, lists) || PullRequestProtected.Build(path, lists), path);
+    }
+}
