@@ -81,9 +81,9 @@ internal static class PrWatchReason
     /// <summary>Paused: GitHub answered that the repository is somewhere else now (renamed or moved). The checkout's remote is pointed at where it is now, and the pull request linked again.</summary>
     public const string Renamed = "renamed";
 
-    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, Journal, Held, WatchesLost, WaitTooLong, JournalUnavailable, Renamed];
+    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, Journal, Held, WatchesLost, FirstKeep, OtherSecret, WaitTooLong, JournalUnavailable, Renamed];
     /// <summary>The pauses only the person ends.</summary>
-    public static readonly IReadOnlyList<string> PersonOnly = [ByPerson, Held, WatchesLost, WaitTooLong];
+    public static readonly IReadOnlyList<string> PersonOnly = [ByPerson, Held, WatchesLost, FirstKeep, WaitTooLong];
     public static readonly IReadOnlyList<string> Stops = [Closed, Merged, Deleted, Unlinked, Revoked, BudgetExhausted, Shutdown, Off, Forgotten];
 }
 
@@ -358,9 +358,10 @@ internal sealed class PullRequestWatchOwner
                 var answer = Journal.Acquire(LeaseName, Holder, Ttl, secret);
                 if (answer is { Ok: true, Lease: { } lease })
                 {
-                    Lease = lease;
+                    (Lease, Said) = (lease, null);
                     return null;
                 }
+                Said = answer.Message;
                 return answer.Code ?? JournalCode.Unknown;
             }
             catch (JournalUnavailableException) { return JournalCode.Unavailable; }

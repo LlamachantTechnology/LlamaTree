@@ -489,7 +489,7 @@ internal sealed record GitHubSubjects(IReadOnlyList<string> Threads, IReadOnlyLi
         {
             var all = ids.Distinct(StringComparer.Ordinal).ToList();
             if (all.Count > Max) capped.Add(kind);
-            return [.. all.Take(Max)];
+            return [.. all.TakeLast(Max)];   // the newest: GitHub lists the oldest first
         }
         return new(Some(threads, "threads"), Some(reviewComments, "reviewComments"), Some(conversation, "conversation"), Some(reviews, "reviews"), Some(runs, "runs"), [.. notWhole], capped);
     }

@@ -261,7 +261,7 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
                 JournalCode.Late => IGitHubPageStore.Late,
                 JournalCode.LeaseLost => IGitHubPageStore.NotOwner,
                 JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.ForgottenByPerson or JournalCode.PersonOnly or JournalCode.Unknown
-                    or JournalCode.Damaged or JournalCode.Newer or JournalCode.OtherProject or JournalCode.Unavailable => IGitHubPageStore.Fenced,
+                    or JournalCode.Damaged or JournalCode.Newer or JournalCode.Sealed or JournalCode.OtherProject or JournalCode.Unavailable => IGitHubPageStore.Fenced,
                 _ => IGitHubPageStore.NotSaved,
             };
 
