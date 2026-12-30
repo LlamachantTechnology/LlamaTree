@@ -424,9 +424,23 @@ public class EngineeringApplicationJudgmentFourthReviewTests
         var said = string.Join(" ", [result.Explanation, result.Summary, result.Findings[0].Expected, result.Findings[0].Actual, result.Fact.Expected, result.Fact.Actual,
             .. result.Reasons.Select(r => r.Why), .. result.Attempts.SelectMany(a => a.Assertions).SelectMany(c => new[] { c.Expected, c.Actual })]);
         Assert.DoesNotContain("s3cr3t", said);
-        // In its place stands what tells two values apart, as the store shows it.
-        Assert.Equal(AppSecrets.Masked(JsonValue.Create("seen-s3cr3t")), result.Findings[0].Actual);
-        Assert.Equal(AppSecrets.Masked(JsonValue.Create("expected-s3cr3t")), result.Findings[0].Expected);
+        // In its place stands the store's own mask (a text, written as the store writes it), numbered within the one judgment: the same text by the same number wherever it stands in it,
+        // so that what was expected and what was seen are told equal or different, and neither is read.
+        var (expected, actual) = (result.Findings[0].Expected, result.Findings[0].Actual!);
+        Assert.Matches(@"^""\(not shown #[12]\)""$", expected);
+        Assert.Matches(@"^""\(not shown #[12]\)""$", actual);
+        Assert.NotEqual(expected, actual);
+        Assert.All(result.Attempts.SelectMany(a => a.Assertions).Where(c => c.Step + "/" + c.Id == token), c => Assert.Equal((expected, actual), (c.Expected, c.Actual)));
+        Assert.Equal(2, result.Attempts.SelectMany(a => a.Assertions).Count(c => c.Step + "/" + c.Id == token));
+        // Seen as it is expected, it carries the number of what is expected.
+        var same = Only(Asked(pinned, t, D(Seen(pinned, t, "go-1", (token, "\"expected-s3cr3t\"")))));
+        var held = same.Attempts.SelectMany(a => a.Assertions).Single(c => c.Step + "/" + c.Id == token);
+        Assert.Equal(("\"(not shown #1)\"", "\"(not shown #1)\""), (held.Expected, held.Actual));
+        // Only a text is masked, as in the store: a number under such a name is shown as written, and so is what a matcher says without saying a value.
+        var typed = Pinned(s => { s["intent"] = AppIntent.Feature; s["steps"]![1]!["expect"]!["json"]!["token"] = new JsonObject { ["type"] = "string" }; });
+        var counted = Only(Asked(typed, Candidate().Go(typed, "go-1", 1), D(Seen(typed, Candidate().Go(typed, "go-1", 1), "go-1", (token, "7")))));
+        var number = counted.Attempts.SelectMany(a => a.Assertions).Single(c => c.Step + "/" + c.Id == token);
+        Assert.Equal(("""{"type":"string"}""", "7"), (number.Expected, number.Actual));
         // What is under a name that says nothing is shown as it was.
         var plain = Only(Asked(pinned, t, D(Seen(pinned, t, "go-1", (Count, "2")), Seen(pinned, t, "go-2", (Count, "2")))));
         Assert.Equal("2", plain.Findings[0].Actual);
