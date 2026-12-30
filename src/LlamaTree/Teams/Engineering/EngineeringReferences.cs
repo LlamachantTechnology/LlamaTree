@@ -38,6 +38,7 @@ internal sealed class ScenarioRef
     public DateTime? At { get; set; }
     /// <summary>Who approved it, as the run knew them ("person", or "worker:" and an id). Set by the run.</summary>
     public string? By { get; set; }
+    public string? Identity { get; set; }
 
     /// <summary>The reference to <paramref name="spec"/>, which must be whole, pinned and approved; else why not, in words.</summary>
     public static (ScenarioRef? Ref, string? Problem) Of(AppSpec spec) =>

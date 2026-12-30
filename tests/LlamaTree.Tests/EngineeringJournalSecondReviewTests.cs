@@ -270,6 +270,44 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Refused(JournalCode.StoppedByPerson, journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: reader));
     }
 
+    [Fact]
+    public void A_cursor_is_removed_by_the_holder_of_a_lease_or_by_the_person_and_by_nobody_else()
+    {
+        using var temp = new TempFolder();
+        var journal = Open(temp);
+        var link = FactFixtures.Link();
+        var lease = Taken(journal.Acquire("watch", "window-a", Ttl));
+        var holder = new JournalWrite(ReferenceActor.Host, null, Under: lease);
+        const string counter = "github.watch.sha256.0001", page = "github.page.sha256.0001.reviews", other = "github.page.sha256.0002.reviews";
+        foreach (var name in new[] { counter, page, other }) Ok(journal.Cursor(name, 3, "v1 2 1 -", holder));
+
+        // Not by whoever asks without a lease of its own, and not under a lease that is someone else's by now.
+        Refused(JournalCode.PersonOnly, journal.DropCursor(counter, Host));
+        Refused(JournalCode.PersonOnly, journal.DropCursor(counter, null));
+        Refused(JournalCode.LeaseLost, journal.DropCursor(counter, holder with { Under = lease with { Epoch = lease.Epoch + 7 } }));
+        Refused(JournalCode.Invalid, journal.DropCursor("", Person));
+        Refused(JournalCode.Invalid, journal.DropCursors([], Person));
+        Refused(JournalCode.Invalid, journal.DropCursors([.. Enumerable.Range(0, EngineeringJournal.MaxDropped + 1).Select(i => "cursor-" + i)], Person));
+        Assert.Equal(3, journal.Read().State.Cursors.Count);
+
+        // The holder removes what it kept for a link that is unlinked: several names in one change, and one that isn't there is no error.
+        Ok(journal.DropCursors([counter, page, "github.page.sha256.0001.checks"], holder));
+        Assert.Equal(other, Assert.Single(journal.Read().State.Cursors).Name);
+        Assert.True(Ok(journal.DropCursors([counter, page], holder)).Replayed);
+        // The person removes one without any lease.
+        Ok(journal.DropCursor(other, Person));
+        Assert.Empty(journal.Read().State.Cursors);
+
+        // A name that was removed counts from nothing again.
+        Ok(journal.Cursor(counter, 1, "v1 0 0 -", holder));
+        // What is done for a watch the person stopped is the person's: its holder removes nothing for it.
+        Ok(journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: holder));
+        Ok(journal.Watch(link, WatchState.Stopped, PrPolicy.Observe, "The pull request was unlinked.", Person));
+        Refused(JournalCode.StoppedByPerson, journal.DropCursor(counter, holder with { Watch = link.Fingerprint }));
+        Ok(journal.DropCursor(counter, Person with { Watch = link.Fingerprint }));
+        Assert.Empty(journal.Read().State.Cursors);
+    }
+
     // ---------------------------------------------------------------- 2: what is remembered of the forgotten, and how it is let go
 
     [Fact]

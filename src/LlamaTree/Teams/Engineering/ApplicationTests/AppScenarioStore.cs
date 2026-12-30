@@ -219,6 +219,8 @@ internal sealed record AppRunRecord(int Revision, IReadOnlyList<ScenarioRef> App
     public static AppRunRecord Of(EngineeringRun run, IReadOnlyDictionary<string, string> identities) =>
         new(run.References?.Revision ?? 0, EngineeringReferences.Approved(run), identities, run.References == null ? [] : [.. run.References.Scenarios]);
 
+    public static AppRunRecord Of(EngineeringRun run) => Of(run, new Dictionary<string, string>());
+
     /// <summary>The name an identity is kept under: the scenario and the version.</summary>
     public static string Key(string id, int version) => id + "@" + version.ToString(System.Globalization.CultureInfo.InvariantCulture);
 

@@ -71,6 +71,7 @@ internal sealed class EngineeringJournal
     public const int MaxLeaseSeconds = 86400;
     /// <summary>What <see cref="Forget"/> calls a watch.</summary>
     public const string WatchRecord = "watch";
+    public const int MaxDropped = 100;
 
     private readonly string _folder;
     private readonly TimeProvider _time;
@@ -607,6 +608,9 @@ internal sealed class EngineeringJournal
             return To(s with { Cursors = [.. s.Cursors.Where(c => c.Name != name), new CursorEntry(name, sequence, value)] }, name);
         });
     }
+
+    public JournalAnswer DropCursor(string name, JournalWrite? how) => DropCursors([name], how);
+    public JournalAnswer DropCursors(IReadOnlyCollection<string> names, JournalWrite? how) => Refuse(JournalCode.Invalid, "Not written yet.");
 
     // ---------------------------------------------------------------- repairs
 
