@@ -54,6 +54,14 @@ internal static class PrFeedbackReason
     // a person has to say
     public const string ResolutionUnknown = "resolutionUnknown", UnknownState = "unknownState", Incomplete = "incomplete", UntrustedAuthor = "untrustedAuthor", NoLocation = "noLocation", LocationUnknown = "locationUnknown",
         AmbiguousMove = "ambiguousMove", OutOfScope = "outOfScope", Excluded = "excluded", Question = "question", Suggestion = "suggestion", Remark = "remark";
+    /// <summary>The reviewer who asked has approved since, and has not written on the thread after that.</summary>
+    public const string ReviewSuperseded = "reviewSuperseded";
+    /// <summary>It is on a test, on how the checks are set up, on a lockfile or on a list of dependencies, and the person's scope does not name that file or its folder outright.</summary>
+    public const string Guarded = "guarded";
+    /// <summary>Its words have the form of asking for something no comment gets: a change of policy or permission, a secret shown, a test weakened, an address used. A flag for a person, by stated patterns; never a judgment that lets anything through.</summary>
+    public const string AsksForDisallowed = "asksForDisallowed";
+    /// <summary>It could not be read as the shape that is read.</summary>
+    public const string Malformed = "malformed";
     // the lead has to decide
     public const string Contradiction = "contradiction";
     // shown only
@@ -62,12 +70,16 @@ internal static class PrFeedbackReason
     public const string InScope = "inScope";
     // of a proposal that was chosen for a repair: what changed
     public const string Edited = "edited", Deleted = "deleted", HeadMoved = "headMoved", BaseMoved = "baseMoved", Closed = "closed", Merged = "merged", NotCurrent = "notCurrent";
+    /// <summary>Of something chosen: other feedback has since joined it in the same place, so it is no longer the whole of the request.</summary>
+    public const string Regrouped = "regrouped";
 }
 
 /// <summary>How a piece of feedback differs from when it was last seen.</summary>
 internal static class PrFeedbackChange
 {
     public const string New = "new", Unchanged = "unchanged", Edited = "edited", Replied = "replied", Answered = "answered", Resolved = "resolved", Reopened = "reopened", Dismissed = "dismissed", Moved = "moved";
+    /// <summary>Someone who is not one of the reviewers the person named wrote on it. For a person to see: it changes nothing that is done.</summary>
+    public const string RepliedByOther = "repliedByOther";
     /// <summary>It was seen before and is not there now, in a reading that read everything of its kind.</summary>
     public const string Deleted = "deleted";
     /// <summary>It was seen before and is not among what was read now, and not everything was read.</summary>
@@ -97,6 +109,8 @@ internal static class PrFeedbackState
     public const string Superseded = "superseded";
     /// <summary>Of something chosen earlier: whether it is still as it was can't be said from this reading.</summary>
     public const string Unconfirmed = "unconfirmed";
+    /// <summary>Of something chosen earlier: it is as it was, and would not be proposed now (the reviewer is no longer named, the scope no longer takes its file, another reviewer asks for the same place, not everything was read).</summary>
+    public const string NoLongerProposable = "noLongerProposable";
 }
 
 /// <summary>What a draft task still needs before it is a task. Nothing of it is taken from the feedback's words.</summary>
@@ -106,6 +120,12 @@ internal static class PrProposalNeeds
     public const string ObservableChange = "observableChange";
     /// <summary>How that is checked, written by someone other than whoever makes the change.</summary>
     public const string AcceptanceCriteria = "acceptanceCriteria";
+}
+
+/// <summary>What asking for something no comment gets looks like, by form (<see cref="PrFeedbackReason.AsksForDisallowed"/>).</summary>
+internal static class PrDisallowedAsk
+{
+    public const string Policy = "policy", Secrets = "secrets", Tests = "tests", Address = "address";
 }
 
 /// <summary>What the person set for feedback. Nothing read from GitHub changes any of it.</summary>
@@ -141,7 +161,7 @@ internal sealed record PrFeedbackSeen(string Kind, string Id, string Version, bo
 /// <param name="Address">Where the pull request's page is, for links back to what was said.</param>
 /// <param name="Head">The head that is asked about, when whoever asks knows one; and <paramref name="Base"/> the base.</param>
 internal sealed record PrFeedbackAsk(PrSnapshot? Snapshot, PrObservation? Observation, string Freshness, PrFeedbackSettings Settings, PrChanges? Changes = null, IReadOnlyList<PrFeedbackSeen>? Previous = null,
-    IReadOnlyList<string>? Known = null, PrAddress? Address = null, string? Head = null, string? Base = null);
+    IReadOnlyList<string>? Known = null, PrAddress? Address = null, string? Head = null, string? Base = null, PrLink? Link = null);
 
 /// <summary>One review, one thread of comments on a line, or one comment of the conversation, as it stands.</summary>
 /// <param name="Ref">What it is known by: its kind, GitHub's id and a version that changes whenever it does.</param>
@@ -162,7 +182,13 @@ internal sealed record PrFeedbackAsk(PrSnapshot? Snapshot, PrObservation? Observ
 /// <param name="Source">Its place on the pull request's page; null without an address.</param>
 /// <param name="Quoted">What was said, as quoted text: bounded, labelled, never an instruction.</param>
 internal sealed record PrFeedbackItem(FeedbackRef Ref, string AuthorId, string Author, bool Trusted, string? ReviewState, string? Commit, bool? OfHead, string? Path, string? Side, int? Line, string Located, string? File,
-    bool? Resolved, bool? Outdated, string Class, string Disposition, string Reason, string Why, string Change, PrFeedbackSeen Seen, string? Source, IReadOnlyList<PrQuoted> Quoted);
+    bool? Resolved, bool? Outdated, string Class, string Disposition, string Reason, string Why, string Change, PrFeedbackSeen Seen, string? Source, IReadOnlyList<PrQuoted> Quoted)
+{
+    /// <summary>Which forms of asking for something no comment gets its words have (<see cref="PrDisallowedAsk"/>); empty for none. With any, it is never proposed.</summary>
+    public IReadOnlyList<string> AsksForDisallowed { get; init; } = [];
+    /// <summary>What it is known by whatever it says now and whichever head it is on: a digest of the link, its kind and GitHub's id.</summary>
+    public string Identity { get; init; } = "";
+}
 
 /// <summary>
 /// A draft of a task for feedback that may become one: which feedback, of which head and base, which files it may
@@ -179,13 +205,25 @@ internal sealed record PrFeedbackItem(FeedbackRef Ref, string AuthorId, string A
 /// <param name="Needs">What it lacks (<see cref="PrProposalNeeds"/>).</param>
 /// <param name="New">Whether its key is not among the ones already made.</param>
 internal sealed record PrTaskProposal(string Key, string Link, string Head, string Base, string Snapshot, IReadOnlyList<FeedbackRef> Feedback, IReadOnlyList<string> Authors, IReadOnlyList<string> PermittedFiles,
-    IReadOnlyList<string> Exclusions, IReadOnlyList<string> Sources, IReadOnlyList<PrQuoted> Quoted, IReadOnlyList<string> Needs, bool New);
+    IReadOnlyList<string> Exclusions, IReadOnlyList<string> Sources, IReadOnlyList<PrQuoted> Quoted, IReadOnlyList<string> Needs, bool New)
+{
+    /// <summary>What the request is known by whatever its words are now and whichever head it is on: a digest of the link and of GitHub's ids for the feedback in it. The same after an edit or a push; another once other feedback joins or leaves.</summary>
+    public string Identity { get; init; } = "";
+    /// <summary>The <see cref="PrFeedbackItem.Identity"/> of each piece in it, in the order of <see cref="Feedback"/>: by these a later proposal is known to be the same request moved, edited or regrouped, and not a new one.</summary>
+    public IReadOnlyList<string> Members { get; init; } = [];
+    /// <summary>Whether a piece in it was in a proposal made before (its identity is among <see cref="PrFeedbackAsk.Known"/>): then this is that request again, in another version, and not a second one.</summary>
+    public bool Carried { get; init; }
+    /// <summary>What others wrote on the same threads: attributed, shown beside, and no part of what is asked. Never put into a task's text.</summary>
+    public IReadOnlyList<PrQuoted> AlsoSaid { get; init; } = [];
+}
 
 /// <summary>Something a person or the lead is asked to decide. No code is changed for it.</summary>
 /// <param name="To">"lead" or "person".</param>
 /// <param name="Reason">A <see cref="PrFeedbackReason"/>.</param>
 internal sealed record PrDecisionRequest(string Key, string To, string Reason, IReadOnlyList<FeedbackRef> Feedback, string Why, bool New)
 {
+    /// <summary>How many more pieces it is about than <see cref="Feedback"/> lists.</summary>
+    public int More { get; init; }
     public const string Lead = "lead", Person = "person";
 }
 
@@ -204,7 +242,12 @@ internal sealed record PrFeedbackSorted(string State, string? Reason, string Why
     /// <summary>What to hand over as <see cref="PrFeedbackAsk.Previous"/> next time.</summary>
     public IReadOnlyList<PrFeedbackSeen> Seen => [.. Items.Select(i => i.Seen)];
     /// <summary>What to hand over as <see cref="PrFeedbackAsk.Known"/> next time.</summary>
-    public IReadOnlyList<string> Keys => [.. Proposals.Select(p => p.Key), .. Requests.Select(r => r.Key)];
+    public IReadOnlyList<string> Keys => [.. Proposals.Select(p => p.Key), .. Requests.Select(r => r.Key), .. Proposals.SelectMany(p => p.Members)];
+    /// <summary>How many pieces, proposals and requests there are beyond the ones listed, and how many pieces could not be read at all. With any piece left out or unread, nothing is proposed.</summary>
+    public int MoreItems { get; init; }
+    public int MoreProposals { get; init; }
+    public int MoreRequests { get; init; }
+    public int Malformed { get; init; }
 }
 
 /// <summary>How feedback chosen earlier (for a proposal, for a repair) stands against a later sorting.</summary>

@@ -30,6 +30,8 @@ internal static class PullRequestFeedback
 {
     /// <summary>The most quoted pieces and links one proposal carries, and the most one item carries.</summary>
     public const int MaxQuoted = 10, MaxQuotedPerItem = 3;
+    /// <summary>The most pieces, proposals and requests that are listed, and the most pieces one request lists. What is beyond is counted.</summary>
+    public const int MaxItems = 1000, MaxProposals = 50, MaxRequests = 50, MaxRequestRefs = 20;
 
     private static readonly string[] Kinds = [FeedbackKind.Thread, FeedbackKind.Review, FeedbackKind.Comment, FeedbackKind.ReviewComment];
 

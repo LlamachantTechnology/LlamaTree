@@ -44,12 +44,19 @@ internal sealed class FeedbackCase
         return this;
     }
 
-    public FeedbackCase Reply(string thread, string comment, string author, string body)
+    public FeedbackCase Reply(string thread, string comment, string author, string body, int minute = 0)
     {
         var at = Threads.FindIndex(t => t.Id == thread);
         var root = Comments.Single(c => c.Id == Threads[at].Comments[0]);
-        Comments.Add(root with { Id = comment, InReplyTo = root.Id, Author = Author(author), Body = GitHubBody.Of(body, 4000) });
+        Comments.Add(root with { Id = comment, InReplyTo = root.Id, Author = Author(author), Body = GitHubBody.Of(body, 4000), UpdatedAt = ChecksCase.At.AddMinutes(minute) });
         Threads[at].Comments.Add(comment);
+        return this;
+    }
+
+    /// <summary>The change as hunks of the one file, on the right side.</summary>
+    public FeedbackCase Hunks(params (int Start, int End)[] hunks)
+    {
+        Changes = new(Head, Base, [new(Bookings, null, [.. hunks.Select(h => new PrHunk("RIGHT", h.Start, h.End))])]);
         return this;
     }
 
@@ -108,7 +115,7 @@ internal sealed class FeedbackCase
     }
 
     public PrFeedbackAsk Ask(string freshness = PrFreshness.Current, IReadOnlyList<PrFeedbackSeen>? previous = null, IReadOnlyList<string>? known = null, string? head = null, string? @base = null) =>
-        new(Snapshot(), Observation(), freshness, Settings, Changes, previous, known, PrScene.Address, head, @base);
+        new(Snapshot(), Observation(), freshness, Settings, Changes, previous, known, PrScene.Address, head, @base, PrScene.Link);
 
     public PrFeedbackSorted Sort(PrFeedbackSorted? before = null) => PullRequestFeedback.Sort(Ask(previous: before?.Seen, known: before?.Keys));
 
@@ -125,13 +132,13 @@ internal static class FeedbackAsserts
     /// <summary>A sorting as text. Without <paramref name="quoted"/>, everything but the quoted text itself: what LlamaTree says and goes by.</summary>
     public static string Said(PrFeedbackSorted s, bool quoted = true)
     {
-        string Q(IEnumerable<PrQuoted> q) => string.Join(";", q.Select(x => $"{x.From}|{(quoted ? x.Text : "")}|{x.Digest}|{x.Cut}|{x.Path}|{x.Line}"));
+        string Q(IEnumerable<PrQuoted> q) => string.Join(";", q.Select(x => $"{x.From}|{(quoted ? x.Text : "")}|{x.Digest}|{x.Cut}|{x.Path}|{x.Line}|{x.Redacted}|{x.AuthorId}|{(quoted ? x.Author : "")}|{x.Trusted}"));
         return string.Join("\n",
         [
-            s.State, s.Reason ?? "-", s.Why, s.Complete.ToString(), s.Link ?? "-", s.Head ?? "-", s.Base ?? "-", s.Snapshot ?? "-",
-            .. s.Items.Select(i => $"I {i.Ref}|{i.AuthorId}|{i.Author}|{i.Trusted}|{i.ReviewState}|{i.Commit}|{i.OfHead}|{i.Path}|{i.Side}|{i.Line}|{i.Located}|{i.File}|{i.Resolved}|{i.Outdated}|{i.Class}|{i.Disposition}|{i.Reason}|{i.Why}|{i.Change}|{i.Seen}|{i.Source}|{Q(i.Quoted)}"),
-            .. s.Proposals.Select(p => $"P {p.Key}|{p.Link}|{p.Head}|{p.Base}|{p.Snapshot}|{string.Join(",", p.Feedback)}|{string.Join(",", p.Authors)}|{string.Join(",", p.PermittedFiles)}|{string.Join(",", p.Exclusions)}|{string.Join(",", p.Sources)}|{Q(p.Quoted)}|{string.Join(",", p.Needs)}|{p.New}"),
-            .. s.Requests.Select(r => $"R {r.Key}|{r.To}|{r.Reason}|{string.Join(",", r.Feedback)}|{r.Why}|{r.New}"),
+            s.State, s.Reason ?? "-", s.Why, s.Complete.ToString(), $"{s.MoreItems}|{s.MoreProposals}|{s.MoreRequests}|{s.Malformed}", s.Link ?? "-", s.Head ?? "-", s.Base ?? "-", s.Snapshot ?? "-",
+            .. s.Items.Select(i => $"I {i.Ref}|{i.AuthorId}|{i.Author}|{i.Trusted}|{i.ReviewState}|{i.Commit}|{i.OfHead}|{i.Path}|{i.Side}|{i.Line}|{i.Located}|{i.File}|{i.Resolved}|{i.Outdated}|{i.Class}|{i.Disposition}|{i.Reason}|{i.Why}|{i.Change}|{i.Seen}|{i.Source}|{Q(i.Quoted)}|{string.Join(",", i.AsksForDisallowed)}|{i.Identity}"),
+            .. s.Proposals.Select(p => $"P {p.Key}|{p.Link}|{p.Head}|{p.Base}|{p.Snapshot}|{string.Join(",", p.Feedback)}|{string.Join(",", p.Authors)}|{string.Join(",", p.PermittedFiles)}|{string.Join(",", p.Exclusions)}|{string.Join(",", p.Sources)}|{Q(p.Quoted)}|{string.Join(",", p.Needs)}|{p.New}|{p.Identity}|{string.Join(",", p.Members)}|{p.Carried}|{Q(p.AlsoSaid)}"),
+            .. s.Requests.Select(r => $"R {r.Key}|{r.To}|{r.Reason}|{string.Join(",", r.Feedback)}|{r.Why}|{r.New}|{r.More}"),
             .. s.Gone.Select(g => "G " + g),
         ]);
     }
