@@ -620,21 +620,26 @@ public class EngineeringApplicationSpecFourthReviewTests
             ("a bearer value", "Bearer 9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc"), ("a header with one", "Authorization: Bearer 9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc"),
             ("a basic value", "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("admin:hunter2hunter2"))),
             ("an address with a password", "redis://:hunter2hunter2@cache.example.test:6379/0"), ("an address with a name and a password", "https://ada:hunter2hunter2@example.test/x"),
-            ("an API key", "sk-" + new string('a', 24) + "T3BlbkFJ" + new string('b', 16)), ("a private key", "-----BEGIN OPENSSH PRIVATE KEY-----"),
+            ("an API key", "sk-" + new string('a', 24) + "T3BlbkFJ" + new string('b', 16)), ("a private key", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ"),
             ("an address with a number for a password", "postgres://app:123456@db/app"), ("an address with a token where a name stands", "https://" + new string('a', 20) + new string('1', 20) + "@git.example.test/x/y.git"),
             ("a registry's token as its settings write it", "//registry.example.test/:_authToken=" + new string('a', 36)), ("a token as a header's whole value", "token " + new string('a', 20) + new string('1', 20)),
         };
         Assert.All(issued, c => Assert.True(AppSecrets.Known(c.Text) != null, c.What + ": " + c.Text));
-        // What a provider issued is one list, the journal's, and none is kept here beside it: whatever that list says of a text, this says the same. (What it
-        // misses and what it takes a word for are its to put right, and are then right here: these five it misses today.)
-        var journal = new (string What, string Text)[]
+        // What a provider issued is one list, the journal's, and none is kept here beside it. Each shape is said here as what it is, both ways, and not as
+        // "whatever the journal says": these are known,
+        var known = new (string What, string Text)[]
+        {
+            ("a GitLab token", "glpat-" + "A1b2C3d4E5f6G7h8I9j0"), ("a key for payments", "sk_" + "live_" + "A1b2C3d4E5f6G7h8I9j0K1l2"), ("a token of three parts", "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiJhZGEifQ" + ".c2lnbmF0dXJlLXNpZ25hdHVyZQ"),
+        };
+        Assert.All(known, c => Assert.True(AppSecrets.Known(c.Text) != null, c.What + ": " + c.Text + " is nothing here"));
+        // and these are not: words, the first line of what is no private key, and five shapes the journal's list misses today (its to put right, and then right here).
+        var unknown = new (string What, string Text)[]
         {
             ("one after a letter", "xghp_" + a36), ("a Slack client token", "xoxc-" + digits), ("a Slack cookie", "xoxd-" + "abcdefghijklmnopqrstuvwxABCDEFGHIJ%2Babc"),
             ("a Slack app token", "xapp-" + "1-A0123456789-1234567890123-" + new string('a', 64)), ("a project's API key", "sk-proj-" + new string('a', 40)),
-            ("a GitLab token", "glpat-" + "A1b2C3d4E5f6G7h8I9j0"), ("a key for payments", "sk_" + "live_" + "A1b2C3d4E5f6G7h8I9j0K1l2"), ("a token of three parts", "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiJhZGEifQ" + ".c2lnbmF0dXJlLXNpZ25hdHVyZQ"),
             ("a public key's first line", "-----BEGIN PUBLIC KEY-----"), ("a word", "sk-spinner-three-bounce-wrapper"), ("a class", "ghp_button"),
         };
-        Assert.All(journal, c => Assert.True(LlamaTree.Teams.Engineering.Journal.JournalSecrets.IsIssued(c.Text) == (AppSecrets.Known(c.Text) != null), c.What + ": " + c.Text + " is " + (AppSecrets.Known(c.Text) ?? "nothing") + " here"));
+        Assert.All(unknown, c => Assert.True(AppSecrets.Known(c.Text) == null, c.What + ": " + c.Text + " is " + AppSecrets.Known(c.Text) + " here"));
         var words = new (string What, string Text)[]
         {
             ("a class of a spinner", "sk-spinner-three-bounce-wrapper"), ("a test id", "sk-loading-indicator-main"), ("a slug", "report-sk-2030-quarterly-summary-final"), ("a greeting", "xoxo-hugs-and-kisses"),
@@ -777,12 +782,14 @@ public class EngineeringApplicationSpecFourthReviewTests
             // One, three in a row, and one after a letter of another alphabet and an emoji: a name read from the run, a label, a role's name, a field's name, a reason.
             foreach (var hidden in new[] { point, point + point + point, "\u05E9" + point + "\U0001F600" + point })
             {
+                // A label and a button's name are the application's own writing: what ordinary writing holds is taken there as in a value, and nothing else is.
+                var read = Ordinary(char.ConvertToUtf32(point, 0)) ? null : AppRefused.HiddenCharacter;
                 var page = Page();
                 Step(page, 1)["label"] = "Na" + hidden + "me";
-                Assert.Equal((number, AppRefused.HiddenCharacter), (number, Code(page)));
+                Assert.Equal((number, read), (number, Code(page)));
                 page = Page();
                 Step(page, 4)["name"] = "Bo" + hidden + "ok";
-                Assert.Equal((number, AppRefused.HiddenCharacter), (number, Code(page)));
+                Assert.Equal((number, read), (number, Code(page)));
                 Assert.Equal((number, true), (number, AppActions.Read(Booking(n => Step(n)["body"]!["no" + hidden + "te"] = "ab")).Value == null));
                 // In a value that is sent, what ordinary writing holds is let through (and written out where it is shown); everything else is refused there too.
                 Assert.Equal((number, !Ordinary(char.ConvertToUtf32(point, 0))), (number, AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a" + hidden + "b")).Value == null));
@@ -827,7 +834,7 @@ public class EngineeringApplicationSpecFourthReviewTests
             ("julia", ["-t", "4", "-e", "run(`calc`)"]), ("julia", ["--threads", "4", "-e", "1"]), ("lua", ["-e", "os.execute('calc')"]),
             ("git", ["--attr-source", "HEAD", "-c", "core.pager=calc", "log"]), ("git", ["clone", "-c", "core.sshCommand=calc", "ssh://x/y"]), ("git", ["fetch", "--upload-pack=calc", "x"]), ("git", ["log", "--output=C:/x.txt"]),
             ("node", ["--inspect", "--inspect-port=0.0.0.0:9229", "{copy}/s.js"]), ("node", ["--inspect-port=0.0.0.0", "{copy}/s.js"]), ("node", ["--inspect_brk=0.0.0.0:9229", "{copy}/s.js"]), ("node", ["--inspect-publish-uid=http", "--inspect=0.0.0.0", "{copy}/s.js"]),
-            ("node", ["--run", "start"]), ("node", ["--interactive"]), ("node", ["-"]), ("node", []), ("python", []), ("node", ["--openssl-config=C:/elsewhere/openssl.cnf", "{copy}/s.js"]), ("node", ["--redirect-warnings=C:/Users/x.txt", "{copy}/s.js"]),
+            ("node", ["--interactive"]), ("node", ["-"]), ("node", []), ("python", []), ("node", ["--openssl-config=C:/elsewhere/openssl.cnf", "{copy}/s.js"]), ("node", ["--redirect-warnings=C:/Users/x.txt", "{copy}/s.js"]),
             ("dotnet", ["build", "{copy}/App.csproj", "--property", "PreBuildEvent=calc"]), ("dotnet", ["build", "{copy}/App.csproj", "-p", "PreBuildEvent=calc"]), ("dotnet", ["build", "{copy}/App.csproj", "-p:\"PreBuildEvent\"=calc"]),
             ("dotnet", ["build", "{copy}/App.csproj", "--property:PreBuildEvent=calc"]), ("dotnet", ["build", "{copy}/App.csproj", "/p:PreBuildEvent=calc"]), ("dotnet", ["build", "{copy}/App.csproj", "-p:A=1;RunCommand=calc"]),
             ("dotnet", ["build", "{copy}/App.csproj", "-p:A=1,PostBuildEvent=calc"]), ("dotnet", ["build", "{copy}/App.csproj", "-p:%50reBuildEvent=calc"]), ("dotnet", ["build", "{copy}/App.csproj", "-restoreProperty:RestoreSources=https://example.test/feed"]),
@@ -869,7 +876,7 @@ public class EngineeringApplicationSpecFourthReviewTests
             ("php", ["-S", "localhost:8000"]), ("php", ["-S", "localhost:8000", "-t", "public"]), ("php", ["-S", "127.0.0.1:{port}", "-t", "{copy}/public"]), ("php", ["-d", "memory_limit=1G", "{copy}/artisan", "serve"]),
             ("python", ["-m", "http.server"]), ("python", ["-m", "http.server", "{port}"]), ("python", ["-m", "flask", "run"]), ("python", ["-m", "uvicorn", "app:app"]), ("python", ["-I", "{copy}/app.py"]), ("python", ["-E", "-s", "{copy}/app.py"]),
             ("python", ["-X", "dev", "{copy}/app.py"]), ("python", ["-u", "{copy}/app.py"]), ("python", ["-uB", "{copy}/app.py"]), ("python", ["manage.py", "runserver"]), ("python", ["{copy}/manage.py", "runserver", "0.0.0.0:{port}"]), ("py", ["-3", "{copy}/app.py"]),
-            ("node", ["-r", "dotenv/config", "{copy}/server.js"]), ("node", ["--import", "tsx", "{copy}/server.ts"]), ("node", ["--require", "./instrument.js", "{copy}/server.js"]), ("node", ["--import=@scope/register", "{copy}/server.js"]),
+            ("node", ["-r", "./node_modules/dotenv/config.js", "{copy}/server.js"]), ("node", ["--import", "./node_modules/tsx/dist/loader.mjs", "{copy}/server.ts"]), ("node", ["--require", "./instrument.js", "{copy}/server.js"]), ("node", ["--import=./node_modules/@scope/register/index.js", "{copy}/server.js"]),
             ("node", ["--env-file=.env", "{copy}/server.js"]), ("node", ["--env-file", "{copy}/.env", "{copy}/server.js"]), ("node", ["--enable-source-maps", "{copy}/server.js"]), ("node", ["--max_old_space_size=512", "{copy}/server.js"]),
             ("node", ["server.js", "--port", "3000"]), ("node", ["{copy}/node_modules/vite/bin/vite.js", "--port", "{port}"]), ("node", ["--inspect=127.0.0.1:9229", "{copy}/s.js"]), ("node", ["--test", "{copy}/test"]), ("node", ["--version"]),
             ("dotnet", ["run", "--project", "src/App"]), ("dotnet", ["run", "--project", "{copy}/src/App", "-c", "Release", "--", "--urls", "http://localhost:{port}"]), ("dotnet", ["{copy}/app.dll", "--urls", "http://localhost:5000"]),

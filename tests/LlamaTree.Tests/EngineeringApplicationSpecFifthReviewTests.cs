@@ -389,7 +389,7 @@ public class EngineeringApplicationSpecFifthReviewTests
             var (values, names) = Everywhere(text);
             Assert.All(values.Concat(names), code => Assert.Null(code));
         }
-        // What ordinary writing holds: in every value alike, and in no name. A soft hyphen in German, a space of no width in Thai and Khmer, the marks of direction
+        // What ordinary writing holds: in every value alike, in what something is found by as people read it, and in no field's name. A soft hyphen in German, a space of no width in Thai and Khmer, the marks of direction
         // that are no override, the Arabic signs that are drawn, a flag made with tags, and a mark of byte order at the very start.
         var ordinary = new (string What, string Text, string Shown)[]
         {
@@ -401,7 +401,9 @@ public class EngineeringApplicationSpecFifthReviewTests
         {
             var (values, names) = Everywhere(text);
             Assert.All(values, code => Assert.True(code == null, $"{what}: {code}"));
-            Assert.All(names, code => Assert.True(code == AppRefused.HiddenCharacter, $"{what} in a name: {code ?? "taken"}"));
+            // What something is found by as people read it (a label, a button's name) is the application's own writing and is taken as a value is; the name of a field is not.
+            Assert.All(names[..2], code => Assert.True(code == null, $"{what} in a label: {code}"));
+            Assert.True(names[2] == AppRefused.HiddenCharacter, $"{what} in a field's name: {names[2] ?? "taken"}");
             // Nothing unseen is approved: where the value is shown, the character is written out as its number, and what is kept and sent is the text itself.
             var spec = Ok(AppActions.Read(Booking(n => Step(n)["body"]!["note"] = text)));
             var seen = AppSecrets.Shown(spec);

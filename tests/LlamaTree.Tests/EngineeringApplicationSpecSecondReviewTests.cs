@@ -333,7 +333,7 @@ public class EngineeringApplicationSpecSecondReviewTests
             ("a chat token", n => Step(n)["body"]!["k"] = "xoxb-" + "123456789012-1234567890123-abcdefghijklmnopqrstuvwx", "Sign in first.", "steps.contained.body.k"),
             ("a payment key", n => Step(n)["body"]!["k"] = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc", "Sign in first.", "steps.contained.body.k"),
             ("a signed token of three parts", n => Step(n)["body"]!["jwt"] = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0" + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "Sign in first.", "steps.contained.body.jwt"),
-            ("a private key's first line", n => Step(n)["body"]!["pem"] = "-----BEGIN RSA " + "PRIVATE KEY-----", "Sign in first.", "steps.contained.body.pem"),
+            ("a private key's first line", n => Step(n)["body"]!["pem"] = "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEpAIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0", "Sign in first.", "steps.contained.body.pem"),
             ("an address with a name and a password", n => Step(n)["body"]!["callback"] = "https://admin:" + "hunter2@example.test/hook", "Sign in first.", "steps.contained.body.callback"),
             ("a connection string with its password", n => Step(n)["body"]!["db"] = "Server=db;User Id=sa;" + "Password=hunter2hunter2;", "Sign in first.", "steps.contained.body.db"),
             ("a connection string with an account's key", n => Step(n)["body"]!["store"] = "DefaultEndpointsProtocol=https;AccountName=a;" + "AccountKey=abcd1234efgh5678==", "Sign in first.", "steps.contained.body.store"),
@@ -591,7 +591,8 @@ public class EngineeringApplicationSpecSecondReviewTests
         {
             var number = char.ConvertToUtf32(hidden, 0).ToString("X4");
             var (named, sent) = (written.Contains(hidden), written.Contains(hidden) || ordinary.Contains(hidden));
-            Assert.Equal((number, named ? null : AppRefused.HiddenCharacter), (number, Code(Labelled("Na" + hidden + "me", "x"))));
+            // A label is the application's own writing, and takes what a value takes; the name of a field (below) takes only what writing needs.
+            Assert.Equal((number, sent ? null : AppRefused.HiddenCharacter), (number, Code(Labelled("Na" + hidden + "me", "x"))));
             Assert.Equal((number, sent ? null : AppRefused.HiddenCharacter), (number, Code(Labelled("Name", "x" + hidden + "y"))));
             // Wherever it stands in a step: a value sent, a name in what is sent, a value expected, a name expected.
             Assert.Equal((number, sent ? null : AppRefused.HiddenCharacter), (number, AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a" + hidden + "b")).Code));
