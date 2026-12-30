@@ -171,6 +171,12 @@ public class EngineeringApplicationJudgmentFourthReviewTests
                 var t = More(Candidate().Go(Feature, "go-00", 1), Feature, "go", goes, 2, unreadable ? null : v => v with { Cleanup = AppCleanup.Uncertain });
                 return Only(Asked(Feature, t, [Delivered(Seen(Feature, t, "go-00")), .. unreadable ? Enumerable.Range(1, goes).Select(i => AppObservation.Read("{ not json", $"go-{i:00}", Scenario)) : []]));
             }
+            // What can't be read and calls nothing failed holds nothing back, before a pass or after it: the pass of the whole go that is not one of those stands.
+            if (unreadable)
+            {
+                foreach (var n in new[] { 1, AppJudge.Patience - 1, AppJudge.Patience }) Assert.Equal((AppFact.Passed, n), (After(n).State, After(n).Rejected.Count));
+                continue;
+            }
             Assert.Equal((false, AppRepairCode.Infrastructure, true), Repair(After(AppJudge.Patience - 2)));
             Assert.True(Repair(After(AppJudge.Patience - 1)) == person, $"{unreadable}: {Repair(After(AppJudge.Patience - 1))}");
             Assert.NotEqual(AppFact.Passed, After(AppJudge.Patience).State);
@@ -479,15 +485,15 @@ public class EngineeringApplicationJudgmentFourthReviewTests
         // In its place stands the store's own mask (a text, written as the store writes it), numbered within the one judgment: the same text by the same number wherever it stands in it,
         // so that what was expected and what was seen are told equal or different, and neither is read.
         var (expected, actual) = (result.Findings[0].Expected, result.Findings[0].Actual!);
-        Assert.Matches(@"^""\(not shown #[12]\)""$", expected);
-        Assert.Matches(@"^""\(not shown #[12]\)""$", actual);
+        Assert.Matches(@"^""\(not shown #[12], 15 characters\)""$", expected);
+        Assert.Matches(@"^""\(not shown #[12], 11 characters\)""$", actual);
         Assert.NotEqual(expected, actual);
         Assert.All(result.Attempts.SelectMany(a => a.Assertions).Where(c => c.Step + "/" + c.Id == token), c => Assert.Equal((expected, actual), (c.Expected, c.Actual)));
         Assert.Equal(2, result.Attempts.SelectMany(a => a.Assertions).Count(c => c.Step + "/" + c.Id == token));
         // Seen as it is expected, it carries the number of what is expected.
         var same = Only(Asked(pinned, t, D(Seen(pinned, t, "go-1", (token, "\"expected-s3cr3t\"")))));
         var held = same.Attempts.SelectMany(a => a.Assertions).Single(c => c.Step + "/" + c.Id == token);
-        Assert.Equal(("\"(not shown #1)\"", "\"(not shown #1)\""), (held.Expected, held.Actual));
+        Assert.Equal(("\"(not shown #1, 15 characters)\"", "\"(not shown #1, 15 characters)\""), (held.Expected, held.Actual));
         // Only a text is masked, as in the store: a number under such a name is shown as written, and so is what a matcher says without saying a value.
         var typed = Pinned(s => { s["intent"] = AppIntent.Feature; s["steps"]![1]!["expect"]!["json"]!["token"] = new JsonObject { ["type"] = "string" }; });
         var counted = Only(Asked(typed, Candidate().Go(typed, "go-1", 1), D(Seen(typed, Candidate().Go(typed, "go-1", 1), "go-1", (token, "7")))));

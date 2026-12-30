@@ -262,13 +262,13 @@ public class EngineeringApplicationJudgmentSixthReviewTests
         Assert.Equal((AppFact.Inconclusive, Disagree), (before.State, Repair(before)));
         Assert.Equal((AppFact.Inconclusive, Disagree), (after.State, Repair(after)));
 
-        // What can't be read and says nothing of a failure says nothing. Its go counts as one that came to nothing and was not as it should be:
-        // a pass after it stands; a pass before it waits for one more whole go, as after any go that can't be gone by.
+        // What can't be read and says nothing of a failure says nothing. Its go came to nothing, and holds back no pass of a whole go that is not that one:
+        // before it or after it, the same.
         var nothing = AppObservation.Read("{ not json", "go-1", Scenario);
         Assert.Null(nothing.Said);
         Assert.Equal(AppFact.Passed, Only(Asked(Feature, t, [nothing, pass])).State);
-        var waits = Only(Asked(Feature, t, [Delivered(Seen(Feature, t, "go-1")), AppObservation.Read("{ not json", "go-2", Scenario)]));
-        Assert.Equal((AppFact.Inconclusive, (false, AppRepairCode.Infrastructure, true)), (waits.State, Repair(waits)));
+        var stands = Only(Asked(Feature, t, [Delivered(Seen(Feature, t, "go-1")), AppObservation.Read("{ not json", "go-2", Scenario)]));
+        Assert.Equal((AppFact.Passed, AppReason.Unreadable), (stands.State, Assert.Single(stands.Rejected).Code));
         var three = t.Go(Feature, "go-3", 3);
         Assert.Equal(AppFact.Passed, Only(Asked(Feature, three, [Delivered(Seen(Feature, three, "go-1")), AppObservation.Read("{ not json", "go-2", Scenario), Delivered(Seen(Feature, three, "go-3"))])).State);
     }

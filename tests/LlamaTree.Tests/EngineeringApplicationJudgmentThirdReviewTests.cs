@@ -470,8 +470,15 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             // A pass before it is not gone by until a later go settles it: the bad delivery is the later word of that machine.
             var late = bad.Select(o => o.Evidence == null ? AppObservation.Read(whole[..(whole.Length / 2)], "go-2", Scenario) : AppObservation.Of(o.Evidence with { InvocationId = "go-2", EvidenceId = o.Evidence.EvidenceId + "-late", Observed = new AppObserved(Started("go-2"), Built(Result, "go-2")) }, "go-2")).ToArray();
             var before = Only(Raw([Delivered(Seen(Feature, target, "go-1")), .. late]));
-            Assert.True(before.State == AppFact.Inconclusive, $"{what}, after a pass: {before.State} {before.Explanation}");
             // (Where it said something failed, it stands against the pass whichever came first: a person's, and not run again.)
+            // Not what can't be read at all and calls nothing failed: that says nothing of the machine, and the pass before it stands as the pass after it does.
+            if (what == "cut short")
+            {
+                Assert.True(before.State == AppFact.Passed, $"{what}, after a pass: {before.State} {before.Explanation}");
+                Assert.Equal("go-2", Assert.Single(before.Rejected).InvocationId);
+                continue;
+            }
+            Assert.True(before.State == AppFact.Inconclusive, $"{what}, after a pass: {before.State} {before.Explanation}");
             Assert.Contains(what == "twice" ? AppReason.Contradictory : AppReason.Unsuperseded, Codes(before));
             Assert.Contains("go-2", before.Explanation);
             Assert.Equal(what != "twice", before.Repair.Retry);
