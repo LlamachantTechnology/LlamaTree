@@ -364,14 +364,16 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             [Delivered(Seen(texts, Candidate(), "go-1").With(Count, a => a with { Actual = kept, Cut = cut, Outcome = AssertionOutcome.Held }))])));
         Assert.True(passed.State == AppFact.Passed, passed.Explanation);
 
-        // A text too long that isn't said to be cut is refused, as it was, and nothing reads it another way: a bad delivery, which counts against its own go.
+        // A text too long that isn't said to be cut is refused, as it was, and nothing reads it another way: a bad delivery, which counts against its own go
+        // and, calling nothing failed, against no other: the pass of the whole go before it stands, as one after it would.
         var raw = Seen(Feature, target, "go-2").With(Count, a => a with { Actual = Json(whole), Outcome = AssertionOutcome.Held }).ToJson().ToJsonString();
         var refused = AppObservation.Read(raw, "go-2", Scenario);
         Assert.Null(refused.Evidence);
         Assert.NotNull(refused.Problem);
         var after = Only(Judged(Delivered(Seen(Feature, target, "go-1")), refused));
-        Assert.Equal(AppFact.Inconclusive, after.State);
-        Assert.Equal([AppReason.Unreadable, AppReason.Unsuperseded], Codes(after));
+        Assert.Equal(AppFact.Passed, after.State);
+        Assert.Equal([AppReason.Unreadable], Codes(after));
+        Assert.Equal(AppFact.Inconclusive, Only(Judged(refused)).State);
         Assert.Equal(AppFact.Passed, Only(Judged(Delivered(Seen(Feature, target, "go-1")), refused, Delivered(Seen(Feature, target, "go-3")))).State);
         // Where its driver called that thing failed, a pass after it is two things that don't agree: what a refused delivery said failed doesn't go away with it.
         var failing = JsonNode.Parse(raw)!;

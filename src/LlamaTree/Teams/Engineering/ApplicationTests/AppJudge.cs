@@ -40,7 +40,9 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// (unreadable, two results, a thing the scenario doesn't expect, steps out of order). A go in which the
 /// application never came up and nothing was started left nothing; but "nothing was started"
 /// (<see cref="AppCleanup.NotRun"/>) of a go the host vouches went whole is a go read before its session was
-/// stopped, and how that was put away is not known yet: it is unclean until the host says. An unclean go counts
+/// stopped, and how that was put away is not known yet: it is unclean until the host says. So is a go of which
+/// the host says so in its own word ("notYet"), or in any word that is none of <see cref="AppCleanup"/>'s: what
+/// is not said to be put away is not known to be. An unclean go counts
 /// against itself and against everything before it, at either commit: while there is one with no later go, at
 /// the result or at the starting commit, that went to its end on what the host built and started for it, put
 /// everything away and came to something (held or failed), nothing that passed and nothing that failed is gone
@@ -55,9 +57,12 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// many, is not whole evidence, or can't be read at all and still calls an outcome failed somewhere in its text
 /// (<see cref="AppObservation.Said"/>), that is shown (as unconfirmed, which is no failure), and a pass in
 /// another go, before it or after it, is two things that don't agree: for a person, never a pass, however many
-/// passes follow. What can't be read and calls nothing failed said nothing: its go came to nothing and is
-/// unclean like any go whose delivery can't be gone by, so a pass after it stands and a pass before it waits for
-/// one more whole go. Because one such delivery stands against a pass for good, the person the run is for can
+/// passes follow. What can't be read and calls nothing failed said nothing, of the scenario and of the machine:
+/// its go came to nothing and is unclean, and when it came doesn't matter either. A pass needs one whole go that
+/// is not that one, before it or after it, and a go that delivered a pass and such a thing is not that go. The
+/// delivery is shown with the pass. (A go the host could not put away, one something else answered, and one whose
+/// delivery could be read and is not gone by, say something of the machine then: those count against what came
+/// before them, as above.) Because a delivery that said something failed stands against a pass for good, the person the run is for can
 /// set a go aside (<see cref="AppGoSetAside"/>): then nothing of it counts, and that is said.</para>
 /// <para>"The application does not run" is said by the host alone (<see cref="AppHostGo.Trouble"/>), and only so:
 /// the last <see cref="Enough"/> goes at the result, one after the other among all the goes the host started at
@@ -224,9 +229,14 @@ internal static class AppJudge
     /// character, or one that turns the direction of reading, is written out as its number:
     /// <see cref="AppText.Shown"/>), and no longer than <paramref name="max"/>. What is cut is followed by how
     /// long all of it was and the beginning of a digest of all of it, so that two long things that begin alike are
-    /// still two. What an application answers is data, and so is what a driver says of it.
+    /// still two. What an application answers is data, and so is what a driver says of it; and where it holds the
+    /// words a mask begins with, it is marked as written (<see cref="AppSecrets.View.Literal(string)"/>), so that
+    /// nothing anyone wrote is read as a mask.
     /// </summary>
-    public static string Show(string? text, int max = MaxShown)
+    public static string Show(string? text, int max = MaxShown) => Bounded(text == null ? null : AppSecrets.View.Literal(text), max);
+
+    /// <summary><paramref name="text"/> bounded as <see cref="Show(string?, int)"/> bounds it, and otherwise as it is: for what is shown masked, whose masks are masks.</summary>
+    private static string Bounded(string? text, int max = MaxShown)
     {
         if (text == null) return "none";
         if (text.Length <= max && AppText.Shown(text, int.MaxValue) is { } all && all.Length <= max) return all;
@@ -345,19 +355,22 @@ internal static class AppJudge
     /// shapes: what is expected, as the step's expectation it is (a field of a reply, a header or a control's
     /// value by its name, a thing looked for on a page), so a literal, an "equals", "items" and a "where" under a
     /// name that says a secret are masked and what a matcher says without a value is not; what was seen, as data
-    /// under its name. Only texts are masked. Where the store masks nothing, it is shown as it was written.
+    /// under its name. Only texts are masked, and a text written to look like a mask is marked as written, by the
+    /// store. Where the store changes nothing, it is shown as it was written. What is no JSON can't be looked at
+    /// name by name, and is masked whole, as the store masks it (<see cref="AppSecrets.View.Shown(string?)"/>).
     /// </summary>
     private static string Show(string id, string json, bool expected)
     {
+        var view = _view ?? new AppSecrets.View();
         try
         {
-            if (JsonNode.Parse(json) is not { } node) return Show(json);
-            var view = _view ?? new AppSecrets.View();
+            if (JsonNode.Parse(json) is not { } node) return Bounded(json);
             // And a text that is masked anywhere in what is shown of the scenario is masked wherever it stands in it, whatever name it stands under there.
             var shown = MaskedToo(Stores(id, node, expected, view), view);
-            return JsonNode.DeepEquals(shown, node) ? Show(json) : Show(shown?.ToJsonString(Relaxed) ?? "null");
+            return JsonNode.DeepEquals(shown, node) ? Bounded(json) : Bounded(shown?.ToJsonString(Relaxed) ?? "null");
         }
-        catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException or FormatException) { return Hidden(id) ? "(not shown)" : Show(json); }
+        catch (JsonException) { return view.Mask(json); }
+        catch (Exception e) when (e is InvalidOperationException or ArgumentException or FormatException) { return Hidden(id) ? view.Mask(json) : Show(json); }
     }
 
     /// <summary><paramref name="node"/> with every text in it that the scenario's view masks somewhere (<see cref="_masked"/>) masked here too, by the same number.</summary>
@@ -643,6 +656,9 @@ internal static class AppJudge
         if (e.Completion == AppCompletion.Interrupted) Why(AppReason.Interrupted, "It was stopped before its end.");
         if (host.Cleanup is AppCleanup.Failed or AppCleanup.Uncertain)
             Why(AppReason.FailedCleanup, host.Cleanup == AppCleanup.Failed ? "The host says something it started for this go is still there." : "The host doesn't know whether everything it started for this go has ended.");
+        // Any other word than the four ("notYet", of a go the session vouches for before its stop): how it was put away is not known.
+        else if (host.Cleanup is not (AppCleanup.Complete or AppCleanup.NotRun))
+            Why(AppReason.FailedCleanup, "The host does not yet say how what it started for this go was put away: whether it was is not yet known.");
         else if (!put)
             Why(AppReason.FailedCleanup, e.Cleanup switch
             {
@@ -716,8 +732,9 @@ internal static class AppJudge
 
     /// <param name="Goes">The goes the host started for exactly this, each listed once, in the host's count.</param>
     /// <param name="Unclean">The goes whose own delivery says the machine was not as it should be then, or can't be gone by: each with its place in the host's count.</param>
+    /// <param name="Quiet">The goes that delivered something that can't be read and calls nothing failed: unclean whenever they came, and settled by a whole go that is not that one.</param>
     private sealed record Side(string State, string Quality, IReadOnlyList<AppAttempt> Attempts, IReadOnlyList<AppRejected> Rejected, IReadOnlyList<AppWhy> Reasons, IReadOnlyList<Tally> Tallies,
-        IReadOnlyList<AppHostGo> Goes, IReadOnlyList<(string Go, long Sequence)> Unclean, IReadOnlyList<(string Go, long Sequence)> Said, IReadOnlyList<string> Unlisted)
+        IReadOnlyList<AppHostGo> Goes, IReadOnlyList<(string Go, long Sequence)> Unclean, IReadOnlyList<string> Quiet, IReadOnlyList<(string Go, long Sequence)> Said, IReadOnlyList<string> Unlisted)
     {
         /// <summary>The goes here the host itself vouches went as a go does: its driver ran to its end, in time, against the one application. The application ran then, whatever was delivered.</summary>
         public IEnumerable<AppHostGo> Whole => Goes.Where(g => g.Trouble == null);
@@ -761,6 +778,8 @@ internal static class AppJudge
             .OrderBy(g => g.Sequence).ThenBy(g => g.InvocationId, StringComparer.Ordinal).ToList();
         // The goes that delivered something that can't be gone by, as whoever passed it on says which go that was.
         var bad = new List<string>();
+        // And the goes that delivered something that can't be read and calls nothing failed: that says nothing, of the scenario or of the machine, and when it came says nothing either.
+        var quiet = new List<string>();
 
         // The same delivery twice is one piece of evidence.
         var whole = new SortedDictionary<string, AppObservation>(StringComparer.Ordinal);
@@ -773,15 +792,15 @@ internal static class AppJudge
             if (o.Evidence is not { } e)
             {
                 rejected.Add(Reject(null, o.Invocation, AppReason.Unreadable, o.Why ?? "It can't be read.", []));
-                if (!string.IsNullOrEmpty(o.Invocation)) bad.Add(o.Invocation);
-                if (!string.IsNullOrEmpty(o.Invocation) && o.Said is { Count: > 0 } names) hearsay.Add((o.Invocation, names));
+                if (!string.IsNullOrEmpty(o.Invocation) && o.Said is { Count: > 0 } names) { bad.Add(o.Invocation); hearsay.Add((o.Invocation, names)); }
+                else if (!string.IsNullOrEmpty(o.Invocation)) quiet.Add(o.Invocation);
                 continue;
             }
             if (e.Problem is { } problem)
             {
                 rejected.Add(Reject(e.EvidenceId, e.InvocationId, AppReason.Unreadable, "It is not whole evidence. " + problem, []));
-                if (!string.IsNullOrEmpty(o.Invocation)) bad.Add(o.Invocation);
-                if (!string.IsNullOrEmpty(o.Invocation) && e.Assertions.Where(a => a.Outcome == AssertionOutcome.Failed).Select(Name).ToList() is { Count: > 0 } failed) hearsay.Add((o.Invocation, failed));
+                if (!string.IsNullOrEmpty(o.Invocation) && e.Assertions.Where(a => a.Outcome == AssertionOutcome.Failed).Select(Name).ToList() is { Count: > 0 } failed) { bad.Add(o.Invocation); hearsay.Add((o.Invocation, failed)); }
+                else if (!string.IsNullOrEmpty(o.Invocation)) quiet.Add(o.Invocation);
                 continue;
             }
             if (o.Scenario != null && o.Scenario != e.Scenario)
@@ -946,7 +965,9 @@ internal static class AppJudge
             : state is AppFact.Inconclusive or AppFact.Cancelled ? AppEvidenceQuality.Unreliable
             : rests.Any(a => a.Assertions.All(c => c.Result is AppCompare.Held or AppCompare.Failed) && a.Reasons.All(r => r.Code == AppReason.OutcomeDisagrees)) ? AppEvidenceQuality.Complete
             : AppEvidenceQuality.Incomplete;
-        return new Side(state, quality, attempts, kept, reasons, tallies, goes, unclean, saying, [.. unlisted]);
+        // Only the host's own goes, and only those nothing else is said of.
+        IReadOnlyList<string> mute = [.. quiet.Distinct(StringComparer.Ordinal).Where(id => goes.Any(g => g.InvocationId == id) && !unclean.Any(u => u.InvocationId == id))];
+        return new Side(state, quality, attempts, kept, reasons, tallies, goes, unclean, mute, saying, [.. unlisted]);
     }
 
     /// <summary>Whether the driver that wrote <paramref name="e"/> says it tells a field that isn't there from one that is there as null: the evidence's own word, and nobody else's.</summary>
@@ -1066,7 +1087,8 @@ internal static class AppJudge
         // ---- the machine: one, under the result and under the commit the run started from, with one count of its goes ----
         // A go that was not put away, met something else than was started, or delivered what can't be gone by is open until a later go,
         // at either commit, went whole and came to something. While one is open nothing that passed or failed is gone by.
-        var settled = side.Attempts.Concat(before?.Attempts ?? []).Where(Settles).Select(a => a.Sequence).ToList();
+        var settling = side.Attempts.Concat(before?.Attempts ?? []).Where(Settles).ToList();
+        var settled = settling.Select(a => a.Sequence).ToList();
         // A go of this scenario at either commit is left when the host could not put away what it started, or isn't sure (a go in which nothing was started left nothing).
         // A go at something else (another scenario, another run, only to look) says something of this scenario only where the host says something of it is still
         // there, or where the process that answered it is one that answered a go of this scenario: otherwise it is another fixture's business, and not this one's.
@@ -1074,12 +1096,16 @@ internal static class AppJudge
         var processes = own.Select(g => g.Observed.Process).OfType<string>().ToHashSet(StringComparer.Ordinal);
         // "Nothing was started" is said of a go in which the application never came up. Of a go the host vouches went whole it can only mean that the
         // go was read before its session was stopped (the session says it so then): how it was put away is not yet known, and that is not "put away".
+        // The session's own word for that ("notYet"), and any word that is none of the four, is not "put away" either.
         static bool Unput(AppHostGo g) => g.Cleanup is not (AppCleanup.Complete or AppCleanup.NotRun) || g.Cleanup == AppCleanup.NotRun && g.Trouble == null;
         var left = (target.Goes ?? []).Concat(starting?.Goes ?? []).Where(g => Unput(g)
             && (own.Contains(g) || g.Cleanup == AppCleanup.Failed || g.Observed.Process is { } process && processes.Contains(process))).ToList();
         var open = left.Select(g => (Go: g.InvocationId, g.Sequence))
             .Concat(side.Unclean).Concat(before?.Unclean ?? [])
-            .Where(u => !settled.Any(s => s > u.Sequence)).Select(u => u.Go).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            .Where(u => !settled.Any(s => s > u.Sequence)).Select(u => u.Go)
+            // What can't be read and calls nothing failed: open until one whole go that is not that one came to something, before it or after it.
+            .Concat(side.Quiet.Concat(before?.Quiet ?? []).Where(q => !settling.Any(a => a.InvocationId != q)))
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
 
         // ---- each failure and each thing put right by its name, in the approved order: all of them on both sides ----
         // The last goes at the result that went to their end: what none of them saw, and the starting commit showed, is gone.
