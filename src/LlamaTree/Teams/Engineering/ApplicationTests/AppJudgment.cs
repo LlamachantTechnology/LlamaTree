@@ -100,7 +100,13 @@ internal static class AppReason
     public const string BugNotRun = "bugNotRun";
     /// <summary>A refactor: everything that fails on the result failed on the starting commit too. Nothing new.</summary>
     public const string PreexistingFailure = "preexistingFailure";
-    /// <summary>The application runs on the commit the run started from and, by the host's own word, doesn't on the result: it ended under its driver, never became ready or stopped answering, the same way in go after go.</summary>
+    /// <summary>
+    /// By the host's own word the application doesn't run on the result: it ended with no driver running or never
+    /// became ready, the same way in the last goes there, one after the other, and no go there ran to the scenario's
+    /// end. It is said as a failure in two cases only: the application ran on the commit the run started from since
+    /// (new with this change), or it didn't run there either and the kind of work owes that it does (a bug fix, or a
+    /// feature's scenario written for this run). An end or a stop under a running driver is never this.
+    /// </summary>
     public const string DoesNotRun = "doesNotRun";
 
     /// <summary>The reason in words that say nothing of what a scenario expects: what a writer is told of a scenario that is held back.</summary>
@@ -257,7 +263,7 @@ internal static class AppNext
 /// </summary>
 /// <param name="Code">An <see cref="AppRepairCode"/>.</param>
 /// <param name="Assertions">For an eligible failure: what failed ("step/assertion"), in the approved order.</param>
-/// <param name="Retry">Whether running the scenario again may help: only ever as a new go of the driver from a new fixture, within what the scheduler allows.</param>
+/// <param name="Retry">Whether running the scenario again may help: only ever as a new go of the driver from a new fixture, within what the scheduler allows. What to run, and whether to wait or to ask a person instead, is said by <see cref="AppScenarioResult.Next"/> alone: this is never gone by for that.</param>
 internal sealed record AppRepair(bool Eligible, string Code, string Why, IReadOnlyList<string> Assertions, bool Retry);
 
 /// <summary>How the host itself saw an application not run as it should, apart from anything a driver delivered.</summary>
@@ -411,6 +417,15 @@ internal sealed record AppHeld(string Id, int Version, string Digest, bool Requi
 /// </summary>
 /// <param name="Scenario">The scenario, pinned and approved.</param>
 /// <param name="New">Whether the scenario was written for this run's change: there was nothing for it to hold of before the run started.</param>
+/// <param name="Rounds">
+/// How often whoever asks has already acted on an answer to run this scenario again, at the result or at the
+/// starting commit, or to wait for it, for what is asked about now: its own count for this scenario, which nothing
+/// here can make, since a judgment remembers nothing. Every session it started for the scenario counts, also one
+/// that never became a go (a build that failed, a start that was refused). It begins at 0 for a new result (a new
+/// commit, or a new go at the task) and again after a decision of the person the run is for that sets something of
+/// this scenario aside. At <see cref="AppJudge.MostRounds"/> no answer asks for another go or to wait, whatever the
+/// goes show.
+/// </param>
 internal sealed record AppAsked(AppPinned Scenario, bool New = false, int Rounds = 0);
 
 /// <summary>
@@ -447,13 +462,19 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
     private const int MostSaid = 200, LongestSaid = 400;
 
     /// <summary>
-    /// What <paramref name="delivered"/>, which is no evidence, calls failed: where it is JSON all the same, with a
-    /// list of things seen, the names of those whose outcome it gives as failed; and where it is not JSON as a whole
-    /// (cut short, with something after its end, two values in one text), wherever the text calls an outcome failed,
-    /// in whatever capitals, with the step and id beside it where they can be made out
-    /// (<see cref="SomethingFailed"/> where they can't). Nothing else of it is read, and nothing of it is believed:
-    /// it is never a failure, and only keeps a pass from being all that is known. Where it calls nothing failed
-    /// there is nothing: a delivery that hides that it failed (in another spelling, or in no text at all) says nothing here.
+    /// What <paramref name="delivered"/>, which is no evidence, calls failed.
+    /// <para>Where it is one whole JSON it is judged by its own members and by nothing else: the names of the
+    /// things in its list of what it saw ("assertions", of the delivery itself or of each delivery in a list at
+    /// the top) whose outcome it gives as failed. The words standing anywhere else in it (in a member nobody knows,
+    /// inside a text) are not the driver's word for anything it saw, and say nothing.</para>
+    /// <para>Only where it is not one whole JSON (cut short, with something after its end, two values in one text,
+    /// no JSON at all) is it looked through as the text it is: wherever it calls an outcome failed, in whatever
+    /// capitals, named by the step and the id that stand in the same braces as those words, and by
+    /// <see cref="SomethingFailed"/> where none do (never by a step and id from somewhere else in the text).</para>
+    /// <para>Nothing else of it is read, and nothing of it is believed: it is never a failure, and only keeps a
+    /// pass from being all that is known. Where it calls nothing failed there is nothing: a delivery that hides
+    /// that it failed (in an escaped spelling, in another encoding, in other quotes, or in no text at all) says
+    /// nothing here, and is shown as what can't be read.</para>
     /// </summary>
     private static IReadOnlyList<string>? Failing(string? delivered)
     {
@@ -463,27 +484,37 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
         var failed = new SortedSet<string>(StringComparer.Ordinal);
         try
         {
-            if (JsonNode.Parse(delivered) is JsonObject root && root["assertions"] is JsonArray seen)
-                foreach (var item in seen.Take(MostSaid * 10))
-                    if (item is JsonObject one && one["outcome"] is JsonValue outcome && outcome.TryGetValue<string>(out var word) && string.Equals(word, AssertionOutcome.Failed, StringComparison.OrdinalIgnoreCase)
-                        && failed.Count < MostSaid)
-                        failed.Add(one["step"] is JsonValue s && s.TryGetValue<string>(out var step) && one["id"] is JsonValue i && i.TryGetValue<string>(out var id) && step.Length + id.Length < LongestSaid
-                            ? step + "/" + id : SomethingFailed);
+            // One whole JSON: its own members, every one of them where a name stands twice, and nothing else of it.
+            using var whole = System.Text.Json.JsonDocument.Parse(delivered);
+            var root = whole.RootElement;
+            foreach (var one in root.ValueKind == System.Text.Json.JsonValueKind.Array ? root.EnumerateArray().Take(MostSaid).ToList() : [root])
+                if (one.ValueKind == System.Text.Json.JsonValueKind.Object)
+                    foreach (var seen in one.EnumerateObject().Where(m => m.NameEquals("assertions") && m.Value.ValueKind == System.Text.Json.JsonValueKind.Array))
+                        foreach (var item in seen.Value.EnumerateArray().Take(MostSaid * 10))
+                        {
+                            if (item.ValueKind != System.Text.Json.JsonValueKind.Object || failed.Count >= MostSaid) continue;
+                            string? Text(string name) => item.EnumerateObject().Where(m => m.NameEquals(name) && m.Value.ValueKind == System.Text.Json.JsonValueKind.String).Select(m => m.Value.GetString()).FirstOrDefault();
+                            if (!item.EnumerateObject().Any(m => m.NameEquals("outcome") && m.Value.ValueKind == System.Text.Json.JsonValueKind.String && string.Equals(m.Value.GetString(), AssertionOutcome.Failed, StringComparison.OrdinalIgnoreCase))) continue;
+                            failed.Add(Text("step") is { } step && Text("id") is { } id && step.Length + id.Length < LongestSaid ? step + "/" + id : SomethingFailed);
+                        }
+            return failed.Count == 0 ? null : [.. failed];
         }
         catch (Exception e) when (e is System.Text.Json.JsonException or ArgumentException or InvalidOperationException or FormatException)
         {
-            // Not JSON as a whole (cut short, something after its end, two values): it is looked through as the text it is, below.
+            // Not one whole JSON (cut short, something after its end, two values, no JSON): it is looked through as the text it is, below.
+            failed.Clear();
         }
-        if (failed.Count == 0)
-            // As a text: wherever it calls an outcome failed, in whatever capitals, with the step and the id that stand in the same braces where they can be made out.
-            for (var said = SaysFailed.Match(delivered); said.Success && failed.Count < MostSaid; said = said.NextMatch())
-            {
-                var from = delivered.LastIndexOf('{', said.Index);
-                var to = delivered.IndexOf('}', said.Index);
-                var around = delivered[(from < 0 ? 0 : from)..(to < 0 ? delivered.Length : to)];
-                var (step, id) = (NamesStep.Match(around), NamesId.Match(around));
-                failed.Add(step.Success && id.Success ? step.Groups[1].Value + "/" + id.Groups[1].Value : SomethingFailed);
-            }
+        // As a text: wherever it calls an outcome failed, in whatever capitals. It is named by the step and the id that stand in the same braces as those
+        // words (the nearest brace before them that is still open there), and by nothing where none do: never by what stands in other braces.
+        for (var said = SaysFailed.Match(delivered); said.Success && failed.Count < MostSaid; said = said.NextMatch())
+        {
+            var from = delivered.LastIndexOf('{', said.Index);
+            var open = from >= 0 && delivered.IndexOf('}', from, said.Index - from) < 0;
+            var to = delivered.IndexOf('}', said.Index);
+            var around = open ? delivered[from..(to < 0 ? delivered.Length : to)] : "";
+            var (step, id) = (NamesStep.Match(around), NamesId.Match(around));
+            failed.Add(step.Success && id.Success ? step.Groups[1].Value + "/" + id.Groups[1].Value : SomethingFailed);
+        }
         return failed.Count == 0 ? null : [.. failed];
     }
 
@@ -515,15 +546,6 @@ internal sealed record AppJudgeRequest(bool Configured, IReadOnlyList<AppAsked> 
 
     /// <summary>What the person the run is for decided of a bug fix whose starting commit did not start (<see cref="AppStartDidNotRun"/>). A set, passed on as <see cref="SetAside"/> is.</summary>
     public IReadOnlyList<AppStartDidNotRun> StartDidNotRun { get; init; } = [];
-
-    /// <summary>
-    /// How often whoever asks has already acted on an answer to run this again or to wait for it, for what is asked
-    /// about now (the same result, the same go at the task): its own count, which nothing here can make, since a
-    /// judgment remembers nothing. It begins at 0 for a new result. At <see cref="AppJudge.MostRounds"/> no answer
-    /// says to run anything again, whatever the goes show: this is what bounds the waiting where what was started
-    /// never becomes a go the host lists at what is asked about, which a judgment cannot see.
-    /// </summary>
-    public int Rounds { get; init; }
 }
 
 /// <summary>
@@ -629,7 +651,7 @@ internal sealed record AppScenarioResult(string Id, int Version, bool Required, 
     public AppFinding? First => Findings.FirstOrDefault(f => f.Kind == AppFindingKind.New) ?? Findings.FirstOrDefault(f => f.Kind == AppFindingKind.Existing);
 
     /// <summary>What <see cref="FactsDecision"/> takes, for the owner, a test designer and the host.</summary>
-    public ScenarioFact Fact => new(Id, Required, State, State == AppFact.Passed ? null : Summary, State == AppFact.Failed ? First?.Name : null, State == AppFact.Failed ? First?.Expected : null,
+    public ScenarioFact Fact => new(Id, Required, State, State == AppFact.Passed ? Rests : Summary, State == AppFact.Failed ? First?.Name : null, State == AppFact.Failed ? First?.Expected : null,
         State == AppFact.Failed ? First?.Actual : null, Repair.Eligible, Key);
 
     /// <summary>The name a scenario that is held back goes by where its own would say what it is about.</summary>
@@ -640,7 +662,7 @@ internal sealed record AppScenarioResult(string Id, int Version, bool Required, 
     /// that is held back: its state, how many things failed and whether a repair may be given, under a name that
     /// says nothing, with no step, no assertion, nothing that was expected or seen, and no key.
     /// </summary>
-    public ScenarioFact Redacted => !Withheld ? Fact : new ScenarioFact(Handle, Required, State, State == AppFact.Passed ? null : RedactedSummary, Eligible: Repair.Eligible);
+    public ScenarioFact Redacted => !Withheld ? Fact : new ScenarioFact(Handle, Required, State, State == AppFact.Passed ? Rests : Rests == null ? RedactedSummary : $"{Rests} {RedactedSummary}", Eligible: Repair.Eligible);
 
     private string RedactedSummary
     {

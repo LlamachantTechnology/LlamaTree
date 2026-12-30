@@ -99,8 +99,11 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(result));
         }
         // Once is enough to not agree with a pass.
-        var once = Candidate().Troubled(Feature, "go-1", AppHostTrouble.NotReady, 1).Go(Feature, "go-2", 2);
+        var once = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended, 1).Go(Feature, "go-2", 2);
         Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(Only(Asked(Feature, once, [Seen(Feature, once, "go-2")]))));
+        // Not a go that never became ready and delivered nothing: the application was never there to be seen in it, and the whole go after it stands.
+        var never = Candidate().Troubled(Feature, "go-1", AppHostTrouble.NotReady, 1).Go(Feature, "go-2", 2);
+        Assert.Equal(AppFact.Passed, Only(Asked(Feature, never, [Seen(Feature, never, "go-2")])).State);
         // A go that didn't go whole in some other way says nothing of the application: the pass stands.
         var other = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Other, 1).Go(Feature, "go-2", 2);
         Assert.Equal(AppFact.Passed, Only(Asked(Feature, other, [Seen(Feature, other, "go-2")])).State);

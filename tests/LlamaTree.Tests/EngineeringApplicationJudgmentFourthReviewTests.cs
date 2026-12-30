@@ -146,6 +146,7 @@ public class EngineeringApplicationJudgmentFourthReviewTests
         (bool, string, bool) person = (false, AppRepairCode.NeedsPerson, false);
         // The count is of every go the host started at exactly what is waited for, the first among them: four, and the answer is a person's.
         // One whole go that failed, and then goes that show nothing: the failure is not seen again, and is not asked for again for ever.
+        // What is counted for a failure seen once is the goes since it that brought nothing whole: four of those.
         foreach (var kind in new[] { "other", "nothing" })
         {
             AppScenarioResult After(int goes)
@@ -153,8 +154,8 @@ public class EngineeringApplicationJudgmentFourthReviewTests
                 var t = More(Candidate().Go(Feature, "go-00", 1), Feature, "go", goes, 2, kind == "nothing" ? null : v => v with { Trouble = AppHostTrouble.Other });
                 return Only(Asked(Feature, t, D(Seen(Feature, t, "go-00", (Count, "2")))));
             }
-            Assert.Equal((false, AppRepairCode.Repeat, true), Repair(After(AppJudge.Patience - 2)));
-            var stuck = After(AppJudge.Patience - 1);
+            Assert.Equal((false, AppRepairCode.Repeat, true), Repair(After(AppJudge.Patience - 1)));
+            var stuck = After(AppJudge.Patience);
             Assert.True(Repair(stuck) == person, $"{kind}: {Repair(stuck)}");
             Assert.Contains(AppReason.NeverWhole, Codes(stuck));
             Assert.Equal([(Count, AppFindingKind.New, 1)], Found(stuck));

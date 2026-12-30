@@ -311,7 +311,9 @@ public class EngineeringApplicationJudgmentSixthReviewTests
         const string passed = AppFact.Passed, failed = AppFact.Failed, open = AppFact.Inconclusive;
         var (pass, repair, defect, baseline) = ((passed, AppRepairCode.NothingFailed, false, false), (failed, AppRepairCode.Eligible, true, false), (open, AppRepairCode.ExistingDefect, false, false), (open, AppRepairCode.Baseline, false, false));
         var kinds = new (string Name, AppPinned P, bool New)[] { ("feature", Feature, false), ("feature, written for the run", Feature, true), ("refactor", Refactor, false), ("bug fix", BugFix, false) };
-        // Each row: the result / the starting commit; then feature, feature written for the run, refactor, bug fix. The same on both paths.
+        // Each row: the result / the starting commit; then feature, feature written for the run, refactor, bug fix. The same on both paths, but for one cell:
+        // a bug fix that holds where the starting commit did not start is a person's (nothing that is expected was seen to fail there), and one whose thing failed there is a pass.
+        var person = (open, AppRepairCode.NeedsPerson, false, false);
         var table = new Dictionary<string, (string, string, bool, bool)[]>
         {
             ["holds/holds"] = [pass, pass, pass, baseline],
@@ -343,8 +345,9 @@ public class EngineeringApplicationJudgmentSixthReviewTests
                         else b = b.Troubled(p, $"base-{i}", starting == "fails differently" ? AppHostTrouble.NotReady : AppHostTrouble.Ended, 2 + i);
                     }
                     var r = Only(Asked(p, t, D([.. after]), b, D([.. before]), fresh));
-                    Assert.True((r.State, r.Repair.Code, r.Repair.Eligible, r.Repair.Retry) == expected[k],
-                        $"{path}, {cell}, {name}: {r.State} {r.Repair.Code} eligible {r.Repair.Eligible} retry {r.Repair.Retry} [{string.Join(",", Codes(r))}]; expected {expected[k]}");
+                    var want = path == "application" && cell == "holds/fails" && name == "bug fix" ? person : expected[k];
+                    Assert.True((r.State, r.Repair.Code, r.Repair.Eligible, r.Repair.Retry) == want,
+                        $"{path}, {cell}, {name}: {r.State} {r.Repair.Code} eligible {r.Repair.Eligible} retry {r.Repair.Retry} [{string.Join(",", Codes(r))}]; expected {want}");
                 }
     }
 

@@ -178,8 +178,9 @@ public class EngineeringApplicationJudgmentReviewTests
     [Fact]
     public void What_an_application_answered_is_shown_bounded_and_can_not_act_on_whoever_reads_it()
     {
-        var huge = Canonical.Text(JsonValue.Create(new string('x', 20_000) + "one"));
-        var other = Canonical.Text(JsonValue.Create(new string('x', 20_000) + "two"));
+        // As long as a delivery may bring a text without saying it is cut: evidence with a longer one is no evidence, however it was made.
+        var huge = Canonical.Text(JsonValue.Create(new string('x', 3_000) + "one"));
+        var other = Canonical.Text(JsonValue.Create(new string('x', 3_000) + "two"));
         var turned = Canonical.Text(JsonValue.Create("ab\u202Edc\u2066"));
 
         var judgment = Judge(Feature, Candidate(), [Seen(Feature, Candidate(), "go-1", (Code, huge), (Count, turned)), Seen(Feature, Candidate(), "go-2", (Code, other), (Count, turned))]);
@@ -189,7 +190,7 @@ public class EngineeringApplicationJudgmentReviewTests
         var (code, count) = (result.Findings.Single(f => f.Name == Code), result.Findings.Single(f => f.Name == Count));
         // Cut, with how long it was and a digest of all of it: two long answers that begin alike are still two.
         Assert.True(code.Actual!.Length < 1_000, code.Actual.Length.ToString());
-        Assert.Contains("20005 characters", code.Actual);
+        Assert.Contains("3005 characters", code.Actual);
         Assert.Equal(2, code.Actual.Split("sha256:").Length - 1);
         Assert.Equal(2, code.Seen);
         // Nothing that turns the direction of reading, or acts on a terminal, is left to act.
@@ -201,7 +202,7 @@ public class EngineeringApplicationJudgmentReviewTests
         Assert.True(everything.Length < 30_000, everything.Length.ToString());
 
         // Many goes that each saw something else long: what is said of them stays bounded.
-        var many = Only(Judge(Feature, Candidate(), Enumerable.Range(1, 40).Select(i => Seen(Feature, Candidate(), $"go-{i:00}", (Code, Canonical.Text(JsonValue.Create(new string('y', 5_000) + i)))))));
+        var many = Only(Judge(Feature, Candidate(), Enumerable.Range(1, 40).Select(i => Seen(Feature, Candidate(), $"go-{i:00}", (Code, Canonical.Text(JsonValue.Create(new string('y', 3_000) + i)))))));
         Assert.True(many.Explanation.Length <= 8_100, many.Explanation.Length.ToString());
         Assert.True(many.Findings.Single().Actual!.Length < 2_000);
         Assert.Equal(40, many.Findings.Single().Seen);
