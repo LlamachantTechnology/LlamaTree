@@ -169,8 +169,8 @@ internal sealed class Verifier(CheckRunner checks)
         return diff.Ok && !diff.Truncated ? PatchFlags.Classify(PatchFlags.Parse(diff.Text)) : null;
     }
 
-    /// <summary>The git command <see cref="FlagsAsync"/> reads the work's difference with, between <paramref name="from"/> and <paramref name="to"/>.</summary>
-    internal static string[] FlagsDiff(string from, string to) => ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", from, to, "--"];
+    /// <summary>The git command <see cref="FlagsAsync"/> reads the work's difference with, between <paramref name="from"/> and <paramref name="to"/>. With "--text": an attribute of the folder's that calls a file a binary ("-diff", "binary", a driver marked so) would leave of it only that it differs, and a rewritten assertion in it would be flagged by nothing.</summary>
+    internal static string[] FlagsDiff(string from, string to) => ["diff", "--no-color", "--text", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", from, to, "--"];
 
     /// <summary>Notes on a go what the work's diff was flagged for (<see cref="EngineeringEvidence.Flags"/>); null when the diff couldn't be read.</summary>
     private static EngineeringEvidence Flagged(EngineeringEvidence e, IReadOnlyList<PatchFlag>? flags)
