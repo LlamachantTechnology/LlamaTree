@@ -75,6 +75,13 @@ public class EngineeringApplicationJudgmentIntentTests
             unlooked with { Completion = AppCompletion.Interrupted },                                                     // it was stopped
             // The failure as it should be seen, and another application answered: that is not the bug seen on the starting commit either.
             Seen(BugFix, Starting(), "base-1", Accepted) with { Observed = new AppObserved(Sha("some other process"), Sha("some other build")) },
+            // The application fell over: nothing came back for anything, the driver calls every thing failed, the go ended early and may have left something behind.
+            whole with { Assertions = [.. whole.Assertions.Select(a => a with { Outcome = AssertionOutcome.Failed, Actual = "null" })], Completion = AppCompletion.Incomplete, Cleanup = AppCleanup.Uncertain },
+            // The same from a driver that says it went to its end: no reply was had, so nothing was seen that could be the bug.
+            whole with { Assertions = [.. whole.Assertions.Select(a => a with { Outcome = AssertionOutcome.Failed, Actual = "null" })] },
+            // The bug as it would be seen, in a go that was cut short or stopped: not seen to the end, so not the bug seen.
+            Seen(BugFix, Starting(), "base-1", Accepted) with { Completion = AppCompletion.Incomplete },
+            Seen(BugFix, Starting(), "base-1", Accepted) with { Completion = AppCompletion.Interrupted },
         ];
         foreach (var (crash, i) in crashes.Select((c, i) => (c, i)))
         {
@@ -84,6 +91,7 @@ public class EngineeringApplicationJudgmentIntentTests
             Assert.Contains("A crash, something missing or a go cut short is not the bug", result.Explanation);
             Assert.Equal((false, AppRepairCode.Baseline), (result.Repair.Eligible, result.Repair.Code));
             Assert.NotEqual(AppFact.Failed, result.Baseline!.State);
+            Assert.Empty(result.Baseline.Failing);
         }
     }
 
@@ -169,7 +177,7 @@ public class EngineeringApplicationJudgmentIntentTests
     }
 
     [Fact]
-    public void A_refactors_unchanged_old_failure_alone_starts_no_repair_in_either_order()
+    public void A_refactors_unchanged_old_failure_alone_is_no_failure_of_the_change_and_no_pass_in_either_order()
     {
         // A and B failed on the starting commit; only B fails on the result.
         foreach (var reversed in new[] { false, true })
@@ -180,15 +188,22 @@ public class EngineeringApplicationJudgmentIntentTests
 
             var result = Only(Judge(refactor, Candidate(), after.Reverse(), before));
 
-            Assert.Equal(AppFact.Failed, result.State);
+            // Not a failure of this change and not a pass: the scenario asks to keep something that was never there.
+            Assert.Equal((AppFact.Inconclusive, AppEvidenceQuality.Complete), (result.State, result.Quality));
             Assert.Equal([(Status, AppFindingKind.Corrected), (Count, AppFindingKind.Existing)], Kinds(result));
-            Assert.Contains(AppReason.PreexistingFailure, Codes(result));
+            Assert.Equal([AppReason.PreexistingFailure], Codes(result));
             Assert.Equal((false, AppRepairCode.ExistingDefect, false), (result.Repair.Eligible, result.Repair.Code, result.Repair.Retry));
             Assert.Empty(result.Repair.Assertions);
             Assert.False(result.Fact.Eligible);
+            Assert.Null(result.Key);
             Assert.Contains("nothing new came with this change", result.Explanation);
-            Assert.Contains("No repair is started: what fails failed before this change", result.Explanation);
-            Assert.NotEqual(NextAction.Repair, Decide(Judge(refactor, Candidate(), after, before)).Next);
+            Assert.Contains("the scenario describes no behaviour to keep", result.Explanation);
+            Assert.Contains("Change the scenario (a new version), or call the work a bug fix", result.Explanation);
+            Assert.Contains("running it again changes nothing", result.Explanation);
+            Assert.DoesNotContain("run again", result.Explanation);
+            var decision = Decide(Judge(refactor, Candidate(), after, before));
+            Assert.NotEqual(NextAction.Repair, decision.Next);
+            Assert.True(decision.Withholds(Withholding.Verified));
         }
     }
 

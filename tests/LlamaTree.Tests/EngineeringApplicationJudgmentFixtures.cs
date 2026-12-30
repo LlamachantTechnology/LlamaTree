@@ -99,15 +99,17 @@ internal static class AppJudging
     public static AppEvidence Without(this AppEvidence e, string name) => e with { Assertions = [.. e.Assertions.Where(a => a.Step + "/" + a.Id != name)] };
 
     /// <summary>What one scenario comes to for <paramref name="target"/>. <paramref name="before"/>: what was delivered for the commit the run started from; null where that commit wasn't asked about at all.</summary>
-    public static AppJudgment Judge(AppPinned pinned, AppTarget target, IEnumerable<AppEvidence> seen, IEnumerable<AppEvidence>? before = null, string collection = AppCollection.Disclosed) =>
-        Ask(new AppJudgeRequest(true, [new AppAsked(pinned, collection)], target, [.. seen.Select(e => AppObservation.Of(e))],
+    public static AppJudgment Judge(AppPinned pinned, AppTarget target, IEnumerable<AppEvidence> seen, IEnumerable<AppEvidence>? before = null) =>
+        Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target, [.. seen.Select(e => AppObservation.Of(e))],
             before == null ? null : Starting(), before == null ? null : [.. before.Select(e => AppObservation.Of(e))]));
 
     /// <summary>
     /// What <paramref name="request"/> comes to, with what the tests leave unsaid said as a host would say it:
     /// where no go is listed for what is asked about (or for the starting commit), every go something was
     /// delivered for is one the host started for the scenario it is of, each with a build and a process of its own
-    /// (<see cref="Hosted"/>), in the order of their ids. A test that is about what the host says lists the goes itself.
+    /// (<see cref="Hosted"/>), in the order of their ids; and where the run's approved scenarios are not said, each
+    /// scenario asked about is one the run approved exactly as it is (<see cref="Approving"/>). A test that is about
+    /// what the host or the run says, says it itself.
     /// </summary>
     public static AppJudgment Ask(AppJudgeRequest request)
     {
@@ -120,8 +122,11 @@ internal static class AppJudging
                     .Select((o, i) => request.Scenarios.FirstOrDefault(a => a.Scenario.Spec.Id == o.Scenario) is { } asked ? Hosted(asked.Scenario, target, o.Go!, i + 1) : null).OfType<AppHostGo>(),
             ],
         };
-        return AppJudge.Judge(request with { Target = Said(request.Target, request.Observations), Starting = request.Starting == null ? null : Said(request.Starting, request.Baseline) });
+        return AppJudge.Judge(request with { Approved = request.Approved ?? Approving([.. request.Scenarios.Select(a => a.Scenario)]), Target = Said(request.Target, request.Observations), Starting = request.Starting == null ? null : Said(request.Starting, request.Baseline) });
     }
+
+    /// <summary>The run's references to <paramref name="scenarios"/>, each approved as it is and none of them voided.</summary>
+    public static IReadOnlyList<AppHeld> Approving(params AppPinned[] scenarios) => [.. scenarios.Select(p => new AppHeld(p.Spec.Id, p.Spec.Version, p.Spec.Digest, p.Spec.Required, false))];
 
     /// <summary>The one scenario of a judgment.</summary>
     public static AppScenarioResult Only(AppJudgment judgment) => Assert.Single(judgment.Scenarios);

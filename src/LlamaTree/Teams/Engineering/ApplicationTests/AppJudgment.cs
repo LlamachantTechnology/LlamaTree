@@ -56,6 +56,8 @@ internal static class AppReason
     public const string Contradictory = "contradictory";
     /// <summary>A delivery that can't be read names no scenario, so it may be of any of them.</summary>
     public const string Unattributed = "unattributed";
+    /// <summary>A go of this met something else than the host started, or left something it started, and no later whole go by the host came after it.</summary>
+    public const string Unsuperseded = "unsuperseded";
     /// <summary>The host started the go for something else (another commit, tree, profile or scenario), lists it twice, or says another process answered than the delivery says.</summary>
     public const string NotTheHosts = "notTheHosts";
 
@@ -106,6 +108,7 @@ internal static class AppReason
         ReusedProcess => "Two goes were answered by one process.",
         Contradictory => "Goes on the same build don't agree with each other.",
         Unattributed => "A result that can't be read may be of this scenario.",
+        Unsuperseded => "A go met another build or left something running, and no later whole go came after it.",
         NotTheHosts => "A result is not of a go as the host started it.",
         NotApproved => "The scenario is not approved as it would have to be.",
         DuplicateScenario => "Two scenarios were given under one name.",
@@ -153,6 +156,8 @@ internal static class AppCompare
     public const string Disputed = "disputed";
     /// <summary>The go isn't one whose observations are compared (another build answered, or it can't be relied on).</summary>
     public const string NotCounted = "notCounted";
+    /// <summary>It was not as expected, in a go that didn't go to its end: shown, and no failure of the application.</summary>
+    public const string Unconfirmed = "unconfirmed";
 }
 
 /// <summary>How one failure, or one thing put right, stands to the commit the run started from.</summary>
@@ -164,6 +169,8 @@ internal static class AppFindingKind
     public const string Existing = "existing";
     /// <summary>It failed on the starting commit and holds on the result.</summary>
     public const string Corrected = "corrected";
+    /// <summary>It was seen not to be as expected only in a delivery or a go that is not gone by: shown, and by itself never a failure and never anything a repair is given for.</summary>
+    public const string Unconfirmed = "unconfirmed";
 }
 
 /// <summary>Why a scenario's failure may or may not be given to a bounded repair.</summary>
@@ -186,6 +193,8 @@ internal static class AppRepairCode
     public const string Baseline = "baseline";
     /// <summary>The scenario only warns.</summary>
     public const string Optional = "optional";
+    /// <summary>The scenario can't be judged as it is written: for whoever designs it, and running it again changes nothing.</summary>
+    public const string NotJudgeable = "notJudgeable";
 }
 
 /// <summary>
@@ -233,6 +242,18 @@ internal sealed record AppTarget(string RunId, string TaskId, string AttemptId, 
         : null;
 }
 
+/// <summary>
+/// A scenario as the run approved it (<see cref="EngineeringReferences.Approved"/>): which, which version, the
+/// digest of all of it, whether the result is held to it, and whether the approval no longer counts
+/// (<see cref="EngineeringReferences.Voided"/>). What is judged is held to these, whatever scenario a caller has in hand.
+/// </summary>
+internal sealed record AppHeld(string Id, int Version, string Digest, bool Required, bool Voided)
+{
+    /// <summary>What <paramref name="run"/> is held to or warned by now.</summary>
+    public static IReadOnlyList<AppHeld> Of(EngineeringRun run) =>
+        [.. EngineeringReferences.Approved(run).Select(r => new AppHeld(r.Id, r.Version, r.Digest, r.Required, EngineeringReferences.Voided(run, r)))];
+}
+
 /// <summary>One approved scenario that is asked about.</summary>
 /// <param name="Scenario">The scenario, pinned and approved.</param>
 /// <param name="Collection">An <see cref="AppCollection"/>: whether whoever writes the change is given what it expects.</param>
@@ -268,8 +289,9 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
 /// <param name="Starting">The commit the run started from, as it was asked about; null where it wasn't.</param>
 /// <param name="Baseline">What was delivered for <paramref name="Starting"/>. A set.</param>
 /// <param name="Availability">Whether each scenario can be run on this machine, where that was looked at.</param>
+/// <param name="Approved">The scenarios the run approved, as the run recorded them. A scenario is judged only when it is exactly one of them; null where the run says nothing, and then none is.</param>
 internal sealed record AppJudgeRequest(bool Configured, IReadOnlyList<AppAsked> Scenarios, AppTarget Target, IReadOnlyList<AppObservation> Observations,
-    AppTarget? Starting = null, IReadOnlyList<AppObservation>? Baseline = null, IReadOnlyList<AppRequirement>? Availability = null);
+    AppTarget? Starting = null, IReadOnlyList<AppObservation>? Baseline = null, IReadOnlyList<AppRequirement>? Availability = null, IReadOnlyList<AppHeld>? Approved = null);
 
 /// <summary>One thing the scenario expects, and what comparing came to in one go.</summary>
 /// <param name="Result">An <see cref="AppCompare"/>.</param>
@@ -321,6 +343,9 @@ internal sealed record AppBaseline(string State, string Quality, IReadOnlyList<s
 internal sealed record AppScenarioResult(string Id, int Version, bool Required, string Collection, string Intent, string Identity, string State, string Quality, IReadOnlyList<AppWhy> Reasons,
     IReadOnlyList<AppFinding> Findings, IReadOnlyList<AppAttempt> Attempts, IReadOnlyList<AppRejected> Rejected, AppBaseline? Baseline, AppRepair Repair, string? Key, string Summary, string Explanation)
 {
+    /// <summary>What <see cref="Key"/> is the digest of, each part in words, to show beside it: the key itself says nothing to a reader.</summary>
+    public IReadOnlyList<string> KeyParts { get; init; } = [];
+
     /// <summary>Whether whoever writes the change is given nothing of what it expects.</summary>
     public bool Withheld => Collection != AppCollection.Disclosed;
 

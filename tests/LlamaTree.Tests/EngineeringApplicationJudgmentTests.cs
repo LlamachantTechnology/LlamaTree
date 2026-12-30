@@ -343,13 +343,13 @@ public class EngineeringApplicationJudgmentTests
     [Fact]
     public void A_mismatch_on_the_right_build_survives_what_else_is_missing()
     {
-        // The booking was accepted (201), the go ended there, and what it started is still running.
-        var cut = Seen(Feature, Candidate(), "go-1", (Status, "201")).Without(Read).Without(Count) with { Completion = AppCompletion.Incomplete, Cleanup = AppCleanup.Failed };
+        // The booking was accepted (201), nothing more is reported, and what the go started is still running.
+        var cut = Seen(Feature, Candidate(), "go-1", (Status, "201")).Without(Read).Without(Count) with { Cleanup = AppCleanup.Failed };
 
         var result = One(cut);
 
         Assert.Equal((AppFact.Failed, AppEvidenceQuality.Incomplete), (result.State, result.Quality));
-        Assert.Equal([AppReason.FailedCleanup, AppReason.Incomplete, AppReason.MissingAssertion], Codes(result));
+        Assert.Equal([AppReason.FailedCleanup, AppReason.MissingAssertion], Codes(result));
         Assert.Equal((Status, "409", "201"), (result.Fact.Assertion, result.Fact.Expected, result.Fact.Actual));
         Assert.Contains("unchanged/status is not reported.", result.Explanation);
         Assert.Contains("Something it started is known to be still there.", result.Explanation);
@@ -574,40 +574,72 @@ public class EngineeringApplicationJudgmentTests
     }
 
     [Fact]
-    public void A_failures_key_is_of_one_scenario_version_evidence_and_assertion()
+    public void A_failures_key_is_of_the_scenario_everything_that_failed_how_each_stood_before_and_the_commit()
     {
         AppEvidence[] two = [Seen(Feature, Candidate(), "go-2", (Count, "2")), Seen(Feature, Candidate(), "go-1", (Count, "2"))];
         var judgment = Judge(Feature, Candidate(), two);
         var result = Only(judgment);
-        var prints = two.Select(e => e.Fingerprint).Order(StringComparer.Ordinal).ToList();
 
-        Assert.Equal($"booking.overlap|1|{prints[0]}+{prints[1]}|unchanged/json.count", result.Key);
-        Assert.Equal(result.Key, AppJudge.Key(Scenario, 1, two.Select(e => e.Fingerprint), "unchanged", "json.count"));
+        // A digest of everything it is a judgment of: bounded however much failed, with the parts kept beside it to read.
+        Assert.True(Canonical.IsDigest(result.Key), result.Key);
         Assert.Equal(result.Key, result.Fact.Key);
+        Assert.Equal(
+        [
+            "scenario booking.overlap", "version 1", "specification " + Feature.Spec.Digest, "result " + Result, "starting commit not looked at",
+            "unchanged/json.count new",
+        ], result.KeyParts);
+        // The same failure delivered in another order, or seen in one more go, is the same judgment.
+        Assert.Equal(result.Key, Only(Judge(Feature, Candidate(), two.Reverse())).Key);
+        Assert.Equal(result.Key, Only(Judge(Feature, Candidate(), [.. two, Seen(Feature, Candidate(), "go-3", (Count, "2"))])).Key);
 
         // An exception recorded for this very judgment covers it, and it is called an exception.
         var accepted = Decide(judgment, new LocalException(result.Key, "The count is fixed in the next change."));
         Assert.Equal(ResultLabel.Accepted, accepted.Label);
         Assert.False(accepted.Withholds(Withholding.Offer));
 
-        // Another assertion failing, other evidence of the same failure, and the same failure on another commit are each another key.
-        var status = Only(Judge(Feature, Candidate(), [Seen(Feature, Candidate(), "go-1", (Status, "201"), (Count, "2")), Seen(Feature, Candidate(), "go-2", (Status, "201"), (Count, "2"))]));
-        var again = Only(Judge(Feature, Candidate(), [.. two, Seen(Feature, Candidate(), "go-3", (Count, "2"))]));
+        // Every failing thing is in it, not the first alone: one more thing failing behind the same first one is another judgment.
+        var first = Only(Judge(Feature, Candidate(), [Seen(Feature, Candidate(), "go-1", (Status, "201")), Seen(Feature, Candidate(), "go-2", (Status, "201"))]));
+        var both = Judge(Feature, Candidate(), [Seen(Feature, Candidate(), "go-1", (Status, "201"), (Count, "2")), Seen(Feature, Candidate(), "go-2", (Status, "201"), (Count, "2"))]);
+        Assert.Equal((Status, Status), (first.Fact.Assertion, Only(both).Fact.Assertion));
+        Assert.NotEqual(first.Key, Only(both).Key);
+        Assert.True(Decide(both, new LocalException(first.Key, "The status is known.")).Withholds(Withholding.Offer));
+
+        // Another commit and another version of the scenario are each another judgment.
         var later = Candidate(Hex('d'), Hex('3'));
         var moved = Judge(Feature, later, [Seen(Feature, later, "go-1", (Count, "2")), Seen(Feature, later, "go-2", (Count, "2"))]);
-        Assert.Equal(4, new[] { result.Key, status.Key, again.Key, Only(moved).Key }.Distinct().Count());
-        Assert.EndsWith("|contained/status", status.Key);
+        var second = Pinned(s => { s["intent"] = AppIntent.Feature; s["version"] = 2; });
+        var reversioned = Only(Judge(second, Candidate(), [Seen(second, Candidate(), "go-1", (Count, "2")), Seen(second, Candidate(), "go-2", (Count, "2"))]));
+        Assert.Equal(5, new[] { result.Key, first.Key, Only(both).Key, Only(moved).Key, reversioned.Key }.Distinct().Count());
         var old = Decide(moved, new LocalException(result.Key, "The count is fixed in the next change."));
         Assert.Equal(ResultLabel.ChecksPassed, old.Label);
         Assert.True(old.Withholds(Withholding.Offer));
+
+        // What the starting commit showed is in it: an exception for a defect that was there before never covers the same thing as a new regression.
+        AppEvidence[] failedBefore = [Seen(Feature, Starting(), "base-1", (Count, "2")), Seen(Feature, Starting(), "base-2", (Count, "2"))];
+        var existing = Judge(Feature, Candidate(), two, failedBefore);
+        var regression = Judge(Feature, Candidate(), two, [Seen(Feature, Starting(), "base-1")]);
+        Assert.Equal((AppFindingKind.Existing, AppFindingKind.New), (Assert.Single(Only(existing).Findings).Kind, Assert.Single(Only(regression).Findings).Kind));
+        Assert.Equal(3, new[] { result.Key, Only(existing).Key, Only(regression).Key }.Distinct().Count());
+        Assert.Contains("unchanged/json.count existing", Only(existing).KeyParts);
+        Assert.Contains($"starting commit {Starts} failed", Only(existing).KeyParts);
+        Assert.Contains($"starting commit {Starts} passed", Only(regression).KeyParts);
+        Assert.False(Decide(existing, new LocalException(Only(existing).Key, "It was there before this change.")).Withholds(Withholding.Offer));
+        Assert.True(Decide(regression, new LocalException(Only(existing).Key, "It was there before this change.")).Withholds(Withholding.Offer));
+
+        // However many things fail, and whatever they are called, the key is no longer.
+        Assert.Equal(result.Key!.Length, Only(both).Key!.Length);
     }
 
     [Fact]
     public void A_scenario_that_is_held_back_is_said_to_whoever_writes_without_what_it_expects()
     {
-        AppEvidence[] two = [Seen(Feature, Candidate(), "go-1", (Status, "201"), (Count, "2")), Seen(Feature, Candidate(), "go-2", (Status, "201"), (Count, "2"))];
-        var judgment = Judge(Feature, Candidate(), two, collection: AppCollection.Withheld);
+        // A case held back is known by its name, as everywhere (AppCollection): nobody says of a scenario which collection it is in.
+        var held = Pinned(s => { s["intent"] = AppIntent.Feature; s["id"] = "held.booking.overlap"; });
+        Assert.Equal(AppCollection.Withheld, AppCollection.Of(held.Spec.Id));
+        AppEvidence[] two = [Seen(held, Candidate(), "go-1", (Status, "201"), (Count, "2")), Seen(held, Candidate(), "go-2", (Status, "201"), (Count, "2"))];
+        var judgment = Judge(held, Candidate(), two);
         var result = Only(judgment);
+        Assert.Equal((AppCollection.Withheld, true), (result.Collection, result.Withheld));
 
         // The owner, a test designer and the host are given all of it.
         foreach (var role in new[] { AppActorRole.Owner, AppActorRole.TestDesigner, AppActorRole.Host })
@@ -617,18 +649,20 @@ public class EngineeringApplicationJudgmentTests
         // Whoever writes the change is given the state, how much failed and whether a repair may be given: under a name that says nothing.
         var redacted = Assert.Single(judgment.For(AppActorRole.Writer).Scenarios);
         Assert.Equal(result.Redacted, redacted);
+        Assert.False(AppCollection.Given(result.Id, AppActorRole.Writer));
         Assert.Equal((AppFact.Failed, true, true), (redacted.State, redacted.Required, redacted.Eligible));
         Assert.Equal((null, null, null, null), (redacted.Assertion, redacted.Expected, redacted.Actual, redacted.Key));
         Assert.StartsWith("withheld-", redacted.Id);
         Assert.Equal("2 of the things it expects were not seen as expected, 2 of them not known to fail before this change. What it expects is held back from whoever writes the change.", redacted.Why);
         var told = redacted + "\n" + judgment.Explain(AppActorRole.Writer);
-        foreach (var hidden in new[] { "booking", "overlap", "contained", "unchanged", "status", "json", "409", "201", "count", result.Key! })
+        foreach (var hidden in new[] { "held.", "booking", "overlap", "contained", "unchanged", "status", "json", "409", "201", "count", result.Key! })
             Assert.DoesNotContain(hidden, told);
         Assert.Equal($"A scenario that is held back ({redacted.Id}, required) failed. {redacted.Why}", judgment.Explain(AppActorRole.Writer));
         Assert.Equal(result.Explanation, judgment.Explain(AppActorRole.Owner));
 
         // The same scenario openly kept is given to whoever writes as it is.
-        var open = Judge(Feature, Candidate(), two);
+        AppEvidence[] openly = [Seen(Feature, Candidate(), "go-1", (Status, "201"), (Count, "2")), Seen(Feature, Candidate(), "go-2", (Status, "201"), (Count, "2"))];
+        var open = Judge(Feature, Candidate(), openly);
         Assert.Equal(Only(open).Fact, Assert.Single(open.For(AppActorRole.Writer).Scenarios));
         Assert.Equal(Only(open).Explanation, open.Explain(AppActorRole.Writer));
     }
@@ -643,6 +677,10 @@ public class EngineeringApplicationJudgmentTests
             // A reply: by the one comparison there is.
             (AppDriverName.Http, "status", "409", "409", AppCompare.Held),
             (AppDriverName.Http, "status", "409", "\"409\"", AppCompare.Failed),
+            // A reply always has a status, a page always has a number of matches: "null" there is nothing seen, never something seen that differs.
+            (AppDriverName.Http, "status", "409", "null", AppCompare.NotObserved),
+            (AppDriverName.Browser, "visible.1", """{"role":"alert"}""", "null", AppCompare.NotObserved),
+            (AppDriverName.Browser, "absent.1", """{"role":"alert"}""", "null", AppCompare.NotObserved),
             (AppDriverName.Http, "json.count", "1", "1.0", AppCompare.Held),
             (AppDriverName.Http, "json.code", "\"overlap\"", "null", AppCompare.Failed),
             (AppDriverName.Http, "json.items", """{"items":[1,2],"order":"any"}""", "[2,1]", AppCompare.Held),
@@ -656,11 +694,15 @@ public class EngineeringApplicationJudgmentTests
             // What a step keeps: a text or a number.
             (AppDriverName.Http, "capture.id", """{"field":"id"}""", "\"b-1\"", AppCompare.Held),
             (AppDriverName.Http, "capture.id", """{"field":"id"}""", "7", AppCompare.Held),
-            (AppDriverName.Http, "capture.id", """{"field":"id"}""", "null", AppCompare.Failed),
+            (AppDriverName.Http, "capture.id", """{"field":"id"}""", "null", AppCompare.NotObserved),
             (AppDriverName.Http, "capture.id", """{"field":"id"}""", "[1]", AppCompare.Failed),
             // A page: how many things matched.
             (AppDriverName.Browser, "visible.1", """{"contains":"overlap","role":"status"}""", "1", AppCompare.Held),
-            (AppDriverName.Browser, "visible.1", """{"contains":"overlap","role":"status"}""", "3", AppCompare.Held),
+            // Visible, with no count said, is exactly one thing: three alerts are not the alert.
+            (AppDriverName.Browser, "visible.1", """{"contains":"overlap","role":"status"}""", "3", AppCompare.Failed),
+            (AppDriverName.Browser, "visible.1", """{"contains":"overlap","role":"status"}""", "1.0", AppCompare.Held),
+            (AppDriverName.Browser, "visible.2", """{"count":2,"role":"listitem"}""", "2.0", AppCompare.Held),
+            (AppDriverName.Browser, "visible.2", """{"count":2,"role":"listitem"}""", "1.5", AppCompare.NotComparable),
             (AppDriverName.Browser, "visible.1", """{"contains":"overlap","role":"status"}""", "0", AppCompare.Failed),
             (AppDriverName.Browser, "visible.2", """{"count":1,"role":"listitem"}""", "1", AppCompare.Held),
             (AppDriverName.Browser, "visible.2", """{"count":1,"role":"listitem"}""", "2", AppCompare.Failed),
@@ -679,18 +721,35 @@ public class EngineeringApplicationJudgmentTests
     }
 
     [Fact]
-    public void What_can_not_be_compared_is_neither_held_nor_failed_whatever_the_driver_says()
+    public void What_tells_a_missing_field_from_a_null_one_can_fail_and_can_not_be_judged_to_hold()
     {
-        var absent = Pinned(s =>
+        // Evidence writes "null" for a field that isn't there and for one that is there as null. A scenario that
+        // expects one of the two can fail, when something else is there, and can never be seen to hold.
+        foreach (var expects in new[] { """{ "absent": true }""", "null", """{ "type": "null" }""" })
         {
-            s["intent"] = AppIntent.Feature;
-            s["steps"]![0]!["expect"] = JsonNode.Parse("""{ "status": 201, "json": { "code": { "absent": true } } }""");
-        });
-        foreach (var said in new[] { AssertionOutcome.Held, AssertionOutcome.Failed })
-        {
-            var result = Only(Judge(absent, Candidate(), [Seen(absent, Candidate(), "go-1", (Code, "null")).With(Code, a => a with { Outcome = said })]));
-            Assert.Equal((AppFact.Inconclusive, AppReason.NotComparable), (result.State, Assert.Single(Codes(result))));
-            Assert.Empty(result.Findings);
+            var absent = Pinned(s =>
+            {
+                s["intent"] = AppIntent.Feature;
+                s["steps"]![0]!["expect"] = JsonNode.Parse($$"""{ "status": 201, "json": { "code": {{expects}} } }""");
+            });
+            foreach (var said in new[] { AssertionOutcome.Held, AssertionOutcome.Failed })
+            {
+                var result = Only(Judge(absent, Candidate(), [Seen(absent, Candidate(), "go-1", (Code, "null")).With(Code, a => a with { Outcome = said })]));
+                Assert.Equal((AppFact.Inconclusive, AppReason.NotComparable), (result.State, Assert.Single(Codes(result))));
+                Assert.Empty(result.Findings);
+                // Nothing a writer can repair and nothing another go can settle: it is for whoever designs the scenario.
+                Assert.Equal((false, AppRepairCode.NotJudgeable, false), (result.Repair.Eligible, result.Repair.Code, result.Repair.Retry));
+                Assert.Contains("contained/json.code", result.Explanation);
+                Assert.Contains("can't be judged as it is written", result.Explanation);
+                Assert.Contains("Running it again changes nothing", result.Explanation);
+                Assert.NotEqual(NextAction.Repair, Decide(Judge(absent, Candidate(), [Seen(absent, Candidate(), "go-1", (Code, "null"))])).Next);
+            }
+            // The same before anything was run: it is said at once, not after a go that could show nothing.
+            var unrun = Only(Judge(absent, Candidate(), []));
+            Assert.Equal((AppFact.Inconclusive, AppRepairCode.NotJudgeable, false), (unrun.State, unrun.Repair.Code, unrun.Repair.Retry));
+            // Something that is there where nothing or null is expected is seen, and fails as anything else does.
+            var there = Only(Judge(absent, Candidate(), [Seen(absent, Candidate(), "go-1", (Code, "\"overlap\"")), Seen(absent, Candidate(), "go-2", (Code, "\"overlap\""))]));
+            Assert.Equal((AppFact.Failed, Code, true), (there.State, there.Fact.Assertion, there.Repair.Eligible));
         }
     }
 
