@@ -234,7 +234,8 @@ public partial class EngineeringApplicationSessionTests
     [BookingSampleFact]
     public async Task A_driver_left_behind_can_say_and_ask_nothing_more_and_what_it_writes_afterwards_is_found()
     {
-        var host = Host();
+        var applicationPid = 0;   // learnt from the host as the process is made: a driver of a service is not told which it is
+        var host = new AppSessions(Sessions, HostData, null, GitOptions()) { Created = (_, role, created) => { if (role == AppSessionRole.Application) applicationPid = created; } };
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var wrote = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         AppBound? given = null;
@@ -250,7 +251,7 @@ public partial class EngineeringApplicationSessionTests
                 catch (InvalidOperationException) { word = "refused"; }
                 Directory.CreateDirectory(bound.DriverFolder);
                 File.WriteAllText(Path.Combine(bound.DriverFolder, "late.txt"), "written after the session was put away");
-                wrote.TrySetResult($"its word was {word}; the application's process is its to ask about: {bound.Owns(bound.ProcessId)}");
+                wrote.TrySetResult($"its word was {word}; the application's process is its to ask about: {bound.Owns(applicationPid)}");
             }
             catch (Exception ex) { wrote.TrySetResult("threw " + ex.GetType().Name + ": " + ex.Message); }
         });
@@ -328,19 +329,21 @@ public partial class EngineeringApplicationSessionTests
         foreach (var fromOneBuild in new[] { false, true })
         {
             Task<AppSession>? stop = null;
-            using var asked = new ManualResetEventSlim();
-            var (armed, early) = (false, false);
+            var (armed, early, inside) = (false, false, false);
             var host = new AppSessions(Sessions, HostData)
             {
-                Stopping = _ => asked.Set(),
+                StopTurn = _ => early |= inside,
                 // Everything for the session is done and it is about to be prepared: the stop comes now.
                 Preparing = session =>
                 {
                     if (!armed) return;
                     armed = false;
-                    stop = Task.Run(session.StopAsync);
-                    Assert.True(asked.Wait(TimeSpan.FromSeconds(30)), "The stop was never asked for.");
-                    early = stop.Wait(TimeSpan.FromMilliseconds(1500));   // a stop that doesn't wait for the preparing puts everything away in this time; one that waits can't end while the preparing is still here
+                    // Asked for here, by this very thread, while the preparing has its turn: the stop runs as far as it can without waiting. One that waits for the
+                    // preparing comes back unfinished from where it waits and has its turn only after this has returned; one that doesn't has its turn now, and says so.
+                    inside = true;
+                    stop = session.StopAsync();
+                    early |= stop.IsCompleted;
+                    inside = false;
                 },
             };
             var scenario = Approved(resources: ["booking-desk-" + Guid.NewGuid().ToString("N")[..8]]);
@@ -352,8 +355,8 @@ public partial class EngineeringApplicationSessionTests
                 armed = true;
                 var session = await PrepareAsync(host, request with { InvocationId = NewGo(), Build = build });
                 Assert.NotNull(stop);
-                await stop!.WaitAsync(TimeSpan.FromSeconds(40));
-                Assert.False(early, "The stop ended while the session was still being prepared.");
+                await stop!.WaitAsync(Within(request.Limits.Cleanup));   // the preparing it waits for is cancelled by it; what is left is the putting away, which has its limit
+                Assert.False(early, "The stop had its turn while the session was still being prepared.");
                 var report = session.Collect();
                 Assert.Equal((AppSessionStage.Stopped, AppSessionOutcome.Interrupted), (session.Stage, report.Outcome));
                 NothingLeft(host, report);
@@ -444,10 +447,10 @@ public partial class EngineeringApplicationSessionTests
         Assert.False(Directory.Exists(root));
     }
 
-    [Fact]
+    // A junction is what a folder that is a link is made as without any special right, and only Windows has it: elsewhere a link to a folder is a symbolic link, which this test does not make.
+    [WindowsFact]
     public async Task A_sessions_folder_that_is_a_link_is_removed_as_a_link_and_nothing_behind_it_is_touched()
     {
-        if (!OperatingSystem.IsWindows()) return;   // a junction: what a folder that is a link is made as here without any special right
         var host = Host();
         Directory.CreateDirectory(host.Store.Folder);
         string Victim(string name)

@@ -124,6 +124,9 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// <summary>For a test: told when a stop has been asked for and is about to wait its turn.</summary>
     internal Action<AppSession>? Stopping { get; init; }
 
+    /// <summary>For a test: told when a stop has had its turn, after whatever was being prepared, built or started when it was asked for, and is about to put the session away.</summary>
+    internal Action<AppSession>? StopTurn { get; init; }
+
     /// <summary>For a test: told as a session is about to become prepared, everything for it done.</summary>
     internal Action<AppSession>? Preparing { get; init; }
 

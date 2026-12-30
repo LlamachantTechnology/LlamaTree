@@ -78,7 +78,7 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
     private Scenario Approved(Action<JsonObject>? profile = null, string fixture = BookingSample.Seed, string[]? resources = null, Action<JsonObject>? catalog = null)
     {
         var trusted = AppSpecs.Ok(AppTrusted.Read(Written(profile, resources, catalog).ToJsonString()));
-        var store = new AppScenarioStore(Path.Combine(temp.Path, "run-" + Interlocked.Increment(ref stores)), AppCollection.Disclosed, [sample.Repo]);
+        var store = new AppScenarioStore(Path.Combine(temp.Path, "run-" + Interlocked.Increment(ref stores)), AppSpecs.RunId, AppCollection.Disclosed, [sample.Repo]);
         var run = new AppSpecs.RunRecord();
         var given = AppSpecs.Ok(store.Define(AppSpecs.Owner, AppSpecs.Booking(s => s["fixture"] = fixture), "approval-1", trusted, run.At(AppStage.Planning)));
         AppSpecs.Ok(AppSpecs.Recording(store, run, given, AppSpecs.Owner));
@@ -88,6 +88,25 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         reference.Identity = pinned.Identity;
         return new Scenario(pinned, trusted, reference);
     }
+
+    /// <summary>
+    /// <paramref name="read"/> with its profile changed after it was read: trusted profiles made without their reader, pinned and recorded
+    /// by the run as if they had been approved so. What the session refuses of them, it refuses by itself.
+    /// </summary>
+    private static Scenario Unread(Scenario read, Func<Teams.Engineering.ApplicationTests.AppProfile, Teams.Engineering.ApplicationTests.AppProfile> change)
+    {
+        var unread = read.Trusted with { Profiles = [.. read.Trusted.Profiles.Select(p => p.Id == read.Pinned.Profile.Id && p.Version == read.Pinned.Profile.Version ? change(p) : p)] };
+        var with = AppSpecs.Ok(unread.Pin(read.Pinned.Spec));
+        Assert.NotEqual(read.Pinned.Identity, with.Identity);
+        var recorded = new ScenarioRef { Id = read.Approved.Id, Version = read.Approved.Version, Digest = read.Approved.Digest, Required = read.Approved.Required, Role = read.Approved.Role, Approval = read.Approved.Approval, Identity = with.Identity };
+        return new Scenario(with, unread, recorded);
+    }
+
+    /// <summary>
+    /// How long a test waits for something the session bounds: the limits that bound it, added up, and as much again with a little more for a
+    /// machine that is busy. A wait that runs out is then a limit that was not kept, and not a guess that was too short.
+    /// </summary>
+    private static TimeSpan Within(params TimeSpan[] limits) => TimeSpan.FromTicks(limits.Sum(l => l.Ticks) * 2) + TimeSpan.FromSeconds(15);
 
     private Scenario? usual;
 
@@ -318,7 +337,8 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         Assert.True(OriginPaths.Inside(launch.Artifact, report.Root));
         Assert.Contains(" ", report.Root);
         Assert.Equal(OperatingSystem.IsWindows() ? AppProcessGroup.Job : AppProcessGroup.ProcessGroup, launch.Group);
-        Assert.Equal(launch.ProcessId, given.ProcessId);
+        // A driver of a service is given where it answers, and not which process it is: it has no use for that, and with it could end the application itself.
+        Assert.True(given.ProcessId == null && given.StartedAt == null && !given.Owns(launch.ProcessId), "The driver of a service was told which process the application is.");
         Assert.Equal((AppListener.Owned, true, true, launch.ProcessId), (report.Readiness.Listener, report.Readiness.Loopback, report.Readiness.Echoed, report.Readiness.ReportedPid));
         Assert.Contains(launch.ProcessId, report.Readiness.ListenerProcesses);
         // What the go was, and what the host could not look at, said and not left to be guessed.
@@ -449,7 +469,10 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
 
         // A build that is somewhere else (someone's own working folder): nothing in the copy would be what answers.
         var theirs = Path.Combine(sample.Root, "checkouts", "base", "src", "Booking.Service", "bin", "Debug", "net10.0", "Booking.Service.dll");
-        Assert.Equal(AppSessionReason.NoTarget, await ReasonAsync(Approved(Launch(a => a.StartsWith("{copy}/", StringComparison.Ordinal) ? theirs : a))));
+        // Whoever reads the trusted profiles refuses a launch that names a file in another checkout; the session, given such a profile from
+        // trusted profiles made without that reader, refuses it itself: nothing it starts is named in the copy.
+        Assert.Equal(AppRefused.LaunchTarget, AppSpecs.Refused(AppTrusted.Read(Written(Launch(a => a.StartsWith("{copy}/", StringComparison.Ordinal) ? theirs : a)).ToJsonString())));
+        Assert.Equal(AppSessionReason.NoTarget, await ReasonAsync(Unread(Approved(), p => p with { Launch = p.Launch with { Arguments = [.. p.Launch.Arguments.Select(a => a.StartsWith("{copy}/", StringComparison.Ordinal) ? theirs : a)] } })));
         // A store outside the session's folder, by its whole path, alone or behind a switch.
         Assert.Equal(AppSessionReason.OutputOutsideRoot, await ReasonAsync(Approved(Launch(a => a == "{store}" ? elsewhere : a))));
         Assert.Equal(AppSessionReason.OutputOutsideRoot, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("-p:OutDir=" + elsewhere))));
@@ -461,12 +484,7 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         // has no rule for (the same file named behind a switch) the session refuses as its own; an argument that begins "@" only
         // once it is filled in is held to that by Outside, below.
         Assert.Equal(AppRefused.Shell, AppSpecs.Refused(AppTrusted.Read(Written(p => p["build"]!["arguments"]!.AsArray().Add("@{copy}/build.rsp")).ToJsonString())));
-        var read = Approved();
-        var unread = read.Trusted with { Profiles = [.. read.Trusted.Profiles.Select(p => p.Id == read.Pinned.Profile.Id && p.Version == read.Pinned.Profile.Version ? p with { Build = p.Build! with { Arguments = [.. p.Build.Arguments, "@{copy}/build.rsp"] } } : p)] };
-        var with = AppSpecs.Ok(unread.Pin(read.Pinned.Spec));
-        Assert.NotEqual(read.Pinned.Identity, with.Identity);
-        var recorded = new ScenarioRef { Id = read.Approved.Id, Version = read.Approved.Version, Digest = read.Approved.Digest, Required = read.Approved.Required, Role = read.Approved.Role, Approval = read.Approved.Approval, Identity = with.Identity };
-        Assert.Equal(AppRefused.Shell, await ReasonAsync(new Scenario(with, unread, recorded)));
+        Assert.Equal(AppRefused.Shell, await ReasonAsync(Unread(Approved(), p => p with { Build = p.Build! with { Arguments = [.. p.Build.Arguments, "@{copy}/build.rsp"] } })));
         Assert.Equal(AppSessionReason.ResponseFile, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("-rsp:{copy}/build.rsp"))));
         // Nothing to say where it listens in: a port that answers says nothing of who answers.
         Assert.Equal(AppSessionReason.NoPrivateChannel, await ReasonAsync(Approved(Launch(a => a == "{ready}" ? "{store}/said.json" : a))));
@@ -1184,29 +1202,32 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         foreach (var at in new[] { AppSessionRole.Builder, AppSessionRole.Application })
         {
             Task<AppSession>? stop = null;
-            using var asked = new ManualResetEventSlim();
+            var (inside, early) = (false, false);
             var (pid, startedAt) = (0, DateTime.MinValue);
             var host = new AppSessions(Sessions, HostData)
             {
-                Stopping = _ => asked.Set(),
+                StopTurn = _ => early |= inside,
                 Created = (session, role, created) =>
                 {
                     if (role != at) return;
                     (pid, startedAt) = (created, AppProcessIdentity.Of(created)?.StartedAt ?? DateTime.MinValue);
-                    stop = Task.Run(session.StopAsync);
-                    // The stop has said it was asked for (a signal, not a guess at how long that takes). Then it is given time to finish, which a stop that
-                    // doesn't wait for the start uses to look and find nothing; one that waits can't finish while this start is still here, however long it is given.
-                    Assert.True(asked.Wait(TimeSpan.FromSeconds(30)), "The stop was never asked for.");
-                    stop.Wait(TimeSpan.FromMilliseconds(1500));
+                    // The stop is asked for here, by this very thread, while the start has its turn: it runs as far as it can without waiting. One that waits for the
+                    // start comes back unfinished from where it waits, and has its turn only after this has returned; one that doesn't wait has its turn now, and says so.
+                    inside = true;
+                    stop = session.StopAsync();
+                    early |= stop.IsCompleted;
+                    inside = false;
                 },
             };
-            var session = await PrepareAsync(host, await RequestAsync(limits: Limits with { Cleanup = TimeSpan.FromSeconds(6) }));
+            var limits = Limits with { Cleanup = TimeSpan.FromSeconds(6) };
+            var session = await PrepareAsync(host, await RequestAsync(limits: limits));
             try
             {
                 await session.BuildAsync();
                 await session.StartAsync();
                 Assert.NotNull(stop);
-                await stop!.WaitAsync(TimeSpan.FromSeconds(40));
+                await stop!.WaitAsync(Within(limits.Cleanup));   // what it waits for is being put away, which has its limit
+                Assert.False(early, "The stop had its turn while the process was still being started.");
                 Assert.True(pid > 0);
                 Assert.False(Running(pid, startedAt), $"The {at}'s process {pid}, created as the stop came, is still running.");
                 var report = session.Collect();
@@ -1236,40 +1257,72 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
     [BookingSampleFact]
     public async Task An_application_that_ends_under_its_driver_and_a_driver_out_of_time_are_each_said_as_that()
     {
-        var host = Host();
-        // The driver ends the application's process (its own session's, by the number it was given) and goes on waiting.
-        var request = await RequestAsync();
-        var report = await RunAsync(host, request, async (bound, ct) =>
+        // Which process the application is, the test learns from the host as it is made. A driver of a service is not told; one that goes looking can still find it, as this one does.
+        var (pid, startedAt) = (0, DateTime.MinValue);
+        var host = new AppSessions(Sessions, HostData, null, GitOptions()) { Created = (_, role, created) => { if (role == AppSessionRole.Application) (pid, startedAt) = (created, AppProcessIdentity.Of(created)?.StartedAt ?? DateTime.MinValue); } };
+        // The driver ends the application's process and goes on waiting; and one that ends it and returns at once, as if all were well.
+        foreach (var waits in new[] { true, false })
         {
-            using var p = Process.GetProcessById(bound.ProcessId);
-            Assert.True(bound.Owns(bound.ProcessId) && !bound.Owns(Environment.ProcessId));
-            p.Kill();
-            await Task.Delay(TimeSpan.FromSeconds(60), ct);
-        });
-        Assert.True(report.Outcome == AppSessionOutcome.Incomplete, report.Why + report.BuildOutput);
-        Assert.Equal((AppSessionReason.ExitedDuringExercise, AppCompletion.Incomplete, AppCleanup.Complete), (report.Reason, report.Completion, report.Cleanup));
-        // The host's own word about the go: the application ended under its driver.
-        StartedAs(host, report, request, AppHostTrouble.Ended);
-        // It was the one application before the driver began, and was not looked at again after: so it is not vouched for.
-        Assert.True(report.Observed.Process == null && report.Go == null);
-        NothingLeft(host, report);
+            var request = await RequestAsync();
+            var report = await RunAsync(host, request, async (bound, ct) =>
+            {
+                Assert.True(bound.ProcessId == null && !bound.Owns(pid) && !bound.Owns(Environment.ProcessId));
+                EndOwn(pid, startedAt);
+                if (waits) await Task.Delay(TimeSpan.FromSeconds(60), ct);
+            });
+            Assert.True(report.Outcome == AppSessionOutcome.Incomplete, report.Why + report.BuildOutput);
+            Assert.Equal((AppSessionReason.ExitedDuringExercise, AppCompletion.Incomplete, AppCleanup.Complete), (report.Reason, report.Completion, report.Cleanup));
+            // The host's own word about the go: the application ended while its driver was running, or was found ended when the driver had. That is not said as the
+            // application having ended by itself: the driver runs as the person, and could have ended it, as this one did.
+            StartedAs(host, report, request, AppHostTrouble.EndedUnderDriver);
+            // It was the one application before the driver began, and was not looked at again after: so it is not vouched for.
+            Assert.True(report.Observed.Process == null && report.Go == null);
+            NothingLeft(host, report);
+        }
 
-        request = await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) });
-        report = await RunAsync(host, request, (_, ct) => Task.Delay(TimeSpan.FromSeconds(60), ct));
-        Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCleanup.Complete), (report.Outcome, report.Reason, report.Cleanup));
-        Assert.True(report.Observed.Process == null && report.Go == null);
-        NothingLeft(host, report);
-        // A driver out of time with the application still answering who it is: a go the host started and did not see end whole, with nothing it saw of the application to name.
-        StartedAs(host, report, request, AppSession.OtherTrouble);
+        // An application that ended when it was ready and before any driver was started: the driver is never run, and the host says the application ended.
+        {
+            var request = await RequestAsync();
+            var session = await PrepareAsync(host, request);
+            await session.BuildAsync();
+            await session.StartAsync();
+            await session.WaitReadyAsync();
+            Assert.True(session.Stage == AppSessionStage.Ready, session.Collect().Why + session.Collect().BuildOutput);
+            EndOwn(pid, startedAt);
+            for (var i = 0; i < 300 && Running(pid, startedAt); i++) await Task.Delay(50);
+            var ran = false;
+            await session.DriveAsync((_, _) => { ran = true; return Task.CompletedTask; });
+            await session.StopAsync();
+            var report = session.Collect();
+            Assert.False(ran);
+            Assert.Equal((AppSessionOutcome.Incomplete, AppSessionReason.ExitedDuringExercise), (report.Outcome, report.Reason));
+            StartedAs(host, report, request, AppHostTrouble.Ended);
+            NothingLeft(host, report);
+        }
 
-        // A driver out of time, and the application, asked who it is then, has stopped answering: the host says that of it.
-        var silent = false;
-        var deaf = new AppSessions(Sessions, HostData) { Challenged = answer => silent ? "notYet" : answer };
-        request = await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) });
-        report = await RunAsync(deaf, request, (_, ct) => { silent = true; return Task.Delay(TimeSpan.FromSeconds(60), ct); });
-        Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCleanup.Complete), (report.Outcome, report.Reason, report.Cleanup));
-        StartedAs(deaf, report, request, AppHostTrouble.Unresponsive);
-        NothingLeft(deaf, report);
+        {
+            var request = await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) });
+            var report = await RunAsync(host, request, (_, ct) => Task.Delay(TimeSpan.FromSeconds(60), ct));
+            Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCleanup.Complete), (report.Outcome, report.Reason, report.Cleanup));
+            Assert.True(report.Observed.Process == null && report.Go == null);
+            NothingLeft(host, report);
+            // A driver out of time with the application still answering who it is: a go the host started and did not see end whole, with nothing it saw of the application to name.
+            StartedAs(host, report, request, AppSession.OtherTrouble);
+        }
+
+        // A driver out of time, and the application, asked who it is then and twice more over the next seconds, never answers: the host says that of it.
+        // One that did not answer the first time and answers the next was slow for a moment, and nothing is said of it.
+        foreach (var answersAgain in new[] { false, true })
+        {
+            var (silent, asked) = (false, 0);
+            var deaf = new AppSessions(Sessions, HostData, null, GitOptions()) { Challenged = answer => silent && (Interlocked.Increment(ref asked) == 1 || !answersAgain) ? "notYet" : answer };
+            var request = await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) });
+            var report = await RunAsync(deaf, request, (_, ct) => { silent = true; return Task.Delay(TimeSpan.FromSeconds(60), ct); });
+            Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCleanup.Complete), (report.Outcome, report.Reason, report.Cleanup));
+            StartedAs(deaf, report, request, answersAgain ? AppSession.OtherTrouble : AppHostTrouble.Unresponsive);
+            Assert.Equal(answersAgain ? 2 : 3, asked);
+            NothingLeft(deaf, report);
+        }
     }
 
     [BookingSampleFact]
@@ -1321,21 +1374,25 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
     [BookingSampleFact]
     public async Task A_driver_that_does_not_stop_when_told_is_left_behind_and_everything_else_is_put_away()
     {
-        var host = Host();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var (pid, startedAt, port) = (0, DateTime.MinValue, 0);
+        // Which process the application is, the test learns from the host as it is made: a driver of a service is not told.
+        var host = new AppSessions(Sessions, HostData, null, GitOptions()) { Created = (_, role, created) => { if (role == AppSessionRole.Application) (pid, startedAt) = (created, AppProcessIdentity.Of(created)?.StartedAt ?? DateTime.MinValue); } };
         var name = "booking-desk-" + Guid.NewGuid().ToString("N")[..8];
         var scenario = Approved(resources: [name]);
         // The driver is told to stop (its time is up) and takes no notice.
-        var running = RunAsync(host, await RequestAsync(scenario: scenario, limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300), Cleanup = TimeSpan.FromSeconds(4) }), async (bound, _) =>
+        var limits = Limits with { Interaction = TimeSpan.FromMilliseconds(300), Cleanup = TimeSpan.FromSeconds(4), Prepare = TimeSpan.FromSeconds(120) };
+        // Everything the go may take: each part has its limit, and the driver that takes no notice is waited for only so long.
+        var whole = Within(limits.Preparing, limits.Build, limits.Startup, limits.Interaction, limits.DriverStop, limits.Cleanup);
+        var running = RunAsync(host, await RequestAsync(scenario: scenario, limits: limits), async (bound, _) =>
         {
-            (pid, startedAt, port) = (bound.ProcessId, bound.StartedAt, bound.Origin!.Port);
+            port = bound.Origin!.Port;
             await release.Task;
             throw new InvalidOperationException("thrown long after anyone was waiting");
         });
         try
         {
-            var report = await running.WaitAsync(TimeSpan.FromSeconds(60));
+            var report = await running.WaitAsync(whole);
             Say(report);
             Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCompletion.Interrupted), (report.Outcome, report.Reason, report.Completion));
             Assert.Contains("did not stop", report.Why);
@@ -1351,7 +1408,7 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         {
             release.TrySetResult();   // and what it throws afterwards is nobody's to catch, and brings nothing down
             if (pid > 0 && Running(pid, startedAt)) EndOwn(pid, startedAt);
-            try { await running.WaitAsync(TimeSpan.FromSeconds(60)); } catch (TimeoutException) { }
+            try { await running.WaitAsync(whole); } catch (TimeoutException) { }
         }
     }
 

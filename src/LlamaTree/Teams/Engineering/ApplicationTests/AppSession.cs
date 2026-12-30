@@ -73,6 +73,8 @@ internal static class AppSessionReason
     public const string NotPinned = "notPinned", Invalid = "invalid", IsolationUnavailable = "isolationUnavailable", Quarantined = "quarantined", CommitUnknown = "commitUnknown",
         UnapprovedDependency = "unapprovedDependency", EscapingPath = "escapingPath", OutputOutsideRoot = "outputOutsideRoot", NoTarget = "noTarget", NoPrivateChannel = "noPrivateChannel", NotReserved = "notReserved", Misplaced = "misplaced", NotApproved = "notApproved", ResponseFile = "responseFile", Filter = "filter";
     public const string Expansion = "expansion", SharedBuildChanged = "sharedBuildChanged", NotAttended = "notAttended", CopyDiffers = "copyDiffers", ListTimeout = "listTimeout";
+    /// <summary>The repository has an object that stands in for another (a replace ref, a graft); the copy holds more files than are listed; something in the copy is not a file, a folder or a link; the port the go was given can't be had on this computer.</summary>
+    public const string StandIn = "standIn", TooManyFiles = "tooManyFiles", SpecialFile = "specialFile", PortUnavailable = "portUnavailable";
     public const string PrepareTimeout = "prepareTimeout", LeaseTimeout = "leaseTimeout", NotLoopback = "notLoopback", ExecutableChanged = "executableChanged";
     // ---- unavailable ----
     public const string CopyFailed = "copyFailed", ExecutableMissing = "executableMissing", PortTaken = "portTaken", NoProcessGroup = "noProcessGroup";
@@ -435,7 +437,7 @@ internal sealed record AppSessionReported(string Url, int Port, int Pid, string 
 /// is judged as one.
 /// </remarks>
 /// <param name="StopWithin">How long the driver has to end once its token is cancelled. One that doesn't is left behind: the session is put away without it and set aside.</param>
-internal sealed record AppBound(Uri? Origin, string InvocationId, int ProcessId, DateTime StartedAt, string DriverFolder, IReadOnlyDictionary<string, string> Environment, Func<int, bool> Owns, Action<string> Done)
+internal sealed record AppBound(Uri? Origin, string InvocationId, int? ProcessId, DateTime? StartedAt, string DriverFolder, IReadOnlyDictionary<string, string> Environment, Func<int, bool> Owns, Action<string> Done)
 {
     public TimeSpan StopWithin { get; init; }
 }
@@ -480,6 +482,14 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
         Of(copy, entry, out why, out _, ct, within, clock);
 
     public static AppBuildManifest? Of(string copy, string entry, out string? why) => Of(copy, entry, out why, out _, CancellationToken.None);
+
+    /// <param name="reason">Why nothing is listed where that says nothing of what was built, as an <see cref="AppSessionReason"/>: it took too long (<see cref="AppSessionReason.ListTimeout"/>), there are more files than are listed (<see cref="AppSessionReason.TooManyFiles"/>), or something there is not a file, a folder or a link (<see cref="AppSessionReason.SpecialFile"/>). Null otherwise.</param>
+    internal static AppBuildManifest? Listed(string copy, string entry, out string? why, out string? reason, CancellationToken ct, TimeSpan? within = null, Func<TimeSpan, TimeSpan>? clock = null)
+    {
+        var listed = Of(copy, entry, out why, out bool late, ct, within, clock);
+        reason = late ? AppSessionReason.ListTimeout : null;
+        return listed;
+    }
 
     /// <param name="late">Whether nothing is listed only because it took too long: which says nothing of the copy.</param>
     internal static AppBuildManifest? Of(string copy, string entry, out string? why, out bool late, CancellationToken ct, TimeSpan? within = null, Func<TimeSpan, TimeSpan>? clock = null)
@@ -1730,6 +1740,7 @@ internal sealed partial class AppSession : IAsyncDisposable
         // A process being created this moment is kept before anything is looked for; after this nothing more is created.
         await acting.WaitAsync();
         acting.Release();
+        host.StopTurn?.Invoke(this);
         await cleaning.WaitAsync();
         try
         {
