@@ -109,6 +109,7 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         : Assertions.Any(a => !FactRules.Name(a.Step) || !FactRules.Name(a.Id) || a.Ordinal <= 0 || !AssertionOutcome.All.Contains(a.Outcome)) ? "Each thing seen names its step and itself, where it came in order, and whether it held, failed or wasn't looked at."
         : FactRules.Twice(Assertions, a => a.Step + "/" + a.Id) is { } twice ? $"{twice} is reported twice: which of the two was seen isn't known."
         : FactRules.Twice(Assertions, a => a.Ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture)) is { } place ? $"Two things are said to have come at {place} in the order of doing."
+        : Assertions.Any(a => !Canonical.IsCanonical(a.Expected) || !Canonical.IsCanonical(a.Actual)) ? $"What was expected and what was seen are each kept as JSON in the canonical form, with no number that can't be kept exactly: {Canonical.NumberRule}"
         : Assertions.Any(a => a.Outcome == AssertionOutcome.NotObserved && a.Actual != "null") ? "Something that wasn't looked at has nothing that was seen for it."
         : !AppCompletion.All.Contains(Completion) ? $"\"{Completion}\" is not a way a go ends."
         : !AppCleanup.All.Contains(Cleanup) ? $"\"{Cleanup}\" is not something that can be said of what was put away."

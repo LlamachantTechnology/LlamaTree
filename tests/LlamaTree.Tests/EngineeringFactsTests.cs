@@ -267,8 +267,8 @@ public class EngineeringFactsTests
     private static readonly string[] Labels = [ResultLabel.Verified, ResultLabel.ChecksPassed, ResultLabel.Accepted, ResultLabel.None];
     private static readonly string[] HostedStates = [HostedFact.NotLinked, HostedFact.Passing, HostedFact.Failing, HostedFact.Pending, HostedFact.Stale, HostedFact.Unknown];
 
-    private static ActionAuthority Confirmation => new(ActionOperation.Push, AuthorizationKind.Confirmation, AuthorityFact.Held, "confirmation-1");
-    private static ActionAuthority Grant => new(ActionOperation.Push, AuthorizationKind.Grant, AuthorityFact.Held, "grant-1");
+    private static ActionAuthority Confirmation => new(ActionOperation.Push, AuthorizationKind.Confirmation, AuthorityFact.Held, "confirmation-1", ActionOperation.Push);
+    private static ActionAuthority Grant => new(ActionOperation.Push, AuthorizationKind.Grant, AuthorityFact.Held, "grant-1", ActionOperation.Push);
 
     private static AppVerdict App(params ScenarioFact[] scenarios) => new(true, scenarios);
     private static ScenarioFact Scenario(string state, bool required = true, string? why = null, string id = ScenarioId) => new(id, required, state, why);
@@ -739,5 +739,55 @@ public class EngineeringFactsTests
         Assert.NotEqual(ResultLabel.Verified, shared.Label);
         Assert.True(shared.Withholds(Withholding.Offer));
         Assert.Contains(shared.Notes, n => n.Contains("twice"));
+    }
+
+
+    public static TheoryData<string, bool> Operations()
+    {
+        var all = new TheoryData<string, bool>();
+        foreach (var operation in ActionOperation.All) all.Add(operation, true);
+        foreach (var operation in new[] { "merge", "close", "approve", "deleteBranch", "forcePush", "markReady", "dismissReview", "Push", "push ", "", "somethingElse" }) all.Add(operation, false);
+        return all;
+    }
+
+    [Theory]
+    [MemberData(nameof(Operations))]
+    public void Each_operation_is_allowed_only_by_what_was_given_for_that_very_operation(string operation, bool known)
+    {
+        ActionAuthority Held(string kind, string? covers) => new(operation, kind, AuthorityFact.Held, "reference-1", covers);
+
+        foreach (var kind in new[] { AuthorizationKind.Confirmation, AuthorizationKind.Grant })
+        {
+            // Given for this very operation: allowed only where it is something LlamaTree does at all.
+            var own = Decide(app: App(Scenario(AppFact.Passed)), hosted: new HostedState(HostedFact.Failing), authority: Held(kind, operation));
+            Assert.Equal((operation, known ? kind == AuthorizationKind.Grant ? PublicationFact.Unattended : PublicationFact.Attended : PublicationFact.Withheld), (operation, own.Publication));
+            if (!known) Assert.NotEqual(NextAction.Publish, own.Next);
+
+            // Given for any other operation, or for none that is said: never.
+            foreach (var other in ActionOperation.All.Where(o => o != operation).Append(null).Append("").Append("merge"))
+            {
+                var d = Decide(app: App(Scenario(AppFact.Passed)), hosted: new HostedState(HostedFact.Failing), authority: Held(kind, other));
+                Assert.Equal((operation, other, PublicationFact.Withheld), (operation, other, d.Publication));
+                Assert.True(d.Withholds(Withholding.Publication));
+                Assert.NotEqual(NextAction.Publish, d.Next);
+            }
+
+            // With no reference, nothing holds it.
+            foreach (var reference in new string?[] { null, "", " " })
+                Assert.Equal(PublicationFact.Withheld, Decide(app: App(Scenario(AppFact.Passed)), hosted: new HostedState(HostedFact.Failing), authority: Held(kind, operation) with { Reference = reference }).Publication);
+        }
+    }
+
+    [Fact]
+    public void A_reply_a_retry_and_a_thread_need_a_pull_request_that_is_linked()
+    {
+        foreach (var operation in new[] { ActionOperation.Reply, ActionOperation.RetryWorkflow, ActionOperation.ResolveThread })
+        {
+            var authority = new ActionAuthority(operation, AuthorizationKind.Confirmation, AuthorityFact.Held, "confirmation-1", operation);
+            Assert.Equal(PublicationFact.Withheld, Decide(hosted: HostedState.NotLinked, authority: authority).Publication);
+            Assert.Equal(PublicationFact.Attended, Decide(hosted: new HostedState(HostedFact.Failing), authority: authority).Publication);
+        }
+        // A draft is what makes the link, so it needs none.
+        Assert.Equal(PublicationFact.Attended, Decide(hosted: HostedState.NotLinked, authority: new ActionAuthority(ActionOperation.CreateDraft, AuthorizationKind.Confirmation, AuthorityFact.Held, "confirmation-1", ActionOperation.CreateDraft)).Publication);
     }
 }

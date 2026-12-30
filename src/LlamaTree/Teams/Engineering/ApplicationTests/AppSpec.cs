@@ -44,10 +44,15 @@ internal static class AppAuthorityRole
     public static readonly IReadOnlyList<string> All = [Owner, TestDesigner];
 }
 
-/// <summary>Who approved a scenario as it is, by reference: the approval itself is kept where approvals are.</summary>
+/// <summary>
+/// Who approved a scenario, by reference: the approval itself (who, when) is kept where approvals are. It is of one
+/// content, by that content's digest, and is no part of that content: approving the same scenario again leaves its
+/// digest, and every piece of evidence of it, as they were; changing the scenario leaves this approval of something else.
+/// </summary>
 /// <param name="Role">An <see cref="AppAuthorityRole"/>.</param>
 /// <param name="Approval">The id of the approval.</param>
-internal sealed record AppAuthority(string Role, string Approval);
+/// <param name="Digest">The <see cref="AppSpec.Digest"/> of what was approved.</param>
+internal sealed record AppAuthority(string Role, string Approval, string Digest);
 
 /// <summary>
 /// One thing a scenario does, and what must be seen for it. What it is given depends on the driver, and is kept as it
@@ -63,8 +68,9 @@ internal sealed record AppStep(string Id, string Action, string Arguments, strin
 /// <summary>
 /// A scenario for the running application, as approved: what is done, in order, and what must be seen, with the
 /// profile that says what is started, the driver that does it and the fixture it starts from. Its
-/// <see cref="Digest"/> is of all of it, so that one expectation changed, another seed, another version of the
-/// driver or of the approved program is another scenario, which evidence of this one says nothing of.
+/// <see cref="Digest"/> is of all of that (and not of who approved it), so that one expectation changed, another
+/// seed, another version of the driver or of the approved program is another scenario, which evidence and an
+/// approval of this one say nothing of.
 /// A file as a person writes it leaves out the versions and who approved it; the host fills those in when it is
 /// approved (<see cref="Pinned"/>), and only a pinned scenario is one evidence can be of.
 /// </summary>
@@ -79,7 +85,7 @@ internal sealed record AppStep(string Id, string Action, string Arguments, strin
 /// <param name="Steps">What is done, in this order.</param>
 /// <param name="Kind">An <see cref="AppKind"/>; null where the file doesn't say.</param>
 /// <param name="ProfileVersion">Which version of the profile it was approved with; null until pinned. Likewise <paramref name="DriverVersion"/> and <paramref name="FixtureVersion"/>.</param>
-/// <param name="Authority">Who approved it; null until someone has.</param>
+/// <param name="Authority">Who approved it, and what exactly; null until someone has. Not part of <see cref="Digest"/>.</param>
 /// <param name="Resources">The named things it needs to itself while it runs. A set.</param>
 internal sealed record AppSpec(string Id, int Version, string Intent, bool Required, string Profile, string Driver, string Fixture, int TimeoutSeconds, IReadOnlyList<AppStep> Steps,
     string? Kind, int? ProfileVersion, int? DriverVersion, int? FixtureVersion, AppAuthority? Authority, IReadOnlyList<string> Resources)
@@ -104,20 +110,32 @@ internal sealed record AppSpec(string Id, int Version, string Intent, bool Requi
         : Steps.Count is 0 or > MaxSteps ? $"A scenario has from 1 to {MaxSteps} steps."
         : Steps.Any(s => !FactRules.Name(s.Id) || !FactRules.Name(s.Action)) ? "Each step has a name and an action that is a name."
         : FactRules.Twice(Steps, s => s.Id) is { } twice ? $"Two steps are called \"{twice}\": evidence couldn't say which it is of."
-        : Steps.All(s => s.Expect == null) ? "No step expects anything: there is nothing for the application to be held to."
+        : Steps.Any(s => !Canonical.IsCanonical(s.Arguments, anObject: true) || s.Expect != null && !Canonical.IsCanonical(s.Expect, anObject: true)) ? $"What a step is given and what it expects are each kept as a JSON object in the canonical form, with no number that can't be kept exactly: {Canonical.NumberRule}"
+        : Steps.All(s => s.Expect is null or "{}") ? "No step expects anything: there is nothing for the application to be held to."
         : Kind != null && !AppKind.All.Contains(Kind) ? $"\"{Kind}\" is not something a scenario drives ({string.Join(", ", AppKind.All)})."
         : ProfileVersion is <= 0 || DriverVersion is <= 0 || FixtureVersion is <= 0 ? "A version it runs with has to be 1 or more."
         : Authority != null && (!AppAuthorityRole.All.Contains(Authority.Role) || !FactRules.Id(Authority.Approval)) ? "A scenario is approved by the owner or a test designer, by an approval that is named: never by whoever writes the change."
+        : Authority != null && Authority.Digest != Digest ? "The approval kept with the scenario is of other content than this: something was changed after it was approved."
         : Resources.Any(r => !FactRules.Name(r)) || FactRules.Twice(Resources, r => r) != null ? "Each resource is named by a name, once."
         : null;
 
+    /// <summary>This scenario as approved by <paramref name="role"/> under <paramref name="approval"/>: the approval is of the content as it is now.</summary>
+    public AppSpec Approve(string role, string approval) => this with { Authority = new AppAuthority(role, approval, Digest) };
+
     /// <summary>As it is kept: every property written, what the file left out as null, the steps in their order, the resources in one order.</summary>
-    public JsonObject ToJson() => new()
+    public JsonObject ToJson()
+    {
+        var o = Content();
+        o["authority"] = Authority == null ? null : new JsonObject { ["role"] = Authority.Role, ["approval"] = Authority.Approval, ["digest"] = Authority.Digest };
+        return o;
+    }
+
+    /// <summary>What is approved: everything but who approved it.</summary>
+    private JsonObject Content() => new()
     {
         ["schema"] = Schema, ["id"] = Id, ["version"] = Version, ["kind"] = Kind, ["intent"] = Intent, ["required"] = Required,
         ["profile"] = Profile, ["profileVersion"] = ProfileVersion, ["driver"] = Driver, ["driverVersion"] = DriverVersion, ["fixture"] = Fixture, ["fixtureVersion"] = FixtureVersion,
         ["timeoutSeconds"] = TimeoutSeconds, ["resources"] = FactRules.Set(Resources),
-        ["authority"] = Authority == null ? null : new JsonObject { ["role"] = Authority.Role, ["approval"] = Authority.Approval },
         ["steps"] = new JsonArray([.. Steps.Select(s =>
         {
             // A step is written as it was: what it is given beside its name and action, and what it expects where it expects anything.
@@ -129,8 +147,11 @@ internal sealed record AppSpec(string Id, int Version, string Intent, bool Requi
         })]),
     };
 
-    /// <summary>The scenario's identity: a digest of all of it (<see cref="Canonical.Digest"/>). What approvals, evidence and decisions name it by.</summary>
-    public string Digest => Canonical.Digest(Record, ToJson());
+    /// <summary>
+    /// The scenario's identity: a digest of its content (<see cref="Canonical.Digest"/>), which is everything but
+    /// <see cref="Authority"/>. What approvals, evidence and decisions name it by.
+    /// </summary>
+    public string Digest => Canonical.Digest(Record, Content());
 
     /// <summary>
     /// The scenario written as <paramref name="json"/>, or why it isn't read. A file may leave out the kind, the
@@ -146,7 +167,7 @@ internal sealed record AppSpec(string Id, int Version, string Intent, bool Requi
         AppAuthority? authority = null;
         if (o.ObjectIfAny("authority") is { } a)
         {
-            authority = new AppAuthority(a.Text("role"), a.Text("approval"));
+            authority = new AppAuthority(a.Text("role"), a.Text("approval"), a.Text("digest"));
             a.Done();
         }
         var steps = o.List("steps", s =>

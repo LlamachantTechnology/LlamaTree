@@ -2,7 +2,7 @@
   "schema": 1,
   "operationId": "operation-1",
   "operation": "push",
-  "destination": { "host": "github.com", "repositoryId": "R_kgDOExample2", "ref": "refs/heads/fix", "subject": null },
+  "destination": { "host": "github.com", "repositoryId": "R_kgDOExample2", "ref": "refs/heads/fix", "subject": null, "baseRepositoryId": null, "baseRef": null },
   "expected": [
     { "what": "ref", "name": "refs/heads/fix", "value": "7c1e9a4b5d2f8061a3c4e5f60718293a4b5c6d7e" },
     { "what": "ref", "name": "refs/heads/main", "value": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567" }

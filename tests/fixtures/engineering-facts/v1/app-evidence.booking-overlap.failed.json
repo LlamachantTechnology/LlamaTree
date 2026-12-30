@@ -13,7 +13,7 @@
   "landingId": null,
   "scenario": "booking.overlap",
   "scenarioVersion": 1,
-  "spec": "sha256:222da02dbca1fab458813668c2ece1899dcd3bc815a4b4b0fa78d3929df18069",
+  "spec": "sha256:6dc992fa1c30c1e180d3013dcbc0c87ccaaa90230797561ec22bfcd9bd7ba378",
   "environment": "sha256:6d1f0c2b9a8e7d6c5b4a39281706f5e4d3c2b1a0f9e8d7c6b5a493827160f5e4",
   "profile": "booking-api-v1",
   "profileVersion": 1,

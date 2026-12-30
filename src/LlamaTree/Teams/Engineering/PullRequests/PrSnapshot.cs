@@ -29,10 +29,23 @@ internal static class PrSource
     public const string Conversation = "conversation";
     /// <summary>Review threads, with whether each is resolved or outdated.</summary>
     public const string Threads = "threads";
-    /// <summary>What the branch requires before a merge.</summary>
+    /// <summary>
+    /// What the host itself requires before a merge (branch protection, rules), read from the host. Often it can't be
+    /// read with the access there is; that leaves what the host requires unknown, and takes nothing from how whole
+    /// the reading of everything else is.
+    /// </summary>
     public const string Policy = "policy";
+    /// <summary>
+    /// The list of checks the project itself expects to see pass, kept in the project's settings here and not read
+    /// from the host: complete when there is one and it was read, with its digest in <see cref="PrSnapshot.ProjectList"/>.
+    /// It says what the project holds a pull request to. It never says what the host requires for a merge.
+    /// </summary>
+    public const string ProjectList = "projectList";
 
-    public static readonly IReadOnlyList<string> All = [Pull, Checks, Statuses, Actions, Reviews, ReviewComments, Conversation, Threads, Policy];
+    /// <summary>What happened on the pull request, as the host reports it: a snapshot is complete when each of these was read whole.</summary>
+    public static readonly IReadOnlyList<string> Observed = [Pull, Checks, Statuses, Actions, Reviews, ReviewComments, Conversation, Threads];
+    /// <summary>Every source: what was observed, and the two places a list of what is required can come from.</summary>
+    public static readonly IReadOnlyList<string> All = [.. Observed, Policy, ProjectList];
 }
 
 /// <summary>How far one source was read. Only <see cref="Complete"/> says that everything there was seen.</summary>
@@ -56,10 +69,21 @@ internal static class PrSourceState
     public static readonly IReadOnlyList<string> All = [Complete, Truncated, Denied, Offline, RateLimited, Unsupported, NotRead];
 }
 
-/// <summary>Whether a snapshot holds everything every source had.</summary>
+/// <summary>Where what a pull request is held to comes from.</summary>
+internal static class PrRequirements
+{
+    /// <summary>The host's own rules were read whole (<see cref="PrSource.Policy"/>).</summary>
+    public const string HostRules = "hostRules";
+    /// <summary>The host's rules aren't known, and the project keeps a list of its own (<see cref="PrSource.ProjectList"/>): enough to say whether what the project expects passed, never whether the host would let it merge.</summary>
+    public const string ProjectList = "projectList";
+    /// <summary>Neither is known: nothing says which checks are required, so nothing here can be called passing.</summary>
+    public const string Unknown = "unknown";
+}
+
+/// <summary>Whether a snapshot holds everything that was to be observed (<see cref="PrSource.Observed"/>).</summary>
 internal static class PrCompleteness
 {
-    /// <summary>Every source was read whole.</summary>
+    /// <summary>Every observed source was read whole.</summary>
     public const string Complete = "complete";
     /// <summary>At least one wasn't: what is missing could be a failure, so nothing here shows that everything passed.</summary>
     public const string Incomplete = "incomplete";
@@ -104,8 +128,9 @@ internal static class PrConclusion
 /// <summary>How far one source was read, and why not further.</summary>
 /// <param name="Source">A <see cref="PrSource"/>.</param>
 /// <param name="State">A <see cref="PrSourceState"/>.</param>
-/// <param name="Why">For anything short of complete, what is known of why, in words; null where nothing is.</param>
-internal sealed record PrSourceStatus(string Source, string State, string? Why);
+/// <param name="Reason">For anything short of complete, a short code for why that stays the same from one reading to the next ("pageLimit", "http403"); null where there is none. Part of the fingerprint.</param>
+/// <param name="Why">The same for a person, in words, as the host or the reader put it; null where nothing is. Not part of the fingerprint: the same facts worded differently are the same snapshot.</param>
+internal sealed record PrSourceStatus(string Source, string State, string? Reason, string? Why);
 
 /// <summary>The merge of the head into the base that the host made to test: its own commit, never the head, and never something to publish.</summary>
 /// <param name="Parents">Its parents in git's order: which is first is part of what the merge is.</param>
@@ -115,8 +140,8 @@ internal sealed record PrTestMerge(string Commit, IReadOnlyList<string> Parents)
 /// <param name="ReviewId">The host's id for the review.</param>
 /// <param name="AuthorId">The host's id for who wrote it: a name can change hands.</param>
 /// <param name="State">A <see cref="PrReviewState"/>.</param>
-/// <param name="Commit">The commit it was of, in full: an approval of an earlier head says nothing of this one.</param>
-internal sealed record PrApproval(string ReviewId, string AuthorId, string State, string Commit);
+/// <param name="Commit">The commit it was of, in full: an approval of an earlier head says nothing of this one. Null where the host doesn't say (it may not): then which commit it was of is unknown, and it is never taken to be of the head.</param>
+internal sealed record PrApproval(string ReviewId, string AuthorId, string State, string? Commit);
 
 /// <summary>One check as the host reports it. Two jobs called "test" are two checks: the host's id and where it came from tell them apart, never the name.</summary>
 /// <param name="Source">A <see cref="PrCheckSource"/>.</param>
@@ -157,11 +182,12 @@ internal sealed record PrThread(string Id, string Version, bool? Resolved, bool?
 /// <param name="Checks">The checks. A set, by where each came from and its id.</param>
 /// <param name="Attempts">The goes at workflow runs. A set, by run and go.</param>
 /// <param name="Threads">The review threads. A set, by id.</param>
-/// <param name="Completeness">A <see cref="PrCompleteness"/>: complete exactly when every source is there and was read whole.</param>
+/// <param name="Completeness">A <see cref="PrCompleteness"/>: complete exactly when every observed source (<see cref="PrSource.Observed"/>) is there and was read whole. What the host requires being unreadable doesn't make it incomplete; see <see cref="Requirements"/>.</param>
 /// <param name="Sequence">Which reading of this link it is, counted up: a reading that arrives late never replaces a later one. Not part of the fingerprint.</param>
 /// <param name="FetchedAt">When the reading ended, in UTC. Not part of the fingerprint.</param>
+/// <param name="ProjectList">The digest of the project's own list of expected checks as it was held against this reading; null when the project keeps none. There exactly when the source <see cref="PrSource.ProjectList"/> is complete.</param>
 internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestMerge? Merge, string Lifecycle, bool Draft, IReadOnlyList<PrSourceStatus> Sources, IReadOnlyList<PrApproval> Approvals,
-    IReadOnlyList<PrCheck> Checks, IReadOnlyList<PrRunAttempt> Attempts, IReadOnlyList<PrThread> Threads, string Completeness, long Sequence, DateTime FetchedAt)
+    IReadOnlyList<PrCheck> Checks, IReadOnlyList<PrRunAttempt> Attempts, IReadOnlyList<PrThread> Threads, string Completeness, long Sequence, DateTime FetchedAt, string? ProjectList = null)
 {
     /// <summary>The version of this record that is written, and the newest that is read.</summary>
     public const int Schema = 1;
@@ -170,7 +196,22 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
 
     /// <summary>What <see cref="Completeness"/> has to be for <paramref name="sources"/>.</summary>
     public static string CompletenessOf(IReadOnlyList<PrSourceStatus> sources) =>
-        PrSource.All.All(s => sources.Any(x => x.Source == s && x.State == PrSourceState.Complete)) ? PrCompleteness.Complete : PrCompleteness.Incomplete;
+        PrSource.Observed.All(s => sources.Any(x => x.Source == s && x.State == PrSourceState.Complete)) ? PrCompleteness.Complete : PrCompleteness.Incomplete;
+
+    /// <summary>
+    /// Where what this pull request is held to comes from (a <see cref="PrRequirements"/>): the host's rules where
+    /// they were read whole, else the project's own list where it keeps one, else unknown. Only with the host's
+    /// rules can anything be said of whether the host would let it merge.
+    /// </summary>
+    public string Requirements => Sources.Any(s => s is { Source: PrSource.Policy, State: PrSourceState.Complete }) ? PrRequirements.HostRules : ProjectList != null ? PrRequirements.ProjectList : PrRequirements.Unknown;
+
+    /// <summary>
+    /// A reading as whoever read the host gathered it, with what follows from it worked out here: whether it is
+    /// complete, and (when it is written) its fingerprint. Whether it is whole is for <see cref="Problem"/> to say.
+    /// </summary>
+    public static PrSnapshot Of(string link, string head, string @base, PrTestMerge? merge, string lifecycle, bool draft, IReadOnlyList<PrSourceStatus> sources, IReadOnlyList<PrApproval> approvals,
+        IReadOnlyList<PrCheck> checks, IReadOnlyList<PrRunAttempt> attempts, IReadOnlyList<PrThread> threads, long sequence, DateTime fetchedAt, string? projectList = null) =>
+        new(link, head, @base, merge, lifecycle, draft, sources, approvals, checks, attempts, threads, CompletenessOf(sources), sequence, fetchedAt, projectList);
 
     /// <summary>What keeps this from being a whole snapshot, in words; null when it is one.</summary>
     public string? Problem
@@ -182,10 +223,12 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
             if (!GitIds.Full(Head) || !GitIds.Full(Base)) return "The head and the base are not both full object ids: a short name or a branch is not an identity.";
             if (Merge != null && (!GitIds.Full(Merge.Commit) || Merge.Parents.Count == 0 || Merge.Parents.Any(p => !GitIds.Full(p)))) return "The test merge and its parents are not full object ids.";
             if (!PrLifecycle.All.Contains(Lifecycle)) return $"\"{Lifecycle}\" is not a state a pull request is in.";
-            if (Sources.Any(s => !PrSource.All.Contains(s.Source) || !PrSourceState.All.Contains(s.State) || s.Why != null && !FactRules.Words(s.Why))) return "A source or how far it was read is not one this version knows.";
+            if (Sources.Any(s => !PrSource.All.Contains(s.Source) || !PrSourceState.All.Contains(s.State) || s.Reason != null && !FactRules.Name(s.Reason) || s.Why != null && !FactRules.Words(s.Why))) return "A source, how far it was read or the code for why is not one this version knows.";
+            if (ProjectList != null && !Canonical.IsDigest(ProjectList)) return "The project's list is not named by its digest.";
+            if (ProjectList != null != Sources.Any(s => s is { Source: PrSource.ProjectList, State: PrSourceState.Complete })) return "The project's list is named by its digest exactly when it is a source that was read whole.";
             if (FactRules.Twice(Sources, s => s.Source) is { } source) return $"The source \"{source}\" is there twice.";
             if (Completeness != CompletenessOf(Sources)) return $"It is called {Completeness}, and its sources say {CompletenessOf(Sources)}: it is complete only when every source was read whole.";
-            if (Approvals.Any(a => !FactRules.Id(a.ReviewId) || !FactRules.Id(a.AuthorId) || !PrReviewState.All.Contains(a.State) || !GitIds.Full(a.Commit))) return "A review is not known by its id, its author's id, a state and the full commit it was of.";
+            if (Approvals.Any(a => !FactRules.Id(a.ReviewId) || !FactRules.Id(a.AuthorId) || !PrReviewState.All.Contains(a.State) || a.Commit != null && !GitIds.Full(a.Commit))) return "A review is not known by its id, its author's id, a state and the full commit it was of (or none, where the host doesn't say).";
             if (FactRules.Twice(Approvals, a => a.ReviewId) is { } review) return $"The review {review} is there twice.";
             if (Checks.Any(c => !PrCheckSource.All.Contains(c.Source) || !FactRules.Id(c.Id) || !FactRules.Id(c.Producer) || !FactRules.Words(c.Name) || !GitIds.Full(c.Commit) || !PrCheckStatus.All.Contains(c.Status)
                     || c.RunId == null != (c.Attempt == null) || c.RunId != null && !FactRules.Id(c.RunId) || c.Attempt is <= 0))
@@ -202,13 +245,18 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
         }
     }
 
-    /// <summary>What it says, without when: every set in one order.</summary>
-    private JsonObject Said() => new()
+    /// <summary>What it says, without when: every set in one order. With <paramref name="words"/>, the sentences beside the codes too.</summary>
+    private JsonObject Said(bool words) => new()
     {
         ["schema"] = Schema, ["link"] = Link, ["head"] = Head, ["base"] = Base,
         ["merge"] = Merge == null ? null : new JsonObject { ["commit"] = Merge.Commit, ["parents"] = FactRules.Array(Merge.Parents) },
         ["lifecycle"] = Lifecycle, ["draft"] = Draft,
-        ["sources"] = new JsonArray([.. Sources.OrderBy(s => s.Source, StringComparer.Ordinal).Select(s => (JsonNode)new JsonObject { ["source"] = s.Source, ["state"] = s.State, ["why"] = s.Why })]),
+        ["sources"] = new JsonArray([.. Sources.OrderBy(s => s.Source, StringComparer.Ordinal).Select(s =>
+        {
+            var source = new JsonObject { ["source"] = s.Source, ["state"] = s.State, ["reason"] = s.Reason };
+            if (words) source["why"] = s.Why;
+            return (JsonNode)source;
+        })]),
         ["approvals"] = new JsonArray([.. Approvals.OrderBy(a => a.ReviewId, StringComparer.Ordinal).Select(a => (JsonNode)new JsonObject { ["reviewId"] = a.ReviewId, ["authorId"] = a.AuthorId, ["state"] = a.State, ["commit"] = a.Commit })]),
         ["checks"] = new JsonArray([.. Checks.OrderBy(c => c.Source, StringComparer.Ordinal).ThenBy(c => c.Id, StringComparer.Ordinal).Select(c => (JsonNode)new JsonObject
         {
@@ -219,19 +267,20 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
             ["runId"] = a.RunId, ["attempt"] = a.Attempt, ["workflow"] = a.Workflow, ["event"] = a.Event, ["commit"] = a.Commit, ["status"] = a.Status, ["conclusion"] = a.Conclusion,
         })]),
         ["threads"] = new JsonArray([.. Threads.OrderBy(t => t.Id, StringComparer.Ordinal).Select(t => (JsonNode)new JsonObject { ["id"] = t.Id, ["version"] = t.Version, ["resolved"] = t.Resolved, ["outdated"] = t.Outdated })]),
-        ["completeness"] = Completeness,
+        ["completeness"] = Completeness, ["projectList"] = ProjectList,
     };
 
     /// <summary>
     /// What duplicates are found by: a digest of everything it says (<see cref="Canonical.Digest"/>), without
-    /// <see cref="Sequence"/> and <see cref="FetchedAt"/>, and with every set in one order.
+    /// <see cref="Sequence"/> and <see cref="FetchedAt"/>, without the sentence a source gives for why it wasn't read
+    /// whole (its code is in), and with every set in one order.
     /// </summary>
-    public string Fingerprint => Canonical.Digest(Record, Said());
+    public string Fingerprint => Canonical.Digest(Record, Said(words: false));
 
     /// <summary>As it is kept: what it says, then which reading it was and when, and its fingerprint, which <see cref="Read"/> holds it to.</summary>
     public JsonObject ToJson()
     {
-        var o = Said();
+        var o = Said(words: true);
         o["sequence"] = Sequence;
         o["fetchedAt"] = FactRules.Time(FetchedAt);
         o["fingerprint"] = Fingerprint;
@@ -242,10 +291,12 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
     public static FactRead<PrSnapshot> Read(string? json) => Read(json, held: true);
 
     /// <summary>
-    /// The fingerprint of what <paramref name="kept"/> holds, whatever fingerprint is written in it: for whoever
-    /// gathered a reading as JSON and has yet to put its fingerprint on it. Null when it isn't a whole snapshot otherwise.
+    /// A reading gathered as JSON that has no fingerprint on it yet, read as strictly as a kept one: what
+    /// <see cref="ToJson"/> writes without "fingerprint", and with or without "completeness", which is worked out
+    /// (and, where it is written, held to what the sources say). A reading that already carries a fingerprint is not
+    /// one to seal, and is refused. <see cref="ToJson"/> of what comes back is the sealed snapshot.
     /// </summary>
-    public static string? FingerprintOf(JsonObject kept) => Read(kept.ToJsonString(), held: false).Value?.Fingerprint;
+    public static FactRead<PrSnapshot> Seal(string? json) => Read(json, held: false);
 
     private static FactRead<PrSnapshot> Read(string? json, bool held) => FactObject.Read(json, "The pull request snapshot", Schema, o =>
     {
@@ -253,13 +304,14 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
         var (head, @base) = (o.Text("head"), o.Text("base"));
         var merge = o.ObjectOrNull("merge") is { } m ? Whole(m, new PrTestMerge(m.Text("commit"), m.Texts("parents"))) : null;
         var snapshot = new PrSnapshot(link, head, @base, merge, o.Text("lifecycle"), o.Bool("draft"),
-            o.List("sources", s => new PrSourceStatus(s.Text("source"), s.Text("state"), s.TextOrNull("why"))),
-            o.List("approvals", a => new PrApproval(a.Text("reviewId"), a.Text("authorId"), a.Text("state"), a.Text("commit"))),
+            o.List("sources", s => new PrSourceStatus(s.Text("source"), s.Text("state"), s.TextOrNull("reason"), s.TextOrNull("why"))),
+            o.List("approvals", a => new PrApproval(a.Text("reviewId"), a.Text("authorId"), a.Text("state"), a.TextOrNull("commit"))),
             o.List("checks", c => new PrCheck(c.Text("source"), c.Text("id"), c.Text("producer"), c.Text("name"), c.Text("commit"), c.Text("status"), c.TextOrNull("conclusion"), c.TextOrNull("runId"), c.IntOrNull("attempt", int.MinValue))),
             o.List("attempts", a => new PrRunAttempt(a.Text("runId"), a.Int("attempt", int.MinValue), a.Text("workflow"), a.Text("event"), a.Text("commit"), a.Text("status"), a.TextOrNull("conclusion"))),
             o.List("threads", t => new PrThread(t.Text("id"), t.Text("version"), t.BoolOrNull("resolved"), t.BoolOrNull("outdated"))),
-            o.Text("completeness"), o.Long("sequence"), o.Time("fetchedAt"));
-        var fingerprint = o.Text("fingerprint");
+            held ? o.Text("completeness") : o.TextIfAny("completeness") ?? "", o.Long("sequence"), o.Time("fetchedAt"), o.TextOrNull("projectList"));
+        if (snapshot.Completeness.Length == 0) snapshot = snapshot with { Completeness = CompletenessOf(snapshot.Sources) };
+        var fingerprint = held ? o.Text("fingerprint") : null;
         o.Done();
         if (snapshot.Problem is { } problem) throw o.NotWhole(problem);
         if (held && fingerprint != snapshot.Fingerprint)

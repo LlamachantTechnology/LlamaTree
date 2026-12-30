@@ -123,12 +123,16 @@ internal sealed record HostedState(string State, string? Why = null)
     public static readonly HostedState NotLinked = new(HostedFact.NotLinked);
 }
 
-/// <summary>Whether one particular action is authorized: that action and no other.</summary>
-/// <param name="Operation">A <see cref="PullRequests.ActionOperation"/>.</param>
+/// <summary>
+/// Whether one particular action is authorized: that action and no other. Each operation is a permission of its own:
+/// what allows a push allows no reply and no retry.
+/// </summary>
+/// <param name="Operation">The action that is asked for: a <see cref="PullRequests.ActionOperation"/>. Anything else is never allowed.</param>
 /// <param name="Kind">A <see cref="PullRequests.AuthorizationKind"/>: the person's confirmation of this action, or a grant they stored.</param>
 /// <param name="State">An <see cref="AuthorityFact"/>.</param>
-/// <param name="Reference">The id of the confirmation or grant.</param>
-internal sealed record ActionAuthority(string Operation, string Kind, string State, string? Reference = null);
+/// <param name="Reference">The id of the confirmation or grant. With none, nothing holds it, whatever <paramref name="State"/> says.</param>
+/// <param name="Covers">The operation the confirmation or grant was given for (a <see cref="PullRequests.ActionOperation"/>). It allows <paramref name="Operation"/> only when it is that very one; left out, it covers nothing.</param>
+internal sealed record ActionAuthority(string Operation, string Kind, string State, string? Reference = null, string? Covers = null);
 
 /// <summary>
 /// The four facts a decision goes by, each as it was found, none worked out from another: the result here, the
@@ -216,25 +220,37 @@ internal sealed record FactsDecision(string Label, string App, string? AppText, 
     {
         var (local, hosted, authority) = (facts.Local, facts.Hosted, facts.Authority);
         var notes = new List<string>();
+        // Only a label this LlamaTree has a word for counts: anything else is no result, and is said.
+        var given = local.Label is ResultLabel.Verified or ResultLabel.ChecksPassed or ResultLabel.Accepted or ResultLabel.None ? local.Label : ResultLabel.None;
+        if (given != local.Label) notes.Add($"The result's label (\"{(local.Label.Length > 40 ? local.Label[..40] + "…" : local.Label)}\") is not one this LlamaTree knows: it is taken as no result.");
         var withheld = new List<(string What, string Why)>();
         void Withhold(string what, string why) => withheld.Add((what, why));
 
         // ---- the application: each scenario for itself, in one order ----
         var scenarios = facts.App.Scenarios.OrderBy(s => s.Id, StringComparer.Ordinal).ThenBy(s => s.State, StringComparer.Ordinal).ThenBy(s => s.Key, StringComparer.Ordinal).ToList();
         // An exception covers a failure only when it was recorded for that very failure, with a reason.
-        string? Covered(ScenarioFact s) => s.Key == null ? null
+        // Each scenario is judged once, and each judgment has a key of its own: otherwise which judgment is meant isn't
+        // known, and an exception recorded for one failure would cover another.
+        var twiceId = FactRules.Twice(scenarios, s => s.Id);
+        var twiceKey = FactRules.Twice(scenarios.Where(s => s.Key != null), s => s.Key!);
+        var muddled = twiceId != null || twiceKey != null;
+        string? Covered(ScenarioFact s) => s.Key == null || muddled ? null
             : local.Exceptions.Where(x => x.For == s.Key && !string.IsNullOrWhiteSpace(x.Reason)).Select(x => x.Reason).Order(StringComparer.Ordinal).FirstOrDefault();
         var required = scenarios.Where(s => s.Required).ToList();
         var failed = required.Where(s => s.State == AppFact.Failed).ToList();
         var open = failed.Where(s => Covered(s) == null).ToList();
         var unknown = required.Where(s => AppFact.Class(s.State) is FactClass.Unknown or FactClass.NotConfigured).ToList();
         var optionalFailed = scenarios.Where(s => !s.Required && s.State == AppFact.Failed).ToList();
+        // What isn't known is never a yes, optional or not.
+        var optionalUnknown = scenarios.Where(s => !s.Required && AppFact.Class(s.State) is FactClass.Unknown or FactClass.NotConfigured).ToList();
         var configured = facts.App.Configured || scenarios.Count > 0;
+        // Set up, and nothing that can be gone by: no scenario, or judgments that can't be told apart.
+        var unusable = configured && scenarios.Count == 0 || muddled;
 
         // Which of the states that aren't known stands for them all: the one that most needs something done.
         string[] order = [AppFact.Stale, AppFact.Inconclusive, AppFact.Cancelled, AppFact.Pending];
         var app = !configured ? AppFact.NotConfigured
-            : scenarios.Count == 0 ? AppFact.Inconclusive
+            : unusable ? AppFact.Inconclusive
             : failed.Count > 0 ? AppFact.Failed
             : unknown.Count > 0 ? order.FirstOrDefault(o => unknown.Any(s => s.State == o)) ?? AppFact.Inconclusive
             : required.Count == 0 ? AppFact.NoneRequired
@@ -245,6 +261,7 @@ internal sealed record FactsDecision(string Label, string App, string? AppText, 
             AppFact.Passed => $"App passed: {Count(required.Count, "required scenario")} held",
             AppFact.Failed => $"App failed: {string.Join(", ", failed.Select(s => s.Id))}",
             AppFact.NoneRequired => "No app scenario is required",
+            _ when muddled => "App not shown: the scenarios' judgments can't be told apart",
             _ when scenarios.Count == 0 => "App not shown: application tests are set up, and there is no scenario",
             _ => $"App not shown: {string.Join(", ", unknown.Select(s => $"{s.Id} ({StateText(s.State)})"))}",
         };
@@ -256,25 +273,27 @@ internal sealed record FactsDecision(string Label, string App, string? AppText, 
         }
         foreach (var s in unknown) notes.Add($"The required scenario {s.Id} doesn't show what the app does ({StateText(s.State)}): {s.Why ?? "nothing more is known."}");
         if (configured && scenarios.Count == 0) notes.Add("Application tests are set up for this run, and there is no scenario to run: nothing shows what the app does.");
+        if (twiceId != null) notes.Add($"The scenario {twiceId} is judged twice: which judgment is meant isn't known, so none of them is gone by.");
+        if (twiceKey != null) notes.Add($"Two judgments are there under one key ({(twiceKey.Length > 120 ? twiceKey[..120] + "…" : twiceKey)}), which is twice: an exception recorded for one failure would cover the other, so it covers neither, and none of the judgments is gone by.");
         foreach (var s in optionalFailed) notes.Add($"Warning: the app doesn't do what the optional scenario {s.Id} expects: {Seen(s)} It is optional, so the result is called what it was; a person has to see this before anything is published unattended.");
-        foreach (var s in scenarios.Where(s => !s.Required && AppFact.Class(s.State) == FactClass.Unknown)) notes.Add($"The optional scenario {s.Id} doesn't show what the app does ({StateText(s.State)}): {s.Why ?? "nothing more is known."}");
+        foreach (var s in optionalUnknown) notes.Add($"The optional scenario {s.Id} doesn't show what the app does ({StateText(s.State)}): {s.Why ?? "nothing more is known."}");
 
-        var blocksVerified = failed.Count > 0 || unknown.Count > 0 || configured && scenarios.Count == 0;
-        var blocksOffer = open.Count > 0 || unknown.Count > 0 || configured && scenarios.Count == 0;
+        var blocksVerified = failed.Count > 0 || unknown.Count > 0 || unusable;
+        var why = muddled ? "The scenarios' judgments can't be told apart." : "Application tests are set up, and there is no scenario.";
         var missing = string.Join(", ", unknown.Select(s => s.Id));
         if (failed.Count > 0) Withhold(Withholding.Verified, $"The app failed a required scenario ({string.Join(", ", failed.Select(s => s.Id))}).");
         if (unknown.Count > 0) Withhold(Withholding.Verified, $"A required scenario doesn't show what the app does ({missing}).");
-        if (configured && scenarios.Count == 0) Withhold(Withholding.Verified, "Application tests are set up, and there is no scenario.");
+        if (unusable) Withhold(Withholding.Verified, why);
         if (open.Count > 0) Withhold(Withholding.Offer, $"The app failed a required scenario ({string.Join(", ", open.Select(s => s.Id))}).");
         if (unknown.Count > 0) Withhold(Withholding.Offer, $"A required scenario has to be run again first ({missing}).");
-        if (configured && scenarios.Count == 0) Withhold(Withholding.Offer, "Application tests are set up, and there is no scenario.");
+        if (unusable) Withhold(Withholding.Offer, why);
 
         // ---- what the result is called here: as it was given, or less ----
-        var label = local.Label == ResultLabel.None ? ResultLabel.None
+        var label = given == ResultLabel.None ? ResultLabel.None
             // A required failure the person accepted is an exception, and is called one.
-            : failed.Count > 0 && open.Count == 0 && unknown.Count == 0 ? ResultLabel.Accepted
-            : local.Label == ResultLabel.Verified && blocksVerified ? ResultLabel.ChecksPassed
-            : local.Label;
+            : failed.Count > 0 && open.Count == 0 && unknown.Count == 0 && !unusable ? ResultLabel.Accepted
+            : given == ResultLabel.Verified && blocksVerified ? ResultLabel.ChecksPassed
+            : given;
 
         // ---- the host: shown as it is, and never part of what the result is called here ----
         var hostedText = hosted.State switch
@@ -300,18 +319,26 @@ internal sealed record FactsDecision(string Label, string App, string? AppText, 
 
         // ---- the action: only what was asked for, only by what authorizes it ----
         var asked = authority != null;
-        var authorityState = authority?.State ?? AuthorityFact.NotAsked;
+        // Said to be held by reference to nothing: not known to be held.
+        var referenced = !string.IsNullOrWhiteSpace(authority?.Reference);
+        var authorityState = authority == null ? AuthorityFact.NotAsked : authority.State == AuthorityFact.Held && !referenced ? AuthorityFact.Unknown : authority.State;
         var known = HostedFact.Class(hosted.State) != FactClass.Unknown || hosted.State == HostedFact.Pending;
         var publication = PublicationFact.NotAsked;
         if (asked)
         {
             var before = withheld.Count;
+            // Only what LlamaTree does on a host at all, and only by what was given for that very operation.
+            if (!PullRequests.ActionOperation.All.Contains(authority!.Operation)) Withhold(Withholding.Publication, $"\"{(authority.Operation.Length > 40 ? authority.Operation[..40] + "…" : authority.Operation)}\" is not something LlamaTree does on GitHub.");
+            else if (authority.Covers == null) Withhold(Withholding.Publication, "Nothing says which action the confirmation or grant was given for.");
+            else if (authority.Covers != authority.Operation) Withhold(Withholding.Publication, $"The confirmation or grant was given for another action ({(authority.Covers.Length > 40 ? authority.Covers[..40] + "…" : authority.Covers)}): each action is allowed for itself.");
+            if (!referenced) Withhold(Withholding.Publication, "It names no confirmation or grant.");
+            if (!linked && authority.Operation is PullRequests.ActionOperation.Reply or PullRequests.ActionOperation.RetryWorkflow or PullRequests.ActionOperation.ResolveThread) Withhold(Withholding.Publication, "No pull request is linked.");
             if (authorityState == AuthorityFact.Denied) Withhold(Withholding.Publication, "It isn't authorized: the confirmation or grant was refused, revoked or doesn't cover it.");
             else if (authorityState != AuthorityFact.Held) Withhold(Withholding.Publication, "Whether it is still authorized isn't known.");
-            if (authority!.Kind is not (PullRequests.AuthorizationKind.Confirmation or PullRequests.AuthorizationKind.Grant)) Withhold(Withholding.Publication, $"\"{authority.Kind}\" authorizes nothing on GitHub: only your confirmation of the action, or a grant you stored.");
+            if (authority.Kind is not (PullRequests.AuthorizationKind.Confirmation or PullRequests.AuthorizationKind.Grant)) Withhold(Withholding.Publication, $"\"{authority.Kind}\" authorizes nothing on GitHub: only your confirmation of the action, or a grant you stored.");
             if (label == ResultLabel.None) Withhold(Withholding.Publication, "There is no result here to publish.");
             if (open.Count > 0) Withhold(Withholding.Publication, $"The app failed a required scenario ({string.Join(", ", open.Select(s => s.Id))}).");
-            if (unknown.Count > 0 || configured && scenarios.Count == 0) Withhold(Withholding.Publication, "A required scenario doesn't show what the app does.");
+            if (unknown.Count > 0 || unusable) Withhold(Withholding.Publication, unusable ? why : "A required scenario doesn't show what the app does.");
             if (!known) Withhold(Withholding.Publication, "What the pull request holds now isn't known, so nothing can be sent against it.");
             var attended = withheld.Count == before;
             if (attended && authority.Kind == PullRequests.AuthorizationKind.Grant)
@@ -320,6 +347,7 @@ internal sealed record FactsDecision(string Label, string App, string? AppText, 
                 if (local.Exceptions.Count > 0 || label == ResultLabel.Accepted) Withhold(Withholding.Unattended, "An exception was recorded for this result. It was made here, for one decision, and qualifies nothing to be published unattended.");
                 if (label != ResultLabel.Verified && label != ResultLabel.Accepted) Withhold(Withholding.Unattended, "The result isn't verified here.");
                 if (optionalFailed.Count > 0) Withhold(Withholding.Unattended, $"An optional scenario failed ({string.Join(", ", optionalFailed.Select(s => s.Id))}), and a person has to see that first.");
+                if (optionalUnknown.Count > 0) Withhold(Withholding.Unattended, $"An optional scenario doesn't show what the app does ({string.Join(", ", optionalUnknown.Select(s => s.Id))}), which is not a pass: a person has to see that first.");
             }
             publication = withheld.Count > before ? PublicationFact.Withheld : authority.Kind == PullRequests.AuthorizationKind.Grant ? PublicationFact.Unattended : PublicationFact.Attended;
         }
@@ -327,11 +355,14 @@ internal sealed record FactsDecision(string Label, string App, string? AppText, 
         // ---- what to do next: the first of these that applies ----
         var next = open.Any(s => s.Eligible) ? NextAction.Repair
             : open.Count > 0 ? NextAction.Review
-            : unknown.Any(s => s.State != AppFact.Pending) || configured && scenarios.Count == 0 ? NextAction.Recheck
+            : muddled ? NextAction.Review
+            : unknown.Any(s => s.State != AppFact.Pending) || unusable ? NextAction.Recheck
             : unknown.Count > 0 ? NextAction.Wait
             : linked && !known ? NextAction.Refresh
             : publication is PublicationFact.Attended or PublicationFact.Unattended ? NextAction.Publish
             : optionalFailed.Count > 0 ? NextAction.Review
+            : optionalUnknown.Any(s => s.State != AppFact.Pending) ? NextAction.Recheck
+            : optionalUnknown.Count > 0 ? NextAction.Wait
             : hosted.State == HostedFact.Failing ? NextAction.Review
             : hosted.State == HostedFact.Pending ? NextAction.Wait
             : NextAction.None;

@@ -18,11 +18,10 @@ public class EngineeringGitHubFactsTests
 
     private static JsonObject Refingerprinted(JsonObject snapshot)
     {
-        // What the watcher would do: work the fingerprint out from what it read, and keep it with it.
-        snapshot["fingerprint"] = "sha256:" + new string('0', 64);
-        var read = PrSnapshot.Read(snapshot.ToJsonString());
-        Assert.Equal(FactProblem.Fingerprint, read.Problem);
-        snapshot["fingerprint"] = PrSnapshot.FingerprintOf(snapshot);
+        // What the watcher does: it gathers a reading with no fingerprint on it, and has it sealed.
+        var gathered = snapshot.DeepClone().AsObject();
+        gathered.Remove("fingerprint");
+        snapshot["fingerprint"] = FactFixtures.Whole(PrSnapshot.Seal(gathered.ToJsonString())).Fingerprint;
         return snapshot;
     }
 
@@ -209,7 +208,7 @@ public class EngineeringGitHubFactsTests
 
         // A source nothing is said of was not read.
         node["completeness"] = PrCompleteness.Complete;
-        node["sources"]!.AsArray().RemoveAt(8);
+        node["sources"]!.AsArray().RemoveAt(7);
         Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(PrSnapshot.Read(node.ToJsonString())));
         // And one said twice says nothing that can be gone by.
         node["sources"]!.AsArray().Add(node["sources"]![0]!.DeepClone());
@@ -385,11 +384,10 @@ public class EngineeringGitHubFactsTests
         Assert.NotNull((reply with { Destination = reply.Destination with { Subject = null } }).Problem);
         Assert.NotNull((reply with { Expected = [] }).Problem);
 
-        var draft = push with { Operation = ActionOperation.CreateDraft, BodyDigest = body, Expected = [new(RemoteWhat.Ref, "refs/heads/fix", Other), new(RemoteWhat.PullRequest, "refs/heads/fix", null)] };
-        Assert.Null(draft.Problem);
+        var draft = FactFixtures.Whole(ActionIntent.Read(FactFixtures.Text(FactFixtures.Draft)));
         Assert.NotNull((draft with { BodyDigest = null }).Problem);
         // Nothing said of whether a pull request for the branch is already there: a second one could be made.
-        Assert.NotNull((draft with { Expected = [new(RemoteWhat.Ref, "refs/heads/fix", Other)] }).Problem);
+        Assert.NotNull((draft with { Expected = [draft.Expected.Single(e => e.What == RemoteWhat.Ref)] }).Problem);
 
         var retry = push with { Operation = ActionOperation.RetryWorkflow, Destination = new("github.com", "R_kgDOExample1", null, "9001"), Commit = null, Expected = [new(RemoteWhat.WorkflowAttempt, "9001", "1")] };
         Assert.Null(retry.Problem);
@@ -424,5 +422,190 @@ public class EngineeringGitHubFactsTests
 
         Assert.NotNull(elsewhere.Problem);
         Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(ActionIntent.Read(elsewhere.ToJson().ToJsonString())));
+    }
+
+
+    [Fact]
+    public void A_reading_is_built_and_sealed_without_a_fingerprint_being_made_up_for_it()
+    {
+        var kept = FactFixtures.Snapshot();
+
+        // From what was gathered, in code: whether it is complete and its fingerprint follow from it.
+        var built = PrSnapshot.Of(kept.Link, kept.Head, kept.Base, kept.Merge, kept.Lifecycle, kept.Draft, [.. kept.Sources.Reverse()], kept.Approvals, [.. kept.Checks.Reverse()], kept.Attempts, kept.Threads, kept.Sequence, kept.FetchedAt);
+        Assert.Null(built.Problem);
+        Assert.Equal((kept.Completeness, kept.Fingerprint), (built.Completeness, built.Fingerprint));
+        Assert.Equal(kept.Fingerprint, FactFixtures.Whole(PrSnapshot.Read(built.ToJson().ToJsonString())).Fingerprint);
+
+        // From what was gathered as JSON, with no fingerprint and no word on completeness.
+        var gathered = FactFixtures.Node(FactFixtures.RedSnapshot);
+        gathered.Remove("fingerprint");
+        gathered.Remove("completeness");
+        var sealedOne = FactFixtures.Whole(PrSnapshot.Seal(gathered.ToJsonString()));
+        Assert.Equal((kept.Completeness, kept.Fingerprint), (sealedOne.Completeness, sealedOne.Fingerprint));
+        Assert.Equal(kept.Fingerprint, (string?)sealedOne.ToJson()["fingerprint"]);
+
+        // What is sealed is read as strictly as what is kept, and something already sealed isn't sealed again.
+        Assert.Equal(FactProblem.Unknown, PrSnapshot.Seal(FactFixtures.Text(FactFixtures.RedSnapshot)).Problem);
+        gathered["head"] = "7c1e9a4b5d2f";
+        Assert.Equal(FactProblem.Invalid, PrSnapshot.Seal(gathered.ToJsonString()).Problem);
+        gathered.Remove("merge");
+        Assert.Equal(FactProblem.Missing, PrSnapshot.Seal(gathered.ToJsonString()).Problem);
+        // And a kept one with no fingerprint is not a kept one.
+        var bare = FactFixtures.Node(FactFixtures.RedSnapshot);
+        bare.Remove("fingerprint");
+        Assert.Equal(FactProblem.Missing, PrSnapshot.Read(bare.ToJsonString()).Problem);
+    }
+
+    [Fact]
+    public void A_review_that_doesnt_say_which_commit_it_was_of_is_kept_as_not_knowing()
+    {
+        var node = FactFixtures.Node(FactFixtures.RedSnapshot);
+        node["approvals"]![0]!["commit"] = null;
+        var read = FactFixtures.Whole(PrSnapshot.Read(Refingerprinted(node).ToJsonString()));
+
+        Assert.Null(read.Approvals.Single().Commit);
+        Assert.NotEqual(FactFixtures.Snapshot().Fingerprint, read.Fingerprint);
+        // Not knowing is written: left out, it is refused.
+        node["approvals"]![0]!.AsObject().Remove("commit");
+        node.Remove("fingerprint");
+        Assert.Equal(FactProblem.Missing, PrSnapshot.Seal(node.ToJsonString()).Problem);
+    }
+
+    [Fact]
+    public void What_github_requires_being_unreadable_leaves_the_reading_complete_and_the_requirement_unknown_unless_the_project_keeps_a_list()
+    {
+        var kept = FactFixtures.Snapshot();
+        IReadOnlyList<PrSourceStatus> Sources(string policy, bool list) =>
+            [.. PrSource.Observed.Select(s => new PrSourceStatus(s, PrSourceState.Complete, null, null)), new(PrSource.Policy, policy, policy == PrSourceState.Complete ? null : "http403", policy == PrSourceState.Complete ? null : "Branch protection can't be read with this access."),
+                .. list ? new PrSourceStatus[] { new(PrSource.ProjectList, PrSourceState.Complete, null, null) } : []];
+        PrSnapshot With(string policy, string? list) => PrSnapshot.Of(kept.Link, kept.Head, kept.Base, kept.Merge, kept.Lifecycle, kept.Draft, Sources(policy, list != null), kept.Approvals, kept.Checks, kept.Attempts, kept.Threads, 9, kept.FetchedAt, list);
+        var digest = "sha256:" + new string('c', 64);
+
+        // Everything that happened was read; what GitHub requires couldn't be: complete, and what is required is not known.
+        var denied = With(PrSourceState.Denied, null);
+        Assert.Null(denied.Problem);
+        Assert.Equal((PrCompleteness.Complete, PrRequirements.Unknown), (denied.Completeness, denied.Requirements));
+
+        // The project keeps a list of what it expects: that is what the reading is held to, and it is said to be the project's.
+        var listed = With(PrSourceState.Denied, digest);
+        Assert.Null(listed.Problem);
+        Assert.Equal((PrCompleteness.Complete, PrRequirements.ProjectList), (listed.Completeness, listed.Requirements));
+        Assert.NotEqual(denied.Fingerprint, listed.Fingerprint);
+        Assert.NotEqual(listed.Fingerprint, With(PrSourceState.Denied, "sha256:" + new string('d', 64)).Fingerprint);
+        Assert.Equal(listed.Fingerprint, FactFixtures.Whole(PrSnapshot.Read(listed.ToJson().ToJsonString())).Fingerprint);
+
+        // GitHub's own rules, read whole, are GitHub's: the project's list beside them doesn't replace them.
+        Assert.Equal(PrRequirements.HostRules, With(PrSourceState.Complete, null).Requirements);
+        Assert.Equal(PrRequirements.HostRules, With(PrSourceState.Complete, digest).Requirements);
+
+        // The list is named exactly when it was read: a digest with no such source, or the source with no digest, is refused.
+        Assert.NotNull((listed with { ProjectList = null }).Problem);
+        Assert.NotNull((denied with { ProjectList = digest }).Problem);
+        Assert.NotNull((listed with { ProjectList = "the-list" }).Problem);
+        // Something that happened and wasn't read whole is incomplete, whatever is known of what is required.
+        var cut = listed with { Sources = [.. listed.Sources.Select(s => s.Source == PrSource.Threads ? s with { State = PrSourceState.Truncated, Reason = "pageLimit" } : s)] };
+        Assert.NotNull(cut.Problem);
+        Assert.Equal(PrCompleteness.Incomplete, PrSnapshot.CompletenessOf(cut.Sources));
+    }
+
+    [Fact]
+    public void Why_a_source_wasnt_read_whole_is_fingerprinted_by_its_code_and_not_by_its_sentence()
+    {
+        var kept = FactFixtures.Snapshot();
+        PrSnapshot Threads(Func<PrSourceStatus, PrSourceStatus> change) => kept with { Sources = [.. kept.Sources.Select(s => s.Source == PrSource.Threads ? change(s) : s)] };
+
+        Assert.Equal("pageLimit", kept.Sources.Single(s => s.Source == PrSource.Threads).Reason);
+        // The same facts worded differently (another count, another language, no words at all) are the same snapshot.
+        Assert.Equal(kept.Fingerprint, Threads(s => s with { Why = "The first 200 threads were read, and there are more." }).Fingerprint);
+        Assert.Equal(kept.Fingerprint, Threads(s => s with { Why = null }).Fingerprint);
+        // Another reason is another fact.
+        Assert.NotEqual(kept.Fingerprint, Threads(s => s with { Reason = "timeLimit" }).Fingerprint);
+        Assert.NotEqual(kept.Fingerprint, Threads(s => s with { Reason = null }).Fingerprint);
+        // The sentence is still kept, for the person.
+        Assert.Contains("The first 100 threads", kept.ToJson().ToJsonString());
+        Assert.NotNull(Threads(s => s with { Reason = "a sentence, not a code" }).Problem);
+    }
+
+    [Fact]
+    public void A_pull_request_whose_fork_is_gone_is_a_link_with_no_head_repository()
+    {
+        var node = FactFixtures.Node(FactFixtures.ConfirmedLink);
+        node["headRepositoryId"] = null;
+        var gone = FactFixtures.Whole(PrLink.Read(node.ToJsonString()));
+
+        Assert.Null(gone.HeadRepositoryId);
+        Assert.Null(gone.Problem);
+        Assert.NotEqual(FactFixtures.Link().Fingerprint, gone.Fingerprint);
+        Assert.Equal(gone.Fingerprint, FactFixtures.Whole(PrLink.Read(gone.ToJson().ToJsonString())).Fingerprint);
+        // Gone is written as gone; left out, nothing says so.
+        node.Remove("headRepositoryId");
+        Assert.Equal(FactProblem.Missing, PrLink.Read(node.ToJsonString()).Problem);
+        // No draft is made from a repository that isn't there.
+        Assert.NotNull((FactFixtures.Link(FactFixtures.PendingLink) with { HeadRepositoryId = null }).Problem);
+    }
+
+    [Fact]
+    public void A_draft_is_bound_to_the_very_branch_it_is_into_and_confirmed_only_by_that_pull_request()
+    {
+        var draft = FactFixtures.Whole(ActionIntent.Read(FactFixtures.Text(FactFixtures.Draft)));
+        var pull = ActionIntent.PullName("R_kgDOExample1", "refs/heads/main", "R_kgDOExample1", "refs/heads/booking-overlap");
+        var at = new DateTime(2030, 1, 15, 8, 10, 0, DateTimeKind.Utc);
+
+        Assert.Null(draft.Problem);
+        Assert.Equal(("R_kgDOExample1", "refs/heads/main"), (draft.Destination.BaseRepositoryId, draft.Destination.BaseRef));
+        Assert.Contains(draft.Expected, e => e.What == RemoteWhat.PullRequest && e.Name == pull && e.Value == null);
+
+        // "Into develop", or into another repository, is another payload: the approval for "into main" says nothing of it.
+        RemoteExpectation[] Into(string repository, string reference) => [draft.Expected.Single(e => e.What == RemoteWhat.Ref), new(RemoteWhat.PullRequest, ActionIntent.PullName(repository, reference, "R_kgDOExample1", "refs/heads/booking-overlap"), null)];
+        var develop = draft with { Destination = draft.Destination with { BaseRef = "refs/heads/develop" }, Expected = Into("R_kgDOExample1", "refs/heads/develop") };
+        var upstream = draft with { Destination = draft.Destination with { BaseRepositoryId = "R_kgDOExample9" }, Expected = Into("R_kgDOExample9", "refs/heads/main") };
+        Assert.Null(develop.Problem);
+        Assert.Null(upstream.Problem);
+        Assert.Equal(3, new[] { draft.Payload, develop.Payload, upstream.Payload }.Distinct().Count());
+
+        // The base said in one place and expected of another, or not said, is no draft.
+        Assert.NotNull((draft with { Destination = draft.Destination with { BaseRef = "refs/heads/develop" } }).Problem);
+        Assert.NotNull((draft with { Destination = draft.Destination with { BaseRef = null } }).Problem);
+        Assert.NotNull((draft with { Destination = draft.Destination with { BaseRepositoryId = null, BaseRef = null } }).Problem);
+        Assert.NotNull((draft with { Destination = draft.Destination with { BaseRef = "main" } }).Problem);
+        // A pull request that must already be there, or the branch at another commit than the one approved, is no draft either.
+        Assert.NotNull((draft with { Expected = [draft.Expected.Single(e => e.What == RemoteWhat.Ref), new(RemoteWhat.PullRequest, pull, "PR_kwDOExample31")] }).Problem);
+        Assert.NotNull((draft with { Expected = [new(RemoteWhat.Ref, "refs/heads/booking-overlap", Head), new(RemoteWhat.PullRequest, pull, null)] }).Problem);
+        // And a base is said for nothing but a draft.
+        var push = FactFixtures.PushIntent();
+        Assert.NotNull((push with { Destination = push.Destination with { BaseRepositoryId = "R_kgDOExample1", BaseRef = "refs/heads/main" } }).Problem);
+
+        // Confirmed by that very pull request being read back, and by nothing else.
+        RemoteReceipt Seen(string what, string name, string value) => new(what, name, value, at);
+        Assert.Null((draft with { Status = DispatchStatus.Confirmed, Receipt = Seen(RemoteWhat.PullRequest, pull, "PR_kwDOExample31") }).Problem);
+        foreach (var receipt in new[] { Seen(RemoteWhat.PullRequest, ActionIntent.PullName("R_kgDOExample1", "refs/heads/develop", "R_kgDOExample1", "refs/heads/booking-overlap"), "PR_kwDOExample31"),
+                     Seen(RemoteWhat.Ref, "refs/heads/booking-overlap", Other), Seen(RemoteWhat.PullRequest, "refs/heads/booking-overlap", "PR_kwDOExample31") })
+            Assert.NotNull((draft with { Status = DispatchStatus.Confirmed, Receipt = receipt }).Problem);
+    }
+
+    [Fact]
+    public void A_reply_a_retry_and_a_thread_are_each_confirmed_only_by_what_is_theirs()
+    {
+        var push = FactFixtures.PushIntent();
+        var at = new DateTime(2030, 1, 15, 8, 10, 0, DateTimeKind.Utc);
+        RemoteReceipt Seen(string what, string name, string value) => new(what, name, value, at);
+        ActionIntent Confirmed(ActionIntent intent, RemoteReceipt receipt) => intent with { Status = DispatchStatus.Confirmed, Receipt = receipt };
+        var version = "sha256:" + new string('f', 64);
+
+        var reply = push with { Operation = ActionOperation.Reply, Destination = new("github.com", "R_kgDOExample1", null, "PRRT_1"), Commit = null, BodyDigest = "sha256:" + new string('a', 64), Expected = [new(RemoteWhat.Thread, "PRRT_1", version)] };
+        Assert.Null(Confirmed(reply, Seen(RemoteWhat.Comment, "PRRT_1", "PRRC_9")).Problem);
+        Assert.NotNull(Confirmed(reply, Seen(RemoteWhat.Comment, "PRRT_2", "PRRC_9")).Problem);     // a comment under another thread
+        Assert.NotNull(Confirmed(reply, Seen(RemoteWhat.Thread, "PRRT_1", version)).Problem);       // the thread as it was
+
+        var retry = push with { Operation = ActionOperation.RetryWorkflow, Destination = new("github.com", "R_kgDOExample1", null, "9001"), Commit = null, Expected = [new(RemoteWhat.WorkflowAttempt, "9001", "1")] };
+        Assert.Null(Confirmed(retry, Seen(RemoteWhat.WorkflowAttempt, "9001", "2")).Problem);
+        Assert.NotNull(Confirmed(retry, Seen(RemoteWhat.WorkflowAttempt, "9001", "1")).Problem);    // the go that failed, still the latest
+        Assert.NotNull(Confirmed(retry, Seen(RemoteWhat.WorkflowAttempt, "9002", "2")).Problem);    // another run
+        Assert.NotNull(Confirmed(retry, Seen(RemoteWhat.WorkflowAttempt, "9001", "two")).Problem);
+        Assert.NotNull((retry with { Expected = [new(RemoteWhat.WorkflowAttempt, "9001", "first")] }).Problem);
+
+        var resolve = push with { Operation = ActionOperation.ResolveThread, Destination = new("github.com", "R_kgDOExample1", null, "PRRT_1"), Commit = null, Expected = [new(RemoteWhat.Thread, "PRRT_1", version)] };
+        Assert.Null(Confirmed(resolve, Seen(RemoteWhat.Thread, "PRRT_1", "sha256:" + new string('e', 64))).Problem);
+        Assert.NotNull(Confirmed(resolve, Seen(RemoteWhat.Thread, "PRRT_2", version)).Problem);
     }
 }

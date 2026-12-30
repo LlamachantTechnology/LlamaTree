@@ -13,7 +13,7 @@
   "fixtureVersion": 1,
   "timeoutSeconds": 30,
   "resources": ["booking-store", "loopback-port"],
-  "authority": { "role": "owner", "approval": "approval-1" },
+  "authority": { "role": "owner", "approval": "approval-1", "digest": "sha256:6dc992fa1c30c1e180d3013dcbc0c87ccaaa90230797561ec22bfcd9bd7ba378" },
   "steps": [
     {
       "id": "contained",

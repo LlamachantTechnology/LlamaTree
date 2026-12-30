@@ -7,15 +7,15 @@
   "lifecycle": "open",
   "draft": false,
   "sources": [
-    { "source": "pull", "state": "complete", "why": null },
-    { "source": "checks", "state": "complete", "why": null },
-    { "source": "statuses", "state": "complete", "why": null },
-    { "source": "actions", "state": "complete", "why": null },
-    { "source": "reviews", "state": "complete", "why": null },
-    { "source": "reviewComments", "state": "complete", "why": null },
-    { "source": "conversation", "state": "complete", "why": null },
-    { "source": "threads", "state": "truncated", "why": "The first 100 threads were read, and there are more." },
-    { "source": "policy", "state": "denied", "why": "Branch protection can't be read with this access." }
+    { "source": "pull", "state": "complete", "reason": null, "why": null },
+    { "source": "checks", "state": "complete", "reason": null, "why": null },
+    { "source": "statuses", "state": "complete", "reason": null, "why": null },
+    { "source": "actions", "state": "complete", "reason": null, "why": null },
+    { "source": "reviews", "state": "complete", "reason": null, "why": null },
+    { "source": "reviewComments", "state": "complete", "reason": null, "why": null },
+    { "source": "conversation", "state": "complete", "reason": null, "why": null },
+    { "source": "threads", "state": "truncated", "reason": "pageLimit", "why": "The first 100 threads were read, and there are more." },
+    { "source": "policy", "state": "denied", "reason": "http403", "why": "Branch protection can't be read with this access." }
   ],
   "approvals": [
     { "reviewId": "PRR_1", "authorId": "U_1", "state": "changesRequested", "commit": "7c1e9a4b5d2f8061a3c4e5f60718293a4b5c6d7e" }
@@ -37,7 +37,8 @@
     { "id": "PRRT_2", "version": "sha256:827160f5e4d3c2b1a0f9e8d7c6b5a493827160f5e4d3c2b1a0f9e8d7c6b5a493", "resolved": null, "outdated": null }
   ],
   "completeness": "incomplete",
+  "projectList": null,
   "sequence": 7,
   "fetchedAt": "2030-01-15T08:05:00.0000000Z",
-  "fingerprint": "sha256:fd699ee121adf0292c4619cb11010c3ed0718e63b56a3f2ec5a76a985e73bf0b"
+  "fingerprint": "sha256:2f08abe79441770ac5a7012b819d2e34868b94cfeea97d161d36a2e1aa297368"
 }

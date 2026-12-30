@@ -56,6 +56,7 @@ internal static class FactFixtures
     public static PrLink Link(string file = ConfirmedLink) => Whole(PrLink.Read(Text(file)));
     public static PrSnapshot Snapshot() => Whole(PrSnapshot.Read(Text(RedSnapshot)));
     public static RepairIntent Intent() => Whole(RepairIntent.Read(Text(Repair)));
+    public const string Draft = "action-intent.create-draft.prepared.json";
     public static ActionIntent PushIntent() => Whole(ActionIntent.Read(Text(Push)));
     public static AppSpec Spec(string file = BookingSpec) => Whole(AppSpec.Read(Text(file)));
     public static AppEvidence Evidence() => Whole(AppEvidence.Read(Text(FailedEvidence)));

@@ -14,7 +14,10 @@ namespace LlamaTree.Teams.Engineering.Facts;
 /// <item>an object's properties in the order of their names (ordinal), with nothing between them;</item>
 /// <item>a list in the order it has: a record that holds a set puts it in order itself before it is written;</item>
 /// <item>something absent as <c>null</c>, written, never left out;</item>
-/// <item>a number in its shortest plain form (1.0 and 1e0 are 1);</item>
+/// <item>a number in plain digits with no exponent and nothing that doesn't count (1.0 and 1e0 are 1, -0 is 0): at
+/// most <see cref="MaxDigits"/> digits that count, of which at most <see cref="MaxDigits"/> before the point and at
+/// most <see cref="MaxDigits"/> after it. Every number that is accepted has one text, and no two share one; a number
+/// outside that (1e400, 1e-30, a thirtieth digit) has no canonical text and is refused, never rounded to a neighbour;</item>
 /// <item>a text with only the quote, the backslash and what is below a space escaped, the rest as it is, in UTF-8.</item>
 /// </list>
 /// When something was observed is no part of it: a record leaves that out of what it gives here, so that the same
@@ -80,12 +83,71 @@ internal static class Canonical
         }
     }
 
+    /// <summary>How many digits of a number are kept: those that count, those before the point, and those after it, each at most this.</summary>
+    public const int MaxDigits = 28;
+
     private static string Number(JsonElement value)
     {
-        if (value.TryGetInt64(out var whole)) return whole.ToString(CultureInfo.InvariantCulture);
-        // "G29" is a decimal with nothing after its last digit that counts: 1.50 is 1.5, and 1.0 is 1.
-        if (value.TryGetDecimal(out var exact)) return exact == 0 ? "0" : exact.ToString("G29", CultureInfo.InvariantCulture);
-        return value.GetDouble().ToString("R", CultureInfo.InvariantCulture);
+        var raw = value.GetRawText();
+        return Number(raw) ?? throw new FactRefused(FactProblem.Invalid, $"The number {(raw.Length > 80 ? raw[..80] + "…" : raw)} can't be kept exactly: {NumberRule}");
+    }
+
+    /// <summary>What a number has to be to be kept, in words.</summary>
+    public const string NumberRule = "a number is kept with at most 28 digits that count, at most 28 before the point and at most 28 after it.";
+
+    /// <summary>
+    /// The canonical text of a number as JSON writes it (<paramref name="raw"/>), worked out from its digits and
+    /// never through a binary or rounded form; null when it is not one that is kept (see <see cref="MaxDigits"/>),
+    /// or not a JSON number at all.
+    /// </summary>
+    public static string? Number(string raw)
+    {
+        var s = raw.AsSpan();
+        var negative = s.Length > 0 && s[0] == '-';
+        if (negative) s = s[1..];
+        var e = s.IndexOfAny('e', 'E');
+        var mantissa = e < 0 ? s : s[..e];
+        long exponent = 0;
+        // An exponent of more digits than this moves the point further than any number that is kept, unless the number is 0.
+        var beyond = false;
+        if (e >= 0)
+        {
+            var written = s[(e + 1)..];
+            if (written.Length == 0 || !long.TryParse(written, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out exponent) || Math.Abs(exponent) > 100000) beyond = true;
+            if (written.Length == 0 || written.TrimStart("+-").IndexOfAnyExcept("0123456789") >= 0 || written.TrimStart("+-").Length == 0) return null;
+        }
+        var point = mantissa.IndexOf('.');
+        var whole = point < 0 ? mantissa : mantissa[..point];
+        var fraction = point < 0 ? [] : mantissa[(point + 1)..];
+        if (whole.Length == 0 || whole.IndexOfAnyExcept("0123456789") >= 0 || fraction.IndexOfAnyExcept("0123456789") >= 0 || point >= 0 && fraction.Length == 0) return null;
+        // The digits with no point, and where the point stands among them.
+        var digits = string.Concat(whole, fraction).AsSpan();
+        var leading = digits.IndexOfAnyExcept('0');
+        if (leading < 0) return "0";
+        if (beyond) return null;
+        var at = whole.Length + exponent - leading;
+        digits = digits[leading..].TrimEnd('0');
+        if (digits.Length > MaxDigits || at > MaxDigits || digits.Length - at > MaxDigits) return null;
+        var place = (int)at;
+        var text = place <= 0 ? "0." + new string('0', -place) + digits.ToString()
+            : place >= digits.Length ? digits.ToString() + new string('0', place - digits.Length)
+            : string.Concat(digits[..place], ".", digits[place..]);
+        return negative ? "-" + text : text;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="text"/> is JSON already in the canonical form, as a record keeps a value it doesn't
+    /// read into (what a step is given, what was seen): with <paramref name="anObject"/>, a JSON object. Never throws.
+    /// </summary>
+    public static bool IsCanonical(string? text, bool anObject = false)
+    {
+        if (text == null) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = FactObject.MaxDepth });
+            return (!anObject || document.RootElement.ValueKind == JsonValueKind.Object) && Text(document.RootElement) == text;
+        }
+        catch (Exception ex) when (ex is JsonException or FactRefused or InvalidOperationException) { return false; }
     }
 
     private static void Write(StringBuilder text, string value)
@@ -179,6 +241,11 @@ internal sealed class FactObject
             using (document)
             {
                 if (document.RootElement.ValueKind != JsonValueKind.Object) throw new FactRefused(FactProblem.NotJson, $"{what} is not a JSON object.");
+                // The version before anything else, whatever else is in it: a newer record may hold what this one would
+                // refuse for other reasons, and it is refused as newer. Where the version is there twice, the newest is believed.
+                foreach (var p in document.RootElement.EnumerateObject())
+                    if (p.NameEquals("schema") && p.Value.ValueKind == JsonValueKind.Number && double.TryParse(p.Value.GetRawText(), NumberStyles.Float, CultureInfo.InvariantCulture, out var said) && said > schema)
+                        throw new FactRefused(FactProblem.Newer, $"{what} was written by a newer LlamaTree (version {Shown(p.Value.GetRawText())} of the record; this one reads up to {schema}). It isn't read as an older one: update LlamaTree to open it.");
                 Twice(document.RootElement, what);
                 var o = new FactObject(document.RootElement, what);
                 if (!o._value.TryGetProperty("schema", out var v) || v.ValueKind == JsonValueKind.Null) throw new FactRefused(FactProblem.Missing, $"{what} doesn't say which version of the record it is (\"schema\"), so nothing says what shape it has.");
@@ -211,6 +278,9 @@ internal sealed class FactObject
             var i = 0;
             foreach (var item in value.EnumerateArray()) Twice(item, $"{where}[{i++}]");
         }
+        // A number that can't be kept exactly, wherever it is: it would be compared and fingerprinted as another number.
+        else if (value.ValueKind == JsonValueKind.Number && Canonical.Number(value.GetRawText()) == null)
+            throw new FactRefused(FactProblem.Invalid, $"{where} is the number {Shown(value.GetRawText())}, which can't be kept exactly: {Canonical.NumberRule}");
     }
 
     private static string Shown(string text) => text.Length > 80 ? text[..80] + "…" : text;
@@ -370,7 +440,8 @@ internal static class FactRules
     }
 
     /// <summary>A time as a record writes it: UTC, in the round-trip form.</summary>
-    public static string Time(DateTime at) => at.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
+    /// <remarks>A time that doesn't say which zone it is in is taken to be UTC already, and is never moved by where the machine is; a local time is the moment it is.</remarks>
+    public static string Time(DateTime at) => (at.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(at, DateTimeKind.Utc) : at.ToUniversalTime()).ToString("o", CultureInfo.InvariantCulture);
 
     /// <summary>A list of texts as JSON, in the order given.</summary>
     public static JsonArray Array(IEnumerable<string> items) => new([.. items.Select(i => (JsonNode?)i)]);
