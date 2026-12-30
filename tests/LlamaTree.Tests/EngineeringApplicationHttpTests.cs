@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -164,8 +165,11 @@ public class EngineeringApplicationHttpTests
     public async Task An_application_that_is_not_there_is_no_finding_against_the_change()
     {
         var pinned = Contained();
-        int port;
-        await using (var gone = new FakeBookings().Start()) port = gone.Port;   // a port nothing listens on any more
+        // A port nothing listens on, and that nothing else can come to listen on while this test runs: bound here and never listened on. (A port
+        // that was only let go could be given to another test's application at once, and the booking would then be sent to that.)
+        using var held = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { ExclusiveAddressUse = true };
+        held.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var port = ((IPEndPoint)held.LocalEndPoint!).Port;
 
         var go = await DriveAsync(pinned, new Uri($"http://127.0.0.1:{port}/"));
 
@@ -267,6 +271,9 @@ public class EngineeringApplicationHttpTests
             await Assert.ThrowsAsync<IOException>(async () => await AppHttpTransport.ConnectAsync(pinned, asked, default));
         Assert.Equal((0, 0), (app.Connections, other.Connections));
         await using (var stream = await AppHttpTransport.ConnectAsync(pinned, new DnsEndPoint("127.0.0.1", app.Port), default)) Assert.True(stream.CanWrite);
+        // That connection was made when the system took it; the application counts it when it takes it up, which on a busy computer is later.
+        // Waited for here, so that what is counted from below is the go's own connections and not this one arriving late.
+        Assert.Equal((1, 0), (await app.ConnectedAsync(1), other.Connections));
 
         // An origin is this computer's own address written as a number, over http, and nothing else.
         foreach (var origin in new[] { $"http://localhost:{app.Port}/", $"https://127.0.0.1:{app.Port}/", $"http://127.0.0.1:{app.Port}/bookings", $"http://user@127.0.0.1:{app.Port}/", "http://192.0.2.1/", "http://example.invalid/", $"http://127.0.0.1:{app.Port}/?a=b" })

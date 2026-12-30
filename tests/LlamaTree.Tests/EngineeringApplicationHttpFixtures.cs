@@ -101,8 +101,21 @@ internal sealed class LoopbackApp : IAsyncDisposable
         return Requests.Count;
     }
 
-    /// <summary>How many connections were made to it, whatever came over them.</summary>
+    /// <summary>
+    /// How many connections were made to it, whatever came over them, as far as it has taken them up: a connection
+    /// is made when the system takes it, and counted here a moment later, when this takes it from the system. One
+    /// that carried a request that was answered has been counted; one that carried nothing may not have been yet
+    /// (<see cref="ConnectedAsync"/>).
+    /// </summary>
     public int Connections => Volatile.Read(ref connections);
+
+    /// <summary>Waits, for a bounded time, until <paramref name="count"/> connections have been taken up and counted: asked after a connection that carried no request, before anything is counted from there.</summary>
+    public async Task<int> ConnectedAsync(int count)
+    {
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (Connections < count && waited.Elapsed < TimeSpan.FromSeconds(30)) await Task.Delay(10);
+        return Connections;
+    }
 
     /// <summary>How many bytes of bodies without end it got rid of.</summary>
     public long Written => Interlocked.Read(ref written);
