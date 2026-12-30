@@ -174,10 +174,24 @@ internal sealed class PrScene
 
     public static JsonObject Comment(long id, long author, string body) => new() { ["id"] = id, ["node_id"] = "IC_" + id, ["user"] = User(author), ["body"] = body, ["created_at"] = "2030-01-15T07:40:00Z", ["updated_at"] = "2030-01-15T07:40:00Z" };
 
+    /// <summary>A thread as GitHub's GraphQL API gives one that came whole: how many comments it has, that there are no more, and each comment never edited and not minimised.</summary>
     public static JsonObject Thread(string id, bool resolved, bool outdated, params long[] comments) => new()
     {
         ["id"] = id, ["isResolved"] = resolved, ["isOutdated"] = outdated,
-        ["comments"] = new JsonObject { ["totalCount"] = comments.Length, ["nodes"] = new JsonArray([.. comments.Select(c => (JsonNode)new JsonObject { ["databaseId"] = c })]) },
+        ["comments"] = new JsonObject
+        {
+            ["totalCount"] = comments.Length, ["pageInfo"] = new JsonObject { ["hasNextPage"] = false, ["endCursor"] = null },
+            ["nodes"] = new JsonArray([.. comments.Select(c => (JsonNode)ThreadComment(c))]),
+        },
+    };
+
+    /// <summary>One comment of a thread, as the GraphQL API gives it.</summary>
+    /// <param name="editor">The account that last edited it; null when nobody did.</param>
+    /// <param name="minimized">Why it is minimised; null when it is not.</param>
+    public static JsonObject ThreadComment(long id, long? editor = null, string? minimized = null, string editorKind = "User") => new()
+    {
+        ["databaseId"] = id, ["isMinimized"] = minimized != null, ["minimizedReason"] = minimized, ["lastEditedAt"] = editor == null ? null : "2030-01-15T08:00:00Z",
+        ["editor"] = editor == null ? null : new JsonObject { ["__typename"] = editorKind, ["databaseId"] = editor },
     };
 
     public static JsonObject Threads(params JsonObject[] threads) => Threads(null, threads.Length, threads);

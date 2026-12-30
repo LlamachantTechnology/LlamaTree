@@ -226,7 +226,45 @@ internal sealed record GitHubJob(string Id, string RunId, int Attempt, string Na
 
 /// <summary>One review.</summary>
 /// <param name="Commit">The commit it was of, in full; null when GitHub doesn't say.</param>
-internal sealed record GitHubReview(string Id, GitHubAuthor Author, string State, string? Commit, DateTime? SubmittedAt, GitHubBody Body);
+internal sealed record GitHubReview(string Id, GitHubAuthor Author, string State, string? Commit, DateTime? SubmittedAt, GitHubBody Body)
+{
+    /// <summary>A <see cref="GitHubMark"/>. Always <see cref="GitHubMark.NotGiven"/>: reviews are read from the REST API, which does not say who edited one.</summary>
+    public string EditedByAnother { get; init; } = GitHubMark.NotGiven;
+    /// <summary>A <see cref="GitHubMark"/>. Always <see cref="GitHubMark.NotGiven"/>: the REST API does not say whether a review is minimised.</summary>
+    public string Minimized { get; init; } = GitHubMark.NotGiven;
+}
+
+/// <summary>
+/// What GitHub says of a comment in answer to a yes-or-no question (<c>EditedByAnother</c>, <c>Minimized</c> on
+/// <see cref="GitHubReviewComment"/>, <see cref="GitHubComment"/> and <see cref="GitHubReview"/>).
+/// <para>
+/// Which interface gives what. The REST API, from which reviews, comments on lines and comments of the conversation are read, says
+/// neither who last edited a comment nor whether it is minimised: of what is read from it alone the answer is <see cref="NotGiven"/>.
+/// GitHub's GraphQL API says both of the comments of a review thread (<c>editor</c>, <c>lastEditedAt</c>, <c>isMinimized</c>,
+/// <c>minimizedReason</c>), so a comment on a line has <see cref="Yes"/> or <see cref="No"/> when the thread it is in was read with
+/// it, and <see cref="Unknown"/> when the threads were asked for and this comment was not among what came (the threads were cut
+/// short, refused or answered with errors), or the answer left the thing out, or the editor is of a kind with no number (neither a
+/// user nor a bot), or the comment's author is not known. Where the threads are not asked for at all (turned off, or no credential:
+/// GraphQL answers only to someone signed in) it is <see cref="NotGiven"/>.
+/// </para>
+/// <para>
+/// For whoever goes by it: a comment that is <see cref="Yes"/> on either is not its author's request as it stands; <see cref="Unknown"/>
+/// is to be taken as <see cref="Yes"/> (the interface could have said and did not); <see cref="NotGiven"/> says nothing, and is
+/// not held against the comment. <c>author_association</c> and <c>performed_via_github_app</c> are not read: whom to trust is told
+/// by an account's number alone (<see cref="GitHubAuthor.Id"/>), which neither of them is.
+/// </para>
+/// UNVERIFIED: the GraphQL fields named above, that <c>editor</c> is null with <c>lastEditedAt</c> null for a comment never edited,
+/// and that a user and a bot give <c>databaseId</c> there, the same number the REST API gives as the account's <c>id</c>.
+/// </summary>
+internal static class GitHubMark
+{
+    public const string Yes = "yes";
+    public const string No = "no";
+    /// <summary>The interface that was asked could have said, and what it said does not tell.</summary>
+    public const string Unknown = "unknown";
+    /// <summary>The interface this was read from does not say it at all.</summary>
+    public const string NotGiven = "notGiven";
+}
 
 /// <summary>One comment on a line of the change.</summary>
 /// <param name="ReviewId">The review it was made in.</param>
@@ -238,6 +276,13 @@ internal sealed record GitHubReview(string Id, GitHubAuthor Author, string State
 internal sealed record GitHubReviewComment(string Id, string? ReviewId, string? InReplyTo, GitHubAuthor Author, string? Path, string? Side, int? Line, int? OriginalLine, string? Commit, string? OriginalCommit,
     int? Position, int? OriginalPosition, DateTime? UpdatedAt, GitHubBody Body)
 {
+    /// <summary>Whether the comment was last edited by another account than its author: a <see cref="GitHubMark"/>, from the thread it is in.</summary>
+    public string EditedByAnother { get; init; } = GitHubMark.NotGiven;
+    /// <summary>Whether the comment is minimised (hidden) on GitHub: a <see cref="GitHubMark"/>, from the thread it is in.</summary>
+    public string Minimized { get; init; } = GitHubMark.NotGiven;
+    /// <summary>GitHub's word for why it is minimised ("spam", "outdated", "resolved", …), a plain word of at most 40 characters; null when it is not, or no reason is given.</summary>
+    public string? MinimizedReason { get; init; }
+
     /// <summary>The first line of a comment on several lines (<c>start_line</c>); null for a comment on one line, or when GitHub doesn't say.</summary>
     public int? StartLine { get; init; }
     /// <summary>The side that first line is on (<c>start_side</c>): "LEFT" or "RIGHT"; null when GitHub says neither.</summary>
@@ -249,7 +294,13 @@ internal sealed record GitHubReviewComment(string Id, string? ReviewId, string? 
 }
 
 /// <summary>One comment of the conversation: on no line, and by default no request to change anything.</summary>
-internal sealed record GitHubComment(string Id, GitHubAuthor Author, DateTime? UpdatedAt, GitHubBody Body);
+internal sealed record GitHubComment(string Id, GitHubAuthor Author, DateTime? UpdatedAt, GitHubBody Body)
+{
+    /// <summary>A <see cref="GitHubMark"/>. Always <see cref="GitHubMark.NotGiven"/>: the conversation is read from the REST API, which does not say who edited a comment.</summary>
+    public string EditedByAnother { get; init; } = GitHubMark.NotGiven;
+    /// <summary>A <see cref="GitHubMark"/>. Always <see cref="GitHubMark.NotGiven"/>: the REST API does not say whether a comment is minimised.</summary>
+    public string Minimized { get; init; } = GitHubMark.NotGiven;
+}
 
 /// <summary>One review thread, with the comments in it.</summary>
 /// <param name="RootCommentId">The first comment's id, as <see cref="GitHubReviewComment.Id"/> has it; null when GitHub named none.</param>
@@ -423,6 +474,16 @@ internal static class GitHubClears
     public const string Later = "later";
 
     private static readonly string[] Passing = ["rateLimit", "noAnswer", "timedOut", "http5xx", "timeLimit", "byteLimit", "moved", "refusedTwice", "staleMerge", "graphqlErrors"];
+
+    /// <summary>
+    /// For a source not read because GitHub had twice answered with no answer ("refusedTwice"): as the refusal that came twice clears
+    /// (<paramref name="status"/>, a <see cref="GitHubStatus"/>). Refused with no reason given (403), or somewhere else, reads the
+    /// same again: <see cref="Never"/>. GitHub having failed, or not answered, may pass: <see cref="Later"/>.
+    /// </summary>
+    public static string OfRefusals(string? status) => status is GitHubStatus.Forbidden or GitHubStatus.Redirected ? Never : Later;
+
+    /// <summary>The kinds of error of GitHub's GraphQL API that asking again does not clear. UNVERIFIED: the words.</summary>
+    public static readonly IReadOnlyList<string> GraphForGood = ["FORBIDDEN", "INSUFFICIENT_SCOPES", "NOT_FOUND"];
 
     /// <summary>Which of the two a source's reason (<see cref="PrSourceStatus.Reason"/>, as the reader gives them) is. One that is not known here is <see cref="Never"/>: nothing is promised of it.</summary>
     public static string Of(string? reason) => reason != null && Passing.Contains(reason) ? Later : Never;

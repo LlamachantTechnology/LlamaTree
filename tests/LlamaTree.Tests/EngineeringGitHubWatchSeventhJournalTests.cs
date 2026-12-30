@@ -100,7 +100,7 @@ public sealed partial class EngineeringGitHubWatchTests
     [Fact]
     public async Task Of_more_comments_than_the_journal_takes_the_newest_of_each_list_are_given_and_the_status_says_how_many_were_left_out()
     {
-        scene.Route($"{R}/issues/7/comments?per_page=100", () => new JsonArray([.. Enumerable.Range(5001, 600).Select(i => (JsonNode)Comment(i, 2003, "x"))]));
+        Paged($"{R}/issues/7/comments?per_page=100", 6, n => new JsonArray([.. Enumerable.Range(5001 + (n - 1) * 100, 100).Select(i => (JsonNode)Comment(i, 2003, "x"))]));
         var watch = Watch();
         watch.Start();
 

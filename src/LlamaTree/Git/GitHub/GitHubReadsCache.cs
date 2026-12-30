@@ -20,7 +20,15 @@ namespace LlamaTree.Git.GitHub;
 /// <param name="Digest">The SHA-256 of <paramref name="Body"/>.</param>
 /// <param name="Next">The page GitHub named as next when this one was read; checked again before it is followed.</param>
 /// <param name="Seal">What says this installation kept it so (<see cref="GitHubHostSecret.Seal"/>): made with a secret that is not kept beside the page, so whoever can write the page can't make it.</param>
-internal sealed record GitHubKeptPage(string Host, string Repository, string Resource, string Principal, int Page, string Url, string ETag, string Digest, string Body, string? Next = null, string? Seal = null);
+internal sealed record GitHubKeptPage(string Host, string Repository, string Resource, string Principal, int Page, string Url, string ETag, string Digest, string Body, string? Next = null, string? Seal = null)
+{
+    /// <summary>
+    /// When the page was last read in full (to the second), under the seal with the rest; null in a page kept before this was kept,
+    /// which is as old as can be. "Not changed" does not make a page newer: only its body read again does
+    /// (<see cref="GitHubReadOptions.MaxKeptAge"/>).
+    /// </summary>
+    public DateTime? ReadAt { get; init; }
+}
 
 /// <summary>What is kept of a link's last reading.</summary>
 /// <param name="Sequence">The number of the reading it is from; 0 when nothing is kept.</param>

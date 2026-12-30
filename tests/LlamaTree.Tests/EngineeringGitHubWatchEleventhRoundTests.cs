@@ -37,15 +37,26 @@ public sealed partial class EngineeringGitHubWatchTests
         }
     }
 
+    /// <summary>A list in pages of a hundred, each naming the next as GitHub does.</summary>
+    private void Paged(string first, int pages, Func<int, JsonNode> page)
+    {
+        for (var n = 1; n <= pages; n++)
+        {
+            var number = n;
+            (string, string)[] next = n < pages ? [("Link", $"<https://api.github.com{first}&page={n + 1}>; rel=\"next\"")] : [];
+            scene.Route(n == 1 ? first : $"{first}&page={n}", () => page(number), next);
+        }
+    }
+
     // ---- 1: runs ----
 
     [Fact]
     public async Task With_more_runs_than_are_read_the_newest_by_number_is_read_and_every_run_listed_is_given_newest_first()
     {
         // 600 runs on the head, listed the oldest first (how a host lists them is not gone by): 8402 … 9001.
-        scene.Route($"{R}/actions/runs?head_sha={HeadA}&per_page=100", () => new JsonObject
+        Paged($"{R}/actions/runs?head_sha={HeadA}&per_page=100", 6, n => new JsonObject
         {
-            ["total_count"] = 600, ["workflow_runs"] = new JsonArray([.. Enumerable.Range(8402, 600).Select(i => (JsonNode)Run(i, 1, HeadA, "completed", "failure"))]),
+            ["total_count"] = 600, ["workflow_runs"] = new JsonArray([.. Enumerable.Range(8402 + (n - 1) * 100, 100).Select(i => (JsonNode)Run(i, 1, HeadA, "completed", "failure"))]),
         });
         var watch = Watch(reading: new GitHubReadOptions { MaxRuns = 1 });
         watch.Start();

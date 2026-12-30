@@ -217,7 +217,8 @@ public partial class EngineeringGitHubSnapshotTests
         foreach (var source in new[] { PrSource.Statuses, PrSource.Actions, PrSource.Reviews, PrSource.ReviewComments, PrSource.Conversation, PrSource.Threads, PrSource.Policy })
         {
             Short(snapshot, source, PrSourceState.NotRead, "refusedTwice");
-            Assert.Equal(GitHubClears.Later, CutOf(reading, source).Clears);
+            // Whether reading again clears it goes by the refusal that came twice (since the eighth review): refused with no reason, or sent elsewhere, reads the same again.
+            Assert.Equal(code == HttpStatusCode.InternalServerError ? GitHubClears.Later : GitHubClears.Never, CutOf(reading, source).Clears);
             Assert.Contains("twice", Source(snapshot, source).Why);
         }
         Assert.DoesNotContain("secondary", Everything(reading));

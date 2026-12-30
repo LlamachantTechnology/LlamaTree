@@ -29,6 +29,25 @@ internal sealed record GitHubReadOptions
     public int MaxBody { get; init; } = 4000;
     /// <summary>The most comments of one review thread whose ids are read: the first hundred come with the thread, the rest a hundred at a request.</summary>
     public int MaxThreadComments { get; init; } = 500;
+    /// <summary>
+    /// What each source but the conversation is sure of, of <see cref="MaxBytes"/>, however much the ones read before it took: the
+    /// check runs (with suites and annotations), the statuses, the workflow runs, what the branch requires, the reviews, the comments
+    /// on lines and the threads. A source reads past its own only as far as leaves the others theirs. At most a sixteenth of
+    /// <see cref="MaxBytes"/> where that is set lower.
+    /// </summary>
+    public long MinSourceBytes { get; init; } = 1L << 20;
+    /// <summary>
+    /// The most that is read of the conversation in one reading, beside <see cref="MaxBytes"/> and none of it: what anyone may write
+    /// there costs no other source its reading. At most a quarter of <see cref="MaxBytes"/> where that is set lower.
+    /// </summary>
+    public long MaxConversationBytes { get; init; } = 4L << 20;
+    /// <summary>
+    /// How long a kept page is gone by on GitHub's word that it has not changed. One read in full longer ago is asked for without its
+    /// validator, once, and is new again from then. What it costs: no request more, but an answer in full where "not changed" would
+    /// have done, which counts against GitHub's hourly limit and against this reading's bytes: for a pull request of twenty pages,
+    /// twenty counted requests an hour.
+    /// </summary>
+    public TimeSpan MaxKeptAge { get; init; } = TimeSpan.FromMinutes(60);
     /// <summary>Whether GitHub's GraphQL API is asked which review threads are resolved. Without it they are unknown.</summary>
     public bool ReviewThreads { get; init; } = true;
 }
