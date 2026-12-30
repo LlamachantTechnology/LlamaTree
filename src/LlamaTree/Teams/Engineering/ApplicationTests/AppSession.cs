@@ -969,7 +969,7 @@ internal sealed partial class AppSession : IAsyncDisposable
     }
 
     /// <summary>What one of them holds, as it is compared: a file by its contents (one too large to read whole, by its size and when it was last written), a folder as a folder, and what can't be read as that.</summary>
-    private static string HeldAbove(string path)
+    internal static string HeldAbove(string path)
     {
         try
         {
