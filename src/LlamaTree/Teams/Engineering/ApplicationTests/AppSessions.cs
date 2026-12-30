@@ -77,6 +77,9 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// <summary>For a test: whether a folder may be removed; false is a folder that couldn't be.</summary>
     internal Func<string, bool>? Removing { get; init; }
 
+    /// <summary>For a test: the session's own clock for one of its limits ("prepare", "build", "startup", "interaction"), given how long it has really been.</summary>
+    internal Func<string, TimeSpan, TimeSpan>? Clock { get; init; }
+
     /// <summary>
     /// Builds once, for several sessions to start from (<see cref="AppSessionRequest.Build"/>): the commit copied
     /// out and built as any session builds it, and never started. It holds nothing to itself and asks the journal

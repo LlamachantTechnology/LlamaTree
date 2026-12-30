@@ -1153,6 +1153,51 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
     }
 
     [BookingSampleFact]
+    public async Task A_limit_that_has_passed_counts_whatever_ended_just_as_it_did()
+    {
+        // The session's own clock says the limit has passed, and what was waited for ends well in that very moment, before any timer has said anything: the limit counts.
+        AppSessions Late(string limit) => new(Sessions, HostData) { Clock = (what, really) => what == limit ? TimeSpan.FromHours(30) : really };
+
+        // A driver that returns as if all were well.
+        var host = Late("interaction");
+        var report = await host.RunAsync(await RequestAsync(), Nothing);
+        Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCompletion.Interrupted, AppCleanup.Complete), (report.Outcome, report.Reason, report.Completion, report.Cleanup));
+        Assert.True(report.Observed.Process == null && report.Go == null);
+        Assert.False(host.Vouches(report.Go));
+        NothingLeft(host, report);
+        // One that returns well the moment it is told its time is up, and one that ends as cancelled then: each an overrun, every time.
+        foreach (var driver in new Func<AppBound, CancellationToken, Task>[] { (_, ct) => { ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(30)); return Task.CompletedTask; }, (_, ct) => Task.Delay(TimeSpan.FromSeconds(30), ct) })
+            for (var i = 0; i < 3; i++)
+            {
+                host = Host();
+                report = await host.RunAsync(await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(200) }), driver);
+                Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout), (report.Outcome, report.Reason));
+                Assert.True(report.Go == null && !host.Vouches(report.Go));
+                NothingLeft(host, report);
+            }
+
+        // A build that ends well as its time is up was not built in time.
+        host = Late("build");
+        report = await host.RunAsync(await RequestAsync(), Nothing);
+        Assert.Equal((AppSessionOutcome.BuildFailed, AppSessionReason.BuildTimeout), (report.Outcome, report.Reason));
+        Assert.Null(report.Launch);
+        NothingLeft(host, report);
+        // An application that says who it is as its time is up was not ready in time.
+        host = Late("startup");
+        var called = false;
+        report = await host.RunAsync(await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
+        Assert.Equal((AppSessionOutcome.StartupFailed, AppSessionReason.StartupTimeout), (report.Outcome, report.Reason));
+        Assert.False(called);
+        NothingLeft(host, report);
+        // A session that is prepared as its time is up was not prepared in time, and holds nothing.
+        host = Late("prepare");
+        report = await host.RunAsync(await RequestAsync(), Nothing);
+        Assert.Equal((AppSessionOutcome.Unavailable, AppSessionReason.PrepareTimeout), (report.Outcome, report.Reason));
+        Assert.Null(report.Build);
+        NothingLeft(host, report);
+    }
+
+    [BookingSampleFact]
     public async Task A_driver_that_does_not_stop_when_told_is_left_behind_and_everything_else_is_put_away()
     {
         var host = Host();
