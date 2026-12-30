@@ -46,7 +46,10 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// and counts against nothing.</para>
 /// <para>"The application does not run" is said by the host alone (<see cref="AppHostGo.Trouble"/>), and only so:
 /// the last <see cref="Enough"/> goes at the result, one after the other in the host's count, each have the same
-/// word (it ended, was not ready, did not respond: never "other"), and no go at the result ran to the scenario's
+/// word (it ended with no driver running, was not ready, did not respond: never "other", and never an end while
+/// the driver was running, since a driver is given the application's process and can end it: that is no finding
+/// however often it is seen, beside a go that held it is two things that don't agree, and after
+/// <see cref="Patience"/> goes with none whole it is a person's, said for itself), and no go at the result ran to the scenario's
 /// end, held or failed. Whose it is, is asked of the starting commit. It came with this change only where a go at
 /// the starting commit ran to the scenario's end later in the host's count than the first of those goes, with
 /// nothing of the same word seen there after it: the machine as it was while the result did not run. Where the
@@ -427,7 +430,8 @@ internal static class AppJudge
     /// <summary>How the host saw the application not run as it should, in words.</summary>
     private static string Troubled(string trouble) => trouble switch
     {
-        AppHostTrouble.Ended => "the host saw that the application ended while its driver was at it",
+        AppHostTrouble.Ended => "the host saw that the application ended with no driver running",
+        AppHostTrouble.EndedUnderDriver => "the host saw that the application ended while its driver was running, which a driver can bring about itself",
         AppHostTrouble.NotReady => "the host started the application and it never became ready",
         AppHostTrouble.Unresponsive => "the host saw the driver run out of time with the application no longer answering",
         _ => $"the host saw the application not run as it should ({Shown(trouble)})",
@@ -793,7 +797,7 @@ internal static class AppJudge
         var run = word == null ? [] : side.Goes.AsEnumerable().Reverse().TakeWhile(g => g.Trouble == word).Reverse().ToList();
         if (run.Count < Enough) (word, run) = (null, []);
         // A go that held beside one in which the application went down: two things that don't agree, whatever the kind of work and whatever the starting commit showed.
-        var fell = side.Goes.Where(g => g.Trouble != null && AppHostTrouble.All.Contains(g.Trouble)).ToList();
+        var fell = side.Goes.Where(g => g.Trouble != null && (AppHostTrouble.All.Contains(g.Trouble) || g.Trouble == AppHostTrouble.EndedUnderDriver)).ToList();
         var beside = fell.Count > 0 && side.Attempts.Any(a => a.Outcome == AppFact.Passed);
         var (down, sameBefore) = (Down.None, (IReadOnlyList<AppHostGo>)[]);
         if (word != null && !beside)
@@ -952,7 +956,12 @@ internal static class AppJudge
         {
             if (state == AppFact.Pending) state = AppFact.Inconclusive;
             reasons.RemoveAll(r => r.Code == AppReason.MissingEvidence);
-            Why(AppReason.NeverWhole, $"{Goes(never.Goes)} were started {never.Where} and none of them went to the end of the scenario on what the host built and started for it, with everything put away, and came to something.");
+            // An end while the driver ran, every time: said for itself. The driver is given the application's process and can end it, so this is nothing against the change.
+            var under = never.Where == "at the result" ? side.Goes : before!.Goes;
+            if (under.All(g => g.Trouble == AppHostTrouble.EndedUnderDriver))
+                Why(AppReason.EndedUnderDriver, $"{Goes(never.Goes)} were started {never.Where} and the application ended each time while its driver was running. A driver can end the application it is given, so the host's word for this shows nothing of the change: whether the application ends by itself or the driver ends it has to be looked at.");
+            else
+                Why(AppReason.NeverWhole, $"{Goes(never.Goes)} were started {never.Where} and none of them went to the end of the scenario on what the host built and started for it, with everything put away, and came to something.");
             repair = Repair(false, AppRepairCode.NeedsPerson, $"No repair is started and nothing is run again by itself: after {Goes(never.Goes)} with none of them whole, another shows nothing new. A person has to look at the machine, the driver or the scenario.");
         }
 

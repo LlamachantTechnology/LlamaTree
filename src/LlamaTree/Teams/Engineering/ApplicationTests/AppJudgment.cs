@@ -282,7 +282,9 @@ internal interface IAppVouched
 /// <para>Nothing but <see cref="Of"/> makes one, and none is made from another by changing a part of it: whatever
 /// holds one holds what a host vouched for. That is as far as it goes: <see cref="IAppVouched"/> can be implemented
 /// by anything, so what is passed to <see cref="Of"/> is the seam's limit, and where a run is judged only the session
-/// host's own signed values (what it gives for a go it started, and for one it vouches went whole) may be passed.</para>
+/// host's own signed values (what it gives for a go it started, and for one it vouches went whole) may be passed.
+/// And those are only as good as the host's key: a process of the same account that reads the key can make a
+/// value the host would be taken to have vouched for, and nothing here can tell it from the host's own.</para>
 /// </summary>
 internal sealed class AppHostGo
 {
