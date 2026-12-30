@@ -899,7 +899,8 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// asked for to look at something, which needs none and says so. The reservation has to have been made for
     /// this very go: its id, its run, task and go at the task, what it is for, the commit, and the scenario by id,
     /// version and digest. Anything else names somebody else's leave. And the caller has to say the lease it asks
-    /// under (<see cref="AppSessionRequest.Under"/>): the journal gives leave to start to nobody else.
+    /// under (<see cref="AppSessionRequest.Under"/>), and it has to be the run's own by its name (<see cref="JournalLeases.Run"/>):
+    /// the journal gives leave to start to nobody else, and under no other lease.
     /// </summary>
     private string? Leave()
     {
@@ -913,6 +914,10 @@ internal sealed partial class AppSession : IAsyncDisposable
         // says it. Whether it is still theirs is the journal's to answer, when it is asked; with none said, nothing is copied or built for a go that could not be started.
         if (request.Under?.Under == null)
             return $"The go names the reservation {reservation} and no lease to ask the journal's leave under. A reserved go is started only by whoever holds the lease it is asked for under ({JournalCode.Unfenced}); the session takes none of its own.";
+        // And the lease has to be the run's own, by its name: the journal gives leave for a run's goes under no other. A caller that names another (the lease of another
+        // run, or one for other work) is told so here, before anything is copied or built, and not at the start by the journal.
+        if (request.Under.Under.Name != JournalLeases.Run(request.RunId))
+            return $"The go names the reservation {reservation} and asks under the lease \"{request.Under.Under.Name}\". A go of the run {request.RunId} is started only under that run's own lease, \"{JournalLeases.Run(request.RunId)}\": a lease by another name is leave for none of its goes, whoever holds it.";
         JournalView view;
         try { view = host.Journal.Read(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException) { return $"The journal couldn't be read to see what the reservation {reservation} was made for: {ex.Message}"; }
