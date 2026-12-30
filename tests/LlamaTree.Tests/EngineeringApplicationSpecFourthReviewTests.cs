@@ -561,21 +561,21 @@ public class EngineeringApplicationSpecFourthReviewTests
     [Fact]
     public void A_mask_is_a_number_within_what_is_shown_and_nothing_that_says_where_a_request_goes_or_is_no_text_is_masked()
     {
-        // (a) Nothing of the value is in the mask: it is "(not shown #n)", n counting the different values within the one view.
+        // (a) Nothing of the value is in the mask: it is "(not shown #n, …)", n counting the different values within the one view, with how long the value is and whether it has blanks, and nothing else of it.
         var view = new AppSecrets.View();
-        Assert.Equal(("(not shown #1)", "(not shown #2)", "(not shown #1)", "(not shown #3)"), (view.Mask("hunter2"), view.Mask("hunter3"), view.Mask("hunter2"), view.Mask("")));
-        Assert.Equal("(not shown #1)", new AppSecrets.View().Mask("hunter3"));
+        Assert.Equal(("(not shown #1, 7 characters)", "(not shown #2, 7 characters)", "(not shown #1, 7 characters)", "(not shown #3, empty)"), (view.Mask("hunter2"), view.Mask("hunter3"), view.Mask("hunter2"), view.Mask("")));
+        Assert.Equal("(not shown #1, 7 characters)", new AppSecrets.View().Mask("hunter3"));
         Assert.Empty(typeof(AppSecrets).GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic).Where(m => m.Name == "Masked"));
         static string Shown(string json) => AppSecrets.Shown(json)!;
 
-        // (b) A path is shown whole; a query's value is masked up to the next "&", and never across a "/".
+        // (b) A path is shown whole; a query's value is masked up to the next "&" or ";", and never across a "/".
         Assert.Equal("""{"path":"/a;token=abcd1234/b"}""", Shown("""{"path":"/a;token=abcd1234/b"}"""));
         Assert.Equal("""{"path":"/reset/abcd1234efgh"}""", Shown("""{"path":"/reset/abcd1234efgh"}"""));
-        Assert.Equal("""{"path":"/login?token=(not shown #1)&x=1"}""", Shown("""{"path":"/login?token=abcd1234&x=1"}"""));
-        Assert.Equal("""{"path":"/login?x=1&password=(not shown #1)"}""", Shown("""{"path":"/login?x=1&password=hunter2"}"""));
-        Assert.Equal("""{"path":"/login?password=(not shown #1)&x=1"}""", Shown("""{"path":"/login?password=hun;ter2&x=1"}"""));
-        Assert.Equal("""{"path":"/login?token=(not shown #1)/admin/delete?x=1"}""", Shown("""{"path":"/login?token=abcd/admin/delete?x=1"}"""));
-        Assert.Equal("""{"path":"/login?accesstoken=(not shown #1)&sessionid=(not shown #2)"}""", Shown("""{"path":"/login?accesstoken=abcd1234&sessionid=zz99"}"""));
+        Assert.Equal("""{"path":"/login?token=(not shown #1, 8 characters)&x=1"}""", Shown("""{"path":"/login?token=abcd1234&x=1"}"""));
+        Assert.Equal("""{"path":"/login?x=1&password=(not shown #1, 7 characters)"}""", Shown("""{"path":"/login?x=1&password=hunter2"}"""));
+        Assert.Equal("""{"path":"/login?password=(not shown #1, 3 characters);ter2&x=1"}""", Shown("""{"path":"/login?password=hun;ter2&x=1"}"""));
+        Assert.Equal("""{"path":"/login?token=(not shown #1, 4 characters)/admin/delete?x=1"}""", Shown("""{"path":"/login?token=abcd/admin/delete?x=1"}"""));
+        Assert.Equal("""{"path":"/login?accesstoken=(not shown #1, 8 characters)&sessionid=(not shown #2, 4 characters)"}""", Shown("""{"path":"/login?accesstoken=abcd1234&sessionid=zz99"}"""));
         // And a credential with a known shape in a path is not masked but refused, with everything else that has one.
         using var place = new Place();
         var first = Defined(place.Store(), place.Run).Kept;
@@ -589,12 +589,12 @@ public class EngineeringApplicationSpecFourthReviewTests
         Assert.Equal("""{"json":{"token":{"absent":true},"tokens":{"count":2,"type":"array"}},"status":200}""", Shown("""{"json":{"token":{"absent":true},"tokens":{"type":"array","count":2}},"status":200}"""));
 
         // (d) A name and its value as two members of one thing, a form in one text (every parameter, the first among them), and headers by the same names.
-        Assert.Equal("""{"body":{"fields":[{"name":"password","value":"(not shown #1)"},{"name":"user","value":"ada"}]}}""", Shown("""{"body":{"fields":[{"name":"password","value":"hunter2"},{"name":"user","value":"ada"}]}}"""));
-        Assert.Equal("""{"body":{"items":[{"key":"password","val":"(not shown #1)"}]}}""", Shown("""{"body":{"items":[{"key":"password","val":"hunter2"}]}}"""));
-        Assert.Equal("""{"body":{"headers":[{"name":"Authorization","value":"(not shown #1)"}]}}""", Shown("""{"body":{"headers":[{"name":"Authorization","value":"Bearer abc.def"}]}}"""));
-        Assert.Equal("""{"body":{"form":"password=(not shown #1)&user=ada"}}""", Shown("""{"body":{"form":"password=hunter2&user=ada"}}"""));
-        Assert.Equal("""{"body":{"form":"user=ada&password=(not shown #1)&token=(not shown #2)"}}""", Shown("""{"body":{"form":"user=ada&password=hunter2&token=t-1"}}"""));
-        Assert.Equal("""{"headers":{"Authorization":"(not shown #1)","Cookie":"(not shown #2)","X-Api-Key":"(not shown #3)","X-Request-Id":"r","X-Session-Id":"(not shown #4)"},"status":200}""",
+        Assert.Equal("""{"body":{"fields":[{"name":"password","value":"(not shown #1, 7 characters)"},{"name":"user","value":"ada"}]}}""", Shown("""{"body":{"fields":[{"name":"password","value":"hunter2"},{"name":"user","value":"ada"}]}}"""));
+        Assert.Equal("""{"body":{"items":[{"key":"password","val":"(not shown #1, 7 characters)"}]}}""", Shown("""{"body":{"items":[{"key":"password","val":"hunter2"}]}}"""));
+        Assert.Equal("""{"body":{"headers":[{"name":"Authorization","value":"(not shown #1, 14 characters, has blanks)"}]}}""", Shown("""{"body":{"headers":[{"name":"Authorization","value":"Bearer abc.def"}]}}"""));
+        Assert.Equal("""{"body":{"form":"password=(not shown #1, 7 characters)&user=ada"}}""", Shown("""{"body":{"form":"password=hunter2&user=ada"}}"""));
+        Assert.Equal("""{"body":{"form":"user=ada&password=(not shown #1, 7 characters)&token=(not shown #2, 3 characters)"}}""", Shown("""{"body":{"form":"user=ada&password=hunter2&token=t-1"}}"""));
+        Assert.Equal("""{"headers":{"Authorization":"(not shown #1, 10 characters, has blanks)","Cookie":"(not shown #2, 5 characters)","X-Api-Key":"(not shown #3, 1 character)","X-Request-Id":"r","X-Session-Id":"(not shown #4, 6 characters)"},"status":200}""",
             Shown("""{"headers":{"Authorization":"Bearer abc","Cookie":"sid=1","X-Api-Key":"k","X-Session-Id":"sess-9","X-Request-Id":"r"},"status":200}"""));
 
         // (e) What is still not seen, which the remarks of AppSecrets say: a name in another language, a secret inside a longer text, one under a name that says nothing.
@@ -610,9 +610,9 @@ public class EngineeringApplicationSpecFourthReviewTests
         var (a36, digits) = ("A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "123456789012-1234567890123-abcdefghijklmnopqrstuvwx");
         var issued = new (string What, string Text)[]
         {
-            ("a GitHub token", "ghp_" + a36), ("one after an underscore", "TOKEN_ghp_" + a36), ("one after a letter", "xghp_" + a36), ("one in a sentence", "use ghp_" + a36 + " for this"),
+            ("a GitHub token", "ghp_" + a36), ("one after an underscore", "TOKEN_ghp_" + a36), ("one in a sentence", "use ghp_" + a36 + " for this"),
             ("an AWS key id", "AKIA" + "IOSFODNN7EXAMPLE"), ("one after an underscore", "aws_AKIA" + "IOSFODNN7EXAMPLE"),
-            ("a Slack bot token", "xoxb-" + digits), ("a Slack client token", "xoxc-" + digits), ("a Slack cookie", "xoxd-" + "abcdefghijklmnopqrstuvwxABCDEFGHIJ%2Babc"), ("a Slack app token", "xapp-" + "1-A0123456789-1234567890123-" + new string('a', 64)),
+            ("a Slack bot token", "xoxb-" + digits),
             ("a connection string, server first", "Server=db;Database=app;User Id=sa;Password=hunter2hunter2"), ("a connection string, password first", "Password=hunter2hunter2;Server=db;User Id=sa"),
             ("a connection string with Pwd", "Addr=db;Trusted_Connection=no;Pwd=hunter2hunter2"), ("JDBC with a password", "jdbc:sqlserver://db:1433;databaseName=x;user=sa;password=hunter2hunter2"),
             ("JDBC with a password in its query", "jdbc:postgresql://db/app?user=app&password=hunter2hunter2"),
@@ -620,15 +620,29 @@ public class EngineeringApplicationSpecFourthReviewTests
             ("a bearer value", "Bearer 9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc"), ("a header with one", "Authorization: Bearer 9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc"),
             ("a basic value", "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("admin:hunter2hunter2"))),
             ("an address with a password", "redis://:hunter2hunter2@cache.example.test:6379/0"), ("an address with a name and a password", "https://ada:hunter2hunter2@example.test/x"),
-            ("an API key", "sk-" + new string('a', 24) + "T3BlbkFJ" + new string('b', 16)), ("a project's API key", "sk-proj-" + new string('a', 40)), ("a private key", "-----BEGIN OPENSSH PRIVATE KEY-----"),
+            ("an API key", "sk-" + new string('a', 24) + "T3BlbkFJ" + new string('b', 16)), ("a private key", "-----BEGIN OPENSSH PRIVATE KEY-----"),
+            ("an address with a number for a password", "postgres://app:123456@db/app"), ("an address with a token where a name stands", "https://" + new string('a', 20) + new string('1', 20) + "@git.example.test/x/y.git"),
+            ("a registry's token as its settings write it", "//registry.example.test/:_authToken=" + new string('a', 36)), ("a token as a header's whole value", "token " + new string('a', 20) + new string('1', 20)),
         };
         Assert.All(issued, c => Assert.True(AppSecrets.Known(c.Text) != null, c.What + ": " + c.Text));
+        // What a provider issued is one list, the journal's, and none is kept here beside it: whatever that list says of a text, this says the same. (What it
+        // misses and what it takes a word for are its to put right, and are then right here: these five it misses today.)
+        var journal = new (string What, string Text)[]
+        {
+            ("one after a letter", "xghp_" + a36), ("a Slack client token", "xoxc-" + digits), ("a Slack cookie", "xoxd-" + "abcdefghijklmnopqrstuvwxABCDEFGHIJ%2Babc"),
+            ("a Slack app token", "xapp-" + "1-A0123456789-1234567890123-" + new string('a', 64)), ("a project's API key", "sk-proj-" + new string('a', 40)),
+            ("a GitLab token", "glpat-" + "A1b2C3d4E5f6G7h8I9j0"), ("a key for payments", "sk_" + "live_" + "A1b2C3d4E5f6G7h8I9j0K1l2"), ("a token of three parts", "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiJhZGEifQ" + ".c2lnbmF0dXJlLXNpZ25hdHVyZQ"),
+            ("a public key's first line", "-----BEGIN PUBLIC KEY-----"), ("a word", "sk-spinner-three-bounce-wrapper"), ("a class", "ghp_button"),
+        };
+        Assert.All(journal, c => Assert.True(LlamaTree.Teams.Engineering.Journal.JournalSecrets.IsIssued(c.Text) == (AppSecrets.Known(c.Text) != null), c.What + ": " + c.Text + " is " + (AppSecrets.Known(c.Text) ?? "nothing") + " here"));
         var words = new (string What, string Text)[]
         {
             ("a class of a spinner", "sk-spinner-three-bounce-wrapper"), ("a test id", "sk-loading-indicator-main"), ("a slug", "report-sk-2030-quarterly-summary-final"), ("a greeting", "xoxo-hugs-and-kisses"),
             ("a time in an address", "meet://12:30@noon"), ("a port in an address", "see proto://host:8080@room"), ("a setting that asks for a password", "Host=example;Port=5;Password=required"),
             ("a setting with a placeholder", "Server=db;Password=<your password>"), ("a setting with a placeholder in braces", "Server=db;Pwd={password}"),
-            ("a short bearer in a doc", "Bearer abcdefgh12345678"), ("a word after Basic", "Basic authentication"), ("a sentence", "the bearer of this note"), ("an id", "3f2504e0-4f89-11d3-9a0c-0305e82c3301"),
+            ("a short bearer in a doc", "Bearer abcdefgh12345678"), ("a word after Basic", "Basic authentication"), ("a sentence", "the bearer of this note"),
+            ("a heading after Basic", "Basic TestCase"), ("a name after Basic", "Basic UserInfo"), ("a product after Basic", "Basic iPhone15 plan"), ("a long word with a year after Bearer", "Bearer InternationalConference2026Registration"),
+            ("a form's text with a user and a password", "user=ada;password=hunter2"), ("a setting with a password to change", "Host=localhost;Password=changeme"), ("an application's own signature parameter", "/f?sig=" + new string('a', 24)), ("an id", "3f2504e0-4f89-11d3-9a0c-0305e82c3301"),
             ("a commit", new string('a', 20) + new string('1', 20)), ("a digest", "sha256:" + new string('a', 64)), ("a word", "risk-assessment-quarterly-summary-final"), ("nothing", ""),
         };
         Assert.All(words, c => Assert.True(AppSecrets.Known(c.Text) == null, c.What + ": " + c.Text + " is taken for " + AppSecrets.Known(c.Text)));
@@ -676,39 +690,65 @@ public class EngineeringApplicationSpecFourthReviewTests
         (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
     ];
 
-    /// <summary>What writing needs and nobody sees, let through in a value that is sent or expected back, as before: the two joiners and the selectors of how a character is drawn.</summary>
+    /// <summary>What writing needs and nobody sees, let through wherever a scenario has a text: the two joiners and the selectors of how a character is drawn.</summary>
     private static bool Written(int point) => point is 0x200C or 0x200D or >= 0xFE00 and <= 0xFE0F or >= 0xE0100 and <= 0xE01EF;
 
+    /// <summary>What ordinary writing holds and nobody sees, let through besides in a value that is sent or expected back: the soft hyphen, the space of no width, the marks of direction that are no override, the Arabic signs that are drawn.</summary>
+    private static bool Ordinary(int point) => point is 0x00AD or 0x200B or 0x200E or 0x200F or 0x061C or 0x06DD or >= 0x0600 and <= 0x0605;
+
     [Fact]
-    public void A_character_is_not_seen_by_what_Unicode_says_of_it_every_one_of_them_and_no_letter_is()
+    public void A_character_is_not_seen_by_what_Unicode_16_says_of_it_by_tables_carried_here_whatever_the_runtime_knows_and_four_letters_are_among_them()
     {
         static bool Ignorable(int point) => DefaultIgnorable.Any(r => point >= r.First && point <= r.Last);
-        // The letters drawn as nothing that have neither property.
-        static bool Empty(int point) => point is 0x2800 or 0x16FE4 or 0x1D159 or 0xFFFC;
+        // How many there are, from what Unicode 16.0.0 publishes and from nothing the code holds: 819,533 code points not assigned (Cn, the 66 noncharacters among them),
+        // 137,468 of private use (Co), 65 controls (Cc), 170 format characters (Cf); of the 4,174 with Default_Ignorable_Code_Point the 267 that are in none of those
+        // (U+034F, U+115F, U+1160, U+17B4, U+17B5, U+180B to U+180D, U+180F, U+3164, U+FE00 to U+FE0F, U+FFA0, U+E0100 to U+E01EF); and the four drawn as nothing.
+        const int notSeen = 819_533 + 137_468 + 65 + 170 + 267 + 4;
+        Assert.Equal(4174, DefaultIgnorable.Sum(r => r.Last - r.First + 1));
+        Assert.Equal("16.0.0", (string)typeof(AppText).GetField("Unicode", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)?.GetValue(null)!);
+        // The runtime's own tables are asked only where they are of that version: it knows the newest character of 16.0 and none of 17.0.
+        var runtime16 = CharUnicodeInfo.GetUnicodeCategory(0x1FAE9) != UnicodeCategory.OtherNotAssigned && CharUnicodeInfo.GetUnicodeCategory(0x1FAEA) == UnicodeCategory.OtherNotAssigned
+            && CharUnicodeInfo.GetUnicodeCategory(0x10D40) != UnicodeCategory.OtherNotAssigned;
         var (unseen, seen) = (0, 0);
         var missed = new List<string>();
-        for (var point = 0; point <= 0x10FFFF; point++)
+        for (var point = 0; point <= 0x10FFFF && missed.Count <= 20; point++)
         {
             if (point is >= 0xD800 and <= 0xDFFF) continue;   // half of a pair is no character
-            var category = CharUnicodeInfo.GetUnicodeCategory(point);
-            var expected = category is UnicodeCategory.Format or UnicodeCategory.Control or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned || Ignorable(point) || Empty(point);
-            var text = "a" + char.ConvertFromUtf32(point) + "b";
-            var number = "U+" + point.ToString("X4");
-            // In a name, a label, a reason: refused, and said by its number. A tab and the two ends of a line are not for this to refuse (a name has its own rule).
-            var hidden = AppText.Hidden(text);
-            var allowed = point is '\t' or '\n' or '\r';
-            if ((hidden == number) != (expected && !allowed) || AppText.Unseen(point) != expected) missed.Add($"{number} ({category}): Hidden {hidden ?? "null"}, Unseen {AppText.Unseen(point)}, expected {expected}");
-            // In a value that is sent: the same, but for what writing needs.
-            var sent = AppText.Hidden(text, sent: true);
-            if ((sent == number) != (expected && !allowed && !Written(point))) missed.Add($"{number} ({category}) sent: {sent ?? "null"}");
-            // And where a text is shown it never stands as itself.
-            if (expected && AppText.Shown(text).Contains(char.ConvertFromUtf32(point), StringComparison.Ordinal)) missed.Add($"{number} is shown as itself");
-            if (expected) unseen++;
+            var said = AppText.Unseen(point);
+            if (said) unseen++;
             else seen++;
-            if (missed.Count > 20) break;
+            var number = "U+" + point.ToString("X4");
+            if (runtime16)
+            {
+                var category = CharUnicodeInfo.GetUnicodeCategory(point);
+                var expected = category is UnicodeCategory.Format or UnicodeCategory.Control or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned || Ignorable(point) || point is 0x2800 or 0x16FE4 or 0x1D159 or 0xFFFC;
+                if (said != expected) missed.Add($"{number} ({category}): Unseen {said}, and Unicode 16 says {expected}");
+            }
+            var text = "a" + char.ConvertFromUtf32(point) + "b";
+            var allowed = point is '\t' or '\n' or '\r';
+            // In a name, a label, a reason: refused and said by its number, but for what writing needs. A tab and the two ends of a line are not for this to refuse (a name has its own rule).
+            var hidden = AppText.Hidden(text);
+            if ((hidden == number) != (said && !allowed && !Written(point))) missed.Add($"{number}: Hidden {hidden ?? "null"}, Unseen {said}");
+            // In a value that is sent: the same, but for what ordinary writing holds besides.
+            var sent = AppText.Hidden(text, sent: true);
+            if ((sent == number) != (said && !allowed && !Written(point) && !Ordinary(point))) missed.Add($"{number} sent: {sent ?? "null"}");
+            // And where a text is shown it never stands as itself, let through or not.
+            if (said && AppText.Shown(text).Contains(char.ConvertFromUtf32(point), StringComparison.Ordinal)) missed.Add($"{number} is shown as itself");
         }
         Assert.True(missed.Count == 0, string.Join("\n", missed));
-        Assert.True(unseen > 800_000 && seen > 140_000, $"{unseen} not seen, {seen} seen");
+        Assert.Equal((notSeen, 0x110000 - 0x800 - notSeen), (unseen, seen));
+
+        // By version, at fixed points: what 16.0 added is known, and what 17.0 added is not assigned here whatever the runtime says of it.
+        foreach (var assigned in new[] { 0x1FAE9, 0x10D40, 0x1C89, 0xA7CB, 0xA7DC, 0x2EBF0, 0x2EE5D, 0x323AF, 0x31350, 0x1FAF8, 0x0897 })
+            Assert.False(AppText.Unseen(assigned), "U+" + assigned.ToString("X4"));
+        foreach (var later in new[] { 0x1FAEA, 0x1FAF9, 0x1C8B, 0xA7CE, 0x2EE5E, 0x323B0, 0x0378, 0xFFFE, 0xFFFF, 0x1FFFE, 0x10FFFF, 0xFDD0, 0xFDEF })
+            Assert.True(AppText.Unseen(later), "U+" + later.ToString("X4"));
+        // Four letters are among them, and one mark that is counted with the letters of its script: drawn as nothing, and nobody reading sees them.
+        foreach (var filler in new[] { 0x115F, 0x1160, 0x3164, 0xFFA0 })
+        {
+            Assert.True(char.IsLetter(char.ConvertFromUtf32(filler), 0) && AppText.Unseen(filler), "U+" + filler.ToString("X4"));
+            Assert.Equal("U+" + filler.ToString("X4"), AppText.Hidden("a" + char.ConvertFromUtf32(filler) + "b", sent: true));
+        }
 
         // The ranges themselves, end to end, with the neighbours that are letters or marks and are seen.
         foreach (var (first, last) in DefaultIgnorable)
@@ -744,7 +784,8 @@ public class EngineeringApplicationSpecFourthReviewTests
                 Step(page, 4)["name"] = "Bo" + hidden + "ok";
                 Assert.Equal((number, AppRefused.HiddenCharacter), (number, Code(page)));
                 Assert.Equal((number, true), (number, AppActions.Read(Booking(n => Step(n)["body"]!["no" + hidden + "te"] = "ab")).Value == null));
-                Assert.Equal((number, true), (number, AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a" + hidden + "b")).Value == null));
+                // In a value that is sent, what ordinary writing holds is let through (and written out where it is shown); everything else is refused there too.
+                Assert.Equal((number, !Ordinary(char.ConvertToUtf32(point, 0))), (number, AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a" + hidden + "b")).Value == null));
                 Assert.Equal((number, true), (number, store.Propose(Writer, Booking(n => n["version"] = 2), "Two" + hidden + " are kept.", first.Spec.Digest).Value == null));
                 Assert.Equal((number, number), (number, AppText.Hidden("a" + hidden + "b")));
                 Assert.Equal((number, false), (number, AppActor.Of(place.Run.Run(), "worker:designer" + hidden).Fits));
@@ -795,7 +836,7 @@ public class EngineeringApplicationSpecFourthReviewTests
             ("dotnet", ["dnx", "cowsay"]), ("dotnet", ["tool", "run", "cowsay"]), ("dotnet", ["fsi", "{copy}/x.fsx"]), ("dotnet", ["build", "{copy}/App.csproj", "--some-new-option"]), ("msbuild", ["{copy}/a.proj", "/p:PreBuildEvent=calc"]),
             ("java", ["-javaagent:C:/evil.jar", "-jar", "{copy}/a.jar"]), ("java", ["-agentlib:jdwp=transport=dt_socket,server=y,address=*:5005", "-jar", "{copy}/a.jar"]), ("java", ["-agentpath:C:/evil.dll", "-jar", "{copy}/a.jar"]),
             ("java", ["-XX:OnOutOfMemoryError=calc", "-jar", "{copy}/a.jar"]), ("java", ["--source", "21", "{copy}/Main.java", "--some-new-option"]),
-            ("pnpm", ["dlx", "cowsay"]), ("yarn", ["dlx", "cowsay"]), ("npm", ["exec", "cowsay"]), ("npm", ["install", "cowsay"]), ("pnpm", ["add", "cowsay"]), ("pnpm", ["dev"]), ("bun", ["x", "cowsay"]), ("bun", ["create", "some-template"]), ("bun", ["exec", "calc"]),
+            ("pnpm", ["dlx", "cowsay"]), ("yarn", ["dlx", "cowsay"]), ("npm", ["exec", "cowsay"]), ("npm", ["install", "cowsay"]), ("pnpm", ["add", "cowsay"]), ("pnpm", ["exec", "cowsay"]), ("bun", ["x", "cowsay"]), ("bun", ["create", "some-template"]), ("bun", ["exec", "calc"]),
             ("go", ["run", "example.test/x@latest"]), ("go", ["install", "example.test/x@latest"]), ("go", ["run", "-exec", "calc", "./cmd"]), ("go", ["build", "-toolexec", "calc", "./..."]),
             ("deno", ["run", "--import-map", "map.json", "https://example.test/x.ts"]), ("deno", ["serve", "https://example.test/x.ts"]), ("deno", ["bench", "https://example.test/x.ts"]), ("deno", ["install", "-g", "npm:cowsay"]), ("deno", ["run", "--reload", "{copy}/x.ts"]),
             ("uv", ["run", "--with", "cowsay", "{copy}/x.py"]), ("uv", ["tool", "run", "cowsay"]), ("uv", ["run", "calc"]), ("pip", ["install", "cowsay"]), ("pip", ["download", "cowsay"]), ("cargo", ["install", "cowsay"]), ("cargo", ["run", "--config", "x"]),

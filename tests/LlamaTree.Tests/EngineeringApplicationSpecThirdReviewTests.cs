@@ -288,7 +288,7 @@ public class EngineeringApplicationSpecThirdReviewTests
             var preview = Ok(store.Diff(Owner, asked.Id, trusted, place.Run.Now));
             var seen = Seen(preview);
             Assert.All(hidden, h => Assert.False(seen.Contains(h, StringComparison.Ordinal), $"{what}: \"{h}\" is shown in\n{seen}"));
-            Assert.Contains("(not shown #1)", seen);
+            Assert.Contains("(not shown #1, ", seen);
             // The whole scenario as it is shown, too; and what is kept is the scenario itself.
             var whole = AppSecrets.Shown(preview.Spec);
             Assert.All(hidden, h => Assert.False(whole.Contains(h, StringComparison.Ordinal), $"{what}: \"{h}\" is shown in\n{whole}"));
@@ -301,11 +301,11 @@ public class EngineeringApplicationSpecThirdReviewTests
         // a value that is not shown has a number, the same wherever that value stands in the one view.
         string Shown(string password, AppSecrets.View? view = null) => (view ?? new AppSecrets.View()).Shown(JsonSerializer.Serialize(new { body = new { user = "ada", password } }))!;
         var one = new AppSecrets.View();
-        Assert.Equal(("""{"body":{"password":"(not shown #1)","user":"ada"}}""", """{"body":{"password":"(not shown #2)","user":"ada"}}""", """{"body":{"password":"(not shown #1)","user":"ada"}}"""),
+        Assert.Equal(("""{"body":{"password":"(not shown #1, 7 characters)","user":"ada"}}""", """{"body":{"password":"(not shown #2, 7 characters)","user":"ada"}}""", """{"body":{"password":"(not shown #1, 7 characters)","user":"ada"}}"""),
             (Shown("hunter2", one), Shown("hunter3", one), Shown("hunter2", one)));
         // And nothing of the value is in the mask: outside that view, two values are shown alike, so a mask can't be tried against a guess.
         Assert.Equal(Shown("hunter2"), Shown("hunter3"));
-        Assert.Equal("(not shown #1)", new AppSecrets.View().Mask("anything at all"));
+        Assert.Equal("(not shown #1, 15 characters, has blanks)", new AppSecrets.View().Mask("anything at all"));
         // The same in a change as the store shows it: what a step sent before and what it sends now are one view, so an unchanged password is seen to be unchanged.
         using (var changed = new Place())
         {
@@ -324,8 +324,8 @@ public class EngineeringApplicationSpecThirdReviewTests
         // Nothing that decides where a request goes is masked: a path is shown whole, a query's value is masked up to the next "&" and never across a "/".
         Assert.Equal("""{"path":"/a;token=abcd1234/b"}""", AppSecrets.Shown("""{"path":"/a;token=abcd1234/b"}"""));
         Assert.Equal("""{"path":"/reset/abcd1234efgh/next"}""", AppSecrets.Shown("""{"path":"/reset/abcd1234efgh/next"}"""));
-        Assert.Equal("""{"path":"/login?password=(not shown #1)&x=1"}""", AppSecrets.Shown("""{"path":"/login?password=hun;ter2&x=1"}"""));
-        Assert.Equal("""{"path":"/login?x=1&token=(not shown #1)/admin/delete"}""", AppSecrets.Shown("""{"path":"/login?x=1&token=abcd/admin/delete"}"""));
+        Assert.Equal("""{"path":"/login?password=(not shown #1, 3 characters);ter2&x=1"}""", AppSecrets.Shown("""{"path":"/login?password=hun;ter2&x=1"}"""));
+        Assert.Equal("""{"path":"/login?x=1&token=(not shown #1, 4 characters)/admin/delete"}""", AppSecrets.Shown("""{"path":"/login?x=1&token=abcd/admin/delete"}"""));
         Assert.Equal("""{"path":"/login?limit=5&sort=name"}""", AppSecrets.Shown("""{"path":"/login?limit=5&sort=name"}"""));
         // The names, by one rule: the whole name, written any way, against a list; not any word that happens to be in it.
         Assert.All(new[] { "password", "Password", "new_password", "newpassword", "passwordConfirm", "passwd", "pwd", "passcode", "pin", "loginPin", "otp", "secret", "clientSecret", "client_secret", "token", "tokens", "accessToken", "ACCESSTOKEN",
@@ -352,7 +352,7 @@ public class EngineeringApplicationSpecThirdReviewTests
         Assert.DoesNotContain("tok-typed-9", typedShown);
         Assert.Contains("Password", typedShown);
         // And in a window, the value a control by such a name is expected to hold.
-        Assert.Equal("""{"values":{"PasswordBox":"(not shown #1)","UserBox":"ada"}}""", AppSecrets.Shown("""{"values":{"PasswordBox":"hunter2","UserBox":"ada"}}"""));
+        Assert.Equal("""{"values":{"PasswordBox":"(not shown #1, 7 characters)","UserBox":"ada"}}""", AppSecrets.Shown("""{"values":{"PasswordBox":"hunter2","UserBox":"ada"}}"""));
         Assert.Contains("ada", AppSecrets.Shown("""{"values":{"PasswordBox":"hunter2","UserBox":"ada"}}"""));
         // What a refusal says of a change it will not approve shows no value either.
         var weaker = Ok(store.Propose(Writer, Booking(n => { n["version"] = 2; Step(n)["body"] = new JsonObject { ["password"] = "hunter2" }; }), "A sign-in.", first.Spec.Digest, record: place.Run.Now));
@@ -385,7 +385,7 @@ public class EngineeringApplicationSpecThirdReviewTests
     // ---------------------------------------------------------------- S-5: what is not seen, in what is sent and in what is shown
 
     [Fact]
-    public void The_joiners_writing_needs_are_sent_as_they_are_and_written_out_where_shown_and_are_refused_in_a_name_a_label_and_a_profiles_argument()
+    public void The_joiners_writing_needs_are_let_through_wherever_a_scenario_has_a_text_and_written_out_where_shown_and_are_refused_in_an_id_and_a_profiles_argument()
     {
         using var place = new Place();
         var (store, trusted) = (place.Store(), Trusted());
@@ -410,18 +410,23 @@ public class EngineeringApplicationSpecThirdReviewTests
         Assert.Contains("\\u200D", AppSecrets.Shown(shown.Spec));
         Assert.Contains("\u0645", AppSecrets.Shown(shown.Spec));   // and a letter that is seen is shown as the letter it is
 
-        // In what something is found or named by they are still refused: two labels, two names or two ids that read the same are then the same.
+        // In what something is found or named by they are let through too, the same for every field: a button in Persian is clicked by the name it has. They are
+        // written out wherever the name is shown. In a program's argument, and in an id, nothing that is not seen stands at all.
         foreach (var joiner in new[] { "\u200C", "\u200D", "\uFE0F" })
         {
-            Assert.Equal(AppRefused.HiddenCharacter, Refused(AppActions.Read(Booking(n => Step(n)["body"]!["no" + joiner + "te"] = "x"))));
+            Assert.Null(AppActions.Read(Booking(n => Step(n)["body"]!["no" + joiner + "te"] = "x")).Code);
             var page = Page();
             Step(page, 1)["label"] = "Start" + joiner + " (UTC)";
-            Assert.Equal(AppRefused.HiddenCharacter, Code(page));
+            Assert.Null(Code(page));
+            Assert.DoesNotContain(joiner, AppSecrets.Shown(Ok(AppActions.Read(page.ToJsonString()))), StringComparison.Ordinal);
             page = Page();
             Step(page, 4)["name"] = "Bo" + joiner + "ok";
-            Assert.Equal(AppRefused.HiddenCharacter, Code(page));
-            Assert.Equal(AppRefused.HiddenCharacter, Refused(store.Propose(Writer, Booking(n => n["version"] = 2), "Two" + joiner + " are kept.", first.Spec.Digest)));
+            Assert.Null(Code(page));
+            var reasoned = Ok(store.Propose(Writer, Booking(n => n["version"] = 2), "Two" + joiner + " are kept.", first.Spec.Digest));
+            Assert.DoesNotContain(joiner, Ok(store.Diff(Owner, reasoned.Id, trusted, place.Run.Now)).Reason, StringComparison.Ordinal);
+            Ok(store.Reject(Writer, reasoned.Id));
             Assert.Equal(AppRefused.LaunchTarget, new AppCommand(Tool, ["--name", "a" + joiner + "b"], ToolDigest).Problem("What starts it")?.Code);
+            Assert.False(new AppWho(AppActorRole.TestDesigner, "worker:designer" + joiner).Fits);
             // In a value that is typed or set they are let through, as in one that is sent.
             page = Page();
             Step(page, 1)["value"] = "a" + joiner + "b";

@@ -581,29 +581,31 @@ public class EngineeringApplicationSpecSecondReviewTests
         Assert.Null(Code(Labelled("Name", "x y")));
         // The marks of direction, the characters of no width, the controls of the second set, a tag; and the letters that are drawn as nothing (the Hangul fillers,
         // the empty Braille pattern), the joiner of marks, the Khmer vowels nobody writes, a mark of how music is set.
-        string[] unseen = ["\u202E", "\u202A", "\u202D", "\u2066", "\u2067", "\u2069", "\u200E", "\u200F", "\u061C", "\u200B", "\u2060", "\uFEFF", "\u00AD", "\u0085", "\u0080", "\u009F", "\U000E0041",
+        string[] unseen = ["\u202E", "\u202A", "\u202D", "\u2066", "\u2067", "\u2069", "\u2060", "\uFEFF", "\u0085", "\u0080", "\u009F", "\U000E0041",
             "\u3164", "\u115F", "\u1160", "\uFFA0", "\u2800", "\u034F", "\u17B4", "\u17B5", "\U0001D173", "\U0001D17A"];
-        // What writing needs and nobody sees: the two joiners, and the selectors of how a character is drawn. Refused in a name, a label and an id; let through in a value that is sent or expected back.
+        // What ordinary writing holds and nobody sees: the marks of direction that are no override, the space of no width, the soft hyphen. Refused in a name and a label; let through in a value that is sent or expected back.
+        string[] ordinary = ["\u200E", "\u200F", "\u061C", "\u200B", "\u00AD"];
+        // What writing needs and nobody sees: the two joiners, and the selectors of how a character is drawn. Let through wherever a scenario has a text, a label and a field's name among them (a button in Persian is clicked by its name).
         string[] written = ["\u200C", "\u200D", "\uFE00", "\uFE0F", "\U000E0100", "\U000E0101", "\U000E01EF"];
-        foreach (var hidden in unseen.Concat(written))
+        foreach (var hidden in unseen.Concat(ordinary).Concat(written))
         {
             var number = char.ConvertToUtf32(hidden, 0).ToString("X4");
-            var sent = written.Contains(hidden);
-            Assert.Equal((number, AppRefused.HiddenCharacter), (number, Code(Labelled("Na" + hidden + "me", "x"))));
+            var (named, sent) = (written.Contains(hidden), written.Contains(hidden) || ordinary.Contains(hidden));
+            Assert.Equal((number, named ? null : AppRefused.HiddenCharacter), (number, Code(Labelled("Na" + hidden + "me", "x"))));
             Assert.Equal((number, sent ? null : AppRefused.HiddenCharacter), (number, Code(Labelled("Name", "x" + hidden + "y"))));
             // Wherever it stands in a step: a value sent, a name in what is sent, a value expected, a name expected.
             Assert.Equal((number, sent ? null : AppRefused.HiddenCharacter), (number, AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a" + hidden + "b")).Code));
-            Assert.Equal((number, AppRefused.HiddenCharacter), (number, Refused(AppActions.Read(Booking(n => Step(n)["body"]!["no" + hidden + "te"] = "ab")))));
+            Assert.Equal((number, named ? null : AppRefused.HiddenCharacter), (number, AppActions.Read(Booking(n => Step(n)["body"]!["no" + hidden + "te"] = "ab")).Code));
             Assert.Equal((number, sent ? null : AppRefused.HiddenCharacter), (number, AppActions.Read(Booking(n => Step(n)["expect"]!["json"]!["code"] = "over" + hidden + "lap")).Code));
             Assert.Equal((number, true), (number, AppActions.Read(Booking(n => Step(n, 1)["path"] = "/book" + hidden + "ings")).Value == null));   // a path is refused as a path already
             Assert.Equal((number, sent), (number, AppText.Hidden("a" + hidden + "b", sent: true) == null));
             // In what it is shown as when it is sent, too: the same JSON, with the character written as JSON writes one.
             Assert.DoesNotContain(hidden, AppSecrets.Shown(JsonSerializer.Serialize(new { note = "a" + hidden + "b" }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))!, StringComparison.Ordinal);
             Assert.Equal("a" + hidden + "b", (string?)JsonNode.Parse(AppSecrets.Shown(JsonSerializer.Serialize(new { note = "a" + hidden + "b" }))!)!["note"]);
-            Assert.Equal((number, true), (number, AppActions.Read(Booking(n => Step(n)["expect"]!["json"]!["co" + hidden + "de"] = "overlap")).Value == null));   // a field's name is refused as a name already
+            Assert.Equal((number, true), (number, AppActions.Read(Booking(n => Step(n)["expect"]!["json"]!["co" + hidden + "de"] = "overlap")).Value == null));   // a field that is expected is said by a plain name
             // And where a text is shown it is written out as its number, never left to act.
             Assert.DoesNotContain(hidden, AppText.Shown("a" + hidden + "b"), StringComparison.Ordinal);
-            Assert.Equal(hidden, AppText.Hidden("a" + hidden + "b") is { } found ? char.ConvertFromUtf32(Convert.ToInt32(found[2..], 16)) : null);
+            Assert.Equal(named ? null : hidden, AppText.Hidden("a" + hidden + "b") is { } found ? char.ConvertFromUtf32(Convert.ToInt32(found[2..], 16)) : null);
         }
         var said = AppActions.Read(Labelled("Na\u202Eme\u200B", "x\u0085y").ToJsonString());
         Assert.Contains("steps.a.label", said.Why);
