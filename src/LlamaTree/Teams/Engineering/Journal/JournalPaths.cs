@@ -13,14 +13,14 @@ namespace LlamaTree.Teams.Engineering.Journal;
 /// On Windows the name is asked of the system for the opened folder (GetFinalPathNameByHandle), which follows
 /// junctions and links at every level, gives a substituted or mapped drive as what it stands for, and gives every
 /// part by its long name. Elsewhere links are followed part by part (<see cref="OriginPaths.Real(string, bool?)"/>).
-/// Whether two names differ only by the case of their letters is not asked of the file system: on Windows they are
-/// taken as one, elsewhere as two.
+/// Whether two names differ only by the case of their letters: on Windows they are taken as one. Elsewhere each part
+/// of a folder's name is given as its own folder lists it (<see cref="Listed"/>), so that on a volume that does not
+/// tell capitals apart (macOS by default) two spellings of one folder come to the one name the volume has for it,
+/// and on a volume that does, two folders stay two. What is not undone is another way of composing the same letters
+/// (an accent written as one character or as two), which such a volume may also take as one.
 /// </remarks>
 internal static class JournalPaths
 {
-    // A shape only as yet (fourth review).
-    internal static string Listed(string path) => path;
-
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
 
@@ -80,13 +80,45 @@ internal static class JournalPaths
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return Thing.Unknown; }
     }
 
+    /// <summary>
+    /// <paramref name="path"/> with each of its parts spelled as the folder above it lists it, where that folder has
+    /// no entry spelled as given and exactly one that differs only by the case of its letters: the file system's own
+    /// answer for a name it found without telling capitals apart. A part that is listed as given, that is not
+    /// there, or whose folder can't be listed stays as given.
+    /// </summary>
+    internal static string Listed(string path)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var root = Path.GetPathRoot(full) ?? "";
+        var at = root;
+        foreach (var part in full[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var name = part;
+            try
+            {
+                string? other = null;
+                var (exact, others) = (false, 0);
+                foreach (var entry in Directory.EnumerateFileSystemEntries(at.Length == 0 ? "." : at))
+                {
+                    var listed = Path.GetFileName(entry);
+                    if (string.Equals(listed, part, StringComparison.Ordinal)) { exact = true; break; }
+                    if (string.Equals(listed, part, StringComparison.OrdinalIgnoreCase)) (other, others) = (listed, others + 1);
+                }
+                if (!exact && others == 1) name = other!;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+            at = at.Length == 0 ? name : Path.Combine(at, name);
+        }
+        return at.Length == 0 ? full : at;
+    }
+
     /// <summary>The final name of a folder that is there; null when the system won't give one.</summary>
     private static string? Surely(string folder)
     {
         try
         {
             if (OperatingSystem.IsWindows()) return Asked(folder) is { } final ? Path.TrimEndingDirectorySeparator(final) : null;
-            return Path.TrimEndingDirectorySeparator(OriginPaths.Real(folder, links: true));
+            return Path.TrimEndingDirectorySeparator(Listed(OriginPaths.Real(folder, links: true)));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
     }
@@ -96,6 +128,36 @@ internal static class JournalPaths
         try { return File.ReadLines(file).FirstOrDefault() ?? ""; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
+
+    /// <summary>
+    /// Where the Git folder at <paramref name="own"/> says its working folder is (core.worktree in its config), as a
+    /// full path; null when it says nothing of the kind or its config can't be read. That is Git's own note pointing
+    /// back at a checkout whose ".git" is a file and which is no worktree: one made with a separate Git folder, and a
+    /// submodule's.
+    /// </summary>
+    private static string? WorkTreeOf(string own)
+    {
+        try
+        {
+            var core = false;
+            foreach (var raw in File.ReadLines(Path.Combine(own, "config")))
+            {
+                var line = raw.Trim();
+                if (line.StartsWith('[')) { core = line.StartsWith("[core]", StringComparison.OrdinalIgnoreCase); continue; }
+                if (!core || line.IndexOf('=') is not (> 0 and var eq) || !line[..eq].Trim().Equals("worktree", StringComparison.OrdinalIgnoreCase)) continue;
+                var value = line[(eq + 1)..].Trim();
+                if (value.Length >= 2 && value[0] == '"' && value[^1] == '"') value = value[1..^1].Replace("\\\\", "\\").Replace("\\\"", "\"");
+                return value.Length == 0 ? null : Path.GetFullPath(value, own);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        return null;
+    }
+
+    /// <summary>Whether the Git folder at <paramref name="own"/>, which is no worktree's, says that the checkout at <paramref name="at"/> (a final name) is its working folder.</summary>
+    private static bool PointsBack(string own, string at) =>
+        WorkTreeOf(own) is { } tree && At(tree) == Thing.Folder && Surely(tree) is { } named
+        && string.Equals(named, at, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     /// <summary>
     /// What a repository is known by: the final name of the folder Git keeps it in, which all its worktrees share;
@@ -110,10 +172,13 @@ internal static class JournalPaths
     /// file names a folder under the repository's "worktrees", and that folder's "gitdir" file names this very
     /// worktree's ".git" back. A ".git" file is in the worktree, where whatever works there can rewrite it; the note
     /// that points back is in the repository's own folder, where it can't. A link that holds one way only says
-    /// nothing, and there is then no identity to go by. What this cannot tell is a folder made to look like a
+    /// nothing, and there is then no identity to go by. The same goes for a checkout whose ".git" is a file and that
+    /// is no worktree (a separate Git folder, a submodule): the Git folder it names has to say, in its own config,
+    /// that this folder is its working folder (core.worktree). A ".git" file that merely names some repository's
+    /// Git folder makes the folder nothing of that repository's. What this cannot tell is a folder made to look like a
     /// repository of its own (a ".git" folder made inside a checkout, a ".git" file changed into one): that comes to
     /// another identity, not to none, which is why the host gives the main checkout it knows
-    /// (<see cref="EngineeringJournal.ProjectKey(string, string)"/>, <see cref="Main"/>).
+    /// (<see cref="EngineeringJournal.ProjectKey"/>, <see cref="MainCheckout"/>).
     /// </remarks>
     public static string? Identity(string folder, out string? why)
     {
@@ -154,7 +219,9 @@ internal static class JournalPaths
                 default: return No(out why, "The worktree's commondir can't be read now.");
             }
             if (Surely(common) is not { } repository) return No(out why, "The system gives no final name for the repository's Git folder now.");
-            if (ReferenceEquals(common, own)) return repository;
+            // No worktree: a Git folder kept apart from its checkout, which has to name this checkout back.
+            if (ReferenceEquals(common, own))
+                return PointsBack(own, at) ? repository : No(out why, "The checkout's .git file names a Git folder that does not name this folder back as its working folder: it is not shown to be a checkout of that repository.");
             // A worktree: the repository's own note of it has to name this very worktree back, and to lie where Git keeps such notes.
             var same = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             if (Surely(own) is not { } admin || !string.Equals(Path.GetDirectoryName(admin), Path.Combine(repository, "worktrees"), same))
@@ -192,6 +259,21 @@ internal static class JournalPaths
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { why = "The main checkout's folder is not a path."; return null; }
         if (At(full) != Thing.Folder || Surely(full) is not { } top) { why = "The main checkout's folder is not there, or can't be reached now."; return null; }
         var git = Path.Combine(top, ".git");
+        if (At(git) == Thing.File)
+        {
+            // A main checkout whose Git folder is kept elsewhere (a separate Git folder, a submodule's checkout): followed as carefully as a worktree's.
+            if (FirstLine(git) is not { } line || !line.StartsWith("gitdir:", StringComparison.Ordinal) || line["gitdir:".Length..].Trim() is not { Length: > 0 } named)
+            { why = "The .git file at the top of the folder given as the main checkout doesn't say where its Git folder is, or can't be read now."; return null; }
+            string own;
+            try { own = Path.GetFullPath(named, top); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { why = "The main checkout's .git file names something that is not a path here."; return null; }
+            if (At(own) != Thing.Folder) { why = "The Git folder the main checkout's .git file names is not there, or can't be reached now."; return null; }
+            if (At(Path.Combine(own, "commondir")) != Thing.Absent) { why = "The folder given as the repository's main checkout is a worktree of it, not its main checkout."; return null; }
+            if (!PointsBack(own, top)) { why = "The Git folder the main checkout's .git file names does not name that folder back as its working folder."; return null; }
+            if (Surely(own) is { } apart) return apart;
+            why = "The system gives no final name for the repository's Git folder now.";
+            return null;
+        }
         if (At(git) != Thing.Folder) { why = "The folder given as the repository's main checkout has no Git folder of its own at its top."; return null; }
         if (Surely(git) is { } final) return final;
         why = "The system gives no final name for the repository's Git folder now.";

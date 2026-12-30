@@ -48,7 +48,7 @@ internal sealed partial class EngineeringStore(string dataFolder)
         var path = PathOf(run.RunId);
         if (Newer(path) is { } theirs)
             throw new InvalidOperationException($"This run was saved by a newer LlamaTree (format {theirs}; this one writes {EngineeringRun.CurrentSchema}), so it's left as it is.");
-        if ((Beyond(path) ?? Beyond(JsonFile.BackupPath(path))) is { } beyond)
+        if ((Beyond(path) ?? (Whole(path) ? null : Beyond(JsonFile.BackupPath(path)))) is { } beyond)
             throw new InvalidOperationException($"This run was saved by a newer LlamaTree ({beyond}), so it's left as it is.");
         MakeFolder(Path.GetDirectoryName(path)!);
         // The first time a run kept in an earlier format is written in this one, the file as that LlamaTree left it is
@@ -87,7 +87,7 @@ internal sealed partial class EngineeringStore(string dataFolder)
                     problems.Add($"The engineering run {id} was saved by a newer LlamaTree (format {theirs}), so it isn't shown here. It's kept as it is.");
                     continue;
                 }
-                if ((Beyond(path) ?? Beyond(JsonFile.BackupPath(path))) is { } beyond)
+                if ((Beyond(path) ?? (Whole(path) ? null : Beyond(JsonFile.BackupPath(path)))) is { } beyond)
                 {
                     problems.Add($"The engineering run {id} was saved by a newer LlamaTree ({beyond}), so it isn't shown here. It's kept as it is.");
                     continue;
@@ -199,8 +199,8 @@ internal sealed partial class EngineeringStore(string dataFolder)
     /// was judged by (<see cref="CheckPolicy.Version"/>). Such a run is neither opened nor written over: read as this
     /// version's, what it says would be taken for something else, and saved again, what this one doesn't know would be lost.
     /// Null when there is nothing of the kind (also when there's no file, or it can't be parsed). Asked of the run's
-    /// file and of the copy before it alike: the copy is what is read when the file is gone, and what the next save
-    /// would put aside for good.
+    /// file, and of the copy before it only where the copy is what would be read (<see cref="Whole"/>: the file is
+    /// gone or is not JSON): a copy that is beyond keeps nobody from a file that can be read.
     /// </summary>
     private static string? Beyond(string path)
     {
@@ -213,6 +213,12 @@ internal sealed partial class EngineeringStore(string dataFolder)
             static int? Number(JsonElement of, string name) => of.ValueKind == JsonValueKind.Object && of.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : null;
             static int Rules(JsonElement of, string list) =>
                 of.ValueKind == JsonValueKind.Object && of.TryGetProperty(list, out var items) && items.ValueKind == JsonValueKind.Array ? items.EnumerateArray().Select(i => Number(i, "policyVersion") ?? 0).DefaultIfEmpty(0).Max() : 0;
+            // The same for the rules a result was judged by: "99" would read as the rules of before, and 99.0 as a file that can't be parsed.
+            static bool Unread(JsonElement of, string list) =>
+                of.ValueKind == JsonValueKind.Object && of.TryGetProperty(list, out var items) && items.ValueKind == JsonValueKind.Array
+                && items.EnumerateArray().Any(i => i.ValueKind == JsonValueKind.Object && i.TryGetProperty("policyVersion", out var v) && v.ValueKind != JsonValueKind.Null && (v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out _)));
+            if (Unread(root, "evidence") || root.TryGetProperty("preflight", out var tried) && Unread(tried, "checks"))
+                return "a result in it says which rules it was judged by in a way this one doesn't read";
             // A version said any other way than as a whole number ("3", 3.0) is not one this LlamaTree reads: never read past as though unsaid.
             if (root.TryGetProperty("references", out var references) && references.ValueKind == JsonValueKind.Object && references.TryGetProperty("version", out var said) && said.ValueKind != JsonValueKind.Null
                 && (said.ValueKind != JsonValueKind.Number || !said.TryGetInt32(out _)))
@@ -226,6 +232,18 @@ internal sealed partial class EngineeringStore(string dataFolder)
         {
             return null;
         }
+    }
+
+    /// <summary>Whether the file at <paramref name="path"/> is there and is one JSON object: what is read as the run, and not passed over for the copy before it.</summary>
+    private static bool Whole(string path)
+    {
+        if (!File.Exists(path)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            return doc.RootElement.ValueKind == JsonValueKind.Object;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException) { return false; }
     }
 
     /// <summary>The format the file at <paramref name="path"/> says it is in; null when there's no file, it can't be parsed, or it doesn't say.</summary>

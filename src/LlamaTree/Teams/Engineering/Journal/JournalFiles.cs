@@ -221,18 +221,19 @@ internal class JournalFiles
 
     public virtual void Delete(string path) => File.Delete(path);
 
-    /// <summary>Whether <paramref name="folder"/> lies under this account's own folder, which the system already keeps from others.</summary>
-    protected virtual bool UnderProfile(string folder)
-    {
-        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return profile.Length > 0 && JournalPaths.Inside(folder, profile);
-    }
-
     /// <summary>
-    /// The folder, made if it isn't there, and for this account only: on macOS and Linux by its mode, also when it
-    /// was there already and open to others; on Windows, where a folder under the account's own is already kept
-    /// from others, by a list of its own naming this account alone when it lies anywhere else.
+    /// The folder, made if it isn't there, and for this account only, wherever it lies: on macOS and Linux by its
+    /// mode (0700); on Windows by a list of its own that names this account alone and takes nothing over from the
+    /// folder above. Also under the account's own folder: what lies there is not kept from everyone else by that
+    /// alone (a group a sandbox runs as can be given reading on the account's application data).
     /// </summary>
+    /// <remarks>
+    /// A folder that was there already with wider access gets the same: its list is replaced by the one naming this
+    /// account alone, and what it took over from above is cut off. On Windows the files and folders in it that
+    /// took their access from it take the new one with that; one that was given access of its own, by name, keeps
+    /// that entry (nothing here writes such a file). On macOS and Linux the mode of the folder is set; the files in
+    /// it are each written for this account alone already, and nobody else can reach into the folder.
+    /// </remarks>
     public virtual void MakeFolder(string folder)
     {
         const UnixFileMode mine = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
@@ -244,7 +245,6 @@ internal class JournalFiles
         }
         var made = !Directory.Exists(folder);
         if (made) Directory.CreateDirectory(folder);
-        if (UnderProfile(folder)) return;
         var info = new DirectoryInfo(folder);
         var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
         var acl = made ? new System.Security.AccessControl.DirectorySecurity() : info.GetAccessControl();
