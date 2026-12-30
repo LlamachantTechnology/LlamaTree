@@ -713,4 +713,46 @@ public class EngineeringApplicationJudgmentTests
         Assert.Empty(crossed.Attempts);
         Assert.NotEqual(AppFact.Passed, crossed.State);
     }
+
+    // ---- in words ----
+
+    [Fact]
+    public void Every_judgment_and_what_a_repair_may_be_given_is_explained_in_the_same_words_each_time()
+    {
+        const string head = "booking.overlap version 1 (feature, required)";
+        var short12 = Result[..12];
+
+        // A pass: what it rests on.
+        Assert.Equal($"{head} passed on the candidate {short12}. All 4 things it expects were seen on the build that was asked about and compared here with what was approved, in 1 go that went to the end and put away what was started. Nothing failed: there is nothing to repair.",
+            One(Seen(Feature, Candidate(), "go-1")).Explanation);
+
+        // A failure seen once, then twice: what failed, with what was expected and seen, and why a repair may or may not be given.
+        const string failure = "At unchanged/json.count the approved scenario expects 1 and 2 was seen";
+        Assert.Equal($"{head} failed on the candidate {short12}. {failure}, in 1 go: nothing shows it failing on the commit the run started from. No repair is started yet: the failure was seen in one go. It has to be seen again, in a new go from a new fixture, before a writer is given it.",
+            One(Seen(Feature, Candidate(), "go-1", (Count, "2"))).Explanation);
+        AppEvidence[] two = [Seen(Feature, Candidate(), "go-1", (Count, "2")), Seen(Feature, Candidate(), "go-2", (Count, "2"))];
+        Assert.Equal($"{head} failed on the candidate {short12}. {failure}, in 2 goes: nothing shows it failing on the commit the run started from. A bounded repair may be given it: unchanged/json.count failed on the build that was asked about, in two goes of their own, and the change owes it.",
+            One(two).Explanation);
+        Assert.Contains("The app doesn't do what the required scenario booking.overlap expects: at unchanged/json.count, expected 1 and saw 2. 1 of 1 failures not known before this change (unchanged/json.count). A bounded repair may be given it: unchanged/json.count failed on the build that was asked about, in two goes of their own, and the change owes it.",
+            Decide(Judge(Feature, Candidate(), two)).Notes);
+
+        // Another build answering: which, and that nothing is decided.
+        var stale = Seen(Feature, Candidate(), "go-1", (Count, "2")) with { Observed = new AppObserved(Sha("an older process"), Builds(Starts)[Profile]) };
+        Assert.Equal($"{head} couldn't be judged on the candidate {short12}. In the go go-1 on the result: The build that answered ({Builds(Starts)[Profile][..19]}) is not the one that was asked about ({Builds(Result)[Profile][..19]}): another build of the application answered. Nothing it showed counts for or against the build asked about, and nothing is decided until that one is run. No repair is started: another build answered, which shows nothing of the one asked about. The scenario is to be run again, in a new go, against the build that was asked about.",
+            One(stale).Explanation);
+
+        // Goes that don't agree: neither is picked.
+        Assert.Equal($"{head} couldn't be judged on the candidate {short12}. unchanged/json.count held in one go and failed in another on the result, on the same build and the same scenario. Neither go is picked: a person has to look at why they differ. No repair is started: the goes don't agree, and a person has to look at why before anyone is asked to change the code.",
+            One(Seen(Feature, Candidate(), "go-1"), two[1]).Explanation);
+
+        // A refactor: what is new and what was there before, each for itself.
+        var refactor = Pinned(AppIntent.Refactor);
+        var judged = Only(Judge(refactor, Candidate(), [Seen(refactor, Candidate(), "go-1", (Status, "201"), (Count, "2")), Seen(refactor, Candidate(), "go-2", (Status, "201"), (Count, "2"))],
+            [Seen(refactor, Starting(), "base-1", (Status, "201")), Seen(refactor, Starting(), "base-2", (Status, "201"))]));
+        Assert.Equal($"booking.overlap version 1 (refactor, required) failed on the candidate {short12}. "
+            + "At contained/status the approved scenario expects 409 and 201 was seen, in 2 goes: it failed on the commit the run started from too (201 was seen there). "
+            + "At unchanged/json.count the approved scenario expects 1 and 2 was seen, in 2 goes: new with this change: it held on the commit the run started from. "
+            + "A bounded repair may be given it: unchanged/json.count failed on the build that was asked about, in two goes of their own, and the change owes it.", judged.Explanation);
+        Assert.Equal("1 of 2 failures not known before this change (unchanged/json.count). " + judged.Repair.Why, judged.Fact.Why);
+    }
 }
