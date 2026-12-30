@@ -211,13 +211,6 @@ internal static class AppRepairCode
     public const string NeedsPerson = "needsPerson";
 }
 
-/// <summary>What a driver says of itself that it is able to say in evidence.</summary>
-internal static class AppSays
-{
-    /// <summary>It tells a field that was looked for and was not there from one that is there as null (<see cref="AppAssertion.Absent"/>).</summary>
-    public const string Absent = "absent";
-}
-
 /// <summary>
 /// Whether a scenario's failure may be given to a bounded repair, as data for whoever schedules: this decides
 /// nothing itself and starts nothing.

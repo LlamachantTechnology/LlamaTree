@@ -77,11 +77,11 @@ internal static class AppJudging
     public static AppTarget Troubled(this AppTarget target, AppPinned pinned, string go, string trouble, long? sequence = null) =>
         target.Go(pinned, go, sequence ?? Next(target), v => v with { Trouble = trouble });
 
-    /// <summary>What was delivered, as the go that delivered it: the caller says which go that was. The driver is one that tells a field that isn't there from one that is null, and says so.</summary>
-    public static AppObservation Delivered(AppEvidence e) => AppObservation.Of(e, e.InvocationId, says: [AppSays.Absent]);
+    /// <summary>What was delivered, as the go that delivered it: the caller says which go that was. What the driver can say is the evidence's own to say (<see cref="Seen"/> says it tells a field that isn't there from one that is null).</summary>
+    public static AppObservation Delivered(AppEvidence e) => AppObservation.Of(e, e.InvocationId);
 
-    /// <summary>The same from a driver that says nothing of what it is able to say.</summary>
-    public static AppObservation Unmarked(AppEvidence e) => AppObservation.Of(e, e.InvocationId);
+    /// <summary>The same from a driver that says nothing of what it is able to say: the evidence says none of it.</summary>
+    public static AppObservation Unmarked(AppEvidence e) => AppObservation.Of(e with { Says = [] }, e.InvocationId);
 
     /// <summary>The target with <paramref name="goes"/> started by the host for <paramref name="pinned"/>, in that order, after any it has.</summary>
     public static AppTarget Hosting(this AppTarget target, AppPinned pinned, params string[] goes) =>
@@ -117,7 +117,7 @@ internal static class AppJudging
         Assert.All(otherwise.Keys, name => Assert.Contains(assertions, a => a.Step + "/" + a.Id == name));
         return new AppEvidence("evidence-" + go, target.RunId, target.TaskId, target.AttemptId, go, target.Purpose, target.Commit, target.Tree, target.Base, target.Target, target.LandingId,
             spec.Id, spec.Version, spec.Digest, pinned.Environment, spec.Profile, spec.ProfileVersion!.Value, spec.Driver, spec.DriverVersion!.Value,
-            new AppObserved(Started(go), Built(target.Commit, go)), assertions, AppCompletion.Complete, AppCleanup.Complete, [], At);
+            new AppObserved(Started(go), Built(target.Commit, go)), assertions, AppCompletion.Complete, AppCleanup.Complete, [], At) { Says = [AppSays.Absent] };
     }
 
     /// <summary>The evidence with one thing it reports changed.</summary>

@@ -247,45 +247,67 @@ public class EngineeringApplicationJudgmentThirdReviewTests
     }
 
     [Fact]
-    public void A_value_longer_than_evidence_keeps_is_too_long_at_that_thing_and_the_rest_of_the_delivery_is_read()
+    public void A_text_longer_than_evidence_keeps_is_compared_by_its_beginning_its_length_and_its_digest()
     {
-        var before = Starting().Go(Feature, "base-1", 1);
-        var target = Candidate().Go(Feature, "go-1", 2).Go(Feature, "go-2", 3);
-        string Long(string go) => Seen(Feature, target, go).With(Count, a => a with { Actual = "\"" + new string('x', 5000) + "\"", Outcome = AssertionOutcome.Failed }).ToJson().ToJsonString();
-        Assert.Null(AppEvidence.Read(Long("go-1")).Value);
+        var whole = new string('x', 5000);
+        static string Json(string text) => JsonValue.Create(text)!.ToJsonString();
+        static AppCut Of(string text) => new(text.Length, "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text))));
+        var (kept, cut) = (Json(whole[..3000]), Of(whole));
+        string At(string id, string expected, string? actual = null, AppCut? of = null, string driver = AppDriverName.Http) => AppJudge.Compare(driver, id, expected, actual ?? kept, says: true, cut: of ?? cut);
 
-        var read = AppObservation.Read(Long("go-1"), "go-1", Scenario);
+        // A text expected exactly holds exactly when it is as long as the whole was and has its digest.
+        Assert.Equal(AppCompare.Held, At("json.code", Json(whole)));
+        Assert.Equal(AppCompare.Held, At("json.code", new JsonObject { ["equals"] = whole }.ToJsonString()));
+        Assert.Equal(AppCompare.Held, At("value.BookingResult", Json(whole), driver: AppDriverName.Desktop));
+        Assert.Equal(AppCompare.Held, AppJudge.Compare(AppDriverName.Http, "json.code", """{"captured":"note"}""", kept, new Dictionary<string, string> { ["note"] = Json(whole) }, says: true, cut: cut));
+        // As long and another text; another length; the beginning that was kept is not how it begins; and only the beginning, which is not the text.
+        Assert.Equal(AppCompare.Failed, At("json.code", Json(whole[..4999] + "y")));
+        Assert.Equal(AppCompare.Failed, At("json.code", Json(whole + "x")));
+        Assert.Equal(AppCompare.Failed, At("json.code", Json(whole), Json(new string('y', 3000))));
+        Assert.Equal(AppCompare.Failed, At("json.code", Json(whole[..3000])));
+        Assert.Equal(AppCompare.Failed, At("json.code", Json(whole), of: cut with { Sha256 = Of("another").Sha256 }));
+        // Anything else expected is settled by its being a text.
+        Assert.Equal(AppCompare.Held, At("json.code", """{"type":"string"}"""));
+        foreach (var other in new[] { """{"type":"number"}""", """{"absent":true}""", "null", "7", "true", """{"items":[],"order":"any"}""", """{"captured":"none"}""" })
+            Assert.True(At("json.code", other) == AppCompare.Failed, other);
+        // What a step keeps is used by later steps whole, and the whole of it is not there: not compared. A page's count is no text at all.
+        Assert.Equal(AppCompare.NotComparable, At("capture.id", """{"field":"id"}"""));
+        Assert.Equal(AppCompare.NotComparable, At("visible.1", """{"role":"alert"}""", driver: AppDriverName.Browser));
 
-        // Read, with what was too long said for the thing it was seen at: how long, and a digest of it.
-        Assert.NotNull(read.Evidence);
+        // A whole delivery with such a text is read like any other (the record keeps it), and the thing is compared, not left out.
+        var target = Candidate().Go(Feature, "go-1", 2).Go(Feature, "go-2", 3).Go(Feature, "go-3", 4);
+        AppEvidence Long(string go) => Seen(Feature, target, go).With(Count, a => a with { Actual = kept, Cut = cut, Outcome = AssertionOutcome.Failed });
+        var read = AppObservation.Read(Long("go-1").ToJson().ToJsonString(), "go-1", Scenario);
         Assert.Null(read.Problem);
-        Assert.Equal(Count, Assert.Single(read.TooLong!).Key);
-        Assert.Contains("5002 characters", read.TooLong![Count]);
-        Assert.Contains("sha256:", read.TooLong[Count]);
-        Assert.Equal("go-1", read.Evidence!.InvocationId);
-        // The rest of it is compared like any other delivery's, and that one thing is neither held nor failed.
-        AppJudgment Judged(params string[] goes) => Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], target, [.. goes.Select(go => AppObservation.Read(Long(go), go, Scenario))], before, [Delivered(Seen(Feature, before, "base-1"))]));
-        var one = Only(Judged("go-1"));
+        Assert.Equal(cut, read.Evidence!.Assertions.Single(a => a.Step + "/" + a.Id == Count).Cut);
+        AppJudgment Judged(params AppObservation[] seen) => Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], target, seen));
+        var one = Only(Judged(read));
         Assert.Empty(one.Rejected);
-        var attempt = Assert.Single(one.Attempts);
-        Assert.Equal(AppCompare.TooLong, attempt.Assertions.Single(c => c.Name == Count).Result);
-        Assert.All(attempt.Assertions.Where(c => c.Name != Count), c => Assert.Equal(AppCompare.Held, c.Result));
-        Assert.Equal(AppFact.Inconclusive, one.State);
-        Assert.Contains(AppReason.TooLong, Codes(one));
-        Assert.DoesNotContain(AppReason.Unreadable, Codes(one));
-        // Where the starting commit showed something that could be compared, twice of this is a failure like anything no longer seen.
-        var two = Only(Judged("go-1", "go-2"));
+        Assert.Equal(AppCompare.Failed, Assert.Single(one.Attempts).Assertions.Single(c => c.Name == Count).Result);
+        // A text where a count is expected, in two goes: a failure like any other, shown as the beginning it is with how long the whole was.
+        var two = Only(Judged(read, Delivered(Long("go-2"))));
         Assert.True(two.State == AppFact.Failed, two.Explanation);
         Assert.Equal([(Count, AppFindingKind.New, 2)], Found(two));
-        Assert.Contains("5002 characters", two.Findings[0].Actual);
-        // Anything else wrong with the delivery, and it is the unreadable delivery it was.
-        var cut = Long("go-1");
-        var broken = AppObservation.Read(cut[..^1], "go-1", Scenario);
-        Assert.Equal((null, null), (broken.Evidence, broken.TooLong));
-        Assert.NotNull(broken.Problem);
-        var unknown = JsonNode.Parse(cut)!.AsObject();
-        unknown["verdict"] = "passed";
-        Assert.Null(AppObservation.Read(unknown.ToJsonString(), "go-1", Scenario).Evidence);
+        Assert.Contains("5000 characters", two.Findings[0].Actual);
+        Assert.Contains("5000 characters", two.Explanation);
+        Assert.True(two.Repair.Eligible);
+        // Where a text is all that is expected, it holds, and the go passes.
+        var texts = Pinned(s => { s["intent"] = AppIntent.Feature; s["steps"]![1]!["expect"]!["json"]!["count"] = JsonNode.Parse("""{ "type": "string" }"""); });
+        var passed = Only(Ask(new AppJudgeRequest(true, [new AppAsked(texts)], Candidate().Go(texts, "go-1", 2),
+            [Delivered(Seen(texts, Candidate(), "go-1").With(Count, a => a with { Actual = kept, Cut = cut, Outcome = AssertionOutcome.Held }))])));
+        Assert.True(passed.State == AppFact.Passed, passed.Explanation);
+
+        // A text too long that isn't said to be cut is refused, as it was, and nothing reads it another way: a bad delivery, which counts against its own go.
+        var raw = Seen(Feature, target, "go-2").With(Count, a => a with { Actual = Json(whole), Outcome = AssertionOutcome.Failed }).ToJson().ToJsonString();
+        var refused = AppObservation.Read(raw, "go-2", Scenario);
+        Assert.Null(refused.Evidence);
+        Assert.NotNull(refused.Problem);
+        var after = Only(Judged(Delivered(Seen(Feature, target, "go-1")), refused));
+        Assert.Equal(AppFact.Inconclusive, after.State);
+        Assert.Equal([AppReason.Unreadable, AppReason.Unsuperseded], Codes(after));
+        Assert.Equal(AppFact.Passed, Only(Judged(Delivered(Seen(Feature, target, "go-1")), refused, Delivered(Seen(Feature, target, "go-3")))).State);
+        // Nothing of the stand-in is left: an observation says nothing of lengths of its own.
+        Assert.Null(typeof(AppObservation).GetProperty("TooLong"));
     }
 
     // ---- J-5: a driver that can't say what was not there ----
@@ -334,9 +356,12 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             Assert.Empty(result.Findings);
             Assert.False(result.Repair.Eligible);
             Assert.Contains("doesn't say that it tells", result.Explanation);
-            // The marker itself from a driver that doesn't say it can use it is no more.
+            // The marker itself from a driver that doesn't say it can use it is not whole evidence: the record refuses it.
             var marked = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target, [Unmarked(Old("go-1").With(Count, a => a with { Absent = true }))])));
-            Assert.Equal(AppFact.Inconclusive, marked.State);
+            Assert.Equal((AppFact.Inconclusive, AppReason.Unreadable), (marked.State, Assert.Single(marked.Rejected).Code));
+            // What the driver can say is the evidence's own word, read from the evidence and from nowhere else: nobody who passes a delivery on can say it for the driver.
+            Assert.Null(typeof(AppObservation).GetProperty("Says"));
+            Assert.DoesNotContain(typeof(AppObservation).GetMethods(), m => m.GetParameters().Any(p => p.Name == "says"));
             // From a driver that says it can, each is what it says.
             var said = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target, [Delivered(Old("go-1").With(Count, a => a with { Absent = expects.Contains("absent") }))])));
             Assert.True(said.State == AppFact.Passed, $"{expects}, said: {said.State} {said.Explanation}");

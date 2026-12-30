@@ -781,15 +781,16 @@ public class EngineeringApplicationJudgmentTests
             var both = Only(Judge(pinned, Candidate(), [Go("go-1", true), Go("go-2", false)]));
             Assert.Equal(AppFact.Inconclusive, both.State);
             Assert.Contains(AppReason.Contradictory, Codes(both));
-            // From a driver that doesn't say it tells the two apart a null is neither, whatever it marks and whatever it calls it: no pass, and no failure for a writer.
-            foreach (var marked in new[] { false, true })
-            {
-                var unsaid = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], Candidate(), [Unmarked(Go("go-1", marked)), Unmarked(Go("go-2", marked))])));
-                Assert.True(unsaid.State == AppFact.Inconclusive, $"{expects}, marked {marked}, nothing said: {unsaid.State}");
-                Assert.Contains(AppReason.NotComparable, Codes(unsaid));
-                Assert.Empty(unsaid.Findings);
-                Assert.All(unsaid.Attempts, a => Assert.Equal(AppCompare.NotComparable, a.Assertions.Single(c => c.Name == Code).Result));
-            }
+            // From a driver that doesn't say it tells the two apart (the evidence's own word) a null is neither, whatever it calls it: no pass, and no failure for a writer.
+            var unsaid = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], Candidate(), [Unmarked(Go("go-1", false)), Unmarked(Go("go-2", false))])));
+            Assert.True(unsaid.State == AppFact.Inconclusive, $"{expects}, nothing said: {unsaid.State}");
+            Assert.Contains(AppReason.NotComparable, Codes(unsaid));
+            Assert.Empty(unsaid.Findings);
+            Assert.All(unsaid.Attempts, a => Assert.Equal(AppCompare.NotComparable, a.Assertions.Single(c => c.Name == Code).Result));
+            // And "absent" from such a driver is not whole evidence: the record refuses it, and nothing of that delivery is gone by.
+            var marked = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], Candidate(), [Unmarked(Go("go-1", true))])));
+            Assert.Equal((AppFact.Inconclusive, AppReason.Unreadable), (marked.State, Assert.Single(marked.Rejected).Code));
+            Assert.Empty(marked.Attempts);
             // Something that is there where nothing or null is expected fails as before.
             var there = Only(Judge(pinned, Candidate(), [Seen(pinned, Candidate(), "go-1", (Code, "\"overlap\"")), Seen(pinned, Candidate(), "go-2", (Code, "\"overlap\""))]));
             Assert.Equal((AppFact.Failed, Code, true), (there.State, there.Fact.Assertion, there.Repair.Eligible));
