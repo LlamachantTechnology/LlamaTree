@@ -484,4 +484,27 @@ public partial class EngineeringApplicationSessionTests
         Assert.True(removed == true && thrown == null);
         Assert.False(Directory.Exists(whole));
     }
+
+    // ---------------------------------------------------------------- a package manager, started for real
+
+    // Added after the change, when node was found on the computer this was written on: against the code as it stood the session refuses the manager's own
+    // script as a path outside its folder (the first test of this file holds that rule by itself). Where there is no node, nothing is run and that is said.
+    [BookingSampleFact]
+    public async Task Npm_as_the_profile_reader_asks_for_it_is_started_by_the_session()
+    {
+        // Found along PATH by hand: the reader's own look for a bare name (AppExecutables.Resolve) refuses node, because the command it tries has no file for node to run.
+        var found = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(Path.IsPathFullyQualified).Select(folder => Path.Combine(folder, OperatingSystem.IsWindows() ? "node.exe" : "node")).FirstOrDefault(File.Exists);
+        var node = found == null ? null : new AppFileRef(Teams.Engineering.Journal.JournalPaths.Final(found), AppExecutables.DigestOf(Teams.Engineering.Journal.JournalPaths.Final(found)) ?? "");
+        var npm = node == null ? null : Path.Combine(Path.GetDirectoryName(node.Name)!, "node_modules", "npm", "bin", "npm-cli.js");
+        if (npm == null || !File.Exists(npm)) { Say("No node with npm beside it on this computer: not run."); return; }
+        // Read by the profile reader, as any profile is: node by its whole path with its digest, and npm's own script beside it.
+        var scenario = Approved(p => p["build"] = new System.Text.Json.Nodes.JsonObject { ["executable"] = node!.Name, ["digest"] = node.Digest, ["arguments"] = Texts(npm, "run", "build") });
+        var report = await RunAsync(Host(), await RequestAsync(scenario: scenario), (_, _) => Task.CompletedTask);
+        Say(report);
+        Say(report.BuildOutput ?? "");
+        // The sample is no node project, so npm ends with an error of its own (no package.json). What is held here: it was npm that ran, started by the session.
+        Assert.Equal((AppSessionOutcome.BuildFailed, AppSessionReason.BuildExit), (report.Outcome, report.Reason));
+        Assert.Contains("package.json", report.Why + report.BuildOutput);
+    }
 }
