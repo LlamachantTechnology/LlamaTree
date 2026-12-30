@@ -231,7 +231,7 @@ internal static class PullRequestTriage
         foreach (var run in (d.Unstarted ?? []).Where(r => r is { RunId: not null } && !failures.Any(f => f.RunId == r.RunId)).GroupBy(r => r.RunId, StringComparer.Ordinal).Select(g => g.First()))
         {
             var key = Canonical.Digest("prCheck.unstartedRun", new JsonObject { ["run"] = run.RunId });
-            failures.Add(new(key, GitHubJson.Shown(run.Workflow, 80) is { Length: > 0 } workflow ? workflow : "(a workflow run)", "github-actions", PrCheckState.Failed, PrRequiredBy.Unknown, PrFailureKind.Configuration,
+            failures.Add(new(key, GitHubJson.ShownName(run.Workflow, 80) is { Length: > 0 } workflow ? workflow : "(a workflow run)", "github-actions", PrCheckState.Failed, PrRequiredBy.Unknown, PrFailureKind.Configuration,
                 [PrTriageEvidence.RunStartupFailure], "GitHub says this workflow run could not be started: none of its jobs ran. It is of how the checks are set up.", false, d.Current ? PrRepairHold.Kind : PrRepairHold.NotCurrent, null, null,
                 Canonical.Digest("prFailure", new JsonObject { ["link"] = d.Link, ["head"] = d.Head, ["run"] = run.RunId, ["attempt"] = run.Attempt }), [], run.RunId, run.Attempt, PrCheckTie.Unknown));
         }

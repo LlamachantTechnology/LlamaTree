@@ -115,7 +115,7 @@ internal sealed class FeedbackCase
 
     public FeedbackCase Cut(string source, string state = PrSourceState.Truncated, string? reason = null)
     {
-        Short[source] = new(source, state, reason ?? (state == PrSourceState.Truncated ? "pageLimit" : state), "It was not read to the end.");
+        Short[source] = new(source, state, reason ?? state switch { PrSourceState.Truncated => "pageLimit", PrSourceState.Offline => "noAnswer", PrSourceState.RateLimited => "rateLimit", _ => state }, "It was not read to the end.");
         return this;
     }
 

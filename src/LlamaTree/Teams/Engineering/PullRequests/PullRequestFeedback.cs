@@ -30,7 +30,12 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// and review threads whole. The conversation is not among those: a comment on no line is never a request, and
 /// anyone can write more there than is read. Where a request's sources were not read whole nothing is proposed and
 /// <see cref="PrFeedbackSorted.NotRead"/> says which, by the reader's own word, and whether reading again can help;
-/// what was missed may be a stranger's, and the reading does not say whose it is, so it is taken to be anyone's.
+/// what was missed is taken to be anyone's unless the reading accounts for it. It does for a thread read cut short
+/// whose unlisted comments are all in the list of review comments (<see cref="PrObservation.BeyondCut"/>) with none
+/// of them by a named reviewer or by LlamaTree itself: that thread is a request as it was listed. It does for a list
+/// of comments cut short beside threads read whole (<see cref="PrObservation.ReviewCommentsNotRead"/>): a thread all
+/// of whose comments were read is whole. It does for a list of threads cut short where every comment that was read
+/// is in a listed thread. Of reviews cut short nothing accounts, and nothing is proposed.
 /// Requests of different reviewers in one hunk of a file are one question for the lead whichever side of the diff
 /// each is on. Anything short of that is shown, asked about or left, with why.
 /// </para>
@@ -208,15 +213,17 @@ internal static partial class PullRequestFeedback
         bool Whole(string source) => s.Sources.Any(x => x.Source == source && x.State == PrSourceState.Complete);
         // A draft rests on reviews, comments on lines and review threads. The conversation is not among them: a comment on no line is never a request, and anyone
         // can write more there than is read. Whether a piece is gone for good is said only when everything was read, the conversation too.
-        var requestsRead = Whole(PrSource.Reviews) && Whole(PrSource.ReviewComments) && Whole(PrSource.Threads);
-        var complete = requestsRead && Whole(PrSource.Conversation);
+        var complete = Whole(PrSource.Reviews) && Whole(PrSource.ReviewComments) && Whole(PrSource.Threads) && Whole(PrSource.Conversation);
         string[] spoken = [PrSource.Reviews, PrSource.ReviewComments, PrSource.Threads, PrSource.Conversation];
         var unread = spoken.Where(x => !Whole(x)).Select(x => s.Sources.FirstOrDefault(y => y.Source == x) is { } y ? y : new PrSourceStatus(x, PrSourceState.NotRead, null, null)).ToList();
-        var readingAgainHelps = unread.Where(u => u.Source != PrSource.Conversation).All(PullRequestChecks.ClearsByReadingAgain);
+        var (reviewsWhole, commentsWhole, threadsWhole) = (Whole(PrSource.Reviews), Whole(PrSource.ReviewComments), Whole(PrSource.Threads));
+        // Whether reading again can help is the reader's word for each source.
+        bool Later(PrSourceStatus u) => PullRequestChecks.ClearsByReadingAgain(u, o);
+        var readingAgainHelps = unread.Where(u => u.Source != PrSource.Conversation).All(Later);
         IReadOnlyList<string> notRead = [.. unread.Select(u => $"{u.Source} ({u.Reason ?? u.State}): "
             + (u.Source == PrSource.Conversation ? "comments on no line were not all read; no request is among those, and nothing is held back for it."
-                : PullRequestChecks.ClearsByReadingAgain(u) ? "not read whole this time; what is missing could be a named reviewer's later word, so nothing is proposed until it is read again."
-                : "not read whole, and reading again will not change that (there is more than one reading reads, or GitHub does not answer it to this account). What is missing could be a named reviewer's later word, and whose it is is not known, so nothing is proposed: a person has to read it on GitHub."))];
+                : Later(u) ? "not read whole this time. A request whose review, thread or comments could not all be accounted for is not proposed until it is read again."
+                : "not read whole, and reading again will not change that (there is more than one reading reads, or GitHub does not answer it to this account). A request whose review, thread or comments could not all be accounted for is not proposed: what is missing could be a named reviewer's later word, so a person has to read it on GitHub."))];
 
         var (reason, why) = s.Lifecycle == PrLifecycle.Merged ? (PrChecksReason.Merged, "The pull request was merged.")
             : s.Lifecycle != PrLifecycle.Open ? (PrChecksReason.Closed, "The pull request was closed.")
@@ -272,11 +279,26 @@ internal static partial class PullRequestFeedback
         var conversation = Readable(o.Conversation, c => c.Id, c => Read(c.Author, c.Body), FeedbackKind.Comment, true);
         var threads = Readable(o.Threads, t => t.Id, t => t.CommentIds != null && t.Version != null, FeedbackKind.Thread, true);
 
-        string Shown(GitHubAuthor author) => GitHubJson.Shown(author.Login, 100) is { Length: > 0 } name ? name : "(no name)";
+        string Shown(GitHubAuthor author) => GitHubJson.ShownName(author.Login, 100) is { Length: > 0 } name ? name : "(no name)";
         PrQuoted Quote(string from, GitHubAuthor author, GitHubBody body, string? path = null, int? line = null) => PrQuoted.Of(from, body.Text, body.Digest, body.Cut, path, line, author: author, trusted: trusted.Contains(author.Id));
 
         // ---- threads of comments on lines
         var threaded = new HashSet<string>(StringComparer.Ordinal);
+        // ---- what a cut left unread, as far as the reading accounts for it
+        // The comments a thread read cut short did not list, where the list of review comments has every one of them (so with who wrote each); null where that is not known.
+        IReadOnlyList<GitHubReviewComment>? Rest(GitHubThread t)
+        {
+            if (!commentsWhole) return null;
+            try { return o.BeyondCut(t) is { } rest && rest.All(c => c is { Id: not null, Author.Id: not null }) ? rest : null; }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { return null; }
+        }
+        var beyond = threads.Values.Where(t => t.Cut).ToDictionary(t => t.Id, Rest, StringComparer.Ordinal);
+        var inThreads = threads.Values.SelectMany(t => t.CommentIds.Where(id => id != null)).Concat(beyond.Values.Where(b => b != null).SelectMany(b => b!.Select(c => c.Id))).ToHashSet(StringComparer.Ordinal);
+        IReadOnlyList<GitHubUnreadComment>? unreadComments = null;
+        if (!commentsWhole && threadsWhole) try { unreadComments = o.ReviewCommentsNotRead; } catch (Exception ex) when (ex is not OutOfMemoryException) { }
+        // Every draft rests on the reviews read whole, and on every comment on a line being in a thread that was listed: the comments whole or each one left unread known by its
+        // thread, and no comment that was read in no listed thread while the list of threads was cut (then there is a thread nobody listed, which may be another reviewer's on the same lines).
+        var requestsRead = reviewsWhole && (commentsWhole || unreadComments != null) && (threadsWhole || commentsWhole && comments.Keys.All(inThreads.Contains));
         Piece Thread(GitHubThread t)
         {
             var ids = t.CommentIds.Where(id => id != null).ToList();
@@ -291,7 +313,10 @@ internal static partial class PullRequestFeedback
             var asked = found.Where(c => c != null && trusted.Contains(c.Author.Id)).Select(c => c!).ToList();
             var also = found.Where(c => c != null && !trusted.Contains(c.Author.Id)).Select(c => c!).ToList();
             var self = bots.Contains(author.Id);
-            var answered = !self && found.LastOrDefault(c => c != null && (trusted.Contains(c.Author.Id) || bots.Contains(c.Author.Id))) is { } last && bots.Contains(last.Author.Id);
+            // A thread read cut short is whole for this only where everything it did not list is at hand and none of it is by a named reviewer or by LlamaTree itself:
+            // then the request is what was listed. Otherwise their later word, or LlamaTree's own answer, may be in what was not weighed.
+            var accounted = !t.Cut || beyond.GetValueOrDefault(t.Id) is { } unlisted && !unlisted.Any(c => trusted.Contains(c.Author.Id) || bots.Contains(c.Author.Id));
+            var answered = accounted && !self && found.LastOrDefault(c => c != null && (trusted.Contains(c.Author.Id) || bots.Contains(c.Author.Id))) is { } last && bots.Contains(last.Author.Id);
             var @class = root == null || review != null && review.Author.Id != author.Id ? PrFeedbackClass.Unknown : reviewState switch
             {
                 PrReviewState.ChangesRequested => Asks(root.Body) ? PrFeedbackClass.Question : PrFeedbackClass.RequestedChange,
@@ -373,7 +398,7 @@ internal static partial class PullRequestFeedback
                 : names.Any(x => Within(exclusions, x, StringComparison.OrdinalIgnoreCase) || PrFeedbackProtected.Never(x, project) || PrFeedbackProtected.NamedOnly(x, project) && !scope.Contains(x, StringComparer.Ordinal)
                     || Guard(x, project) != null && !PrFeedbackProtected.NamedOnly(x, project) && !Named(scope, x)) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.ProtectedRename)
                 : !Within(scope, file) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.OutOfScope)
-                : !requestsRead ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete)
+                : !requestsRead || !accounted ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete)
                 : (PrFeedbackDisposition.Propose, PrFeedbackReason.InScope);
 
             // The version is of the request: where it is, how it stands on GitHub, and what the named reviewers wrote. Nothing anyone else writes is in it.
@@ -404,6 +429,8 @@ internal static partial class PullRequestFeedback
         foreach (var t in threads.Values)
         {
             foreach (var id in t.CommentIds.Where(id => id != null)) threaded.Add(id);
+            // What a cut thread did not list is the thread's own, and no piece beside it.
+            if (beyond.GetValueOrDefault(t.Id) is { } rest) foreach (var c in rest) threaded.Add(c.Id);
             Add(FeedbackKind.Thread, t.Id, () => Thread(t));
         }
 
@@ -571,7 +598,8 @@ internal static partial class PullRequestFeedback
         var description = o.Pull.Body is { Text: not null, Digest: not null } said ? said : null;
         if (moreByOthers > 0) why += $" {moreByOthers.ToString(System.Globalization.CultureInfo.InvariantCulture)} more pieces by people you did not name are not listed here; nothing a reviewer you named wrote was left out for them.";
         var describedCredential = description is { Text.Length: > 0 } && PrShown.Credential(description.Text, description.Cut) != false;
-        if (!requestsRead && notRead.Count > 0) why += " Nothing is proposed, since not everything a request rests on was read: " + string.Join(" ", notRead.Where(x => !x.StartsWith(PrSource.Conversation, StringComparison.Ordinal)));
+        var heldBack = pieces.Any(p => p.Ref.Kind == FeedbackKind.Thread && p.Disposition == PrFeedbackDisposition.AskPerson && p.Reason == PrFeedbackReason.Incomplete);
+        if ((!requestsRead || heldBack) && notRead.Any(x => !x.StartsWith(PrSource.Conversation, StringComparison.Ordinal))) why += (requestsRead ? " Something is held back" : " Nothing is proposed") + ", since not everything a request rests on was read: " + string.Join(" ", notRead.Where(x => !x.StartsWith(PrSource.Conversation, StringComparison.Ordinal)));
         return new(state, reason, why, complete, s.Link, head, s.Base, s.Fingerprint, items, [.. proposals.Take(MaxProposals)], [.. requests.Take(MaxRequests)], gone)
         {
             DescriptionRead = description != null, DescriptionMentions = PrMention.In(description?.Text, describedCredential),

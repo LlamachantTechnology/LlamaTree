@@ -109,7 +109,7 @@ internal sealed record PrQuoted(string From, string Text, string Digest, bool Cu
             less = true;
         }
         return new(from, kept, digest ?? "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text))), cut || less, path, line is > 0 ? line : null, clean.Sum(c => c.Removed),
-            author?.Id, author == null ? null : GitHubJson.Shown(author.Login, 100), trusted);
+            author?.Id, author == null ? null : GitHubJson.ShownName(author.Login, 100), trusted);
     }
 
     /// <summary>The text for a page: every character that means something to HTML written as its entity.</summary>

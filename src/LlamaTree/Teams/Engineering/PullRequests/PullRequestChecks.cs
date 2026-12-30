@@ -29,15 +29,18 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// last stands where the reading says when each began. Ids are never read as an order.
 /// </para>
 /// <para>
-/// When a go at a run began is not in the reading; only when each of its jobs began is. So a go is placed between
-/// the earliest and the latest beginning of the jobs listed for it, and one run's last go is before another's only
-/// where the latest of the one is before the earliest of the other. A go at the failed jobs alone that also lists
-/// the jobs it did not go at again, with the time they first began, is thereby as early as its first go and as late
-/// as what really ran in it, and is never before a run in between: both stand, and a failure in it is not lost.
+/// When a go at a run began is GitHub's own word for the go (<see cref="PrRunAttempt.StartedAt"/>), where the reading
+/// has it: the last goes at two runs are in the order they began in, so a go at an older run again is the later word
+/// for certain, whatever jobs it lists. Where it is not said of both (a reading kept from before), only when each job
+/// began is known: a go is then placed between the earliest and the latest beginning of the jobs listed for it, and
+/// one run's last go is before another's only where the latest of the one is before the earliest of the other. A go
+/// at the failed jobs alone that also lists the jobs it did not go at again, with the time they first began, is
+/// thereby as early as its first go and is never before a run in between: both stand, and a failure in it is not lost.
 /// Where two runs of one workflow cannot be put in order this way or by GitHub's numbers, what they came to is
 /// held together and anything but the same is <see cref="PrCheckState.Mixed"/>, never a pass. UNVERIFIED about
-/// GitHub, and gone by all the same: that a job's beginning is at or after the beginning of the go it ran in and
-/// that jobs wait in a queue no longer than runs are apart; whether a go at the failed jobs lists the others, and
+/// GitHub, and gone by all the same: that an earlier go, asked for by its number, answers with its own beginning and not the latest go's (the reader's
+/// note); that a job's beginning is at or after the beginning of the go it ran in and that jobs wait in a queue no
+/// longer than runs are apart (only where a go's own beginning is not said); whether a go at the failed jobs lists the others, and
 /// with which times; that the numbers of the runs of one workflow count up; that GitHub goes by the latest of an
 /// app's check runs of one name; that a required check which was skipped is met.
 /// </para>
@@ -49,7 +52,10 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// not known then (<see cref="PrChecksDecision.ReviewsRead"/>). A source it does rest on that was not read whole
 /// keeps it from passing: where reading again can change that the next thing is to read again
 /// (<see cref="PrChecksReason.SourceIncomplete"/>), and where it cannot (more than one reading reads, something
-/// GitHub does not answer to this account) a person has to look (<see cref="PrChecksReason.SourceLimit"/>).
+/// GitHub does not answer to this account) a person has to look (<see cref="PrChecksReason.SourceLimit"/>). Which
+/// of the two it is is the reader's to say and is not worked out here: <see cref="GitHubCut.Clears"/> of the source
+/// in <see cref="PrObservation.Cuts"/>, and for a reading kept from before that was said, the reader's own table of
+/// reasons (<see cref="GitHubClears.Of"/>), where a reason nobody knows promises nothing.
 /// </para>
 /// <para>
 /// A name is the one required only letter for letter. A reading shows a name with what can't be seen taken out, so
@@ -110,6 +116,7 @@ internal static class PullRequestChecks
                 ["freshness"] = ask.Freshness, ["askedHead"] = ask.Head, ["askedBase"] = ask.Base,
                 ["changed"] = ask.ChangedPaths == null ? null : FactRules.Set(ask.ChangedPaths.Where(p => p != null).Distinct(StringComparer.Ordinal)),
                 ["paths"] = FactRules.Set((o?.Runs ?? []).Where(r => r is { RunId: not null }).Select(r => r.RunId + "\n" + r.Path).Distinct(StringComparer.Ordinal)),
+                ["cuts"] = FactRules.Set((o?.Cuts ?? []).Where(x => x is { Source: not null }).Select(x => x.Source + ":" + x.Clears).Distinct(StringComparer.Ordinal)),
                 ["details"] = FactRules.Set((o?.Details ?? []).Where(x => x is { Source: not null }).Select(x => x.Source + ":" + x.State).Distinct(StringComparer.Ordinal)),
                 ["policy"] = policy == null ? null : new JsonObject
                 {
@@ -223,13 +230,12 @@ internal static class PullRequestChecks
     private static readonly string[] Said = [PrSource.Reviews, PrSource.ReviewComments, PrSource.Conversation, PrSource.Threads];
 
     /// <summary>
-    /// Whether a source that was not read whole may be whole the next time it is read: it was not reached, the host
-    /// did not answer, or this reading ran out of requests, time or the host's allowance. Not where there is more of
-    /// it than one reading reads (pages, bytes, runs, comments, checks), where GitHub refuses it to this account, or
-    /// where it is something this LlamaTree does not read.
+    /// Whether a source that was not read whole may be whole the next time it is read, with nothing changed: the
+    /// reader's word for that source (<see cref="GitHubCut.Clears"/>), and where the reading has none, what the
+    /// reader's table makes of the source's reason (<see cref="GitHubClears.Of"/>). Nothing of it is decided here.
     /// </summary>
-    internal static bool ClearsByReadingAgain(PrSourceStatus source) => source.State is PrSourceState.Offline or PrSourceState.RateLimited or PrSourceState.NotRead
-        || source.State == PrSourceState.Truncated && source.Reason is "requestLimit" or "timeLimit" or "rateLimit";
+    internal static bool ClearsByReadingAgain(PrSourceStatus source, PrObservation? observation) =>
+        ((observation?.Cuts ?? []).FirstOrDefault(c => c != null && c.Source == source.Source)?.Clears ?? GitHubClears.Of(source.Reason)) == GitHubClears.Later;
 
     private static string Cut(string text, int max) => text.Length <= max ? text : text[..(char.IsHighSurrogate(text[max - 2]) ? max - 2 : max - 1)] + "…";
 
@@ -422,7 +428,10 @@ internal static class PullRequestChecks
                     // when its jobs began says when. Never by the number alone: an older run gone at again is the newer word.
                     bool ByNumber(string a, string b) => goes.GetValueOrDefault(a) is { Attempt: <= 1 } && workflowOf.GetValueOrDefault(a) is { } of && of == workflowOf.GetValueOrDefault(b)
                         && orderOf.TryGetValue(a, out var first1) && orderOf.TryGetValue(b, out var second1) && first1 < second1;
-                    bool Before(string a, string b) => ByNumber(a, b) || !ByNumber(b, a) && Began(a) is { } first2 && Began(b) is { } second2 && first2.Latest < second2.Earliest;
+                    // Where the reading says when both goes began, that is the order; where it does not say it of both, only what the jobs' own times leave no doubt of.
+                    bool Before(string a, string b) => ByNumber(a, b) || !ByNumber(b, a) && (goes.GetValueOrDefault(a)?.StartedAt is { } began1 && goes.GetValueOrDefault(b)?.StartedAt is { } began2
+                        ? began1 < began2
+                        : Began(a) is { } first2 && Began(b) is { } second2 && first2.Latest < second2.Earliest);
                     var last = same.Where(r => !same.Any(b => b != r && Before(r, b))).ToList();
                     foreach (var runId in last)
                     {
@@ -632,7 +641,7 @@ internal static class PullRequestChecks
         Of(Order);
         // Only what the checks rest on. What was said on the pull request is not among it: whoever can comment can make there be more of that than is read.
         var rested = Rested.Where(x => PrSource.Observed.Contains(x) && !Whole(x)).ToList();
-        var unclearing = rested.Where(x => s.Sources.FirstOrDefault(y => y.Source == x) is { } y && !ClearsByReadingAgain(y)).ToList();
+        var unclearing = rested.Where(x => s.Sources.FirstOrDefault(y => y.Source == x) is { } y && !ClearsByReadingAgain(y, o)).ToList();
         if (unclearing.Count > 0)
             Because(PrChecksReason.SourceLimit, $"Not everything the checks rest on was read ({string.Join(", ", rested)}), and reading again will not change that for {string.Join(", ", unclearing)}: there is more of it than one reading reads, or GitHub does not answer it to this account. What is missing could be a failure. A person has to look on GitHub.");
         else if (rested.Count > 0)

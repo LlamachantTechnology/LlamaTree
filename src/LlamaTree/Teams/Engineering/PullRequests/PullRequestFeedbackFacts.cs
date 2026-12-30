@@ -323,9 +323,12 @@ internal sealed record PrFeedbackSorted(string State, string? Reason, string Why
     public int MoreRequests { get; init; }
     public int Malformed { get; init; }
     /// <summary>
-    /// Whether everything a draft rests on was read whole: reviews, comments on lines and review threads. The
-    /// conversation is not among them (a comment on no line is never a request), so however much is written there,
-    /// and however much of it is left unread, takes no draft away. Without this nothing is proposed.
+    /// Whether what every draft rests on is accounted for: the reviews were read whole, and every comment on a line
+    /// that was read is in a thread that was listed, the comments on lines whole or every one left unread known by
+    /// its thread (<see cref="PrObservation.ReviewCommentsNotRead"/>). The conversation is not among it (a comment on
+    /// no line is never a request). Without this nothing is proposed. With it, a single thread may still be held back:
+    /// one read cut short whose unlisted comments are not all at hand, or hold something by a named reviewer or by
+    /// LlamaTree itself (<see cref="PrObservation.BeyondCut"/>), and one that lists a comment that was not read.
     /// </summary>
     public bool RequestsRead { get; init; }
     /// <summary>

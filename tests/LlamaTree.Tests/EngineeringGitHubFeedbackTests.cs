@@ -210,7 +210,8 @@ public class EngineeringGitHubFeedbackTests
         { "fileNotInTheChange", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.AskPerson, PrFeedbackReason.LocationUnknown },
         { "movedTwice", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.AskPerson, PrFeedbackReason.AmbiguousMove },
         { "noLine", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.AskPerson, PrFeedbackReason.NoLocation },
-        { "commentsTruncated", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete },
+        // The list of comments was cut, the threads were read whole and every comment of this thread was read: the request is accounted for.
+        { "commentsTruncated", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.Propose, PrFeedbackReason.InScope },
         // The conversation is no request's: its not being read whole takes no draft away.
         { "conversationTruncated", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.Propose, PrFeedbackReason.InScope },
         { "threadCommentNotRead", null, PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete },

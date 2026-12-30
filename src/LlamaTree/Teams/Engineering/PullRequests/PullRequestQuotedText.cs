@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Text;
+using LlamaTree.Git.GitHub;
 using LlamaTree.Teams.Engineering.Journal;
 
 namespace LlamaTree.Teams.Engineering.PullRequests;
@@ -43,7 +44,8 @@ internal static class PrShown
 
     private static string Short(string? name)
     {
-        var text = Fold(name).Replace('\n', ' ').Trim();
+        // The reader's own way for a name first (neither joiner kept), then everything else that isn't seen.
+        var text = Fold(GitHubJson.ShownName(name, int.MaxValue / 2)).Replace('\n', ' ').Trim();
         if (text.Length > MaxName) text = text[..(char.IsHighSurrogate(text[MaxName - 2]) ? MaxName - 2 : MaxName - 1)] + "…";
         return text;
     }

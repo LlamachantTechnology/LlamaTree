@@ -89,12 +89,12 @@ public class EngineeringGitHubChecksThirdReviewTests
     [Theory]
     [InlineData(PrSource.Checks, PrSourceState.Truncated, "pageLimit", false)]
     [InlineData(PrSource.Actions, PrSourceState.Truncated, "runLimit", false)]
-    [InlineData(PrSource.Statuses, PrSourceState.Truncated, "byteLimit", false)]
+    [InlineData(PrSource.Statuses, PrSourceState.Truncated, "byteLimit", true)]
     [InlineData(PrSource.Checks, PrSourceState.Denied, "http403", false)]
     [InlineData(PrSource.Actions, PrSourceState.Unsupported, "noCredential", false)]
-    [InlineData(PrSource.Checks, PrSourceState.Offline, "offline", true)]
+    [InlineData(PrSource.Checks, PrSourceState.Offline, "noAnswer", true)]
     [InlineData(PrSource.Statuses, PrSourceState.RateLimited, "rateLimit", true)]
-    [InlineData(PrSource.Actions, PrSourceState.Truncated, "requestLimit", true)]
+    [InlineData(PrSource.Actions, PrSourceState.Truncated, "requestLimit", false)]
     [InlineData(PrSource.Pull, PrSourceState.Truncated, "timeLimit", true)]
     public void A_source_the_checks_rest_on_that_was_not_read_whole_asks_for_another_reading_only_where_that_can_help(string source, string state, string reason, bool clears)
     {

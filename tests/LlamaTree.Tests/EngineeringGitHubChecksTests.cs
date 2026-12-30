@@ -291,7 +291,7 @@ public class EngineeringGitHubChecksTests
         // Only what the checks rest on. What was said on the pull request takes nothing from them (the third review's tests).
         foreach (var source in new[] { PrSource.Pull, PrSource.Checks, PrSource.Statuses, PrSource.Actions })
             foreach (var state in PrSourceState.All.Where(s => s != PrSourceState.Complete))
-                data.Add($"source:{source}:{state}", HostedFact.Unknown, state is PrSourceState.Offline or PrSourceState.RateLimited or PrSourceState.NotRead ? PrChecksReason.SourceIncomplete : PrChecksReason.SourceLimit);
+                data.Add($"source:{source}:{state}", HostedFact.Unknown, state is PrSourceState.Offline or PrSourceState.RateLimited ? PrChecksReason.SourceIncomplete : PrChecksReason.SourceLimit);
         data.Add("freshness:" + PrFreshness.Stale, HostedFact.Stale, PrChecksReason.NotCurrent);
         data.Add("freshness:" + PrFreshness.None, HostedFact.Stale, PrChecksReason.NotCurrent);
         data.Add("freshness:somethingElse", HostedFact.Stale, PrChecksReason.NotCurrent);
@@ -331,7 +331,8 @@ public class EngineeringGitHubChecksTests
         var parts = what.Split(':');
         switch (parts[0])
         {
-            case "source": ask = c.Cut(parts[1], parts[2], "why").Ask(); break;
+            // With the reason the reader gives for such a state: whether reading again can help is its word (the tests of cuts).
+            case "source": ask = c.Cut(parts[1], parts[2]).Ask(); break;
             case "freshness": ask = c.Ask(freshness: parts[1]); break;
             case "noSnapshot": ask = ask with { Snapshot = null }; break;
             case "snapshotNotWhole": ask = ask with { Snapshot = ask.Snapshot! with { Head = "1111111" } }; break;

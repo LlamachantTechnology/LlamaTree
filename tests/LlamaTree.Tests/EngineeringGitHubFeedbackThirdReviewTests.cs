@@ -40,12 +40,11 @@ public class EngineeringGitHubFeedbackThirdReviewTests
     }
 
     [Theory]
-    [InlineData(PrSource.Threads, PrSourceState.Truncated, "commentLimit", false)]
-    [InlineData(PrSource.Threads, PrSourceState.Unsupported, "noCredential", false)]
-    [InlineData(PrSource.ReviewComments, PrSourceState.Truncated, "pageLimit", false)]
-    [InlineData(PrSource.Reviews, PrSourceState.Truncated, "byteLimit", false)]
-    [InlineData(PrSource.Threads, PrSourceState.Offline, "offline", true)]
-    [InlineData(PrSource.ReviewComments, PrSourceState.RateLimited, "rateLimit", true)]
+    // The reviews: nothing accounts for what a cut left of them. (Threads and comments on lines cut short are in the tests of cuts.)
+    [InlineData(PrSource.Reviews, PrSourceState.Truncated, "pageLimit", false)]
+    [InlineData(PrSource.Reviews, PrSourceState.Unsupported, "noCredential", false)]
+    [InlineData(PrSource.Reviews, PrSourceState.Offline, "noAnswer", true)]
+    [InlineData(PrSource.Reviews, PrSourceState.RateLimited, "rateLimit", true)]
     public void A_reading_that_leaves_a_request_unsure_proposes_nothing_and_says_why_for_a_person(string source, string state, string reason, bool again)
     {
         var s = Requested().Cut(source, state, reason).Sort();
