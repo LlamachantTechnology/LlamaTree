@@ -1074,7 +1074,7 @@ internal sealed class EngineeringJournal
     /// stopped watch going. A watch that is not kept is <see cref="JournalCode.Unknown"/>, or
     /// <see cref="JournalCode.ForgottenByPerson"/> where the person forgot it: nothing is kept by this.
     /// </remarks>
-    public JournalAnswer SetWatchState(string link, string state, string? why, JournalPerson by, long? expected = null)
+    public JournalAnswer SetWatchState(string link, string state, string? why, JournalPerson by, long? expected = null, PrLink? of = null)
     {
         if (by == null) return NotThePerson;
         if (SecretWords(why)) return SensitiveAnswer;
@@ -1160,7 +1160,12 @@ internal sealed class EngineeringJournal
     /// unless that is the watch it is declared for (<see cref="JournalCode.Invalid"/>). The person keeps any cursor.
     /// The value is looked at as free words are (<see cref="JournalSecrets.InWords"/>).
     /// </remarks>
-    public JournalAnswer Cursor(string name, long sequence, string value, JournalWrite? how = null)
+    /// <summary>Shapes only, for the tests of the sixth review: not answered yet, or as before.</summary>
+    public JournalAnswer SetSubjects(JournalLease under, string watch, string kind, IReadOnlyCollection<string> ids) => Refuse(JournalCode.Invalid, "Not answered yet.");
+    public static readonly TimeSpan PreparedFor = TimeSpan.FromMinutes(30);
+    public static string ContentDigest(string words) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(words)));
+
+    public JournalAnswer Cursor(string name, long sequence, string value, JournalWrite? how = null, bool count = false)
     {
         if (Secret(name) || SecretWords(value)) return SensitiveAnswer;
         if (!Plain(name, JournalState.MaxName) || !Plain(value, JournalState.MaxCursor) || sequence < 0)

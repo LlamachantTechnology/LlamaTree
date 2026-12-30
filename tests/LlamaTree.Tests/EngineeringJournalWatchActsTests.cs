@@ -60,8 +60,8 @@ public class EngineeringJournalWatchActsTests
 
         // Brought back from the copy before it: what was kept is held, and says so.
         Ok(Set(journal, Link, WatchState.Watching, PrPolicy.Observe));
-        Ok(journal.Cursor("page", 1, "first"));
-        Ok(journal.Cursor("page", 2, "second"));
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
+        Ok(journal.Cursor("page", 2, "second", Any(journal)));
         File.WriteAllText(journal.Path, "{");
         var back = journal.Read().State.Watch(Key)!;
         Assert.Equal((WatchState.Held, WatchHeld.Recovered), (back.State, back.Held));
@@ -83,7 +83,7 @@ public class EngineeringJournalWatchActsTests
         Ok(Set(journal, Link, WatchState.Watching, PrPolicy.Observe));
         Assert.Null(journal.Read().State.Watch(Key)!.Held);
         // A watch that is not held says nothing of the kind, and only the two reasons there are are read.
-        Assert.Equal([WatchHeld.LostJournal, WatchHeld.Recovered], WatchHeld.All);
+        Assert.Equal([WatchHeld.LostJournal, WatchHeld.Recovered, WatchHeld.FirstKeep], WatchHeld.All);   // the third since the sixth review: a first keep in a journal that begins from nothing
         var state = journal.Read().State;
         string With(string held) => (state with { Watches = [state.Watch(Key)! with { Held = held }] }).ToText();
         Assert.Null(JournalState.Read(With(WatchHeld.Recovered)).Problem);
@@ -95,7 +95,7 @@ public class EngineeringJournalWatchActsTests
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
-        Ok(journal.Cursor("project.list", 1, "first"));
+        Ok(journal.Cursor("project.list", 1, "first", Any(journal)));
 
         Refused(JournalCode.Unknown, journal.EndWatch(Key, "Unlinked.", Acting(JournalActs.EndWatch, JournalActs.Ending(Key, forget: false))));
         Assert.Empty(journal.Read().State.GoneWatches);

@@ -75,6 +75,8 @@ internal static class JournalCode
     public const string PersonActSpent = "person_act_spent";
     /// <summary>The lease's name was taken with a secret before, and is taken only by whoever shows that secret.</summary>
     public const string NotHolder = "not_the_holder";
+    /// <summary>Shape only, for the tests of the sixth review: not answered yet.</summary>
+    public const string OtherSecret = "held_under_another_secret", ProjectMoved = "projectMoved";
     /// <summary>The journal's file is sealed with a host's key, and this journal was opened without one: it is neither read nor written here.</summary>
     public const string Sealed = "sealed_journal";
     /// <summary>The files in the journal's folder say they are another project's journal. They are neither read nor written here.</summary>
@@ -156,6 +158,9 @@ internal static class JournalActs
     public const string Reconcile = "reconcile", Acknowledge = "acknowledge", StartAfresh = "afresh";
     /// <summary><see cref="EngineeringJournal.ResetLease"/>: the lease's name.</summary>
     public const string ResetLease = "resetLease";
+    /// <summary>Shape only, for the tests of the sixth review: not taken yet.</summary>
+    public const string ProjectIs = "projectIs";
+    public static string ProjectAs(string key, bool carryOver) => key + (carryOver ? " carry" : " anew");
     /// <summary>The other changes, where the person makes one (<see cref="JournalWrite.ByPerson"/>): each with the id of what it is about (the intent, the operation, the reservation).</summary>
     public const string Reserve = "reserve", Repair = "repair", Prepare = "prepare", HostSaid = "hostSaid", Dispatching = "dispatching", Settle = "settle",
         ReserveInvocation = "reserveInvocation", BeginInvocation = "beginInvocation", EndInvocation = "endInvocation";
@@ -265,8 +270,23 @@ internal static class WatchState
 internal sealed record WatchEntry(PrLink Link, string State, string Policy, string? Why, string? By = null, bool PersonOnly = false, string? Held = null);
 
 /// <summary>Why a watch is held (<see cref="WatchEntry.Held"/>): the two ways the journal holds one back.</summary>
+/// <summary>Shape only, for the tests of the sixth review.</summary>
+internal static class WatchSubjectKind
+{
+    public const string Thread = "thread", Comment = "comment", Run = "run";
+}
+
+/// <summary>Shape only, for the tests of the sixth review: nothing is kept yet.</summary>
+internal sealed record WatchSubjects(string Link, string Kind)
+{
+    public const int Max = 500;
+    public bool Has(string id) => false;
+}
+
 internal static class WatchHeld
 {
+    /// <summary>Shape only, for the tests of the sixth review: not said yet.</summary>
+    public const string FirstKeep = "firstKeep";
     /// <summary>The journal was lost (gone, or started afresh) and the watch was first kept after that by someone other than the person: what the person had chosen for it is not known.</summary>
     public const string LostJournal = "lostJournal";
     /// <summary>The journal was brought back from the copy before it, which may not know that the watch was paused, stopped or allowed less since.</summary>
@@ -552,6 +572,9 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
 
     public LeaseEntry? Lease(string name) => Leases.FirstOrDefault(l => l.Name == name);
     public WatchEntry? Watch(string link) => Watches.FirstOrDefault(w => w.Link.Fingerprint == link);
+    /// <summary>Shapes only, for the tests of the sixth review: nothing is kept yet.</summary>
+    public WatchSubjects? SubjectsOf(string link, string kind) => null;
+    public DateTime? PersonHigh => null;
 
     /// <summary>
     /// Whether the person forgot this watch (by its link's fingerprint) and nobody has kept it anew since. A window

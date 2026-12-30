@@ -16,6 +16,9 @@ namespace LlamaTree.Tests;
 /// </summary>
 public class EngineeringJournalTests
 {
+    // The journal as these tests work in it: begun by the person, and with the lease of Any taken (see Journals.Opened).
+    private static EngineeringJournal Open(TempFolder temp, TimeProvider? clock = null, JournalFiles? files = null, TimeSpan? wait = null) => Opened(temp, clock, files, wait);
+
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);
 
     private static JournalLease Taken(JournalAnswer answer) => Ok(answer).Lease!;
@@ -26,18 +29,19 @@ public class EngineeringJournalTests
     public void The_journal_comes_back_as_it_was_kept()
     {
         using var temp = new TempFolder();
-        var journal = Open(temp, new JournalClock(T0));
+        var journal = Unbegun(temp, new JournalClock(T0));
         Assert.Equal((0L, (string?)null), (journal.Read().State.Revision, journal.Read().Problem));   // no file yet: nothing, and no error
         Assert.False(Directory.Exists(journal.Folder));                                        // and reading made none
+        journal = Open(temp, new JournalClock(T0));   // the person has said it begins here (since the sixth review nothing is kept as watching or to send before that)
 
         var (link, repair, push) = (FactFixtures.Link(), FactFixtures.Intent(), FactFixtures.PushIntent());
         Ok(journal.Watch(link, WatchState.Watching, PrPolicy.Observe));
-        Ok(journal.Cursor("checks:pr12", 3, "W/\"0815\""));
+        Ok(journal.Cursor("checks:pr12", 3, "W/\"0815\"", Any(journal)));
         Assert.Equal(repair.IntentId, Ok(journal.Reserve(repair)).Subject);
-        Assert.Equal(push.OperationId, Ok(journal.Prepare(push)).Subject);
+        Assert.Equal(push.OperationId, Ok(journal.Prepare(push, Sender(journal))).Subject);
 
         var state = Open(temp).Read().State;   // another window, or LlamaTree started again
-        Assert.Equal(4, state.Revision);
+        Assert.Equal(Base + 5, state.Revision);   // the watch, the cursor, the repair, the sender's lease and the push
         Assert.Equal((WatchState.Watching, PrPolicy.Observe, link.Fingerprint), (state.Watch(link.Fingerprint)!.State, state.Watch(link.Fingerprint)!.Policy, state.Watches.Single().Link.Fingerprint));
         Assert.Equal((3L, "W/\"0815\""), (state.Cursor("checks:pr12")!.Sequence, state.Cursor("checks:pr12")!.Value));
         Assert.Equal(repair.Fingerprint, state.Repair(repair.IntentId)!.Fingerprint);
@@ -45,9 +49,9 @@ public class EngineeringJournalTests
 
         // One file of its own project under the profile's folder, which says what it is and which version, with the copy before it beside it.
         var file = JsonNode.Parse(File.ReadAllText(journal.Path))!.AsObject();
-        Assert.Equal((EngineeringJournal.Version, JournalState.Kind, 4L), ((int)file["schema"]!, (string)file["journal"]!, (long)file["revision"]!));
+        Assert.Equal((EngineeringJournal.Version, JournalState.Kind, Base + 5), ((int)file["schema"]!, (string)file["journal"]!, (long)file["revision"]!));
         Assert.Equal(Path.Combine(temp.Path, EngineeringJournal.FolderName, Project, EngineeringJournal.FileName), journal.Path);
-        Assert.Equal(3, FactFixtures.Whole(JournalState.Read(File.ReadAllText(journal.Path + ".bak"))).Revision);
+        Assert.Equal(Base + 4, FactFixtures.Whole(JournalState.Read(File.ReadAllText(journal.Path + ".bak"))).Revision);
         Assert.False(File.Exists(journal.Path + ".tmp"));
         // The run format, the record's format and the rules number are their own, and none of them is the journal's.
         // (The journal's is 2 since the fourth review: its file may be sealed with the host's key, which a reader of version 1 would take for damage.)
@@ -78,16 +82,16 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var (mine, theirs) = (Open(temp), Open(temp));   // two windows
-        Assert.Equal(1, Ok(mine.Cursor("a", 1, "one")).Revision);
+        Assert.Equal(Base + 1, Ok(mine.Cursor("a", 1, "one", Any(mine))).Revision);
         var read = theirs.Read().State.Revision;
 
-        Assert.Equal(2, Ok(mine.Cursor("a", 2, "two", new JournalWrite(Expected: 1))).Revision);
+        Assert.Equal(Base + 2, Ok(mine.Cursor("a", 2, "two", new JournalWrite(Expected: Base + 1, Under: Any(mine).Under))).Revision);
         // The other window decided on revision 1, which is no longer what is kept.
-        var stale = Refused(JournalCode.StaleRevision, theirs.Cursor("a", 5, "theirs", new JournalWrite(Expected: read)));
-        Assert.Equal(2, stale.Revision);
+        var stale = Refused(JournalCode.StaleRevision, theirs.Cursor("a", 5, "theirs", new JournalWrite(Expected: read, Under: Any(theirs).Under)));
+        Assert.Equal(Base + 2, stale.Revision);
         Assert.Equal((2L, "two"), (mine.Read().State.Cursor("a")!.Sequence, mine.Read().State.Cursor("a")!.Value));
         // Read again, it is taken.
-        Assert.Equal(3, Ok(theirs.Cursor("a", 5, "theirs", new JournalWrite(Expected: theirs.Read().State.Revision))).Revision);
+        Assert.Equal(Base + 3, Ok(theirs.Cursor("a", 5, "theirs", new JournalWrite(Expected: theirs.Read().State.Revision, Under: Any(theirs).Under))).Revision);
     }
 
     [Fact]
@@ -95,12 +99,12 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
-        Ok(journal.Cursor("page", 7, "seventh"));
+        Ok(journal.Cursor("page", 7, "seventh", Any(journal)));
 
-        Refused(JournalCode.Late, journal.Cursor("page", 6, "sixth"));
-        Refused(JournalCode.Late, journal.Cursor("page", 7, "another seventh"));
-        Assert.True(Ok(journal.Cursor("page", 7, "seventh")).Replayed);   // the very same reading again is nothing new
-        Assert.Equal((1L, "seventh"), (journal.Read().State.Revision, journal.Read().State.Cursor("page")!.Value));
+        Refused(JournalCode.Late, journal.Cursor("page", 6, "sixth", Any(journal)));
+        Refused(JournalCode.Late, journal.Cursor("page", 7, "another seventh", Any(journal)));
+        Assert.True(Ok(journal.Cursor("page", 7, "seventh", Any(journal))).Replayed);   // the very same reading again is nothing new
+        Assert.Equal((Base + 1, "seventh"), (journal.Read().State.Revision, journal.Read().State.Cursor("page")!.Value));
     }
 
     [Fact]
@@ -108,20 +112,20 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
-        var asked = new JournalWrite("host", "request-1");
+        var asked = new JournalWrite("host", "request-1", Under: Any(journal).Under);
         var first = Ok(journal.Cursor("page", 1, "first", asked));
 
         // The answer was lost on the way and the request sent again, also from another window: the same answer, and nothing changed.
         var again = Ok(Open(temp).Cursor("page", 1, "first", asked));
         Assert.True(again.Replayed);
         Assert.Equal((first.Revision, first.Subject), (again.Revision, again.Subject));
-        Assert.Equal(1, journal.Read().State.Revision);
+        Assert.Equal(Base + 1, journal.Read().State.Revision);
 
         // The same id for something else is refused, whatever it asks.
         Refused(JournalCode.RequestReused, journal.Cursor("page", 2, "second", asked));
         Refused(JournalCode.RequestReused, journal.Cursor("other", 1, "first", asked));
         Refused(JournalCode.RequestReused, journal.Reserve(FactFixtures.Intent(), asked));
-        Assert.Equal(1, journal.Read().State.Revision);
+        Assert.Equal(Base + 1, journal.Read().State.Revision);
         Assert.Null(journal.Read().State.Repair(FactFixtures.Intent().IntentId));
 
         // Someone else's request with the same id is their own.
@@ -141,12 +145,12 @@ public class EngineeringJournalTests
         // Two windows of this process, and one as another process has the files: only the lock on the file itself between them.
         var windows = new[] { Open(temp), Open(temp), Open(temp, files: new OtherProcessFiles()) };
 
-        var answers = await Task.WhenAll(Enumerable.Range(0, 40).Select(i => Task.Run(() => windows[i % 3].Cursor("cursor-" + i, 1, "value-" + i))));
+        var answers = await Task.WhenAll(Enumerable.Range(0, 40).Select(i => Task.Run(() => windows[i % 3].Cursor("cursor-" + i, 1, "value-" + i, Any(windows[0])))));
 
         Assert.All(answers, a => Ok(a));
-        Assert.Equal(Enumerable.Range(1, 40).Select(i => (long)i), answers.Select(a => a.Revision).Order());   // each its own revision, none twice
+        Assert.Equal(Enumerable.Range(1, 40).Select(i => Base + i), answers.Select(a => a.Revision).Order());   // each its own revision, none twice
         var state = Open(temp).Read().State;
-        Assert.Equal((40L, 40), (state.Revision, state.Cursors.Count));
+        Assert.Equal((Base + 40, 40), (state.Revision, state.Cursors.Count));
     }
 
     [Fact]
@@ -164,7 +168,7 @@ public class EngineeringJournalTests
         var kept = Assert.Single(Open(temp).Read().State.Repairs);
         Assert.Single(answers, a => !a.Replayed);
         Assert.All(answers, a => Assert.Equal(kept.IntentId, a.Subject));   // every window is told which one holds
-        Assert.Equal(1, Open(temp).Read().State.Revision);
+        Assert.Equal(Base + 1, Open(temp).Read().State.Revision);
     }
 
     [Fact]
@@ -172,7 +176,7 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var push = FactFixtures.PushIntent();
-        Ok(Open(temp).Prepare(push));
+        Ok(Open(temp).Prepare(push, Sender(Open(temp))));
         var windows = new[] { Open(temp), Open(temp, files: new OtherProcessFiles()) };
 
         var how = Send(windows[0]) with { Actor = "host", RequestId = "send-1" };
@@ -190,19 +194,19 @@ public class EngineeringJournalTests
         // Two stores with locks of their own on one folder, as two processes have: nothing of this process's keeps the second out, only the file's lock.
         using var temp = new TempFolder();
         var journal = Open(temp, wait: TimeSpan.FromMilliseconds(300));
-        Ok(journal.Cursor("page", 1, "first"));
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
 
         using (new OtherProcessFiles().Lock(Path.Combine(journal.Folder, EngineeringJournal.LockName)) ?? throw new InvalidOperationException("The lock was not free."))
         {
             var waited = Stopwatch.StartNew();
-            Refused(JournalCode.Busy, journal.Cursor("page", 2, "second"));
+            Refused(JournalCode.Busy, journal.Cursor("page", 2, "second", Any(journal)));
             Assert.InRange(waited.ElapsedMilliseconds, 250, 10_000);
             // What is kept can still be read: a file is replaced whole, so a reader has the one before or the one after.
-            Assert.Equal((1L, "first"), (journal.Read().State.Revision, journal.Read().State.Cursor("page")!.Value));
+            Assert.Equal((Base + 1, "first"), (journal.Read().State.Revision, journal.Read().State.Cursor("page")!.Value));
         }
 
-        Assert.Equal(2, Ok(journal.Cursor("page", 2, "second")).Revision);
-        Assert.Equal(3, Ok(Open(temp, files: new OtherProcessFiles()).Cursor("page", 3, "third")).Revision);
+        Assert.Equal(Base + 2, Ok(journal.Cursor("page", 2, "second", Any(journal))).Revision);
+        Assert.Equal(Base + 3, Ok(Open(temp, files: new OtherProcessFiles()).Cursor("page", 3, "third", Any(journal))).Revision);
     }
 
     // A real second process, on Windows, where one can be had with nothing installed. Elsewhere the lock is the
@@ -213,7 +217,7 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var journal = Open(temp, wait: TimeSpan.FromMilliseconds(300));
-        Ok(journal.Cursor("page", 1, "first"));
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
         var lockFile = Path.Combine(journal.Folder, EngineeringJournal.LockName);
 
         var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
@@ -226,8 +230,8 @@ public class EngineeringJournalTests
         try
         {
             Assert.Equal("held", other.StandardOutput.ReadLine());
-            Refused(JournalCode.Busy, journal.Cursor("page", 2, "second"));
-            Assert.Equal(1, journal.Read().State.Revision);
+            Refused(JournalCode.Busy, journal.Cursor("page", 2, "second", Any(journal)));
+            Assert.Equal(Base + 1, journal.Read().State.Revision);
         }
         finally
         {
@@ -235,7 +239,7 @@ public class EngineeringJournalTests
             other.Kill(entireProcessTree: true);
             other.WaitForExit();
         }
-        Assert.Equal(2, Ok(Open(temp, wait: TimeSpan.FromSeconds(10)).Cursor("page", 2, "second")).Revision);
+        Assert.Equal(Base + 2, Ok(Open(temp, wait: TimeSpan.FromSeconds(10)).Cursor("page", 2, "second", Any(journal))).Revision);
     }
 
     // ---------------------------------------------------------------- leases
@@ -245,7 +249,7 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var clock = new JournalClock(T0);
-        var (a, b) = (Open(temp, clock), Open(temp, clock));
+        var (a, b) = (Begun(temp, clock), Begun(temp, clock));
 
         var mine = Taken(a.Acquire("watch", "window-a", Ttl));
         Assert.Equal(("watch", "window-a", 1L), (mine.Name, mine.Holder, mine.Epoch));
@@ -404,8 +408,8 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
-        Ok(journal.Cursor("page", 1, "first"));
-        Ok(journal.Cursor("page", 2, "second"));   // so that there is a copy before it, which this version could read
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
+        Ok(journal.Cursor("page", 2, "second", Any(journal)));   // so that there is a copy before it, which this version could read
         var newer = """{ "schema": 3, "journal": "llamatree-engineering-journal", "revision": 7, "intents": [ { "shape": "something this version has never heard of" } ] }""";
         File.WriteAllText(journal.Path, newer);
         var before = Directory.GetFiles(journal.Folder).Select(Path.GetFileName).Where(f => f != EngineeringJournal.LockName).Order().ToList();
@@ -418,7 +422,7 @@ public class EngineeringJournalTests
         // Every way of writing is refused, in words, and nothing on disk moves: not the file, not the copy before it, and nothing is set aside.
         foreach (var refused in new[]
                  {
-                     journal.Cursor("page", 3, "third"), journal.Reserve(FactFixtures.Intent()), journal.Prepare(FactFixtures.PushIntent()), journal.Acquire("watch", "window-a", Ttl),
+                     journal.Cursor("page", 3, "third", Any(journal)), journal.Reserve(FactFixtures.Intent()), journal.Prepare(FactFixtures.PushIntent(), Sender(journal)), journal.Acquire("watch", "window-a", Ttl),
                      journal.Watch(FactFixtures.Link(), WatchState.Watching, PrPolicy.Observe), journal.StartAfresh("try to write over it", Acting(JournalActs.StartAfresh)),
                  })
             Assert.Contains("newer LlamaTree", Refused(JournalCode.Newer, refused).Message);
@@ -432,10 +436,10 @@ public class EngineeringJournalTests
     {
         var journal = Open(temp, clock);
         Ok(journal.Reserve(FactFixtures.Intent()));                              // 1
-        Ok(journal.Prepare(FactFixtures.PushIntent()));                          // 2
+        Ok(journal.Prepare(FactFixtures.PushIntent(), Sender(journal)));                          // 2
         Ok(journal.ReserveInvocation(Invocation(NewRunWithPlan())));             // 3
         var lease = Taken(journal.Acquire("watch", "window-a", Ttl));            // 4
-        Ok(journal.Cursor("page", 1, "first"));                                  // 5: the copy before it holds 4
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));                                  // 5: the copy before it holds 4
         return (journal, lease);
     }
 
@@ -471,7 +475,7 @@ public class EngineeringJournalTests
 
         // The next change keeps the recovered state, with the cut file beside it and not thrown away.
         Ok(journal.Renew(lease));
-        var after = Ok(journal.Cursor("page", 2, "second"));
+        var after = Ok(journal.Cursor("page", 2, "second", Any(journal)));
         var kept = FactFixtures.Whole(JournalState.Read(File.ReadAllText(journal.Path)));
         Assert.Equal((after.Revision, DispatchStatus.Unknown), (kept.Revision, kept.Action(FactFixtures.PushIntent().OperationId)!.Status));
         var aside = Assert.Single(Directory.GetFiles(journal.Folder, EngineeringJournal.FileName + ".corrupt-*"));
@@ -529,8 +533,8 @@ public class EngineeringJournalTests
         Assert.Equal(JournalCode.Damaged, view.Problem);
         Assert.False(string.IsNullOrWhiteSpace(view.Why));
         // Starting from nothing by itself would forget what was sent: it doesn't.
-        Refused(JournalCode.Damaged, journal.Prepare(FactFixtures.PushIntent()));
-        Refused(JournalCode.Damaged, journal.Cursor("page", 2, "second"));
+        Refused(JournalCode.Damaged, journal.Prepare(FactFixtures.PushIntent(), Sender(journal)));
+        Refused(JournalCode.Damaged, journal.Cursor("page", 2, "second", Any(journal)));
         Assert.Equal("{ \"schema\": 1, \"journal\": ", File.ReadAllText(journal.Path));
         Assert.Equal("not a journal", File.ReadAllText(journal.Path + ".bak"));
 
@@ -540,7 +544,7 @@ public class EngineeringJournalTests
         Assert.Equal((afresh.Revision, 0, 0), (state.Revision, state.Actions.Count, state.Repairs.Count));
         Assert.Contains("full disk", state.Recovered);
         Assert.Equal(2, Directory.GetFiles(journal.Folder, "*.corrupt-*").Length);
-        Ok(journal.Cursor("page", 2, "second"));
+        Ok(journal.Cursor("page", 2, "second", Any(journal)));
     }
 
     // ---------------------------------------------------------------- writes that fail, and saves cut off
@@ -549,19 +553,19 @@ public class EngineeringJournalTests
     public void A_write_that_is_denied_or_fails_changes_nothing_and_says_so()
     {
         using var temp = new TempFolder();
-        Ok(Open(temp).Cursor("page", 1, "first"));
+        Ok(Open(temp).Cursor("page", 1, "first", Any(Open(temp))));
         var plan = new FaultPlan();
         var journal = Open(temp, files: new FaultyFiles(plan));
 
         plan.Fail = point => point == "before write journal.json.tmp" ? new UnauthorizedAccessException("Access to the path is denied.") : null;
-        Assert.Contains("denied", Refused(JournalCode.Denied, journal.Cursor("page", 2, "second")).Message);
+        Assert.Contains("denied", Refused(JournalCode.Denied, journal.Cursor("page", 2, "second", Any(journal))).Message);
         plan.Fail = point => point == "before move journal.json" ? new IOException("The disk is full.") : null;
         Assert.Contains("disk is full", Refused(JournalCode.NotSaved, journal.Reserve(FactFixtures.Intent())).Message);
         plan.Fail = null;
 
         var state = journal.Read().State;
-        Assert.Equal((1L, "first", 0), (state.Revision, state.Cursor("page")!.Value, state.Repairs.Count));
-        Assert.Equal(2, Ok(journal.Cursor("page", 2, "second")).Revision);   // and the next change is taken as if nothing had been tried
+        Assert.Equal((Base + 1, "first", 0), (state.Revision, state.Cursor("page")!.Value, state.Repairs.Count));
+        Assert.Equal(Base + 2, Ok(journal.Cursor("page", 2, "second", Any(journal))).Revision);   // and the next change is taken as if nothing had been tried
     }
 
     [Fact]
@@ -579,7 +583,7 @@ public class EngineeringJournalTests
 
         var again = Ok(journal.Reserve(FactFixtures.Intent(), asked));
         Assert.True(again.Replayed);
-        Assert.Equal((1L, 1), (journal.Read().State.Revision, journal.Read().State.Repairs.Count));
+        Assert.Equal((Base + 1, 1), (journal.Read().State.Revision, journal.Read().State.Repairs.Count));
     }
 
     // A file the system itself refuses to replace. Where marking a file read-only doesn't keep it from being replaced
@@ -589,19 +593,19 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
-        Ok(journal.Cursor("page", 1, "first"));
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
         var kept = File.ReadAllText(journal.Path);
         File.SetAttributes(journal.Path, FileAttributes.ReadOnly);
         try
         {
-            var refused = journal.Cursor("page", 2, "second");
+            var refused = journal.Cursor("page", 2, "second", Any(journal));
             Assert.False(refused.Ok);
             Assert.Contains(refused.Code, new[] { JournalCode.Denied, JournalCode.NotSaved });
             Assert.Equal(kept, File.ReadAllText(journal.Path));
-            Assert.Equal(1, journal.Read().State.Revision);
+            Assert.Equal(Base + 1, journal.Read().State.Revision);
         }
         finally { File.SetAttributes(journal.Path, FileAttributes.Normal); }
-        Assert.Equal(2, Ok(journal.Cursor("page", 2, "second")).Revision);
+        Assert.Equal(Base + 2, Ok(journal.Cursor("page", 2, "second", Any(journal))).Revision);
     }
 
     [Fact]
@@ -610,28 +614,28 @@ public class EngineeringJournalTests
         var points = new FaultPlan();
         using (var counted = new TempFolder())
         {
-            Ok(Open(counted).Cursor("page", 1, "first"));
-            Ok(Open(counted, files: new FaultyFiles(points)).Cursor("page", 2, "second"));
+            Ok(Open(counted).Cursor("page", 1, "first", Any(Open(counted))));
+            Ok(Open(counted, files: new FaultyFiles(points)).Cursor("page", 2, "second", Any(Open(counted))));
         }
         Assert.Equal(["before write journal.json.tmp", "after write journal.json.tmp", "before move journal.json", "after move journal.json"], points.Points);
 
         for (var at = 0; at < points.Points.Count; at++)
         {
             using var temp = new TempFolder();
-            Ok(Open(temp).Cursor("page", 1, "first"));
-            Assert.Throws<Crash>(() => Open(temp, files: new FaultyFiles(new FaultPlan { CrashAt = at })).Cursor("page", 2, "second", new JournalWrite("host", "second")));
+            Ok(Open(temp).Cursor("page", 1, "first", Any(Open(temp))));
+            Assert.Throws<Crash>(() => Open(temp, files: new FaultyFiles(new FaultPlan { CrashAt = at })).Cursor("page", 2, "second", new JournalWrite("host", "second", Under: Any(Open(temp)).Under)));
 
             // LlamaTree starts again. The file is whole, one or the other, and never something between.
             var journal = Open(temp);
             var view = journal.Read();
             Assert.Null(view.Problem);
             Assert.Null(view.State.Recovered);
-            var kept = points.Points[at] == "after move journal.json" ? (2L, "second") : (1L, "first");
+            var kept = points.Points[at] == "after move journal.json" ? (Base + 2, "second") : (Base + 1, "first");
             Assert.Equal(kept, (view.State.Revision, view.State.Cursor("page")!.Value));
             // The same request again comes to the same journal whichever it was, and the lock the dead process held is free.
-            var again = Ok(journal.Cursor("page", 2, "second", new JournalWrite("host", "second")));
-            Assert.Equal((2L, kept.Item1 == 2), (again.Revision, again.Replayed));
-            Assert.Equal(3, Ok(journal.Cursor("page", 3, "third")).Revision);
+            var again = Ok(journal.Cursor("page", 2, "second", new JournalWrite("host", "second", Under: Any(journal).Under)));
+            Assert.Equal((Base + 2, kept.Item1 == Base + 2), (again.Revision, again.Replayed));
+            Assert.Equal(Base + 3, Ok(journal.Cursor("page", 3, "third", Any(journal))).Revision);
         }
     }
 
@@ -642,21 +646,21 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
-        Ok(journal.Cursor("page", 1, "first"));
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
         const string token = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
 
-        Refused(JournalCode.Sensitive, journal.Cursor("page", 2, token));
-        Refused(JournalCode.Sensitive, journal.Cursor("page", 2, "https://someone:" + token + "@github.com/owner/repo"));
-        Refused(JournalCode.Sensitive, journal.Cursor("next:" + token, 1, "second"));
+        Refused(JournalCode.Sensitive, journal.Cursor("page", 2, token, Any(journal)));
+        Refused(JournalCode.Sensitive, journal.Cursor("page", 2, "https://someone:" + token + "@github.com/owner/repo", Any(journal)));
+        Refused(JournalCode.Sensitive, journal.Cursor("next:" + token, 1, "second", Any(journal)));
         Refused(JournalCode.Sensitive, journal.Watch(FactFixtures.Link(), WatchState.Paused, PrPolicy.Observe, "The token " + token + " was refused."));
-        Refused(JournalCode.Sensitive, journal.Cursor("page", 2, "second", new JournalWrite("host", token)));
+        Refused(JournalCode.Sensitive, journal.Cursor("page", 2, "second", new JournalWrite("host", token, Under: Any(journal).Under)));
         Refused(JournalCode.Sensitive, journal.Acquire("watch", token, Ttl));
         Refused(JournalCode.Sensitive, journal.StartAfresh("because of " + token, Acting(JournalActs.StartAfresh)));
 
-        Assert.Equal(1, journal.Read().State.Revision);
+        Assert.Equal(Base + 1, journal.Read().State.Revision);
         foreach (var file in Directory.GetFiles(journal.Folder)) Assert.DoesNotContain(token, File.ReadAllText(file));
         // And nothing of a request is kept but ids and digests: a refusal's words say what was wrong without repeating it.
-        Assert.DoesNotContain(token, Refused(JournalCode.Sensitive, journal.Cursor("page", 2, token)).Message);
+        Assert.DoesNotContain(token, Refused(JournalCode.Sensitive, journal.Cursor("page", 2, token, Any(journal))).Message);
     }
 
     [Fact]
@@ -664,25 +668,27 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
+        Sender(journal);
+        var (asOpened, opened) = (File.ReadAllText(journal.Path), journal.Read().State.Revision);
         var (repair, push, link) = (FactFixtures.Intent(), FactFixtures.PushIntent(), FactFixtures.Link());
 
         // A record made in code is held to what a read one is, at the moment it would be kept.
         Refused(JournalCode.Invalid, journal.Reserve(repair with { Head = "7c1e9a4" }));
         Refused(JournalCode.Invalid, journal.Reserve(repair with { Outcome = RepairOutcome.Started }));   // a repair is reserved before it is anything else
-        Refused(JournalCode.Invalid, journal.Prepare(push with { Commit = "main" }));
-        Refused(JournalCode.Invalid, journal.Prepare(push with { Status = DispatchStatus.Dispatched }));  // and an action kept before it is sent
+        Refused(JournalCode.Invalid, journal.Prepare(push with { Commit = "main" }, Sender(journal)));
+        Refused(JournalCode.Invalid, journal.Prepare(push with { Status = DispatchStatus.Dispatched }, Sender(journal)));  // and an action kept before it is sent
         Refused(JournalCode.Invalid, journal.Watch(link with { HeadRef = "fix" }, WatchState.Watching, PrPolicy.Observe));
         Refused(JournalCode.Invalid, journal.Watch(link, "sometimes", PrPolicy.Observe));
         Refused(JournalCode.Invalid, journal.Watch(link, WatchState.Watching, "everything"));
         Refused(JournalCode.Invalid, journal.Watch(link, WatchState.Stopped, PrPolicy.Observe));          // stopped, and nothing says why
-        Refused(JournalCode.Invalid, journal.Cursor("", 1, "first"));
-        Refused(JournalCode.Invalid, journal.Cursor("page", -1, "first"));
-        Refused(JournalCode.Invalid, journal.Cursor("page", 1, new string('x', JournalState.MaxValue + 1)));
-        Refused(JournalCode.Invalid, journal.Cursor("page", 1, "first", new JournalWrite(RequestId: "request-with-nobody-asking")));
+        Refused(JournalCode.Invalid, journal.Cursor("", 1, "first", Any(journal)));
+        Refused(JournalCode.Invalid, journal.Cursor("page", -1, "first", Any(journal)));
+        Refused(JournalCode.Invalid, journal.Cursor("page", 1, new string('x', JournalState.MaxValue + 1), Any(journal)));
+        Refused(JournalCode.Invalid, journal.Cursor("page", 1, "first", new JournalWrite(RequestId: "request-with-nobody-asking", Under: Any(journal).Under)));
         Refused(JournalCode.Invalid, journal.ReserveInvocation(Invocation(NewRunWithPlan()) with { Commit = "5e4d3c2" }));
 
-        Assert.Equal(0, journal.Read().State.Revision);
-        Assert.False(File.Exists(journal.Path));
+        Assert.Equal(opened, journal.Read().State.Revision);
+        Assert.Equal(asOpened, File.ReadAllText(journal.Path));   // nothing of any of them was written
     }
 
     [Fact]
@@ -695,10 +701,10 @@ public class EngineeringJournalTests
         Directory.CreateDirectory(journal.Folder);
         File.WriteAllText(journal.Path, full.ToText());
 
-        Assert.Contains("2000", Refused(JournalCode.Full, journal.Cursor("one-more", 1, "value")).Message);
-        Ok(journal.Cursor("cursor-0", 2, "value"));
+        Assert.Contains("2000", Refused(JournalCode.Full, journal.Cursor("one-more", 1, "value", Any(journal))).Message);
+        Ok(journal.Cursor("cursor-0", 2, "value", Any(journal)));
         // Answers already given are the one thing let go by itself, oldest first.
-        for (var i = 0; i < 5; i++) Ok(journal.Cursor("cursor-1", i + 2, "value", new JournalWrite("host", "request-" + i)));
+        for (var i = 0; i < 5; i++) Ok(journal.Cursor("cursor-1", i + 2, "value", new JournalWrite("host", "request-" + i, Under: Any(journal).Under)));
         Assert.InRange(journal.Read().State.Receipts.Count, 1, JournalState.MaxReceipts);
         Assert.InRange(new FileInfo(journal.Path).Length, 1, LlamaTree.Teams.Engineering.Facts.FactObject.MaxBytes);
     }
@@ -714,16 +720,16 @@ public class EngineeringJournalTests
         var seen = new RemoteReceipt(RemoteWhat.Ref, push.Destination.Ref!, push.Commit!, T0);
 
         Refused(JournalCode.Unknown, journal.Dispatching(push.OperationId, Send(journal)));               // nothing is sent that wasn't kept first
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         Assert.Equal(JournalNext.Send, JournalNext.Of(journal.Read().State.Action(push.OperationId)!));
         Refused(JournalCode.WrongState, journal.Settle(push.OperationId, DispatchStatus.Confirmed, seen));   // nor confirmed before it was sent
-        Assert.True(Ok(journal.Prepare(push)).Replayed);                                    // kept again, it is the one that is kept
-        Refused(JournalCode.Conflict, journal.Prepare(push with { Commit = push.Expected[0].Value }));       // the same id for another commit is another action
+        Assert.True(Ok(journal.Prepare(push, Sender(journal))).Replayed);                                    // kept again, it is the one that is kept
+        Refused(JournalCode.Conflict, journal.Prepare(push with { Commit = push.Expected[0].Value }, Sender(journal)));       // the same id for another commit is another action
 
         Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, Send(journal)));
         Assert.Equal(JournalNext.ReadBack, JournalNext.Of(journal.Read().State.Action(push.OperationId)!));
-        Assert.True(Ok(journal.Prepare(push)).Replayed);                                    // found again after a restart: still sent, not "kept and never sent"
+        Assert.True(Ok(journal.Prepare(push, Sender(journal))).Replayed);                                    // found again after a restart: still sent, not "kept and never sent"
         Assert.Equal(DispatchStatus.Dispatched, journal.Read().State.Action(push.OperationId)!.Status);
 
         // What the host holds doesn't say: unknown, which is never a reason to send again, and can still be confirmed once it is seen.
@@ -790,7 +796,7 @@ public class EngineeringJournalTests
         var journal = Open(temp, new JournalClock(T0));
         var (repair, push) = (FactFixtures.Intent(), FactFixtures.PushIntent());
         Ok(journal.Reserve(repair));
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         Ok(journal.Dispatching(push.OperationId, Send(journal)));
 
         Refused(JournalCode.WrongState, journal.Forget(ActionIntent.Record, push.OperationId));   // sent and not read back: forgetting it would let it be sent again

@@ -308,7 +308,7 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
     /// </summary>
     private static void Publish(EngineeringJournal journal, FakeRemote remote, ActionIntent push, DateTime now)
     {
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         var kept = journal.Read().State.Action(push.OperationId)!;
         var next = JournalNext.Of(kept);
         if (next == JournalNext.Send)
@@ -377,7 +377,7 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
         var end = Open(temp).Read().State.Action(push.OperationId)!;
         Assert.Equal((1, DispatchStatus.Confirmed, push.Commit), (remote.Sends, end.Status, end.Receipt!.Value));
         // Another window that prepares the very same operation is told it is there, and has nothing to send.
-        Assert.True(Ok(Open(temp).Prepare(push)).Replayed);
+        Assert.True(Ok(Open(temp).Prepare(push, Sender(Open(temp)))).Replayed);
         Refused(JournalCode.WrongState, Open(temp).Dispatching(push.OperationId, Send(Open(temp))));
     }
 }

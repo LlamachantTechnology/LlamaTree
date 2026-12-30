@@ -161,10 +161,45 @@ internal static class Journals
     public const string Project = "project1";
     public static readonly DateTime T0 = new(2030, 1, 15, 8, 0, 0, DateTimeKind.Utc);
 
+    /// <summary>
+    /// The project's journal, in which the person has said that the watches are as they want them (since the sixth
+    /// review a journal that begins from nothing gives no leave before that): what a test that is about something
+    /// else works in. <see cref="Unbegun"/> is the journal with nothing said.
+    /// </summary>
     public static EngineeringJournal Open(TempFolder temp, TimeProvider? clock = null, JournalFiles? files = null, TimeSpan? wait = null)
     {
         if (clock != null) Clock.Value = clock;
+        var plain = new EngineeringJournal(temp.Path, Project);
+        if (!Directory.Exists(plain.Folder) && !Directory.Exists(Path.Combine(temp.Path, EngineeringJournal.SeenFolderName)))
+            Ok(plain.WatchesKnown(JournalPerson.AtControls("a test", JournalActs.WatchesKnown, null, TimeProvider.System)));
         return new(temp.Path, Project, clock, files, wait);
+    }
+
+    /// <summary>As <see cref="Open"/>, with the lease of <see cref="Any"/> taken as well: for the journal's own tests, which keep cursors under it and count revisions from <see cref="Base"/>.</summary>
+    public static EngineeringJournal Opened(TempFolder temp, TimeProvider? clock = null, JournalFiles? files = null, TimeSpan? wait = null)
+    {
+        if (clock != null) Clock.Value = clock;
+        // Through a journal of its own on the same folder, with nothing of the test's in its way (a clock, files made to fail).
+        var plain = new EngineeringJournal(temp.Path, Project);
+        if (!Directory.Exists(plain.Folder) && !Directory.Exists(Path.Combine(temp.Path, EngineeringJournal.SeenFolderName)))
+        {
+            Ok(plain.WatchesKnown(JournalPerson.AtControls("a test", JournalActs.WatchesKnown, null, TimeProvider.System)));
+            Any(plain);
+        }
+        return new(temp.Path, Project, clock, files, wait);
+    }
+
+    /// <summary>The revision of a journal as <see cref="Opened"/> first gives it: the person's word that it begins here, and the lease of <see cref="Any"/>.</summary>
+    public const long Base = 2;
+
+    /// <summary><see cref="Open"/> by the name the journal's own tests know it by, where they have <see cref="Opened"/> as theirs: for a test that counts the leases, or their epochs.</summary>
+    public static EngineeringJournal Begun(TempFolder temp, TimeProvider? clock = null) => Open(temp, clock);
+
+    /// <summary>The project's journal as it is found, with nothing done in it by anyone: for a test of a journal that begins from nothing.</summary>
+    public static EngineeringJournal Unbegun(TempFolder temp, TimeProvider? clock = null)
+    {
+        if (clock != null) Clock.Value = clock;
+        return new(temp.Path, Project, clock);
     }
 
     /// <summary>The clock the test last opened a journal with, if it gave one: what the person acts by where a test doesn't say (<see cref="Acting"/>).</summary>
@@ -262,7 +297,7 @@ internal static class Journals
             null, go, InvocationState.Reserved, null, null, null);
     }
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, JournalWrite> Senders = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> Senders = new();
 
     /// <summary>The journal, with the fixtures' pull request watched in it (kept by the person, with leave to publish repairs): what a repair's child is started for.</summary>
     public static EngineeringJournal Watching(EngineeringJournal journal)
@@ -287,16 +322,32 @@ internal static class Journals
     /// <summary>The lease a watched link's cursors are kept under, taken once for the journal's folder (with the fixtures' pull request watched), for that watch.</summary>
     public static JournalWrite Reader(EngineeringJournal window) => Held(window, JournalLeases.Watcher) with { Watch = FactFixtures.Link().Fingerprint };
 
-    private static JournalWrite Held(EngineeringJournal window, string name) => Senders.GetOrAdd(window.Folder + "\n" + name, _ =>
+    /// <summary>A lease of no particular name, taken once for the journal's folder: what a cursor that is nobody's in particular is kept under (since the sixth review a cursor needs a lease).</summary>
+    public static JournalWrite Any(EngineeringJournal window) => Held(window, "any", watched: false);
+
+    /// <summary>What an operation is kept under before it is sent (since the sixth review: the sender's lease), with no watch named.</summary>
+    public static JournalWrite Sender(EngineeringJournal window) => Held(window, JournalLeases.Sender, watched: false);
+
+    private const string Holder = "window-a";   // the name the tests' own windows take a lease by: one holder, whoever asks first
+
+    private static JournalWrite Held(EngineeringJournal window, string name, bool watched = true)
     {
-        // Through a journal of its own on the same folder, with nothing of the test's in its way (a clock, files made to fail).
+        // Through a journal of its own on the same folder, with nothing of the test's in its way (a clock, files made to fail),
+        // and with the window's own key where it has one: a sealed journal is nobody's without it.
         var folder = window.Folder;
-        var journal = new EngineeringJournal(Path.GetDirectoryName(Path.GetDirectoryName(folder)!)!, Path.GetFileName(folder));
-        var (link, read) = (FactFixtures.Link(), journal.Read().State);
-        if (read.Watch(link.Fingerprint) == null)
+        var seal = (JournalSeal?)typeof(EngineeringJournal).GetField("_seal", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(window);
+        var journal = new EngineeringJournal(Path.GetDirectoryName(Path.GetDirectoryName(folder)!)!, Path.GetFileName(folder), seal: seal);
+        var (link, view) = (FactFixtures.Link(), journal.Read());
+        // A journal that can't be read gives no lease: the test is then about that, and what it asks with is refused for it.
+        if (view.Problem != null) return new JournalWrite(Under: new JournalLease(name, Holder, 1));
+        // The fixtures' pull request is watched on the person's word the first time a lease for it is asked for, and not again (a test may forget it).
+        if (watched && Senders.TryAdd(folder + "\n" + name, true) && view.State.Watch(link.Fingerprint) == null)
             Ok(journal.Watch(link, WatchState.Watching, PrPolicy.PublishRepairs, how: AsPerson(JournalActs.Watch, JournalActs.WatchTo(link.Fingerprint, WatchState.Watching, PrPolicy.PublishRepairs), TimeProvider.System)));
-        return new JournalWrite(Under: Ok(journal.Acquire(name, "holder-of-" + name, TimeSpan.FromSeconds(EngineeringJournal.MaxLeaseSeconds))).Lease!);
-    });
+        // The lease as the journal has it, whoever took it (the test itself, as one holder would have it for every window); taken where there is none.
+        if (view.State.Lease(name) is { } kept) return new JournalWrite(Under: new JournalLease(kept.Name, kept.Holder, kept.Epoch));
+        var taken = journal.Acquire(name, Holder, TimeSpan.FromSeconds(EngineeringJournal.MaxLeaseSeconds));
+        return new JournalWrite(Under: taken.Lease ?? new JournalLease(name, Holder, 1));
+    }
 
     /// <summary>
     /// The person as it was before an act was named: one that names no act, which the journal takes for nothing.

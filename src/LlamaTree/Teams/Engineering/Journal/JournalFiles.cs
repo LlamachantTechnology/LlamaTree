@@ -234,6 +234,9 @@ internal class JournalFiles
     /// that entry (nothing here writes such a file). On macOS and Linux the mode of the folder is set; the files in
     /// it are each written for this account alone already, and nobody else can reach into the folder.
     /// </remarks>
+    /// <summary>Shape only, for the tests of the sixth review: not looked at yet.</summary>
+    public virtual bool OwnAlone(string path) => true;
+
     public virtual void MakeFolder(string folder)
     {
         const UnixFileMode mine = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;

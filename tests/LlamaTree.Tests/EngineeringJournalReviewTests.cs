@@ -17,6 +17,9 @@ namespace LlamaTree.Tests;
 /// </summary>
 public class EngineeringJournalReviewTests(ITestOutputHelper output)
 {
+    // The journal as these tests work in it: begun by the person, and with the lease of Any taken (see Journals.Opened).
+    private static EngineeringJournal Open(TempFolder temp, TimeProvider? clock = null, JournalFiles? files = null, TimeSpan? wait = null) => Opened(temp, clock, files, wait);
+
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);
     private static JournalLease Taken(JournalAnswer answer) => Ok(answer).Lease!;
 
@@ -190,14 +193,14 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var (push, repair, go) = (FactFixtures.PushIntent(), FactFixtures.Intent(), Invocation(Planned()));
 
         // An action: kept, sent, confirmed, forgotten. The same operation is not kept a second time, so nobody is told to send it again.
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         Ok(journal.Forget(ActionIntent.Record, push.OperationId));
         // (Since the second review an action and a repair are remembered by a mark, which no longer says what each ended as, or under which id a request was kept.)
-        var gone = Refused(JournalCode.Forgotten, journal.Prepare(push));
+        var gone = Refused(JournalCode.Forgotten, journal.Prepare(push, Sender(journal)));
         Assert.Contains("settled and forgotten", gone.Message);
-        Refused(JournalCode.Conflict, journal.Prepare(push with { Commit = push.Expected[0].Value }));
+        Refused(JournalCode.Conflict, journal.Prepare(push with { Commit = push.Expected[0].Value }, Sender(journal)));
         Assert.False(journal.Dispatching(push.OperationId, Send(journal)).Ok);
         Assert.Empty(journal.Read().State.Actions);
 
@@ -225,7 +228,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Ok(journal.ReserveInvocation(go with { Reservation = "reservation-app-3", InvocationId = "invocation-3", Go = 2 }));   // another go is another need
 
         // It all comes back from the file.
-        Refused(JournalCode.Forgotten, Open(temp, clock).Prepare(push));
+        Refused(JournalCode.Forgotten, Open(temp, clock).Prepare(push, Sender(Open(temp, clock))));
     }
 
     [Fact]
@@ -254,7 +257,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Assert.Contains("ForgetRun", refused.Message);
         // Still kept, and the oldest that was remembered still is.
         Assert.NotNull(journal.Read().State.Invocation(go.Reservation));
-        Refused(JournalCode.Conflict, journal.Prepare(push with { OperationId = "old-0" }));   // its id is still taken (this is another payload under it)
+        Refused(JournalCode.Conflict, journal.Prepare(push with { OperationId = "old-0" }, Sender(journal)));   // its id is still taken (this is another payload under it)
         Refused(JournalCode.Conflict, journal.ReserveInvocation(go with { Reservation = "old-1", InvocationId = "invocation-9", Go = 9, State = InvocationState.Reserved, Why = null }));
         // The limit is no end: the run those goes were for is over, someone says so, and there is room.
         Ok(journal.ForgetRun("run-old"));
@@ -345,7 +348,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         using var temp = new TempFolder();
         var (dispatcher, reader) = (Open(temp, new JournalClock(T0)), Open(temp, new JournalClock(T0)));
         var push = FactFixtures.PushIntent();
-        Ok(dispatcher.Prepare(push));
+        Ok(dispatcher.Prepare(push, Sender(dispatcher)));
         var leave = Ok(dispatcher.Dispatching(push.OperationId, Send(dispatcher)));
         Assert.Matches("^[a-f0-9]{32}$", leave.Token);
         Assert.DoesNotContain(leave.Token!, File.ReadAllText(dispatcher.Path));   // what proves who was told is not left lying in the file
@@ -363,7 +366,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         // The dispatcher alone says the host refused, and only with what the host answered.
         var second = push with { OperationId = "operation-2", Commit = new string('9', 40) };   // another commit: the same push under a second id is the same operation, and is not kept (since the fourth review)
-        Ok(dispatcher.Prepare(second));
+        Ok(dispatcher.Prepare(second, Sender(dispatcher)));
         var token = Ok(dispatcher.Dispatching(second.OperationId, Send(dispatcher))).Token;
         Refused(JournalCode.Invalid, dispatcher.Settle(second.OperationId, DispatchStatus.Failed, token: token));
         Ok(dispatcher.Settle(second.OperationId, DispatchStatus.Failed, token: token, hostAnswer: "422: the branch is protected"));
@@ -376,7 +379,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         // Never sent: superseded or denied by anyone, and no receipt makes it confirmed.
         var third = push with { OperationId = "operation-3", Commit = new string('8', 40) };
-        Ok(dispatcher.Prepare(third));
+        Ok(dispatcher.Prepare(third, Sender(dispatcher)));
         Refused(JournalCode.WrongState, reader.Settle(third.OperationId, DispatchStatus.Failed, hostAnswer: "x"));
         Refused(JournalCode.WrongState, reader.Settle(third.OperationId, DispatchStatus.Unknown));
         Ok(reader.Settle(third.OperationId, DispatchStatus.Denied));
@@ -409,7 +412,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var journal = Open(temp, clock);
         var link = FactFixtures.Link();
         Ok(Set(journal, link, WatchState.Watching, PrPolicy.PublishRepairs));   // leave to repair is the person's to give (since the second review)
-        Ok(journal.Cursor("page", 1, "first"));
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
         // The last change is lost. It may have been the person stopping the watch, or a repair being reserved: the copy can't say.
         var whole = File.ReadAllBytes(journal.Path);
         File.WriteAllBytes(journal.Path, whole[..(whole.Length / 2)]);
@@ -469,10 +472,10 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var clock = new JournalClock(T0);
         var journal = Open(temp, clock);
         var push = FactFixtures.PushIntent();
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         var older = File.ReadAllBytes(journal.Path);   // revision 1: kept, and not sent
         Ok(journal.Dispatching(push.OperationId, Send(journal)));      // revision 2
-        Ok(journal.Cursor("page", 1, "first"));         // revision 3, with revision 2 as the copy before it
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));         // revision 3, with revision 2 as the copy before it
         // The file is put back as it was at revision 1 (a restore, a sync, a second machine): whole, with a digest that holds.
         File.WriteAllBytes(journal.Path, older);
 
@@ -507,8 +510,8 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         using var temp = new TempFolder();
         var files = new SeamFiles();
         var journal = Open(temp, files.Clock, files);
-        Ok(journal.Cursor("page", 1, "first"));
-        Ok(journal.Cursor("page", 2, "second"));   // now there is a copy before it too
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
+        Ok(journal.Cursor("page", 2, "second", Any(journal)));   // now there is a copy before it too
 
         // Another window is in the middle of reading both files, and is done when the save has waited three times. (The
         // save's own waiting lets it go: no clock of the system's is raced.)
@@ -517,7 +520,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         {
             if (f.Pauses == 3) foreach (var h in held) h.Dispose();
         };
-        var saved = journal.Cursor("page", 3, "third");
+        var saved = journal.Cursor("page", 3, "third", Any(journal));
         foreach (var h in held) h.Dispose();
 
         Ok(saved);
@@ -536,12 +539,12 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         using var temp = new TempFolder();
         var files = new SeamFiles();
         var journal = Open(temp, files.Clock, files);
-        Ok(journal.Cursor("page", 1, "first"));
-        Ok(journal.Cursor("page", 2, "second"));
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
+        Ok(journal.Cursor("page", 2, "second", Any(journal)));
         var (before, copy) = (File.ReadAllBytes(journal.Path), File.ReadAllBytes(journal.Path + ".bak"));
 
         var held = HeldAsAReaderHolds(journal);
-        var refused = journal.Cursor("page", 3, "third");
+        var refused = journal.Cursor("page", 3, "third", Any(journal));
         foreach (var h in held) h.Dispose();
 
         // Not at the first refusal, and not for ever: it waited as long as a save waits (two seconds, by the pauses it asked for), and then said it wasn't saved.
@@ -553,7 +556,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Assert.Equal(before, File.ReadAllBytes(journal.Path));
         Assert.Equal(copy, File.ReadAllBytes(journal.Path + ".bak"));
         Assert.Equal(2, Open(temp).Read().State.Cursor("page")!.Sequence);
-        Ok(journal.Cursor("page", 3, "third"));
+        Ok(journal.Cursor("page", 3, "third", Any(journal)));
         Assert.Null(Open(temp).Read().State.Recovered);
     }
 
@@ -562,7 +565,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
     {
         using var temp = new TempFolder();
         var writer = Open(temp);
-        Ok(writer.Cursor("page", 0, "value"));
+        Ok(writer.Cursor("page", 0, "value", Any(writer)));
         var done = false;
         var failures = new List<string>();
         var readers = Enumerable.Range(0, 12).Select(_ => Task.Run(() =>
@@ -584,7 +587,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         try
         {
-            for (var i = 1; i <= 400; i++) Ok(writer.Cursor("page", i, "value"));
+            for (var i = 1; i <= 400; i++) Ok(writer.Cursor("page", i, "value", Any(writer)));
         }
         finally { Volatile.Write(ref done, true); }
         var read = (await Task.WhenAll(readers)).Sum();
@@ -608,16 +611,18 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         using var temp = new TempFolder();
         var journal = Open(temp);
         var (push, repair, go) = (FactFixtures.PushIntent(), FactFixtures.Intent(), Invocation(Planned()));
+        Sender(journal);
+        var asOpened = File.ReadAllText(journal.Path);   // as the fixture opens it, with the leases the refused calls are asked under
 
         var refusals = new[]
         {
-            journal.Cursor("page", 1, secret), journal.Cursor("page", 1, "first", new JournalWrite("host", secret)),
+            journal.Cursor("page", 1, secret, Any(journal)), journal.Cursor("page", 1, "first", new JournalWrite("host", secret, Under: Any(journal).Under)),
             journal.Watch(FactFixtures.Link(), WatchState.Paused, PrPolicy.Observe, "It answered: " + secret),
             // Inside a record, where it is written as JSON (an ampersand is not one there).
-            journal.Prepare(push with { Decisions = [.. push.Decisions, "decided on " + secret] }),
+            journal.Prepare(push with { Decisions = [.. push.Decisions, "decided on " + secret] }, Sender(journal)),
             journal.Reserve(repair with { Superseded = secret }),
             // In a place where the record itself would refuse it: the credential is found first, and the refusal doesn't quote it.
-            journal.ReserveInvocation(go with { Purpose = secret }), journal.Reserve(repair with { Policy = secret }), journal.Prepare(push with { Operation = secret }),
+            journal.ReserveInvocation(go with { Purpose = secret }), journal.Reserve(repair with { Policy = secret }), journal.Prepare(push with { Operation = secret }, Sender(journal)),
             journal.EndInvocation("reservation-app-1", InvocationState.Interrupted, why: secret), journal.Repair("intent-1", RepairOutcome.Superseded, secret),
             journal.Settle(push.OperationId, DispatchStatus.Failed, token: "t", hostAnswer: secret),
         };
@@ -626,7 +631,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
             Refused(JournalCode.Sensitive, refused);
             Assert.DoesNotContain(secret, refused.Message);
         }
-        Assert.False(File.Exists(journal.Path));
+        Assert.Equal(asOpened, File.ReadAllText(journal.Path));   // nothing of any of them was written
     }
 
     [Fact]
@@ -640,7 +645,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         foreach (var refused in new[]
                  {
                      journal.ReserveInvocation(go with { Purpose = odd }), journal.ReserveInvocation(go with { State = odd }), journal.Reserve(repair with { Policy = odd }),
-                     journal.Reserve(repair with { Outcome = odd }), journal.Prepare(push with { Operation = odd }), journal.Prepare(push with { Status = odd }),
+                     journal.Reserve(repair with { Outcome = odd }), journal.Prepare(push with { Operation = odd }, Sender(journal)), journal.Prepare(push with { Status = odd }, Sender(journal)),
                      journal.Watch(FactFixtures.Link() with { HeadRef = odd }, WatchState.Watching, PrPolicy.Observe),
                  })
         {
@@ -653,6 +658,9 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 /// <summary>What the review found of the temporary store.</summary>
 public class EngineeringJournalTempStoreReviewTests
 {
+    // The journal as these tests work in it: begun by the person, and with the lease of Any taken (see Journals.Opened).
+    private static EngineeringJournal Open(TempFolder temp, TimeProvider? clock = null, JournalFiles? files = null, TimeSpan? wait = null) => Opened(temp, clock, files, wait);
+
     private static byte[] Words(string text) => Encoding.UTF8.GetBytes(text);
 
     /// <summary>Files that can't be read for a while (another program has them, or the system says no).</summary>
@@ -785,7 +793,7 @@ public class EngineeringJournalTempStoreReviewTests
             }
         }
         store.Put("reply-draft", Words("x"), TimeSpan.FromMinutes(1));
-        Ok(journal.Cursor("page", 1, "first"));
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
 
         foreach (var folder in new[] { store.Folder, journal.Folder })
         {
@@ -803,6 +811,6 @@ public class EngineeringJournalTempStoreReviewTests
             Assert.All(rules, r => Assert.Equal((me, System.Security.AccessControl.AccessControlType.Allow), (r.IdentityReference, r.AccessControlType)));
         }
         // And it still works for this account.
-        Assert.Equal(1, Open(temp, clock).Read().State.Revision);
+        Assert.Equal(Base + 1, Open(temp, clock).Read().State.Revision);
     }
 }

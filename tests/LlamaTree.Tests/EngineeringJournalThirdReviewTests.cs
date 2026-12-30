@@ -19,6 +19,9 @@ namespace LlamaTree.Tests;
 /// </summary>
 public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
 {
+    // The journal as these tests work in it: begun by the person, and with the lease of Any taken (see Journals.Opened).
+    private static EngineeringJournal Open(TempFolder temp, TimeProvider? clock = null, JournalFiles? files = null, TimeSpan? wait = null) => Opened(temp, clock, files, wait);
+
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);
     private static readonly JournalWrite Named = new(ReferenceActor.Person, null);   // the word, with nothing of the person's behind it
     private static readonly PrLink Link = FactFixtures.Link();
@@ -31,7 +34,8 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
     private static (JournalLease Lease, JournalWrite How) Fenced(EngineeringJournal journal, string lease = "watch")
     {
         Ok(Set(journal, Link, WatchState.Watching, PrPolicy.PublishRepairs));
-        var held = Taken(journal.Acquire(lease, "window-a", Ttl));
+        // (The lease as the journal has it where it is held already: since the sixth review an operation is kept under the sender's lease, so it may be taken before this asks.)
+        var held = journal.Read() is { Problem: null } view && view.State.Lease(lease) is { } has ? new JournalLease(has.Name, has.Holder, has.Epoch) : Taken(journal.Acquire(lease, "window-a", Ttl));
         return (held, new JournalWrite(ReferenceActor.Host, Under: held, Watch: Key));
     }
 
@@ -51,7 +55,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var journal = Open(temp);
         var push = FactFixtures.PushIntent();
         var (_, how) = Fenced(journal);
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         Assert.NotNull(Ok(journal.Dispatching(push.OperationId, Send(journal))).Token);   // it was sent
         File.WriteAllText(journal.Path, "{");
         File.WriteAllText(journal.Path + ".bak", "{");
@@ -77,14 +81,14 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var send = new JournalWrite(ReferenceActor.Host, Under: Taken(journal.Acquire(JournalLeases.Sender, "window-b", Ttl)), Watch: Key);
 
         // And still the operation that was sent is not kept as new, and nobody is told to send it: the host is asked first.
-        Refused(JournalCode.AskHost, journal.Prepare(push));
+        Refused(JournalCode.AskHost, journal.Prepare(push, Sender(journal)));
         Refused(JournalCode.AskHost, journal.Dispatching(push.OperationId, send));
         // What the host says of another operation says nothing of this one.
         var other = push with { OperationId = "operation-other", Commit = new string('9', 40) };   // another push: the same one under a second id is the same operation
         Refused(JournalCode.Unfenced, journal.HostSaid(other, null));
         Refused(JournalCode.Unfenced, journal.HostSaid(other, null, how));   // the watcher's lease is not the sender's
         Ok(journal.HostSaid(other, null, send));
-        Refused(JournalCode.AskHost, journal.Prepare(push));
+        Refused(JournalCode.AskHost, journal.Prepare(push, Sender(journal)));
         Refused(JournalCode.Invalid, journal.HostSaid(push, new RemoteReceipt(RemoteWhat.Ref, push.Destination.Ref!, new string('0', 40), T0)));   // not this push
         // The host has it: it is kept as confirmed by what was read back, and is never sent.
         Ok(journal.HostSaid(push, Seen(push), send));
@@ -92,12 +96,12 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, send));
 
         // The host does not have the other: it is kept, once, and sent once.
-        Ok(journal.Prepare(other));
+        Ok(journal.Prepare(other, Sender(journal)));
         Assert.Empty(journal.Read().State.Asked);
         Assert.NotNull(Ok(journal.Dispatching(other.OperationId, send)).Token);
         Refused(JournalCode.WrongState, journal.Dispatching(other.OperationId, send));
         // That lasts: an operation nobody asked the host about is not kept, whenever it comes.
-        Refused(JournalCode.AskHost, journal.Prepare(push with { OperationId = "operation-third", Commit = new string('8', 40) }));
+        Refused(JournalCode.AskHost, journal.Prepare(push with { OperationId = "operation-third", Commit = new string('8', 40) }, Sender(journal)));
         Assert.NotNull(Open(temp).Read().State.AfreshAt);
     }
 
@@ -108,20 +112,20 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var journal = Open(temp);
         var push = FactFixtures.PushIntent();
         var (_, how) = Fenced(journal);
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         Ok(journal.Forget(ActionIntent.Record, push.OperationId));
-        Refused(JournalCode.Forgotten, journal.Prepare(push));
+        Refused(JournalCode.Forgotten, journal.Prepare(push, Sender(journal)));
 
         Assert.Contains("host is asked", Ok(journal.ClearForgotten(ActionIntent.Record, "The list was full.", Acting(JournalActs.ClearForgotten, ActionIntent.Record))).Message);
         Assert.NotNull(journal.Read().State.AfreshAt);
-        Refused(JournalCode.AskHost, journal.Prepare(push));
+        Refused(JournalCode.AskHost, journal.Prepare(push, Sender(journal)));
         Ok(journal.HostSaid(push, Seen(push), Send(journal)));
         Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, Send(journal)));
         // A journal that knows its operations asks nothing of the kind.
         using var other = new TempFolder();
-        Ok(Open(other).Prepare(push));
+        Ok(Open(other).Prepare(push, Sender(Open(other))));
     }
 
     // ---------------------------------------------------------------- 2: the person is not a name
@@ -144,7 +148,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Assert.Equal((WatchState.Watching, 0), (journal.Read().State.Watch(Key)!.State, journal.Read().State.Cursors.Count));
 
         // What only the person does takes the person's own act, and nothing in its place.
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Refused(JournalCode.PersonOnly, journal.Abandon(push.OperationId, "It will not arrive.", null!));
         Refused(JournalCode.PersonOnly, journal.ClearForgotten(ActionIntent.Record, "Housekeeping.", null!));
@@ -165,11 +169,12 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var journal = Open(temp);
         var (push, repair, go) = (FactFixtures.PushIntent(), FactFixtures.Intent(), Invocation(Planned()));
         Assert.Equal(Key, repair.Link);
-        Ok(journal.Prepare(push));
+        // Each kind of work has a lease of its own name (since the fourth review): the sender's, the repairs', the run's.
+        // (The sender's is taken first since the sixth review: an operation is kept under it.)
+        var lease = Taken(journal.Acquire(JournalLeases.Sender, "window-a", Ttl));
+        Ok(journal.Prepare(push, new JournalWrite(Under: lease)));
         Ok(journal.Reserve(repair));
         Ok(journal.ReserveInvocation(go));
-        // Each kind of work has a lease of its own name (since the fourth review): the sender's, the repairs', the run's.
-        var lease = Taken(journal.Acquire(JournalLeases.Sender, "window-a", Ttl));
         var (repairs, runs) = (Taken(journal.Acquire(JournalLeases.Repairs, "window-a", Ttl)), Taken(journal.Acquire(JournalLeases.Run(go.RunId), "window-a", Ttl)));
 
         // Without the lease, or without the watch, nobody is told to send; and a watch that is not kept is no watch.
@@ -205,8 +210,8 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var (lease, how) = Fenced(journal);
         var counter = "github.watch." + Key.Replace(':', '.');
 
-        Refused(JournalCode.Unfenced, journal.Cursor("page", 1, "first", new JournalWrite(ReferenceActor.Host, Watch: Key)));   // for the watch, with no lease
-        Refused(JournalCode.Invalid, journal.Cursor(counter, 1, "v1 1 0 -"));                                                // a name that reads as the watch's, with no watch declared (since the fourth review: Invalid, where it was "needs the lease")
+        Refused(JournalCode.Unfenced, journal.Cursor("page", 1, "first", new JournalWrite(ReferenceActor.Host, Watch: Key, Under: Any(journal).Under)));   // for the watch, with no lease
+        Refused(JournalCode.Invalid, journal.Cursor(counter, 1, "v1 1 0 -", Any(journal)));                                                // a name that reads as the watch's, with no watch declared (since the fourth review: Invalid, where it was "needs the lease")
         Ok(journal.Cursor(counter, 1, "v1 1 0 -", how));
         Ok(journal.Cursor("page", 1, "first", how));
 
@@ -217,7 +222,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Refused(JournalCode.PausedByPerson, journal.DropCursor(counter, new JournalWrite(Under: lease)));
         Assert.Equal(1, journal.Read().State.Cursor(counter)!.Sequence);
         // A cursor that is of no watch is anyone's, as before.
-        Ok(journal.Cursor("project.list", 1, "first"));
+        Ok(journal.Cursor("project.list", 1, "first", Any(journal)));
     }
 
     [Fact]
@@ -287,7 +292,10 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var raised = Ok(journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.PublishRepairs))));
         Assert.Equal(stopped with { Policy = PrPolicy.PublishRepairs }, journal.Read().State.Watch(Key));
         Assert.Null(journal.Read().State.Watch(Key)!.By);   // still LlamaTree's stop, and still for its own reason
-        Assert.False(Ok(journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.PublishRepairs)))).Revision > raised.Revision);   // as it is already: nothing written
+        // As it is already: nothing of the watch is written. (Since the sixth review what the person's control made is spent by being shown, change or no change, and the journal keeps that much.)
+        var same = Ok(journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.PublishRepairs))));
+        Assert.True(same.Replayed);
+        Assert.Equal((raised.Revision + 1, stopped with { Policy = PrPolicy.PublishRepairs }), (same.Revision, journal.Read().State.Watch(Key)));
 
         // On a revision that is no longer the journal's: the usual answer, and nothing changed.
         Refused(JournalCode.StaleRevision, journal.SetWatchPolicy(Key, PrPolicy.Observe, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.Observe)), raised.Revision - 1));
@@ -316,9 +324,9 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
     {
         using var temp = new TempFolder();
         var (a, b) = (new EngineeringJournal(temp.Path, "projecta"), new EngineeringJournal(temp.Path, "projectb"));
-        Ok(a.Cursor("page", 1, "A-one"));
-        Ok(a.Cursor("page", 2, "A-two"));
-        Ok(b.Cursor("page", 1, "B-one"));
+        Ok(a.Cursor("page", 1, "A-one", Any(a)));
+        Ok(a.Cursor("page", 2, "A-two", Any(a)));
+        Ok(b.Cursor("page", 1, "B-one", Any(b)));
         Assert.Equal("projecta", JsonNode.Parse(File.ReadAllText(a.Path))!["project"]!.GetValue<string>());
 
         // A's files turn up in B's folder (a restore to the wrong place, a copied profile).
@@ -327,7 +335,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var swapped = File.ReadAllBytes(b.Path);
         var view = b.Read();
         Assert.Equal((JournalCode.OtherProject, 0), (view.Problem, view.State.Cursors.Count));
-        Refused(JournalCode.OtherProject, b.Cursor("page", 3, "B-three"));
+        Refused(JournalCode.OtherProject, b.Cursor("page", 3, "B-three", Any(b)));
         Refused(JournalCode.OtherProject, b.Acquire("watch", "window-b", Ttl));
         Assert.Equal(swapped, File.ReadAllBytes(b.Path));
 
@@ -348,7 +356,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Ok(journal.Cursor("page", 1, "first", how));
         var (main, copy) = (File.ReadAllBytes(journal.Path), File.ReadAllBytes(journal.Path + ".bak"));
         // Since then an action was kept, sent, confirmed and forgotten: two files from before know nothing of it.
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         var last = Ok(journal.Forget(ActionIntent.Record, push.OperationId)).Revision;
@@ -364,7 +372,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Assert.Equal(WatchState.Held, view.State.Watch(Key)!.State);
         // More than one change is lost, so which operations were sent is not known: the one that was is not kept as new.
         Assert.NotNull(view.State.AfreshAt);
-        Refused(JournalCode.AskHost, journal.Prepare(push));
+        Refused(JournalCode.AskHost, journal.Prepare(push, Sender(journal)));
         Assert.True(journal.Read().State.Revision > last);
     }
 
@@ -375,9 +383,10 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var elsewhere = Path.Combine(temp.Path, "host-data", "seen");
         EngineeringJournal Opened() => new(temp.Path, Project, seenFolder: elsewhere);
         var journal = Opened();
+        Ok(journal.WatchesKnown(Acting(JournalActs.WatchesKnown)));   // the person has said it begins here (since the sixth review nothing is kept to send before that)
         var push = FactFixtures.PushIntent();
         var (lease, _) = Fenced(journal);
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         var last = journal.Read().State;
         Assert.True(File.Exists(Path.Combine(elsewhere, Project + ".json")));
 
@@ -391,7 +400,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Assert.NotNull(view.State.AfreshAt);
         // Nothing is reserved, and nothing kept as new, on a journal that only looks empty; and no number is given out twice.
         Refused(JournalCode.Recovering, Opened().Reserve(FactFixtures.Intent()));
-        Refused(JournalCode.AskHost, Opened().Prepare(push));
+        Refused(JournalCode.AskHost, Opened().Prepare(push, Sender(Opened())));
         Assert.True(Taken(Opened().Acquire("watch", "window-b", Ttl)).Epoch > lease.Epoch);
 
         // A project nothing was ever kept for is simply empty.
@@ -404,8 +413,8 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
-        Ok(journal.Cursor("page", 1, "first"));
-        Ok(journal.Cursor("page", 2, "second"));
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
+        Ok(journal.Cursor("page", 2, "second", Any(journal)));
         // The file is deleted, and a note is there (left by some earlier save, or written by hand) beside a copy that is one change behind.
         File.Delete(journal.Path);
         File.WriteAllText(journal.Path + JournalFiles.MovedName, "The journal's file is under the name of the copy before it.\n");
@@ -421,8 +430,8 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
-        Ok(journal.Cursor("page", 1, "first"));
-        Ok(journal.Cursor("page", 2, "second"));
+        Ok(journal.Cursor("page", 1, "first", Any(journal)));
+        Ok(journal.Cursor("page", 2, "second", Any(journal)));
         File.WriteAllText(journal.Path, "{ \"schema\": 1, \"journal\": \"llamatree-engineering-journal\", \"note\": \"C:\\\\Users\\\\somebody\\\\notes\", oops");
 
         var recovered = Open(temp).Read().State.Recovered!;
@@ -486,7 +495,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
     {
         using var temp = new TempFolder();
         var clock = new JournalClock(T0);
-        var journal = Open(temp, clock);
+        var journal = Begun(temp, clock);
         for (var i = 0; i < JournalState.MaxLeases; i++) Taken(journal.Acquire("lease-" + i, "window-a", TimeSpan.FromSeconds(1)));
         Refused(JournalCode.Full, journal.Acquire("one-more", "window-a", TimeSpan.FromSeconds(1)));
 
@@ -698,9 +707,10 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Assert.True(JournalSecrets.In("GitHub said " + secret + " and no more"));
         using var temp = new TempFolder();
         var journal = Open(temp);
-        Refused(JournalCode.Sensitive, journal.Cursor("page", 1, secret));
+        var asOpened = File.ReadAllText(journal.Path);
+        Refused(JournalCode.Sensitive, journal.Cursor("page", 1, secret, Any(journal)));
         Refused(JournalCode.Sensitive, Set(journal, Link, WatchState.Paused, PrPolicy.Observe, "Because of " + secret));
-        Assert.False(File.Exists(journal.Path));
+        Assert.Equal(asOpened, File.ReadAllText(journal.Path));   // nothing of either was written
     }
 
     [Fact]
@@ -729,7 +739,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var journal = Open(temp);
         var push = FactFixtures.PushIntent();
         var (_, how) = Fenced(journal);
-        Ok(journal.Prepare(push));
+        Ok(journal.Prepare(push, Sender(journal)));
         Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Ok(journal.ReserveInvocation(Invocation(Planned())));
 
