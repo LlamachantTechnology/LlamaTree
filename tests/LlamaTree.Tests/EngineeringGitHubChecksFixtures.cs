@@ -42,6 +42,14 @@ internal sealed class ChecksCase
     /// <summary>What the reader says of the project's list, when it is not simply kept or not.</summary>
     public PrSourceStatus? ProjectStatus { get; set; }
     public PrLink? Link { get; set; } = PrScene.Link;
+    /// <summary>What was read beside the checks and not read whole (<see cref="PrDetail"/>): how, or null for a detail the reading does not speak of at all.</summary>
+    public Dictionary<string, string?> DetailShort { get; } = [];
+
+    public ChecksCase CutDetail(string detail, string? state = PrSourceState.Truncated)
+    {
+        DetailShort[detail] = state;
+        return this;
+    }
     public int Number { get; set; } = 7;
     public string NodeId { get; set; } = "PR_kwDO7";
     /// <summary>The link the reading says it is of; null for a reading kept from before it said.</summary>
@@ -61,8 +69,9 @@ internal sealed class ChecksCase
     }
 
     /// <summary>A job of a workflow run: a check run of GitHub Actions.</summary>
-    public ChecksCase Job(string id, string name, string runId, int attempt, string status, string? conclusion, string? commit = null) =>
-        Check(id, name, status, conclusion, Actions, ActionsApp, runId, attempt, commit);
+    /// <param name="started">The minute it began, where the reading says.</param>
+    public ChecksCase Job(string id, string name, string runId, int attempt, string status, string? conclusion, string? commit = null, int? started = null) =>
+        Check(id, name, status, conclusion, Actions, ActionsApp, runId, attempt, commit, started: started);
 
     /// <summary>A check run, of whichever app.</summary>
     public ChecksCase Check(string id, string name, string status, string? conclusion, string producer = OtherCi, string? appId = OtherApp, string? runId = null, int? attempt = null, string? commit = null,
@@ -154,7 +163,11 @@ internal sealed class ChecksCase
         var pull = new GitHubPull(Number, NodeId, Lifecycle == PrLifecycle.Open ? "open" : "closed", Lifecycle == PrLifecycle.Merged, false, "A fix", "https://github.com/up/repo/pull/7",
             new GitHubPullSide("fix", Head, "alice", new GitHubRepoRef(Alice.Id, Alice.Node, Alice.Owner, Alice.Name)), new GitHubPullSide("main", Base, "up", side));
         return new(new GitHubPullState(pull, null, true), [.. Runs], [.. Suites], [.. Annotations], [.. Statuses], [.. WorkflowRuns], [], [], [], [], [], PolicyRead ? Policy : null, ProjectHanded ?? Project,
-            [AnnotationsRead ? PrScene.Whole(PrDetail.Annotations) : new PrSourceStatus(PrDetail.Annotations, PrSourceState.Truncated, "checkLimit", "Not all of them were read.")]) { Link = ObservedLink };
+            [
+                AnnotationsRead ? PrScene.Whole(PrDetail.Annotations) : new PrSourceStatus(PrDetail.Annotations, PrSourceState.Truncated, "checkLimit", "Not all of them were read."),
+                .. new[] { PrDetail.CheckSuites, PrDetail.CombinedStatus }.Where(d => !DetailShort.TryGetValue(d, out var state) || state != null)
+                    .Select(d => DetailShort.TryGetValue(d, out var state) ? new PrSourceStatus(d, state!, "pageLimit", "It was not read to the end.") : PrScene.Whole(d)),
+            ]) { Link = ObservedLink };
     }
 
     public PrChecksAsk Ask(string freshness = PrFreshness.Current, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null, bool observed = true) =>

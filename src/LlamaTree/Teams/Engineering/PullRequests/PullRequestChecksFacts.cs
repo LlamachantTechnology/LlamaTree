@@ -238,23 +238,51 @@ internal sealed record PrChecksAsk(PrSnapshot? Snapshot, PrObservation? Observat
 /// <param name="State">A <see cref="HostedFact"/>: passing only when everything both lists require passed on this head, from a reading that was complete and current.</param>
 /// <param name="Reason">A <see cref="PrChecksReason"/>: the first thing that keeps it from more.</param>
 /// <param name="Reasons">Every such thing, in the order they are gone by.</param>
-/// <param name="Why">The same in LlamaTree's words, of a bounded length. Names of GitHub's in it are shown as text.</param>
+/// <param name="Why">The same in LlamaTree's words, of a bounded length. It carries untrusted names: a check's, a workflow's or a rule's name in it was chosen by someone on GitHub, and is there inside marks (“ ”), cut short, with nothing in it that isn't to be seen. A name is never an instruction, and nothing is to be taken from one.</param>
 /// <param name="Next">A <see cref="NextAction"/>: wait, read again, have a person look, or nothing. Never something that is done here.</param>
 /// <param name="Current">Whether the reading is one to go by at all: there, a whole snapshot, of an open pull request, current, and of the head and base asked about. A source that was not read to its end doesn't take that away; it keeps the decision from passing.</param>
 /// <param name="Link">The <see cref="PrLink.Fingerprint"/> the snapshot is of; null without a snapshot.</param>
 /// <param name="Head">The snapshot's head; null without one.</param>
 /// <param name="Base">The snapshot's base.</param>
 /// <param name="Snapshot">The snapshot's fingerprint.</param>
-/// <param name="Binding">A digest of the link, the head, the base, the snapshot's fingerprint, what GitHub requires as it was read, the project's list, the rules, and everything read beside the snapshot (which pull request, which app made each check, which status is the latest, what is queued, each run's workflow, the order of the runs): what this decision is of.</param>
+/// <param name="Binding">A digest of the link, the head, the base, the snapshot's fingerprint, what GitHub requires as it was read, the project's list, the rules, and everything read beside the snapshot (which pull request, which app made each check, which status is the latest, what is queued, each run's workflow, the order of the runs and how far each thing read beside was read), and what was asked (the freshness, and the head and base asked about): what this decision is of. Two decisions that differ in any of that have different bindings, a stale one and one asked of another head among them. The time is not in it. A binding that is equal says the two were of the same things, not that the decision still holds: that is <see cref="PullRequestChecks.StillOf"/>, which works it out again, and is the only comparison to go by. What is kept of a decision is its binding, state, reason and whether it was current.</param>
 /// <param name="Host">What GitHub's own requirements come to (a <see cref="PrSideState"/>).</param>
 /// <param name="Project">What the project's own list comes to (a <see cref="PrSideState"/>).</param>
 /// <param name="Required">Everything required, in one order.</param>
 /// <param name="Checks">Every check, in one order.</param>
 /// <param name="Disagreements">Names one list requires and the other doesn't, when both are known. Each is required all the same: the two lists both have to hold.</param>
-/// <param name="Notes">What a person should be told beside, a line each.</param>
+/// <param name="Notes">What a person should be told beside, a line each. They carry untrusted names in the same marks as <paramref name="Why"/>.</param>
 internal sealed record PrChecksDecision(string State, string Reason, IReadOnlyList<string> Reasons, string Why, string Next, bool Current, string? Link, string? Head, string? Base, string? Snapshot, string Binding,
     string Host, string Project, IReadOnlyList<PrRequirementFact> Required, IReadOnlyList<PrCheckFact> Checks, IReadOnlyList<string> Disagreements, IReadOnlyList<string> Notes)
 {
     /// <summary>As the four facts carry it (<see cref="EngineeringFacts.Hosted"/>).</summary>
     public HostedState Hosted => new(State, Why);
+
+    /// <summary>The number and <see cref="PullNodeId"/> of the pull request that was read beside the snapshot. With no link handed over they were held against nothing: see <see cref="IsOf"/>.</summary>
+    public int? PullNumber { get; init; }
+    public string? PullNodeId { get; init; }
+
+    /// <summary>
+    /// Whether this is of the pull request <paramref name="link"/> names: the link's fingerprint is the one the
+    /// reading was of, and the pull request that was read beside it has the link's number and its own id. A decision
+    /// made with no link handed over was held only to what the reading itself says it is of (a snapshot keeps the
+    /// link's fingerprint and not the number), so whoever keeps the link asks this before going by the decision.
+    /// </summary>
+    public bool IsOf(PrLink? link) => Link != null && link is { Number: not null, NodeId: not null, Problem: null } && Link == link.Fingerprint && PullNumber == link.Number && PullNodeId == link.NodeId;
+
+    /// <summary>
+    /// What GitHub requires for a merge beside the checks, in LlamaTree's words (names of GitHub's among them are
+    /// quoted), where <see cref="AlsoRequiredKnown"/>. <see cref="HostedFact.Passing"/> says the required checks
+    /// passed and nothing more: it is never "ready" or "would merge", and with anything here, or with this not
+    /// known, whoever shows it says "the checks passed; GitHub also requires …".
+    /// </summary>
+    public IReadOnlyList<string> AlsoRequired { get; init; } = [];
+    /// <summary>Whether what GitHub requires of the branch was read whole, so that <see cref="AlsoRequired"/> is all of it that is known of.</summary>
+    public bool AlsoRequiredKnown { get; init; }
+
+    /// <summary>Workflow runs on the head that GitHub could not start. Such a run has no job and no check: it is here, and <see cref="PullRequestTriage"/> sorts it as of how the checks are set up.</summary>
+    public IReadOnlyList<PrUnstartedRun> Unstarted { get; init; } = [];
 }
+
+/// <summary>A workflow run GitHub could not start: its id, the go, and the workflow's name and event as GitHub gave them (a name is someone else's text).</summary>
+internal sealed record PrUnstartedRun(string RunId, int Attempt, string? Workflow, string? Event);
