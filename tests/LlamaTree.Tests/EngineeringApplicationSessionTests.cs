@@ -72,9 +72,9 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         });
         var store = new AppScenarioStore(Path.Combine(temp.Path, "run-" + Interlocked.Increment(ref stores)), AppCollection.Disclosed, [sample.Repo]);
         var run = new AppSpecs.RunRecord();
-        var given = AppSpecs.Ok(store.Define(AppSpecs.Owner, AppSpecs.Booking(s => s["fixture"] = fixture), "approval-1", trusted, AppStage.Planning));
+        var given = AppSpecs.Ok(store.Define(AppSpecs.Owner, AppSpecs.Booking(s => s["fixture"] = fixture), "approval-1", trusted, AppStage.Planning, run.Now));
         AppSpecs.Ok(AppSpecs.Recording(store, run, given, AppSpecs.Owner));
-        var pinned = AppSpecs.Ok(store.Use(AppSpecs.Host, given.Kept.Spec.Id, trusted, run.Approved));
+        var pinned = AppSpecs.Ok(store.Use(AppSpecs.Host, given.Kept.Spec.Id, trusted, run.Now));
         return new Scenario(pinned, trusted, run.Approved.Single());
     }
 

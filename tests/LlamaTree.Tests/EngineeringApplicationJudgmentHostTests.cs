@@ -120,7 +120,7 @@ public class EngineeringApplicationJudgmentHostTests
     public void The_hosts_word_for_a_go_is_taken_from_the_session_it_ran()
     {
         var observed = new AppObserved(Started("go-1"), Built(Result, "go-1"));
-        var request = new AppSessionRequest("C:/repo", Result, Feature, "go-1", AppSessionMode.Attended, new AppSessionLimits(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1)));
+        var request = new AppSessionRequest("C:/repo", Result, Feature, AppSpecs.Trusted(), new ScenarioRef { Id = Feature.Spec.Id, Version = Feature.Spec.Version, Digest = Feature.Spec.Digest, Required = Feature.Spec.Required }, "go-1", new AppSessionLimits(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1)));
         var report = new AppSessionReport("session-1", "go-1", AppSessionStage.Stopped, AppSessionOutcome.Ok, null, null, AppCompletion.Complete, AppCleanup.Complete, observed,
             new AppSessionBuild(Result, ResultTree, null, null, null, 0, 12, null), null, null, [], [], "", "", 0, "", 0, 0, new Dictionary<string, long>(), "C:/sessions/1");
 
