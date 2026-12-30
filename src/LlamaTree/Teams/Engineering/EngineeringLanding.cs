@@ -348,7 +348,7 @@ internal static class EngineeringLandings
         landing.Applied = null;
         if (EngineeringBehaviour.Current(run) is { } examples && evidence.Count > 0 && evidence.All(e => e.Outcome == CheckOutcome.Passed))
         {
-            var applied = await new BehaviourRunner(checks.Store, checks.Temp).ApplyAsync(run, examples, commit, BehaviourRole.Landing, ct);
+            var applied = await new BehaviourRunner(checks.Store, checks.Temp) { Checkout = checks.Checkout }.ApplyAsync(run, examples, commit, BehaviourRole.Landing, ct);
             landing.Applied = [applied];
             var shown = AcceptanceRules.Judge(examples, [.. run.Behaviour, applied], applied.Tree, BehaviourRole.Landing);
             (landing.Behaviour, landing.BehaviourWhy) = (shown.State, shown.Why);

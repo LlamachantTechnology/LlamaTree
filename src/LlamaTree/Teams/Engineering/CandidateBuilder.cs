@@ -169,9 +169,9 @@ internal static partial class CandidateBuilder
     /// The source files in <paramref name="commit"/> that aren't themselves tests, each with its size; null when Git
     /// couldn't list them, or there are too many to list.
     /// </summary>
-    public static async Task<IReadOnlyList<SourceFile>?> SourcesAsync(string repo, string commit)
+    public static async Task<IReadOnlyList<SourceFile>?> SourcesAsync(string repo, string commit, IReadOnlyDictionary<string, string?>? environment = null)
     {
-        var listed = await GitService.RunAsync(repo, ["ls-tree", "-r", "-l", "-z", "--full-tree", commit], maxOutputBytes: 16 << 20);
+        var listed = await GitService.RunAsync(repo, ["ls-tree", "-r", "-l", "-z", "--full-tree", commit], maxOutputBytes: 16 << 20, environment: environment);
         if (!listed.Ok || listed.Truncated) return null;
         return [.. listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries)
             .Select(line => line.Split('\t', 2)).Where(p => p.Length == 2 && p[0].StartsWith("100", StringComparison.Ordinal))
@@ -193,9 +193,9 @@ internal static partial class CandidateBuilder
     /// deleted, or renamed (with the name it had, and whether its contents are the same to the byte). Null when Git
     /// couldn't say, or it is too much to list.
     /// </summary>
-    public static async Task<IReadOnlyList<ChangedPath>?> ChangesAsync(string repo, string from, string to)
+    public static async Task<IReadOnlyList<ChangedPath>?> ChangesAsync(string repo, string from, string to, IReadOnlyDictionary<string, string?>? environment = null)
     {
-        var diff = await GitService.RunAsync(repo, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "-M", from, to, "--"], maxOutputBytes: 4 << 20);
+        var diff = await GitService.RunAsync(repo, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "-M", from, to, "--"], maxOutputBytes: 4 << 20, environment: environment);
         if (!diff.Ok || diff.Truncated) return null;
         // "M", path; and for a rename "R087", the old name, the new one.
         var parts = diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
@@ -220,19 +220,22 @@ internal static partial class CandidateBuilder
     /// reads as code. Made in Git's object store with an index of its own: nobody's folder or index is touched, and no
     /// ref points at it, so Git clears it away in time. Null when it couldn't be made.
     /// </summary>
-    public static async Task<string?> BrokenAsync(string repo, string commit, string path)
+    public static async Task<string?> BrokenAsync(string repo, string commit, string path, Func<IReadOnlyDictionary<string, string?>, IReadOnlyDictionary<string, string?>>? checkout = null)
     {
-        var blob = await GitService.RunAsync(repo, ["hash-object", "-w", "--stdin"], stdin: "@@@ ((( LlamaTree broke this file on purpose, in a copy, to see whether the checks notice. ]]] !!!\n");
+        var blob = await GitService.RunAsync(repo, ["hash-object", "-w", "--stdin"], stdin: "@@@ ((( LlamaTree broke this file on purpose, in a copy, to see whether the checks notice. ]]] !!!\n",
+            environment: checkout?.Invoke(new Dictionary<string, string?>()));
         if (!blob.Ok || !IsSha(blob.Text.Trim())) return null;
         var index = Path.Combine(Path.GetTempPath(), "lt-break-" + Guid.NewGuid().ToString("N"));
-        var env = new Dictionary<string, string?>(Identity) { ["GIT_INDEX_FILE"] = index };
+        IReadOnlyDictionary<string, string?> env = new Dictionary<string, string?>(Identity) { ["GIT_INDEX_FILE"] = index };
+        env = checkout?.Invoke(env) ?? env;
+        var identity = checkout?.Invoke(Identity) ?? Identity;
         try
         {
             if (!(await GitService.RunAsync(repo, ["read-tree", commit], environment: env)).Ok) return null;
             if (!(await GitService.RunAsync(repo, ["update-index", "--cacheinfo", "100644," + blob.Text.Trim() + "," + path], environment: env)).Ok) return null;
             var tree = await GitService.RunAsync(repo, ["write-tree"], environment: env);
             if (!tree.Ok || !IsSha(tree.Text.Trim())) return null;
-            var made = await GitService.RunAsync(repo, ["commit-tree", "--no-gpg-sign", tree.Text.Trim(), "-p", commit, "-m", "LlamaTree engineering run: one file broken, to see whether the checks notice"], environment: Identity);
+            var made = await GitService.RunAsync(repo, ["commit-tree", "--no-gpg-sign", tree.Text.Trim(), "-p", commit, "-m", "LlamaTree engineering run: one file broken, to see whether the checks notice"], environment: identity);
             return made.Ok && IsSha(made.Text.Trim()) ? made.Text.Trim() : null;
         }
         finally

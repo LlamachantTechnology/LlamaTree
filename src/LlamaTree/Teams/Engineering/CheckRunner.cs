@@ -24,6 +24,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// <summary>What the git commands that read a commit and write its files out are started with, made from the go's own index and folder (a pull request's landing gives the variables that keep a stand-in for an object, a hook or a setting of the person's out). Null: as it always was.</summary>
     internal Func<IReadOnlyDictionary<string, string?>, IReadOnlyDictionary<string, string?>>? Checkout { get; init; }
 
+    /// <summary>What a git command that only reads is started with: <see cref="Checkout"/> over nothing of its own. Null: as it always was.</summary>
+    internal IReadOnlyDictionary<string, string?>? Reading => Checkout?.Invoke(new Dictionary<string, string?>());
+
     /// <summary>The folder copies are made in, where one was given: what applies the person's examples for the same run makes its copies there too.</summary>
     public string? Temp => temp;
 
@@ -427,12 +430,12 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
                         if (trace == null) kept.Origin = StepOrigin.Unseen(i, "dotnet", false, count.Executed, untraced!);
                         else
                         {
-                            tracked ??= await TrackedAsync(repo, tree, ct);
+                            tracked ??= await TrackedAsync(repo, tree, Reading, ct);
                             Environments?.Invoke("read", i, environment);
                             var build = DotNetOrigin.Manifest(folder, tracked.Contains, given: DotNetOrigin.Given(step, [.. profile.Steps.Take(i)], environment), held: tracked);
                             // What the runner named is given as far as it was read, with whether that is all of it: fewer names are never taken for none.
                             var named = runner.Files;
-                            if (since != null && since != commit) work ??= new WorkChanged(await CandidateBuilder.ChangesAsync(repo, since, commit));
+                            if (since != null && since != commit) work ??= new WorkChanged(await CandidateBuilder.ChangesAsync(repo, since, commit, Reading));
                             kept.Origin = DotNetOrigin.Decide(i, build, DotNetOrigin.Loads(trace, [.. build.Assemblies.Select(a => a.Name), .. named.Select(OriginPaths.NameOf)]), named, count.Executed, work: work, cut: !whole) with { Behaviour = StepOrigin.BehaviourNotAsked };
                         }
                     }
@@ -497,9 +500,9 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     }
 
     /// <summary>The files the commit itself holds (from the copy's top, forward slashes): none of them is something a step built.</summary>
-    private static async Task<HashSet<string>> TrackedAsync(string repo, string tree, CancellationToken ct)
+    private static async Task<HashSet<string>> TrackedAsync(string repo, string tree, IReadOnlyDictionary<string, string?>? environment, CancellationToken ct)
     {
-        var listed = await GitService.RunAsync(repo, ["ls-tree", "-r", "--name-only", "-z", "--full-tree", tree], maxOutputBytes: 64 << 20, ct: ct);
+        var listed = await GitService.RunAsync(repo, ["ls-tree", "-r", "--name-only", "-z", "--full-tree", tree], maxOutputBytes: 64 << 20, environment: environment, ct: ct);
         if (!listed.Ok || listed.Truncated) throw new IOException("Git couldn't list the commit's files" + (listed.Truncated ? ": there are too many" : ": " + listed.Error.Trim()));
         return new HashSet<string>(listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries), OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     }

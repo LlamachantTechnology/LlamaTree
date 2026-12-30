@@ -61,7 +61,7 @@ internal sealed class Verifier(CheckRunner checks)
     /// <param name="number">Which try this is for these checks on this commit: 1, then 2.</param>
     public async Task<(List<bool?> Noticed, string? LogRef, bool BeforeTests, EngineeringProbe Kept)?> ProbeAsync(EngineeringRun run, CheckProfile profile, string commit, string file, IReadOnlyList<StepEvidence>? plain, CancellationToken ct, int number = 1)
     {
-        if (await CandidateBuilder.BrokenAsync(run.RepoIdentity, commit, file) is not { } broken) return null;
+        if (await CandidateBuilder.BrokenAsync(run.RepoIdentity, commit, file, checks.Checkout) is not { } broken) return null;
         var with = await checks.RunAsync(run.RepoIdentity, run, profile, broken, ct: ct, everyStep: true, origin: false);
         var noticed = new List<bool?>();
         var beforeTests = false;
@@ -114,7 +114,7 @@ internal sealed class Verifier(CheckRunner checks)
         // Asked of every step that runs tests, also one whose runner names a file inside the copy: where the tests are isn't where the code they test came from.
         var asked = Enumerable.Range(0, profile.Steps.Count).Where(i => profile.Steps[i].Tests && i < steps.Count && steps[i].Elsewhere == null && steps[i].Origin?.IsSettled() != true).ToList();
         var repo = run.RepoIdentity;
-        if (asked.Count > 0 && await CandidateBuilder.ChangesAsync(repo, from, e.CandidateCommit) is { } changed && await CandidateBuilder.SourcesAsync(repo, e.CandidateCommit) is { } sources)
+        if (asked.Count > 0 && await CandidateBuilder.ChangesAsync(repo, from, e.CandidateCommit, checks.Reading) is { } changed && await CandidateBuilder.SourcesAsync(repo, e.CandidateCommit, checks.Reading) is { } sources)
         {
             var plan = ProbeChoice.Plan(changed, before, sources);
             var tried = asked.ToDictionary(i => i, _ => new List<ProbeTried>());
@@ -163,9 +163,9 @@ internal sealed class Verifier(CheckRunner checks)
     /// (<see cref="PatchFlags"/>): a test file deleted, an assertion rewritten, a test skipped, a filter put in. Null
     /// when Git couldn't give the difference whole.
     /// </summary>
-    private static async Task<IReadOnlyList<PatchFlag>?> FlagsAsync(string repo, string from, string to, CancellationToken ct)
+    private async Task<IReadOnlyList<PatchFlag>?> FlagsAsync(string repo, string from, string to, CancellationToken ct)
     {
-        var diff = await GitService.RunAsync(repo, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", from, to, "--"], maxOutputBytes: 32 << 20, ct: ct);
+        var diff = await GitService.RunAsync(repo, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", from, to, "--"], maxOutputBytes: 32 << 20, environment: checks.Reading, ct: ct);
         return diff.Ok && !diff.Truncated ? PatchFlags.Classify(PatchFlags.Parse(diff.Text)) : null;
     }
 

@@ -458,6 +458,9 @@ internal sealed class BehaviourRunner(EngineeringStore store, string? temp = nul
     /// <summary>For a test: whether a commit's files can't be read this time, as when Git fails for a moment.</summary>
     internal Func<string, bool>? Unread { get; set; }
 
+    /// <summary>What the git commands that read a commit and write its files out are started with, made from the go's own index and folder, as <see cref="CheckRunner.Checkout"/> is for a go at the checks. Null: as it always was.</summary>
+    internal Func<IReadOnlyDictionary<string, string?>, IReadOnlyDictionary<string, string?>>? Checkout { get; init; }
+
     /// <summary>Why the files kept for <paramref name="run"/>'s current examples are no longer what was recorded; null when they are, or the run keeps none.</summary>
     public string? Changed(EngineeringRun run) => EngineeringBehaviour.Current(run) is { } set ? Sets.Changed(run.RunId, set) : null;
 
@@ -466,13 +469,14 @@ internal sealed class BehaviourRunner(EngineeringStore store, string? temp = nul
     {
         BehaviourEvidence Not(string why, string tree = "") => new(set.Version, set.Identity, commit, tree, role, BehaviourOutcome.Broken, null, null, why, null, DateTime.UtcNow);
         var repo = run.RepoIdentity;
-        var treeOf = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct);
+        var treeOf = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], environment: Checkout?.Invoke(new Dictionary<string, string?>()), ct: ct);
         if (Unread?.Invoke(commit) == true || !treeOf.Ok || treeOf.Text.Trim() is not { Length: >= 40 } tree) return Not("That commit isn't in the repository, or Git couldn't read it just then, so the examples couldn't be applied to it.");
         if (AcceptanceStore.Misplaced(Sets.FolderOf(run.RunId), [repo, .. run.Attempts.Select(a => a.Worktree).OfType<string>()]) is { } misplaced) return Not(misplaced + " It wasn't run.", tree);
 
         var folder = Path.Combine(temp ?? Path.GetTempPath(), "llamatree-examples-" + Guid.NewGuid().ToString("N")[..12]);
         var index = folder + ".index";
-        var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
+        IReadOnlyDictionary<string, string?> env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
+        env = Checkout?.Invoke(env) ?? env;
         // Until the commit's files are in the copy nothing was applied to its tree, and what is kept of the go has
         // none: it is then tried again like a commit Git couldn't read (EngineeringBehaviour.Unread), and is never
         // read as what the evaluator made of that tree.
