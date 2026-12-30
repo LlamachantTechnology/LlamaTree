@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using LlamaTree.Teams.Engineering.Facts;
+using LlamaTree.Teams.Engineering.Journal;
 
 namespace LlamaTree.Teams.Engineering.ApplicationTests;
 
@@ -134,23 +135,44 @@ internal sealed record AppOutcome<T>(T? Value, string? Code = null, string? Why 
 
 /// <summary>How a text someone wrote (a reason, a name, a value) is shown to a person who has to decide on it, and which characters such a text may not hold.</summary>
 /// <remarks>
-/// <para>Which characters are refused is said by what Unicode says of them, not by a list of the ones someone
-/// thought of. A code point is one nobody sees, or one that changes how what is beside it reads
-/// (<see cref="Unseen(int)"/>), when</para>
+/// <para>Which characters are not seen is said by what Unicode says of them, in tables carried here and not asked
+/// of the runtime: Unicode 16.0.0, whatever the .NET this runs on knows. A code point is one nobody sees, or one
+/// that changes how what is beside it reads (<see cref="Unseen(int)"/>), when</para>
 /// <list type="bullet">
-/// <item>its general category is Cf (a format character: the marks that turn the direction of text, the joiners
-/// and spaces of no width, the soft hyphen, tag characters, and the few format characters that are drawn, such as
-/// the Arabic number sign), Cc (a control character), Co (private use: what it is drawn as is the font's to say),
-/// Cn (not assigned, the noncharacters among them) or Cs (half of a pair standing alone), as the runtime's own
-/// tables say it (Unicode 16.0 in .NET 10; a code point a later Unicode assigns is refused until the runtime
-/// knows it);</item>
+/// <item>its general category in Unicode 16.0.0 is Cf (a format character: the marks that turn the direction of
+/// text, the joiners and spaces of no width, the soft hyphen, tag characters, and the few format characters that
+/// are drawn, such as the Arabic number sign), Cc (a control character), Co (private use: what it is drawn as is
+/// the font's to say), Cn (not assigned, the noncharacters among them) or Cs (half of a pair standing alone). A
+/// code point a later Unicode assigns (an emoji of 17.0) is not assigned here, and is refused until these tables
+/// are replaced with that version's;</item>
 /// <item>or it has the property Default_Ignorable_Code_Point (DerivedCoreProperties.txt of Unicode 16.0.0, the
-/// ranges written out in <see cref="Ignorable"/>): the selectors of how a character is drawn, the Hangul fillers,
-/// the joiner of marks, the Khmer vowels nobody writes, the Mongolian selectors and the shorthand controls among them;</item>
+/// ranges written out in <see cref="Ignorable"/>): the selectors of how a character is drawn, the Hangul fillers
+/// (which are letters, and drawn as nothing), the joiner of marks, the Khmer vowels nobody writes, the Mongolian
+/// selectors and the shorthand controls among them;</item>
 /// <item>or it is one of the few characters of other categories that are drawn as nothing where a letter or a
 /// sign is expected (<see cref="Empty"/>): the empty Braille pattern, the Khitan filler, the musical notehead
 /// that is none, and the character that stands for an object that is not there.</item>
 /// </list>
+/// <para>Which of them a text may hold all the same (<see cref="Hidden"/>), the same for every field of one sort:</para>
+/// <list type="bullet">
+/// <item>wherever a scenario has a text (a value, a label, a name something is found by, a field's name, a
+/// reason): the two joiners (U+200C, U+200D) and the selectors of how a character is drawn (U+FE00 to U+FE0F,
+/// U+E0100 to U+E01EF). Persian, the scripts of India and a picture made of several need them, and a button is
+/// clicked by the name it has;</item>
+/// <item>in a value that is sent or expected back (a request's body, a value typed or set, a field or a header
+/// of the reply, a control's value, the text looked for on a page), besides: what ordinary writing holds. The
+/// soft hyphen (U+00AD), the space of no width (U+200B: Thai, Khmer), the marks of direction that are no
+/// override (U+200E, U+200F, U+061C), the Arabic signs that are drawn (U+0600 to U+0605, U+06DD), a mark of byte
+/// order as the very first character (U+FEFF: a file's content pasted), and the tag characters of a flag made
+/// with them (U+1F3F4, tags U+E0020 to U+E007E, and U+E007F to end it). A name, a label and whatever something
+/// is found by hold none of these: they are what a person reads to know what is acted on;</item>
+/// <item>nowhere: the overrides and isolates of direction (U+202A to U+202E, U+2066 to U+2069), the word joiner
+/// and the invisible operators, private use, what is not assigned, a control character other than a tab and the
+/// two ends of a line, and everything else <see cref="Unseen(int)"/> says. In an id, a run's or an actor's, and
+/// in a program's command line nothing unseen stands at all.</item>
+/// </list>
+/// <para>Whatever is accepted is still never shown as itself: <see cref="Shown"/> and <see cref="Json"/> write
+/// every such character out as its number ("\u200B"), so what a person approves is what they were shown.</para>
 /// <para>A tab, a line feed and a carriage return are control characters and are let be here: whether a text may
 /// hold one is said where the text is taken (a name or a label may not, a reason and a value that is sent may).</para>
 /// <para>What this does not see: a letter of one writing that looks like a letter of another (a Cyrillic "а" in
@@ -191,30 +213,98 @@ internal static class AppText
         return shown.ToString();
     }
 
-    /// <summary>The code points with the property Default_Ignorable_Code_Point, as DerivedCoreProperties.txt of Unicode 16.0.0 lists them, each range by its first and last.</summary>
-    private static readonly (int First, int Last)[] Ignorable =
-    [
-        (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F),
-        (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
-    ];
+    /// <summary>Ranges written as hexadecimal numbers, "A-B" or "A", with blanks between: as first and last, in order.</summary>
+    private static (int First, int Last)[] Ranges(string written) =>
+        [.. written.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(r => r.Split('-')).Select(r => (int.Parse(r[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture), int.Parse(r[^1], NumberStyles.HexNumber, CultureInfo.InvariantCulture)))];
 
-    /// <summary>Characters of other categories that are drawn as nothing where something is expected: the empty Braille pattern, the Khitan filler, the musical notehead that is none, the character that stands for an object.</summary>
-    private static readonly int[] Empty = [0x2800, 0x16FE4, 0x1D159, 0xFFFC];
+    private static bool In((int First, int Last)[] ranges, int point)
+    {
+        var (low, high) = (0, ranges.Length - 1);
+        while (low <= high)
+        {
+            var middle = (low + high) / 2;
+            if (point < ranges[middle].First) high = middle - 1;
+            else if (point > ranges[middle].Last) low = middle + 1;
+            else return true;
+        }
+        return false;
+    }
+
+    /// <summary>The code points with the property Default_Ignorable_Code_Point, as DerivedCoreProperties.txt of Unicode 16.0.0 lists them.</summary>
+    private static readonly (int First, int Last)[] Ignorable = Ranges("AD 34F 61C 115F-1160 17B4-17B5 180B-180F 200B-200F 202A-202E 2060-206F 3164 FE00-FE0F FEFF FFA0 FFF0-FFF8 1BCA0-1BCA3 1D173-1D17A E0000-E0FFF");
+
+    /// <summary>Characters of other categories that are drawn as nothing where something is expected: the empty Braille pattern, the character that stands for an object, the Khitan filler, the musical notehead that is none.</summary>
+    private static readonly (int First, int Last)[] Empty = Ranges("2800 FFFC 16FE4 1D159");
+
+    /// <summary>General category Cf of Unicode 16.0.0 (UnicodeData.txt): 170 code points.</summary>
+    private static readonly (int First, int Last)[] Format = Ranges("AD 600-605 61C 6DD 70F 890-891 8E2 180E 200B-200F 202A-202E 2060-2064 2066-206F FEFF FFF9-FFFB 110BD 110CD 13430-1343F 1BCA0-1BCA3 1D173-1D17A E0001 E0020-E007F");
+
+    /// <summary>General categories Cc (65 code points), Cs (the halves of pairs) and Co (private use, 137,468) of Unicode 16.0.0.</summary>
+    private static readonly (int First, int Last)[] Other = Ranges("0-1F 7F-9F D800-DFFF E000-F8FF F0000-FFFFD 100000-10FFFD");
+
+    /// <summary>General category Cn of Unicode 16.0.0: every code point that version assigns nothing to, the 66 noncharacters among them (819,533 code points, 731 ranges, from DerivedGeneralCategory.txt).</summary>
+    private static readonly (int First, int Last)[] Unassigned = Ranges(
+        "378-379 380-383 38B 38D 3A2 530 557-558 58B-58C 590 5C8-5CF 5EB-5EE 5F5-5FF 70E 74B-74C 7B2-7BF 7FB-7FC 82E-82F 83F 85C-85D 85F 86B-86F 88F 892-896 "
+        + "984 98D-98E 991-992 9A9 9B1 9B3-9B5 9BA-9BB 9C5-9C6 9C9-9CA 9CF-9D6 9D8-9DB 9DE 9E4-9E5 9FF-A00 A04 A0B-A0E A11-A12 A29 A31 A34 A37 A3A-A3B A3D "
+        + "A43-A46 A49-A4A A4E-A50 A52-A58 A5D A5F-A65 A77-A80 A84 A8E A92 AA9 AB1 AB4 ABA-ABB AC6 ACA ACE-ACF AD1-ADF AE4-AE5 AF2-AF8 B00 B04 B0D-B0E B11-B12 "
+        + "B29 B31 B34 B3A-B3B B45-B46 B49-B4A B4E-B54 B58-B5B B5E B64-B65 B78-B81 B84 B8B-B8D B91 B96-B98 B9B B9D BA0-BA2 BA5-BA7 BAB-BAD BBA-BBD BC3-BC5 BC9 "
+        + "BCE-BCF BD1-BD6 BD8-BE5 BFB-BFF C0D C11 C29 C3A-C3B C45 C49 C4E-C54 C57 C5B-C5C C5E-C5F C64-C65 C70-C76 C8D C91 CA9 CB4 CBA-CBB CC5 CC9 CCE-CD4 "
+        + "CD7-CDC CDF CE4-CE5 CF0 CF4-CFF D0D D11 D45 D49 D50-D53 D64-D65 D80 D84 D97-D99 DB2 DBC DBE-DBF DC7-DC9 DCB-DCE DD5 DD7 DE0-DE5 DF0-DF1 DF5-E00 "
+        + "E3B-E3E E5C-E80 E83 E85 E8B EA4 EA6 EBE-EBF EC5 EC7 ECF EDA-EDB EE0-EFF F48 F6D-F70 F98 FBD FCD FDB-FFF 10C6 10C8-10CC 10CE-10CF 1249 124E-124F 1257 "
+        + "1259 125E-125F 1289 128E-128F 12B1 12B6-12B7 12BF 12C1 12C6-12C7 12D7 1311 1316-1317 135B-135C 137D-137F 139A-139F 13F6-13F7 13FE-13FF 169D-169F "
+        + "16F9-16FF 1716-171E 1737-173F 1754-175F 176D 1771 1774-177F 17DE-17DF 17EA-17EF 17FA-17FF 181A-181F 1879-187F 18AB-18AF 18F6-18FF 191F 192C-192F "
+        + "193C-193F 1941-1943 196E-196F 1975-197F 19AC-19AF 19CA-19CF 19DB-19DD 1A1C-1A1D 1A5F 1A7D-1A7E 1A8A-1A8F 1A9A-1A9F 1AAE-1AAF 1ACF-1AFF 1B4D 1BF4-1BFB "
+        + "1C38-1C3A 1C4A-1C4C 1C8B-1C8F 1CBB-1CBC 1CC8-1CCF 1CFB-1CFF 1F16-1F17 1F1E-1F1F 1F46-1F47 1F4E-1F4F 1F58 1F5A 1F5C 1F5E 1F7E-1F7F 1FB5 1FC5 1FD4-1FD5 "
+        + "1FDC 1FF0-1FF1 1FF5 1FFF 2065 2072-2073 208F 209D-209F 20C1-20CF 20F1-20FF 218C-218F 242A-243F 244B-245F 2B74-2B75 2B96 2CF4-2CF8 2D26 2D28-2D2C "
+        + "2D2E-2D2F 2D68-2D6E 2D71-2D7E 2D97-2D9F 2DA7 2DAF 2DB7 2DBF 2DC7 2DCF 2DD7 2DDF 2E5E-2E7F 2E9A 2EF4-2EFF 2FD6-2FEF 3040 3097-3098 3100-3104 3130 318F "
+        + "31E6-31EE 321F A48D-A48F A4C7-A4CF A62C-A63F A6F8-A6FF A7CE-A7CF A7D2 A7D4 A7DD-A7F1 A82D-A82F A83A-A83F A878-A87F A8C6-A8CD A8DA-A8DF A954-A95E "
+        + "A97D-A97F A9CE A9DA-A9DD A9FF AA37-AA3F AA4E-AA4F AA5A-AA5B AAC3-AADA AAF7-AB00 AB07-AB08 AB0F-AB10 AB17-AB1F AB27 AB2F AB6C-AB6F ABEE-ABEF ABFA-ABFF "
+        + "D7A4-D7AF D7C7-D7CA D7FC-D7FF FA6E-FA6F FADA-FAFF FB07-FB12 FB18-FB1C FB37 FB3D FB3F FB42 FB45 FBC3-FBD2 FD90-FD91 FDC8-FDCE FDD0-FDEF FE1A-FE1F FE53 "
+        + "FE67 FE6C-FE6F FE75 FEFD-FEFE FF00 FFBF-FFC1 FFC8-FFC9 FFD0-FFD1 FFD8-FFD9 FFDD-FFDF FFE7 FFEF-FFF8 FFFE-FFFF 1000C 10027 1003B 1003E 1004E-1004F "
+        + "1005E-1007F 100FB-100FF 10103-10106 10134-10136 1018F 1019D-1019F 101A1-101CF 101FE-1027F 1029D-1029F 102D1-102DF 102FC-102FF 10324-1032C 1034B-1034F "
+        + "1037B-1037F 1039E 103C4-103C7 103D6-103FF 1049E-1049F 104AA-104AF 104D4-104D7 104FC-104FF 10528-1052F 10564-1056E 1057B 1058B 10593 10596 105A2 105B2 "
+        + "105BA 105BD-105BF 105F4-105FF 10737-1073F 10756-1075F 10768-1077F 10786 107B1 107BB-107FF 10806-10807 10809 10836 10839-1083B 1083D-1083E 10856 "
+        + "1089F-108A6 108B0-108DF 108F3 108F6-108FA 1091C-1091E 1093A-1093E 10940-1097F 109B8-109BB 109D0-109D1 10A04 10A07-10A0B 10A14 10A18 10A36-10A37 "
+        + "10A3B-10A3E 10A49-10A4F 10A59-10A5F 10AA0-10ABF 10AE7-10AEA 10AF7-10AFF 10B36-10B38 10B56-10B57 10B73-10B77 10B92-10B98 10B9D-10BA8 10BB0-10BFF "
+        + "10C49-10C7F 10CB3-10CBF 10CF3-10CF9 10D28-10D2F 10D3A-10D3F 10D66-10D68 10D86-10D8D 10D90-10E5F 10E7F 10EAA 10EAE-10EAF 10EB2-10EC1 10EC5-10EFB "
+        + "10F28-10F2F 10F5A-10F6F 10F8A-10FAF 10FCC-10FDF 10FF7-10FFF 1104E-11051 11076-1107E 110C3-110CC 110CE-110CF 110E9-110EF 110FA-110FF 11135 11148-1114F "
+        + "11177-1117F 111E0 111F5-111FF 11212 11242-1127F 11287 11289 1128E 1129E 112AA-112AF 112EB-112EF 112FA-112FF 11304 1130D-1130E 11311-11312 11329 11331 "
+        + "11334 1133A 11345-11346 11349-1134A 1134E-1134F 11351-11356 11358-1135C 11364-11365 1136D-1136F 11375-1137F 1138A 1138C-1138D 1138F 113B6 113C1 "
+        + "113C3-113C4 113C6 113CB 113D6 113D9-113E0 113E3-113FF 1145C 11462-1147F 114C8-114CF 114DA-1157F 115B6-115B7 115DE-115FF 11645-1164F 1165A-1165F "
+        + "1166D-1167F 116BA-116BF 116CA-116CF 116E4-116FF 1171B-1171C 1172C-1172F 11747-117FF 1183C-1189F 118F3-118FE 11907-11908 1190A-1190B 11914 11917 11936 "
+        + "11939-1193A 11947-1194F 1195A-1199F 119A8-119A9 119D8-119D9 119E5-119FF 11A48-11A4F 11AA3-11AAF 11AF9-11AFF 11B0A-11BBF 11BE2-11BEF 11BFA-11BFF 11C09 "
+        + "11C37 11C46-11C4F 11C6D-11C6F 11C90-11C91 11CA8 11CB7-11CFF 11D07 11D0A 11D37-11D39 11D3B 11D3E 11D48-11D4F 11D5A-11D5F 11D66 11D69 11D8F 11D92 "
+        + "11D99-11D9F 11DAA-11EDF 11EF9-11EFF 11F11 11F3B-11F3D 11F5B-11FAF 11FB1-11FBF 11FF2-11FFE 1239A-123FF 1246F 12475-1247F 12544-12F8F 12FF3-12FFF "
+        + "13456-1345F 143FB-143FF 14647-160FF 1613A-167FF 16A39-16A3F 16A5F 16A6A-16A6D 16ABF 16ACA-16ACF 16AEE-16AEF 16AF6-16AFF 16B46-16B4F 16B5A 16B62 "
+        + "16B78-16B7C 16B90-16D3F 16D7A-16E3F 16E9B-16EFF 16F4B-16F4E 16F88-16F8E 16FA0-16FDF 16FE5-16FEF 16FF2-16FFF 187F8-187FF 18CD6-18CFE 18D09-1AFEF 1AFF4 "
+        + "1AFFC 1AFFF 1B123-1B131 1B133-1B14F 1B153-1B154 1B156-1B163 1B168-1B16F 1B2FC-1BBFF 1BC6B-1BC6F 1BC7D-1BC7F 1BC89-1BC8F 1BC9A-1BC9B 1BCA4-1CBFF "
+        + "1CCFA-1CCFF 1CEB4-1CEFF 1CF2E-1CF2F 1CF47-1CF4F 1CFC4-1CFFF 1D0F6-1D0FF 1D127-1D128 1D1EB-1D1FF 1D246-1D2BF 1D2D4-1D2DF 1D2F4-1D2FF 1D357-1D35F "
+        + "1D379-1D3FF 1D455 1D49D 1D4A0-1D4A1 1D4A3-1D4A4 1D4A7-1D4A8 1D4AD 1D4BA 1D4BC 1D4C4 1D506 1D50B-1D50C 1D515 1D51D 1D53A 1D53F 1D545 1D547-1D549 1D551 "
+        + "1D6A6-1D6A7 1D7CC-1D7CD 1DA8C-1DA9A 1DAA0 1DAB0-1DEFF 1DF1F-1DF24 1DF2B-1DFFF 1E007 1E019-1E01A 1E022 1E025 1E02B-1E02F 1E06E-1E08E 1E090-1E0FF "
+        + "1E12D-1E12F 1E13E-1E13F 1E14A-1E14D 1E150-1E28F 1E2AF-1E2BF 1E2FA-1E2FE 1E300-1E4CF 1E4FA-1E5CF 1E5FB-1E5FE 1E600-1E7DF 1E7E7 1E7EC 1E7EF 1E7FF "
+        + "1E8C5-1E8C6 1E8D7-1E8FF 1E94C-1E94F 1E95A-1E95D 1E960-1EC70 1ECB5-1ED00 1ED3E-1EDFF 1EE04 1EE20 1EE23 1EE25-1EE26 1EE28 1EE33 1EE38 1EE3A 1EE3C-1EE41 "
+        + "1EE43-1EE46 1EE48 1EE4A 1EE4C 1EE50 1EE53 1EE55-1EE56 1EE58 1EE5A 1EE5C 1EE5E 1EE60 1EE63 1EE65-1EE66 1EE6B 1EE73 1EE78 1EE7D 1EE7F 1EE8A 1EE9C-1EEA0 "
+        + "1EEA4 1EEAA 1EEBC-1EEEF 1EEF2-1EFFF 1F02C-1F02F 1F094-1F09F 1F0AF-1F0B0 1F0C0 1F0D0 1F0F6-1F0FF 1F1AE-1F1E5 1F203-1F20F 1F23C-1F23F 1F249-1F24F "
+        + "1F252-1F25F 1F266-1F2FF 1F6D8-1F6DB 1F6ED-1F6EF 1F6FD-1F6FF 1F777-1F77A 1F7DA-1F7DF 1F7EC-1F7EF 1F7F1-1F7FF 1F80C-1F80F 1F848-1F84F 1F85A-1F85F "
+        + "1F888-1F88F 1F8AE-1F8AF 1F8BC-1F8BF 1F8C2-1F8FF 1FA54-1FA5F 1FA6E-1FA6F 1FA7D-1FA7F 1FA8A-1FA8E 1FAC7-1FACD 1FADD-1FADE 1FAEA-1FAEF 1FAF9-1FAFF 1FB93 "
+        + "1FBFA-1FFFF 2A6E0-2A6FF 2B73A-2B73F 2B81E-2B81F 2CEA2-2CEAF 2EBE1-2EBEF 2EE5E-2F7FF 2FA1E-2FFFF 3134B-3134F 323B0-E0000 E0002-E001F E0080-E00FF "
+        + "E01F0-EFFFF FFFFE-FFFFF 10FFFE-10FFFF ");
+
+    /// <summary>The version of Unicode <see cref="Unseen(int)"/> goes by, whatever the runtime's own tables are of.</summary>
+    public const string Unicode = "16.0.0";
 
     /// <summary>
     /// Whether the code point <paramref name="point"/> is not seen where it stands, or changes how what is beside
-    /// it reads: by its general category (Cf, Cc, Co, Cn, Cs), by the property Default_Ignorable_Code_Point, or as
-    /// one of the few that are drawn as nothing (the remarks of the type say each). A tab and the two characters
+    /// it reads: by its general category in Unicode <see cref="Unicode"/> (Cf, Cc, Co, Cn, Cs), by the property
+    /// Default_Ignorable_Code_Point, or as one of the few that are drawn as nothing (the remarks of the type say
+    /// each). The tables are carried here: the answer is the same on every runtime. A tab and the two characters
     /// of a line break are among them, being control characters: <see cref="Hidden"/> lets those three be.
     /// </summary>
     public static bool Unseen(int point)
     {
         if (point is < 0 or > 0x10FFFF) return true;
         if (point < 0x7F) return point < 0x20;
-        foreach (var (first, last) in Ignorable)
-            if (point >= first && point <= last) return true;
-        if (Array.IndexOf(Empty, point) >= 0) return true;
-        return CharUnicodeInfo.GetUnicodeCategory(point) is UnicodeCategory.Format or UnicodeCategory.Control or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned or UnicodeCategory.Surrogate;
+        return In(Ignorable, point) || In(Empty, point) || In(Format, point) || In(Other, point) || In(Unassigned, point);
     }
 
     /// <summary>As <see cref="Unseen(int)"/>, of one UTF-16 unit: half of a pair is one, standing by itself.</summary>
@@ -228,20 +318,36 @@ internal static class AppText
     /// </summary>
     public static bool Blank(char c) => c is '\u00A0' or '\u1680' or >= '\u2000' and <= '\u200A' or '\u2028' or '\u2029' or '\u202F' or '\u205F' or '\u3000';
 
-    /// <summary>Whether <paramref name="point"/> is one of the few unseen characters a text that is sent may hold, because writing needs them: the two joiners (U+200C, U+200D: Persian, and a picture made of several) and the selectors of how a character is drawn (U+FE00 to U+FE0F, U+E0100 to U+E01EF).</summary>
+    /// <summary>Whether <paramref name="point"/> is one of the few unseen characters any text of a scenario may hold, because writing needs them: the two joiners (U+200C, U+200D: Persian, the scripts of India, a picture made of several) and the selectors of how a character is drawn (U+FE00 to U+FE0F, U+E0100 to U+E01EF).</summary>
     private static bool Written(int point) => point is 0x200C or 0x200D or >= 0xFE00 and <= 0xFE0F or >= 0xE0100 and <= 0xE01EF;
+
+    /// <summary>Whether <paramref name="point"/> is one of the unseen characters ordinary writing holds, which a value that is sent or expected back may hold besides: the soft hyphen, the space of no width, the marks of direction that are no override, and the Arabic signs that are drawn.</summary>
+    private static bool Ordinary(int point) => point is 0x00AD or 0x200B or 0x200E or 0x200F or 0x061C or 0x06DD or >= 0x0600 and <= 0x0605;
+
+    /// <summary>The length in UTF-16 units of the flag made with tag characters that begins at <paramref name="at"/> (U+1F3F4, one or more of U+E0020 to U+E007E, and U+E007F); 0 when none begins there.</summary>
+    private static int Flag(string text, int at)
+    {
+        if (at + 1 >= text.Length || !char.IsSurrogatePair(text, at) || char.ConvertToUtf32(text, at) != 0x1F3F4) return 0;
+        var (i, tags) = (at + 2, 0);
+        while (i + 1 < text.Length && char.IsSurrogatePair(text, i) && char.ConvertToUtf32(text, i) is >= 0xE0020 and <= 0xE007E) (i, tags) = (i + 2, tags + 1);
+        return tags > 0 && i + 1 < text.Length && char.IsSurrogatePair(text, i) && char.ConvertToUtf32(text, i) == 0xE007F ? i + 2 - at : 0;
+    }
 
     /// <summary>
     /// The first character of <paramref name="text"/> that is not seen (<see cref="Unseen(int)"/>, half of a pair
-    /// standing alone among them), as its number ("U+202E"); null when there is none. A tab, a line feed and a
-    /// carriage return are passed over: whether a text may hold one of those is said where the text is taken.
+    /// standing alone among them) and that a text of this sort may not hold, as its number ("U+202E"); null when
+    /// there is none. A tab, a line feed and a carriage return are passed over: whether a text may hold one of
+    /// those is said where the text is taken. The joiners and the selectors writing needs are let through in
+    /// every text of a scenario, the same for each (the remarks of the type say which, and why).
     /// </summary>
     /// <param name="sent">
-    /// That the text is a value the scenario sends or expects back, and not a name, a label, an id, a reason or an
-    /// argument of a program: then the joiners and selectors writing needs are let through, and are written out
-    /// where the value is shown (<see cref="Shown"/>, <see cref="Json"/>). Everything else is refused there too.
+    /// That the text is a value the scenario sends or expects back, and not a name, a label, an id or a reason:
+    /// then what ordinary writing holds is let through too (the soft hyphen, the space of no width, the marks of
+    /// direction that are no override, the Arabic signs that are drawn, a mark of byte order at the very start,
+    /// the tags of a flag). All of it is written out where the value is shown (<see cref="Shown"/>, <see cref="Json"/>).
     /// </param>
-    public static string? Hidden(string? text, bool sent = false)
+    /// <param name="exact">That the text is an id or a part of a program's command line: nothing that is not seen is let through at all.</param>
+    public static string? Hidden(string? text, bool sent = false, bool exact = false)
     {
         if (text == null) return null;
         for (var i = 0; i < text.Length; i++)
@@ -250,11 +356,16 @@ internal static class AppText
             if (c is '\t' or '\n' or '\r') continue;
             if (!char.IsSurrogate(c))
             {
-                if (Unseen(c) && !(sent && Written(c))) return "U+" + ((int)c).ToString("X4", CultureInfo.InvariantCulture);
+                if (Unseen(c) && (exact || !(Written(c) || sent && (Ordinary(c) || c == '\uFEFF' && i == 0)))) return "U+" + ((int)c).ToString("X4", CultureInfo.InvariantCulture);
                 continue;
             }
             if (!char.IsHighSurrogate(c) || i + 1 >= text.Length || !char.IsLowSurrogate(text[i + 1])) return "U+" + ((int)c).ToString("X4", CultureInfo.InvariantCulture);
-            if (char.ConvertToUtf32(c, text[++i]) is var point && Unseen(point) && !(sent && Written(point))) return "U+" + point.ToString("X5", CultureInfo.InvariantCulture);
+            if (sent && !exact && Flag(text, i) is > 0 and var flag)
+            {
+                i += flag - 1;
+                continue;
+            }
+            if (char.ConvertToUtf32(c, text[++i]) is var point && Unseen(point) && (exact || !Written(point))) return "U+" + point.ToString("X5", CultureInfo.InvariantCulture);
         }
         return null;
     }
@@ -293,18 +404,23 @@ internal static class AppText
 /// <para>A text with the shape of a credential someone was issued (<see cref="Known"/>) is refused wherever it
 /// stands: in a scenario's name, a step's, a resource's, a path, a value, a name of a field, a reason, an
 /// example's name, an argument of a profile. Nothing that is approved needs one written into it, and what is
-/// approved is kept and shown in clear. The shapes are the issued ones, each by the length and the alphabet it is
-/// really issued in, so that a word that only begins as one ("sk-spinner-three-bounce-wrapper",
-/// "xoxo-hugs-and-kisses") is a word; and a word that stands where a password would ("Password=required") is no
-/// password.</para>
+/// approved is kept and shown in clear. What a provider issued is known by one list, the journal's
+/// (<see cref="JournalSecrets.IssuedShapes"/>): none is kept here beside it, and what that list misses or takes
+/// a word for is put right there. Besides it, a few forms in which a text carries a password or a key by how it
+/// is built are known here (a sign-in in an address, a connection string, a signed address, an Authorization
+/// value, a registry's token); a word that stands where a password would ("Password=required") is no password.</para>
 /// <para>Everything else is kept as written, because a scenario has to be able to say it: a sign-in that sends a
 /// password, a validation that sends a short one and expects a refusal, an expected error text "token: expired", a
 /// commit's id, a digest, a picture in base64. A text that stands under a name that says it is a secret
 /// (<see cref="Named"/>) is masked wherever the store shows it (<see cref="View"/>): in its place stands
-/// "(not shown #1)", numbered within the one thing that is shown (one change with its before and after, one
-/// scenario), so that two values that are the same are seen to be the same and two that differ to differ.
-/// Nothing in a mask comes from the value: outside that one view the number says nothing, and a value can't be
-/// guessed from it. What is kept, and what is sent, is the value itself: the masking is of what a person is
+/// "(not shown #1, 7 characters)", numbered within the one thing that is shown (one change with its before and
+/// after, one scenario), so that two values that are the same are seen to be the same and two that differ to
+/// differ. A mask says how long the value is and whether it has blanks in it, and nothing else of it: a name
+/// that says a secret hides what is under it from whoever approves, so a worker could hide what a step sends by
+/// naming it "pin", and a sentence under that name is seen to be no PIN. Outside that one view the number says
+/// nothing. A text that was written and holds the words a mask begins with is shown with "(as written: " before
+/// them (<see cref="View.Literal(string)"/>), so nothing written is ever read as a mask; and a text that is no
+/// JSON, which can't be looked at name by name, is masked whole. What is kept, and what is sent, is the value itself: the masking is of what a person is
 /// shown, and the files of a collection hold the text in clear for anyone the account lets read them.</para>
 /// <para>What is masked, exactly. Only a text: a number, true, false and null are shown as written, and so is
 /// what a matcher says of a value without saying it ("type", "order", "count", "captured", "absent"). In what is
@@ -315,8 +431,10 @@ internal static class AppText
 /// its "items"), a header by such a name, a control's value by such an id, and the text of something found by
 /// such a test id or name. A value typed into or set on something found by such a label, name or id. Nothing
 /// that decides where a request goes is ever masked: a path is shown as written, and of its query only the value
-/// of a parameter by such a name, up to the next "&amp;" and never across a "/"; a credential of a known shape
-/// in a path is refused, not masked.</para>
+/// of a parameter by such a name, up to the next "&amp;" or ";" and never across a "/"; a credential of a known
+/// shape in a path is refused, not masked. A name that says it only of a text ("session") says nothing of an
+/// object under it, whose fields go by their own names. What follows a "?" is read as parameters only where
+/// nothing before it has a blank: a sentence with a question in it is a sentence.</para>
 /// <para>What this does not see, said plainly: a secret under a name that says nothing ("p", "field3", "value"
 /// by itself) or says it in another language ("Passwort", "contraseña"); one in a sentence ("the password is …"),
 /// in a JSON text inside a text, in a header or cookie line inside a text, or written as "name:password"; a
@@ -326,58 +444,79 @@ internal static class AppText
 internal static partial class AppSecrets
 {
     // ---------------------------------------------------------------- the shapes that are known
-    // One list, and the only one here. The journal keeps a list of its own (JournalSecrets) and is to offer its
-    // issued shapes and a way to ask of a text which it has: when it does, Shapes below is replaced by that, and
-    // Known stays what everything here calls.
+    // What a provider issued is asked of the journal's classifier (JournalSecrets.IsIssued over IssuedShapes, and Armoured): that
+    // is the one list of issued shapes, and none is kept here. What is kept here is not such a list: the few
+    // forms in which a text carries a password or a key by how it is built (a sign-in in an address, a
+    // connection string, a signed address, an Authorization value), which the journal counts among what stands
+    // under a secret's name and which a scenario never needs written out. Everything else the journal counts
+    // there ("password=…" in a text) a scenario has to be able to say, and it is masked, not refused.
 
     private const RegexOptions Linear = RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
 
-    /// <summary>One shape: what it is called, how it is found, and (where the pattern alone would take a word for one) what else has to hold of what was found.</summary>
+    /// <summary>One form: what it is called, how it is found, and (where the pattern alone would take a word for one) what else has to hold of what was found.</summary>
     private sealed record Shape(string Kind, Regex Pattern, Func<string, Match, bool>? Holds = null);
 
-    private const string Issued = "a token a provider issued, by how it begins and how long it is";
+    private const string Issued = "a token a provider issued, by how it begins and how long it is", Block = "the first line of a key block";
 
-    private static readonly Regex Placeholder = new(@"^(?:required|optional|none|null|nil|empty|true|false|yes|no|redacted|hidden|masked|placeholder|x{3,}|\*+|\.{3,}|<.*>|\{.*\}|\[.*\]|\$\{?\w+\}?|%\w+%)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex Placeholder = new(@"^(?:required|optional|none|null|nil|empty|true|false|yes|no|redacted|hidden|masked|placeholder|change[-_ ]?me|example|sample|dummy|password|secret|your[-_ ]?\w+|x{3,}|\*+|\.{3,}|<.*>|\{.*\}|\[.*\]|\$\{?\w+\}?|%\w+%)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
-    private const string ServerKey = "(?:Server|Data Source|Host|Addr|Address|Network Address|Initial Catalog|Database|DSN|User Id|Uid|User|Username|User Name)";
+    // What says where a database is. A user's name beside a password says no such thing ("user=ada;password=…" is a form's text, and masked by its name).
+    private const string ServerKey = "(?:Server|Data Source|Host|Addr|Address|Network Address|Initial Catalog|Database|DSN)";
 
     private static readonly Shape[] Shapes =
     [
-        new("a private key", new(@"-----BEGIN [A-Z0-9 ]*PRIVATE KEY|PuTTY-User-Key-File-[0-9]", Linear)),
-        // Each by its real length and alphabet. No boundary is asked before one: "TOKEN_ghp_…" and "aws_AKIA…" hold one all the same.
-        new(Issued, new(@"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_\-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}"
-            + @"|xox[abceoprs]-[0-9]{6,}-[A-Za-z0-9\-]{6,}|xoxd-[A-Za-z0-9%+/=_\-]{20,}|xapp-[0-9]+-[A-Za-z0-9]+-[0-9]+-[A-Za-z0-9]{16,}|hooks\.slack\.com/services/[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9]{16,}"
-            + @"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{24,}|AIza[0-9A-Za-z_\-]{35}|ya29\.[A-Za-z0-9_\-]{20,}|GOCSPX-[A-Za-z0-9_\-]{20,}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}"
-            + @"|SG\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}|dop_v1_[a-f0-9]{64}|pypi-AgE[A-Za-z0-9_\-]{50,}|dckr_pat_[A-Za-z0-9_\-]{20,}|shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}|hvs\.[A-Za-z0-9_\-]{24,}|AGE-SECRET-KEY-1[A-Z0-9]{58}"
-            + @"|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}", Linear)),
-        // "sk-" begins words too (a class "sk-spinner-…", a slug "…-sk-2030-…"): a key is no part of a longer word, and is made of digits and letters of both cases.
-        new(Issued, new(@"sk-(?<p>ant-|proj-|svcacct-|admin-)?(?<v>[A-Za-z0-9_\-]{20,})", Linear),
-            (text, m) => (m.Index == 0 || !char.IsAsciiLetterOrDigit(text[m.Index - 1])) && (Mixed(m.Groups["v"].Value) || m.Groups["p"].Success && m.Groups["v"].Length >= 32)),
-        // A number after the colon is a port or a time ("meet://12:30@noon"), not a password.
-        new("an address with a name and a password in it", new(@"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@?#]*:(?<pw>[^/\s@?#]+)@", Linear), (_, m) => !m.Groups["pw"].Value.All(char.IsAsciiDigit)),
+        // Numbers on both sides of the colon are a time ("meet://12:30@noon"), and up to five digits after it a port ("proto://host:8080@room"): neither is a name and its password.
+        new("an address with a name and a password in it", new(@"[A-Za-z][A-Za-z0-9+.\-]*://(?<user>[^/\s:@?#]*):(?<pw>[^/\s@?#]+)@", Linear), (_, m) => m.Groups["pw"].Value is var pw && !(pw.All(char.IsAsciiDigit) && (pw.Length <= 5 || m.Groups["user"].Value.All(char.IsAsciiDigit)))),
+        new("an address with a token in the place of a name", new(@"[A-Za-z][A-Za-z0-9+.\-]*://[A-Za-z0-9_\-]{20,}@", Linear)),
+        new("a registry's token as its settings file writes it", new(@":_(?:authToken|auth|password)=[^\s""']{8,}", Linear), (_, m) => !m.Value.Contains("=$", StringComparison.Ordinal)),
         new("a connection string with its password or key", new(@"(?:^|;)\s*(?:AccountKey|SharedAccessKey|SharedAccessSignature)\s*=\s*[^;\s]{8,}", Linear | RegexOptions.IgnoreCase)),
-        new("a connection string with its password or key", new(@"(?:^|;)\s*" + ServerKey + @"\s*=[^;]*;(?:[^;]*;)*\s*(?:Password|Pwd)\s*=\s*(?<pw>[^;]+)", Linear | RegexOptions.IgnoreCase), Said),
-        new("a connection string with its password or key", new(@"(?:^|;)\s*(?:Password|Pwd)\s*=\s*(?<pw>[^;]+);(?:[^;]*;)*\s*" + ServerKey + @"\s*=", Linear | RegexOptions.IgnoreCase), Said),
+        new("a connection string with its password or key", new(@"(?:^|[;=\s""'])\s*" + ServerKey + @"\s*=[^;]*;(?:[^;]*;)*\s*(?:Password|Pwd)\s*=\s*(?<pw>[^;]+)", Linear | RegexOptions.IgnoreCase), Said),
+        new("a connection string with its password or key", new(@"(?:^|[;=\s""'])\s*(?:Password|Pwd)\s*=\s*(?<pw>[^;]+);(?:[^;]*;)*\s*" + ServerKey + @"\s*=", Linear | RegexOptions.IgnoreCase), Said),
         new("a connection string with its password or key", new(@"jdbc:[A-Za-z0-9]+:\S*[;?&](?:password|pwd)=(?<pw>[^;&\s]+)", Linear | RegexOptions.IgnoreCase), Said),
-        new("an address signed for whoever holds it", new(@"[?&]sig=[A-Za-z0-9%+/=_\-]{20,}", Linear)),
-        new("what a request is authorized by", new(@"\b[Bb]earer\s+(?<v>[A-Za-z0-9._~+/=\-]{24,})", Linear), (_, m) => m.Groups["v"].Value is var v && v.Any(char.IsAsciiDigit) && v.Any(char.IsAsciiLetter)),
-        new("what a request is authorized by", new(@"\b[Bb]asic\s+(?<v>[A-Za-z0-9+/]{8,}={0,2})", Linear),
-            (_, m) => m.Groups["v"].Value is var v && v.Length % 4 == 0 && v.Any(char.IsAsciiLetterLower) && (v.Any(c => char.IsAsciiDigit(c) || c is '+' or '/' or '=') || v.Skip(1).Any(char.IsAsciiLetterUpper))),
+        // A signature in an address is a credential where the address says for how long or for what it holds, as a storage service's and a cloud's signed addresses do; "sig=" alone is any application's parameter.
+        new("an address signed for whoever holds it", new(@"[?&](?:sig|X-Amz-Signature)=[A-Za-z0-9%+/=_\-]{20,}", Linear), (text, _) => Regex.IsMatch(text, @"[?&](?:sv|se|sp|sr|X-Amz-Credential|X-Amz-Expires)=", RegexOptions.CultureInvariant)),
+        // A token, not a long word with a year in it: digits and letters change places several times, or it is written with a token's own signs.
+        new("what a request is authorized by", new(@"\b[Bb]earer\s+(?<v>[A-Za-z0-9._~+/=\-]{24,})", Linear), (_, m) => Mixed(m.Groups["v"].Value)),
+        new("what a request is authorized by", new(@"^\s*[Tt]oken\s+(?<v>[A-Za-z0-9._~+/=\-]{30,})\s*$", Linear)),
+        // A name and a password as Basic writes them: what stands there is base64 of a text with a colon in it ("Basic UserInfo" is a heading).
+        new("what a request is authorized by", new(@"\b[Bb]asic\s+(?<v>[A-Za-z0-9+/]{8,}={0,2})", Linear), (_, m) => Pair(m.Groups["v"].Value)),
     ];
 
-    /// <summary>Whether <paramref name="value"/> is made as an issued key is: of digits and of letters of both cases.</summary>
-    private static bool Mixed(string value) => value.Any(char.IsAsciiDigit) && value.Any(char.IsAsciiLetterUpper) && value.Any(char.IsAsciiLetterLower);
+    /// <summary>Whether <paramref name="value"/> reads as a token and not as a word: digits and letters change places three times or more, it has eight digits or more, or it holds one of the signs tokens are written with.</summary>
+    private static bool Mixed(string value)
+    {
+        if (!value.Any(char.IsAsciiDigit) || !value.Any(char.IsAsciiLetter)) return false;
+        if (value.Any(c => c is '.' or '_' or '~' or '+' or '/' or '=' or '-')) return true;
+        var changes = 0;
+        for (var i = 1; i < value.Length; i++) if (char.IsAsciiDigit(value[i]) != char.IsAsciiDigit(value[i - 1])) changes++;
+        return changes >= 3 || value.Count(char.IsAsciiDigit) >= 8;
+    }
+
+    /// <summary>Whether <paramref name="value"/> is base64 of a readable text with a colon in it, as a name and a password are written for Basic.</summary>
+    private static bool Pair(string value)
+    {
+        if (value.Length % 4 != 0) return false;
+        var bytes = new byte[value.Length];
+        return Convert.TryFromBase64String(value, bytes, out var written) && written >= 3 && bytes.AsSpan(0, written).IndexOf((byte)':') > 0 && !bytes.AsSpan(0, written).ContainsAnyExceptInRange((byte)0x20, (byte)0x7E);
+    }
 
     /// <summary>Whether what stands where a password would is one: not a word that says one is needed, and nothing left to be filled in.</summary>
     private static bool Said(string text, Match m) => !Placeholder.IsMatch(m.Groups["pw"].Value.Trim());
 
     /// <summary>
-    /// What kind of issued credential <paramref name="text"/> has in it, in words ("a private key"), or null when
-    /// it has none of the shapes that are known. Never the text.
+    /// What kind of credential <paramref name="text"/> has in it, in words ("a token a provider issued…"), or
+    /// null when it has none that is known. Never the text. What a provider issued is what the journal's
+    /// classifier says is (<see cref="JournalSecrets.IsIssued"/> and <see cref="JournalSecrets.Armoured"/>, the
+    /// first line of a key block among them): its list is the one list of issued shapes, and what it misses or
+    /// takes a word for is its to put right. Besides those, the forms kept here: a sign-in in an address, a connection
+    /// string with its password or key, an address signed for its holder, and an Authorization value.
     /// </summary>
     public static string? Known(string? text)
     {
         if (string.IsNullOrEmpty(text)) return null;
+        // Its list of issued shapes alone, and not all it classifies: what it counts as standing under a secret's name a scenario has to be able to say.
+        if (JournalSecrets.Armoured(text).Count > 0) return Block;
+        if (JournalSecrets.IsIssued(text)) return text.Contains("-----BEGIN ", StringComparison.Ordinal) ? Block : Issued;
         foreach (var shape in Shapes)
             for (var m = shape.Pattern.Match(text); m.Success; m = m.NextMatch())
                 if (shape.Holds == null || shape.Holds(text, m)) return shape.Kind;
@@ -389,39 +528,103 @@ internal static partial class AppSecrets
     [GeneratedRegex(@"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", RegexOptions.CultureInvariant)]
     private static partial Regex Words();
 
-    /// <summary>Names that say it wherever they end a name, joined to what is before them or not ("newpassword", "X-Api-Key", "clientSecret").</summary>
-    private static readonly string[] Ends = ["password", "passwd", "passcode", "passphrase", "secret", "token", "apikey", "privatekey", "credential", "sessionid", "authorization", "cookie"];
-    /// <summary>Names short enough to end other words ("spin", "totp"): they say it as the whole name or as its last word ("pin", "loginPin").</summary>
-    private static readonly string[] Alone = ["pwd", "pin", "otp", "jwt", "session"];
-    /// <summary>Words that stand after such a name and leave it one ("passwordConfirm", "token_new").</summary>
-    private static readonly string[] After = ["new", "old", "confirm", "confirmation", "current", "repeat", "again", "box", "textbox", "input", "field", "edit", "entry", "value", "text"];
+    /// <summary>What says it wherever it ends a name, joined to what is before it or not ("newpassword", "X-Api-Key", "clientSecret", "aws_secret_access_key").</summary>
+    private static readonly string[] Ends =
+    [
+        "password", "passwd", "passcode", "passphrase", "secret", "token", "credential", "sessionid", "sessid", "connectsid", "authorization", "signature", "clientassertion", "samlresponse", "samlassertion",
+        "connectionstring", "connstring", "connstr", "databaseurl", "databaseuri", "dburl", "cardnumber",
+        "apikey", "privatekey", "secretkey", "accesskey", "signingkey", "encryptionkey", "masterkey", "sharedkey", "sshkey", "licensekey", "subscriptionkey", "authkey", "functionskey", "functionkey", "accountkey", "consumerkey", "hmackey", "storagekey", "clientkey",
+    ];
+    /// <summary>Names short enough to end other words ("spin"): they say it as the whole name or as its last word ("pwd", "db_pw", "userOtp").</summary>
+    private static readonly string[] Alone = ["pwd", "pw", "otp", "totp", "jwt", "cvv", "cvc", "bearer", "creds", "ssn"];
+    /// <summary>Names that are ordinary words as a part of a longer name ("trainingSession", "mapPin", "fortuneCookie") and say it only as the whole of one.</summary>
+    private static readonly string[] Whole = ["pin", "session", "cookie", "cookies", "setcookie", "dsn", "sig", "sid", "auth"];
+    /// <summary>Words that stand after such a name and leave it one ("passwordConfirm", "token_new", "passwordHash", "private_key_pem", "id_token_hint").</summary>
+    private static readonly string[] After = ["new", "old", "confirm", "confirmation", "current", "repeat", "again", "box", "textbox", "input", "field", "edit", "entry", "value", "text", "hash", "base", "pem", "der", "hint", "encrypted", "plain", "digest"];
+    /// <summary>What a password's name follows when it names something done with one, or said of one, and not the password ("forgotPassword", "showPasswordText", "requiresPassword").</summary>
+    private static readonly string[] Does = ["forgot", "forgotten", "reset", "show", "hide", "toggle", "has", "is", "require", "requires", "required", "needs", "must", "can", "allow", "enable", "remember", "expire", "expired", "min", "max", "generate"];
+    /// <summary>What a token's name follows when the token is a place in a list or a piece of a text, not a credential ("nextPageToken", "continuationToken", "designTokens", "stopToken").</summary>
+    private static readonly string[] Places = ["page", "next", "previous", "prev", "continuation", "cursor", "pagination", "sync", "delta", "skip", "stop", "start", "end", "design", "max", "min", "num", "total", "input", "output", "prompt", "completion", "cancellation", "eos", "bos", "pad"];
+    /// <summary>Whose PIN a name says ("loginPin", "cardPin"): any other word before "pin" names a pin on a map or a board.</summary>
+    private static readonly string[] Pins = ["login", "user", "card", "security", "account", "sim", "atm", "debit", "bank", "access", "parental", "unlock", "device"];
+    /// <summary>Which code a name says ("verificationCode", "recoveryCodes", "mfaCode"): any other code is a country's, a colour's, a status.</summary>
+    private static readonly string[] Codes = ["verification", "recovery", "mfa", "auth", "authorization", "otp", "totp", "pin", "security", "backup", "sms", "tfa", "pass", "access"];
+    /// <summary>What "pass" follows when it is no password ("firstPass", "boardingPass", "bypass" is one word).</summary>
+    private static readonly string[] Passes = ["first", "second", "single", "multi", "low", "high", "band", "boarding", "season", "did", "is", "has", "must", "can", "test"];
+
+    /// <summary>The words of <paramref name="name"/> in lower case, digits dropped, without the words that only say which one or in what form.</summary>
+    private static List<string> Parts(string name)
+    {
+        var words = Words().Matches(name).Select(w => w.Value.ToLowerInvariant()).ToList();
+        // "base64" reads as "base" once its digits are dropped.
+        while (words.Count > 1 && After.Contains(words[^1])) words.RemoveAt(words.Count - 1);
+        return words;
+    }
 
     /// <summary>
     /// Whether <paramref name="name"/> (a field's name, a header's, a parameter's, a label, an id) says that what
     /// is under it is a secret.
     /// </summary>
     /// <remarks>
-    /// One normalisation: the name is taken apart into its words (by capitals, "_", "-" and anything else that is
-    /// no letter), digits are dropped, and the words are joined in lower case. It says a secret when that, or that
-    /// without a final "s", ends in password, passwd, passcode, passphrase, secret, token, apikey, privatekey,
-    /// credential, sessionid, authorization or cookie (so "newPassword", "old_password", "confirmpassword",
-    /// "accesstoken", "refresh_token", "idToken", "clientsecret", "X-Api-Key", "Set-Cookie", "X-Session-Id",
-    /// "passwords"); or when the whole of it, or its last word, is pwd, pin, otp, jwt or session; a word after it
-    /// that only says which one (new, old, confirm, confirmation, current, repeat, again) is passed over. It is
-    /// not "any word in the name": "tokenCount", "sortKey", "pass", "authorizationStatus" and "cookieBanner" say
-    /// no secret, and what is under them is shown.
+    /// <para>One normalisation: the name is taken apart into its words (by capitals, "_", "-", "." and anything
+    /// else that is no letter), digits are dropped, a last word that only says which one or in what form is passed
+    /// over (new, old, confirm, current, repeat, again, value, text, field, box, hash, base64, pem, hint and their
+    /// like), and the words are joined in lower case. It says a secret when</para>
+    /// <list type="bullet">
+    /// <item>that, or that without a final "s", ends in password, passwd, passcode, passphrase, secret, token,
+    /// credential, sessionid, sessid, authorization, signature, connectionstring, databaseurl, cardnumber,
+    /// clientassertion, samlresponse, or a key that is one: apikey, privatekey, secretkey, accesskey, signingkey,
+    /// encryptionkey, masterkey, sharedkey, sshkey, licensekey, subscriptionkey, authkey, functionskey,
+    /// accountkey ("newPassword", "refresh_token", "X-Api-Key", "aws_secret_access_key", "X-Hub-Signature-256",
+    /// "Ocp-Apim-Subscription-Key", "PHPSESSID", "connect.sid", "DATABASE_URL", "passwordHash");</item>
+    /// <item>the whole of it, or its last word, is pwd, pw, otp, totp, jwt, cvv, cvc, bearer, creds or ssn, or its
+    /// first word is otp ("otpCode");</item>
+    /// <item>the whole of it is pin, session, cookie, cookies, dsn, sig, sid or auth (with "Set-" or "X-" before it or not);</item>
+    /// <item>its last word is "pass" after another word ("user_pass", "DB_PASS"), "pin" after whose it is
+    /// ("loginPin", "cardPin") or before "code" ("pinCode"), or "code" after which code ("verificationCode",
+    /// "recoveryCodes", "mfaCode", "authCode").</item>
+    /// </list>
+    /// <para>It is not "any word in the name", and some names that end so say something else and are shown: a
+    /// password's name after what is done with one ("forgotPassword", "resetPassword", "showPasswordText"); a
+    /// token's after a place in a list or a piece of a text ("nextPageToken", "pageToken", "continuationToken",
+    /// "designTokens"); "topSecret"; a cookie, a pin or a session inside a longer name
+    /// ("acceptCookies", "mapPin", "trainingSession"); and "tokenCount", "sortKey", "key", "pass", "code",
+    /// "authorizationStatus", "passwordPolicy". A name in another language says nothing here, nor one written
+    /// with a letter of another writing that looks the same.</para>
     /// </remarks>
     public static bool Named(string? name)
     {
         if (string.IsNullOrEmpty(name) || name.Length > 200) return false;
-        var words = Words().Matches(name).Select(w => w.Value.ToLowerInvariant()).ToList();
-        while (words.Count > 1 && After.Contains(words[^1])) words.RemoveAt(words.Count - 1);
+        // Letters of full width, and other forms that only show an ordinary letter differently, are read as the letter.
+        if (name.Any(c => c > 0x7E)) name = name.Normalize(NormalizationForm.FormKC);
+        var words = Parts(name);
         if (words.Count == 0) return false;
         static string One(string word) => word.Length > 1 && word[^1] == 's' ? word[..^1] : word;
-        var whole = string.Concat(words);
-        return Ends.Any(e => whole.EndsWith(e, StringComparison.Ordinal) || One(whole).EndsWith(e, StringComparison.Ordinal))
-            || Alone.Contains(whole) || Alone.Contains(One(whole)) || Alone.Contains(words[^1]) || Alone.Contains(One(words[^1]));
+        var (whole, last, before) = (string.Concat(words), words[^1], words.Count > 1 ? words[^2] : null);
+        // What ends as a secret's name and says something else.
+        if (before != null && One(last) is "password" or "passwd" or "passcode" or "passphrase" or "pwd" or "pw" && Does.Contains(before)) return false;
+        if (One(last) == "token" && before != null && Places.Contains(before)) return false;
+        if (One(last) == "secret" && before == "top") return false;
+        if (Ends.Any(e => whole.EndsWith(e, StringComparison.Ordinal) || One(whole).EndsWith(e, StringComparison.Ordinal))) return true;
+        // A setting's section that holds them, whatever each is called under it ("ConnectionStrings__Default", "ConnectionStrings:Main").
+        if (whole.StartsWith("connectionstring", StringComparison.Ordinal)) return true;
+        if (Alone.Contains(whole) || Alone.Contains(last) || Alone.Contains(One(last)) || words[0] == "otp") return true;
+        // With what only says how it is carried before it: "Set-Cookie", "X-Session".
+        var bare = string.Concat(words.SkipWhile(w => w is "x" or "http" or "set"));
+        if (Whole.Contains(whole) || Whole.Contains(bare)) return true;
+        if (before == null) return false;
+        return last == "pass" && !Passes.Contains(before)
+            || last == "pin" && Pins.Contains(before)
+            || last is "code" or "number" && before == "pin" && words.Count == 2
+            || One(last) == "code" && Codes.Contains(before);
     }
+
+    /// <summary>
+    /// Whether <paramref name="name"/> says a secret only of a text that stands directly under it: "session" is
+    /// a sign-in's token as a text, and the name of an ordinary thing as an object ("session": { "title": … }),
+    /// whose own fields are looked at by their own names.
+    /// </summary>
+    internal static bool Shallow(string? name) => !string.IsNullOrEmpty(name) && name.Length <= 200 && string.Concat(Parts(name)) is "session" or "sessions";
 
     // ---------------------------------------------------------------- what is shown
 
@@ -447,24 +650,52 @@ internal static partial class AppSecrets
         private static readonly string[] PairName = ["name", "key", "field", "header", "parameter", "param"], PairValue = ["value", "val", "content", "text"];
         private static readonly Regex Parameter = new(@"^[A-Za-z0-9_.\-\[\]%+]{1,100}$", RegexOptions.CultureInvariant);
 
-        /// <summary>What stands where <paramref name="text"/> is not shown: "(not shown #n)", n being this view's number for that very text.</summary>
+        /// <summary>How a mask begins, and what is put before those words where a text that was written holds them (<see cref="Literal(string)"/>).</summary>
+        private const string Begins = "(not shown", AsWritten = "(as written: ";
+
+        /// <summary>
+        /// What stands where <paramref name="text"/> is not shown: "(not shown #n, 7 characters)", n being this
+        /// view's number for that very text. How long the text is, and whether it has blanks in it, are said
+        /// (", has blanks"): a name that says a secret hides what is under it from whoever approves, and a
+        /// sentence hidden under "pin" is seen to be no PIN. Nothing else of the text is in it.
+        /// </summary>
         public string Mask(string text)
         {
+            text = text.Replace(AsWritten + Begins, Begins, StringComparison.Ordinal);   // as it was written, where it came through Literal
             if (!_numbers.TryGetValue(text, out var number)) _numbers[text] = number = _numbers.Count + 1;
-            return $"(not shown #{number.ToString(CultureInfo.InvariantCulture)})";
+            var length = text.Length == 0 ? "empty" : text.Length == 1 ? "1 character" : text.Length.ToString(CultureInfo.InvariantCulture) + " characters";
+            return $"(not shown #{number.ToString(CultureInfo.InvariantCulture)}, {length}{(text.Any(c => char.IsWhiteSpace(c) || AppText.Blank(c)) ? ", has blanks" : "")})";
         }
+
+        /// <summary>
+        /// A text that was written, so that it is never read as a mask: where it holds the words a mask begins with
+        /// ("(not shown"), "(as written: " is put before them. A mask is the whole of a value or stands right after
+        /// a "=", and never after those words; so "(as written: (not shown #1, 7 characters)" is a text someone
+        /// wrote to look like a mask, and is seen to be.
+        /// </summary>
+        public static string Literal(string text) => text.Contains(Begins, StringComparison.Ordinal) ? text.Replace(Begins, AsWritten + Begins, StringComparison.Ordinal) : text;
+
+        /// <summary><paramref name="node"/> with every text in it, the names of its members among them, as <see cref="Literal(string)"/> writes it.</summary>
+        private static JsonNode? Literal(JsonNode? node) => node switch
+        {
+            JsonObject o => new JsonObject(o.Select(p => KeyValuePair.Create(Literal(p.Key), Literal(p.Value)))),
+            JsonArray a => new JsonArray([.. a.Select(Literal)]),
+            _ => TextOf(node) is { } text ? JsonValue.Create(Literal(text)) : node?.DeepClone(),
+        };
 
         /// <summary>
         /// <paramref name="json"/> (what a step is given, what it expects, or a whole step, as canonical JSON) as it
         /// is shown: every text that the remarks of <see cref="AppSecrets"/> say is masked, masked, and every
-        /// character that is not seen written out (<see cref="AppText.Json"/>). It is still JSON. Null stays null.
+        /// character that is not seen written out (<see cref="AppText.Json"/>), and every text that was written
+        /// to look like a mask marked as written (<see cref="Literal(string)"/>). It is still JSON. Null stays
+        /// null. A text that is no JSON can't be looked at name by name, and none of it is shown: it is masked whole.
         /// </summary>
         public string? Shown(string? json)
         {
             if (json == null) return null;
             JsonNode? node;
-            try { node = JsonNode.Parse(json); }
-            catch (JsonException) { return AppText.Shown(json); }
+            try { node = Literal(JsonNode.Parse(json)); }
+            catch (JsonException) { return Mask(json); }
             return AppText.Json(Canonical.Text(node is JsonObject step ? Step(step) : Sent(node, false)));
         }
 
@@ -478,7 +709,7 @@ internal static partial class AppSecrets
             var shown = spec.ToJson();
             if (shown["steps"] is JsonArray steps)
                 for (var i = 0; i < steps.Count; i++)
-                    if (steps[i] is JsonObject step) steps[i] = Step(step);
+                    if (Literal(steps[i]) is JsonObject step) steps[i] = Step(step);
             return AppText.Json(shown.ToJsonString(Plain))!;
         }
 
@@ -513,7 +744,8 @@ internal static partial class AppSecrets
                     var pair = PairName.Any(n => Named(TextOf(o[n])));
                     var shown = new JsonObject();
                     foreach (var (name, value) in o)
-                        shown[name] = Sent(value, secret || Named(name) || pair && PairValue.Contains(name));
+                        // A name that says it only of a text ("session") says nothing of what is inside an object under it.
+                        shown[name] = Sent(value, secret || Named(name) && (!Shallow(name) || TextOf(value) != null) || pair && PairValue.Contains(name) && (!PairName.Any(n => Shallow(TextOf(o[n]))) || TextOf(value) != null));
                     return shown;
                 case JsonArray a:
                     var items = new JsonArray();
@@ -566,13 +798,14 @@ internal static partial class AppSecrets
             new([.. targets.Select(t => t is not JsonObject target ? t?.DeepClone()
                 : new JsonObject(target.Select(p => KeyValuePair.Create(p.Key, p.Key is "text" or "contains" && TextOf(p.Value) is { } text && (Named(TextOf(target["testId"])) || Named(TextOf(target["name"]))) ? Mask(text) : p.Value?.DeepClone()))))]);
 
-        /// <summary>A path as it is shown: as written, but for the value of a parameter of its query by a name that says a secret, up to the next "&amp;" and never across a "/".</summary>
+        /// <summary>A path as it is shown: as written, but for the value of a parameter of its query by a name that says a secret, up to the next "&amp;" or ";" and never across a "/".</summary>
         private string Path(string path) => path.IndexOf('?') is >= 0 and var at ? path[..(at + 1)] + Parameters(path[(at + 1)..], path: true) : path;
 
         /// <summary>A text that is no secret by its name: shown as written, but for the parameters by such a name of a text that is form-encoded as a whole, or of what follows a "?" in it.</summary>
         private string Written(string text)
         {
-            var from = text.IndexOf('?') is >= 0 and var at ? at + 1 : text.IndexOf('=') is > 0 and var eq && Parameter.IsMatch(text[..eq]) ? 0 : -1;
+            // What follows a "?" is read as parameters where what is before it is one word, as an address is ("/login?token=…"), and not in a sentence ("Are you sure? pin=…").
+            var from = text.IndexOf('?') is >= 0 and var at && !text.AsSpan(0, at).ContainsAny(' ', '\t', '\n') ? at + 1 : text.IndexOf('=') is > 0 and var eq && Parameter.IsMatch(text[..eq]) ? 0 : -1;
             return from < 0 ? text : text[..from] + Parameters(text[from..], path: false);
         }
 
@@ -589,7 +822,7 @@ internal static partial class AppSecrets
                     continue;
                 }
                 var value = piece[(eq + 1)..];
-                var end = path && value.IndexOfAny(['/', '#']) is >= 0 and var cut ? cut : value.Length;
+                var end = path && value.IndexOfAny(['/', '#', ';']) is >= 0 and var cut ? cut : value.Length;
                 shown.Append(piece, 0, eq + 1).Append(end == 0 ? "" : Mask(value[..end])).Append(value, end, value.Length - end);
             }
             return shown.ToString();
@@ -826,7 +1059,8 @@ internal static class AppActions
             foreach (var name in made) captured.Add(name);
         }
         // What a person reads before approving is what is there: no text of a step, a name or a value, holds a character that is not seen.
-        // A value that is sent or expected back may hold the joiners and selectors writing needs; they are written out where it is shown.
+        // Any of them may hold the joiners and selectors writing needs, and a value that is sent or expected back what ordinary writing holds besides
+        // (AppText says which); all of it is written out where it is shown.
         foreach (var (where, text, name, sent) in Texts(spec))
             if (AppText.Hidden(text, sent && name != null) is { } hidden)
                 return new AppRefusal(AppRefused.HiddenCharacter, $"{where} holds a character that is not seen or that changes how the text beside it reads ({hidden}). What is approved is what is read: write the text without it.");
@@ -851,12 +1085,13 @@ internal static class AppActions
                     foreach (var p in e.EnumerateObject())
                     {
                         found.Add((where, p.Name, null, sent));
-                        Walk(where + "." + AppText.Shown(p.Name, 80), p.Value, p.Name, sent || values != null && values.Contains(p.Name), null);
+                        // What is looked for on a page is found by a role, a name or a test id; the text it has to show is a value expected back.
+                        Walk(where + "." + AppText.Shown(p.Name, 80), p.Value, p.Name, sent || values != null && values.Contains(p.Name), p.Name is "visible" or "absent" ? ["text", "contains"] : null);
                     }
                     break;
                 case JsonValueKind.Array:
                     var i = 0;
-                    foreach (var item in e.EnumerateArray()) Walk($"{where}[{i++}]", item, name, sent, null);
+                    foreach (var item in e.EnumerateArray()) Walk($"{where}[{i++}]", item, name, sent, values);
                     break;
                 case JsonValueKind.String:
                     found.Add((where, e.GetString()!, name, sent));
@@ -868,7 +1103,7 @@ internal static class AppActions
             using (var given = JsonDocument.Parse(step.Arguments)) Walk("steps." + step.Id, given.RootElement, null, false, ["body", "value"]);
             if (step.Expect == null) continue;
             using var expect = JsonDocument.Parse(step.Expect);
-            Walk($"steps.{step.Id}.expect", expect.RootElement, null, false, ["json", "values"]);
+            Walk($"steps.{step.Id}.expect", expect.RootElement, null, false, ["json", "values", "headers"]);
         }
         return found;
     }
