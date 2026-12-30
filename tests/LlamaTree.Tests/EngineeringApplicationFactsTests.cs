@@ -333,4 +333,51 @@ public class EngineeringApplicationFactsTests
         var many = AppFreshness.Of(e, Need(e) with { Commit = Other, DriverVersion = 2, AttemptId = "a6" });
         Assert.Equal([AppStale.Commit, AppStale.Driver, AppStale.Attempt], many.Changed);
     }
+
+    // ---- what the review of these records found ----
+
+    [Fact]
+    public void A_scenario_whose_every_expectation_is_empty_expects_nothing()
+    {
+        var node = FactFixtures.Node(FactFixtures.BookingSpec);
+        node["steps"]![0]!["expect"] = new JsonObject();
+        node["steps"]![1]!["expect"] = new JsonObject();
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppSpec.Read(node.ToJsonString())));
+
+        // One step that expects nothing beside one that does is a step that only does something.
+        node = FactFixtures.Node(FactFixtures.BookingSpec);
+        node["steps"]![0]!["expect"] = new JsonObject();
+        Assert.Null(AppSpec.Read(node.ToJsonString()).Problem);
+    }
+
+    [Fact]
+    public void A_time_with_no_zone_said_is_taken_as_utc_and_never_moved_by_where_the_machine_is()
+    {
+        var e = FactFixtures.Evidence();
+
+        var unspecified = e with { ObservedAt = new DateTime(2030, 1, 15, 8, 0, 0, DateTimeKind.Unspecified) };
+        Assert.Equal("2030-01-15T08:00:00.0000000Z", (string?)unspecified.ToJson()["observedAt"]);
+        Assert.Equal(e.ObservedAt, FactFixtures.Whole(AppEvidence.Read(unspecified.ToJson().ToJsonString())).ObservedAt);
+
+        // A local time is the moment it is, in UTC.
+        var local = new DateTime(2030, 1, 15, 8, 0, 0, DateTimeKind.Utc).ToLocalTime();
+        Assert.Equal("2030-01-15T08:00:00.0000000Z", (string?)(e with { ObservedAt = local }).ToJson()["observedAt"]);
+    }
+
+    [Fact]
+    public void A_value_kept_with_evidence_or_a_step_that_isnt_in_the_canonical_form_is_a_problem_and_not_an_exception_later()
+    {
+        var e = FactFixtures.Evidence();
+        foreach (var text in new[] { "1e400", "1.0", "{ \"a\": 1 }", "{\"b\":1,\"a\":2}", "not json", "" })
+        {
+            Assert.NotNull((e with { Assertions = [e.Assertions[0] with { Actual = text }, .. e.Assertions.Skip(1)] }).Problem);
+            Assert.NotNull((e with { Assertions = [e.Assertions[0] with { Expected = text }, .. e.Assertions.Skip(1)] }).Problem);
+        }
+        var spec = FactFixtures.Spec();
+        foreach (var text in new[] { "1", "[]", "{\"n\":1e400}", "{ }", "not json" })
+        {
+            Assert.NotNull((spec with { Steps = [spec.Steps[0] with { Arguments = text }, spec.Steps[1]] }).Problem);
+            Assert.NotNull((spec with { Steps = [spec.Steps[0] with { Expect = text }, spec.Steps[1]] }).Problem);
+        }
+    }
 }

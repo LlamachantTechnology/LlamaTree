@@ -395,4 +395,34 @@ public class EngineeringGitHubFactsTests
         Assert.Null(retry.Problem);
         Assert.NotNull((retry with { Expected = [new(RemoteWhat.WorkflowAttempt, "9001", null)] }).Problem);
     }
+
+    // ---- what the review of these records found ----
+
+    [Fact]
+    public void A_confirmed_push_carries_what_was_read_back_of_that_very_branch_at_that_very_commit()
+    {
+        var push = FactFixtures.PushIntent();
+        var at = new DateTime(2030, 1, 15, 8, 10, 0, DateTimeKind.Utc);
+        RemoteReceipt Seen(string what, string name, string value) => new(what, name, value, at);
+
+        Assert.Null((push with { Status = DispatchStatus.Confirmed, Receipt = Seen(RemoteWhat.Ref, "refs/heads/fix", Other) }).Problem);
+        // The branch as it was before, another branch, another commit, or something that isn't a branch: none confirms this push.
+        foreach (var receipt in new[] { Seen(RemoteWhat.Ref, "refs/heads/fix", Head), Seen(RemoteWhat.Ref, "refs/heads/main", Other), Seen(RemoteWhat.Ref, "refs/heads/fix", "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567"),
+                     Seen(RemoteWhat.Thread, "refs/heads/fix", Other), Seen(RemoteWhat.Comment, "PRRT_1", "IC_1"), Seen(RemoteWhat.Ref, "refs/heads/fix", "5e4d3c2b1a0f") })
+            Assert.NotNull((push with { Status = DispatchStatus.Confirmed, Receipt = receipt }).Problem);
+    }
+
+    [Theory]
+    [InlineData("refs/tags/v1")]
+    [InlineData("refs/pull/12/head")]
+    [InlineData("refs/remotes/origin/fix")]
+    [InlineData("refs/heads")]
+    public void A_push_goes_to_a_branch_and_to_nothing_else(string reference)
+    {
+        var push = FactFixtures.PushIntent();
+        var elsewhere = push with { Destination = push.Destination with { Ref = reference }, Expected = [new(RemoteWhat.Ref, reference, Head)] };
+
+        Assert.NotNull(elsewhere.Problem);
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(ActionIntent.Read(elsewhere.ToJson().ToJsonString())));
+    }
 }

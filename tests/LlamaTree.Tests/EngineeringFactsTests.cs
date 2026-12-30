@@ -588,4 +588,156 @@ public class EngineeringFactsTests
 
         Assert.Equal(one.ToJson().ToJsonString(), other.ToJson().ToJsonString());
     }
+
+    // ---- what the review of these records found ----
+
+    [Theory]
+    [InlineData("1e400")]                                   // no number at all once it is read
+    [InlineData("-1e400")]
+    [InlineData("1.00000000000000000000000000001")]         // more digits than are kept: it would be read as 1
+    [InlineData("1e-30")]                                   // it would be read as 0
+    [InlineData("100000000000000000000000000001")]          // it would be read as the number beside it
+    [InlineData("1e29")]
+    [InlineData("123456789012345678901234567890e-10")]
+    public void A_number_that_cant_be_kept_exactly_is_refused_when_it_is_read_and_nothing_is_thrown(string number)
+    {
+        var spec = FactFixtures.Text(FactFixtures.BookingSpec);
+        var evidence = FactFixtures.Text(FactFixtures.FailedEvidence);
+        var changed = new[]
+        {
+            ("appSpec", spec, spec.Replace("\"count\": 1", "\"count\": " + number)),                                       // what a step expects
+            ("appSpec", spec, spec.Replace("\"start\": \"2030-01-15T10:00:00Z\"", "\"start\": " + number)),              // what a step is given
+            ("appEvidence", evidence, evidence.Replace("\"actual\": 201", "\"actual\": " + number)),                     // what a driver says it saw
+            ("appEvidence", evidence, evidence.Replace("\"expected\": 409", "\"expected\": [{ \"n\": " + number + " }]")),
+        };
+        foreach (var (record, before, after) in changed)
+        {
+            Assert.NotEqual(before, after);
+            var read = FactFixtures.Read(record, after);
+            Assert.Equal((record, FactProblem.Invalid), (record, read.Problem));
+            Assert.Contains(number, read.Why);
+        }
+        // Asked for outright, it is refused as what it is, and is never written as another number.
+        Assert.Throws<FactRefused>(() => Canonical.Text(JsonNode.Parse(number)));
+    }
+
+    [Fact]
+    public void Two_numbers_have_one_canonical_text_only_when_they_are_one_value()
+    {
+        // As many digits as are kept, at both ends: each is itself.
+        string[] numbers = ["0", "1", "-1", "0.0000000000000000000000000001", "-0.0000000000000000000000000001", "9999999999999999999999999999", "9999999999999999999999999998",
+            "1000000000000000000000000000", "0.1234567890123456789012345678", "0.1234567890123456789012345679", "12345678901234.56789012345678", "12345678901234.56789012345679"];
+        Assert.Equal(numbers, numbers.Select(n => Canonical.Text(JsonNode.Parse(n))));
+        Assert.Equal(numbers.Length, numbers.Select(n => Canonical.Text(JsonNode.Parse(n))).Distinct().Count());
+
+        // And one value is one text, however it was spelled.
+        Assert.Equal("1000000000000000000000000000", Canonical.Text(JsonNode.Parse("1e27")));
+        Assert.Equal("0.0000000000000000000000000001", Canonical.Text(JsonNode.Parse("1E-28")));
+        Assert.Equal("0.0000000000000000000000000001", Canonical.Text(JsonNode.Parse("0.00010000e-24")));
+        Assert.Equal("12.5", Canonical.Text(JsonNode.Parse("0012.5e0".TrimStart('0'))));
+        Assert.Equal("0", Canonical.Text(JsonNode.Parse("0e400")));
+        Assert.Equal("0", Canonical.Text(JsonNode.Parse("-0.000e-999")));
+    }
+
+    [Theory]
+    [InlineData("""{ "schema": 2, "id": 1, "id": 2 }""")]                                       // a property twice
+    [InlineData("""{ "schema": 2, "steps": [ { "expect": { "a": 1, "a": 2 } } ] }""")]         // and twice further in
+    [InlineData("""{ "schema": 99999999999999999999999999999999999999 }""")]                    // a version beyond counting
+    [InlineData("""{ "schema": 1e400 }""")]
+    [InlineData("""{ "": 1, "a b\u0000c": 1e400, "schema": 3 }""")]                             // names and numbers this one would refuse
+    [InlineData("""{ "schema": 1, "schema": 2 }""")]                                            // the version itself twice: the newer is believed
+    [InlineData("""{ "schema": 2, "schema": 1 }""")]
+    public void A_newer_record_is_refused_as_newer_whatever_else_is_in_it(string json)
+    {
+        foreach (var record in FactFixtures.Listed().Select(f => f.Record).Distinct())
+        {
+            var read = FactFixtures.Read(record, json);
+            Assert.Equal((record, FactProblem.Newer), (record, read.Problem));
+            Assert.Contains("newer", read.Why);
+        }
+    }
+
+    [Theory]
+    [InlineData(AppFact.Stale)]
+    [InlineData(AppFact.Inconclusive)]
+    [InlineData(AppFact.Cancelled)]
+    [InlineData(AppFact.Pending)]
+    [InlineData("somethingElse")]
+    public void An_optional_scenario_that_isnt_known_holds_back_what_goes_unattended_as_a_failed_one_does(string state)
+    {
+        var app = App(Scenario(AppFact.Passed, id: "booking.adjacent"), Scenario(state, required: false, why: "the browser couldn't be started"));
+        var granted = Decide(app: app, hosted: new HostedState(HostedFact.Failing), authority: Grant);
+
+        // It is optional: the result is called what it was, and is offered.
+        Assert.Equal((ResultLabel.Verified, AppFact.Passed), (granted.Label, granted.App));
+        Assert.False(granted.Withholds(Withholding.Offer));
+        // What isn't known is never a yes: nothing goes with nobody looking.
+        Assert.Equal(PublicationFact.Withheld, granted.Publication);
+        Assert.True(granted.Withholds(Withholding.Unattended));
+        Assert.Contains(ScenarioId, granted.Withheld.Single(w => w.What == Withholding.Unattended).Why);
+        Assert.NotEqual(NextAction.Publish, granted.Next);
+        Assert.NotEqual(NextAction.Repair, granted.Next);
+
+        // With the person's own confirmation it can go, with the warning shown.
+        var confirmed = Decide(app: app, hosted: new HostedState(HostedFact.Failing), authority: Confirmation);
+        Assert.Equal(PublicationFact.Attended, confirmed.Publication);
+        Assert.Contains(confirmed.Notes, n => n.Contains("optional", StringComparison.OrdinalIgnoreCase) && n.Contains(ScenarioId) && n.Contains("the browser couldn't be started"));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("splendid")]
+    [InlineData("Verified")]     // not the word: the word is "verified"
+    public void A_result_called_something_this_llamatree_has_no_word_for_is_no_result(string label)
+    {
+        foreach (var authority in new[] { Confirmation, Grant })
+        {
+            var d = Decide(label, hosted: new HostedState(HostedFact.Passing), authority: authority);
+
+            Assert.Equal(ResultLabel.None, d.Label);
+            Assert.Equal(PublicationFact.Withheld, d.Publication);
+            Assert.False(d.RemoteReady);
+            Assert.NotEqual(NextAction.Publish, d.Next);
+            Assert.Contains(d.Notes, n => n.Contains("label"));
+        }
+    }
+
+    [Fact]
+    public void An_authorization_with_no_reference_or_for_something_llamatree_doesnt_do_is_not_held()
+    {
+        var green = new HostedState(HostedFact.Passing);
+
+        // What the review found: a grant "held" for a merge, by reference to nothing.
+        var merge = Decide(app: App(Scenario(AppFact.Passed)), hosted: green, authority: new ActionAuthority("merge", AuthorizationKind.Grant, AuthorityFact.Held, Reference: null));
+        Assert.Equal(PublicationFact.Withheld, merge.Publication);
+        Assert.NotEqual(NextAction.Publish, merge.Next);
+
+        foreach (var reference in new string?[] { null, "", "  " })
+        {
+            var d = Decide(hosted: green, authority: Grant with { Reference = reference });
+            Assert.Equal(PublicationFact.Withheld, d.Publication);
+            // Said to be held, with nothing that holds it: not known.
+            Assert.Equal(AuthorityFact.Unknown, d.Authority);
+        }
+    }
+
+    [Fact]
+    public void Two_scenarios_under_one_name_or_two_judgments_under_one_key_are_a_problem_and_decide_nothing()
+    {
+        // The same scenario twice, both said to pass: which is the judgment isn't known.
+        var twice = Decide(app: App(Scenario(AppFact.Passed), Scenario(AppFact.Passed)), hosted: new HostedState(HostedFact.Passing), authority: Grant);
+        Assert.Equal((AppFact.Inconclusive, ResultLabel.ChecksPassed), (twice.App, twice.Label));
+        Assert.True(twice.Withholds(Withholding.Verified));
+        Assert.True(twice.Withholds(Withholding.Offer));
+        Assert.Equal(PublicationFact.Withheld, twice.Publication);
+        Assert.Contains(twice.Notes, n => n.Contains(ScenarioId) && n.Contains("twice"));
+
+        // Two failures under one key: one exception was recorded for one of them, and covers neither.
+        var shared = Decide(app: App(Failed(), Failed() with { Id = "booking.same" }), exceptions: new LocalException(Key, "Overlaps are allowed for the demo data."));
+        Assert.NotEqual(ResultLabel.Accepted, shared.Label);
+        Assert.NotEqual(ResultLabel.Verified, shared.Label);
+        Assert.True(shared.Withholds(Withholding.Offer));
+        Assert.Contains(shared.Notes, n => n.Contains("twice"));
+    }
 }
