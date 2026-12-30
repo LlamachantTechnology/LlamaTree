@@ -215,7 +215,16 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
     {
         var pins = await PinsAsync("p1");
         var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
-        Assert.True((await AskAsync("c1", pins, candidate)).Accept.Proceed);
+        // Combined before the setting is there: what is asked afterwards is asked of that very combination.
+        await f.TrustAsync();
+        var combination = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c1", pins, candidate);
+        async Task<(Revalidation Accept, PublicationCheck Publication)> BothAsync()
+        {
+            await f.TrustAsync();
+            return (await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, candidate, ["a.txt"], PrCheckout.Seen(f.H1, f.B0), combination),
+                await PullRequestCombinations.BeforePublicationAsync(f.Options, f.Owner, pins, combination, candidate, ["a.txt"], f.Binding(), PrCheckout.Seen(f.H1, f.B0)));
+        }
+        Assert.True((await BothAsync()).Accept.Proceed);
 
         // Written by hand, as a worker would: git's own "config" may refuse to write one it doesn't know.
         var config = Path.Combine(f.Owner, ".git", "config");
@@ -223,13 +232,13 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         File.AppendAllText(config, $"\n[extensions]\n\t{key["extensions.".Length..]} = {value}\n");
         RepoTrust.ClearCache();
 
-        var asked = await AskAsync("c2", pins, candidate);
+        var asked = await BothAsync();
 
         Assert.Equal(known, asked.Accept.Proceed);
         Assert.Equal(known, asked.Publication.Permit != null);
         if (known) return;
         Assert.Contains(key, asked.Accept.Why, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(key, asked.Publication.Check.Why, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain(value == "true" ? "\u0000" : value, asked.Accept.Why);
+        if (value != "true") Assert.DoesNotContain(value, asked.Accept.Why);
     }
 }

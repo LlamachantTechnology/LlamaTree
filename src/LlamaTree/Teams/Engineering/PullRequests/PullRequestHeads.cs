@@ -57,6 +57,22 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// gpg), alternates aren't listed by a command, a file is written
     /// whatever a sparse checkout says, nothing is cleaned up or maintained on the side, nothing is taken from an
     /// address a remote only suggests, and no remote is a command line ("ext::").
+    /// <para>
+    /// And what a commit is built on, and what is reachable from it, is read from the objects alone. Beside the
+    /// objects a repository keeps files that say the same faster, which anyone who can write into its folder can
+    /// write to say something else, and which the trust check does not look at: a commit-graph (a commit's
+    /// parents; "core.commitGraph"), a multi-pack index (where an object is; "core.multiPackIndex"), and bitmaps
+    /// (what is reachable; "pack.useBitmaps", "pack.useBitmapBoundaryTraversal"). None of them is read by any git
+    /// here, the git that sends included, whichever object folder they lie in (the repository's own or one its
+    /// alternates name); "pack.useSparse" is given too, so that what a push gathers is walked the plain way. A
+    /// graft file and replace refs are left out by variables (<see cref="SafeEnvironment"/>), a repository with only
+    /// part of its history or an extension not known here is judged by nothing (<see cref="ShallowAsync"/>), and
+    /// no program is started to list an alternate's refs ("core.alternateRefsCommand").
+    /// What this does not reach, and is said: objects themselves. Git reads an object from a pack by where the
+    /// pack's own index says it is and does not hash it again, so a pack and index written by hand can give
+    /// other bytes for a commit's id; alternates are read as git reads them, by the same rule. How refs are kept
+    /// (packed-refs, reftable) says where a name points, not what a commit is, and every commit here is named in full.
+    /// </para>
     /// </summary>
     private static readonly IReadOnlyList<(string Key, string Value)> Safe =
     [
@@ -64,6 +80,8 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         ("merge.default", "text"), ("merge.renormalize", "false"), ("merge.conflictStyle", "merge"), ("diff.ignoreSubmodules", "none"), ("log.showSignature", "false"),
         ("gc.auto", "0"), ("maintenance.auto", "false"), ("fetch.writeCommitGraph", "false"), ("fetch.bundleURI", ""), ("transfer.bundleURI", "false"),
         ("fetch.recurseSubmodules", "false"), ("submodule.recurse", "false"), ("protocol.ext.allow", "never"),
+        // A commit's parents and what is reachable are read from the objects, never from a file beside them.
+        ("core.commitGraph", "false"), ("core.multiPackIndex", "false"), ("pack.useBitmaps", "false"), ("pack.useBitmapBoundaryTraversal", "false"), ("pack.useSparse", "false"),
         // What a diff shows as text is git's own to say, by the bytes: no setting calls every file a binary
         // ("diff.default.binary"; "auto" is git's own way) or makes a small file too large to show, and a diff is
         // laid out the one way whatever the person likes.
@@ -195,10 +213,19 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         return GitService.WithOverrides(env, [("core.hooksPath", Slashes(hooks)), ("core.attributesFile", Slashes(empty)), .. Safe, .. settings ?? []])!;
     }
 
+    /// <summary>The repository extensions that are known here, by what follows "extensions.": how objects are named and refs are kept, a worktree's own settings, objects never thrown away, a partial clone (what is missing is never fetched on the side here, so a commit that is missing is a failure and not another answer), and the ones that do nothing.</summary>
+    private static readonly HashSet<string> Extensions = new(["objectFormat", "refStorage", "worktreeConfig", "preciousObjects", "partialClone", "relativeWorktrees", "noop", "noop-v1"], StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
     /// Why no history is judged in <paramref name="repo"/>, or null when it may be: a repository that has only part
     /// of its history (a shallow one) shows a commit at its edge as one with no parents, which is a graft by another
     /// name, so nothing that goes by parents is decided there. Refused too when git can't say.
+    /// <para>
+    /// And a repository whose own settings name an extension that is not one of <see cref="Extensions"/>: an
+    /// extension changes how the repository's objects or refs are kept or read, and what one not known here
+    /// does to what a commit is built on can't be said. (Git itself refuses one it doesn't know only in a
+    /// repository of the newer format; in one of the older it reads on.) Named by its key, never by its value.
+    /// </para>
     /// </summary>
     internal static async Task<string?> ShallowAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct = default)
     {
@@ -206,7 +233,12 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         var asked = await GitAsync(options, repo, ["rev-parse", "--is-shallow-repository", "--path-format=absolute", "--git-common-dir"], ct);
         if (!asked.Ok || asked.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is not [var shallow, var common])
             return "Git couldn't say whether this repository has its whole history, so nothing is decided by it.";
-        return shallow != "false" || File.Exists(Path.Combine(common, "shallow")) ? Why : null;
+        if (shallow != "false" || File.Exists(Path.Combine(common, "shallow"))) return Why;
+        if (await SettingsAsync(options, repo, ct) is not { } settings) return "This repository's settings couldn't be read, so whether it keeps its history in a way that is known here can't be told, and nothing is decided by it.";
+        var unknown = settings.Where(s => s.Scope is not ("global" or "system") && s.Key.StartsWith("extensions.", StringComparison.OrdinalIgnoreCase) && !Extensions.Contains(s.Key["extensions.".Length..]))
+            .Select(s => s.Key.Length > 60 ? s.Key[..60] + "…" : s.Key).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return unknown.Count == 0 ? null
+            : $"This repository's own settings name {(unknown.Count == 1 ? "an extension" : "extensions")} that LlamaTree doesn't know ({string.Join(", ", unknown.Take(5))}): what it does to how commits are kept and read can't be said here, so nothing is decided by this repository. Take the setting away if nothing needs it, then ask again.";
     }
 
     /// <summary>The tree of <paramref name="commit"/>, read as the commit is and not as a replace ref would have it; null when it isn't a commit here.</summary>
