@@ -97,7 +97,9 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// <para>What an application answered is data: everything of it that is shown is bounded, with how long it was and
 /// a digest of all of it, and nothing in it is left to act on whoever reads it (<see cref="Show"/>). What is
 /// expected or seen under a name that says it is a secret is masked as the store masks it
-/// (<see cref="AppSecrets.Named"/>, <see cref="AppSecrets.Masked"/>): a judgment shows no more than the store does.</para>
+/// (<see cref="AppSecrets.Named"/>, <see cref="AppSecrets.View"/>): only a text is, a judgment shows no more than
+/// the store does, and one judgment is one view, so the same text that is not shown carries the same number
+/// wherever it stands in it, and what was expected and what was seen are told equal or different unread.</para>
 /// </remarks>
 internal static class AppJudge
 {
@@ -112,6 +114,17 @@ internal static class AppJudge
 
     /// <summary>What <paramref name="request"/> comes to.</summary>
     public static AppJudgment Judge(AppJudgeRequest request)
+    {
+        var outer = _view;
+        _view = new AppSecrets.View();
+        try { return Judged(request); }
+        finally { _view = outer; }
+    }
+
+    /// <summary>The view of the judgment being made on this thread: what numbers its masked texts. Outside one, each thing shown is a view of its own.</summary>
+    [ThreadStatic] private static AppSecrets.View? _view;
+
+    private static AppJudgment Judged(AppJudgeRequest request)
     {
         var asked = request.Scenarios.OrderBy(a => a.Scenario.Spec.Id, StringComparer.Ordinal).ThenBy(a => a.Scenario.Spec.Version).ThenBy(a => a.Scenario.Identity, StringComparer.Ordinal).ToList();
         if (!request.Configured && asked.Count == 0) return AppJudgment.NotConfigured;
@@ -285,23 +298,45 @@ internal static class AppJudge
     private static bool Hidden(string id) => AppSecrets.Named(id[(id.IndexOf('.') + 1)..]);
 
     /// <summary>
-    /// <paramref name="json"/>, expected or seen at <paramref name="id"/>, as it is shown: masked as the store masks
-    /// it where the name says it is a secret (<see cref="AppSecrets.Masked"/>, by which two values are told apart
-    /// and neither is read), with what is under such a name inside it masked too (<see cref="AppSecrets.Shown(string?)"/>),
-    /// and bounded like everything else (<see cref="Show"/>).
+    /// <paramref name="json"/>, expected (<paramref name="expected"/>) or seen at <paramref name="id"/>, as it is
+    /// shown: masked exactly where the store masks it and by the store itself (<see cref="AppSecrets.View"/>, the
+    /// judgment's one), and bounded like everything else (<see cref="Show"/>). The store is asked in its own
+    /// shapes: what is expected, as the step's expectation it is (a field of a reply, a header or a control's
+    /// value by its name, a thing looked for on a page), so a literal, an "equals", "items" and a "where" under a
+    /// name that says a secret are masked and what a matcher says without a value is not; what was seen, as data
+    /// under its name. Only texts are masked. Where the store masks nothing, it is shown as it was written.
     /// </summary>
-    private static string Show(string id, string json)
+    private static string Show(string id, string json, bool expected)
     {
         try
         {
-            if (Hidden(id)) return AppSecrets.Masked(JsonNode.Parse(json));
-            return Show(json.StartsWith('{') || json.StartsWith('[') ? AppSecrets.Shown(json) : json);
+            if (JsonNode.Parse(json) is not { } node) return Show(json);
+            var dot = id.IndexOf('.');
+            var (kind, name) = dot < 0 ? (id, "") : (id[..dot], id[(dot + 1)..]);
+            // The names the store looks at, by the kind of thing: each part of a field's path in a reply, the whole name of a header or a control.
+            var secret = kind == "json" ? name.Split('.').Any(AppSecrets.Named) : Hidden(id);
+            JsonNode asked = expected
+                ? kind switch
+                {
+                    "json" => new JsonObject { ["json"] = new JsonObject { [name] = node.DeepClone() } },
+                    "visible" or "absent" => new JsonObject { [kind] = new JsonArray(node.DeepClone()) },
+                    _ => new JsonObject { ["headers"] = new JsonObject { [name.Length > 0 ? name : "name"] = node.DeepClone() } },
+                }
+                : new JsonArray(secret ? new JsonObject { ["secret"] = node.DeepClone() } : node.DeepClone());
+            var all = JsonNode.Parse((_view ?? new AppSecrets.View()).Shown(asked.ToJsonString(Relaxed))!);
+            // Back to where it was put.
+            var shown = expected
+                ? kind switch { "json" => all?["json"]?[name], "visible" or "absent" => all?[kind]?[0], _ => all?["headers"]?[name.Length > 0 ? name : "name"] }
+                : secret ? all?[0]?["secret"] : all?[0];
+            return JsonNode.DeepEquals(shown, node) ? Show(json) : Show(shown?.ToJsonString(Relaxed) ?? "null");
         }
-        catch (JsonException) { return Show(json); }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException or FormatException) { return Hidden(id) ? "(not shown)" : Show(json); }
     }
 
+    private static readonly JsonSerializerOptions Relaxed = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
     /// <summary>What the scenario expects at one thing, as it is shown.</summary>
-    private static string Expects(AppExpected x) => Show(x.Id, x.Expected);
+    private static string Expects(AppExpected x) => Show(x.Id, x.Expected, expected: true);
 
     /// <summary>The text <paramref name="expected"/> expects exactly, in the order <see cref="AppExpect.Holds"/> reads it; null where it expects anything else.</summary>
     private static string? Exactly(JsonElement expected, IReadOnlyDictionary<string, string>? captured)
@@ -374,8 +409,8 @@ internal static class AppJudge
 
     /// <summary>What a go saw of one thing, as it is shown: a field that was not there is "absent", which is not the "null" of one that is there as null, and a text that was cut is its beginning with how long the whole was.</summary>
     private static string Saw(AppAssertion a) => a.Absent ? "absent"
-        : a.Cut is { } cut ? $"{Show(a.Id, a.Actual)}, the beginning of a text of {cut.Characters.ToString(CultureInfo.InvariantCulture)} characters ({Shown(cut.Sha256.Length > 19 ? cut.Sha256[..19] : cut.Sha256)})"
-        : Show(a.Id, a.Actual);
+        : a.Cut is { } cut ? $"{Show(a.Id, a.Actual, expected: false)}, the beginning of a text of {cut.Characters.ToString(CultureInfo.InvariantCulture)} characters ({Shown(cut.Sha256.Length > 19 ? cut.Sha256[..19] : cut.Sha256)})"
+        : Show(a.Id, a.Actual, expected: false);
 
     private static string Digest(string? digest) => digest is { Length: > 19 } ? Shown(digest[..19]) : Shown(digest);
 
