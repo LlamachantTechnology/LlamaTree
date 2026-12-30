@@ -136,6 +136,15 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
         + "nodes{id isResolved isOutdated comments(first:100){totalCount nodes{databaseId}}}}}}}";
 
     /// <summary>
+    /// The words of the second question asked of GitHub's GraphQL API: the comments of one review thread after the first hundred, a
+    /// page at a time (<see cref="ThreadCommentsAsync"/>). It reads; like the first it is constant, and a value is never part of it.
+    /// UNVERIFIED (from memory, not looked up, and not seen in a real answer): that a thread is found by <c>node(id:)</c> as a
+    /// <c>PullRequestReviewThread</c>, and that its <c>comments</c> give <c>pageInfo</c> with <c>hasNextPage</c> and <c>endCursor</c>.
+    /// </summary>
+    internal const string ThreadCommentsQuery =
+        "query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{id comments(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} nodes{databaseId}}}}}";
+
+    /// <summary>
     /// A page of a pull request's review threads, with whether each is resolved or outdated: the one thing asked of
     /// GitHub's GraphQL API (<c>POST /graphql</c>), which has no other way to be asked. The body is exactly
     /// <see cref="ReviewThreadsQuery"/>, word for word, and beside it four values that were each checked (an owner's and a

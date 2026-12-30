@@ -27,6 +27,8 @@ internal sealed record GitHubReadOptions
     public int MaxAnnotatedChecks { get; init; } = 10;
     /// <summary>The most of one comment, review or annotation that is kept.</summary>
     public int MaxBody { get; init; } = 4000;
+    /// <summary>The most comments of one review thread whose ids are read: the first hundred come with the thread, the rest a hundred at a request.</summary>
+    public int MaxThreadComments { get; init; } = 500;
     /// <summary>Whether GitHub's GraphQL API is asked which review threads are resolved. Without it they are unknown.</summary>
     public bool ReviewThreads { get; init; } = true;
 }
@@ -70,6 +72,12 @@ internal sealed record PrReading(string Outcome, string Reason, string Why, long
 {
     /// <summary>Who read (<see cref="GitHubPage.Principal"/>), as far as a request said: whose limit a <see cref="ResetAt"/> is. Null when nothing was sent.</summary>
     public string? Principal { get; init; }
+
+    /// <summary>
+    /// The <see cref="GitHubStatus"/> GitHub answered with twice in this reading, after which nothing more was asked but the last look
+    /// at the pull request (a refusal with no reason, a failure of its own, "somewhere else", no answer); null when it did not.
+    /// </summary>
+    public string? StoppedAfter { get; init; }
 }
 
 /// <summary>

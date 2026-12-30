@@ -309,11 +309,13 @@ public partial class EngineeringGitHubSnapshotTests
     {
         var scene = new PrScene();
         var client = new GitHubClient(scene.GitHub, new FakeCredentials(), new JournalClock(T0), new GitHubClientOptions { MaxResponseBytes = 3000 });
-        scene.Route($"{R}/issues/7/comments?per_page=100", () => new JsonArray(Comment(401, 2003, new string('x', 5000))));
+        foreach (var size in new[] { 100, 20, 5 })
+            scene.Route($"{R}/issues/7/comments?per_page={size}", () => new JsonArray(Comment(401, 2003, new string('x', 5000))));
 
         var snapshot = Read(await new GitHubReads(client).ReadAsync(Request()));
 
-        Short(snapshot, PrSource.Conversation, PrSourceState.Truncated, "byteLimit");
+        // Since the sixth review: one answer too large is its own reason (the list was asked for again in smaller pages first), not the reading's count of bytes.
+        Short(snapshot, PrSource.Conversation, PrSourceState.Truncated, "answerLimit");
     }
 
     // ---- one head or nothing ----

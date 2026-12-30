@@ -19,6 +19,15 @@ namespace LlamaTree.Git.GitHub;
 /// <param name="Cut">Whether <paramref name="Text"/> is less than the whole.</param>
 internal sealed record GitHubBody(string Text, string Digest, bool Cut)
 {
+    /// <summary>
+    /// Whether GitHub gave a text at all. False where it gave none (<c>body: null</c>): then what was written is not known, which is
+    /// not the same as nothing having been written, and <see cref="Digest"/> is <see cref="NotSaid"/>, never the digest of an empty text.
+    /// </summary>
+    public bool Said { get; init; } = true;
+
+    /// <summary>What <see cref="Digest"/> is for a text GitHub did not give: of the form of a digest, and the digest of no text GitHub can give (it is of words of LlamaTree's own with a character no body is kept with).</summary>
+    public static readonly string NotSaid = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("\0llamatree.github.body: not said")));
+
     /// <param name="indented">For a piece of a diff: the spaces and tabs a line begins with are kept, since there the first of them says what the line is.</param>
     public static GitHubBody Of(string? raw, int max, bool indented = false)
     {
@@ -128,6 +137,13 @@ internal sealed record GitHubPullState(GitHubPull Pull, string? MergeCommit, boo
 /// <param name="Kind">"User", "Bot" or what else GitHub says; null when it doesn't.</param>
 internal sealed record GitHubAuthor(string Id, string Login, string? Kind)
 {
+    /// <summary>
+    /// Whether GitHub named an account. Of one that is gone it gives nothing that would tell it from another that is gone (no author
+    /// at all, or the one account it shows in place of every deleted one): two authors that are not known can't be told apart, and
+    /// are never to be taken for the same person, nor for anyone a person named.
+    /// </summary>
+    public bool Known => Id != Unknown;
+
     public const string Unknown = "unknown";
     public static readonly GitHubAuthor None = new(Unknown, "(someone who is gone)", null);
 }
@@ -180,6 +196,14 @@ internal sealed record GitHubWorkflowRun(string RunId, int Attempt, string? Work
     /// <summary>When the run was made (<c>created_at</c>), in UTC; null when GitHub doesn't say.</summary>
     public DateTime? CreatedAt { get; init; }
     /// <summary>
+    /// When this go at the run began (<c>run_started_at</c>), in UTC; null when GitHub doesn't say. It is the go's own: a run gone at
+    /// again has a later one, while <see cref="CreatedAt"/> stays the run's. UNVERIFIED (from memory): that an earlier go, asked for by
+    /// its number, answers with its own time here and not the latest go's.
+    /// </summary>
+    public DateTime? StartedAt { get; init; }
+    /// <summary>When GitHub last changed what it says of this go (<c>updated_at</c>), in UTC; null when it doesn't say.</summary>
+    public DateTime? UpdatedAt { get; init; }
+    /// <summary>
     /// The workflow's file in the repository (<c>path</c>, ".github/workflows/ci.yml"), when it is a plain path; null otherwise.
     /// UNVERIFIED (from memory, not looked up): that a workflow run's answer has <c>path</c>, and that it can carry "@" and a ref after the
     /// file's name. What follows an "@" is left off here.
@@ -188,7 +212,17 @@ internal sealed record GitHubWorkflowRun(string RunId, int Attempt, string? Work
 }
 
 /// <summary>One job of one go at a workflow run. Its id is the id of its check run.</summary>
-internal sealed record GitHubJob(string Id, string RunId, int Attempt, string Name, string Commit, string Status, string? Conclusion);
+internal sealed record GitHubJob(string Id, string RunId, int Attempt, string Name, string Commit, string Status, string? Conclusion)
+{
+    /// <summary>
+    /// When the job began (<c>started_at</c>), in UTC; null when GitHub doesn't say. UNVERIFIED: which jobs the listing of a go that
+    /// went at the failed jobs only shows (every job of the run, or only those gone at again), and whether a job that was not gone at
+    /// again is shown there with the time it first began. Nothing here decides which: both are kept as given.
+    /// </summary>
+    public DateTime? StartedAt { get; init; }
+    /// <summary>When the job ended (<c>completed_at</c>), in UTC; null until it has, or when GitHub doesn't say.</summary>
+    public DateTime? CompletedAt { get; init; }
+}
 
 /// <summary>One review.</summary>
 /// <param name="Commit">The commit it was of, in full; null when GitHub doesn't say.</param>
@@ -357,6 +391,90 @@ internal sealed record PrProjectList(IReadOnlyList<string> Checks)
 /// <summary>Who one check the project expects has to come from (<see cref="PrProjectList.Producers"/>).</summary>
 internal sealed record PrExpectedProducer(string Check, string Producer);
 
+/// <summary>Whether reading again can clear what kept a source from being read whole (<see cref="GitHubCut.Clears"/>).</summary>
+internal static class GitHubClears
+{
+    /// <summary>
+    /// Not by reading again: read as it is read now, it comes to the same. Only a change clears it: of the pull request (fewer
+    /// comments, runs, rules), of what the credential may read, of GitHub's own answer, or of the caps a reading has.
+    /// </summary>
+    public const string Never = "never";
+    /// <summary>A later reading may read it whole with nothing changed: GitHub said to wait, did not answer, or the reading ran out of time or of bytes that pages read before no longer cost.</summary>
+    public const string Later = "later";
+
+    private static readonly string[] Passing = ["rateLimit", "noAnswer", "timedOut", "http5xx", "timeLimit", "byteLimit", "moved", "refusedTwice", "staleMerge", "graphqlErrors"];
+
+    /// <summary>Which of the two a source's reason (<see cref="PrSourceStatus.Reason"/>, as the reader gives them) is. One that is not known here is <see cref="Never"/>: nothing is promised of it.</summary>
+    public static string Of(string? reason) => reason != null && Passing.Contains(reason) ? Later : Never;
+}
+
+/// <summary>How many of the things read of a source one author wrote.</summary>
+internal sealed record GitHubAuthorCount(string AuthorId, int Count);
+
+/// <summary>
+/// One source of a reading that was not read whole, with what a consumer needs to tell how much that matters: which source (so
+/// "the checks, the statuses, the runs and the policy are whole" is told from "the conversation was cut"), why, whether reading
+/// again can clear it, the cap that cut it, and how much of it was read.
+/// </summary>
+/// <param name="Source">A <see cref="PrSource"/> or a <see cref="PrDetail"/>.</param>
+/// <param name="State">The source's <see cref="PrSourceState"/>.</param>
+/// <param name="Reason">The source's reason, as in <see cref="PrSourceStatus.Reason"/>.</param>
+/// <param name="Clears">A <see cref="GitHubClears"/>.</param>
+internal sealed record GitHubCut(string Source, string State, string Reason, string Clears)
+{
+    /// <summary>The cap that cut it, where it was one of a reading's own; null otherwise.</summary>
+    public long? Cap { get; init; }
+    /// <summary>What <see cref="Cap"/> counts: "pages", "comments", "runs", "goes", "checks", "requests", "bytes" or "seconds".</summary>
+    public string? Unit { get; init; }
+    /// <summary>How many things of the source were read; null where that is no count of things.</summary>
+    public int? Read { get; init; }
+    /// <summary>How many GitHub itself says there are (the pull request's own count of its conversation and of its comments on lines); null where it doesn't say.</summary>
+    public int? Total { get; init; }
+    /// <summary>
+    /// Who wrote what was read, by GitHub's number for each author, the most first (at most <see cref="MaxAuthors"/>). Of what was NOT
+    /// read nothing is known, its authors neither: GitHub gives a list in its own order and no way to ask for one author's part. So
+    /// from a cut conversation, comments on lines or reviews nobody can tell that nothing of a named reviewer's was cut, unless
+    /// <see cref="Total"/> is said and equals <see cref="Read"/>.
+    /// </summary>
+    public IReadOnlyList<GitHubAuthorCount> ReadByAuthor { get; init; } = [];
+    /// <summary>The most authors that are counted.</summary>
+    public const int MaxAuthors = 100;
+}
+
+/// <summary>
+/// The ids of what one reading read of a pull request that someone may later answer or go at again: its review threads, its
+/// comments and reviews, its workflow runs. Ids only, as GitHub gave them, for whoever binds a reply or a re-run to the watch;
+/// nothing is called with them here. At most <see cref="Max"/> of each kind, the first as read.
+/// </summary>
+/// <param name="Threads">Review threads, by GitHub's own id for each (never the stand-in a thread has whose id GitHub did not give).</param>
+/// <param name="ReviewComments">Comments on lines, by GitHub's number.</param>
+/// <param name="Conversation">Comments of the conversation, by GitHub's number.</param>
+/// <param name="Reviews">Reviews, by GitHub's number.</param>
+/// <param name="Runs">Workflow runs, by GitHub's number (a run, not one go at it).</param>
+/// <param name="NotWhole">The sources among these that were not read whole (a <see cref="PrSource"/> each): then the ids are not all there are.</param>
+/// <param name="Capped">The kinds of which there were more than <see cref="Max"/> ("threads", "reviewComments", "conversation", "reviews", "runs").</param>
+internal sealed record GitHubSubjects(IReadOnlyList<string> Threads, IReadOnlyList<string> ReviewComments, IReadOnlyList<string> Conversation, IReadOnlyList<string> Reviews, IReadOnlyList<string> Runs,
+    IReadOnlyList<string> NotWhole, IReadOnlyList<string> Capped)
+{
+    /// <summary>The most ids of one kind.</summary>
+    public const int Max = 2000;
+
+    /// <summary>Whether these are all the ids there are: every source they come from was read whole, and none was cut at <see cref="Max"/>.</summary>
+    public bool Whole => NotWhole.Count == 0 && Capped.Count == 0;
+
+    public static GitHubSubjects Of(IEnumerable<string> threads, IEnumerable<string> reviewComments, IEnumerable<string> conversation, IEnumerable<string> reviews, IEnumerable<string> runs, IEnumerable<string> notWhole)
+    {
+        var capped = new List<string>();
+        IReadOnlyList<string> Some(IEnumerable<string> ids, string kind)
+        {
+            var all = ids.Distinct(StringComparer.Ordinal).ToList();
+            if (all.Count > Max) capped.Add(kind);
+            return [.. all.Take(Max)];
+        }
+        return new(Some(threads, "threads"), Some(reviewComments, "reviewComments"), Some(conversation, "conversation"), Some(reviews, "reviews"), Some(runs, "runs"), [.. notWhole], capped);
+    }
+}
+
 /// <summary>What was read beside the sources a snapshot counts, each with how far (<see cref="PrSourceStatus"/>).</summary>
 internal static class PrDetail
 {
@@ -379,6 +497,16 @@ internal sealed record PrObservation(GitHubPullState Pull, IReadOnlyList<GitHubC
     /// of the snapshot made beside it. Null when it is not known: then the observation is of no link in particular.
     /// </summary>
     public string? Link { get; init; }
+
+    /// <summary>
+    /// Every source and detail that was not read whole, one entry each (<see cref="GitHubCut"/>); empty when everything was. The
+    /// project's own list is not among them: it is read from no host. Completeness is said source by source: a source that is not
+    /// here was read whole, whatever was cut of another.
+    /// </summary>
+    public IReadOnlyList<GitHubCut> Cuts { get; init; } = [];
+
+    /// <summary>The ids of what was read that may be answered or gone at again (<see cref="GitHubSubjects"/>); null when the reading made none.</summary>
+    public GitHubSubjects? Subjects { get; init; }
 }
 
 /// <summary>Reads GitHub's answers into the records above. Anything an identity stands on that is missing or of the wrong sort is <see cref="FormatException"/>: then the whole of that source is unread, never part of it guessed.</summary>
