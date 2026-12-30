@@ -11,6 +11,8 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 internal static class PrQuotedFrom
 {
     public const string Annotation = "githubAnnotation", ReviewComment = "githubReviewComment", Review = "githubReview", Comment = "githubComment";
+    /// <summary>The pull request's own description: what whoever opened it wrote of it.</summary>
+    public const string Description = "githubDescription";
 }
 
 /// <summary>

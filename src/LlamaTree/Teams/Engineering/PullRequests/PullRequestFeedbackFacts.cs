@@ -248,6 +248,16 @@ internal sealed record PrFeedbackSorted(string State, string? Reason, string Why
     public int MoreProposals { get; init; }
     public int MoreRequests { get; init; }
     public int Malformed { get; init; }
+    /// <summary>
+    /// The pull request's description, as quoted text: what whoever opened it wrote, bounded and with anything of the shape of a
+    /// credential taken out. Shown beside the feedback, and never a request by itself: no piece, no proposal and no question is made of it.
+    /// Null when it has none, or was not read (<see cref="DescriptionRead"/>).
+    /// </summary>
+    public PrQuoted? Description { get; init; }
+    /// <summary>Whether the description was read: false for a reading kept from before it was.</summary>
+    public bool DescriptionRead { get; init; }
+    /// <summary>Which forms of asking for something no comment gets the description has (<see cref="PrDisallowedAsk"/>). A flag for a person.</summary>
+    public IReadOnlyList<string> DescriptionAsks { get; init; } = [];
 }
 
 /// <summary>How feedback chosen earlier (for a proposal, for a repair) stands against a later sorting.</summary>

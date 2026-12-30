@@ -37,18 +37,23 @@ internal sealed class FeedbackCase
 
     /// <summary>A thread begun by one comment on a line.</summary>
     public FeedbackCase Thread(string id, string comment, string author, string body = Asked, string? review = "801", string? path = Bookings, int? line = 40, bool? resolved = false, bool? outdated = false,
-        string? side = "RIGHT", string? commit = null, int? position = 7)
+        string? side = "RIGHT", string? commit = null, int? position = 7, int? from = null, string? fromSide = null)
     {
-        Comments.Add(new(comment, review, null, Author(author), path, side, line, line, commit ?? Head, commit ?? Head, position, position, ChecksCase.At, GitHubBody.Of(body, 4000)));
+        Comments.Add(new(comment, review, null, Author(author), path, side, line, line, commit ?? Head, commit ?? Head, position, position, ChecksCase.At, GitHubBody.Of(body, 4000))
+        {
+            StartLine = from, StartSide = from == null ? null : fromSide ?? side, CreatedAt = ChecksCase.At,
+        });
         Threads.Add((id, [comment], resolved, outdated));
         return this;
     }
 
-    public FeedbackCase Reply(string thread, string comment, string author, string body, int minute = 0)
+    /// <param name="minute">When it was written.</param>
+    /// <param name="edited">When it was last changed, where that is later.</param>
+    public FeedbackCase Reply(string thread, string comment, string author, string body, int minute = 0, int? edited = null)
     {
         var at = Threads.FindIndex(t => t.Id == thread);
         var root = Comments.Single(c => c.Id == Threads[at].Comments[0]);
-        Comments.Add(root with { Id = comment, InReplyTo = root.Id, Author = Author(author), Body = GitHubBody.Of(body, 4000), UpdatedAt = ChecksCase.At.AddMinutes(minute) });
+        Comments.Add(root with { Id = comment, InReplyTo = root.Id, Author = Author(author), Body = GitHubBody.Of(body, 4000), UpdatedAt = ChecksCase.At.AddMinutes(edited ?? minute), CreatedAt = ChecksCase.At.AddMinutes(minute), StartLine = null, StartSide = null });
         Threads[at].Comments.Add(comment);
         return this;
     }
@@ -106,16 +111,22 @@ internal sealed class FeedbackCase
         [.. PrSource.Observed.Select(s => Short.GetValueOrDefault(s) ?? PrScene.Whole(s)), PrScene.Whole(PrSource.Policy), new PrSourceStatus(PrSource.ProjectList, PrSourceState.NotRead, "noList", null)],
         [.. Reviews.Select(r => new PrApproval(r.Id, r.Author.Id, r.State, r.Commit))], [], [], [.. Threads.Select(t => new PrThread(t.Id, Version(t.Comments), t.Resolved, t.Outdated))], sequence, ChecksCase.At);
 
+    /// <summary>The pull request's description; null for a reading that did not read it.</summary>
+    public string? Description { get; set; } = "";
+    /// <summary>The link the reading says it is of.</summary>
+    public string? ObservedLink { get; set; } = PrScene.Link.Fingerprint;
+    public PrLink? Link { get; set; } = PrScene.Link;
+
     public PrObservation Observation()
     {
         var pull = new GitHubPull(7, "PR_kwDO7", Lifecycle == PrLifecycle.Open ? "open" : "closed", Lifecycle == PrLifecycle.Merged, false, "A fix", "https://github.com/up/repo/pull/7",
             new GitHubPullSide("fix", Head, "alice", new GitHubRepoRef(Alice.Id, Alice.Node, Alice.Owner, Alice.Name)), new GitHubPullSide("main", Base, "up", new GitHubRepoRef(Up.Id, Up.Node, Up.Owner, Up.Name)));
-        return new(new GitHubPullState(pull, null, true), [], [], [], [], [], [], [.. Reviews], [.. Comments], [.. Talk],
-            [.. Threads.Select(t => new GitHubThread(t.Id, t.Comments.FirstOrDefault(), [.. t.Comments], t.Resolved, t.Outdated, Version(t.Comments)))], new(false, [], null, null, []), null, []);
+        return new(new GitHubPullState(pull, null, true) { Body = Description == null ? null : GitHubBody.Of(Description, 4000) }, [], [], [], [], [], [], [.. Reviews], [.. Comments], [.. Talk],
+            [.. Threads.Select(t => new GitHubThread(t.Id, t.Comments.FirstOrDefault(), [.. t.Comments], t.Resolved, t.Outdated, Version(t.Comments)))], new(false, [], null, null, []), null, []) { Link = ObservedLink };
     }
 
     public PrFeedbackAsk Ask(string freshness = PrFreshness.Current, IReadOnlyList<PrFeedbackSeen>? previous = null, IReadOnlyList<string>? known = null, string? head = null, string? @base = null) =>
-        new(Snapshot(), Observation(), freshness, Settings, Changes, previous, known, PrScene.Address, head, @base, PrScene.Link);
+        new(Snapshot(), Observation(), freshness, Settings, Changes, previous, known, PrScene.Address, head, @base, Link);
 
     public PrFeedbackSorted Sort(PrFeedbackSorted? before = null) => PullRequestFeedback.Sort(Ask(previous: before?.Seen, known: before?.Keys));
 
@@ -135,7 +146,7 @@ internal static class FeedbackAsserts
         string Q(IEnumerable<PrQuoted> q) => string.Join(";", q.Select(x => $"{x.From}|{(quoted ? x.Text : "")}|{x.Digest}|{x.Cut}|{x.Path}|{x.Line}|{x.Redacted}|{x.AuthorId}|{(quoted ? x.Author : "")}|{x.Trusted}"));
         return string.Join("\n",
         [
-            s.State, s.Reason ?? "-", s.Why, s.Complete.ToString(), $"{s.MoreItems}|{s.MoreProposals}|{s.MoreRequests}|{s.Malformed}", s.Link ?? "-", s.Head ?? "-", s.Base ?? "-", s.Snapshot ?? "-",
+            s.State, s.Reason ?? "-", s.Why, s.Complete.ToString(), $"{s.DescriptionRead}|{string.Join(",", s.DescriptionAsks)}|{(s.Description == null ? "" : Q([s.Description]))}", $"{s.MoreItems}|{s.MoreProposals}|{s.MoreRequests}|{s.Malformed}", s.Link ?? "-", s.Head ?? "-", s.Base ?? "-", s.Snapshot ?? "-",
             .. s.Items.Select(i => $"I {i.Ref}|{i.AuthorId}|{i.Author}|{i.Trusted}|{i.ReviewState}|{i.Commit}|{i.OfHead}|{i.Path}|{i.Side}|{i.Line}|{i.Located}|{i.File}|{i.Resolved}|{i.Outdated}|{i.Class}|{i.Disposition}|{i.Reason}|{i.Why}|{i.Change}|{i.Seen}|{i.Source}|{Q(i.Quoted)}|{string.Join(",", i.AsksForDisallowed)}|{i.Identity}"),
             .. s.Proposals.Select(p => $"P {p.Key}|{p.Link}|{p.Head}|{p.Base}|{p.Snapshot}|{string.Join(",", p.Feedback)}|{string.Join(",", p.Authors)}|{string.Join(",", p.PermittedFiles)}|{string.Join(",", p.Exclusions)}|{string.Join(",", p.Sources)}|{Q(p.Quoted)}|{string.Join(",", p.Needs)}|{p.New}|{p.Identity}|{string.Join(",", p.Members)}|{p.Carried}|{Q(p.AlsoSaid)}"),
             .. s.Requests.Select(r => $"R {r.Key}|{r.To}|{r.Reason}|{string.Join(",", r.Feedback)}|{r.Why}|{r.New}|{r.More}"),
