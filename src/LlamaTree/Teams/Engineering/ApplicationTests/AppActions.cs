@@ -31,13 +31,13 @@ internal static class AppRefused
     public const string UnknownExpectation = "unknown_expectation";
     /// <summary>What a step expects is not written as that expectation is: a status that is none, a list with no order said, two ways of comparing at once.</summary>
     public const string InvalidExpectation = "invalid_expectation";
-    /// <summary>A path is not written as one: it doesn't begin with "/", is too long, has a space, a "#" or a character that isn't ASCII in it, or is percent-encoded wrongly.</summary>
+    /// <summary>A path is not written as one: it doesn't begin with "/", is too long, has a space, a "#" or a character that isn't ASCII in it, or is percent-encoded wrongly or more times over than is read.</summary>
     public const string InvalidPath = "invalid_path";
     /// <summary>A path leads out of what it is given to: a backslash, a "." or ".." part, a control character, or any of those percent-encoded.</summary>
     public const string PathEscapes = "path_escapes";
     /// <summary>An address of somewhere else: a scheme and a host, or "//host".</summary>
     public const string ExternalUrl = "external_url";
-    /// <summary>Something that would be run as a script: "javascript:" and its like, "script:" anywhere in a path, a property that holds code.</summary>
+    /// <summary>Something that would be run as a script: "javascript:", "vbscript:" or "data:" where an address would be read (the start of a path, or of a name or value in its query), a property that holds code.</summary>
     public const string Script = "script";
     /// <summary>Something an inspector would evaluate: a selector, an XPath, an expression.</summary>
     public const string InspectorExpression = "inspector_expression";
@@ -47,6 +47,8 @@ internal static class AppRefused
     public const string Sql = "sql";
     /// <summary>Something to be filled in later that nothing declared: "{{…}}", "${…}", "$(…)", "%NAME%", or "{name}" where no earlier step captured that name.</summary>
     public const string UndeclaredSubstitution = "undeclared_substitution";
+    /// <summary>A value an earlier step captured can't be one part of a path: it is no text or number, is empty or too long, or holds "/", "\", "?", "#", "%", "..", a brace or a control character. It came from the application under test and is never made to fit.</summary>
+    public const string CapturedValue = "captured_value";
 
     // ---- what the trusted profiles say ----
     /// <summary>The place is inside the repository or a worktree, or one of them is inside it.</summary>
@@ -60,7 +62,7 @@ internal static class AppRefused
     public const string FixtureNotOffered = "fixture_not_offered";
     /// <summary>The scenario names its resources and leaves out one its profile or driver needs to itself.</summary>
     public const string ResourceMissing = "resource_missing";
-    /// <summary>What is started is not an executable said by a bare name, a full path or a path inside the copy.</summary>
+    /// <summary>What is started is not one file said by its full path on this machine (with the digest of its contents) or by a path inside the copy: a bare name, a path on another machine, one with a "." or ".." part or a part ending in a point or a space, one inside the copy or the store when it has to be outside, or one that isn't there.</summary>
     public const string LaunchTarget = "launch_target";
     /// <summary>The scenario doesn't say which versions it runs with, so nothing says what would be started.</summary>
     public const string NotPinned = "not_pinned";
@@ -73,7 +75,7 @@ internal static class AppRefused
     public const string Unreadable = "unreadable";
 
     // ---- changing what is approved ----
-    /// <summary>Whoever asked may not do that: a writer accepting a change, anyone but the owner or a test designer approving.</summary>
+    /// <summary>Whoever asked may not do that: a writer accepting a change, anyone but the owner or a test designer approving, anyone but the owner making a required scenario optional or replacing what the owner approved.</summary>
     public const string NotAllowed = "not_allowed";
     /// <summary>Whoever proposed a change is asked to approve it.</summary>
     public const string SameReviewer = "same_reviewer";
@@ -82,18 +84,24 @@ internal static class AppRefused
     public const string StaleEditor = "stale_editor";
     /// <summary>The version is not the one after the approved one.</summary>
     public const string StaleVersion = "stale_version";
-    /// <summary>The approval is of other content than what it is given for.</summary>
+    /// <summary>The approval is of other content than what it is given for: the identity the approver was shown (the scenario and what it runs with) is not what approving now would keep.</summary>
     public const string ApprovalMismatch = "approval_mismatch";
     public const string UnknownProposal = "unknown_proposal", UnknownScenario = "unknown_scenario", UnknownExample = "unknown_example";
-    /// <summary>The name is another scenario's but for its capitals, or is in the other collection already.</summary>
+    /// <summary>The name is another scenario's of the same collection but for its capitals.</summary>
     public const string NameCollision = "name_collision";
     /// <summary>The collection is not one this reader is given.</summary>
     public const string Withheld = "withheld";
     /// <summary>That version is there already. Nothing kept is written over.</summary>
     public const string AlreadyThere = "already_there";
     public const string Busy = "busy", TooMany = "too_many";
-    /// <summary>Codes of what the review asks for, named here so that the tests of it compile; nothing answers with them yet.</summary>
-    public const string CapturedValue = "captured_value", Weakens = "weakens", ApprovalPending = "approval_pending", UnapprovedForRun = "unapproved_for_run", NotAsRecorded = "not_as_recorded", NotThereYet = "not_there_yet";
+    /// <summary>The change asks less than the version before it, or something else in its place, and the approval doesn't say it was given knowing that.</summary>
+    public const string Weakens = "weakens";
+    /// <summary>An approval of this scenario was given and is waiting for the run to record it. It is completed or abandoned before another is given.</summary>
+    public const string ApprovalPending = "approval_pending";
+    /// <summary>The store holds a scenario, or a version of one, that the run it belongs to never approved. It is not run and not judged by; reconciling sets it aside.</summary>
+    public const string UnapprovedForRun = "unapproved_for_run";
+    /// <summary>The run approved a scenario in a version the store doesn't hold, or holds with other content or another approval. The run's record is what counts: nothing else is used in its place.</summary>
+    public const string NotAsRecorded = "not_as_recorded";
 }
 
 /// <summary>A refusal: the code (an <see cref="AppRefused"/> or a <see cref="FactProblem"/>) and why, in words.</summary>
@@ -104,6 +112,29 @@ internal sealed record AppOutcome<T>(T? Value, string? Code = null, string? Why 
 {
     public static AppOutcome<T> No(string code, string why) => new(null, code, why);
     public static AppOutcome<T> No(AppRefusal refusal) => new(null, refusal.Code, refusal.Why);
+}
+
+/// <summary>How a text someone wrote (a reason, a name) is shown to a person who has to decide on it.</summary>
+internal static class AppText
+{
+    /// <summary>
+    /// <paramref name="text"/> for showing as plain text on one line: a line break or a tab becomes a space, and a
+    /// control character or one that changes the direction text is read in (so that what is shown is not what
+    /// was written) is written out as its number ("\u202E"), never left to act.
+    /// </summary>
+    public static string Shown(string? text, int max = 2000)
+    {
+        var shown = new StringBuilder();
+        foreach (var c in text ?? "")
+        {
+            if (shown.Length >= max) return shown.Append('…').ToString();
+            if (c is '\n' or '\r' or '\t') shown.Append(' ');
+            else if (char.IsControl(c) || c is '\u061C' or '\u200E' or '\u200F' or '\u2028' or '\u2029' or >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069' or '\uFEFF')
+                shown.Append("\\u").Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
+            else shown.Append(c);
+        }
+        return shown.ToString();
+    }
 }
 
 /// <summary>The drivers scenarios are written for. Each drives one kind of thing (<see cref="AppKind"/>), and none stands in for another.</summary>
@@ -189,6 +220,17 @@ internal sealed record AppExpected(string Step, string Id, string Expected);
 /// a window, a title, a process or a place on the screen), <c>reopen</c> and <c>observe</c>. A step expects
 /// <c>values</c> of controls, and controls to be <c>visible</c> or <c>hidden</c>.</para>
 /// <para>Every action may be given <c>timeoutSeconds</c> of its own, within the scenario's.</para>
+/// <para>What a driver treats strictly as data. Everything a scenario says is a value and never a program, and a
+/// driver that builds a selector, a pattern, a query or a command line out of one has made it one. So, for every
+/// driver: a <c>fill</c>'s <c>value</c> and <c>label</c>, and a <c>click</c>'s <c>name</c>, are compared and typed
+/// as the characters they are; a target's <c>name</c>, <c>text</c> and <c>contains</c> are matched literally
+/// (never as a regular expression, and never by being put into a selector text); a desktop <c>value</c> and
+/// <c>item</c> are set and compared as texts, and an automation id is looked up as a name, never as a path of
+/// one; the whole JSON <c>body</c> is sent as it is written, with nothing filled into it; an expected header's
+/// value is compared as a text; a path's query is sent as written; a captured value reaches a path only through
+/// <see cref="AppPaths.Target"/>, and anything else only as the value compared (<see cref="AppExpect.Holds"/>);
+/// and the reason given with a proposed change, which may hold line breaks or characters that change the direction
+/// text is read in, is shown through <see cref="AppText.Shown"/> and never as markup.</para>
 /// </remarks>
 internal static class AppActions
 {
@@ -371,7 +413,7 @@ internal static class AppActions
         return null;
     }
 
-    private static int? Whole(JsonElement v) => v.ValueKind == JsonValueKind.Number && v.TryGetDecimal(out var d) && d == decimal.Truncate(d) && d is >= int.MinValue and <= int.MaxValue ? (int)d : null;
+    private static int? Whole(JsonElement v) => AppExpect.Whole(v);
 
     private static AppRefusal? Text(string what, JsonElement v, int max, string code, bool empty = false)
     {
@@ -634,31 +676,37 @@ internal static class AppActions
     }
 }
 
-/// <summary>
+//// <summary>
 /// A path a scenario gives the HTTP driver or a browser: within the origin the application under test was started
 /// on, which the host binds (for the booking sample <c>http://127.0.0.1:PORT</c>) and no scenario names. A path
 /// begins with one "/", is ASCII with anything else percent-encoded, may have a query, and is refused when it could
-/// be read as leading anywhere else, as written or once what is percent-encoded in it is read (twice over, for
-/// what is encoded twice): an address with a scheme, "//host", a backslash, a "." or ".." part, a control
-/// character, an encoded "/" or "\", "script:" anywhere, and anything written to be filled in later. A part that is
-/// exactly "{name}" stands for the value an earlier step captured under that name, and is the only thing filled in.
+/// be read as leading anywhere else, as written or once what is percent-encoded in it is read, and read again until
+/// nothing in it is encoded any more (a path encoded more than <see cref="MaxRounds"/> times over is refused, never
+/// passed half read).
+/// <list type="bullet">
+/// <item>The path itself (before the first "?" as written): no address with a scheme, no "//host", no backslash, no
+/// "." or ".." part (also not with a parameter after it, "..;x"), no control character, no encoded "/" or "\". What
+/// is percent-encoded is read as part of the path it was written in: an encoded "?" does not end the path, so
+/// nothing hides behind one.</item>
+/// <item>The query: the same, and no name or value in it may begin as an address does ("//host", "scheme:/",
+/// "javascript:", "vbscript:", "data:"), nor hold "://" anywhere. This is a rule about what a scenario may say, not
+/// a wall: an application that redirects is still followed by a browser, so a driver for a browser blocks every
+/// other origin on the network itself, whatever the scenario says.</item>
+/// <item>A scheme is looked for where one would be read: at the start of the path and of a query's names and values.
+/// "/docs/typescript:intro" is a path.</item>
+/// <item>Nothing written to be filled in later ("{{", "${", "$(", "%NAME%"). A part that is exactly "{name}" stands
+/// for the value an earlier step captured under that name; it is the only thing filled in, and
+/// <see cref="Target"/> is the only thing that fills it.</item>
+/// </list>
 /// </summary>
-/// <summary>A shape only: text is given back as it is.</summary>
-internal static class AppText
-{
-    public static string Shown(string? text, int max = 2000) => text ?? "";
-}
-
 internal static class AppPaths
 {
-    /// <summary>Shapes only: nothing fills a captured value in yet.</summary>
-    public const int MaxRounds = 8, MaxCaptured = 200;
-    public static AppOutcome<Uri> Target(Uri origin, string path, IReadOnlyDictionary<string, string>? captured = null) => AppOutcome<Uri>.No(AppRefused.NotThereYet, "Nothing fills a captured value into a path yet.");
-
-    /// <summary>The longest path.</summary>
-    public const int Max = 2000;
+    /// <summary>The longest path, how many times over it may be percent-encoded, and the longest captured value a path is filled with.</summary>
+    public const int Max = 2000, MaxRounds = 8, MaxCaptured = 200;
 
     private static readonly Regex Scheme = new(@"^[A-Za-z][A-Za-z0-9+.\-]*:", RegexOptions.CultureInvariant);
+    private static readonly Regex Runs = new(@"^(javascript|vbscript|data):", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex Leads = new(@"^[A-Za-z][A-Za-z0-9+.\-]*:[/\\]", RegexOptions.CultureInvariant);
     private static readonly Regex Marks = new(@"\{\{|\}\}|\$\{|\$\(", RegexOptions.CultureInvariant);
     private static readonly Regex Unencoded = new(@"%(?![0-9A-Fa-f]{2})", RegexOptions.CultureInvariant);
     private static readonly Regex Named = new(@"%[A-Za-z_][A-Za-z0-9_]*%", RegexOptions.CultureInvariant);
@@ -670,9 +718,8 @@ internal static class AppPaths
         AppRefusal No(string code, string why) => new(code, $"{what} {why}");
         if (path.Length is 0 or > Max) return No(AppRefused.InvalidPath, $"is empty or longer than {Max} characters.");
         if (path.Any(c => c < ' ' || c == 0x7f)) return No(AppRefused.PathEscapes, "has a control character in it.");
-        if (path.Contains("script:", StringComparison.OrdinalIgnoreCase)) return No(AppRefused.Script, "holds \"script:\". Nothing a scenario says is run as a script, in a page or anywhere else.");
-        if (Scheme.IsMatch(path)) return path.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ? No(AppRefused.Script, "is a \"data:\" address, which a page would run.")
-            : No(AppRefused.ExternalUrl, "is an address with a scheme. A scenario says a path only, within the origin the application was started on: where that is, is the host's to say.");
+        if (Runs.IsMatch(path)) return No(AppRefused.Script, "is something a page would run. Nothing a scenario says is run as a script, in a page or anywhere else.");
+        if (Scheme.IsMatch(path)) return No(AppRefused.ExternalUrl, "is an address with a scheme. A scenario says a path only, within the origin the application was started on: where that is, is the host's to say.");
         if (path.StartsWith("//", StringComparison.Ordinal) || path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith(@"/\", StringComparison.Ordinal) || path.StartsWith(@"\/", StringComparison.Ordinal))
             return No(AppRefused.ExternalUrl, "begins as the name of another host would (\"//host\").");
         if (path.Contains('\\')) return No(AppRefused.PathEscapes, "has a backslash in it, which some servers and browsers read as \"/\".");
@@ -682,8 +729,9 @@ internal static class AppPaths
         if (Marks.Match(path) is { Success: true } found) return Undeclared(what, found.Value);
         if (path.Contains("%7b", StringComparison.OrdinalIgnoreCase) || path.Contains("%7d", StringComparison.OrdinalIgnoreCase)) return Undeclared(what, "an encoded brace");
         // What stands for a captured value is one whole part of the path, and nothing else has a brace in it.
-        var query = path.IndexOf('?');
-        foreach (var part in (query < 0 ? path : path[..query]).Split('/'))
+        var at = path.IndexOf('?');
+        var (own, query) = at < 0 ? (path, "") : (path[..at], path[at..]);
+        foreach (var part in own.Split('/'))
         {
             if (part.Length > 2 && part[0] == '{' && part[^1] == '}' && AppActions.CaptureName(part[1..^1]))
             {
@@ -691,25 +739,24 @@ internal static class AppPaths
             }
             else if (part.Contains('{') || part.Contains('}')) return Undeclared(what, part.Length > 80 ? part[..80] + "…" : part);
         }
-        if (query >= 0 && (path[query..].Contains('{') || path[query..].Contains('}'))) return Undeclared(what, "a brace in the query");
-        if (Shape(path, false) is { } raw) return No(raw.Code, raw.Why);
-        // What is percent-encoded is read, and read again: a path that only leads elsewhere once decoded leads elsewhere.
-        var form = path;
-        for (var round = 0; round < 3 && form.Contains('%'); round++)
+        if (query.Contains('{') || query.Contains('}')) return Undeclared(what, "a brace in the query");
+        if ((Shape(own, false) ?? Asked(query, false)) is { } raw) return No(raw.Code, raw.Why);
+        if (Unencoded.IsMatch(path))
+            return Named.Match(path) is { Success: true } named ? Undeclared(what, named.Value) : No(AppRefused.InvalidPath, "is not percent-encoded as a path is (\"%\" and two hexadecimal digits).");
+        // What is percent-encoded is read, and read again until nothing more is: a path that only leads elsewhere once decoded leads elsewhere. The
+        // path and the query are each read as what they were written as, so an encoded "?" stays in the path and hides nothing after it.
+        for (var round = 0; own.Contains('%') || query.Contains('%'); round++)
         {
-            if (form.Contains("%2f", StringComparison.OrdinalIgnoreCase) || form.Contains("%5c", StringComparison.OrdinalIgnoreCase))
+            if ((own + query).Contains("%2f", StringComparison.OrdinalIgnoreCase) || (own + query).Contains("%5c", StringComparison.OrdinalIgnoreCase))
                 return No(AppRefused.PathEscapes, "has an encoded \"/\" or \"\\\" in it, which is one part of a path to some readers and two to others.");
-            if (Unencoded.IsMatch(form))
-            {
-                // A "%" that begins no encoded character: by now it is a plain one, unless the path was written so, and then it may be a name to be filled in.
-                if (round > 0) break;
-                return Named.Match(path) is { Success: true } named ? Undeclared(what, named.Value) : No(AppRefused.InvalidPath, "is not percent-encoded as a path is (\"%\" and two hexadecimal digits).");
-            }
-            if (Decoded(form) is not { } decoded) return No(AppRefused.InvalidPath, "has something percent-encoded in it that is not UTF-8.");
-            if (Shape(decoded, true) is { } inside) return No(inside.Code, inside.Why);
-            if (Marks.Match(decoded) is { Success: true } hidden) return Undeclared(what, hidden.Value);
-            if (decoded.Contains('{') && !path.Contains('{') || decoded.Contains('}') && !path.Contains('}')) return Undeclared(what, "an encoded brace");
-            form = decoded;
+            if (Decoded(own) is not { } path2 || Decoded(query) is not { } query2) return No(AppRefused.InvalidPath, "has something percent-encoded in it that is not UTF-8.");
+            // Nothing in it reads as encoded any more: a "%" left is a plain one.
+            if (path2 == own && query2 == query) break;
+            if (round == MaxRounds) return No(AppRefused.InvalidPath, $"is percent-encoded more than {MaxRounds} times over. It is not passed on half read.");
+            if ((Shape(path2, true) ?? Asked(query2, true)) is { } inside) return No(inside.Code, inside.Why);
+            if (Marks.Match(path2 + query2) is { Success: true } hidden) return Undeclared(what, hidden.Value);
+            if ((path2 + query2).Contains('{') && !path.Contains('{') || (path2 + query2).Contains('}') && !path.Contains('}')) return Undeclared(what, "an encoded brace");
+            (own, query) = (path2, query2);
         }
         return null;
     }
@@ -717,51 +764,123 @@ internal static class AppPaths
     private static AppRefusal Undeclared(string what, string found) =>
         new(AppRefused.UndeclaredSubstitution, $"{what} holds \"{found}\", which is written to be filled in later. Only a name an earlier step captured stands for something, as one whole part of a path (\"/bookings/{{id}}\").");
 
-    /// <summary>What a path may not be, as written or (<paramref name="read"/>) once what is percent-encoded in it is read.</summary>
-    private static (string Code, string Why)? Shape(string form, bool read)
+    private static (string Code, string Why)? Anywhere(string form, string once)
     {
-        var once = read ? ", once what is percent-encoded in it is read" : "";
         if (form.Any(c => c < ' ' || c == 0x7f)) return (AppRefused.PathEscapes, $"has a control character in it{once}.");
         if (form.Contains('\\')) return (AppRefused.PathEscapes, $"has a backslash in it{once}.");
-        if (form.Contains("script:", StringComparison.OrdinalIgnoreCase)) return (AppRefused.Script, $"holds \"script:\"{once}.");
-        if (form.StartsWith("//", StringComparison.Ordinal) || form.Contains("://", StringComparison.Ordinal)) return (AppRefused.ExternalUrl, $"reads as an address of another host{once}.");
-        var query = form.IndexOf('?');
-        if ((query < 0 ? form : form[..query]).Split('/').Any(p => p is "." or "..")) return (AppRefused.PathEscapes, $"has a \".\" or \"..\" part{once}: it would leave the place it names.");
+        if (form.Contains("://", StringComparison.Ordinal)) return (AppRefused.ExternalUrl, $"reads as an address of another host{once}.");
         // A letter or digit of any writing is a name; anything else beyond ASCII (a full-width point or slash) is taken by some readers for the ASCII one.
         if (form.Any(c => c > 0x7e && !char.IsLetterOrDigit(c) && char.GetUnicodeCategory(c) is not (UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark)))
             return (AppRefused.PathEscapes, $"has a character that is neither ASCII nor a letter or digit{once}, which some readers take for a point or a slash.");
         return null;
     }
 
-    /// <summary><paramref name="text"/> with what is percent-encoded in it read as UTF-8; null when something in it is not encoded as that.</summary>
+    /// <summary>What the path itself may not be, as written or (<paramref name="read"/>) once what is percent-encoded in it is read. All of it is path: a "?" that was written encoded ends nothing.</summary>
+    private static (string Code, string Why)? Shape(string form, bool read)
+    {
+        var once = read ? ", once what is percent-encoded in it is read" : "";
+        if (Anywhere(form, once) is { } anywhere) return anywhere;
+        if (form.StartsWith("//", StringComparison.Ordinal)) return (AppRefused.ExternalUrl, $"reads as an address of another host{once}.");
+        // A part's parameters (";x") are no part of its name to the servers that take them: "..;x" is "..".
+        if (form.Split('/', '?', '#').Any(p => p.Split(';')[0] is "." or "..")) return (AppRefused.PathEscapes, $"has a \".\" or \"..\" part{once}: it would leave the place it names.");
+        return null;
+    }
+
+    /// <summary>What a query may not be: as <see cref="Shape"/>, and no name or value in it begins as an address or a script does.</summary>
+    private static (string Code, string Why)? Asked(string query, bool read)
+    {
+        var once = read ? ", once what is percent-encoded in it is read" : "";
+        if (query.Length == 0) return null;
+        if (Anywhere(query, once) is { } anywhere) return anywhere;
+        foreach (var said in query[1..].Split('&', '=', ';', '?', '#').Select(s => s.TrimStart(' ', '+')))
+        {
+            if (Runs.IsMatch(said)) return (AppRefused.Script, $"has in its query something a page would run{once}.");
+            if (said.StartsWith("//", StringComparison.Ordinal) || Leads.IsMatch(said)) return (AppRefused.ExternalUrl, $"has in its query the address of another host{once}.");
+        }
+        return null;
+    }
+
+    /// <summary><paramref name="text"/> with what is percent-encoded in it read as UTF-8, a "%" that begins no encoded character left as it is; null when something in it is not encoded as UTF-8.</summary>
     private static string? Decoded(string text)
     {
+        static bool Encoded(string t, int i) => t[i] == '%' && i + 2 < t.Length && char.IsAsciiHexDigit(t[i + 1]) && char.IsAsciiHexDigit(t[i + 2]);
         var read = new StringBuilder(text.Length);
         for (var i = 0; i < text.Length;)
         {
-            if (text[i] != '%')
+            if (!Encoded(text, i))
             {
                 read.Append(text[i++]);
                 continue;
             }
             var bytes = new List<byte>();
-            for (; i < text.Length && text[i] == '%'; i += 3)
-            {
-                if (i + 2 >= text.Length || !char.IsAsciiHexDigit(text[i + 1]) || !char.IsAsciiHexDigit(text[i + 2])) return null;
-                bytes.Add(byte.Parse(text.AsSpan(i + 1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
-            }
+            for (; i < text.Length && Encoded(text, i); i += 3) bytes.Add(byte.Parse(text.AsSpan(i + 1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
             try { read.Append(Strict.GetString([.. bytes])); }
             catch (ArgumentException) { return null; }
         }
         return read.ToString();
     }
+
+    /// <summary>
+    /// The one way a path becomes an address a driver goes to: <paramref name="path"/> held to
+    /// <see cref="Problem"/>, each "{name}" part filled with the value captured under that name, and the whole set
+    /// against <paramref name="origin"/>, which is the origin the host bound the application to and nothing a
+    /// scenario or the application said.
+    /// </summary>
+    /// <remarks>
+    /// A captured value comes from the reply of the application under test, so it is data and is never trusted to
+    /// be a part of a path: it is a text or a number, at most <see cref="MaxCaptured"/> characters, and is refused
+    /// (<see cref="AppRefused.CapturedValue"/>), not escaped into something surprising, when it is empty or holds
+    /// "/", "\", "?", "#", "%", a brace, "..", or a control character. What is left is escaped as exactly one part
+    /// (<see cref="Uri.EscapeDataString(string)"/>), the filled path is held to <see cref="Problem"/> again, and the
+    /// address that comes of it has to be of the origin given, with as many parts as were written.
+    /// </remarks>
+    /// <param name="captured">What earlier steps kept, each as JSON (as <see cref="AppExpect.Holds"/> takes them).</param>
+    public static AppOutcome<Uri> Target(Uri origin, string path, IReadOnlyDictionary<string, string>? captured = null)
+    {
+        static AppOutcome<Uri> No(string code, string why) => AppOutcome<Uri>.No(code, why);
+        if (!origin.IsAbsoluteUri || origin.Scheme is not ("http" or "https") || origin.UserInfo.Length > 0 || origin.AbsolutePath != "/" || origin.Query.Length > 0 || origin.Fragment.Length > 0 || origin.Host.Length == 0)
+            return No(FactProblem.Invalid, "The origin an application was started on is a scheme (http or https), a host and a port, and nothing else.");
+        var names = captured == null ? null : new HashSet<string>(captured.Keys, StringComparer.Ordinal);
+        if (Problem(path, names) is { } refused) return AppOutcome<Uri>.No(refused);
+        var at = path.IndexOf('?');
+        var parts = (at < 0 ? path : path[..at]).Split('/');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            if (parts[i].Length == 0 || parts[i][0] != '{') continue;
+            var name = parts[i][1..^1];
+            string? value = null;
+            try
+            {
+                using var kept = JsonDocument.Parse(captured![name]);
+                value = kept.RootElement.ValueKind switch { JsonValueKind.String => kept.RootElement.GetString(), JsonValueKind.Number => Canonical.Number(kept.RootElement.GetRawText()), _ => null };
+            }
+            catch (JsonException) { }
+            if (value == null) return No(AppRefused.CapturedValue, $"What was captured as \"{name}\" is not a text or a number, so it is no part of a path.");
+            if (value.Length is 0 or > MaxCaptured) return No(AppRefused.CapturedValue, $"What was captured as \"{name}\" is empty or longer than {MaxCaptured} characters, so it is no part of a path.");
+            if (value.IndexOfAny(['/', '\\', '?', '#', '%', '{', '}']) >= 0 || value.Contains("..", StringComparison.Ordinal) || value == "." || value.Any(c => c < ' ' || c == 0x7f || char.IsControl(c)))
+                return No(AppRefused.CapturedValue, $"What was captured as \"{name}\" holds something that would be read as more than one part of a path, or as leading out of it. It came from the application under test, and is not made to fit.");
+            parts[i] = Uri.EscapeDataString(value);
+        }
+        var filled = string.Join('/', parts) + (at < 0 ? "" : path[at..]);
+        if (Problem(filled) is { } after) return AppOutcome<Uri>.No(AppRefused.CapturedValue, "Filled in with what was captured, the path is no longer one a driver is given: " + after.Why);
+        if (!Uri.TryCreate(origin, filled, out var target) || target.Scheme != origin.Scheme || target.Host != origin.Host || target.Port != origin.Port || target.UserInfo.Length > 0
+            || target.AbsolutePath.Split('/').Length != parts.Length)
+            return No(AppRefused.PathEscapes, "The path does not come to an address of the origin the application was started on, part for part.");
+        return new AppOutcome<Uri>(target);
+    }
 }
 
-/// <summary>
+// <summary>
 /// How what was seen is compared with what a scenario expects of a field of JSON, said once so that no driver and
 /// no judge compares in a way of its own.
 /// <list type="bullet">
-/// <item>A field is named from the top of the reply, a point between one object and the one inside it ("booking.id").</item>
+/// <item>A field is named from the top of the reply, a point between one object and the one inside it ("booking.id").
+/// A point always parts two names: a property whose own name has a point in it ("a.b" as one name), or anything but
+/// letters, digits, "_" and "-", can't be named, and neither can an item of a list by its place (a list is expected
+/// by its items, or by how many of them have given fields). A reply that can only be told apart by such a property
+/// is not something a scenario can expect, and is to be said so, not approximated.</item>
+/// <item>A whole number (a status, a count) is one however it is written: 1, 1.0 and 1e0 are the count 1, for
+/// whoever reads a scenario and whoever compares with it alike (<see cref="Whole"/>).</item>
 /// <item>Missing is not null. A field that isn't there holds only <c>{"absent": true}</c>; a field that is there
 /// as null holds <c>null</c> and <c>{"type": "null"}</c>, and is not absent.</item>
 /// <item>A value written plainly (a text, a number, true, false, null) is expected exactly, and its sort is part of
@@ -780,12 +899,16 @@ internal static class AppPaths
 /// </summary>
 internal static class AppExpect
 {
-    /// <summary>A shape only: the reader and the comparison still each have their own idea of a whole number.</summary>
-    public static int? Whole(JsonElement value) => value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var n) ? n : null;
-
     public const string Exact = "exact", Any = "any";
 
     public static readonly IReadOnlyList<string> Types = ["string", "number", "boolean", "null", "object", "array"];
+
+    /// <summary>
+    /// The whole number <paramref name="value"/> is, however it is written (1, 1.0, 1e0); null when it is no number
+    /// or not a whole one. The one definition: what reads a scenario and what compares with it both go by this.
+    /// </summary>
+    public static int? Whole(JsonElement value) =>
+        value.ValueKind == JsonValueKind.Number && value.TryGetDecimal(out var d) && d == decimal.Truncate(d) && d is >= int.MinValue and <= int.MaxValue ? (int)d : null;
 
     /// <summary>Whether <paramref name="path"/> names a field: names of letters, digits, "_" and "-", a point between one inside another.</summary>
     public static bool FieldPath(string? path) => path is { Length: > 0 and <= 400 } && path.Split('.') is { Length: <= AppActions.MaxFieldParts } parts
@@ -844,7 +967,7 @@ internal static class AppExpect
         }
         if (!expected.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String || TypeOf(seen) != type.GetString()) return false;
         if (!expected.TryGetProperty("count", out var count)) return true;
-        if (seen.ValueKind != JsonValueKind.Array || !count.TryGetInt32(out var n)) return false;
+        if (seen.ValueKind != JsonValueKind.Array || Whole(count) is not { } n) return false;
         if (!expected.TryGetProperty("where", out var where)) return seen.GetArrayLength() == n;
         return where.ValueKind == JsonValueKind.Object && seen.EnumerateArray().Count(item => where.EnumerateObject().All(f =>
             Field(item, f.Name) is { } field && (f.Value.ValueKind == JsonValueKind.Object ? f.Value.TryGetProperty("captured", out var kept) && Kept(kept, captured, field) : Same(f.Value, field)))) == n;

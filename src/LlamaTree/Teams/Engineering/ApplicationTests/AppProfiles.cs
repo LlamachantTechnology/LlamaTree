@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using LlamaTree.Teams.Engineering.Facts;
+using LlamaTree.Teams.Engineering.Journal;
 
 namespace LlamaTree.Teams.Engineering.ApplicationTests;
 
@@ -35,40 +36,94 @@ internal static class AppCleanupDuty
     public static readonly IReadOnlyList<string> All = [StopProcess, RemoveStore, ReleasePort, CloseBrowserContext, CloseWindow];
 }
 
-/// <summary>
+//// <summary>
 /// Something that is started: one executable and its arguments, each argument one text. It is handed to the
 /// system as that list and never as a line for a shell to take apart, so nothing in an argument is ever a second
 /// command.
 /// </summary>
+/// <remarks>
+/// <para>Which file is started is said so that nothing decides it at the moment of starting. The executable is
+/// either</para>
+/// <list type="bullet">
+/// <item>a file on this machine by its full path (a drive or "/" at its start; no other machine's, no "." or ".."
+/// part, no part ending in a point or a space, which Windows would drop), with the SHA-256 of its contents beside
+/// it (<paramref name="Digest"/>): it has to be there, outside every checkout, the copy and the store, and still
+/// those contents each time it is resolved (<see cref="AppTrusted.Load"/>, <see cref="AppTrusted.Launch"/>); or</item>
+/// <item>"{copy}/" and a path inside the clean copy: a file the approved build produced there, whose contents the
+/// host hashes when it resolves it (the digest comes back with the command, for whoever starts it to record).
+/// Only what starts the application may be one; what builds it is never taken from the copy.</item>
+/// </list>
+/// <para>Never a bare name: one would be looked for in the working folder and along PATH when it is started, and
+/// the copy under test is a folder like any other. A bare name is resolved once, when the profile is written
+/// (<see cref="AppExecutables.Resolve"/>), and the path and digest it came to are what the profile holds.</para>
+/// <para>What is resolved has to be a program the system runs itself (<see cref="AppExecutables.Native"/>), not a
+/// text some interpreter is found for; and by its name, once any trailing points and spaces are taken off, it is
+/// no shell, no script host and nothing whose work is to start another program (env, busybox, wsl, rundll32 and
+/// their like), nor a file of a kind those run.</para>
+/// <para>What this does not do. A trusted profile is code the owner chose to trust: these checks stop mistakes
+/// and stop the work under test from choosing what is started, and they do not stop an owner who means harm. A
+/// runtime or a build tool that is given the copy's own files (dotnet, java -jar, msbuild, node, python with a
+/// file) runs the copy's code, which is what a profile is for. Arguments that hand such a program code to run are
+/// refused only in their commonest spellings (-c, -e, --eval and the like, for the interpreters known by name);
+/// others exist, and a profile that uses one is the owner's doing.</para>
+/// </remarks>
+/// <param name="Digest">For an executable said by its full path: "sha256:" and the digest of the file. Null for one inside the copy as a profile writes it; filled in when it is resolved.</param>
 internal sealed record AppCommand(string Executable, IReadOnlyList<string> Arguments, string? Digest = null)
 {
     /// <summary>The longest executable or argument, and the most arguments.</summary>
     public const int MaxText = 1000, MaxArguments = 100;
 
-    private static readonly string[] Shells = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "osascript"];
-    private static readonly string[] Scripts = [".cmd", ".bat", ".ps1", ".sh", ".vbs", ".js"];
+    private const string CopyPrefix = "{" + AppPlaceholder.Copy + "}/";
+
+    private static readonly string[] Shells =
+    [
+        "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "fish", "csh", "tcsh", "cmd", "command", "powershell", "powershell_ise", "pwsh",   // shells
+        "wscript", "cscript", "mshta", "osascript",                                                                                             // script hosts
+        "env", "busybox", "toybox", "wsl", "rundll32", "regsvr32", "msiexec", "forfiles", "xargs", "sudo", "doas", "nohup", "start", "open", "xdg-open",   // what starts something else
+    ];
+    private static readonly string[] Scripts =
+        [".cmd", ".bat", ".ps1", ".psm1", ".sh", ".bash", ".zsh", ".vbs", ".vbe", ".js", ".jse", ".mjs", ".cjs", ".wsf", ".wsh", ".hta", ".py", ".pyw", ".rb", ".pl", ".php", ".lua", ".msi", ".lnk", ".scr", ".pif", ".cpl"];
+    private static readonly Regex Interpreter = new(@"^(python[0-9.]*|pythonw|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua[0-9.]*)$", RegexOptions.CultureInvariant);
+    private static readonly string[] Evaluates = ["-c", "-e", "-E", "--eval", "-p", "--print"];
     private static readonly Regex Placeholder = new(@"\{([^{}]*)\}", RegexOptions.CultureInvariant);
+    private static readonly Regex Upwards = new(@"(^|[/\\=:,;])\.\.([/\\]|$)", RegexOptions.CultureInvariant);
+
+    /// <summary>Whether the executable is said as a path inside the copy.</summary>
+    public bool InCopy => Executable.StartsWith(CopyPrefix, StringComparison.Ordinal);
+
+    /// <summary>The program's own name as it would be found once Windows has dropped trailing points and spaces: in lower case, without ".exe" or ".com".</summary>
+    private static string Program(string executable)
+    {
+        var file = OriginPaths.NameOf(executable.TrimEnd('.', ' ', '/', '\\')).TrimEnd('.', ' ').ToLowerInvariant();
+        return file.EndsWith(".exe", StringComparison.Ordinal) || file.EndsWith(".com", StringComparison.Ordinal) ? file[..^4].TrimEnd('.', ' ') : file;
+    }
 
     /// <summary>
-    /// What keeps this from being a command a trusted profile may hold, as a refusal; null when it is one. The
-    /// executable is a program's bare name, a full path, or a path inside the copy ("{copy}/…"); it is no shell and
-    /// no script for one, and holds nothing a shell would act on. Only the host's own placeholders are filled in.
+    /// What keeps this from being a command a trusted profile may hold, as a refusal; null when it is one. Nothing
+    /// is looked for on the machine here (that is <see cref="AppTrusted.Load"/>'s and <see cref="AppTrusted.Launch"/>'s):
+    /// this is what can be said of it as written.
     /// </summary>
     public AppRefusal? Problem(string what)
     {
+        AppRefusal Target(string why) => new(AppRefused.LaunchTarget, $"{what} names its executable as \"{Shown(Executable)}\", {why} It is one file: its full path on this machine with the digest of its contents, or {{copy}}/ and a path that stays inside the copy.");
         if (Executable.Length is 0 or > MaxText || string.IsNullOrWhiteSpace(Executable)) return new AppRefusal(AppRefused.LaunchTarget, $"{what} names no executable, or one longer than {MaxText} characters.");
         if (Arguments.Count > MaxArguments || Arguments.Any(a => a.Length > MaxText)) return new AppRefusal(AppRefused.LaunchTarget, $"{what} has more than {MaxArguments} arguments, or one longer than {MaxText} characters.");
         if (Arguments.Prepend(Executable).Any(t => t.Any(c => c < ' ' || c == 0x7f))) return new AppRefusal(AppRefused.LaunchTarget, $"{what} has a control character in it.");
+        if (new[] { @"\\?\", @"\\.\", "//?/", "//./" }.Any(d => Executable.StartsWith(d, StringComparison.Ordinal))) return Target("which is the spelling of a device and not of a file.");
         if (Executable.IndexOfAny(['|', '&', ';', '<', '>', '`', '"', '\'', '*', '?']) >= 0 || Executable.Contains("$(", StringComparison.Ordinal))
             return new AppRefusal(AppRefused.Shell, $"{what} names as its executable something a shell would act on. An executable is one program, and its arguments are said apart, each one text.");
-        var rooted = Executable.StartsWith('/') || Executable.Length > 2 && char.IsAsciiLetter(Executable[0]) && Executable[1] == ':' && Executable[2] is '\\' or '/';
-        var copied = Executable.StartsWith("{" + AppPlaceholder.Copy + "}/", StringComparison.Ordinal);
-        if (!rooted && !copied && Executable.Any(char.IsWhiteSpace))
+        var remote = Executable.StartsWith("//", StringComparison.Ordinal) || Executable.StartsWith(@"\\", StringComparison.Ordinal) || Executable.StartsWith(@"/\", StringComparison.Ordinal) || Executable.StartsWith(@"\/", StringComparison.Ordinal);
+        var drive = Executable.Length > 2 && char.IsAsciiLetter(Executable[0]) && Executable[1] == ':' && Executable[2] is '\\' or '/';
+        var full = !remote && (drive || Executable[0] == '/');
+        if (!full && !remote && !InCopy && Executable.Any(char.IsWhiteSpace))
             return new AppRefusal(AppRefused.Shell, $"{what} gives a command line where the executable belongs (\"{Shown(Executable)}\"). Nothing here takes a line apart: the executable is one program, and each argument one text of its own.");
-        var file = OriginPaths.NameOf(Executable).ToLowerInvariant();
-        var name = file.EndsWith(".exe", StringComparison.Ordinal) ? file[..^4] : file;
-        if (Shells.Contains(name) || Scripts.Any(s => file.EndsWith(s, StringComparison.Ordinal)))
-            return new AppRefusal(AppRefused.Shell, $"{what} would start a shell or a script for one ({Shown(file)}), which runs whatever it is given. A profile names the program itself.");
+        // By the name it would be found under: a trailing point or space is dropped by Windows, so "cmd.exe." and "cmd.exe " are cmd.
+        var program = Program(Executable);
+        var file = OriginPaths.NameOf(Executable.TrimEnd('.', ' ')).ToLowerInvariant();
+        if (Shells.Contains(program) || Scripts.Any(s => file.EndsWith(s, StringComparison.Ordinal)))
+            return new AppRefusal(AppRefused.Shell, $"{what} would start a shell, a script for one, or something whose work is to start another program ({Shown(file)}), which runs whatever it is given. A profile names the program itself.");
+        if (Interpreter.IsMatch(program) && Arguments.FirstOrDefault(a => Evaluates.Contains(a, StringComparer.Ordinal)) is { } evaluates)
+            return new AppRefusal(AppRefused.Shell, $"{what} hands {Shown(file)} code to run (\"{evaluates}\"). A profile starts a program with the files it is given; it doesn't carry a script of its own.");
         foreach (var text in Arguments.Prepend(Executable))
         {
             if (AppActions.Substitution(text) is { } found)
@@ -77,9 +132,27 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
                 if (!AppPlaceholder.All.Contains(m.Groups[1].Value))
                     return new AppRefusal(AppRefused.UndeclaredSubstitution, $"{what} holds \"{Shown(m.Value)}\", which is not something the host fills in ({string.Join(", ", AppPlaceholder.All.Select(p => "{" + p + "}"))}).");
         }
-        if (copied ? !FactRules.Path(Executable[("{" + AppPlaceholder.Copy + "}/").Length..]) || Executable.IndexOf('{', 1) >= 0
-            : !rooted && (Executable.Contains('/') || Executable.Contains('\\') || Executable.Contains('{')))
-            return new AppRefusal(AppRefused.LaunchTarget, $"{what} names its executable by a path that is neither full nor inside the copy (\"{Shown(Executable)}\"). It is a program's bare name, a full path, or {{copy}}/ and a path that stays inside the copy.");
+        if (remote) return Target("which is on another machine.");
+        if (InCopy)
+        {
+            var inside = Executable[CopyPrefix.Length..];
+            if (!FactRules.Path(inside) || inside[^1] == '/' || inside.Contains('{') || inside.Split('/').Any(p => p.Length == 0 || p[^1] is '.' or ' ' || p[0] == ' ')) return Target("which doesn't stay inside the copy as one plain path.");
+            if (Digest != null) return Target("with a digest: what the copy holds is built each time, and is hashed when it is resolved.");
+        }
+        else if (full)
+        {
+            var parts = (drive ? Executable[3..] : Executable[1..]).Split('/', '\\');
+            if (Executable.Contains('{') || parts.Any(p => p.Length == 0 || p is "." or ".." || p[^1] is '.' or ' ' || p[0] == ' ')) return Target("which is not one plain full path (a \".\" or \"..\" part, an empty one, or one that begins with a space or ends in a point or a space).");
+            if (!Canonical.IsDigest(Digest)) return Target("without the digest of that file (\"digest\": \"sha256:…\"). What is started is that file with those contents, and nothing that takes its place later.");
+        }
+        else
+        {
+            return Executable.IndexOfAny(['/', '\\']) < 0 && !Executable.Contains('{')
+                ? Target("a bare name. One would be looked for in the working folder and along PATH at the moment it is started. Resolve it once, when the profile is written, and write the path and the digest it came to.")
+                : Target("which is neither a full path nor inside the copy.");
+        }
+        if (Arguments.FirstOrDefault(Upwards.IsMatch) is { } upwards)
+            return new AppRefusal(AppRefused.LaunchTarget, $"{what} has an argument with a \"..\" part in it (\"{Shown(upwards)}\"), which would lead out of the folder it names.");
         return null;
     }
 
@@ -93,18 +166,97 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
     {
         string? missing = null;
         string Fill(string text) => Placeholder.Replace(text, m => values.TryGetValue(m.Groups[1].Value, out var value) && value.Length > 0 && !value.Any(c => c < ' ' || c == 0x7f) ? value : (missing ??= m.Value));
-        var prefix = "{" + AppPlaceholder.Copy + "}/";
-        var executable = Executable.StartsWith(prefix, StringComparison.Ordinal) && values.TryGetValue(AppPlaceholder.Copy, out var copy) && copy.Length > 0
-            ? Path.Combine([copy, .. Executable[prefix.Length..].Split('/')]) : Fill(Executable);
-        var filled = new AppCommand(executable, [.. Arguments.Select(Fill)]);
+        var executable = InCopy && values.TryGetValue(AppPlaceholder.Copy, out var copy) && copy.Length > 0
+            ? Path.Combine([copy, .. Executable[CopyPrefix.Length..].Split('/')]) : Fill(Executable);
+        var filled = new AppCommand(executable, [.. Arguments.Select(Fill)], Digest);
         return missing != null ? AppOutcome<AppCommand>.No(AppRefused.UnresolvedPlaceholder, $"The host gave no value for {missing}, or one with a control character in it. Nothing is started with a part of its command left open.")
             : new AppOutcome<AppCommand>(filled);
     }
 
-    public JsonObject ToJson() => new() { ["executable"] = Executable, ["arguments"] = FactRules.Array(Arguments) };
+    public JsonObject ToJson() => new() { ["executable"] = Executable, ["digest"] = Digest, ["arguments"] = FactRules.Array(Arguments) };
 }
 
-/// <summary>A file kept beside the trusted profiles (a template, a seed), by its name there and the SHA-256 of its contents.</summary>
+/// <summary>The files a trusted profile starts, as they are on this machine.</summary>
+internal static class AppExecutables
+{
+    /// <summary>
+    /// Whether the file at <paramref name="path"/> is a program the system runs itself (a Windows, ELF or Mach-O
+    /// image, by how it begins), and not a text an interpreter is found for by its first line or its name.
+    /// </summary>
+    public static bool Native(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Span<byte> head = stackalloc byte[4];
+            if (stream.ReadAtLeast(head, 4, throwOnEndOfStream: false) < 4) return false;
+            var magic = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(head);
+            return head[0] == 'M' && head[1] == 'Z' || magic is 0x7F454C46 or 0xFEEDFACE or 0xFEEDFACF or 0xCEFAEDFE or 0xCFFAEDFE or 0xCAFEBABE or 0xBEBAFECA;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return false; }
+    }
+
+    /// <summary>"sha256:" and the digest of the file at <paramref name="path"/>; null when it can't be read.</summary>
+    public static string? DigestOf(string path) => OriginPaths.HashOf(path) is { } hash ? "sha256:" + hash : null;
+
+    /// <summary>
+    /// The one time a bare name is looked for: when a profile is written. <paramref name="name"/> ("dotnet") is
+    /// found along <paramref name="path"/> (PATH, when null) as the system would find it, in no folder that is not
+    /// said in full and in none inside <paramref name="checkouts"/>, and comes back as the file it is by its final
+    /// name with the digest of its contents: what the profile then holds (<see cref="AppCommand.Executable"/>,
+    /// <see cref="AppCommand.Digest"/>). Nothing is looked for again when it is started.
+    /// </summary>
+    public static AppOutcome<AppFileRef> Resolve(string name, IEnumerable<string> checkouts, string? path = null)
+    {
+        if (name.Length is 0 or > 200 || name != Path.GetFileName(name) || name is "." or ".." || name.Any(c => c <= ' ' || c == 0x7f) || name[^1] == '.')
+            return AppOutcome<AppFileRef>.No(AppRefused.LaunchTarget, "A program is looked for by one plain name.");
+        var known = AppPlaces.Known(checkouts);
+        var names = OperatingSystem.IsWindows() && !name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? new[] { name + ".exe" } : [name];
+        foreach (var folder in (path ?? Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!Path.IsPathFullyQualified(folder) || folder.StartsWith(@"\\", StringComparison.Ordinal) || folder.StartsWith("//", StringComparison.Ordinal)) continue;
+            foreach (var candidate in names.Select(n => Path.Combine(folder, n)).Where(File.Exists))
+            {
+                var final = JournalPaths.Final(candidate);
+                if (known.Any(c => AppPlaces.Within(final, c)) || !Native(final) || DigestOf(final) is not { } digest) continue;
+                var found = new AppCommand(final, [], digest);
+                return found.Problem("The program found") is { } refused ? AppOutcome<AppFileRef>.No(refused) : new AppOutcome<AppFileRef>(new AppFileRef(final, digest));
+            }
+        }
+        return AppOutcome<AppFileRef>.No(AppRefused.LaunchTarget, $"No program called {name} was found along PATH outside the folders the work is done in.");
+    }
+
+    /// <summary>
+    /// Why <paramref name="filled"/> (a profile's command <paramref name="written"/>, with the host's values in)
+    /// is not started; or the command to start, the executable by its full path and with the digest of the
+    /// contents it has now.
+    /// </summary>
+    internal static AppOutcome<AppCommand> Checked(AppCommand written, AppCommand filled, IEnumerable<string> outside, string? copy, string what)
+    {
+        static AppOutcome<AppCommand> No(string code, string why) => AppOutcome<AppCommand>.No(code, why);
+        var file = filled.Executable;
+        if (!Path.IsPathFullyQualified(file) || file.StartsWith(@"\\", StringComparison.Ordinal) || file.StartsWith("//", StringComparison.Ordinal))
+            return No(AppRefused.LaunchTarget, $"{what} is not said by a full path on this machine (\"{file}\").");
+        if (!File.Exists(file))
+            return No(written.InCopy ? AppRefused.LaunchTarget : AppRefused.ChangedSinceKept, written.InCopy ? $"{what} is not in the copy ({file}): the approved build didn't produce it." : $"{what} is no longer there ({file}).");
+        if (written.InCopy)
+        {
+            // By its final name: a link in the copy that leads out of it is not a file the build produced there.
+            if (copy == null || !AppPlaces.Within(JournalPaths.Final(file), JournalPaths.Final(copy))) return No(AppRefused.LaunchTarget, $"{what} leads out of the copy ({file}).");
+        }
+        else if (outside.Where(o => !string.IsNullOrWhiteSpace(o)).FirstOrDefault(o => AppPlaces.Within(JournalPaths.Final(file), JournalPaths.Final(o))) is { } within)
+            return No(AppRefused.LaunchTarget, $"{what} is inside {within}, where the work under test could put another file in its place. A program a profile names by its full path is outside every checkout, the copy and the store.");
+        if (DigestOf(file) is not { } digest) return No(AppRefused.Unreadable, $"{what} can't be read ({file}).");
+        if (!written.InCopy && digest != written.Digest)
+            return No(AppRefused.ChangedSinceKept, $"{what} is not the file that was approved: {file} has other contents now. Nothing is started from a file that changed after it was approved; a new one is another version of the profile.");
+        if (!Native(file))
+            return No(AppRefused.Shell, $"{what} is not a program the system runs itself ({file}): it would be run by whatever interpreter its first line or its name asks for.");
+        return new AppOutcome<AppCommand>(filled with { Digest = digest });
+    }
+}
+
+
+// <summary>A file kept beside the trusted profiles (a template, a seed), by its name there and the SHA-256 of its contents.</summary>
 internal sealed record AppFileRef(string Name, string Digest);
 
 /// <summary>
@@ -113,7 +265,7 @@ internal sealed record AppFileRef(string Name, string Digest);
 /// </summary>
 /// <param name="Kind">An <see cref="AppKind"/>: what it starts.</param>
 /// <param name="Drivers">The drivers it may be driven by, each of that kind.</param>
-/// <param name="Build">What builds it in the copy; null when nothing has to be built.</param>
+/// <param name="Build">What builds it in the copy; null when nothing has to be built. Its executable is never one the copy holds.</param>
 /// <param name="Launch">What starts it.</param>
 /// <param name="Fixtures">The seeds it can be started from, by name.</param>
 /// <param name="Resources">The named things it needs to itself while it runs. A set.</param>
@@ -194,8 +346,11 @@ internal sealed record AppPinned(AppSpec Spec, AppProfile Profile, AppDriverVers
 /// </summary>
 /// <remarks>
 /// One file, <see cref="CatalogFile"/>, with the files it refers to beside it, each hashed again when it is loaded.
-/// A profile's command is an executable and a list of arguments. A command line in one text ("command", or a
-/// text where the list belongs) is refused and never taken apart, and so is a shell as the executable.
+/// A profile's command is an executable and a list of arguments (<see cref="AppCommand"/>). A command line in one
+/// text ("command", or a text where the list belongs) is refused and never taken apart; the executable is one file
+/// said in full with its digest, or a file of the copy, and never a name looked for when it is started. A trusted
+/// profile is code the owner chose to trust: what is checked here stops mistakes and stops the work under test
+/// from choosing what runs, not an owner who means harm.
 /// </remarks>
 internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyList<AppDriverVersion> Drivers, IReadOnlyList<AppFixture> Fixtures)
 {
@@ -249,6 +404,7 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
                 if (p.Cleanup.Any(c => !AppCleanupDuty.All.Contains(c)) || FactRules.Twice(p.Cleanup, c => c) != null) return No($"What the profile {p.Id} puts away is said in the words there are for that ({string.Join(", ", AppCleanupDuty.All)}), each once.");
                 if (!Kept(p.Files)) return No($"The files of the profile {p.Id} are each named by a plain file name, once, and the digest of its contents.");
                 if ((p.Build?.Problem($"What builds the profile {p.Id}") ?? p.Launch.Problem($"What starts the profile {p.Id}")) is { } command) return command;
+                if (p.Build is { InCopy: true }) return new AppRefusal(AppRefused.LaunchTarget, $"What builds the profile {p.Id} is a file of the copy itself. Before anything approved has built it, what the copy holds is the work under test: a build is started from a program outside it.");
             }
             if (FactRules.Twice(Profiles, p => p.Id + "/" + p.Version) is { } profile) return No($"The profile {profile} is there twice: one version is one content.");
             if (FactRules.Twice(Drivers, d => d.Id + "/" + d.Version) is { } twice) return No($"The driver {twice} is there twice: one version is one content.");
@@ -308,23 +464,25 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
         if (profile.Json(name).StartsWith('"')) throw new FactRefused(AppRefused.Shell, $"The profile's \"{name}\" {line}");
         var c = profile.Object(name);
         var executable = c.Text("executable", AppCommand.MaxText);
-        c.TextIfAny("digest", 80);   // a shape only: read and not yet held to anything
+        var digest = c.TextOrNull("digest", 80);
         var written = c.Json("arguments");
         if (written.StartsWith('"')) throw new FactRefused(AppRefused.Shell, $"The \"arguments\" of the profile's \"{name}\" {line}");
         using var arguments = JsonDocument.Parse(written);
         if (arguments.RootElement.ValueKind != JsonValueKind.Array || arguments.RootElement.EnumerateArray().Any(a => a.ValueKind != JsonValueKind.String))
             throw c.Invalid("arguments", "is not a list of texts.");
         Known(c, $"The profile's \"{name}\"");
-        return new AppCommand(executable, [.. arguments.RootElement.EnumerateArray().Select(a => a.GetString()!)]);
+        return new AppCommand(executable, [.. arguments.RootElement.EnumerateArray().Select(a => a.GetString()!)], digest);
     }
 
     /// <summary>
     /// The trusted profiles kept in <paramref name="folder"/>, which has to be outside every folder in
     /// <paramref name="checkouts"/> (the repository and each worktree) as they really are, with every file they
-    /// refer to hashed again; or the code they are refused under and why.
+    /// refer to hashed again, and every program they name by its full path found there, outside every checkout,
+    /// with the contents its digest says; or the code they are refused under and why.
     /// </summary>
     public static AppOutcome<AppTrusted> Load(string folder, IEnumerable<string> checkouts)
     {
+        checkouts = [.. checkouts];
         if (AppPlaces.Misplaced(folder, checkouts, "The trusted profiles") is { } misplaced) return AppOutcome<AppTrusted>.No(AppRefused.Misplaced, misplaced);
         string json;
         try { json = File.ReadAllText(Path.Combine(folder, CatalogFile)); }
@@ -334,6 +492,11 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
         foreach (var file in trusted.Profiles.SelectMany(p => p.Files).Concat(trusted.Fixtures.SelectMany(f => f.Files)))
             if (OriginPaths.HashOf(Path.Combine(folder, file.Name)) is not { } now || "sha256:" + now != file.Digest)
                 return AppOutcome<AppTrusted>.No(AppRefused.ChangedSinceKept, $"{file.Name}, kept with the trusted profiles, is not there or is no longer what its digest says. Nothing is started or seeded from a file that changed after it was approved.");
+        var known = AppPlaces.Known(checkouts);
+        foreach (var p in trusted.Profiles)
+            foreach (var (command, does) in new[] { (p.Build, "builds"), (p.Launch, "starts") })
+                if (command is { InCopy: false } && AppExecutables.Checked(command, command, known, null, $"What {does} the profile {p.Id}") is { Value: null } refused)
+                    return AppOutcome<AppTrusted>.No(refused.Code!, refused.Why!);
         return read;
     }
 
@@ -386,7 +549,12 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
     /// What starts the application for <paramref name="spec"/>, which has to say its versions: the approved
     /// profile's executable and its arguments as a list, with what the host gives filled in
     /// (<paramref name="values"/>, by <see cref="AppPlaceholder"/>). Nothing of it comes from the scenario but the
-    /// profile's name and the fixture's.
+    /// profile's name and the fixture's. The executable is looked at as it is on this machine now: a program said
+    /// by its full path has to be there, outside the copy and the store, with the contents its digest says; one
+    /// inside the copy has to be there (so this is asked after the build), really inside it, and comes back with
+    /// the digest of its contents for whoever starts it to record. Either is a program the system runs itself.
+    /// Whoever starts it gives the system that path and that list, with no shell between, and nothing here
+    /// can promise the file is not changed between this answer and the start.
     /// </summary>
     public AppOutcome<AppCommand> Launch(AppSpec spec, IReadOnlyDictionary<string, string> values) => Resolved(spec, values, p => p.Launch);
 
@@ -402,40 +570,93 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
         if (which(p.Profile) is not { } command) return new AppOutcome<AppCommand>(null);
         var given = new Dictionary<string, string>(values, StringComparer.Ordinal);
         given.TryAdd(AppPlaceholder.Fixture, spec.Fixture);
-        return command.With(given);
+        var filled = command.With(given);
+        if (filled.Value is not { } start) return filled;
+        var (copy, store) = (given.GetValueOrDefault(AppPlaceholder.Copy), given.GetValueOrDefault(AppPlaceholder.Store));
+        return AppExecutables.Checked(command, start, new[] { copy, store }.OfType<string>(), copy, $"What the profile {p.Profile.Id} {(ReferenceEquals(command, p.Profile.Build) ? "builds with" : "starts")}");
     }
 }
 
 /// <summary>Where what is approved may be kept: never where the work is done.</summary>
-/// <summary>Shapes only: nothing looks at the file a profile starts yet.</summary>
-internal static class AppExecutables
-{
-    public static bool Native(string path) => false;
-    public static string? DigestOf(string path) => OriginPaths.HashOf(path) is { } hash ? "sha256:" + hash : null;
-    public static AppOutcome<AppFileRef> Resolve(string name, IEnumerable<string> checkouts, string? path = null) => AppOutcome<AppFileRef>.No(AppRefused.NotThereYet, "Nothing resolves a name yet.");
-}
-
 internal static class AppPlaces
 {
-    /// <summary>Shapes only: the folders are the ones passed, compared as before.</summary>
-    public static bool Within(string path, string folder) => OriginPaths.Inside(path, folder);
-    public static IReadOnlyList<string> Known(IEnumerable<string> checkouts) => [.. checkouts];
+    /// <summary>
+    /// Whether <paramref name="path"/> is <paramref name="folder"/> or lies in it, both given by their final names
+    /// (<see cref="JournalPaths.Final"/>). On Windows and on macOS capitals are not told apart; elsewhere they are.
+    /// </summary>
+    /// <remarks>
+    /// Whether a volume tells capitals apart is not asked of it. On macOS the usual volume does not, so two names
+    /// that differ only by capitals are taken as one folder: on a volume that does tell them apart this refuses a
+    /// place beside a checkout whose name differs only so, which is the safe way to be wrong. On Linux a volume
+    /// that does not tell them apart (one mounted so) is not known for it, and a second spelling in other capitals
+    /// would not be seen there: an assumption, said here.
+    /// </remarks>
+    public static bool Within(string path, string folder)
+    {
+        static string Plain(string p) => (OperatingSystem.IsWindows() ? p.Replace('\\', '/') : p).TrimEnd('/');
+        var (p, f) = (Plain(path), Plain(folder));
+        var how = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return f.Length > 0 && (p.Equals(f, how) || p.StartsWith(f + "/", how));
+    }
+
+    /// <summary>
+    /// The folders the work is done in, by their final names: each of <paramref name="checkouts"/>, and what Git
+    /// itself says belongs with it (read from the files Git keeps, without running Git): the folder each is
+    /// checked out in, the repository's own folder, and every other worktree of that repository. So that a
+    /// worktree nobody passed is known all the same.
+    /// </summary>
+    public static IReadOnlyList<string> Known(IEnumerable<string> checkouts)
+    {
+        var known = new List<string>();
+        void Add(string? folder)
+        {
+            if (string.IsNullOrWhiteSpace(folder)) return;
+            foreach (var name in new[] { JournalPaths.Final(folder), Path.TrimEndingDirectorySeparator(OriginPaths.Real(Path.GetFullPath(folder), links: true)) })
+                if (name.Length > 0 && !known.Contains(name)) known.Add(name);
+        }
+        foreach (var checkout in checkouts.Where(c => !string.IsNullOrWhiteSpace(c)))
+        {
+            Add(checkout);
+            if (JournalPaths.Repository(checkout) is not { } repository) continue;
+            Add(repository.WorkTree);
+            Add(repository.CommonDir);
+            try
+            {
+                // The main checkout is the folder the repository's own folder lies in; each other worktree is named in a file under "worktrees".
+                if (Path.GetFileName(repository.CommonDir) == ".git") Add(Path.GetDirectoryName(repository.CommonDir));
+                var worktrees = Path.Combine(repository.CommonDir, "worktrees");
+                if (!Directory.Exists(worktrees)) continue;
+                foreach (var entry in Directory.GetDirectories(worktrees))
+                    if (File.Exists(Path.Combine(entry, "gitdir")) && File.ReadLines(Path.Combine(entry, "gitdir")).FirstOrDefault()?.Trim() is { Length: > 0 } git)
+                        Add(Path.GetDirectoryName(Path.GetFullPath(git, entry)));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        }
+        return known;
+    }
 
     /// <summary>
     /// Why <paramref name="folder"/> is no place to keep <paramref name="what"/>, given the folders the work is
     /// done in (the repository and each worktree): null when it is outside all of them and none of them is inside
-    /// it. Every folder is compared as it really is: one reached through a link, or named with a device prefix,
-    /// is the folder it leads to (<see cref="OriginPaths.Real(string, bool?)"/>, with links followed on every system).
+    /// it. Every folder is compared by the one name it has however it was reached
+    /// (<see cref="JournalPaths.Final"/>: through a link, a substituted or mapped drive, a device prefix or a short
+    /// name it is the folder it leads to), and the folders are those passed and those Git says belong with them
+    /// (<see cref="Known"/>); a folder that lies in a checkout of the same repository is refused even when nobody
+    /// passed that checkout.
     /// </summary>
     public static string? Misplaced(string folder, IEnumerable<string> checkouts, string what)
     {
-        static string Really(string path) => OriginPaths.Real(Path.GetFullPath(path), links: true);
-        var kept = Really(folder);
-        foreach (var c in checkouts.Where(c => !string.IsNullOrWhiteSpace(c)))
+        var given = checkouts.Where(c => !string.IsNullOrWhiteSpace(c)).ToList();
+        // By the name the system gives the opened folder, and also by its links read part by part: a link this account may not go through is
+        // not opened, and still leads where it leads.
+        string[] kept = [JournalPaths.Final(folder), Path.TrimEndingDirectorySeparator(OriginPaths.Real(Path.GetFullPath(folder), links: true))];
+        foreach (var c in Known(given))
         {
-            if (OriginPaths.Inside(kept, Really(c))) return $"{what} would be kept in {folder}, which is inside {c}, a folder the work is done in. They are kept where the work can't change them as part of itself.";
-            if (OriginPaths.Inside(Really(c), kept)) return $"{c}, a folder the work is done in, is inside {folder}, where {what.ToLowerInvariant()} would be kept.";
+            if (kept.Any(k => Within(k, c))) return $"{what} would be kept in {folder}, which is inside {c}, a folder the work is done in. They are kept where the work can't change them as part of itself.";
+            if (kept.Any(k => Within(c, k))) return $"{c}, a folder the work is done in, is inside {folder}, where {what.ToLowerInvariant()} would be kept.";
         }
+        if (JournalPaths.Repository(folder) is { } own && given.Any(c => JournalPaths.Repository(c) is { } theirs && Within(own.CommonDir, theirs.CommonDir) && Within(theirs.CommonDir, own.CommonDir)))
+            return $"{what} would be kept in {folder}, which is inside {own.WorkTree}, a checkout of the repository the work is done in.";
         return null;
     }
 }
