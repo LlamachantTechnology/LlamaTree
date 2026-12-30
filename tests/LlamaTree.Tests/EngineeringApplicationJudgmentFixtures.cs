@@ -52,7 +52,22 @@ internal static class AppJudging
 
     /// <summary>What the host says of the go <paramref name="go"/> it started at <paramref name="target"/> for <paramref name="pinned"/>, as its <paramref name="sequence"/>th.</summary>
     public static AppHostGo Hosted(AppPinned pinned, AppTarget target, string go, long sequence) =>
-        new(go, target.Commit, target.Tree, pinned.Spec.Profile, pinned.Identity, new AppObserved(Started(go), Built(target.Commit, go)), sequence, AppCleanup.Complete);
+        new(go, target.RunId, target.TaskId, target.AttemptId, target.Purpose, target.Commit, target.Tree, pinned.Spec.Profile, pinned.Identity, new AppObserved(Started(go), Built(target.Commit, go)), sequence, AppCleanup.Complete);
+
+    /// <summary>A go as a session host vouches for it, for the tests: a value of the tests' own, which nothing but a test makes.</summary>
+    public sealed record Vouched(string InvocationId, string SessionId, string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Tree, string Profile, string Identity,
+        string? Build, string? Process, string Cleanup, long Sequence, string? Trouble = null) : IAppVouched;
+
+    /// <summary>The go <paramref name="go"/> at <paramref name="target"/> for <paramref name="pinned"/> as the host vouches for it: built, started, driven and put away.</summary>
+    public static Vouched Vouching(AppPinned pinned, AppTarget target, string go, long sequence) =>
+        new(go, "session-" + go, target.RunId, target.TaskId, target.AttemptId, target.Purpose, target.Commit, target.Tree, pinned.Spec.Profile, pinned.Identity, Built(target.Commit, go), Started(go), AppCleanup.Complete, sequence);
+
+    /// <summary>The target with one more go, <paramref name="go"/>, in which the host itself saw the application not run as it should (<paramref name="trouble"/>, an <see cref="AppHostTrouble"/>); what it started was put away.</summary>
+    public static AppTarget Troubled(this AppTarget target, AppPinned pinned, string go, string trouble) =>
+        target with { Goes = [.. target.Goes ?? [], Hosted(pinned, target, go, (target.Goes?.Count ?? 0) + 1) with { Trouble = trouble }] };
+
+    /// <summary>What was delivered, as the go that delivered it: the caller says which go that was.</summary>
+    public static AppObservation Delivered(AppEvidence e) => AppObservation.Of(e, e.InvocationId);
 
     /// <summary>The target with <paramref name="goes"/> started by the host for <paramref name="pinned"/>, in that order, after any it has.</summary>
     public static AppTarget Hosting(this AppTarget target, AppPinned pinned, params string[] goes) =>
@@ -100,8 +115,8 @@ internal static class AppJudging
 
     /// <summary>What one scenario comes to for <paramref name="target"/>. <paramref name="before"/>: what was delivered for the commit the run started from; null where that commit wasn't asked about at all.</summary>
     public static AppJudgment Judge(AppPinned pinned, AppTarget target, IEnumerable<AppEvidence> seen, IEnumerable<AppEvidence>? before = null) =>
-        Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target, [.. seen.Select(e => AppObservation.Of(e))],
-            before == null ? null : Starting(), before == null ? null : [.. before.Select(e => AppObservation.Of(e))]));
+        Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target, [.. seen.Select(e => Delivered(e))],
+            before == null ? null : Starting(), before == null ? null : [.. before.Select(e => Delivered(e))]));
 
     /// <summary>
     /// What <paramref name="request"/> comes to, with what the tests leave unsaid said as a host would say it:
@@ -126,7 +141,7 @@ internal static class AppJudging
     }
 
     /// <summary>The run's references to <paramref name="scenarios"/>, each approved as it is and none of them voided.</summary>
-    public static IReadOnlyList<AppHeld> Approving(params AppPinned[] scenarios) => [.. scenarios.Select(p => new AppHeld(p.Spec.Id, p.Spec.Version, p.Spec.Digest, p.Spec.Required, false))];
+    public static IReadOnlyList<AppHeld> Approving(params AppPinned[] scenarios) => [.. scenarios.Select(p => new AppHeld(p.Spec.Id, p.Spec.Version, p.Spec.Digest, p.Spec.Required, false, p.Identity))];
 
     /// <summary>The one scenario of a judgment.</summary>
     public static AppScenarioResult Only(AppJudgment judgment) => Assert.Single(judgment.Scenarios);

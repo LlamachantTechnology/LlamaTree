@@ -80,7 +80,7 @@ public class EngineeringApplicationJudgmentBookingTests
         Truth.Cases.SelectMany(c => new[] { Driven(c.Id, target, go + "-1", Truth.Known(variant, c.Id)), Driven(c.Id, target, go + "-2", Truth.Known(variant, c.Id)) });
 
     private static AppJudgment Judged(AppTarget target, IEnumerable<AppEvidence> seen, IEnumerable<AppEvidence>? before = null) =>
-        Ask(new AppJudgeRequest(true, [.. Scenarios.Values.Select(s => new AppAsked(s))], target, [.. seen.Select(e => AppObservation.Of(e))], Start(), [.. (before ?? Driven("base", Start(), "base")).Select(e => AppObservation.Of(e))]));
+        Ask(new AppJudgeRequest(true, [.. Scenarios.Values.Select(s => new AppAsked(s))], target, [.. seen.Select(e => Delivered(e))], Start(), [.. (before ?? Driven("base", Start(), "base")).Select(e => Delivered(e))]));
 
     /// <summary>What the table says fails for a case answered as <paramref name="seen"/>, by the names evidence uses, worked out without the judge.</summary>
     private static IReadOnlyList<string> Wrong(string id, BookingSeen seen)

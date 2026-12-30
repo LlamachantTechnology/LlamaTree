@@ -82,6 +82,8 @@ internal static class AppReason
     public const string BaselineInconclusive = "baselineInconclusive";
     /// <summary>A refactor: everything that fails on the result failed on the starting commit too. Nothing new.</summary>
     public const string PreexistingFailure = "preexistingFailure";
+    /// <summary>The application runs on the commit the run started from and, by the host's own word, doesn't on the result: it ended under its driver, never became ready or stopped answering, the same way in go after go.</summary>
+    public const string DoesNotRun = "doesNotRun";
 
     /// <summary>The reason in words that say nothing of what a scenario expects: what a writer is told of a scenario that is held back.</summary>
     public static string Text(string code) => code switch
@@ -119,6 +121,7 @@ internal static class AppReason
         BaselineFailing => "It fails on the commit the run started from.",
         BaselineInconclusive => "What the commit the run started from shows can't be gone by.",
         PreexistingFailure => "What fails failed on the commit the run started from too.",
+        DoesNotRun => "The application doesn't run to the scenario's end on the result, and does on the commit the run started from.",
         _ => "Something keeps it from being gone by.",
     };
 }
@@ -206,6 +209,49 @@ internal static class AppRepairCode
 /// <param name="Retry">Whether running the scenario again may help: only ever as a new go of the driver from a new fixture, within what the scheduler allows.</param>
 internal sealed record AppRepair(bool Eligible, string Code, string Why, IReadOnlyList<string> Assertions, bool Retry);
 
+/// <summary>How the host itself saw an application not run as it should, apart from anything a driver delivered.</summary>
+internal static class AppHostTrouble
+{
+    /// <summary>The application ended while its driver was at it.</summary>
+    public const string Ended = "ended";
+    /// <summary>It was started and never became ready.</summary>
+    public const string NotReady = "notReady";
+    /// <summary>The driver's time ran out with the application no longer answering.</summary>
+    public const string Unresponsive = "unresponsive";
+
+    public static readonly IReadOnlyList<string> All = [Ended, NotReady, Unresponsive];
+}
+
+/// <summary>
+/// One go as the session host vouches for it: everything a host entry (<see cref="AppHostGo"/>) is made from, and
+/// the only thing one is made from. Whoever has a session's report asks the host for this; where the host doesn't
+/// vouch (a report passed along and changed, a go that was only looked at, one never driven) there is none.
+/// </summary>
+internal interface IAppVouched
+{
+    string InvocationId { get; }
+    string SessionId { get; }
+    string RunId { get; }
+    string TaskId { get; }
+    string AttemptId { get; }
+    /// <summary>A <see cref="CheckPurpose"/>.</summary>
+    string Purpose { get; }
+    string Commit { get; }
+    string Tree { get; }
+    string Profile { get; }
+    /// <summary>The <see cref="AppPinned.Identity"/> the go was started for.</summary>
+    string Identity { get; }
+    /// <summary>The build the host made and the process it started, by their digests; null where there was none (an application that never started has no process).</summary>
+    string? Build { get; }
+    string? Process { get; }
+    /// <summary>An <see cref="AppCleanup"/>, after the session was stopped.</summary>
+    string Cleanup { get; }
+    /// <summary>The host's own count of its goes: a later go has a greater one.</summary>
+    long Sequence { get; }
+    /// <summary>An <see cref="AppHostTrouble"/>; null for a go that went as a go does.</summary>
+    string? Trouble { get; }
+}
+
 /// <summary>
 /// What the host itself says of one go of a driver it started: which go, of what, and what answered. Made from the
 /// session the host ran (<see cref="Of"/>), never from anything a driver or an application delivered. Every go has a
@@ -218,11 +264,16 @@ internal sealed record AppRepair(bool Eligible, string Code, string Why, IReadOn
 /// <param name="Observed">What the host saw answer: the build it made and the process it started, by their digests; each null where it didn't see.</param>
 /// <param name="Sequence">Where the go comes among the goes the host started for this: a later go has a greater one. The host's own count, never when anything was delivered.</param>
 /// <param name="Cleanup">An <see cref="AppCleanup"/>: whether the host put away what it started.</param>
-internal sealed record AppHostGo(string InvocationId, string Commit, string Tree, string Profile, string Identity, AppObserved Observed, long Sequence, string Cleanup)
+/// <param name="RunId">The run, the task and the go at the task it was started for, with <paramref name="Purpose"/> (a <see cref="CheckPurpose"/>) what it was for.</param>
+/// <param name="Trouble">An <see cref="AppHostTrouble"/> where the host itself saw the application not run as it should; null for a go that went as a go does.</param>
+internal sealed record AppHostGo(string InvocationId, string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Tree, string Profile, string Identity, AppObserved Observed, long Sequence, string Cleanup, string? Trouble = null)
 {
+    /// <summary>The host's entry for a go it vouches for; null for one it doesn't, which is then no go at all.</summary>
+    public static AppHostGo? Of(IAppVouched? vouched) => null;   // shape only: it isn't there yet
+
     /// <summary>What <paramref name="report"/> says of the go the host ran for <paramref name="request"/>, as the host's <paramref name="sequence"/>th.</summary>
     public static AppHostGo Of(AppSessionRequest request, AppSessionReport report, long sequence) =>
-        new(report.InvocationId, report.Build?.Commit ?? "", report.Build?.Tree ?? "", request.Pinned.Spec.Profile, request.Pinned.Identity, report.Observed, sequence, report.Cleanup);
+        new(report.InvocationId, request.RunId ?? "", request.TaskId ?? "", request.AttemptId ?? "", request.Purpose ?? "", report.Build?.Commit ?? "", report.Build?.Tree ?? "", request.Pinned.Spec.Profile, request.Pinned.Identity, report.Observed, sequence, report.Cleanup);
 }
 
 /// <summary>
@@ -247,7 +298,8 @@ internal sealed record AppTarget(string RunId, string TaskId, string AttemptId, 
 /// digest of all of it, whether the result is held to it, and whether the approval no longer counts
 /// (<see cref="EngineeringReferences.Voided"/>). What is judged is held to these, whatever scenario a caller has in hand.
 /// </summary>
-internal sealed record AppHeld(string Id, int Version, string Digest, bool Required, bool Voided)
+/// <param name="Identity">What the run recorded it was approved to run with (<see cref="ScenarioRef.Identity"/>); null where it recorded nothing, and then nothing of it is judged.</param>
+internal sealed record AppHeld(string Id, int Version, string Digest, bool Required, bool Voided, string? Identity = null)
 {
     /// <summary>What <paramref name="run"/> is held to or warned by now.</summary>
     public static IReadOnlyList<AppHeld> Of(EngineeringRun run) =>
@@ -269,17 +321,18 @@ internal sealed record AppAsked(AppPinned Scenario, string? Environment = null);
 /// <param name="Problem">A <see cref="FactProblem"/> when it can't be read.</param>
 internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = null, string? Why = null, string? Scenario = null, string? Invocation = null)
 {
-    public static AppObservation Of(AppEvidence evidence, string? scenario = null, string? invocation = null) => new(evidence, null, null, scenario, invocation);
+    /// <summary>Evidence as the go <paramref name="invocation"/> delivered it: which go that was is the caller's to say, always, and never read from the delivery.</summary>
+    public static AppObservation Of(AppEvidence evidence, string invocation, string? scenario = null) => new(evidence, null, null, scenario, invocation);
 
     /// <summary>
     /// What was delivered as <paramref name="delivered"/>, read strictly (<see cref="AppEvidence.Read"/>): something
     /// cut short, with anything after its end, of a version there is none of, with a property or an id twice, or with
     /// a property a verdict would be written in, is no evidence, and is kept as that with why.
     /// </summary>
-    public static AppObservation Read(string? delivered, string? scenario = null, string? invocation = null)
+    public static AppObservation Read(string? delivered, string invocation, string? scenario = null)
     {
         var read = AppEvidence.Read(delivered);
-        return read.Value is { } evidence ? Of(evidence, scenario, invocation) : new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation);
+        return read.Value is { } evidence ? Of(evidence, invocation, scenario) : new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation);
     }
 }
 

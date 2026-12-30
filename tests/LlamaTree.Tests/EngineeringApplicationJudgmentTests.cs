@@ -218,20 +218,20 @@ public class EngineeringApplicationJudgmentTests
         foreach (var ((delivered, problem), i) in table.Select((t, i) => (t, i)))
         {
             // Known to the host as this scenario's go: the scenario can't be judged, and is never a pass.
-            var placed = AppObservation.Read(delivered, Scenario, "go-1");
+            var placed = AppObservation.Read(delivered, "go-1", Scenario);
             Assert.True(placed.Evidence == null && placed.Problem == problem, $"Row {i}: {placed.Problem}: {placed.Why}");
             var result = Only(Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [placed])));
             Assert.True(result.State == AppFact.Inconclusive, $"Row {i}: {result.State}");
             Assert.Equal(AppReason.Unreadable, Assert.Single(result.Rejected).Code);
 
             // Of nobody knows which scenario, beside a whole go that passed: it may be of this one, so the pass is not all that is known.
-            var loose = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Read(delivered), AppObservation.Of(Seen(Feature, Candidate(), "go-2"))]));
+            var loose = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Read(delivered, "go-1"), Delivered(Seen(Feature, Candidate(), "go-2"))]));
             Assert.True(Only(loose).State == AppFact.Inconclusive, $"Row {i}: {Only(loose).State}");
             Assert.Contains(AppReason.Unattributed, Codes(Only(loose)));
             Assert.Equal(AppReason.Unreadable, Assert.Single(loose.Unplaced).Code);
         }
         // The control: the same text unchanged is read and passes.
-        Assert.Equal(AppFact.Passed, Only(Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Read(json, Scenario, "go-1")]))).State);
+        Assert.Equal(AppFact.Passed, Only(Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Read(json, "go-1", Scenario)]))).State);
     }
 
     // ---- of exactly what was asked about ----
@@ -283,13 +283,13 @@ public class EngineeringApplicationJudgmentTests
         Assert.Equal((AppFact.Pending, AppReason.Foreign), (unknown.State, Assert.Single(unknown.Rejected).Code));
 
         // The host started the go for this scenario, and what came back says it is of another.
-        var renamed = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e with { Scenario = "invoices.total" }, Scenario, "go-9")]));
+        var renamed = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e with { Scenario = "invoices.total" }, "go-9", Scenario)]));
         Assert.Equal((AppFact.Pending, AppReason.Foreign), (Only(renamed).State, Assert.Single(Only(renamed).Rejected).Code));
-        var relabelled = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e, Scenario, "go-1")]));
+        var relabelled = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e, "go-1", Scenario)]));
         Assert.Equal((AppFact.Pending, AppReason.Foreign), (Only(relabelled).State, Assert.Single(Only(relabelled).Rejected).Code));
 
         // A result of a scenario nobody asked about is kept apart, and the one asked about is still missing.
-        var stray = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e with { Scenario = "invoices.total" })]));
+        var stray = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [Delivered(e with { Scenario = "invoices.total" })]));
         Assert.Equal(AppFact.Pending, Only(stray).State);
         Assert.Equal(AppReason.Foreign, Assert.Single(stray.Unplaced).Code);
     }
@@ -516,7 +516,7 @@ public class EngineeringApplicationJudgmentTests
             Seen(second, Candidate(), "go-3"), Seen(Feature, Candidate(Hex('d'), Hex('3')), "go-4"),
         ];
         AppJudgment Judged(IEnumerable<AppAsked> scenarios, IEnumerable<AppEvidence> delivered) =>
-            Ask(new AppJudgeRequest(true, [.. scenarios], Candidate(), [.. delivered.Select(e => AppObservation.Of(e))]));
+            Ask(new AppJudgeRequest(true, [.. scenarios], Candidate(), [.. delivered.Select(e => Delivered(e))]));
 
         var said = Said(Judged([new AppAsked(Feature), new AppAsked(second)], seen));
 
@@ -533,7 +533,7 @@ public class EngineeringApplicationJudgmentTests
     [Fact]
     public void Two_scenarios_under_one_name_are_not_judged()
     {
-        var judgment = Ask(new AppJudgeRequest(true, [new AppAsked(Feature), new AppAsked(Pinned(AppIntent.Refactor))], Candidate(), [AppObservation.Of(Seen(Feature, Candidate(), "go-1"))]));
+        var judgment = Ask(new AppJudgeRequest(true, [new AppAsked(Feature), new AppAsked(Pinned(AppIntent.Refactor))], Candidate(), [Delivered(Seen(Feature, Candidate(), "go-1"))]));
 
         var result = Only(judgment);
         Assert.Equal((AppFact.Inconclusive, AppReason.DuplicateScenario), (result.State, Assert.Single(Codes(result))));

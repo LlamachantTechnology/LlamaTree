@@ -28,7 +28,7 @@ public class EngineeringApplicationJudgmentReviewTests
     }
 
     private static AppJudgment Asked(AppPinned pinned, AppTarget target, IEnumerable<AppEvidence> seen, AppTarget starting, IEnumerable<AppEvidence> before) =>
-        Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target, [.. seen.Select(e => AppObservation.Of(e))], starting, [.. before.Select(e => AppObservation.Of(e))]));
+        Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target, [.. seen.Select(e => Delivered(e))], starting, [.. before.Select(e => Delivered(e))]));
 
     // ---- an outage is not the application failing ----
 
@@ -211,7 +211,7 @@ public class EngineeringApplicationJudgmentReviewTests
         var target = Candidate().Hosting(Feature, "go-1");
         var seen = Seen(Feature, target, "go-1");
         AppScenarioResult With(IReadOnlyList<AppHeld>? approved) =>
-            Only(AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], target, [AppObservation.Of(seen)], Approved: approved)));
+            Only(AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], target, [Delivered(seen)], Approved: approved)));
         var exact = Assert.Single(Approving(Feature));
 
         Assert.Equal(AppFact.Passed, With([exact]).State);
@@ -244,13 +244,15 @@ public class EngineeringApplicationJudgmentReviewTests
     public void What_the_run_approved_is_read_from_its_references_with_what_no_longer_counts()
     {
         var mine = ScenarioRef.Of(Feature.Spec).Ref!;
+        mine.Identity = Feature.Identity;
         var theirs = ScenarioRef.Of(Pinned(s => s["id"] = "booking.second").Spec).Ref!;
         theirs.By = "worker:w-gone";
         var run = new EngineeringRun { References = new RunReferences { Scenarios = [mine, theirs] } };
 
         var approved = AppHeld.Of(run);
 
-        Assert.Equal([new AppHeld(Scenario, 1, Feature.Spec.Digest, true, false), new AppHeld("booking.second", 1, theirs.Digest, true, true)], approved);
+        // What each was approved to run with is the run's own word, and one kept without it has none.
+        Assert.Equal([new AppHeld(Scenario, 1, Feature.Spec.Digest, true, false, Feature.Identity), new AppHeld("booking.second", 1, theirs.Digest, true, true, null)], approved);
         Assert.Empty(AppHeld.Of(new EngineeringRun()));
     }
 

@@ -16,7 +16,7 @@ public class EngineeringApplicationJudgmentHostTests
     private static readonly AppPinned Feature = Pinned(AppIntent.Feature);
 
     private static AppJudgment Direct(AppTarget target, params AppEvidence[] seen) =>
-        AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], target, [.. seen.Select(e => AppObservation.Of(e))], Approved: Approving(Feature)));
+        AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], target, [.. seen.Select(e => Delivered(e))], Approved: Approving(Feature)));
 
     [Fact]
     public void Two_goes_each_with_a_build_of_its_own_are_both_goes_at_the_commit_asked_about()
@@ -117,19 +117,20 @@ public class EngineeringApplicationJudgmentHostTests
     }
 
     [Fact]
-    public void The_hosts_word_for_a_go_is_taken_from_the_session_it_ran()
+    public void The_hosts_word_for_a_go_is_made_only_of_a_go_the_host_vouches_for()
     {
-        var observed = new AppObserved(Started("go-1"), Built(Result, "go-1"));
-        var request = new AppSessionRequest("C:/repo", Result, Feature, AppSpecs.Trusted(), new ScenarioRef { Id = Feature.Spec.Id, Version = Feature.Spec.Version, Digest = Feature.Spec.Digest, Required = Feature.Spec.Required }, "go-1", new AppSessionLimits(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1)));
-        var report = new AppSessionReport("session-1", "go-1", AppSessionStage.Stopped, AppSessionOutcome.Ok, null, null, AppCompletion.Complete, AppCleanup.Complete, observed,
-            new AppSessionBuild(Result, ResultTree, null, null, null, 0, 12, null), null, null, [], [], "", "", 0, "", 0, 0, new Dictionary<string, long>(), "C:/sessions/1");
+        // What the host doesn't vouch for is no go at all: nothing to make an entry of.
+        Assert.Null(AppHostGo.Of(null));
+        // And an entry is made of nothing else: not of a session's report, which anyone can hold, pass along or collect before the session was stopped.
+        Assert.DoesNotContain(typeof(AppHostGo).GetMethods(), m => m.GetParameters().Any(p => p.ParameterType == typeof(AppSessionReport) || p.ParameterType == typeof(AppSessionRequest)));
 
-        var go = AppHostGo.Of(request, report, 3);
+        var vouched = Vouching(Feature, Candidate(), "go-1", 3);
+        var go = AppHostGo.Of(vouched);
 
-        Assert.Equal(new AppHostGo("go-1", Result, ResultTree, Profile, Feature.Identity, observed, 3, AppCleanup.Complete), go);
-        Assert.Equal(AppFact.Passed, Only(AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate() with { Goes = [go] }, [AppObservation.Of(Seen(Feature, Candidate(), "go-1"))], Approved: Approving(Feature)))).State);
-        // A session that built nothing is of no commit, so no evidence is a go at it.
-        var unbuilt = AppHostGo.Of(request, report with { Build = null, Observed = new AppObserved(null, null), Cleanup = AppCleanup.NotRun }, 3);
-        Assert.Equal(("", "", AppCleanup.NotRun), (unbuilt.Commit, unbuilt.Tree, unbuilt.Cleanup));
+        Assert.Equal(new AppHostGo("go-1", Run, TaskId, AttemptId, CheckPurpose.Candidate, Result, ResultTree, Profile, Feature.Identity, new AppObserved(Started("go-1"), Built(Result, "go-1")), 3, AppCleanup.Complete), go);
+        Assert.Equal(AppFact.Passed, Only(AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate() with { Goes = [go!] }, [Delivered(Seen(Feature, Candidate(), "go-1"))], Approved: Approving(Feature)))).State);
+        // What the host saw go wrong, and what it couldn't put away, come with it.
+        var ended = AppHostGo.Of(vouched with { Process = null, Trouble = AppHostTrouble.Ended, Cleanup = AppCleanup.Uncertain })!;
+        Assert.Equal((null, AppHostTrouble.Ended, AppCleanup.Uncertain), (ended.Observed.Process, ended.Trouble, ended.Cleanup));
     }
 }
