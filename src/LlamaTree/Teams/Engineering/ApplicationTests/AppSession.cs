@@ -505,6 +505,23 @@ internal sealed class AppSession : IAsyncDisposable
 
     private AppSessionLimits Limits => request.Limits;
 
+    /// <summary>
+    /// How long one limited part has taken, by the session's own clock. A limit is held by this as well as by a
+    /// timer: when what was waited for ends, the clock is asked, and a part that took its limit or longer was out
+    /// of time whatever it then ended as. A timer alone loses to whatever ends in the moment it fires.
+    /// </summary>
+    private TimeSpan Elapsed(string what, Stopwatch watch) => host.Clock?.Invoke(what, watch.Elapsed) ?? watch.Elapsed;
+
+    /// <summary>Whether preparing is out of time now, said as that: asked as the session would become prepared, so one that got there just as its time was up is not prepared.</summary>
+    private bool PreparedLate(Stopwatch watch)
+    {
+        if (Elapsed("prepare", watch) < Limits.Preparing) return false;
+        lease?.Dispose();
+        lease = null;
+        End(AppSessionOutcome.Unavailable, AppSessionReason.PrepareTimeout, $"The session was not prepared within {Limits.Preparing.TotalSeconds:N0} s.");
+        return true;
+    }
+
     // ---------------------------------------------------------------- prepare
 
     /// <summary>
@@ -744,7 +761,7 @@ internal sealed class AppSession : IAsyncDisposable
             folders = made;
             foreach (var folder in new[] { made.Copy, made.Store, made.Home, made.Temp, made.Driver, made.Packages }) if (!joined || folder != made.Copy) Directory.CreateDirectory(folder);
             host.Store.Write(Record(AppSessionRecorded.Prepared));
-            if (joined) { Reach(AppSessionStage.Prepared); return; }
+            if (joined) { if (!PreparedLate(watch)) Reach(AppSessionStage.Prepared); return; }
 
             // The commit's files, written out through an index of the session's own: the repository's index, folder and branches aren't involved.
             index = Path.Combine(root, "copy.index");
@@ -763,7 +780,7 @@ internal sealed class AppSession : IAsyncDisposable
             }
             var written = await GitService.RunAsync(request.Repo, ["checkout-index", "-a", "-u"], environment: env, timeout: Limits.Preparing, ct: token);
             if (!written.Ok) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "The commit's files couldn't be written out to build: " + written.Error.Trim()); return; }
-            Reach(AppSessionStage.Prepared);
+            if (!PreparedLate(watch)) Reach(AppSessionStage.Prepared);
         }
         catch (OperationCanceledException) when (bound.IsCancellationRequested && !ct.IsCancellationRequested && !stopping.IsCancellationRequested)
         {
@@ -824,13 +841,15 @@ internal sealed class AppSession : IAsyncDisposable
                     builder = started;
                 }
                 finally { acting.Release(); }
+                var building = Stopwatch.StartNew();
                 builder.Ask();   // nothing to ask a build: one that waits for an answer ends rather than hangs
                 program = builder.Executable;
                 identity = Canonical.Digest("appBuildCommand", new JsonObject
                 {
                     ["executable"] = program, ["executableDigest"] = command.Digest, ["arguments"] = FactRules.Array(command.Arguments), ["environment"] = AppSessionEnvironment.Digest(environment),
                 });
-                var within = await Task.WhenAny(builder.Exited, Task.Delay(Limits.Build, linked.Token)) == builder.Exited;
+                // In time only when it ended before the timer and the clock agrees: a build that ends just as its time is up was not built in time.
+                var within = await Task.WhenAny(builder.Exited, Task.Delay(Limits.Build, linked.Token)) == builder.Exited && Elapsed("build", building) < Limits.Build;
                 exit = builder.ExitCode;
                 // Whatever the build left running is the session's, and is ended with it: nothing of it holds the copy while the application runs.
                 var left = await builder.StopAsync(TimeSpan.Zero, Limits.Cleanup);
@@ -1055,7 +1074,7 @@ internal sealed class AppSession : IAsyncDisposable
                     else End(AppSessionOutcome.StartupFailed, AppSessionReason.EarlyExit, $"The application ended with {app.ExitCode} before it was ready. It wrote: {app.Error.End()} {app.Output.End(200)}".TrimEnd());
                     return this;
                 }
-                if (watch.Elapsed >= Limits.Startup)
+                if (Elapsed("startup", watch) >= Limits.Startup)
                 {
                     End(AppSessionOutcome.StartupFailed, AppSessionReason.StartupTimeout, $"The application was not ready within {Limits.Startup.TotalSeconds:N1} s{(last != null ? $" ({last})" : reported == null && listens ? ": it never said where it listens" : "")}.");
                     return this;
@@ -1086,6 +1105,8 @@ internal sealed class AppSession : IAsyncDisposable
                 }
                 // And the copy, once, now that it answers: still what was built.
                 if (CopyChanged()) { End(AppSessionOutcome.UnprovenTarget, AppSessionReason.TargetChanged, "The copy is no longer, file for file, what was built as the application started: what runs can't be said to be that build."); return this; }
+                // Ready only within its time: one that said who it is just as the time was up goes round once more, and is said to be out of time.
+                if (Elapsed("startup", watch) >= Limits.Startup) { last = "it said who it is only as its time was up"; continue; }
                 readiness ??= new AppSessionReadiness(null, null, null, AppListener.NotApplicable, [], false, "notObservable");
                 observed = observed with
                 {
@@ -1130,6 +1151,7 @@ internal sealed class AppSession : IAsyncDisposable
             using var whenTold = limit.Token.Register(() => told.TrySetResult());
             driven = true;
             limit.CancelAfter(Limits.Interaction);
+            var sinceDriven = Stopwatch.StartNew();
             var driving = Task.Run(() => driver(bound, limit.Token), CancellationToken.None);
             var first = await Task.WhenAny(driving, app.Exited, told.Task);
             var exited = first == app.Exited;
@@ -1140,7 +1162,7 @@ internal sealed class AppSession : IAsyncDisposable
             }
             (string Outcome, string Reason, string Why)? stopped = exited ? (AppSessionOutcome.Incomplete, AppSessionReason.ExitedDuringExercise, $"The application ended ({app.ExitCode}) while it was being driven. It wrote last: {app.Error.End()}")
                 : linked.IsCancellationRequested ? (AppSessionOutcome.Interrupted, AppSessionReason.Cancelled, "Stopped while the application was being driven.")
-                : first != driving ? (AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, $"The driver was stopped after {Limits.Interaction.TotalSeconds:N0} s without finishing.") : null;
+                : first != driving || limit.IsCancellationRequested || Elapsed("interaction", sinceDriven) >= Limits.Interaction ? (AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, $"The driver was stopped after {Limits.Interaction.TotalSeconds:N0} s without finishing.") : null;
             if (!driving.IsCompleted)
             {
                 // Told to stop, and it took no notice: nobody waits for it any longer. Whatever it throws one day is looked at here and dropped.
