@@ -133,13 +133,13 @@ internal sealed record AppInvocation(string Reservation, string InvocationId, st
     /// <summary>What keeps this from being a whole reservation, in words; null when it is one.</summary>
     public string? Problem =>
         !FactRules.Id(Reservation) || !FactRules.Id(InvocationId) || !FactRules.Id(RunId) || !FactRules.Id(TaskId) || !FactRules.Id(AttemptId) ? "The reservation, the driver's go, the run, the task and the go at the task are each named by an id."
-        : !CheckPurpose.All.Contains(Purpose) ? $"\"{Purpose}\" is not something a go is for."
+        : !CheckPurpose.All.Contains(Purpose) ? "What the go is for (its purpose) is not something a go is for."
         : !GitIds.Full(Commit) ? "The commit is not a full object id: a short name or a branch is not an identity."
         : !FactRules.Name(Scenario) || ScenarioVersion <= 0 || !Canonical.IsDigest(Spec) ? "The scenario is named with a version of 1 or more and by its digest as approved."
         : LandingId != null && !FactRules.Id(LandingId) ? "The landing is not named by its id."
         : Purpose == CheckPurpose.Landing != (LandingId != null) ? "Which landing it is of is said exactly for a go at what would land."
         : Go <= 0 ? "Which go it is has to be 1 or more."
-        : !InvocationState.All.Contains(State) ? $"\"{State}\" is not somewhere a go stands."
+        : !InvocationState.All.Contains(State) ? "Where the go stands (its state) is not somewhere a go stands."
         : State == InvocationState.Finished != (EvidenceId != null) || EvidenceId == null != (Evidence == null) ? "A go's evidence is named, by its id and its fingerprint, exactly when it is finished."
         : EvidenceId != null && (!FactRules.Id(EvidenceId) || !Canonical.IsDigest(Evidence)) ? "The evidence is named by its id and its fingerprint."
         : State == InvocationState.Interrupted != (Why != null) ? "Why it was interrupted is said exactly when it was."
@@ -212,7 +212,7 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     public const int MaxLeases = 50, MaxWatches = 200, MaxCursors = 2000, MaxRepairs = 1000, MaxActions = 1000, MaxInvocations = 2000, MaxReceipts = 1000;
 
     /// <summary>The most that is remembered of what was forgotten. Reached, nothing more is forgotten (<see cref="JournalCode.Full"/>): none of it is ever dropped to make room.</summary>
-    public const int MaxForgotten = 5000;
+    public const int MaxForgotten = Facts.FactObject.MaxItems;
 
     /// <summary>What was settled and forgotten, each by its id and digest: never issued again.</summary>
     public IReadOnlyList<Tombstone> Forgotten { get; init; } = [];
@@ -243,7 +243,8 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     /// </summary>
     public IReadOnlyList<(string Kind, string Id, string Next)> Unfinished() =>
     [
-        .. Repairs.Where(r => r.Outcome == RepairOutcome.Reserved).Select(r => (RepairIntent.Record, r.IntentId, JournalNext.FindOrStartChild)),
+        // Reserved, or started with nobody having said the child is there: its child is looked for, and made only by whoever is told to (BeginRepair).
+        .. Repairs.Where(r => r.Outcome == RepairOutcome.Reserved || r.Outcome == RepairOutcome.Started && Start(r.IntentId) is not { ChildSeen: true }).Select(r => (RepairIntent.Record, r.IntentId, JournalNext.FindOrStartChild)),
         .. Actions.Where(a => JournalNext.Of(a) != JournalNext.Nothing).Select(a => (ActionIntent.Record, a.OperationId, JournalNext.Of(a))),
         .. Invocations.Where(i => i.State is InvocationState.Reserved or InvocationState.Started).Select(i => (AppInvocation.Record, i.Reservation, i.State == InvocationState.Reserved ? JournalNext.Start : JournalNext.MarkInterrupted)),
     ];
@@ -265,7 +266,15 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         ["invocations"] = Sorted(Invocations, i => i.Reservation, i => i.ToJson()),
         // In the order they were given: the oldest are the first to go.
         ["receipts"] = new JsonArray([.. Receipts.Select(r => (JsonNode)new JsonObject { ["actor"] = r.Actor, ["requestId"] = r.RequestId, ["body"] = r.Body, ["subject"] = r.Subject, ["revision"] = r.Revision })]),
+        ["forgotten"] = Sorted(Forgotten, t => t.Kind + "\n" + t.Id, Written),
+        ["seen"] = Sorted(Seen, t => t.Kind + "\n" + t.Id, Written),
+        ["starts"] = Sorted(Starts, s => s.IntentId, s => new JsonObject { ["intent"] = s.IntentId, ["lease"] = s.Lease, ["holder"] = s.Holder, ["epoch"] = s.Epoch, ["childSeen"] = s.ChildSeen }),
+        ["sent"] = Sorted(Sent, s => s.OperationId, s => new JsonObject { ["operation"] = s.OperationId, ["token"] = s.Token, ["answer"] = s.Answer }),
+        ["unreconciled"] = Unreconciled,
     };
+
+    private static JsonNode Written(Tombstone t) => new JsonObject { ["kind"] = t.Kind, ["id"] = t.Id, ["digest"] = t.Digest, ["state"] = t.State, ["other"] = t.Other };
+    private static Tombstone Tomb(FactObject t) => new(t.Text("kind", 40), t.Text("id", 400), t.Text("digest", 80), t.Text("state", 40), t.TextOrNull("other", 400));
 
     /// <summary>The file's text: what it holds, and a digest of that (<see cref="Canonical.Digest"/>), by which a file that was cut short or changed by hand is known.</summary>
     public string ToText()
@@ -305,13 +314,18 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         var actions = o.List("actions", a => Part(a, ActionIntent.Read(Raw(a))));
         var invocations = o.List("invocations", AppInvocation.Read);
         var receipts = o.List("receipts", r => new JournalReceipt(r.Text("actor", MaxName), r.Text("requestId", MaxName), r.Text("body", 80), r.TextOrNull("subject"), r.Long("revision")));
+        var (forgotten, seen) = (o.List("forgotten", Tomb), o.List("seen", Tomb));
+        var starts = o.List("starts", s => new RepairStart(s.Text("intent", 400), s.Text("lease", MaxName), s.Text("holder", MaxName), s.Long("epoch", 1), s.Bool("childSeen")));
+        var sent = o.List("sent", s => new DispatchNote(s.Text("operation", 400), s.Text("token", 80), s.TextOrNull("answer", MaxValue)));
+        var unreconciled = o.Bool("unreconciled");
         var digest = o.Text("digest", 80);
-        var state = new JournalState(revision, epoch, leases, watches, cursors, repairs, actions, invocations, receipts, recovered);
+        var state = new JournalState(revision, epoch, leases, watches, cursors, repairs, actions, invocations, receipts, recovered) { Forgotten = forgotten, Seen = seen, Starts = starts, Sent = sent, Unreconciled = unreconciled };
         // What it holds, written again in the one form, must come to the digest kept with it: a file that parses and was cut, joined or edited doesn't.
         var said = state.Said();
         if (Canonical.Digest(Kind, said) != digest) throw new FactRefused(FactProblem.Fingerprint, "The engineering journal doesn't hold what its digest was made of: it was cut short or changed since it was written.");
         var twice = FactRules.Twice(leases, l => l.Name) ?? FactRules.Twice(watches, w => w.Link.Fingerprint) ?? FactRules.Twice(cursors, c => c.Name) ?? FactRules.Twice(repairs, r => r.IntentId)
-            ?? FactRules.Twice(actions, a => a.OperationId) ?? FactRules.Twice(invocations, i => i.Reservation);
+            ?? FactRules.Twice(actions, a => a.OperationId) ?? FactRules.Twice(invocations, i => i.Reservation) ?? FactRules.Twice(forgotten, t => t.Kind + " " + t.Id)
+            ?? FactRules.Twice(seen, t => t.Kind + " " + t.Id) ?? FactRules.Twice(starts, s => s.IntentId) ?? FactRules.Twice(sent, s => s.OperationId);
         if (twice != null) throw o.NotWhole($"{twice} is kept twice.");
         return state;
     });
@@ -324,9 +338,13 @@ internal static class JournalNext
     public const string Nothing = "nothing";
     /// <summary>An action that was kept and never noted as sent: note it as sent (<see cref="EngineeringJournal.Dispatching"/>), and only when that was kept, send it.</summary>
     public const string Send = "send";
-    /// <summary>An action that was noted as sent, or of which that isn't known: read the host first. It is never sent again on what is kept alone.</summary>
+    /// <summary>An action that was noted as sent, or of which that isn't known: read the host first, and say confirmed (with what was read) or unknown. It is never sent again on what is kept alone, and never said to have failed for not being seen.</summary>
     public const string ReadBack = "readBack";
-    /// <summary>A repair that was reserved: look for the run with the id reserved for it, and start that run only if there is none.</summary>
+    /// <summary>
+    /// A repair that was reserved, or started with nobody having said its child is there: hold the repairs' lease, ask
+    /// <see cref="EngineeringJournal.BeginRepair"/>, and only on its yes look for the run with the id reserved for the
+    /// child, make it only if there is none, and say so (<see cref="EngineeringJournal.RepairChildSeen"/>).
+    /// </summary>
     public const string FindOrStartChild = "findOrStartChild";
     /// <summary>A driver's go that was reserved: note it as started (<see cref="EngineeringJournal.BeginInvocation"/>), and only when that was kept, start it.</summary>
     public const string Start = "start";

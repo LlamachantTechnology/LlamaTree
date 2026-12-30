@@ -1,5 +1,9 @@
 using LlamaTree.Teams.Engineering.ApplicationTests;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using LlamaTree.Teams.Engineering.Facts;
+using LlamaTree.Teams.Engineering.Journal;
 using LlamaTree.Teams.Engineering.PullRequests;
 
 namespace LlamaTree.Teams.Engineering;
@@ -83,11 +87,11 @@ internal sealed class AppEvidenceRef
     public string? Problem =>
         !FactRules.Id(EvidenceId) || !FactRules.Id(InvocationId) || !FactRules.Id(RunId) || !FactRules.Id(TaskId) || !FactRules.Id(AttemptId) ? "The evidence, the driver's go, the run, the task and the go at the task are each named by an id."
         : !Canonical.IsDigest(Fingerprint) || !Canonical.IsDigest(Spec) ? "The evidence and the scenario are named by a fingerprint and a digest."
-        : !CheckPurpose.All.Contains(Purpose) ? $"\"{Purpose}\" is not something a go is for."
+        : !CheckPurpose.All.Contains(Purpose) ? "What the go was for (its purpose) is not something a go is for."
         : !GitIds.Full(Commit) || !GitIds.Full(Tree) ? "The commit and its tree are full object ids."
         : !FactRules.Name(Scenario) || ScenarioVersion <= 0 ? "The scenario is named with a version of 1 or more."
         : Purpose == CheckPurpose.Landing != (LandingId != null) || LandingId != null && !FactRules.Id(LandingId) ? "Which landing it is of is said, by its id, exactly for a go at what would land."
-        : !AppCompletion.All.Contains(Completion) ? $"\"{Completion}\" is not a way a go ends."
+        : !AppCompletion.All.Contains(Completion) ? "How the go ended (its completion) is not a way a go ends."
         : null;
 }
 
@@ -171,7 +175,15 @@ internal sealed class RunReferences
 /// was, and the same id with other contents is refused. It carries ids and digests only, since what was asked is
 /// kept with the answer.
 /// </summary>
-internal abstract record ReferenceCommand(string RequestId, string Actor) : EngineeringCommand(RequestId);
+internal abstract record ReferenceCommand(string RequestId, string Actor) : EngineeringCommand(RequestId)
+{
+    /// <summary>
+    /// What the run keeps of this command with its answer, to know the same request sent again from another under
+    /// the same id: null for the command as it is (they are small), or something smaller that is different whenever
+    /// the command is.
+    /// </summary>
+    public virtual string? ReceiptBody() => null;
+}
 
 /// <summary>The person links the run to a pull request (<paramref name="Link"/>, a <see cref="PrLink.Fingerprint"/>), or with null unlinks it; or LlamaTree puts the confirmed link in place of the pending one it made.</summary>
 /// <param name="ExpectedRevision">The references' revision as the caller read it.</param>
@@ -183,7 +195,15 @@ internal sealed record LinkPullRequest(string RequestId, string Actor, int Expec
 internal sealed record ApproveScenario(string RequestId, string Actor, int ExpectedRevision, ScenarioRef Scenario) : ReferenceCommand(RequestId, Actor);
 
 /// <summary>LlamaTree records what was seen of the running application, by reference, for one go at a task under the plan as it stood.</summary>
-internal sealed record RecordAppEvidence(string RequestId, string Actor, int PlanRevision, string AttemptId, IReadOnlyList<AppEvidenceRef> Evidence) : ReferenceCommand(RequestId, Actor);
+internal sealed record RecordAppEvidence(string RequestId, string Actor, int PlanRevision, string AttemptId, IReadOnlyList<AppEvidenceRef> Evidence) : ReferenceCommand(RequestId, Actor)
+{
+    /// <summary>Which go, how many pieces and one digest of them all: the references are kept once, in the run's references, and not a second time with the answer.</summary>
+    public override string ReceiptBody() => nameof(RecordAppEvidence) + JsonSerializer.Serialize(new
+    {
+        RequestId, Actor, PlanRevision, AttemptId, Evidence.Count,
+        Digest = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(Evidence, EngineeringRun.Json)))),
+    }, EngineeringRun.Json);
+}
 
 /// <summary>LlamaTree links the run to the child reserved to repair what it published, before that child is started.</summary>
 internal sealed record LinkChild(string RequestId, string Actor, ChildRef Child) : ReferenceCommand(RequestId, Actor);
@@ -204,9 +224,6 @@ internal static class EngineeringReferences
         EvidenceChanged = "evidence_changed", ReservationTaken = "reservation_taken", UnknownChild = "unknown_child", WrongOutcome = "wrong_outcome",
         InvalidReference = "invalid_reference", TooMany = "too_many", RepairsOutstanding = "repairs_outstanding";
 
-    public static IReadOnlyList<ScenarioRef> Missing(EngineeringRun run, string purpose, string commit, string attemptId) => Missing(run, purpose, commit);
-    public static bool Voided(EngineeringRun run, ScenarioRef scenario) => false;
-
     /// <summary>The most pieces of evidence one command carries.</summary>
     public const int MaxBatch = 50;
 
@@ -223,6 +240,9 @@ internal static class EngineeringReferences
             return No(RequestRequired, "A change to what a run refers to has a request id of its own, so that the same request sent again is known for it.");
         if (run.References is { Version: > RunReferences.CurrentVersion })
             return No(InvalidReference, "This run's references were written by a newer LlamaTree. They are left as they are.");
+        // Before anything is said about the command, and before anything of it is kept: a reference is an id or a digest, and nothing in the shape of a credential is either.
+        if (JournalSecrets.In(JsonSerializer.SerializeToNode(command, command.GetType(), EngineeringRun.Json)))
+            return No(InvalidReference, "Something in that has the shape of a credential. A run refers to things by id and digest only; nothing of it was kept.");
         return command switch
         {
             LinkPullRequest c => Link(run, c),
@@ -239,17 +259,47 @@ internal static class EngineeringReferences
         run.References == null ? [] : [.. run.References.Scenarios.GroupBy(s => s.Id, StringComparer.Ordinal).Select(g => g.Last())];
 
     /// <summary>
+    /// Whether the approval no longer counts: it was given by someone who designs tests, and that worker has since
+    /// been given a role, or a go at a task, that writes the change. Whoever writes the change doesn't decide what it
+    /// is held to, whichever of the two came first. The scenario is not dropped (what was required stays required,
+    /// and stays missing) until someone who may approves it again.
+    /// </summary>
+    public static bool Voided(EngineeringRun run, ScenarioRef scenario)
+    {
+        if (scenario.By is not { } by || !by.StartsWith("worker:", StringComparison.Ordinal)) return false;
+        return run.Worker(by["worker:".Length..]) is not { } worker || WritesChange(run, worker);
+    }
+
+    private static bool WritesChange(EngineeringRun run, EngineeringWorker worker)
+    {
+        bool Writes(string? roleId) => run.Roles.FirstOrDefault(r => r.Id == roleId) is not { Writes: false };
+        return Writes(worker.RoleId) || run.Attempts.Any(a => a.WorkerId == worker.Id && Writes(a.RoleId ?? worker.RoleId));
+    }
+
+    /// <summary>
     /// The required scenarios, as approved now, that nothing kept shows a go at to its end for
-    /// <paramref name="purpose"/> on <paramref name="commit"/>. A go that was cut off, one of another commit (the same
-    /// files under another commit are another commit) and one of an earlier version show nothing. Missing stays
+    /// <paramref name="purpose"/> on <paramref name="commit"/>, in the go that stands now: for the candidate, the
+    /// go each task is at (what an earlier go at the task saw is not this go's, even at the same commit); for what
+    /// would land, the latest go at landing; for the starting commit, any. A go that was cut off, one of another
+    /// commit (the same files under another commit are another commit) and one of an earlier version show nothing,
+    /// and a scenario whose approval no longer counts (<see cref="Voided"/>) is shown by nothing. Missing stays
     /// missing: nothing here is ever filled in, and a run with no scenario approved is asked for none. That a go
     /// reached its end says nothing of what it saw: that is in the evidence, and is not this function's to read.
     /// </summary>
-    public static IReadOnlyList<ScenarioRef> Missing(EngineeringRun run, string purpose, string commit) =>
-    [
-        .. Approved(run).Where(s => s.Required && !run.References!.Evidence.Any(e =>
-            e.Scenario == s.Id && e.ScenarioVersion == s.Version && e.Spec == s.Digest && e.Purpose == purpose && e.Commit == commit && e.Completion == AppCompletion.Complete)),
-    ];
+    public static IReadOnlyList<ScenarioRef> Missing(EngineeringRun run, string purpose, string commit) => Missing(run, purpose, commit, null);
+
+    /// <summary>As <see cref="Missing(EngineeringRun, string, string)"/>, for the one go at a task <paramref name="attemptId"/> names, whether or not its task is still at it.</summary>
+    public static IReadOnlyList<ScenarioRef> Missing(EngineeringRun run, string purpose, string commit, string? attemptId)
+    {
+        bool OfThisGo(AppEvidenceRef e) =>
+            (attemptId != null ? e.AttemptId == attemptId : purpose is not (CheckPurpose.Candidate or CheckPurpose.Diagnostic) || run.TaskOf(e.TaskId)?.CurrentAttemptId == e.AttemptId)
+            && (purpose != CheckPurpose.Landing || run.Landings.LastOrDefault()?.Id == e.LandingId);
+        return
+        [
+            .. Approved(run).Where(s => s.Required && (Voided(run, s) || !run.References!.Evidence.Any(e =>
+                e.Scenario == s.Id && e.ScenarioVersion == s.Version && e.Spec == s.Digest && e.Purpose == purpose && e.Commit == commit && e.Completion == AppCompletion.Complete && OfThisGo(e)))),
+        ];
+    }
 
     private static RunReferences Own(EngineeringRun run) => run.References ??= new RunReferences();
 
@@ -263,10 +313,14 @@ internal static class EngineeringReferences
         // The person links and unlinks. LlamaTree by itself only puts a link in place of the one that is there (the draft it made, once it is read back).
         if (c.Actor != ReferenceActor.Person && !(c.Actor == ReferenceActor.Host && current != null && c.Link != null))
             return No(NotAllowed, "Only the person links a run to a pull request or unlinks it. Nothing was changed.");
-        if (run.Phase == RunPhase.Cancelled) return Stopped();
+        // A run that was stopped takes nothing more, except that the person may still take its link away.
+        if (run.Phase == RunPhase.Cancelled && !(c.Actor == ReferenceActor.Person && c.Link == null)) return Stopped();
         if (c.Replaces != current) return No(WrongLink, "The run's link is not the one this was decided on. Read it again; nothing was changed.");
         if ((run.References?.Revision ?? 0) != c.ExpectedRevision) return No(StaleReferences, "What the run refers to has changed since it was read. Read it again; nothing was changed.");
         if (c.Link == current) return There();
+        // A repair that is reserved or under way is of this link: its child would go on repairing a pull request the run no longer answers for.
+        if (run.References?.Children.Where(k => k.Outcome is RepairOutcome.Reserved or RepairOutcome.Started).Select(k => k.ChildRunId).ToList() is { Count: > 0 } outstanding)
+            return No(RepairsOutstanding, $"A repair of this pull request is still outstanding ({string.Join(", ", outstanding.Take(5))}{(outstanding.Count > 5 ? ", …" : "")}). The link stays until each is over (stopped, superseded, or ended); nothing was changed.");
         var own = Own(run);
         own.Link = c.Link;
         own.Revision++;
@@ -280,8 +334,7 @@ internal static class EngineeringReferences
     {
         if (actor == ReferenceActor.Person) return role == AppAuthorityRole.Owner;
         if (role != AppAuthorityRole.TestDesigner || !actor.StartsWith("worker:", StringComparison.Ordinal) || run.Worker(actor["worker:".Length..]) is not { } worker) return false;
-        bool Writes(string? roleId) => run.Roles.FirstOrDefault(r => r.Id == roleId) is not { Writes: false };
-        return !Writes(worker.RoleId) && !run.Attempts.Any(a => a.WorkerId == worker.Id && Writes(a.RoleId ?? worker.RoleId));
+        return !WritesChange(run, worker);
     }
 
     private static EngineeringResult Approve(EngineeringRun run, ApproveScenario c, DateTime now)
@@ -292,13 +345,23 @@ internal static class EngineeringReferences
         if (run.Phase == RunPhase.Cancelled) return Stopped();
         if (s.Problem is { } problem) return No(InvalidReference, problem);
         var current = Approved(run).FirstOrDefault(a => a.Id == s.Id);
-        if (current != null && current.Version == s.Version && current.Digest == s.Digest) return There();
+        var voided = current != null && Voided(run, current);
+        var again = current != null && current.Version == s.Version && current.Digest == s.Digest;
+        if (again && !voided) return There();
+        if (current != null && !again && c.Actor != ReferenceActor.Person)
+        {
+            // What the owner approved, the owner replaces; and what is required is asked less of by the person only.
+            if (current.Role == AppAuthorityRole.Owner)
+                return No(NotAllowed, $"The owner approved {s.Id} for this run. Another version of it is the owner's to approve; nothing was changed.");
+            if (current.Required && !s.Required)
+                return No(NotAllowed, $"{s.Id} is required for this run. Only the person makes a required scenario optional; nothing was changed.");
+        }
         if ((run.References?.Revision ?? 0) != c.ExpectedRevision) return No(StaleReferences, "What the run refers to has changed since the approver read it. Read it again and approve again; nothing was changed.");
         if (current != null && s.Version < current.Version) return No(StaleScenario, $"Version {current.Version} of {s.Id} is approved for this run. An earlier one doesn't come back.");
-        if (current != null && s.Version == current.Version) return No(ScenarioChanged, $"Version {s.Version} of {s.Id} is approved for this run with other contents. What was changed is another version.");
+        if (current != null && s.Version == current.Version && !again) return No(ScenarioChanged, $"Version {s.Version} of {s.Id} is approved for this run with other contents. What was changed is another version.");
         if (run.References is { Scenarios.Count: >= RunReferences.MaxScenarios }) return No(TooMany, $"A run keeps at most {RunReferences.MaxScenarios} approvals.");
         var own = Own(run);
-        own.Scenarios.Add(new ScenarioRef { Id = s.Id, Version = s.Version, Digest = s.Digest, Required = s.Required, Role = s.Role, Approval = s.Approval, At = now });
+        own.Scenarios.Add(new ScenarioRef { Id = s.Id, Version = s.Version, Digest = s.Digest, Required = s.Required, Role = s.Role, Approval = s.Approval, At = now, By = c.Actor });
         own.Revision++;
         return new EngineeringResult();
     }
@@ -327,8 +390,15 @@ internal static class EngineeringReferences
                 return No(LateAttempt, "That is not of the latest go at landing. What arrives for an earlier one is not recorded.");
             if (e.Purpose == CheckPurpose.Baseline && e.Commit != run.BaseCommit)
                 return No(InvalidReference, "Evidence of the starting commit is of the commit this run started from, and of no other.");
-            if (approved.FirstOrDefault(a => a.Id == e.Scenario) is not { } scenario)
-                return No(UnapprovedScenario, $"No scenario called {e.Scenario} is approved for this run. Nothing was recorded.");
+            // As the starting commit's is held to where the run started: the candidate's to the commit its go stands at, and what would land to the commit that landing is of.
+            if (e.Purpose == CheckPurpose.Candidate && (attempt.FrozenCommit ?? attempt.OutputCommit) != e.Commit)
+                return No(InvalidReference, attempt.FrozenCommit == null && attempt.OutputCommit == null
+                    ? "That go at the task has no commit of its own yet, so nothing seen can be of it. Nothing was recorded."
+                    : "Evidence of the candidate is of the commit its go at the task stands at, and of no other. Nothing was recorded.");
+            if (e.Purpose == CheckPurpose.Landing && run.Landings[^1].Commit != e.Commit)
+                return No(InvalidReference, "Evidence of what would land is of the commit that go at landing is of, and of no other. Nothing was recorded.");
+            if (approved.FirstOrDefault(a => a.Id == e.Scenario) is not { } scenario || Voided(run, scenario))
+                return No(UnapprovedScenario, $"No scenario called {e.Scenario} is approved for this run by someone whose approval counts. Nothing was recorded.");
             if (scenario.Version != e.ScenarioVersion || scenario.Digest != e.Spec)
                 return No(StaleScenario, $"That is of {e.Scenario} as it was, not as it is approved for this run now (version {scenario.Version}). Nothing seen of one version says anything of another.");
             var known = kept.Concat(add).ToList();

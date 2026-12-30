@@ -30,23 +30,61 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
     private static extern uint GetShortPathNameW(string path, StringBuilder buffer, uint size);
 
     /// <summary>A second way to <paramref name="target"/>: a junction on Windows (which any account can make), a symbolic link elsewhere. False when this account can't make one.</summary>
+    private static int Run(string program, params string[] arguments)
+    {
+        var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, program)) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var a in arguments) psi.ArgumentList.Add(a);
+        using var made = Process.Start(psi)!;
+        made.StandardOutput.ReadToEnd();
+        made.WaitForExit();
+        return made.ExitCode;
+    }
+
+    /// <summary>
+    /// A link at <paramref name="link"/> to the folder <paramref name="target"/> (a junction on Windows) that can be
+    /// gone through. False when this account can't make one, or the system won't follow one it made: some Windows
+    /// builds refuse to go through a junction an ordinary account made ("untrusted mount point"), and then nothing
+    /// reaches a folder that way, LlamaTree included.
+    /// </summary>
     internal static bool TryLink(string link, string target)
     {
         try
         {
-            if (!OperatingSystem.IsWindows())
-            {
-                Directory.CreateSymbolicLink(link, target);
-                return true;
-            }
-            var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-            foreach (var a in new[] { "/d", "/c", "mklink", "/J", link, target }) psi.ArgumentList.Add(a);
-            using var made = Process.Start(psi)!;
-            made.StandardOutput.ReadToEnd();
-            made.WaitForExit();
-            return made.ExitCode == 0 && Directory.Exists(link);
+            if (!OperatingSystem.IsWindows()) Directory.CreateSymbolicLink(link, target);
+            else if (Run("cmd.exe", "/d", "/c", "mklink", "/J", link, target) != 0 || !Directory.Exists(link)) return false;
+            Directory.GetFileSystemEntries(link);
+            return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            try { Directory.Delete(link); }
+            catch (Exception gone) when (gone is IOException or UnauthorizedAccessException) { }
+            return false;
+        }
+    }
+
+    /// <summary>A drive letter that stands for <paramref name="target"/> (subst) until what is returned is disposed; null when none could be had. Windows only.</summary>
+    internal static IDisposable? TrySubst(string target, out string root)
+    {
+        root = "";
+        if (!OperatingSystem.IsWindows()) return null;
+        for (var letter = 'Z'; letter >= 'G'; letter--)
+        {
+            var drive = letter + ":";
+            try
+            {
+                if (Directory.Exists(drive + @"\") || Run("subst.exe", drive, target) != 0) continue;
+                root = drive + @"\";
+                return new Substituted(drive);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
+        }
+        return null;
+    }
+
+    private sealed class Substituted(string drive) : IDisposable
+    {
+        public void Dispose() => Run("subst.exe", drive, "/D");
     }
 
     [Fact]
@@ -61,9 +99,16 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         // Reached through a link.
         var link = Path.Combine(temp.Path, "link");
         var linked = TryLink(link, repo);
-        output.WriteLine(linked ? "a link to the repository was made and tried" : "no link could be made by this account: not tried");
+        output.WriteLine(linked ? "a link to the repository was made and tried" : "no link that can be gone through could be made by this account on this system: not tried");
         if (linked) Assert.Equal(key, EngineeringJournal.ProjectKey(link));
-        Assert.True(linked || !OperatingSystem.IsWindows(), "A junction needs no rights on Windows: it should have been made.");
+
+        // Reached by a drive letter that stands for it (subst), as a mapped drive does.
+        using (var drive = TrySubst(repo, out var root))
+        {
+            output.WriteLine(drive != null ? "a substituted drive was made and tried" : "no drive letter could be substituted: not tried");
+            if (drive != null) Assert.Equal((key, key), (EngineeringJournal.ProjectKey(root), EngineeringJournal.ProjectKey(root + "src")));
+            Assert.True(drive != null || !OperatingSystem.IsWindows(), "subst needs no rights on Windows: a drive should have been had.");
+        }
 
         // A folder inside it is the same repository.
         Assert.Equal(key, EngineeringJournal.ProjectKey(Path.Combine(repo, "src")));
@@ -559,15 +604,20 @@ public class EngineeringJournalTempStoreReviewTests
         Directory.CreateDirectory(Path.Combine(checkout, "data"));
         var clock = new JournalClock(T0);
 
-        // The data folder is a link that leads into the checkout.
+        // The data folder is a link that leads into the checkout (where this account can make one the system follows),
+        // or is under a drive letter that stands for the checkout: either way it is inside.
         var link = Path.Combine(temp.Path, "profile");
-        if (EngineeringJournalReviewTests.TryLink(link, Path.Combine(checkout, "data")))
+        var ways = new List<string>();
+        if (EngineeringJournalReviewTests.TryLink(link, Path.Combine(checkout, "data"))) ways.Add(link);
+        using var drive = EngineeringJournalReviewTests.TrySubst(checkout, out var root);
+        if (drive != null) ways.Add(root + "data");
+        Assert.NotEmpty(ways);
+        foreach (var way in ways)
         {
-            var through = new EngineeringTempStore(link, clock);
+            var through = new EngineeringTempStore(way, clock);
             Assert.Contains("inside", Assert.Throws<InvalidOperationException>(() => through.Put("reply-draft", Words("x"), TimeSpan.FromMinutes(1), [checkout])).Message);
             Assert.False(Directory.Exists(Path.Combine(checkout, "data", EngineeringTempStore.FolderName)));
         }
-        else Assert.False(OperatingSystem.IsWindows(), "A junction needs no rights on Windows: it should have been made.");
 
         // Told which repository it serves, the store refuses by itself, whatever the caller passes; a folder inside the repository is as much inside.
         var knowing = new EngineeringTempStore(Path.Combine(checkout, "data"), clock, repository: Path.Combine(checkout, "data"));

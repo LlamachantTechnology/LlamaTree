@@ -87,10 +87,15 @@ public class EngineeringJournalTempStoreTests
         clock.Pass(TimeSpan.FromMinutes(1));
         Assert.Null(store.Read(second.Id));
 
-        // Another window can't count from when it was made. A time of day before that is a clock that was moved: it is withheld and deleted, never kept longer.
+        // Another window can't count from when it was made. A time of day well before that is a clock that was moved: it is withheld,
+        // and (since the review) left where it is for when the clock is right again, when it ends at the time written in it and not later.
         var third = store.Put("reply-draft", Words("third"), TimeSpan.FromMinutes(10));
+        var other = new EngineeringTempStore(temp.Path, clock);
         clock.Set(third.CreatedAt.AddHours(-1));
-        Assert.Null(new EngineeringTempStore(temp.Path, clock).Read(third.Id));
+        Assert.Null(other.Read(third.Id));
+        Assert.Single(Directory.GetFiles(store.Folder));
+        clock.Set(third.ExpiresAt);
+        Assert.Null(other.Read(third.Id));
         Assert.Empty(Directory.GetFiles(store.Folder));
     }
 

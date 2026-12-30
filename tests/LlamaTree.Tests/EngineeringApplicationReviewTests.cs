@@ -103,7 +103,7 @@ public class EngineeringApplicationReviewTests
 
         // Evidence of what would land is of the commit that go at landing is of.
         run.Run.Landings.Add(new EngineeringLanding { Id = "landing-1", Commit = FactFixtures.Evidence().Base });
-        var landed = Another(run.Run, 3, e => e with { Purpose = CheckPurpose.Landing, LandingId = "landing-1" });
+        var landed = Another(run.Run, 3, e => e with { Purpose = CheckPurpose.Landing, LandingId = "landing-1", Target = e.Base });
         Refused(EngineeringReferences.InvalidReference, await run.SendAsync(Seen(run.Run, "seen-3", landed)));
         run.Run.Landings[^1].Commit = Commit;
         Assert.Single(EngineeringReferences.Missing(run.Run, CheckPurpose.Landing, Commit));

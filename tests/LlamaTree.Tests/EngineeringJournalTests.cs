@@ -728,8 +728,12 @@ public class EngineeringJournalTests
         Ok(journal.Reserve(other with { Head = repair.Head, ChildRunId = "run9", Reservations = ["reservation-9"] }));
 
         Refused(JournalCode.WrongState, journal.Repair(repair.IntentId, RepairOutcome.Repaired));    // not before it was started
-        Ok(journal.Repair(repair.IntentId, RepairOutcome.Started));
-        Assert.True(Ok(journal.Repair(repair.IntentId, RepairOutcome.Started)).Replayed);
+        // Started is said by being told to start its child, once, under the repairs' lease (since the review), and no other way.
+        var lease = Ok(journal.Acquire("repairs", "window-a", TimeSpan.FromSeconds(30))).Lease!;
+        Refused(JournalCode.WrongState, journal.Repair(repair.IntentId, RepairOutcome.Started));
+        Assert.Equal(repair.ChildRunId, Ok(journal.BeginRepair(repair.IntentId, lease)).Subject);
+        Refused(JournalCode.WrongState, journal.BeginRepair(repair.IntentId, lease));
+        Assert.Equal(RepairOutcome.Started, journal.Read().State.Repair(repair.IntentId)!.Outcome);
         Refused(JournalCode.WrongState, journal.Repair(repair.IntentId, RepairOutcome.Reserved));
         Refused(JournalCode.Invalid, journal.Repair(repair.IntentId, RepairOutcome.Superseded));     // superseded says by what
         Ok(journal.Repair(repair.IntentId, RepairOutcome.Unresolved));

@@ -177,9 +177,12 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
     /// anything else (or found there), the parent is linked to the child reserved for it, the child run is looked for
     /// by that id and made only if it isn't there, and then the repair is noted as started, in the journal and on the parent.
     /// </summary>
+    private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);
+
     private static async Task DeliverAsync(TempFolder temp, FaultPlan plan, RepairIntent delivered, List<string> made)
     {
-        var journal = Open(temp, files: new FaultyFiles(plan));
+        var clock = new JournalClock(T0);
+        var journal = Open(temp, clock, new FaultyFiles(plan));
         var store = new EngineeringStore(temp.Path);
         await using var parent = new EngineeringCoordinator(store.Load().Runs.Single(r => r.RunId == "run1"), Scheduler(100), save: plan.Around(store));
         async Task<EngineeringResult> SendAsync(EngineeringCommand command)
@@ -191,10 +194,21 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
         await SendAsync(new Restarted());
 
         var reserved = Ok(journal.Reserve(delivered));
-        var intent = journal.Read().State.Repair(reserved.Subject!)!;   // this delivery's, or the one reserved before it for the same thing
-        if (intent.Outcome == RepairOutcome.Reserved)
+        var state = journal.Read().State;
+        var intent = state.Repair(reserved.Subject!)!;   // this delivery's, or the one reserved before it for the same thing
+        if (intent.Outcome == RepairOutcome.Reserved || intent.Outcome == RepairOutcome.Started && state.Start(intent.IntentId) is not { ChildSeen: true })
         {
-            await SendAsync(new LinkChild("link-child-" + intent.IntentId, ReferenceActor.Host, Child(intent)));
+            // Its child is started by whoever holds the repairs' lease and is told to, once. A holder that ended is waited out.
+            var taken = journal.Acquire("repairs", "window-" + Guid.NewGuid().ToString("N"), Ttl);
+            if (!taken.Ok)
+            {
+                clock.Pass(Ttl);
+                taken = journal.Acquire("repairs", "window-" + Guid.NewGuid().ToString("N"), Ttl);
+            }
+            var lease = Ok(taken).Lease!;
+            await SendAsync(new LinkChild("link-child-" + intent.IntentId, ReferenceActor.Host, Child(intent with { Outcome = RepairOutcome.Reserved })));
+            Assert.Equal(intent.ChildRunId, Ok(journal.BeginRepair(intent.IntentId, lease)).Subject);
+            // Told to: and the first thing done is to look for the run with the id reserved for the child, which whoever was told before may have made.
             var child = store.Load().Runs.SingleOrDefault(r => r.RunId == intent.ChildRunId);
             if (child == null)
             {
@@ -206,7 +220,8 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
                 plan.At("after save " + child.RunId);
             }
             else Assert.Equal((intent.IntentId, intent.ParentRunId), (child.References!.Parent!.IntentId, child.References.Parent.ParentRunId));
-            Ok(journal.Repair(intent.IntentId, RepairOutcome.Started));
+            Ok(journal.RepairChildSeen(intent.IntentId, lease));
+            Ok(journal.Release(lease));
         }
         await SendAsync(new ChildOutcome("child-started-" + intent.IntentId, ReferenceActor.Host, intent.ChildRunId, intent.IntentId, RepairOutcome.Started));
     }
@@ -259,10 +274,11 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
             await KeepParentAsync(counted);
             await DeliverAsync(counted, points, Delivery(1), []);
         }
-        // Opening the parent, reserving in the journal, linking on the parent, the child's own first save, started in the journal, started on the parent.
-        Assert.Equal(16, points.Points.Count);
+        // Opening the parent, reserving in the journal, taking the repairs' lease, linking on the parent, being told to start the child, the child's
+        // own first save, saying the child is there, giving the lease back, started on the parent. (Five saves of the journal since the review, where there were two.)
+        Assert.Equal(28, points.Points.Count);
         Assert.Equal(2, points.Points.Count(p => p.EndsWith("save child-1")));
-        Assert.Equal(8, points.Points.Count(p => p.Contains("journal.json")));
+        Assert.Equal(20, points.Points.Count(p => p.Contains("journal.json")));
 
         for (var at = 0; at < points.Points.Count; at++)
         {

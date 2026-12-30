@@ -250,6 +250,9 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
         // Finished, and its evidence is where evidence is kept: recorded on the run, which takes the same evidence once.
         var (reference, problem) = AppEvidenceRef.Of(driver.Kept[go.EvidenceId!]);
         Assert.True(reference != null, problem);
+        // The go at the task stands at the commit the driver was run on: LlamaTree froze its work before it looked.
+        var attempt = run.Run.Attempt(go.AttemptId)!;
+        (attempt.FrozenCommit, attempt.FrozenTree) = (reference!.Commit, reference.Tree);
         var recorded = await run.SendAsync(new RecordAppEvidence("seen-" + go.InvocationId, ReferenceActor.Host, run.Run.PlanRevision, go.AttemptId, [reference!]));
         plan.ThrowIfCrashed();
         Ok(recorded);

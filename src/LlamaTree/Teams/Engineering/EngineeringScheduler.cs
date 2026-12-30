@@ -315,7 +315,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
     }
 
     /// <summary>What <paramref name="command"/> asks, as text: only what the caller sent, and nothing read from the run.</summary>
-    private static string Body(EngineeringCommand command) => command.GetType().Name + JsonSerializer.Serialize(command, command.GetType(), EngineeringRun.Json);
+    private static string Body(EngineeringCommand command) => (command as ReferenceCommand)?.ReceiptBody() ?? command.GetType().Name + JsonSerializer.Serialize(command, command.GetType(), EngineeringRun.Json);
 
     /// <summary>
     /// Whether an answer kept before who asked was noted was given for this very request. A claim kept then holds the

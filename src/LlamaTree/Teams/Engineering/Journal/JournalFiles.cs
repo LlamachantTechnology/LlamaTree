@@ -14,19 +14,31 @@ namespace LlamaTree.Teams.Engineering.Journal;
 /// </remarks>
 internal class JournalFiles
 {
-    /// <summary>The file's bytes; null when there is none. Read without keeping a writer from replacing it meanwhile.</summary>
+    /// <summary>
+    /// The file's bytes; null when there is none. Read without keeping a writer from replacing it meanwhile. While a
+    /// file is being put in place the system can refuse to open it for a moment: that is waited out, for a short
+    /// while that has an end, so that a reader has the file before the change or after it and not an error between.
+    /// </summary>
     public virtual byte[]? Read(string path)
     {
-        if (!File.Exists(path)) return null;
-        try
+        for (var started = System.Diagnostics.Stopwatch.GetTimestamp(); ; Thread.Sleep(5))
         {
-            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var bytes = new byte[file.Length];
-            file.ReadExactly(bytes);
-            return bytes;
+            if (!File.Exists(path)) return null;
+            try
+            {
+                using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var bytes = new byte[file.Length];
+                file.ReadExactly(bytes);
+                return bytes;
+            }
+            catch (FileNotFoundException) { return null; }
+            // Being replaced this moment (the open refused, or the file shorter than it was when opened).
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && ex is not DirectoryNotFoundException && System.Diagnostics.Stopwatch.GetElapsedTime(started) < ReadWait) { }
         }
-        catch (FileNotFoundException) { return null; }
     }
+
+    /// <summary>How long a read waits for a file that is being put in place.</summary>
+    private static readonly TimeSpan ReadWait = TimeSpan.FromSeconds(2);
 
     /// <summary>Writes <paramref name="bytes"/> as <paramref name="path"/>, whole and flushed to the disk, in place of whatever was there under that name.</summary>
     public virtual void Write(string path, byte[] bytes)
@@ -68,14 +80,40 @@ internal class JournalFiles
     public virtual void Delete(string path) => File.Delete(path);
 
     /// <summary>Whether <paramref name="folder"/> lies under this account's own folder, which the system already keeps from others.</summary>
-    protected virtual bool UnderProfile(string folder) => true;
+    protected virtual bool UnderProfile(string folder)
+    {
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return profile.Length > 0 && JournalPaths.Inside(folder, profile);
+    }
 
-    /// <summary>The folder, made if it isn't there: on macOS and Linux for this account only.</summary>
+    /// <summary>
+    /// The folder, made if it isn't there, and for this account only: on macOS and Linux by its mode, also when it
+    /// was there already and open to others; on Windows, where a folder under the account's own is already kept
+    /// from others, by a list of its own naming this account alone when it lies anywhere else.
+    /// </summary>
     public virtual void MakeFolder(string folder)
     {
-        if (Directory.Exists(folder)) return;
-        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(folder);
-        else Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        const UnixFileMode mine = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        if (!OperatingSystem.IsWindows())
+        {
+            if (!Directory.Exists(folder)) Directory.CreateDirectory(folder, mine);
+            else if (File.GetUnixFileMode(folder) != mine) File.SetUnixFileMode(folder, mine);
+            return;
+        }
+        var made = !Directory.Exists(folder);
+        if (made) Directory.CreateDirectory(folder);
+        if (UnderProfile(folder)) return;
+        var info = new DirectoryInfo(folder);
+        var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+        var acl = made ? new System.Security.AccessControl.DirectorySecurity() : info.GetAccessControl();
+        var rules = acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>().ToList();
+        if (acl.AreAccessRulesProtected && rules.Count > 0 && rules.All(r => r.IdentityReference.Equals(me) && r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow)) return;
+        acl = new System.Security.AccessControl.DirectorySecurity();
+        acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(me, System.Security.AccessControl.FileSystemRights.FullControl,
+            System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None,
+            System.Security.AccessControl.AccessControlType.Allow));
+        info.SetAccessControl(acl);
     }
 
     // The windows of one process take their turn here first: the file's lock is then asked for by one of them at a time.
