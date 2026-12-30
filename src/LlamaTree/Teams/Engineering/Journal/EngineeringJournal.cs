@@ -1057,6 +1057,9 @@ internal sealed class EngineeringJournal
         });
     }
 
+    /// <summary>A shape only as yet: not answered.</summary>
+    public JournalAnswer SetWatchState(string link, string state, string? why, JournalPerson by, long? expected = null) => Refuse(JournalCode.Invalid, "Not answered yet.");
+
     /// <summary>
     /// The person ends a watch, in one change: stops it (which is also what unlinking is) and removes its cursors,
     /// and with <paramref name="forget"/> also removes the watch and remembers it as forgotten

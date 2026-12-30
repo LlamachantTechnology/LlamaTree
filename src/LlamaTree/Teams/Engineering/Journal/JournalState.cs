@@ -138,6 +138,8 @@ internal static class JournalActs
     public const string Watch = "watch";
     /// <summary><see cref="EngineeringJournal.SetWatchPolicy"/>: subject <see cref="PolicyOf"/>.</summary>
     public const string WatchPolicy = "watchPolicy";
+    /// <summary><see cref="EngineeringJournal.SetWatchState"/>: subject <see cref="StateOf"/>.</summary>
+    public const string SetState = "watchState";
     /// <summary><see cref="EngineeringJournal.EndWatch"/>: subject <see cref="Ending"/>.</summary>
     public const string EndWatch = "endWatch";
     /// <summary><see cref="EngineeringJournal.WatchesKnown"/>: no subject.</summary>
@@ -160,6 +162,8 @@ internal static class JournalActs
 
     /// <summary>The subject of setting a watch (by its link's fingerprint) to a state under a policy.</summary>
     public static string WatchTo(string link, string state, string policy) => link + " " + state + " " + policy;
+    /// <summary>The subject of pausing a kept watch or setting it going, whatever it may do: its link's fingerprint and the state.</summary>
+    public static string StateOf(string link, string state) => link + " " + state;
     /// <summary>The subject of allowing a watch a policy.</summary>
     public static string PolicyOf(string link, string policy) => link + " " + policy;
     /// <summary>The subject of ending a watch: stopping it, or forgetting it.</summary>
@@ -252,7 +256,14 @@ internal static class WatchState
 /// <param name="Why">Why it is paused or stopped, in words; null while it is watched.</param>
 /// <param name="By">"person" when the person put it where it stands; null when LlamaTree did.</param>
 /// <param name="PersonOnly">It was held back by a recovery and the person has not acted on it since: whatever it stands as now, only the person sets it going.</param>
-internal sealed record WatchEntry(PrLink Link, string State, string Policy, string? Why, string? By = null, bool PersonOnly = false);
+internal sealed record WatchEntry(PrLink Link, string State, string Policy, string? Why, string? By = null, bool PersonOnly = false, string? Held = null);
+
+/// <summary>Why a watch is held. A shape only as yet: nothing says it.</summary>
+internal static class WatchHeld
+{
+    public const string LostJournal = "lostJournal", Recovered = "recovered";
+    public static readonly IReadOnlyList<string> All = [LostJournal, Recovered];
+}
 
 /// <summary>Where a reading got to: an opaque value from the host (a validator, a page's cursor) with the number of the reading it came from.</summary>
 /// <param name="Link">Null, or the watched link it is a cursor of (the link's fingerprint), as whoever first wrote it for that watch declared: what makes it a watched link's cursor is this, and not how its name is spelled.</param>
