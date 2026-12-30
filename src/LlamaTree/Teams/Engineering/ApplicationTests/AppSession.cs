@@ -356,7 +356,6 @@ internal sealed class AppSession : IAsyncDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token);
         var token = linked.Token;
         void Refuse(string because, string words) => End(AppSessionOutcome.Refused, because, words);
-        if (AppSessions.NotThereYet) { Refuse(AppSessionReason.Invalid, "Sessions are not there yet."); return; }
         try
         {
             var (spec, profile) = (request.Pinned.Spec, request.Pinned.Profile);

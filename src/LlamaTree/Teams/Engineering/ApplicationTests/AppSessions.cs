@@ -43,9 +43,6 @@ internal sealed class AppSessions(string folder, EngineeringJournal? journal = n
     /// <summary>When this LlamaTree was started (ticks, UTC): with its process's number, which LlamaTree a session is.</summary>
     internal static readonly long HostStarted = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
 
-    /// <summary>While this is so no session is prepared and nothing left behind is looked at: the tests are seen to fail against it.</summary>
-    internal static readonly bool NotThereYet = true;
-
     public AppSessionStore Store { get; } = new(folder);
     public EngineeringJournal? Journal => journal;
 
@@ -114,7 +111,6 @@ internal sealed class AppSessions(string folder, EngineeringJournal? journal = n
     public async Task<IReadOnlyList<AppSessionRecovered>> RecoverAsync(CancellationToken ct = default)
     {
         var all = new List<AppSessionRecovered>();
-        if (NotThereYet) return all;
         foreach (var (id, record) in Store.Records())
         {
             ct.ThrowIfCancellationRequested();
