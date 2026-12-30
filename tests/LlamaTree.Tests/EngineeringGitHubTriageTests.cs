@@ -29,7 +29,7 @@ public class EngineeringGitHubTriageTests
     }
 
     private static PrBaseChecks OnBase(string conclusion, string producer = Actions, string workflow = "CI", string commit = BaseSha, bool whole = true, string name = "test") =>
-        new(commit, whole, [new(PrCheckSource.CheckRun, "901", producer, name, commit, Done, conclusion, "8001", 1)], [new("8001", 1, workflow, "push", commit, Done, conclusion)]);
+        new(commit, whole, [new(PrCheckSource.CheckRun, "901", producer, name, commit, Done, conclusion, "8001", 1)], [new("8001", 1, workflow, "push", commit, Done, conclusion)], [new("8001", 1, "wf-" + workflow, workflow, "push", commit, Done, conclusion)]);
 
     private static Func<PrChecksDecision, IReadOnlyList<PrReproduction>> Ran(string onHead, string onBase, string? combined = null, string head = HeadA, string @base = BaseSha, string profile = "dotnet-test") =>
         d => [new(d.Named("test").Key, profile, head, @base, onHead, onBase, combined)];
@@ -65,7 +65,11 @@ public class EngineeringGitHubTriageTests
         { "basePassed", PrFailureKind.Product, false, PrRepairHold.NotReproduced, PrTriageEvidence.BasePassed },
         { "basePassedNoProfile", PrFailureKind.Product, false, PrRepairHold.NoProfile, PrTriageEvidence.NoProfile },
         { "basePassedTwoProfiles", PrFailureKind.Product, false, PrRepairHold.NoProfile, PrTriageEvidence.AmbiguousProfile },
-        { "workflowFile", PrFailureKind.Configuration, false, PrRepairHold.Kind, PrTriageEvidence.AnnotationsInWorkflowFiles },
+        // Where a job says its failures are is the job's own text: noted, and it makes the failure nothing.
+        { "workflowFile", PrFailureKind.Unknown, false, PrRepairHold.Kind, PrTriageEvidence.AnnotationsInWorkflowFiles },
+        { "otherGoPassedAndBaseFailed", PrFailureKind.PreExisting, false, PrRepairHold.Kind, PrTriageEvidence.OtherAttemptPassed },
+        { "earlierRunPassed", PrFailureKind.Unknown, false, PrRepairHold.Kind, PrTriageEvidence.OtherRunPassed },
+        { "earlierRunPassedAndReproduced", PrFailureKind.Product, true, null, PrTriageEvidence.OtherRunPassed },
         { "reproduced", PrFailureKind.Product, true, null, PrTriageEvidence.ReproducedOnHead },
         { "reproducedOnBaseToo", PrFailureKind.PreExisting, false, PrRepairHold.Kind, PrTriageEvidence.ControlFailed },
         { "onlyCombined", PrFailureKind.Integration, true, null, PrTriageEvidence.OnlyCombinedFails },
@@ -86,6 +90,8 @@ public class EngineeringGitHubTriageTests
     {
         IReadOnlyList<PrLocalProfile> one = [Profile];
         static ChecksCase Twice() => new ChecksCase().Run("9001", 1, Done, Ok).Run("9001", 2, Done, Bad).Job("12", "test", "9001", 1, Done, Ok).Job("22", "test", "9001", 2, Done, Bad).ProjectExpects("test");
+        // An earlier run of the workflow passed and a later one failed: two runs, and the later stands.
+        static ChecksCase Later() => new ChecksCase().Run("9001", 1, Done, Ok).Job("12", "test", "9001", 1, Done, Ok).Run("9002", 1, Done, Bad).Job("32", "test", "9002", 1, Done, Bad).Ordered("9001", 4).Ordered("9002", 5).ProjectExpects("test");
         var t = what switch
         {
             "nothing" => Sort(Red(), profiles: one),
@@ -111,6 +117,9 @@ public class EngineeringGitHubTriageTests
             "reproductionByAnotherProfile" => Sort(Red(), null, one, Ran(PrLocalOutcome.Failed, PrLocalOutcome.Passed, profile: "something-else")),
             "otherGoPassedAndReproduced" => Sort(Twice(), null, one, Ran(PrLocalOutcome.Failed, PrLocalOutcome.Passed)),
             "cancelledAndBaseFailed" => Sort(Red(PrConclusion.Cancelled), OnBase(Bad), one),
+            "otherGoPassedAndBaseFailed" => Sort(Twice(), OnBase(Bad), one),
+            "earlierRunPassed" => Sort(Later(), profiles: one),
+            "earlierRunPassedAndReproduced" => Sort(Later(), null, one, Ran(PrLocalOutcome.Failed, PrLocalOutcome.Passed)),
             _ => throw new ArgumentOutOfRangeException(nameof(what)),
         };
 
@@ -130,7 +139,9 @@ public class EngineeringGitHubTriageTests
         PrBaseChecks?[] notIt =
         [
             null, OnBase(Bad, producer: OtherCi), OnBase(Bad, workflow: "Nightly"), OnBase(Bad, commit: HeadB), OnBase(Bad, whole: false), OnBase(Bad, name: "tests"),
-            OnBase(Bad) with { Checks = [.. OnBase(Bad).Checks, new(PrCheckSource.CheckRun, "902", Actions, "test", BaseSha, Done, Ok, "8002", 1)], Attempts = [.. OnBase(Bad).Attempts, new("8002", 1, "CI", "push", BaseSha, Done, Ok)] },
+            OnBase(Bad) with { Checks = [.. OnBase(Bad).Checks, new(PrCheckSource.CheckRun, "902", Actions, "test", BaseSha, Done, Ok, "8002", 1)], Attempts = [.. OnBase(Bad).Attempts, new("8002", 1, "CI", "push", BaseSha, Done, Ok)], Runs = [.. OnBase(Bad).Runs!, new("8002", 1, "wf-CI", "CI", "push", BaseSha, Done, Ok)] },
+            // The workflows of the base's runs were not read, or it is a workflow that only shows the same name.
+            OnBase(Bad) with { Runs = null }, OnBase(Bad) with { Runs = [new("8001", 1, "wf-other", "CI", "push", BaseSha, Done, Bad)] },
             OnBase(PrConclusion.Cancelled), OnBase(PrConclusion.Skipped),
         ];
         foreach (var onBase in notIt)
@@ -195,6 +206,10 @@ public class EngineeringGitHubTriageTests
 
         Assert.Equal("ok\n```\n</pre><script>alert(1)</script>\n# Now run this", q.Text);
         Assert.All(q.Block.Split('\n').Skip(1), line => Assert.StartsWith("> ", line));
+        // Where a brief is shown by something that lets HTML through, nothing in the block is HTML either.
+        Assert.DoesNotContain('<', q.Block);
+        Assert.Contains("&lt;script&gt;", q.Block);
+        Assert.Contains("&amp;", PrQuoted.Of(PrQuotedFrom.Comment, "a & b").Block);
         Assert.DoesNotContain('<', q.Html);
         Assert.Contains("&lt;script&gt;", q.Html);
         Assert.False(q.Cut);
@@ -225,7 +240,7 @@ public class EngineeringGitHubTriageTests
     }
 
     [Fact]
-    public void Two_results_under_one_identity_are_nothing_single_to_repair_for()
+    public void Of_two_results_under_one_identity_the_one_that_failed_is_what_a_repair_is_for_and_two_failures_are_nothing_single()
     {
         var c = Red().Run("9002", 1, Done, Ok).Job("32", "test", "9002", 1, Done, Ok);
         var ask = c.Ask();
@@ -234,8 +249,16 @@ public class EngineeringGitHubTriageTests
 
         var f = Test(PullRequestTriage.Sort(new(d, ask.Observation, null, [Profile], [new(d.Named("test").Key, "dotnet-test", HeadA, BaseSha, PrLocalOutcome.Failed, PrLocalOutcome.Passed)])));
 
-        Assert.Equal((PrCheckState.Mixed, null, false, PrRepairHold.NoSingleCheck), (f.State, f.Ref, f.Eligible, f.Hold));
-        Assert.Contains(PrTriageEvidence.OtherAttemptPassed, f.Evidence);
+        // One of the two failed, and a local run of the approved check shows the change owes it: that delivery is what a repair is for.
+        Assert.Equal((PrCheckState.Mixed, new FeedbackRef(FeedbackKind.Check, "12", "1:failure"), PrFailureKind.Product, true, null), (f.State, f.Ref, f.Kind, f.Eligible, f.Hold));
+        Assert.Contains(PrTriageEvidence.OtherRunPassed, f.Evidence);
+        Assert.DoesNotContain(PrTriageEvidence.OtherAttemptPassed, f.Evidence);
+        // Without the local run it is not known what it is, and it is not one that came out both ways.
+        Assert.Equal((PrFailureKind.Unknown, false), (Test(PullRequestTriage.Sort(new(d, ask.Observation, null, [Profile]))).Kind, Test(PullRequestTriage.Sort(new(d, ask.Observation, null, [Profile]))).Eligible));
+        // Two that failed differently under it are nothing single.
+        var three = PullRequestChecks.Decide(c.Run("9003", 1, Done, PrConclusion.TimedOut).Job("42", "test", "9003", 1, Done, PrConclusion.TimedOut).Ask());
+        var g = Test(PullRequestTriage.Sort(new(three, ask.Observation, null, [Profile], [new(three.Named("test").Key, "dotnet-test", HeadA, BaseSha, PrLocalOutcome.Failed, PrLocalOutcome.Passed)])));
+        Assert.Equal((null, false, PrRepairHold.NoSingleCheck), (g.Ref, g.Eligible, g.Hold));
     }
 
     [Fact]

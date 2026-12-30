@@ -167,6 +167,7 @@ internal sealed record PrCheckDelivery(string Source, string Id, string Commit, 
 /// </param>
 /// <param name="WorkflowId">GitHub's number for the workflow; null when it is of none or that was not read.</param>
 /// <param name="Tie">A <see cref="PrCheckTie"/>.</param>
+/// <param name="RunConclusion">How the go at the workflow run that the standing delivery is of ended, in the snapshot's words; null when it is of no run, or that go is not over.</param>
 /// <param name="CarriedOver">Whether its pass is one of an earlier go at its run, kept because the later go ended in success and does not list it. Rests on an assumption about GitHub that was not checked.</param>
 /// <param name="Source">A <see cref="PrCheckSource"/>.</param>
 /// <param name="Producer">Who made it, as the snapshot names a producer.</param>
@@ -184,7 +185,7 @@ internal sealed record PrCheckDelivery(string Source, string Id, string Commit, 
 /// <param name="Linkage">A <see cref="PrCheckLinkage"/>.</param>
 internal sealed record PrCheckFact(string Key, string Source, string Producer, string? AppId, string Name, string? Workflow, string? Event, string State, string? Why, PrCheckDelivery? Standing,
     IReadOnlyList<PrCheckDelivery> Deliveries, bool FailedBefore, string RequiredBy, string? Reported, string? Tested, string Linkage,
-    string? WorkflowId = null, string Tie = PrCheckTie.None, bool CarriedOver = false);
+    string? WorkflowId = null, string Tie = PrCheckTie.None, bool CarriedOver = false, string? RunConclusion = null);
 
 /// <summary>One thing that is required, and what it comes to.</summary>
 /// <param name="Name">The name it is required under.</param>

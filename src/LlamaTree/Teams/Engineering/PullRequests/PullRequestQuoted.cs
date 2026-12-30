@@ -24,7 +24,7 @@ internal static class PrQuotedFrom
 /// <param name="Cut">Whether <paramref name="Text"/> is less than the whole.</param>
 /// <param name="Path">For an annotation or a comment on a line: the file GitHub names, held to what a path inside a repository can be; else null.</param>
 /// <param name="Line">The line GitHub names there; else null.</param>
-internal sealed record PrQuoted(string From, string Text, string Digest, bool Cut, string? Path = null, int? Line = null)
+internal sealed record PrQuoted(string From, string Text, string Digest, bool Cut, string? Path = null, int? Line = null, int Redacted = 0, string? AuthorId = null, string? Author = null, bool? Trusted = null)
 {
     /// <summary>The most of one piece that is carried.</summary>
     public const int Max = 600;

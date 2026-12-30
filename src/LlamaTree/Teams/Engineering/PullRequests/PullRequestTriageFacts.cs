@@ -43,6 +43,10 @@ internal static class PrTriageEvidence
     /// <summary>A reproduction was handed over that is of another head, base, check or profile. It is not gone by.</summary>
     public const string ReproductionStale = "reproductionStale";
     public const string NoProfile = "noProfile", AmbiguousProfile = "ambiguousProfile";
+    /// <summary>GitHub says the workflow run the check is of could not be started ("startup_failure"). A word the reader does not hand over yet.</summary>
+    public const string RunStartupFailure = "runStartupFailure";
+    /// <summary>Another run of the same workflow on this head passed. Two runs are two sets of inputs: by itself that does not make it come out both ways.</summary>
+    public const string OtherRunPassed = "otherRunPassed";
 }
 
 /// <summary>Why a failure may not be given to a repair. Data for whoever plans one; nothing here starts anything.</summary>
@@ -56,6 +60,8 @@ internal static class PrRepairHold
     public const string NoProfile = "noProfile";
     /// <summary>It was not seen to fail in a local run of that check on this head, with its control.</summary>
     public const string NotReproduced = "notReproduced";
+    /// <summary>Nothing holds the pull request to it, or whether anything does isn't known: a repair is planned only for what is required.</summary>
+    public const string NotRequired = "notRequired";
     /// <summary>It is not one delivery of one check (several results stand), so there is nothing single to repair for.</summary>
     public const string NoSingleCheck = "noSingleCheck";
 }
@@ -63,7 +69,8 @@ internal static class PrRepairHold
 /// <summary>The checks of the base's own commit, as someone read them, for comparing with.</summary>
 /// <param name="Commit">The commit they are of, in full: gone by only when it is the decision's base.</param>
 /// <param name="Whole">Whether all of them were read. Without that nothing is said of the base.</param>
-internal sealed record PrBaseChecks(string Commit, bool Whole, IReadOnlyList<PrCheck> Checks, IReadOnlyList<PrRunAttempt> Attempts);
+/// <param name="Runs">The base's workflow runs with GitHub's number for each workflow: a job is the same check only by that number. Without it no job on the base is known to be the same.</param>
+internal sealed record PrBaseChecks(string Commit, bool Whole, IReadOnlyList<PrCheck> Checks, IReadOnlyList<PrRunAttempt> Attempts, IReadOnlyList<GitHubWorkflowRun>? Runs = null);
 
 /// <summary>A local check the person approved as standing for a hosted one.</summary>
 /// <param name="Id">The profile's id.</param>
@@ -102,7 +109,7 @@ internal sealed record PrTriageAsk(PrChecksDecision Decision, PrObservation? Obs
 /// <param name="Incident">What the same failure delivered again is known by: a digest of the link, the head, the check and the delivery as it ended.</param>
 /// <param name="Excerpts">A few of GitHub's annotations for it: quoted, bounded, labelled, and never instructions.</param>
 internal sealed record PrFailureFact(string Check, string Name, string Producer, string State, string RequiredBy, string Kind, IReadOnlyList<string> Evidence, string Why, bool Eligible, string? Hold, string? Profile,
-    FeedbackRef? Ref, string Incident, IReadOnlyList<PrQuoted> Excerpts);
+    FeedbackRef? Ref, string Incident, IReadOnlyList<PrQuoted> Excerpts, string? RunId = null, int? Attempt = null, string Tie = PrCheckTie.None);
 
 /// <summary>Every check that did not pass, sorted.</summary>
 /// <param name="Binding">The <see cref="PrChecksDecision.Binding"/> it was worked out from: it is of that and of nothing later.</param>
