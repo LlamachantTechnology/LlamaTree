@@ -45,6 +45,13 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     public TimeProvider Time { get; } = time ?? TimeProvider.System;
     public Func<double> Random { get; } = random ?? System.Random.Shared.NextDouble;
 
+    /// <summary>
+    /// <see cref="PrWatchStatus.NotKept"/> when the person set a policy and it could not be written alone: the watch stands paused or
+    /// stopped by LlamaTree (or held by a recovery), the journal writes a policy only together with where the watch stands and whose
+    /// that is, and allowing more is written as the person's. So it is not written: the person sets the watch going first, or allows less.
+    /// </summary>
+    public const string PolicyNotAlone = "policyNotAlone";
+
     private readonly object gate = new();
     private readonly long began = (time ?? TimeProvider.System).GetTimestamp();
     private PrWatchStatus status = PrWatchStatus.NotStarted;

@@ -228,8 +228,10 @@ internal sealed class PrScene
         });
         Assert.All(Asked, body =>
         {
-            Assert.DoesNotContain("mutation", body, StringComparison.OrdinalIgnoreCase);
+            // The words are the constant ones; what stands beside them is values, which may hold any word and are no part of the question.
             Assert.Equal(GitHubClient.ReviewThreadsQuery, (string)JsonNode.Parse(body)!["query"]!);
+            Assert.DoesNotContain("mutation", (string)JsonNode.Parse(body)!["query"]!, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(["query", "variables"], JsonNode.Parse(body)!.AsObject().Select(p => p.Key));
         });
     }
 }

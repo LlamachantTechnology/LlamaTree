@@ -44,10 +44,30 @@ internal static class PrWatchReason
     public const string JournalBusy = "journalBusy";
     public const string Offline = "offline", RateLimited = "rateLimited", Moving = "moving", Unread = "unread", Late = "late", Refused = "refused";
 
-    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, Journal, Held, WaitTooLong, JournalUnavailable];
+    /// <summary>
+    /// Stopped: the journal keeps nothing of this watch any more (the person unlinked the pull request and then forgot the stopped watch).
+    /// A watch that was kept and is not is never kept again by itself: only a new <see cref="PullRequestWatch.Start()"/> first keeps one.
+    /// Nothing is read, and nothing that was read is shown.
+    /// </summary>
+    public const string Forgotten = "forgotten";
+    /// <summary>
+    /// Still watching: GitHub answered that there is no pull request of that number, in a repository it shows. One such answer is a
+    /// failure, waited out like any other; only as many in a row as <see cref="PullRequestWatchOptions.AbsencesBeforeStop"/>, over at least
+    /// <see cref="PullRequestWatchOptions.AbsenceSpan"/>, stop the watch (<see cref="Deleted"/>).
+    /// </summary>
+    public const string Missing = "missing";
+    /// <summary>
+    /// Still watching, and nothing asked: no credential can be had now (the store could not be asked, or has none) for a pull request
+    /// that was read with one. Nothing is sent without it; it is looked for again later, like after any failure.
+    /// </summary>
+    public const string NoCredential = "noCredential";
+    /// <summary>Paused: GitHub answered that the repository is somewhere else now (renamed or moved). The checkout's remote is pointed at where it is now, and the pull request linked again.</summary>
+    public const string Renamed = "renamed";
+
+    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, Journal, Held, WaitTooLong, JournalUnavailable, Renamed];
     /// <summary>The pauses only the person ends.</summary>
     public static readonly IReadOnlyList<string> PersonOnly = [ByPerson, Held, WaitTooLong];
-    public static readonly IReadOnlyList<string> Stops = [Closed, Merged, Deleted, Unlinked, Revoked, BudgetExhausted, Shutdown, Off];
+    public static readonly IReadOnlyList<string> Stops = [Closed, Merged, Deleted, Unlinked, Revoked, BudgetExhausted, Shutdown, Off, Forgotten];
 }
 
 /// <summary>How what a watch shows stands to the pull request as it is now.</summary>
@@ -87,7 +107,22 @@ internal sealed record PullRequestWatchOptions
     public TimeSpan RenewEvery { get; init; } = TimeSpan.FromSeconds(30);
     /// <summary>How many times in one refresh a reading is begun again because the pull request moved under it.</summary>
     public int MaxMoves { get; init; } = 3;
-    /// <summary>The most requests the watch makes in its life. Once spent, it stops.</summary>
+    /// <summary>
+    /// How many readings in a row have to be answered "no such pull request" (in a repository that shows) before the watch stops for it.
+    /// Three: a pull request is not deleted by anyone but GitHub itself, so one such answer is far more often GitHub being wrong for a
+    /// moment than the pull request being gone, and being slow to believe it costs nothing.
+    /// </summary>
+    public int AbsencesBeforeStop { get; init; } = 3;
+    /// <summary>The least time between the first and the last of those answers: a quarter of an hour, longer than GitHub is usually wrong for.</summary>
+    public TimeSpan AbsenceSpan { get; init; } = TimeSpan.FromMinutes(15);
+    /// <summary>The least time between the beginning of one reading and a reading the person asks for (<c>manual</c>): asked sooner, nothing is read.</summary>
+    public TimeSpan ManualEvery { get; init; } = TimeSpan.FromSeconds(5);
+    /// <summary>
+    /// The link was made with a credential (the host says so, from how the pull request was found). Then nothing is ever asked without
+    /// one: while none can be had, the watch waits (<see cref="PrWatchReason.NoCredential"/>). A watch also remembers by itself that it read with one.
+    /// </summary>
+    public bool WithCredential { get; init; }
+    /// <summary>The most requests the watch makes in its life: looked at before every one of them. Once spent, it stops, and a reading that was under way is given up.</summary>
     public long MaxRequests { get; init; } = 20_000;
     /// <summary>
     /// The most that may be done about the pull request (a <see cref="PrPolicy"/>) as far as this window is concerned. What the

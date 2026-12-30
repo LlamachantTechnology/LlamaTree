@@ -119,16 +119,27 @@ public partial class EngineeringGitHubSnapshotTests
     [Fact]
     public async Task A_run_GitHub_could_not_start_is_a_startup_failure_and_not_unknown()
     {
+        // UNVERIFIED, the shape as much as the word: the reviewer's belief (and nobody's observation) is that a workflow GitHub could not
+        // start has a run and a check suite that ended so, and NO check runs and no jobs. The fixture is of that shape.
         var scene = new PrScene();
-        scene.Route($"{R}/commits/{HeadA}/check-runs?per_page=100&filter=all", () => new JsonObject { ["total_count"] = 1, ["check_runs"] = new JsonArray(CheckRun(11, "build", HeadA, "completed", "startup_failure")) });
+        scene.Route($"{R}/commits/{HeadA}/check-runs?per_page=100&filter=all", () => new JsonObject { ["total_count"] = 0, ["check_runs"] = new JsonArray() });
+        scene.Route($"{R}/commits/{HeadA}/check-suites?per_page=100", () => new JsonObject { ["total_count"] = 1, ["check_suites"] = new JsonArray(new JsonObject
+        {
+            ["id"] = 600, ["head_sha"] = HeadA, ["status"] = "completed", ["conclusion"] = "startup_failure", ["app"] = new JsonObject { ["id"] = 15368, ["slug"] = "github-actions" }, ["latest_check_runs_count"] = 0,
+        }) });
         scene.Route($"{R}/actions/runs?head_sha={HeadA}&per_page=100", () => new JsonObject { ["total_count"] = 1, ["workflow_runs"] = new JsonArray(Run(9001, 1, HeadA, "completed", "startup_failure")) });
         scene.Route($"{R}/actions/runs/9001", () => Run(9001, 1, HeadA, "completed", "startup_failure"));
+        scene.Route($"{R}/actions/runs/9001/attempts/1/jobs?per_page=100", () => new JsonObject { ["total_count"] = 0, ["jobs"] = new JsonArray() });
 
-        var snapshot = Read(await Reads(scene).ReadAsync(Request()));
+        var reading = await Reads(scene).ReadAsync(Request());
+        var snapshot = Read(reading);
 
         Assert.Equal("startupFailure", PrConclusion.StartupFailure);
         Assert.Contains(PrConclusion.StartupFailure, PrConclusion.All);
-        Assert.Equal((PrCheckStatus.Completed, PrConclusion.StartupFailure), (snapshot.Checks.Single(c => c.Id == "11").Status, snapshot.Checks.Single(c => c.Id == "11").Conclusion));
+        // Nothing of it shows among the check runs: it is the run and the suite that say it.
+        Assert.DoesNotContain(snapshot.Checks, c => c.Source == PrCheckSource.CheckRun);
+        Assert.Empty(reading.Observation!.Jobs);
+        Assert.Equal((PrCheckStatus.Completed, PrConclusion.StartupFailure, 0), (reading.Observation.Suites.Single().Status, reading.Observation.Suites.Single().Conclusion, reading.Observation.Suites.Single().LatestRuns));
         Assert.Equal(PrConclusion.StartupFailure, Assert.Single(snapshot.Attempts).Conclusion);
         Assert.Equal(PrConclusion.StartupFailure, GitHubWords.Conclusion("startup_failure"));
         Assert.Equal(PrConclusion.Unknown, GitHubWords.Conclusion("startup_failure "));
@@ -193,7 +204,7 @@ public partial class EngineeringGitHubSnapshotTests
         // One on a single line, or of which GitHub says nothing usable: not known, and read all the same.
         var one = Comment("302");
         Assert.Equal((null, null, null), (one.StartLine, one.StartSide, one.CreatedAt));
-        Assert.Equal("", one.DiffHunk!.Text);
+        Assert.Null(one.DiffHunk);
     }
 
     // ---- the pull request's description ----
@@ -221,8 +232,8 @@ public partial class EngineeringGitHubSnapshotTests
         Assert.DoesNotContain(FakeCredentials.Token, said.Text);
         // It changes nothing that was read: the same snapshot as without it, and no request more.
         Assert.Equal((Read(plain).Fingerprint, plain.Requests), (snapshot.Fingerprint, reading.Requests));
-        // A pull request with no description has an empty one, which is not the same as one that was not read.
-        Assert.Equal(("", false), (plain.Observation!.Pull.Body!.Text, plain.Observation.Pull.Body.Cut));
+        // A pull request GitHub gives no description of has none that is known: not an empty one.
+        Assert.Null(plain.Observation!.Pull.Body);
     }
 
     // ---- which pull request an observation is of ----

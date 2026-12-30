@@ -250,6 +250,18 @@ internal static class GitHubRules
         "committer_email_pattern", "branch_name_pattern", "tag_name_pattern", "file_path_restriction", "max_file_path_length", "file_extension_restriction", "max_file_size",
     ];
 
+    /// <summary>
+    /// The kinds among <see cref="NoCheck"/> that ask no check and no review and can still keep a pull request from being merged (who may
+    /// update the branch, what its history and its commits have to be like, which files a push may bring). With one of these on the
+    /// branch, "every required check passed" can be said and "it would merge" can not (<see cref="GitHubHostPolicy.MayBlockMerge"/>).
+    /// UNVERIFIED like every name here; which of them GitHub applies to a merge, and not only to a push, was not tried.
+    /// </summary>
+    public static readonly IReadOnlyList<string> MayBlockMerge =
+    [
+        "update", "required_linear_history", "required_signatures", "commit_message_pattern", "commit_author_email_pattern", "committer_email_pattern",
+        "file_path_restriction", "max_file_path_length", "file_extension_restriction", "max_file_size",
+    ];
+
     /// <summary>Known by name and deliberately not understood: each can require something that is not read here (a workflow, a scan, a queue, a deployment).</summary>
     public static readonly IReadOnlyList<string> NotUnderstood = ["workflows", "code_scanning", "merge_queue", "required_deployments", "code_quality"];
 
@@ -265,7 +277,27 @@ internal static class GitHubRules
 /// <param name="Protected">Whether the branch has protection; null when that wasn't read.</param>
 /// <param name="Strict">Whether the branch has to be up to date before a merge; null when not said.</param>
 /// <param name="RuleTypes">The kinds of rule that apply, in GitHub's words: one that isn't known here is still a rule.</param>
-internal sealed record GitHubHostPolicy(bool? Protected, IReadOnlyList<GitHubRequiredCheck> RequiredChecks, bool? Strict, int? RequiredApprovals, IReadOnlyList<string> RuleTypes);
+internal sealed record GitHubHostPolicy(bool? Protected, IReadOnlyList<GitHubRequiredCheck> RequiredChecks, bool? Strict, int? RequiredApprovals, IReadOnlyList<string> RuleTypes)
+{
+    /// <summary>Whether a review by an owner of the code is required (rules: <c>require_code_owner_review</c>; protection: <c>require_code_owner_reviews</c>). True when either says so; null when neither says.</summary>
+    public bool? CodeOwnerReview { get; init; }
+    /// <summary>Whether the last push has to be approved by someone other than who pushed it (<c>require_last_push_approval</c>). True when either says so; null when neither says.</summary>
+    public bool? LastPushApproval { get; init; }
+    /// <summary>Whether every review thread has to be resolved (rules: <c>required_review_thread_resolution</c>; protection: <c>required_conversation_resolution</c>). True when either says so; null when neither says.</summary>
+    public bool? ThreadResolution { get; init; }
+    /// <summary>Whether a push takes back the approvals given before it (rules: <c>dismiss_stale_reviews_on_push</c>; protection: <c>dismiss_stale_reviews</c>). True when either says so; null when neither says.</summary>
+    public bool? DismissStaleReviews { get; init; }
+    /// <summary>
+    /// What is on the branch that asks no check and no review and can still keep the pull request from being merged: kinds of rule
+    /// (<see cref="GitHubRules.MayBlockMerge"/>, by their names), a rule's parameter ("pull_request:allowed_merge_methods") and settings of
+    /// the branch's protection ("protection:required_signatures", "protection:required_linear_history", "protection:lock_branch",
+    /// "protection:restrictions"). While it is empty and <see cref="PrSource.Policy"/> is complete, nothing read stands in the way of a merge
+    /// but the checks and reviews said here; while it is not, whether the pull request would merge is not known from the checks.
+    /// </summary>
+    public IReadOnlyList<string> MayBlockMerge { get; init; } = [];
+    /// <summary>Whether something other than a check or a review may keep the pull request from being merged (<see cref="MayBlockMerge"/> names it).</summary>
+    public bool BlocksMergeOtherwise => MayBlockMerge.Count > 0;
+}
 
 /// <summary>
 /// The checks a project itself expects to see pass on a pull request: a list kept in the project's settings here,

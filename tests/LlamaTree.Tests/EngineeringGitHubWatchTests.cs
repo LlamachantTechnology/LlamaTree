@@ -50,11 +50,16 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
     private static readonly PrPersonAct Person = PrPersonAct.ByThePerson("in a test");
 
     /// <summary>A watch as one window has it: its own client, journal and lease, over the one GitHub and the one data folder.</summary>
-    private PullRequestWatch Watch(PullRequestWatchOptions? options = null, bool journal = true, string window = "window-1", GitHubReadOptions? reading = null, FakeCredentials? signedIn = null) =>
+    /// <summary>How soon after a reading the person may ask for another, in the watches made here: at once, unless a test says otherwise (null for what a host has).</summary>
+    private TimeSpan? manualEvery = TimeSpan.Zero;
+
+    private PullRequestWatch Watch(PullRequestWatchOptions? options = null, bool journal = true, string window = "window-1", GitHubReadOptions? reading = null, IGitCredentials? signedIn = null) =>
         Watch(out _, options, journal, window, reading, signedIn);
 
-    private PullRequestWatch Watch(out PullRequestWatchOwner? owner, PullRequestWatchOptions? options = null, bool journal = true, string window = "window-1", GitHubReadOptions? reading = null, FakeCredentials? signedIn = null)
+    private PullRequestWatch Watch(out PullRequestWatchOwner? owner, PullRequestWatchOptions? options = null, bool journal = true, string window = "window-1", GitHubReadOptions? reading = null, IGitCredentials? signedIn = null)
     {
+        options ??= new();
+        if (manualEvery is { } every) options = options with { ManualEvery = every };
         var client = new GitHubClient(scene.GitHub, signedIn ?? credentials, clock);
         var kept = journal ? Journals.Open(data, clock) : null;
         owner = kept == null ? null : new PullRequestWatchOwner(kept, window);
@@ -429,30 +434,22 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
     }
 
     [Fact]
-    public async Task A_pull_request_that_is_gone_is_watched_no_more()
-    {
-        var watch = Watch();
-        watch.Start();
-        scene.GitHub.On($"{R}/pulls/7", HttpStatusCode.NotFound);
-
-        Ended(await watch.RefreshAsync(), PrWatchState.Stopped, PrWatchReason.Deleted);
-    }
-
-    [Fact]
     public async Task A_watch_that_has_asked_as_much_as_it_may_stops()
     {
         var watch = Watch(new PullRequestWatchOptions { MaxRequests = 30 });
         watch.Start();
-        Watching(await watch.RefreshAsync());
-        Watching(await watch.RefreshAsync(manual: true));
-        var asked = scene.GitHub.Seen.Count;
-        Assert.True(asked >= 30, asked.ToString());
+        var read = await watch.RefreshAsync();
+        Watching(read);
+        Assert.True(scene.GitHub.Seen.Count < 30, scene.GitHub.Seen.Count.ToString());
 
+        // The next reading runs out in the middle: it is given up at the thirtieth request, never one more, and nothing of it is shown.
         var stopped = await watch.RefreshAsync(manual: true);
 
         Ended(stopped, PrWatchState.Stopped, PrWatchReason.BudgetExhausted);
-        Assert.Equal(asked, scene.GitHub.Seen.Count);
-        Assert.NotNull(stopped.Snapshot);
+        Assert.Equal((30, 30L), (scene.GitHub.Seen.Count, watch.Requests));
+        Assert.Equal((read.Snapshot!.Fingerprint, read.Sequence, PrFreshness.Stale), (stopped.Snapshot!.Fingerprint, stopped.Sequence, stopped.Freshness));
+        await watch.RefreshAsync(manual: true);
+        Assert.Equal(30, scene.GitHub.Seen.Count);
     }
 
     [Fact]

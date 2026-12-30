@@ -62,7 +62,7 @@ public partial class EngineeringGitHubSnapshotTests
             ["required_status_checks"] = new JsonObject { ["strict"] = false, ["contexts"] = new JsonArray("build") },
             ["enforce_admins"] = new JsonObject { ["enabled"] = true },
             ["allow_force_pushes"] = new JsonObject { ["enabled"] = false },
-            [setting] = new JsonObject { ["enabled"] = setting != "required_linear_history" },
+            [setting] = new JsonObject { ["enabled"] = setting != "lock_branch" },
         };
         async Task<PrSourceStatus> PolicyWith(string setting)
         {
@@ -72,9 +72,10 @@ public partial class EngineeringGitHubSnapshotTests
             return Source(Read(await Reads(scene).ReadAsync(Request())), PrSource.Policy);
         }
 
-        // What is turned off asks nothing, and neither does what is known to ask nothing of a pull request.
-        Assert.Equal(PrSourceState.Complete, (await PolicyWith("required_linear_history")).State);
-        foreach (var setting in new[] { "required_conversation_resolution", "required_signatures", "lock_branch", "a_setting_added_later" })
+        // What is turned off asks nothing; what has a place of its own (threads resolved; what may block a merge otherwise) is carried there and leaves the rest known.
+        foreach (var setting in new[] { "lock_branch", "required_conversation_resolution", "required_signatures", "required_linear_history" })
+            Assert.Equal(PrSourceState.Complete, (await PolicyWith(setting)).State);
+        foreach (var setting in new[] { "a_setting_added_later" })
         {
             var policy = await PolicyWith(setting);
             Assert.Equal((PrSourceState.Unsupported, "unknownRule"), (policy.State, policy.Reason));
@@ -223,7 +224,9 @@ public partial class EngineeringGitHubSnapshotTests
         var scene = new PrScene();
         var clock = new JournalClock(T0);
         var store = new EngineeringTempStore(elsewhere.Path, clock);
-        GitHubReads Fresh() => Reads(scene, new JournalPageStore(Journals.Open(elsewhere, clock), store), time: clock, secret: GitHubHostSecret.Kept(elsewhere.Path));
+        var owner = new PullRequestWatchOwner(Journals.Open(elsewhere, clock), "window-1");
+        Assert.Null(owner.Take());
+        GitHubReads Fresh() => Reads(scene, new JournalPageStore(owner, store), time: clock, secret: GitHubHostSecret.Kept(elsewhere.Path));
         Read(await Fresh().ReadAsync(Request(1)));
         var kept = new JournalPageStore(Journals.Open(elsewhere, clock), store).Load(Link.Fingerprint);
         Assert.All(kept.Pages, p => Assert.True(GitHubHostSecret.Kept(elsewhere.Path).Sealed(p)));

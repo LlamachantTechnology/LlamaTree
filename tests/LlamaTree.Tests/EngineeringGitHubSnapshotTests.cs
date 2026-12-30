@@ -145,7 +145,10 @@ public partial class EngineeringGitHubSnapshotTests
         using var temp = new TempFolder();
         var scene = new PrScene();
         var clock = new JournalClock(T0);
-        JournalPageStore Store() => new(Journals.Open(temp, clock), new EngineeringTempStore(temp.Path, clock));
+        // Pages are kept under the watcher's lease, which this start of LlamaTree and the next both hold in turn (the same window's name).
+        var owner = new PullRequestWatchOwner(Journals.Open(temp, clock), "window-1");
+        JournalPageStore Store() => new(owner, new EngineeringTempStore(temp.Path, clock));
+        Assert.Null(owner.Take());
         var first = Read(await Reads(scene, Store(), time: clock, secret: GitHubHostSecret.Kept(temp.Path)).ReadAsync(Request(1)));
         var full = scene.Full.Count;
 
@@ -737,7 +740,7 @@ public partial class EngineeringGitHubSnapshotTests
     }
 
     [Fact]
-    public async Task The_one_question_asked_of_the_GraphQL_API_is_a_query_and_is_never_sent_with_the_word_mutation_in_it()
+    public async Task The_one_question_asked_of_the_GraphQL_API_is_a_query_of_constant_words_beside_checked_values()
     {
         var scene = new PrScene();
         var client = new GitHubClient(scene.GitHub, new FakeCredentials(), new JournalClock(T0));
@@ -748,10 +751,10 @@ public partial class EngineeringGitHubSnapshotTests
         Assert.StartsWith("query(", GitHubClient.ReviewThreadsQuery);
         scene.AssertOnlyReads();
 
-        // A repository whose name has the word in it is not asked about: its threads stay unknown.
-        Assert.Equal(GitHubStatus.NotAllowed, (await client.ReviewThreadsAsync("github.com", "up", "mutation-tests", 7)).Status);
-        Assert.Equal(GitHubStatus.NotAllowed, (await client.ReviewThreadsAsync("github.com", "Mutation", "repo", 7)).Status);
+        // Nothing that is not a checked name, a number or a cursor of plain characters is put beside the words: so nothing a value holds can change them.
         Assert.Equal(GitHubStatus.NameRefused, (await client.ReviewThreadsAsync("github.com", "up", "repo", 7, "x\"}} mutation{")).Status);
+        Assert.Equal(GitHubStatus.NameRefused, (await client.ReviewThreadsAsync("github.com", "up", "re\"po", 7)).Status);
+        Assert.Equal(GitHubStatus.NameRefused, (await client.ReviewThreadsAsync("github.com", "u p", "repo", 7)).Status);
         Assert.Equal(GitHubStatus.NotAllowed, (await client.ReviewThreadsAsync("ghe.example.com", "up", "repo", 7)).Status);
         Assert.Equal(GitHubStatus.NameRefused, (await client.ReviewThreadsAsync("github.com", "up", "repo", 0)).Status);
         Assert.Single(scene.GitHub.Seen);

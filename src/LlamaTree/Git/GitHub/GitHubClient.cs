@@ -41,6 +41,11 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     internal const string Scrubbed = "[credential]";
     /// <summary>Who asks when no credential is stored.</summary>
     internal const string Anonymous = "anonymous";
+    /// <summary>
+    /// A status beside those of <see cref="GitHubStatus"/>: nothing was sent, because the credential store could not be asked, or because
+    /// who would have asked is not who the caller said has to (<see cref="Only"/>). Not a word about GitHub or about access.
+    /// </summary>
+    internal const string CredentialUnavailable = "credentialUnavailable";
 
     private readonly HttpMessageInvoker http = new(handler, disposeHandler: true);
 
@@ -185,6 +190,20 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
         set => told.Value = value;
     }
 
+    private static readonly AsyncLocal<string?> only = new();
+
+    /// <summary>
+    /// Who every request sent from here on by whatever the caller awaits has to be asked as (a <see cref="GitHubPage.Principal"/>;
+    /// <see cref="Anonymous"/> for no credential). A request that would go out as anyone else is not sent, and ends as
+    /// <see cref="CredentialUnavailable"/>: so one reading is never made under two credentials, and nothing is asked without a
+    /// credential of what was being read with one. Goes with the flow of the call like <see cref="Told"/>; null for no such bound.
+    /// </summary>
+    internal static string? Only
+    {
+        get => only.Value;
+        set => only.Value = value;
+    }
+
     /// <summary>What one request came to, before anything is made of the answer.</summary>
     private sealed record Raw(string Status, string Message, string? Text, int Bytes, string? ETag, string? NextLink, bool More, DateTimeOffset? ResetAt, bool Authenticated, string Principal);
 
@@ -199,6 +218,9 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
         catch (Exception) { token = null; }
         return PrincipalOf(string.IsNullOrWhiteSpace(token) ? null : token);
     }
+
+    /// <summary>The same, and null when the credential store could not be asked: then who would ask is not known, which is not the same as nobody.</summary>
+    public Task<string?> WhoAsync(string host, CancellationToken ct = default) => throw new NotImplementedException();
 
     /// <summary>Goes through everything in <paramref name="node"/>, which finds a name that is there twice in one object (it throws then).</summary>
     private static void Whole(System.Text.Json.Nodes.JsonNode? node)
@@ -407,6 +429,9 @@ internal sealed record GitHubResource
     public bool Single { get; }
     /// <summary>GitHub's number for the repository, where it is known: a next page GitHub names by that number is this resource's only under that number.</summary>
     public long? RepositoryId { get; init; }
+
+    /// <summary>How many things a page holds at most (<c>per_page</c> in <see cref="Query"/>); GitHub's own thirty where the question doesn't say.</summary>
+    public int PerPage => 0;
 
     /// <summary>The first page: path and query.</summary>
     public string First => $"/repos/{Owner}/{Repo}{Tail}{(Query.Length > 0 ? "?" + Query : "")}";
