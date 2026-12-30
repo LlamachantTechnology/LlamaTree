@@ -13,12 +13,12 @@ namespace LlamaTree.Tests;
 /// all of one head and base or not at all, a page at a time and no further than GitHub's own host, with what was
 /// read before asked for again only unless it changed, and with everything that wasn't read whole said to be so.
 /// </summary>
-public class EngineeringGitHubSnapshotTests
+public partial class EngineeringGitHubSnapshotTests
 {
     private static readonly DateTime T0 = new(2030, 1, 15, 8, 0, 0, DateTimeKind.Utc);
 
-    private static GitHubReads Reads(PrScene scene, IGitHubPageStore? store = null, GitHubReadOptions? options = null, FakeCredentials? credentials = null, TimeProvider? time = null) =>
-        new(new GitHubClient(scene.GitHub, credentials ?? new FakeCredentials(), time ?? new JournalClock(T0)), store, options);
+    private static GitHubReads Reads(PrScene scene, IGitHubPageStore? store = null, GitHubReadOptions? options = null, FakeCredentials? credentials = null, TimeProvider? time = null, GitHubHostSecret? secret = null) =>
+        new(new GitHubClient(scene.GitHub, credentials ?? new FakeCredentials(), time ?? new JournalClock(T0)), store, options, secret);
 
     private static PrSnapshot Read(PrReading reading)
     {
@@ -140,16 +140,18 @@ public class EngineeringGitHubSnapshotTests
         var scene = new PrScene();
         var clock = new JournalClock(T0);
         JournalPageStore Store() => new(Journals.Open(temp, clock), new EngineeringTempStore(temp.Path, clock));
-        var first = Read(await Reads(scene, Store(), time: clock).ReadAsync(Request(1)));
+        var first = Read(await Reads(scene, Store(), time: clock, secret: GitHubHostSecret.Kept(temp.Path)).ReadAsync(Request(1)));
         var full = scene.Full.Count;
 
         // Another start of LlamaTree: nothing is in memory.
         clock.Pass(TimeSpan.FromMinutes(5));
-        var second = await Reads(scene, Store(), time: clock).ReadAsync(Request(2));
+        var second = await Reads(scene, Store(), time: clock, secret: GitHubHostSecret.Kept(temp.Path)).ReadAsync(Request(2));
 
         Assert.Equal(first.Fingerprint, Read(second).Fingerprint);
         Assert.Equal(full, scene.Full.Count);
-        Assert.True(second.Unchanged >= 14, second.Unchanged.ToString());
+        // Every page with a validator: the pull request twice, the test merge's commit, check runs (two pages), check suites, one check's annotations, statuses,
+        // the combined status, workflow runs, the run, its jobs, reviews, comments on lines, the conversation, the rules and the branch.
+        Assert.Equal(17, second.Unchanged);
         // The journal keeps a cursor with the reading's number, and nothing of what was read; the pages are in the temporary store, which ends them.
         var cursor = Assert.Single(Journals.Open(temp, clock).Read().State.Cursors);
         Assert.Equal(2, cursor.Sequence);
@@ -566,13 +568,13 @@ public class EngineeringGitHubSnapshotTests
         });
         open.Route($"{R}/rules/branches/main?per_page=100", () => new JsonArray(
             new JsonObject { ["type"] = "required_status_checks", ["parameters"] = new JsonObject { ["strict_required_status_checks_policy"] = false, ["required_status_checks"] = new JsonArray(new JsonObject { ["context"] = "lint", ["integration_id"] = 9 }) } },
-            new JsonObject { ["type"] = "something_new" }));
+            new JsonObject { ["type"] = "pull_request", ["parameters"] = new JsonObject { ["required_approving_review_count"] = 1 } }));
         var host = await Reads(open).ReadAsync(Request(project: project));
         Assert.Equal(PrRequirements.HostRules, Read(host).Requirements);
         var policy = host.Observation!.HostPolicy!;
         Assert.Equal([("build", "15368", "protection"), ("lint", "9", "rules")], policy.RequiredChecks.OrderBy(c => c.Context).Select(c => (c.Context, c.AppId!, c.From)));
         Assert.Equal((true, true, 2), (policy.Protected, policy.Strict, policy.RequiredApprovals));
-        Assert.Contains("something_new", policy.RuleTypes);
+        Assert.Equal(["required_status_checks", "pull_request"], policy.RuleTypes);
         // The project's list is still the project's, beside it.
         Assert.Equal(project.Digest, host.Snapshot!.ProjectList);
     }
@@ -677,11 +679,20 @@ public class EngineeringGitHubSnapshotTests
     // ---- the client's part ----
 
     [Theory]
-    [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&page=2", true)]
-    [InlineData("/repos/UP/Repo/commits/1111111111111111111111111111111111111111/check-runs?page=2", true)]
-    [InlineData("/repositories/101/commits/1111111111111111111111111111111111111111/check-runs?page=3", true)]
-    [InlineData("/repositories/102/commits/1111111111111111111111111111111111111111/check-runs?page=3", false)]
-    [InlineData("/repositories/101/commits/2222222222222222222222222222222222222222/check-runs?page=3", false)]
+    [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&filter=all&page=2", true)]
+    [InlineData("/repos/UP/Repo/commits/1111111111111111111111111111111111111111/check-runs?page=2&filter=all&per_page=100", true)]
+    [InlineData("/repositories/101/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&filter=all&page=3", true)]
+    [InlineData("/repositories/102/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&filter=all&page=3", false)]
+    [InlineData("/repositories/101/commits/2222222222222222222222222222222222222222/check-runs?per_page=100&filter=all&page=3", false)]
+    // The question's own query has to be there again, word for word, and beside it only which page.
+    [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?page=2", false)]
+    [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&filter=latest&page=2", false)]
+    [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&filter=all&check_name=build&page=2", false)]
+    [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&filter=all&page=1", false)]
+    [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&filter=all", false)]
+    [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&filter=all&page=2&page=3", false)]
+    [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&filter=all&filter=all&page=2", false)]
+    [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?per_page=100&filter=all&after=abc", true)]
     [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs", false)]
     [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs?", false)]
     [InlineData("/repos/up/repo/commits/1111111111111111111111111111111111111111/check-runs/../../../pulls?page=2", false)]
@@ -694,6 +705,13 @@ public class EngineeringGitHubSnapshotTests
 
         Assert.Equal(continues, resource.Continues(next));
         Assert.False(GitHubEndpoints.Pull("up", "repo", 7)!.Continues("/repos/up/repo/pulls/7?page=2"));
+        // By its number only where the number is known to be this repository's.
+        Assert.False(GitHubEndpoints.CheckRuns("up", "repo", HeadA)!.Continues($"/repositories/101/commits/{HeadA}/check-runs?per_page=100&filter=all&page=2"));
+        // Runs of another commit are not a further page of this commit's runs.
+        var runs = GitHubEndpoints.ActionsRuns("up", "repo", HeadA)! with { RepositoryId = 101 };
+        Assert.True(runs.Continues($"/repos/up/repo/actions/runs?head_sha={HeadA}&per_page=100&page=2"));
+        Assert.False(runs.Continues($"/repos/up/repo/actions/runs?head_sha={HeadB}&per_page=100&page=2"));
+        Assert.False(runs.Continues("/repos/up/repo/actions/runs?per_page=100&page=2"));
     }
 
     [Fact]

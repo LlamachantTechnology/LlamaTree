@@ -66,7 +66,11 @@ internal sealed record PrReadRequest(PrLink Link, PrAddress Address, long Sequen
 /// <param name="Requests">How many requests were made.</param>
 /// <param name="Unchanged">How many of them GitHub answered with "not changed", and were taken from what was kept.</param>
 internal sealed record PrReading(string Outcome, string Reason, string Why, long Sequence, PrSnapshot? Snapshot = null, PrObservation? Observation = null, string? Lifecycle = null, DateTimeOffset? ResetAt = null,
-    int Requests = 0, int Unchanged = 0, long Bytes = 0);
+    int Requests = 0, int Unchanged = 0, long Bytes = 0)
+{
+    /// <summary>Shape only: it isn't there yet.</summary>
+    public string? Principal { get; init; }
+}
 
 /// <summary>
 /// Reads everything of a linked pull request that a snapshot is made of, once: the pull request at the beginning and
@@ -83,13 +87,16 @@ internal sealed record PrReading(string Outcome, string Reason, string Why, long
 /// </para>
 /// <para>Everything read is someone else's text. It is cut to a length and kept as data; nothing in it is run, followed or put into a sentence of LlamaTree's own.</para>
 /// </summary>
-internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store = null, GitHubReadOptions? options = null)
+internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store = null, GitHubReadOptions? options = null, GitHubHostSecret? secret = null)
 {
+    /// <summary>Shape only: nothing is sealed with it yet.</summary>
+    public GitHubHostSecret Secret { get; } = secret ?? GitHubHostSecret.OfThisProcess();
     public GitHubClient Client { get; } = client;
     public IGitHubPageStore Store { get; } = store ?? new MemoryPageStore();
     public GitHubReadOptions Options { get; } = options ?? new();
 
-    public Task<PrReading> ReadAsync(PrReadRequest request, CancellationToken ct = default) => new Reading(this, request, ct).RunAsync();
+    /// <param name="sent">Shape only: nobody is told yet.</param>
+    public Task<PrReading> ReadAsync(PrReadRequest request, CancellationToken ct = default, Action? sent = null) => new Reading(this, request, ct).RunAsync();
 
     internal static string DigestOf(string text) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 

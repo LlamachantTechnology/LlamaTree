@@ -21,13 +21,22 @@ internal static class PrWatchReason
 {
     // paused
     public const string ByPerson = "byPerson", AccessLost = "accessLost", CredentialRejected = "credentialRejected", IdentityChanged = "identityChanged", LocalChanged = "localChanged",
-        NotOwner = "notOwner", Journal = "journal", Held = "held";
+        Journal = "journal", Held = "held";
+    /// <summary>GitHub said not to ask again for longer than a watch waits (<see cref="PullRequestWatchOptions.MaxLimitWait"/>). The person sets it going again.</summary>
+    public const string WaitTooLong = "waitTooLong";
+    /// <summary>
+    /// Still watching, and not reading: another window of LlamaTree holds the lease. This window asks for it again each time a reading
+    /// is due, and reads once it has it. (It was a pause before the review of G2; it is a wait now.)
+    /// </summary>
+    public const string NotOwner = "notOwner";
     // stopped
     public const string Closed = "closed", Merged = "merged", Deleted = "deleted", Unlinked = "unlinked", Revoked = "revoked", BudgetExhausted = "budgetExhausted", Shutdown = "shutdown", Off = "off";
     // still watching: what the last reading ran into
     public const string Offline = "offline", RateLimited = "rateLimited", Moving = "moving", Unread = "unread", Late = "late", Refused = "refused";
 
-    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, NotOwner, Journal, Held];
+    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, NotOwner, Journal, Held, WaitTooLong];
+    /// <summary>The pauses only the person ends.</summary>
+    public static readonly IReadOnlyList<string> PersonOnly = [ByPerson, Held, WaitTooLong];
     public static readonly IReadOnlyList<string> Stops = [Closed, Merged, Deleted, Unlinked, Revoked, BudgetExhausted, Shutdown, Off];
 }
 
@@ -58,11 +67,23 @@ internal sealed record PullRequestWatchOptions
     /// pause the watch for lost access. Until then each is waited out like a failure to reach GitHub.
     /// </summary>
     public int RefusalsBeforePause { get; init; } = 3;
+    /// <summary>
+    /// The longest a watch waits because GitHub said to: two hours. GitHub's limits are counted by the hour (from memory, not
+    /// looked up), so a time to ask again that is further off than that and as much again is not one of them. Then the watch
+    /// pauses (<see cref="PrWatchReason.WaitTooLong"/>) and the person decides.
+    /// </summary>
+    public TimeSpan MaxLimitWait { get; init; } = TimeSpan.FromHours(2);
+    /// <summary>How long into a reading the lease is renewed again, between two requests.</summary>
+    public TimeSpan RenewEvery { get; init; } = TimeSpan.FromSeconds(30);
     /// <summary>How many times in one refresh a reading is begun again because the pull request moved under it.</summary>
     public int MaxMoves { get; init; } = 3;
     /// <summary>The most requests the watch makes in its life. Once spent, it stops.</summary>
     public long MaxRequests { get; init; } = 20_000;
-    /// <summary>How much may be done about the pull request (a <see cref="PrPolicy"/>), as the journal keeps it. Under <see cref="PrPolicy.Off"/> nothing is read.</summary>
+    /// <summary>
+    /// The most that may be done about the pull request (a <see cref="PrPolicy"/>) as far as this window is concerned. What the
+    /// journal keeps is the authority: this can only lower it, never raise it (raising is the person's, <see cref="PullRequestWatch.SetPolicy"/>).
+    /// It is what a watch the journal has nothing of yet is kept with. Under <see cref="PrPolicy.Off"/> nothing is read.
+    /// </summary>
     public string Policy { get; init; } = PrPolicy.Observe;
     /// <summary>The project's own list of expected checks, when it keeps one.</summary>
     public PrProjectList? Project { get; init; }
@@ -87,7 +108,32 @@ internal sealed record PrWatchStatus(string State, string? Reason, string? Why, 
     /// <summary>How old the last successful observation is at <paramref name="now"/>; null when there is none.</summary>
     public TimeSpan? Age(DateTimeOffset now) => ObservedAt is { } at ? now - at : null;
 
+    /// <summary>
+    /// Set when something the person did (pause, unlink, resume, a policy) could NOT be kept in the journal: the journal's code for why.
+    /// Then it holds for this window only, another window may go on as before, and the person is to be told so. Null when it was kept.
+    /// </summary>
+    public string? NotKept { get; init; }
+
+    /// <summary>How much may be done about the pull request now (a <see cref="PrPolicy"/>): the lower of what the journal keeps and what this window allows. Null before <see cref="PullRequestWatch.Start()"/>.</summary>
+    public string? Policy { get; init; }
+
     public static readonly PrWatchStatus NotStarted = new(PrWatchState.NotStarted, null, null, PrFreshness.None, false, null, null, null, 0, null, 0, null);
+}
+
+/// <summary>
+/// That the person did something themselves, in the window: what a watch is paused, unlinked, set going again or given a
+/// policy by. Only the person's own controls make one (<see cref="ByThePerson"/>), at the moment the person acts; nothing
+/// that runs by itself, and nothing an agent or a pull request says, is a reason to.
+/// </summary>
+internal sealed class PrPersonAct
+{
+    private PrPersonAct(string what) => What = what;
+
+    /// <summary>What the person did, in a word or two of LlamaTree's own ("paused", "linked again").</summary>
+    public string What { get; }
+
+    /// <summary>Called by the window's own handler of a click or a key, and by nothing else.</summary>
+    public static PrPersonAct ByThePerson(string what) => new(what);
 }
 
 /// <summary>Says whether a link still names the pull request it was made for, as GitHub has it now.</summary>
@@ -115,6 +161,7 @@ internal sealed class PullRequestWatchOwner(EngineeringJournal journal, string h
 
     public EngineeringJournal Journal { get; } = journal;
     public string Holder { get; } = holder;
+    /// <summary>How long the lease lasts without a sign of life: ten minutes unless said, which is well above how often a reading renews it and how long one reading may take.</summary>
     public TimeSpan Ttl { get; } = ttl ?? TimeSpan.FromMinutes(2);
     /// <summary>The lease as held; null while it isn't.</summary>
     public JournalLease? Lease { get; private set; }
@@ -136,6 +183,18 @@ internal sealed class PullRequestWatchOwner(EngineeringJournal journal, string h
                 return null;
             }
             return answer.Code ?? JournalCode.Unknown;
+        }
+    }
+
+    /// <summary>Says this window is alive, in the middle of a reading. False when the lease is no longer its own: then it is not asked for again here.</summary>
+    public bool Renew()
+    {
+        lock (this)
+        {
+            if (Lease is not { } held) return false;
+            if (Journal.Renew(held).Ok) return true;
+            Lease = null;
+            return false;
         }
     }
 

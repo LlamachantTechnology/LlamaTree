@@ -17,7 +17,7 @@ namespace LlamaTree.Tests;
 /// wait is by a clock the test moves. In the non-parallel collection because the trust store is the process's.
 /// </summary>
 [Collection(nameof(GitUndoTests))]
-public sealed class EngineeringGitHubWatchTests : IDisposable
+public sealed partial class EngineeringGitHubWatchTests : IDisposable
 {
     private static readonly DateTime T0 = new(2030, 1, 15, 8, 0, 0, DateTimeKind.Utc);
 
@@ -46,6 +46,9 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
 
     private DateTimeOffset Now => clock.GetUtcNow();
 
+    /// <summary>The person, acting in the window.</summary>
+    private static readonly PrPersonAct Person = PrPersonAct.ByThePerson("in a test");
+
     /// <summary>A watch as one window has it: its own client, journal and lease, over the one GitHub and the one data folder.</summary>
     private PullRequestWatch Watch(PullRequestWatchOptions? options = null, bool journal = true, string window = "window-1", GitHubReadOptions? reading = null, FakeCredentials? signedIn = null) =>
         Watch(out _, options, journal, window, reading, signedIn);
@@ -56,7 +59,7 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
         var kept = journal ? Journals.Open(data, clock) : null;
         owner = kept == null ? null : new PullRequestWatchOwner(kept, window);
         IGitHubPageStore store = kept == null ? new MemoryPageStore() : new JournalPageStore(kept, new EngineeringTempStore(data.Path, clock), owner);
-        return new PullRequestWatch(Link, new LinkedPullRequest(new PullRequestLinker(client), new PrLocal(repo.Root, "main", "repo-identity-1", "run1")), new GitHubReads(client, store, reading), options, owner, clock, () => 0.5);
+        return new PullRequestWatch(Link, new LinkedPullRequest(new PullRequestLinker(client), new PrLocal(repo.Root, "main", "repo-identity-1", "run1")), new GitHubReads(client, store, reading, kept == null ? null : GitHubHostSecret.Kept(data.Path)), options, owner, clock, () => 0.5);
     }
 
     private WatchEntry? Kept() => Journals.Open(data, clock).Read().State.Watch(Link.Fingerprint);
@@ -199,26 +202,34 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
     }
 
     [Fact]
-    public async Task A_reading_that_arrives_after_a_later_one_never_replaces_it()
+    public async Task A_reading_of_the_watchs_own_that_ends_after_a_later_one_was_kept_is_not_shown()
     {
         var watch = Watch(journal: false);
         watch.Start();
-        var reads = watch.Reads;
-        var earlier = await reads.ReadAsync(Request(5));
-        scene.Head = HeadB;
-        var later = await reads.ReadAsync(Request(6));
+        var first = await watch.RefreshAsync();
+        using var reached = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        scene.Before = path =>
+        {
+            if (reached.IsSet || !path.Contains("/statuses")) return;
+            reached.Set();
+            gate.Wait(TimeSpan.FromSeconds(30));
+        };
+        // The watch's reading (its second) is under way when a later one of the same pull request is kept: the replies came back in the other order.
+        var slow = watch.RefreshAsync(manual: true);
+        Assert.True(reached.Wait(TimeSpan.FromSeconds(30)));
+        var later = await watch.Reads.ReadAsync(Request(9));
+        Assert.Equal(PrReadOutcome.Read, later.Outcome);
+        gate.Set();
 
-        // The replies come back in the other order.
-        Assert.True(watch.Offer(later));
-        Assert.False(watch.Offer(earlier));
-        Assert.False(watch.Offer(later));
+        var ended = await slow;
 
-        Assert.Equal((6L, HeadB), (watch.Status.Sequence, watch.Status.Snapshot!.Head));
-        // And the next reading the watch makes itself is later than both.
-        Assert.Equal(7, (await watch.RefreshAsync(manual: true)).Sequence);
-        // A reading that is no observation is not taken for one.
-        Assert.False(watch.Offer(new PrReading(PrReadOutcome.Moved, "head", "It moved.", 99)));
-        Assert.False(watch.Offer(earlier with { Sequence = 100, Snapshot = earlier.Snapshot! with { Link = FactFixtures.Link().Fingerprint } }));
+        // What is shown is still the first reading, and it is no longer said to be the latest.
+        Watching(ended, PrWatchReason.Late);
+        Assert.Equal((1L, first.Snapshot!.Fingerprint, PrFreshness.Stale, false), (ended.Sequence, ended.Snapshot!.Fingerprint, ended.Freshness, ended.Refreshing));
+        // And the next reading the watch makes is later than both.
+        var next = await watch.RefreshAsync(manual: true);
+        Assert.Equal((10L, PrFreshness.Current), (next.Sequence, next.Freshness));
     }
 
     // ---- no answer ----
@@ -463,24 +474,31 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
         watch.Start();
         var seen = await watch.RefreshAsync();
 
-        Ended(watch.Pause(), PrWatchState.Paused, PrWatchReason.ByPerson);
+        Ended(watch.Pause(Person), PrWatchState.Paused, PrWatchReason.ByPerson);
+        Assert.Null(watch.Status.NotKept);
         Assert.Equal((WatchState.Paused, true), (Kept()!.State, Kept()!.Why!.StartsWith("byPerson:")));
         var asked = scene.GitHub.Seen.Count;
         clock.Pass(TimeSpan.FromHours(1));
         Assert.Equal((PrFreshness.Stale, seen.Snapshot!.Fingerprint), ((await watch.RefreshAsync(manual: true)) is var s ? (s.Freshness, s.Snapshot!.Fingerprint) : default));
         Assert.Equal(asked, scene.GitHub.Seen.Count);
 
-        var resumed = watch.Resume();
+        // What the person paused, only the person sets going again.
+        Ended(watch.Resume(), PrWatchState.Paused, PrWatchReason.ByPerson);
+        Assert.Equal(WatchState.Paused, Kept()!.State);
+        var resumed = watch.Resume(Person);
         Watching(resumed);
         Assert.Equal((Now, WatchState.Watching), (resumed.NextRefreshAt, Kept()!.State));
         Assert.Equal(2, (await watch.RefreshAsync()).Sequence);
 
         var temp = new EngineeringTempStore(data.Path, clock);
         Assert.NotEmpty(Directory.GetFiles(temp.Folder, "*.entry"));
-        Ended(watch.Unlink(), PrWatchState.Stopped, PrWatchReason.Unlinked);
+        Ended(watch.Unlink(Person), PrWatchState.Stopped, PrWatchReason.Unlinked);
+        Assert.Null(watch.Status.NotKept);
         Assert.Equal(WatchState.Stopped, Kept()!.State);
         Assert.Empty(Directory.GetFiles(temp.Folder, "*.entry"));   // other people's words are not kept for a pull request that is no longer linked
-        Assert.Equal(PrWatchState.Stopped, watch.Resume().State);
+        Assert.Equal(PrWatchState.Stopped, watch.Resume(Person).State);
+        // Nothing of its pages or its counting is named in the journal any more.
+        Assert.All(Journals.Open(data, clock).Read().State.Cursors, c => Assert.True(c.Value is "v1 none none" or "v1 0 0 -", c.Value));
     }
 
     [Fact]
@@ -522,10 +540,11 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => watch.RefreshAsync(ct: stop.Token));
 
+        // Whoever asked has stopped waiting. The reading is the watch's: it goes on, and whoever asks next gets it.
         Watching(watch.Status);
-        Assert.False(watch.Status.Refreshing);
-        scene.Before = null;
-        Assert.Equal(PrFreshness.Current, (await watch.RefreshAsync(manual: true)).Freshness);
+        var read = await watch.RefreshAsync(manual: true);
+        Assert.Equal((1L, PrFreshness.Current, false), (read.Sequence, read.Freshness, read.Refreshing));
+        Assert.Single(scene.GitHub.Paths, p => p.EndsWith("/statuses?per_page=100"));
     }
 
     // ---- restarts, windows, the journal ----
@@ -553,7 +572,10 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
         // Its readings are numbered on from the ones before, and GitHub was asked only whether anything changed.
         Assert.Equal((2L, seen.Snapshot!.Fingerprint, PrFreshness.Current), (again.Sequence, again.Snapshot!.Fingerprint, again.Freshness));
         Assert.Equal(full + 2, scene.Full.Count);   // the pull request as the link is checked against it, before and after, which is asked in full
-        Assert.True(scene.Unchanged.Count >= 14, scene.Unchanged.Count.ToString());
+        // Every page of the reading that has a validator, asked for unless changed and not changed: the pull request (at the beginning and at the end), the
+        // test merge's commit, check runs (two pages), check suites, the annotations of one check, statuses, the combined status, workflow runs, the run,
+        // its jobs, reviews, comments on lines, the conversation, the rules and the branch. Seventeen. (Review threads are a question, with no validator.)
+        Assert.Equal(17, scene.Unchanged.Count);
     }
 
     [Fact]
@@ -561,7 +583,7 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
     {
         var first = Watch(out var owner);
         first.Start();
-        first.Pause();
+        first.Pause(Person);
         first.Shutdown();
         owner!.Release();
 
@@ -570,25 +592,34 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
         Ended(second.Start(), PrWatchState.Paused, PrWatchReason.ByPerson);
         await second.RefreshAsync(manual: true);
         Assert.Empty(scene.GitHub.Seen);
-        Watching(second.Resume());
+        Ended(second.Resume(), PrWatchState.Paused, PrWatchReason.ByPerson);
+        Watching(second.Resume(Person));
     }
 
     [Fact]
     public async Task Only_one_window_watches()
     {
-        var one = Watch();
+        var one = Watch(out var ownerOfOne);
         Watching(one.Start());
         var other = Watch(window: "window-2");
 
         var refused = other.Start();
 
-        Ended(refused, PrWatchState.Paused, PrWatchReason.NotOwner);
-        await other.RefreshAsync(manual: true);
+        // It waits: not paused, and asking for the lease again whenever a reading is due.
+        Watching(refused, PrWatchReason.NotOwner);
+        Assert.Equal(Now + TimeSpan.FromSeconds(60), refused.NextRefreshAt);
+        Watching(await other.RefreshAsync(manual: true), PrWatchReason.NotOwner);
         Assert.Empty(scene.GitHub.Seen);
-        Assert.Equal(PrWatchState.Paused, other.Resume().State);
         // And the first goes on as it was.
         Assert.Equal(PrFreshness.Current, (await one.RefreshAsync()).Freshness);
         Assert.Equal(WatchState.Watching, Kept()!.State);
+        // Once the first has gone, the second reads at its next turn, on from where the first was.
+        one.Shutdown();
+        ownerOfOne!.Release();
+        clock.Pass(TimeSpan.FromSeconds(61));
+        var taken = await other.RefreshAsync();
+        Watching(taken);
+        Assert.Equal((2L, PrFreshness.Current), (taken.Sequence, taken.Freshness));
     }
 
     [Fact]
@@ -598,7 +629,7 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
         one.Start();
         await one.RefreshAsync();
         // The window slept; another took the lease after its length had passed with no sign of life.
-        clock.Pass(TimeSpan.FromMinutes(10));
+        clock.Pass(TimeSpan.FromMinutes(11));
         var other = Watch(window: "window-2");
         Watching(other.Start());
         Assert.Equal(2, (await other.RefreshAsync()).Sequence);
@@ -606,10 +637,12 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
 
         var late = await one.RefreshAsync(manual: true);
 
-        Ended(late, PrWatchState.Paused, PrWatchReason.NotOwner);
+        // Back to waiting, with what it last saw, said to be old.
+        Watching(late, PrWatchReason.NotOwner);
+        Assert.Equal((PrFreshness.Stale, 1L, Now + TimeSpan.FromSeconds(60)), (late.Freshness, late.Sequence, late.NextRefreshAt));
         Assert.Equal(asked, scene.GitHub.Seen.Count);
         Assert.Equal(WatchState.Watching, Kept()!.State);   // the other's, untouched
-        Assert.Equal(2, Journals.Open(data, clock).Read().State.Cursors.Single().Sequence);
+        Assert.Equal(2, Journals.Open(data, clock).Read().State.Cursor(JournalPageStore.CursorName(Link.Fingerprint))!.Sequence);
     }
 
     [Fact]
@@ -629,10 +662,13 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
         Ended(second.Start(), PrWatchState.Paused, PrWatchReason.Held);
         var asked = scene.GitHub.Seen.Count;
         await second.RefreshAsync(manual: true);
-        Ended(second.Resume(byPerson: false), PrWatchState.Paused, PrWatchReason.Held);
-        Assert.Equal((asked, WatchState.Held), (scene.GitHub.Seen.Count, Kept()!.State));
+        // Not by the host, not by linking again, not by a watch made anew with a higher policy.
+        Ended(second.Resume(), PrWatchState.Paused, PrWatchReason.Held);
+        Ended(Watch(window: "window-2").Start(Person), PrWatchState.Paused, PrWatchReason.Held);
+        Ended(Watch(new PullRequestWatchOptions { Policy = PrPolicy.PublishRepairs }, window: "window-2").Start(), PrWatchState.Paused, PrWatchReason.Held);
+        Assert.Equal((asked, WatchState.Held, PrPolicy.Observe), (scene.GitHub.Seen.Count, Kept()!.State, Kept()!.Policy));
 
-        Watching(second.Resume(byPerson: true));
+        Watching(second.Resume(Person));
         Assert.Equal(WatchState.Watching, Kept()!.State);
         Assert.Equal(PrFreshness.Current, (await second.RefreshAsync()).Freshness);
     }

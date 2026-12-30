@@ -48,7 +48,6 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     }
 
     /// <summary>How many requests the watch has made, as it counts them.</summary>
-    public long Requests => Interlocked.Read(ref spent);
 
     /// <summary>Told every time <see cref="Status"/> changes, also in the middle of a reading.</summary>
     public event Action<PrWatchStatus>? Changed;
@@ -427,6 +426,15 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         if (stopped.Reason == PrWatchReason.Unlinked && (Owner == null || Owner.Lease != null)) Reads.Store.Drop(Link.Fingerprint);
         return stopped;
     }
+
+    // ---- shapes only: what the person does is not yet told apart from what the host does ----
+    public PrWatchStatus Start(PrPersonAct relink) => Start(relink: true);
+    public PrWatchStatus Pause(PrPersonAct by) => Pause(PrWatchReason.ByPerson);
+    public PrWatchStatus Resume(PrPersonAct by) => Resume(byPerson: true);
+    public PrWatchStatus Unlink(PrPersonAct by) => Unlink();
+    public PrWatchStatus SetPolicy(PrPersonAct by, string policy) => Status;
+    public PrWatchStatus Sync() => Status;
+    public long Requests => Interlocked.Read(ref spent);
 
     /// <summary>Stops reading for good, for a <see cref="PrWatchReason.Stops"/>. The journal keeps why and when.</summary>
     public PrWatchStatus Stop(string reason)

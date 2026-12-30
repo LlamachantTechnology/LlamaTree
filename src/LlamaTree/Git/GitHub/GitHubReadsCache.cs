@@ -18,7 +18,7 @@ namespace LlamaTree.Git.GitHub;
 /// <param name="Url">The path and query it was read from.</param>
 /// <param name="Digest">The SHA-256 of <paramref name="Body"/>.</param>
 /// <param name="Next">The page GitHub named as next when this one was read; checked again before it is followed.</param>
-internal sealed record GitHubKeptPage(string Host, string Repository, string Resource, string Principal, int Page, string Url, string ETag, string Digest, string Body, string? Next = null);
+internal sealed record GitHubKeptPage(string Host, string Repository, string Resource, string Principal, int Page, string Url, string ETag, string Digest, string Body, string? Next = null, string? Seal = null);
 
 /// <summary>What is kept of a link's last reading.</summary>
 /// <param name="Sequence">The number of the reading it is from; 0 when nothing is kept.</param>
@@ -162,4 +162,14 @@ internal sealed class JournalPageStore(EngineeringJournal journal, EngineeringTe
     {
         if (Cursor(scope).Id is { } id) Temp.Remove(id);
     }
+}
+
+/// <summary>A secret of this installation that kept pages are to be sealed with. Shape only: nothing is sealed or checked yet.</summary>
+internal sealed class GitHubHostSecret
+{
+    public const string FileName = "github-host.key";
+    public static GitHubHostSecret OfThisProcess() => new();
+    public static GitHubHostSecret Kept(string dataFolder) => new();
+    public GitHubKeptPage Seal(GitHubKeptPage page) => page;
+    public bool Sealed(GitHubKeptPage page) => true;
 }

@@ -176,6 +176,9 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     private sealed record Raw(string Status, string Message, string? Text, int Bytes, string? ETag, string? NextLink, bool More, DateTimeOffset? ResetAt, bool Authenticated, string Principal);
 
     /// <summary>Who a credential is, as far as two of them can be told apart, with nothing in it that leads back to the credential.</summary>
+    /// <summary>Shape only: it isn't there yet.</summary>
+    public Task<string> PrincipalAsync(string host, CancellationToken ct = default) => Task.FromResult("notThereYet");
+
     private static string PrincipalOf(string? token) =>
         token == null ? Anonymous : "credential-" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("llamatree.github.principal\n" + token)))[..16];
 
