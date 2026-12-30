@@ -284,7 +284,7 @@ internal static class EngineeringLandings
         var verifier = new Verifier(checks);
         Task<(string? Tip, string? Branch)> WhereAsync() => target();
         async Task<string?> TreeAsync(string commit) =>
-            await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct) is { Ok: true } t && t.Text.Trim().Length >= 40 ? t.Text.Trim() : null;
+            await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], environment: words.Environment, ct: ct) is { Ok: true } t && t.Text.Trim().Length >= 40 ? t.Text.Trim() : null;
 
         (landing.Result, landing.ResultTree) = (candidate, await TreeAsync(candidate));
     again:

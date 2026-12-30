@@ -13,16 +13,27 @@ internal static partial class PullRequestCombinations
     /// <summary>
     /// Files no task changes or settles a conflict in, whatever was granted or allowed: what runs in CI, who owns
     /// what, and what tells git how to treat files. Each a path at the top, or a folder ending in "/".
+    /// <para>
+    /// What is not here, on purpose: files a build reads (a Makefile, Directory.Build.props, nuget.config, .npmrc,
+    /// a package manifest, a hook manager's settings). A task may well have to change those; whether a change to
+    /// one is asked for by feedback that may be acted on is for the code that sorts feedback to guard, not this.
+    /// </para>
     /// </summary>
     public static readonly IReadOnlyList<string> AlwaysProtected =
     [
-        ".github/", ".gitlab/", ".circleci/", ".buildkite/", ".teamcity/", ".woodpecker/",
-        ".gitlab-ci.yml", "azure-pipelines.yml", "Jenkinsfile", "bitbucket-pipelines.yml", ".travis.yml", "appveyor.yml", ".appveyor.yml", ".drone.yml", ".woodpecker.yml",
-        "CODEOWNERS", "docs/CODEOWNERS",
+        ".github/", ".gitlab/", ".circleci/", ".buildkite/", ".teamcity/", ".woodpecker/", ".azure-pipelines/", ".gitea/", ".forgejo/",
+        ".gitlab-ci.yml", "bitbucket-pipelines.yml", ".travis.yml", "appveyor.yml", ".appveyor.yml", ".drone.yml", ".woodpecker.yml",
     ];
 
-    /// <summary>Files that are protected in whatever folder they lie: git reads each of them where it finds it.</summary>
-    public static readonly IReadOnlyList<string> ProtectedAnywhere = [".gitattributes", ".gitignore", ".gitmodules", ".lfsconfig"];
+    /// <summary>
+    /// Files that are protected in whatever folder they lie: git reads each of the first four where it finds it, a
+    /// pipeline can be pointed at a Jenkinsfile anywhere, and a CODEOWNERS is one wherever a host looks for it.
+    /// </summary>
+    public static readonly IReadOnlyList<string> ProtectedAnywhere = [".gitattributes", ".gitignore", ".gitmodules", ".lfsconfig", "Jenkinsfile", "CODEOWNERS"];
+
+    /// <summary>Whether a file of this name is an Azure Pipelines definition as this repository and others name them: azure-pipelines, anything, .yml or .yaml, in whatever folder.</summary>
+    private static bool AzurePipeline(string name) =>
+        name.StartsWith("azure-pipelines", StringComparison.OrdinalIgnoreCase) && (name.EndsWith(".yml", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".yaml", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>How many commits a candidate may add to the pull request's head: more is not looked through, and is refused.</summary>
     public const int MaxChain = 200;
@@ -45,7 +56,7 @@ internal static partial class PullRequestCombinations
     /// <summary>Whether <paramref name="path"/> is one no task changes or settles. Held without regard to case: a file that is protected is protected however it is spelled.</summary>
     public static bool Protected(string path, ResolutionGrant? grant = null) =>
         CandidateBuilder.Within(path, AlwaysProtected, StringComparison.OrdinalIgnoreCase)
-        || ProtectedAnywhere.Contains(path[(path.LastIndexOf('/') + 1)..], StringComparer.OrdinalIgnoreCase)
+        || ProtectedAnywhere.Contains(path[(path.LastIndexOf('/') + 1)..], StringComparer.OrdinalIgnoreCase) || AzurePipeline(path[(path.LastIndexOf('/') + 1)..])
         || grant?.Protected is { Count: > 0 } said && CandidateBuilder.Within(path, said, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
@@ -107,6 +118,7 @@ internal static partial class PullRequestCombinations
         static (string?, IReadOnlyList<ChainCommit>) No(string why) => (why, []);
         terms ??= CandidateTerms.None;
         if (!GitIds.Full(head) || !GitIds.Full(candidate)) return No("A candidate and the head it was made on are named by full commit ids.");
+        if (await PullRequestHeads.ShallowAsync(repo, ct) is { } shallow) return No(shallow);
         if (candidate == head) return (null, []);
 
         var listed = await Git(repo, ["rev-list", "--first-parent", "--parents", $"--max-count={MaxChain + 1}", candidate, "^" + head, "--"], ct, max: 1 << 20);
@@ -193,20 +205,36 @@ internal static partial class PullRequestCombinations
     /// Why what the commits of <paramref name="chain"/> change may not be taken within <paramref name="scope"/>;
     /// null when it may. Each commit is held by what it itself changes (a merge the person approved was approved as
     /// a whole, and is not gone through again). No scope is no leave: it never means anywhere. A protected file
-    /// (<see cref="Protected"/>) is a person's to change whatever the scope says.
+    /// (<see cref="Protected"/>) is a person's to change whatever the scope says, and so are which commit of
+    /// another repository is used (a submodule's entry, changed, added or taken away) and a link that is made or
+    /// pointed somewhere else.
     /// </summary>
     internal static async Task<string?> ScopeProblemAsync(string repo, IReadOnlyList<ChainCommit> chain, IReadOnlyList<string> scope, CancellationToken ct = default)
     {
         if (scope.Count == 0 || scope.Any(string.IsNullOrWhiteSpace)) return "No files were named that the result may change. A result is taken only within what was named: none named is none allowed, never anywhere.";
         var changed = new SortedSet<string>(StringComparer.Ordinal);
+        var (modules, links) = (new List<string>(), new List<string>());
         foreach (var commit in chain.Where(c => c.Parents.Count == 1))
         {
-            // Both names of a rename count: it changes the place it left as well.
-            var diff = await Git(repo, ["diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", commit.Parents[0], commit.Commit, "--"], ct, max: 4 << 20);
+            // Both names of a rename count: it changes the place it left as well. With what each was and is (a
+            // file, a link, another repository's commit), which the names alone don't say.
+            var diff = await Git(repo, ["diff-tree", "-r", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", commit.Parents[0], commit.Commit, "--"], ct, max: 4 << 20);
             if (!diff.Ok || diff.Truncated) return "Git couldn't list what the result changed" + (diff.Truncated ? ": it's too much to check." : ": " + diff.Error.Trim());
-            changed.UnionWith(diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries));
+            var parts = diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length % 2 != 0) return "Git's list of what the result changed couldn't be read, so it isn't taken.";
+            for (var i = 0; i < parts.Length; i += 2)
+            {
+                if (parts[i].Split(' ') is not [[':', .. var was], var @is, _, _, _]) return "Git's list of what the result changed couldn't be read, so it isn't taken.";
+                changed.Add(parts[i + 1]);
+                if (was == "160000" || @is == "160000") modules.Add(parts[i + 1]);
+                else if (@is == "120000") links.Add(parts[i + 1]);
+            }
         }
         static string Some(IReadOnlyList<string> paths) => $"{string.Join(", ", paths.Take(10))}{(paths.Count > 10 ? "…" : "")}";
+        if (modules.Count > 0)
+            return $"The result changes which commit of another repository is used ({Some(modules)}). No task changes that, whatever it may change: what is brought in that way is nothing anyone here looked at.";
+        if (links.Count > 0)
+            return $"The result makes or changes a link ({Some(links)}). A link is a file that stands for another place, which what the task may change says nothing of, so no task makes one.";
         var kept = changed.Where(p => Protected(p)).ToList();
         if (kept.Count > 0)
             return $"The result changes {kept.Count} file{(kept.Count == 1 ? "" : "s")} that no task changes ({Some(kept)}): what runs in CI, who owns what and what tells git how to treat files are a person's to change, whatever a task was allowed.";

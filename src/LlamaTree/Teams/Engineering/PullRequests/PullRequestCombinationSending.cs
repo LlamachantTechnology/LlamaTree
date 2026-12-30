@@ -13,9 +13,14 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// says is of the moment it was made; whoever sends holds the host to <see cref="ExpectedOld"/>.
 /// </para>
 /// </summary>
-internal sealed partial class MaySend
+internal sealed class MaySend
 {
-    private MaySend(string commit, string branch, string expectedOld, string remote) => (Commit, Branch, ExpectedOld, Remote) = (commit, branch, expectedOld, remote);
+    private MaySend(string commit, string branch, string expectedOld, string remote, PrBinding binding, string runId, DateTime at) =>
+        (Commit, Branch, ExpectedOld, Remote, Host, Owner, Repository, Number, RunId, At) =
+        (commit, branch, expectedOld, remote, binding.Address.Host, binding.Address.Owner, binding.Address.Repo, binding.Address.Number, runId, at);
+
+    /// <summary>How long one stands: long enough to send at once, too short to wait on anything with.</summary>
+    public static readonly TimeSpan Life = TimeSpan.FromMinutes(2);
 
     /// <summary>The candidate, by its full id: this commit and no other.</summary>
     public string Commit { get; }
@@ -23,8 +28,27 @@ internal sealed partial class MaySend
     public string Branch { get; }
     /// <summary>Where that branch has to be still for the commit to be sent: the pull request's head as pinned and as just read.</summary>
     public string ExpectedOld { get; }
-    /// <summary>The checkout's remote the pull request was fetched through. Where a push to it goes is the sender's to resolve.</summary>
+    /// <summary>
+    /// The checkout's remote the pull request was fetched through, which at this look was a remote whose one address
+    /// is <see cref="Owner"/>/<see cref="Repository"/> on <see cref="Host"/>. Where a push to it goes is the
+    /// sender's to resolve, and to hold against those three.
+    /// </summary>
     public string Remote { get; }
+    /// <summary>The host of the repository the pull request is into.</summary>
+    public string Host { get; }
+    /// <summary>The owner of the repository the pull request is into.</summary>
+    public string Owner { get; }
+    /// <summary>The repository the pull request is into.</summary>
+    public string Repository { get; }
+    /// <summary>The pull request's number there.</summary>
+    public int Number { get; }
+    /// <summary>The run this was asked for.</summary>
+    public string RunId { get; }
+    /// <summary>When it was made (UTC).</summary>
+    public DateTime At { get; }
+
+    /// <summary>Whether this may still be gone by at <paramref name="now"/> (UTC): not before it was made, and no longer than <see cref="Life"/> after. Past that it is asked again.</summary>
+    public bool StillGood(DateTime now) => now >= At && now - At <= Life;
 
     /// <summary>What whoever sends still has to do, because nothing here can.</summary>
     private static readonly string[] Left =
@@ -33,12 +57,13 @@ internal sealed partial class MaySend
         "Send exactly this commit to exactly this branch, and only while the branch is still at the expected commit (a lease on that value): never forced without it, and never from a ref of LlamaTree's own.",
         "Whether the account may push there, and what the host's rules for the branch require, are asked of the host by the sender.",
         "Whether the pull request is still open, and whether it is a draft, is not looked at here.",
-        "This is of one moment. If anything is waited for before sending, the pull request is observed again and this is asked again.",
+        "This is of one moment, and says which (At): whoever sends asks StillGood at the moment of sending, and where it no longer is, or anything was waited for, the pull request is observed again and this is asked again.",
+        "The remote was, at this look, one whose single address is the repository named here (host, owner, repository). A fork's branch is not in that repository: sending to one is not prepared by this.",
     ];
 
     /// <summary>The whole of <see cref="PullRequestCombinations.BeforePublicationAsync"/>.</summary>
     internal static async Task<PublicationCheck> AskAsync(string repo, PullRequestPins pins, PullRequestCombination combination, string publish, IReadOnlyList<string> scope, PrBinding binding,
-        HeadsObservation now, CandidateTerms? terms, CancellationToken ct)
+        HeadsObservation now, CandidateTerms? terms, DateTime at, CancellationToken ct)
     {
         const string Never = "A commit made to be tested is never published: only a candidate is.";
         IReadOnlyList<string> remarks = now.Merge == null && now.MergeKnown ? [.. Left, "GitHub named no test merge of its own at this look, so none could be told apart from the candidate by its id."] : Left;
@@ -59,6 +84,12 @@ internal sealed partial class MaySend
         if (source.Problem is { } unnamed) return No(unnamed);
         if (binding.Link.RunId != pins.RunId || source.HeadRef != pins.Source.HeadRef || source.BaseRef != pins.Source.BaseRef || source.Kind != pins.Source.Kind)
             return No("The pull request as it was just read is not the one these pins are of (another run, branch or base).");
+
+        // The remote the commits came through is, by its address now, the repository the pull request is into: a
+        // name the pins carry is not taken on its word.
+        var (remotes, noRemote) = await PullRequestHeads.RemotesOfAsync(repo, binding, ct);
+        if (!remotes.Contains(pins.Source.Remote, StringComparer.Ordinal))
+            return No(noRemote ?? $"The remote these pins were fetched through ({pins.Source.Remote}) is not {binding.BaseRepository} on {binding.Address.Host}, the repository the pull request is into, by the address this checkout has for it now. Nothing is prepared to be sent through it.");
 
         // The pins and the candidate, as git keeps them.
         if (await PullRequestHeads.ObjectAtAsync(repo, CandidateBuilder.RefOf(pins.RunId, PullRequestRefs.HeadName(pins.Id)), ct) != pins.Head.Commit
@@ -88,11 +119,11 @@ internal sealed partial class MaySend
                 return No("What git keeps as that combination is not of the pinned base and this candidate.");
             var merges = await PullRequestCombinations.MergesAsync(repo, pins.Base.Commit, publish, ct);
             if (merges.Problem != null) return No("Whether the candidate and the target merge by themselves couldn't be asked again: " + merges.Problem);
-            if (merges.Conflict || merges.Tree != await CandidateBuilder.TreeOfAsync(repo, tested)) return No(Conflict);
+            if (merges.Conflict || merges.Tree != await PullRequestHeads.TreeAsync(repo, tested, ct)) return No(Conflict);
         }
 
         return new(new Revalidation(RevalidationStage.Publication, RevalidationState.Current, true, "The pull request is where it was pinned, and the candidate is the one that was combined with its target: a change to its head and nothing else, within what it may change."),
-            new MaySend(publish, source.HeadRef, pins.Head.Commit, pins.Source.Remote), remarks);
+            new MaySend(publish, source.HeadRef, pins.Head.Commit, pins.Source.Remote, binding, pins.RunId, at), remarks);
     }
 }
 
@@ -225,5 +256,5 @@ internal static partial class PullRequestCombinations
     /// <param name="now">A snapshot of the pull request read now (<see cref="HeadsObservation.Of(PrSnapshot)"/>).</param>
     public static Task<PublicationCheck> BeforePublicationAsync(string repo, PullRequestPins pins, PullRequestCombination combination, string publish, IReadOnlyList<string> scope, PrBinding binding,
         HeadsObservation now, CandidateTerms? terms = null, CancellationToken ct = default, DateTime? at = null) =>
-        MaySend.AskAsync(repo, pins, combination, publish, scope, binding, now, terms, ct);
+        MaySend.AskAsync(repo, pins, combination, publish, scope, binding, now, terms, (at ?? DateTime.UtcNow).ToUniversalTime(), ct);
 }

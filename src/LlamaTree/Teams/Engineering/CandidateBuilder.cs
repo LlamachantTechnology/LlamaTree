@@ -285,7 +285,7 @@ internal static partial class CandidateBuilder
             {
                 case 0 when IsSha(lines[0]):
                     var made = await GitService.RunAsync(repo, ["commit-tree", "--no-gpg-sign", lines[0], "-p", commit, "-p", next, "-m", message ?? "LlamaTree engineering run: combined"],
-                        environment: environment == null ? Identity : new Dictionary<string, string?>(environment.Concat(Identity)));
+                        environment: environment == null ? Identity : Identity.Aggregate(new Dictionary<string, string?>(environment), (all, one) => { all[one.Key] = one.Value; return all; }));
                     if (!made.Ok || !IsSha(made.Text.Trim())) return Not(CombineStatus.Failed, "Git couldn't record the combined commit: " + made.Error.Trim(), used);
                     commit = made.Text.Trim();
                     break;

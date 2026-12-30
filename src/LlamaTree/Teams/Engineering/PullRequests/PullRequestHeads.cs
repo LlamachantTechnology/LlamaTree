@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using LlamaTree.Git;
 using LlamaTree.Git.GitHub;
+using LlamaTree.Sessions;
 using LlamaTree.Teams.Engineering.Facts;
 using LlamaTree.Teams.Engineering.Journal;
 
@@ -52,41 +53,128 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     internal static volatile IReadOnlyDictionary<string, string?>? Isolation;
 
     /// <summary>
-    /// Settings every git command here is given, which outrank the repository's and the person's own: no hook is
-    /// found (the hooks' folder is one that can't hold any), no attributes come from the person's own file, nothing
-    /// is cleaned up or maintained on the side, and nothing is fetched from an address the repository only suggests.
+    /// Settings every git command here is given, which outrank the repository's and the person's own. With the
+    /// hooks' folder and the attributes file of <see cref="Nothing"/>: text is merged by git's own way whatever
+    /// "merge.default" names and never renormalised through a filter, a log verifies no signature (which starts
+    /// gpg), alternates aren't listed by a command, a file is written
+    /// whatever a sparse checkout says, nothing is cleaned up or maintained on the side, nothing is taken from an
+    /// address a remote only suggests, and no remote is a command line ("ext::").
     /// </summary>
     private static readonly IReadOnlyList<(string Key, string Value)> Safe =
     [
-        ("core.hooksPath", "/dev/null"), ("core.attributesFile", "/dev/null"), ("core.fsmonitor", "false"),
+        ("core.fsmonitor", "false"), ("core.alternateRefsCommand", ""), ("core.sparseCheckout", "false"),
+        ("merge.default", "text"), ("merge.renormalize", "false"), ("log.showSignature", "false"),
         ("gc.auto", "0"), ("maintenance.auto", "false"), ("fetch.writeCommitGraph", "false"), ("fetch.bundleURI", ""), ("transfer.bundleURI", "false"),
-        ("fetch.recurseSubmodules", "false"), ("submodule.recurse", "false"),
+        ("fetch.recurseSubmodules", "false"), ("submodule.recurse", "false"), ("protocol.ext.allow", "never"),
     ];
 
     /// <summary>
+    /// Where the folder with no hooks in it and the file with nothing in it are kept, when the host says: a folder
+    /// of the app's own. Null for one under the app's data.
+    /// </summary>
+    internal static volatile string? SafeRoot;
+
+    private static readonly object NothingLock = new();
+    private static (string Root, string Hooks, string Empty)? nothing;
+
+    /// <summary>
+    /// A folder with no hook in it and a file with nothing in it, of the app's own, which git is pointed at for its
+    /// hooks, for the person's attributes and for grafts. Not "/dev/null": on Windows git takes that for a folder at
+    /// the top of the drive, where anyone who may write there can put a hook. Made for this account alone
+    /// (<see cref="JournalFiles.MakeFolder"/>), and looked at before every use: the folder a real folder with
+    /// nothing in it, the file a real file of no length. When they are not that any more they are left where they
+    /// are and a fresh pair is made. Throws when none can be made: no git command is started then.
+    /// </summary>
+    internal static (string Hooks, string Empty) Nothing()
+    {
+        static bool Good(string hooks, string empty)
+        {
+            try
+            {
+                var (folder, file) = (new DirectoryInfo(hooks), new FileInfo(empty));
+                return folder.Exists && !folder.Attributes.HasFlag(FileAttributes.ReparsePoint) && !folder.EnumerateFileSystemInfos().Any()
+                    && file.Exists && !file.Attributes.HasFlag(FileAttributes.ReparsePoint) && file.Length == 0;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return false; }
+        }
+        var root = Path.GetFullPath(SafeRoot ?? Path.Combine(SessionStore.AppDataFolder, "engineering", "git-nothing"));
+        lock (NothingLock)
+        {
+            if (nothing is { } known && known.Root == root && Good(known.Hooks, known.Empty)) return (known.Hooks, known.Empty);
+            var maker = new JournalFiles();
+            maker.MakeFolder(root);
+            foreach (var name in new[] { "", "-" + Guid.NewGuid().ToString("N") })
+            {
+                var (hooks, empty) = (Path.Combine(root, "no-hooks" + name), Path.Combine(root, "nothing" + name));
+                if (!Directory.Exists(hooks)) maker.MakeFolder(hooks);
+                if (!File.Exists(empty) && !Directory.Exists(empty)) using (new FileStream(empty, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) { }
+                if (!Good(hooks, empty)) continue;
+                nothing = (root, hooks, empty);
+                return (hooks, empty);
+            }
+            throw new IOException("A folder with no hooks in it couldn't be made for git, so git isn't started.");
+        }
+    }
+
+    /// <summary>
     /// Git in <paramref name="repo"/> and nowhere else, whatever started LlamaTree, and with nothing of the
-    /// repository's or the person's choosing run by it: the variables that would point git at another repository or
-    /// add settings are taken out (<see cref="GitService.RepositoryVariables"/>), <see cref="Safe"/> is given, the
-    /// system's attributes aren't read, no credential is asked for, and unless it is the fetch itself
-    /// (<paramref name="network"/>) nothing that is missing is fetched on the side.
+    /// repository's or the person's choosing run by it, as far as git can be told (<see cref="SafeEnvironment"/>).
+    /// Where that can't be arranged, git is not started and the answer is a failure.
     /// </summary>
     /// <param name="settings">More settings for this command, after <see cref="Safe"/>.</param>
-    internal static Task<GitResult> GitAsync(string repo, IEnumerable<string> args, CancellationToken ct = default, TimeSpan? timeout = null, int? max = null,
-        IReadOnlyDictionary<string, string?>? environment = null, string? stdin = null, bool network = false, IReadOnlyList<(string Key, string Value)>? settings = null) =>
-        GitService.RunAsync(repo, args, stdin, ct, max, SafeEnvironment(environment, network, settings), timeout ?? TimeSpan.FromMinutes(2));
+    internal static async Task<GitResult> GitAsync(string repo, IEnumerable<string> args, CancellationToken ct = default, TimeSpan? timeout = null, int? max = null,
+        IReadOnlyDictionary<string, string?>? environment = null, string? stdin = null, bool network = false, IReadOnlyList<(string Key, string Value)>? settings = null)
+    {
+        IReadOnlyDictionary<string, string?> env;
+        try { env = SafeEnvironment(environment, network, settings); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException) { return new GitResult(1, [], ex.Message); }
+        return await GitService.RunAsync(repo, args, stdin, ct, max, env, timeout ?? TimeSpan.FromMinutes(2));
+    }
 
-    /// <summary>The variables <see cref="GitAsync"/> starts git with: for a git command that something else starts and that is to run nothing of the repository's choosing either.</summary>
+    /// <summary>
+    /// The variables <see cref="GitAsync"/> starts git with, also for a git command that something else starts and
+    /// that is to run nothing of the repository's choosing either. What a test gives (<see cref="Isolation"/>) comes
+    /// first, so that it can change none of what follows: the variables that would point git at another repository
+    /// or add settings are taken out (<see cref="GitService.RepositoryVariables"/>); objects are read as they are,
+    /// never as a replace ref or a graft would have them (GIT_NO_REPLACE_OBJECTS, and a graft file of the app's own
+    /// with nothing in it); the system's attributes aren't read; no credential is asked for; unless it is the fetch
+    /// itself (<paramref name="network"/>) nothing that is missing is fetched on the side; and <see cref="Safe"/>
+    /// with the hooks' folder and the attributes file of <see cref="Nothing"/> is given as settings. Throws when
+    /// <see cref="Nothing"/> does.
+    /// </summary>
     internal static IReadOnlyDictionary<string, string?> SafeEnvironment(IReadOnlyDictionary<string, string?>? environment = null, bool network = false, IReadOnlyList<(string Key, string Value)>? settings = null)
     {
+        var (hooks, empty) = Nothing();
         var env = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var (name, value) in Isolation ?? new Dictionary<string, string?>()) env[name] = value;
         foreach (var name in GitService.RepositoryVariables) env[name] = null;
         foreach (var (name, value) in PullRequestService.CredentialEnvironment) env[name] = value;
-        env["GIT_ATTR_NOSYSTEM"] = "1";
-        if (!network) env["GIT_NO_LAZY_FETCH"] = "1";
-        foreach (var (name, value) in Isolation ?? new Dictionary<string, string?>()) env[name] = value;
+        (env["GIT_ATTR_NOSYSTEM"], env["GIT_NO_REPLACE_OBJECTS"], env["GIT_GRAFT_FILE"]) = ("1", "1", empty);
+        (env["GIT_REPLACE_REF_BASE"], env["GIT_SHALLOW_FILE"], env["GIT_EXTERNAL_DIFF"]) = (null, null, null);
+        env["GIT_NO_LAZY_FETCH"] = network ? null : "1";
+        // What an operation here asks for itself (an index and a folder of its own, who commits) comes after.
         foreach (var (name, value) in environment ?? new Dictionary<string, string?>()) env[name] = value;
-        return GitService.WithOverrides(env, [.. Safe, .. settings ?? []])!;
+        static string Slashes(string path) => path.Replace('\\', '/');
+        return GitService.WithOverrides(env, [("core.hooksPath", Slashes(hooks)), ("core.attributesFile", Slashes(empty)), .. Safe, .. settings ?? []])!;
     }
+
+    /// <summary>
+    /// Why no history is judged in <paramref name="repo"/>, or null when it may be: a repository that has only part
+    /// of its history (a shallow one) shows a commit at its edge as one with no parents, which is a graft by another
+    /// name, so nothing that goes by parents is decided there. Refused too when git can't say.
+    /// </summary>
+    internal static async Task<string?> ShallowAsync(string repo, CancellationToken ct = default)
+    {
+        const string Why = "This repository has only part of its history (it is shallow), so what a commit is built on can't be told from it and nothing is decided by it. Fetch the whole history (git fetch --unshallow) first.";
+        var asked = await GitAsync(repo, ["rev-parse", "--is-shallow-repository", "--path-format=absolute", "--git-common-dir"], ct);
+        if (!asked.Ok || asked.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is not [var shallow, var common])
+            return "Git couldn't say whether this repository has its whole history, so nothing is decided by it.";
+        return shallow != "false" || File.Exists(Path.Combine(common, "shallow")) ? Why : null;
+    }
+
+    /// <summary>The tree of <paramref name="commit"/>, read as the commit is and not as a replace ref would have it; null when it isn't a commit here.</summary>
+    internal static async Task<string?> TreeAsync(string repo, string commit, CancellationToken ct = default) =>
+        GitIds.Full(commit) && await GitAsync(repo, ["rev-parse", "--verify", "-q", commit + "^{tree}"], ct) is { Ok: true } r && GitIds.Full(r.Text.Trim()) ? r.Text.Trim() : null;
 
     /// <summary>
     /// Why nothing is run in <paramref name="repo"/> for <paramref name="action"/>, or null when it may be: asked
@@ -114,59 +202,103 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     /// </summary>
     public static async Task<(string? Remote, string? Why)> RemoteOfAsync(string repo, PrBinding binding, CancellationToken ct = default)
     {
+        var (fits, why) = await RemotesOfAsync(repo, binding, ct);
+        return fits.Count == 0 ? (null, why) : (fits.Contains("origin") ? "origin" : fits.Order(StringComparer.Ordinal).First(), null);
+    }
+
+    /// <summary>
+    /// For tests, which fetch from a folder and never from a host: the address a remote's address stands for when
+    /// it is asked which repository the remote is. Null everywhere else.
+    /// </summary>
+    internal static volatile Func<string, string>? TakenFor;
+
+    /// <summary>
+    /// Every remote of the checkout that is the repository <paramref name="binding"/>'s pull request is into, by
+    /// its one address as git would use it; none, with why, when there is none or the settings aren't trusted.
+    /// </summary>
+    internal static async Task<(IReadOnlyList<string> Remotes, string? Why)> RemotesOfAsync(string repo, PrBinding binding, CancellationToken ct = default)
+    {
         var gate = await GateAsync(repo, "fetch the pull request's commits");
-        if (gate.Status != null) return (null, gate.Why);
+        if (gate.Status != null) return ([], gate.Why);
         var listed = await GitAsync(repo, ["remote"], ct);
-        if (!listed.Ok) return (null, "Git couldn't list this checkout's remotes: " + listed.Error.Trim());
+        if (!listed.Ok) return ([], "Git couldn't list this checkout's remotes: " + listed.Error.Trim());
         var fits = new List<string>();
         foreach (var name in listed.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Where(n => PullRequestRefs.RemoteProblem(n) == null))
         {
             var urls = await GitAsync(repo, ["remote", "get-url", "--all", "--end-of-options", name], ct);
             if (!urls.Ok || urls.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is not [var url]) continue;
-            if (PullRequestService.ParseRemote(url) is { IsGitHub: true } host && host.Host == binding.Address.Host
+            if (PullRequestService.ParseRemote(TakenFor?.Invoke(url) ?? url) is { IsGitHub: true } host && host.Host == binding.Address.Host
                 && GitHubNames.Same(host.Owner, binding.Address.Owner) && GitHubNames.Same(host.Repo, binding.Address.Repo)) fits.Add(name);
         }
-        return fits.Count == 0 ? (null, $"No remote of this checkout is {binding.BaseRepository} on {binding.Address.Host}, the repository the pull request is into, so its commits aren't fetched.")
-            : (fits.Contains("origin") ? "origin" : fits.Order(StringComparer.Ordinal).First(), null);
+        return fits.Count == 0 ? ([], $"No remote of this checkout is {binding.BaseRepository} on {binding.Address.Host}, the repository the pull request is into, so its commits aren't fetched.") : (fits, null);
     }
 
     // ---------------------------------------------------------------- a preparation that is being worked at
 
     private string LockOf(string runId, string id) => Path.Combine(folder, $"pr-{runId}.{id}.lock");
 
+    private const string Another = "Another window is at this very preparation.";
+    private const string NoTurn = "The folder the windows keep their locks in was busy or couldn't be written, so the preparation couldn't be taken and nothing was started. Nothing says another window is at it: try again.";
+
     /// <summary>
     /// The folder's one turn: whoever takes or lets go of a preparation's lock has it for that moment, so a lock's
-    /// file can be removed when it is let go of without another window having just opened it. Null when it couldn't
-    /// be had in two seconds.
+    /// file can be removed when it is let go of without another window having just opened it. Waited for without
+    /// holding up a thread; null when it couldn't be had in two seconds, or the folder can't be written.
     /// </summary>
-    private IDisposable? Turn()
+    private async Task<IDisposable?> TurnAsync()
     {
-        Directory.CreateDirectory(folder);
         for (var tries = 0; tries < 200; tries++)
         {
-            if (files.Lock(Path.Combine(folder, "pr.turn.lock")) is { } turn) return turn;
-            Thread.Sleep(10);
+            if (TurnNow(1) is { } turn) return turn;
+            await Task.Delay(10).ConfigureAwait(false);
         }
         return null;
     }
 
+    /// <summary>The turn for a caller that can't wait as a task does (letting go of a lock, the one-off <see cref="Hold"/>): asked a few times, a tenth of a second at most, and outside every lock of this class.</summary>
+    private IDisposable? TurnNow(int tries = 20)
+    {
+        try
+        {
+            Directory.CreateDirectory(folder);
+            for (var n = 0; n < tries; n++)
+            {
+                if (files.Lock(Path.Combine(folder, "pr.turn.lock")) is { } turn) return turn;
+                if (n + 1 < tries) Thread.Sleep(5);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException) { }
+        return null;
+    }
+
+    /// <summary>Takes the preparation's lock within <paramref name="turn"/>, which is let go of here; why not, when it isn't taken.</summary>
+    private (IDisposable? Held, string? Why) Take(string runId, string id, IDisposable? turn)
+    {
+        if (!PullRequestRefs.Run(runId) || !PullRequestRefs.Id(id)) { turn?.Dispose(); throw new ArgumentException("A preparation is named by the app's own ids."); }
+        if (turn == null) return (null, NoTurn);
+        var key = runId + "/" + id;
+        using (turn)
+            lock (held)
+            {
+                if (held.ContainsKey(key)) return (null, Another);
+                try
+                {
+                    return files.Lock(LockOf(runId, id)) is { } taken ? (held[key] = new Holding(this, key, LockOf(runId, id), taken), null) : (null, Another);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException) { return (null, NoTurn); }
+            }
+    }
+
     /// <summary>
     /// Holds the preparation <paramref name="id"/> of <paramref name="runId"/> as one this window is at, until what
-    /// is returned is disposed (or the process ends). Null when a window holds it already, this one included. The
+    /// is returned is disposed (or the process ends). Null when a window holds it already, this one included, or
+    /// when the folder's turn couldn't be had at once (<see cref="HoldAsync"/> waits for it and says which). The
     /// lock's file is removed again when it is let go of.
     /// </summary>
-    public IDisposable? Hold(string runId, string id)
-    {
-        if (!PullRequestRefs.Run(runId) || !PullRequestRefs.Id(id)) throw new ArgumentException("A preparation is named by the app's own ids.");
-        var key = runId + "/" + id;
-        lock (held)
-        {
-            if (held.ContainsKey(key)) return null;
-            using var turn = Turn();
-            if (turn == null || files.Lock(LockOf(runId, id)) is not { } taken) return null;
-            return held[key] = new Holding(this, key, LockOf(runId, id), taken);
-        }
-    }
+    public IDisposable? Hold(string runId, string id) => Take(runId, id, TurnNow()).Held;
+
+    /// <summary>As <see cref="Hold"/>, waiting for the folder's turn as a task does, and saying why when it isn't held: another window is at it, or the folder couldn't be had.</summary>
+    public async Task<(IDisposable? Held, string? Why)> HoldAsync(string runId, string id) => Take(runId, id, await TurnAsync());
 
     private bool HeldHere(string runId, string id)
     {
@@ -175,9 +307,11 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
 
     /// <summary>
     /// Has this window hold <paramref name="id"/> from now until <see cref="Saved"/>: what an operation made under
-    /// that id is nobody's to clear up before the run that names it was saved. False when another window holds it.
+    /// that id is nobody's to clear up before the run that names it was saved. Null when it is held; else why not,
+    /// in words that say what happened.
     /// </summary>
-    internal bool Keep(string runId, string id) => HeldHere(runId, id) || Hold(runId, id) != null || HeldHere(runId, id);
+    internal async Task<string?> KeepAsync(string runId, string id) =>
+        HeldHere(runId, id) ? null : (await HoldAsync(runId, id)).Why is { } why && !HeldHere(runId, id) ? why : null;
 
     /// <summary>
     /// The run that names what was made under <paramref name="id"/> was saved (or what was made is given up): the
@@ -205,16 +339,14 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
         public void Dispose()
         {
             if (Interlocked.Exchange(ref let, 1) != 0) return;
-            lock (owner.held)
-            {
-                owner.held.Remove(key);
-                // Let go of and removed in the folder's one turn: nobody opens the file between the two.
-                using var turn = owner.Turn();
-                file.Dispose();
-                if (turn == null) return;
-                try { File.Delete(path); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-            }
+            lock (owner.held) owner.held.Remove(key);
+            // Let go of and removed in the folder's one turn: nobody opens the file between the two. Where the turn
+            // can't be had at once the lock is let go of all the same, and its file stays for whoever takes it next.
+            using var turn = owner.TurnNow();
+            file.Dispose();
+            if (turn == null) return;
+            try { File.Delete(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }
 
@@ -243,7 +375,7 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
         if (gate.Status != null) return Not(gate.Status, gate.Why!);
 
         var had = HeldHere(runId, id);
-        if (!had && Hold(runId, id) == null) return Not(HeadsStatus.Busy, "Another window is at this very preparation.");
+        if (!had && (await HoldAsync(runId, id)).Why is { } busy) return Not(HeadsStatus.Busy, busy);
         var kept = false;
         try
         {
@@ -251,6 +383,8 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
             foreach (var (name, commit) in new[] { (PullRequestRefs.HeadName(id), source.Head), (PullRequestRefs.BaseName(id), source.Base) })
                 if (await ObjectAtAsync(repo, CandidateBuilder.RefOf(runId, name), ct) is { } there && there != commit)
                     return Not(HeadsStatus.AlreadyPinned, $"The preparation {id} already keeps {GitIds.Short(there)} as its {(name.EndsWith("head", StringComparison.Ordinal) ? "head" : "base")}. What a name was given doesn't move: a pull request that moved is fetched under an id of its own.");
+
+            if (await ShallowAsync(repo, ct) is { } shallow) return Not(HeadsStatus.Refused, shallow);
 
             // The remote is one the checkout's settings name, with one address: a name they don't have would be taken by git for an address.
             var remotes = await GitAsync(repo, ["remote"], ct);
@@ -344,7 +478,7 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     /// </summary>
     internal static async Task<(PinnedCommit? Pin, string? Problem)> PinAsync(string repo, string runId, string name, string commit, CancellationToken ct = default)
     {
-        if (await CandidateBuilder.TreeOfAsync(repo, commit) is not { } tree || await ParentsAsync(repo, commit, ct) is not { } parents) return (null, HeadsStatus.Failed);
+        if (await TreeAsync(repo, commit, ct) is not { } tree || await ParentsAsync(repo, commit, ct) is not { } parents) return (null, HeadsStatus.Failed);
         var at = CandidateBuilder.RefOf(runId, name);
         var kept = await ObjectAtAsync(repo, at, ct);
         if (kept == null)
@@ -362,6 +496,10 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     [GeneratedRegex(@"(?<![0-9a-f])[0-9a-f]{40}(?:[0-9a-f]{24})?(?![0-9a-f])")]
     private static partial Regex ObjectId();
 
+    // A ref of LlamaTree's own wherever it stands in a text: its name is of letters, digits and "_", "-", ".", "/".
+    [GeneratedRegex(@"refs/llamatree/[A-Za-z0-9_./-]+")]
+    private static partial Regex OwnRef();
+
     private static readonly JsonSerializerOptions Walk = new() { ReferenceHandler = ReferenceHandler.IgnoreCycles, IncludeFields = true, MaxDepth = 256 };
 
     /// <summary>
@@ -373,6 +511,12 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     /// counts as much as one that was. Records are whatever else is kept and names commits: approved actions, pins,
     /// combinations, approved merges, carried changes, evidence. Where one can't be gone through, the answer holds
     /// <see cref="Everything"/> and a sweep removes nothing.
+    /// <para>
+    /// What this does not find, so that nobody relies on it: an id that is shortened (only the full forty or
+    /// sixty-four characters count) or written in capitals; anything a record keeps out of what it writes (a member
+    /// marked not to be written, or one that isn't public); and a commit named only by something that isn't its id.
+    /// Whatever keeps commits in such a way gives them in <paramref name="more"/>.
+    /// </para>
     /// </summary>
     public static IReadOnlySet<string> Referenced(EngineeringRun? run, IEnumerable<object?>? records = null, IEnumerable<string>? more = null)
     {
@@ -380,7 +524,7 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
         void Text(string text)
         {
             foreach (Match id in ObjectId().Matches(text)) named.Add(id.Value);
-            if (PullRequestRefs.IsInternal(text)) named.Add(text);
+            foreach (Match name in OwnRef().Matches(text)) named.Add(name.Value.TrimEnd('.', '/'));
         }
         void Gather(JsonNode? node)
         {
@@ -427,15 +571,15 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     /// <list type="bullet">
     /// <item>it is one of this code's own for that run, by its whole name (<see cref="PullRequestRefs.Owner"/>): any other ref is not looked at;</item>
     /// <item>no window is at its preparation or has made something under its id that isn't said to be saved yet (<see cref="Hold"/>, <see cref="Saved"/>): the preparation's lock is taken for as long as its refs are gone through, and its file removed after;</item>
-    /// <item>neither its name nor the commit it points at is in <paramref name="referenced"/> (<see cref="Referenced"/>), and that isn't <see cref="Everything"/>;</item>
+    /// <item>neither its name nor the commit it points at is in what <paramref name="referenced"/> answers (<see cref="Referenced"/>), asked while that lock is held and not before, and the answer isn't <see cref="Everything"/> (as it is taken to be when it can't be had);</item>
     /// <item>it was written longer ago than <paramref name="grace"/> (<see cref="SweepGrace"/>), and when it was written can be read;</item>
     /// <item>it still points at the commit it was seen at.</item>
     /// </list>
     /// Nothing is run, and nothing removed, in a repository that isn't trusted.
     /// </summary>
-    /// <param name="referenced">Full commit ids and refs' names that are still relied on.</param>
+    /// <param name="referenced">Asked once for each preparation, under its lock: the full commit ids and refs' names that are still relied on, read then.</param>
     /// <param name="beforeRemoving">For a test: called with each ref's name just before it is removed.</param>
-    public async Task<IReadOnlyList<RefSwept>> SweepAsync(string repo, string runId, IReadOnlyCollection<string> referenced, CancellationToken ct = default,
+    public async Task<IReadOnlyList<RefSwept>> SweepAsync(string repo, string runId, Func<Task<IReadOnlyCollection<string>>> referenced, CancellationToken ct = default,
         TimeSpan? grace = null, DateTime? now = null, Func<string, Task>? beforeRemoving = null)
     {
         var swept = new List<RefSwept>();
@@ -450,17 +594,23 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
             .Where(p => p.Length == 2 && GitIds.Full(p[0])).Select(p => (Commit: p[0], Ref: p[1], Id: PullRequestRefs.Owner(runId, p[1]))).Where(r => r.Id != null);
         foreach (var preparation in mine.GroupBy(r => r.Id!, StringComparer.Ordinal))
         {
-            var taken = HeldHere(runId, preparation.Key) ? null : Hold(runId, preparation.Key);
+            var (taken, why) = HeldHere(runId, preparation.Key) ? (null, "A window is still at that preparation.") : await HoldAsync(runId, preparation.Key);
             if (taken == null)
             {
-                swept.AddRange(preparation.Select(r => new RefSwept(r.Ref, r.Commit, false, "A window is still at that preparation.")));
+                swept.AddRange(preparation.Select(r => new RefSwept(r.Ref, r.Commit, false, why == Another ? "A window is still at that preparation." : why!)));
                 continue;
             }
             using (taken)
+            {
+                // Asked now, with the preparation held: what a window saved a moment ago is in the answer, and
+                // nothing can be made under this id between the answer and the removal.
+                IReadOnlyCollection<string> named;
+                try { named = await referenced(); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException or NotSupportedException) { named = [Everything]; }
                 foreach (var r in preparation)
                 {
-                    if (referenced.Contains(Everything)) { swept.Add(new(r.Ref, r.Commit, false, "What is still referenced couldn't be read whole, so nothing is removed.")); continue; }
-                    if (referenced.Contains(r.Ref) || referenced.Contains(r.Commit)) { swept.Add(new(r.Ref, r.Commit, false, "It is still referenced.")); continue; }
+                    if (named.Contains(Everything)) { swept.Add(new(r.Ref, r.Commit, false, "What is still referenced couldn't be read whole, so nothing is removed.")); continue; }
+                    if (named.Contains(r.Ref) || named.Contains(r.Commit)) { swept.Add(new(r.Ref, r.Commit, false, "It is still referenced.")); continue; }
                     if (after > TimeSpan.Zero)
                     {
                         if (WrittenAt(common.Text.Trim(), r.Ref) is not { } written) { swept.Add(new(r.Ref, r.Commit, false, "When it was made can't be read, so it is left.")); continue; }
@@ -470,6 +620,7 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
                     var gone = await GitAsync(repo, ["update-ref", "--no-deref", "-d", r.Ref, r.Commit], ct);
                     swept.Add(new(r.Ref, r.Commit, gone.Ok, gone.Ok ? "Nothing needed it any more." : "It was no longer what it was seen to be, so it was left."));
                 }
+            }
         }
         return swept;
     }
