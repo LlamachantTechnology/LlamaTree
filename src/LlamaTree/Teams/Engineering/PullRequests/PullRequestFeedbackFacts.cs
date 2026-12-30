@@ -61,8 +61,6 @@ internal static class PrFeedbackReason
     public const string Guarded = "guarded";
     /// <summary>Something a named reviewer wrote on it has the shape of a credential, which was left out of what is carried. A person has to read it where it is.</summary>
     public const string CredentialShape = "credentialShape";
-    // Kept until the sorting no longer uses it (the commit after this one takes it away).
-    public const string AsksForDisallowed = "asksForDisallowed";
     /// <summary>It could not be read as the shape that is read.</summary>
     public const string Malformed = "malformed";
     // the lead has to decide
@@ -134,12 +132,6 @@ internal static class PrProposalNeeds
 /// something done is elsewhere: its words are only ever quoted (<see cref="PrQuoted"/>), a draft is bounded by the
 /// scope the person set and by the files that are guarded whoever asks, and a person chooses what becomes a task.
 /// </summary>
-// Kept until the sorting no longer uses it (the commit after this one takes it away).
-internal static class PrDisallowedAsk
-{
-    public const string Policy = "policy", Secrets = "secrets", Tests = "tests", Address = "address";
-}
-
 internal static partial class PrMention
 {
     /// <summary>An address is in it.</summary>
@@ -247,8 +239,6 @@ internal sealed record PrFeedbackItem(FeedbackRef Ref, string AuthorId, string A
 {
     /// <summary>What its words touch on (<see cref="PrMention"/>): a label for whoever reads it. It changes nothing of what is done with the piece.</summary>
     public IReadOnlyList<string> Mentions { get; init; } = [];
-    // Kept until the sorting no longer uses it (the commit after this one takes it away).
-    public IReadOnlyList<string> AsksForDisallowed { get; init; } = [];
     /// <summary>What it is known by whatever it says now and whichever head it is on: a digest of the link, its kind and GitHub's id.</summary>
     public string Identity { get; init; } = "";
 }
@@ -328,8 +318,6 @@ internal sealed record PrFeedbackSorted(string State, string? Reason, string Why
     public bool DescriptionRead { get; init; }
     /// <summary>What the description touches on (<see cref="PrMention"/>). A label for a person.</summary>
     public IReadOnlyList<string> DescriptionMentions { get; init; } = [];
-    // Kept until the sorting no longer uses it (the commit after this one takes it away).
-    public IReadOnlyList<string> DescriptionAsks { get; init; } = [];
 }
 
 /// <summary>How feedback chosen earlier (for a proposal, for a repair) stands against a later sorting.</summary>
