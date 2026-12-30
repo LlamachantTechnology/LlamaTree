@@ -57,22 +57,41 @@ internal static class JournalCode
     public const string PausedByPerson = "paused_by_person";
     /// <summary>The person stopped the watch this was asked for (or unlinked it). Whoever reads for it stops; only the person sets it going again.</summary>
     public const string StoppedByPerson = "stopped_by_person";
-    /// <summary>Not answered yet (third review): the person forgot the watch this was asked for.</summary>
+    /// <summary>The person forgot the watch this was asked for (it was stopped, and then removed). Whoever reads for it stops for good; nothing of it is kept.</summary>
     public const string ForgottenByPerson = "forgotten_by_person";
-    /// <summary>Not answered yet (third review): the host is asked about an operation before it is kept.</summary>
+    /// <summary>
+    /// The journal no longer knows which operations were sent (it was started afresh, was found older than it was last
+    /// seen or gone, or the person cleared what it remembered of forgotten actions). The host is asked about this very
+    /// operation first, and what it says is given to <see cref="EngineeringJournal.HostSaid"/>.
+    /// </summary>
     public const string AskHost = "ask_host_first";
-    /// <summary>Not answered yet (third review): done only under a lease and for a watch that is kept.</summary>
+    /// <summary>This is done only by the holder of a lease, acting under it, and for a watch that is kept: one or the other was not given.</summary>
     public const string Unfenced = "lease_and_watch_required";
-    /// <summary>Not answered yet (third review): the files say they are another project's journal.</summary>
+    /// <summary>The files in the journal's folder say they are another project's journal. They are neither read nor written here.</summary>
     public const string OtherProject = "other_project";
 }
 
-/// <summary>That the person did this, themselves, in the window. A shape only as yet (third review): nothing is decided by it.</summary>
+/// <summary>
+/// That the person did this, themselves, in the window. It is a thing only the window's own controls make
+/// (<see cref="AtControls"/>), where the word "person" in a request could be written by anyone who makes a request:
+/// everything in the journal that is the person's to do takes one of these, and there is no other way to be the person.
+/// </summary>
+/// <remarks>
+/// Nothing in the language keeps other code in this program from calling <see cref="AtControls"/>. What it gives is
+/// one place to look for who does: every caller is a handler of a click, a key or a typed command of the person's,
+/// and a review of a new one is a review of that. Whoever wires the window (J1) makes one in such a handler, at the
+/// moment the person acts, and hands it down; it is never kept for later, never made by a scheduler, a watch, a
+/// recovery or a worker's request, and never made from a word in a message.
+/// </remarks>
 internal sealed class JournalPerson
 {
     private JournalPerson(string surface, DateTime at) => (Surface, At) = (surface, at);
+
+    /// <summary>Where the person said it (a control's name).</summary>
     public string Surface { get; }
     public DateTime At { get; }
+
+    /// <summary>For the person's own controls only: the handler of a click, a key or a typed command of the person's. Nothing that runs by itself calls this.</summary>
     public static JournalPerson AtControls(string surface) => new(surface, DateTime.UtcNow);
 }
 
@@ -101,15 +120,18 @@ internal sealed record JournalLease(string Name, string Holder, long Epoch);
 /// <param name="Actor">Who asks, as LlamaTree knows them; with <paramref name="RequestId"/>, the same request sent again is answered as it was and changes nothing, and the same id with other contents is refused.</param>
 /// <param name="Expected">The revision the caller read: the change is made only while the journal is still at it.</param>
 /// <param name="Under">The lease the caller acts under: the change is made only while that lease is still its own.</param>
-/// <param name="Watch">The watch the change is made for (its link's fingerprint): the change is refused when the person has paused or stopped that watch, or a recovery holds it, so that whoever reads for it finds out at its next write.</param>
+/// <param name="Watch">The watch the change is made for (its link's fingerprint): the change is refused when the person has paused, stopped or forgotten that watch, or a recovery holds it, so that whoever reads for it finds out at its next write.</param>
+/// <param name="By">The person's own act (<see cref="JournalPerson"/>): the only thing that makes a change the person's. The name "person" as <paramref name="Actor"/> without it is refused (<see cref="JournalCode.PersonOnly"/>).</param>
 internal sealed record JournalWrite(string? Actor = null, string? RequestId = null, long? Expected = null, JournalLease? Under = null, string? Watch = null, JournalPerson? By = null)
 {
-    public static JournalWrite ByPerson(JournalPerson by, string? requestId = null, long? expected = null) => new(ReferenceActor.Person, requestId, expected, By: by);
+    /// <summary>A change the person makes themselves: <paramref name="by"/> is what the window's own control made when the person acted.</summary>
+    public static JournalWrite ByPerson(JournalPerson by, string? requestId = null, long? expected = null) => new(ReferenceActor.Person, requestId, expected, By: by ?? throw new ArgumentNullException(nameof(by)));
 }
 
 /// <summary>A lease as the journal keeps it.</summary>
 /// <param name="Renewals">How many times its holder has renewed it: with <paramref name="Epoch"/>, what someone waiting watches for a sign of life.</param>
-/// <param name="RenewedAt">When it was taken or last renewed, by the holder's clock. Only gone by when nobody has watched it for its whole length.</param>
+/// <param name="RenewedAt">When it was taken or last renewed, by the holder's clock. Said for a person to read; nothing is decided by it.</param>
+/// <param name="Proof">Null, or a digest of the secret its holder showed when taking it: whoever shows that secret again under the same holder's name is that holder, started again. The secret itself is never kept.</param>
 internal sealed record LeaseEntry(string Name, string Holder, long Epoch, long Renewals, DateTime RenewedAt, int TtlSeconds, string? Proof = null);
 
 /// <summary>Whether a linked pull request is read.</summary>
@@ -294,10 +316,27 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     public ClearNote? Cleared { get; init; }
     public int Clearings { get; init; }
 
-    // Shapes only as yet (third review): none of these is kept or read.
+    /// <summary>The key of the project this is the journal of, as the file says it. Null in a file written before that was said: it is said from the next change on.</summary>
     public string? Project { get; init; }
+
+    /// <summary>
+    /// Null, or the revision at which the journal stopped knowing which operations were ever sent: it was started
+    /// afresh, found gone or older than it was last seen, or the person cleared what it remembered of forgotten
+    /// actions. From then on an operation it doesn't hold is kept only once the host was asked about that very
+    /// operation (<see cref="EngineeringJournal.HostSaid"/>); it is never taken back, because what was lost stays lost.
+    /// </summary>
     public long? AfreshAt { get; init; }
+
+    /// <summary>The most operations the host was asked about and that were not kept yet. One more, and the oldest is dropped: it is then asked about again.</summary>
+    public const int MaxAsked = 1000;
+
+    /// <summary>The operations the host was asked about and said it doesn't have, each by its mark (<see cref="Mark"/>), oldest first: each may be kept, once.</summary>
     public IReadOnlyList<string> Asked { get; init; } = [];
+
+    /// <summary>The most watches the person forgot that are remembered as forgotten. One more, and the oldest is dropped: a write for it is then answered "no watch is kept", which stops its reader as well.</summary>
+    public const int MaxGoneWatches = 200;
+
+    /// <summary>The watches the person forgot, by their links' fingerprints, oldest first: whoever still reads for one is told so (<see cref="JournalCode.ForgottenByPerson"/>). One that is kept anew is no longer here.</summary>
     public IReadOnlyList<string> GoneWatches { get; init; } = [];
 
     private const int MarkPart = 16, MarkLength = 3 * MarkPart;
@@ -405,6 +444,10 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         if (GoneRepairs.Count > 0) o["goneRepairs"] = Pages(GoneRepairs);
         if (Cleared != null) o["cleared"] = new JsonObject { ["at"] = FactRules.Time(Cleared.At), ["kind"] = Cleared.Kind, ["count"] = Cleared.Count, ["why"] = Cleared.Why };
         if (Clearings > 0) o["clearings"] = Clearings;
+        if (Project != null) o["project"] = Project;
+        if (AfreshAt != null) o["afreshAt"] = AfreshAt.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (Asked.Count > 0) o["asked"] = new JsonArray([.. Asked.Select(m => (JsonNode)m)]);
+        if (GoneWatches.Count > 0) o["goneWatches"] = new JsonArray([.. GoneWatches.Select(w => (JsonNode)w)]);
         return o;
     }
 
@@ -413,6 +456,13 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         var o = new JsonObject { ["link"] = w.Link.ToJson(), ["state"] = w.State, ["policy"] = w.Policy, ["why"] = w.Why };
         if (w.By != null) o["by"] = w.By;
         if (w.PersonOnly) o["personOnly"] = "yes";
+        return o;
+    }
+
+    private static JsonNode WrittenLease(LeaseEntry l)
+    {
+        var o = new JsonObject { ["name"] = l.Name, ["holder"] = l.Holder, ["epoch"] = l.Epoch, ["renewals"] = l.Renewals, ["renewedAt"] = FactRules.Time(l.RenewedAt), ["ttlSeconds"] = l.TtlSeconds };
+        if (l.Proof != null) o["proof"] = l.Proof;
         return o;
     }
 
@@ -426,10 +476,7 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     private JsonObject Whole() => new()
     {
         ["schema"] = EngineeringJournal.Version, ["journal"] = Kind, ["revision"] = Revision, ["epoch"] = Epoch, ["recovered"] = Recovered,
-        ["leases"] = Sorted(Leases, l => l.Name, l => new JsonObject
-        {
-            ["name"] = l.Name, ["holder"] = l.Holder, ["epoch"] = l.Epoch, ["renewals"] = l.Renewals, ["renewedAt"] = FactRules.Time(l.RenewedAt), ["ttlSeconds"] = l.TtlSeconds,
-        }),
+        ["leases"] = Sorted(Leases, l => l.Name, WrittenLease),
         ["watches"] = Sorted(Watches, w => w.Link.Fingerprint, WrittenWatch),
         ["cursors"] = Sorted(Cursors, c => c.Name, c => new JsonObject { ["name"] = c.Name, ["sequence"] = c.Sequence, ["value"] = c.Value }),
         ["repairs"] = Sorted(Repairs, r => r.IntentId, r => r.ToJson()),
@@ -478,7 +525,7 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     {
         if (o.Text("journal") != Kind) throw o.NotWhole("It doesn't say it is an engineering journal.");
         var (revision, epoch, recovered) = (o.Long("revision"), o.Long("epoch"), o.TextOrNull("recovered"));
-        var leases = o.List("leases", l => new LeaseEntry(l.Text("name", MaxName), l.Text("holder", MaxName), l.Long("epoch", 1), l.Long("renewals"), l.Time("renewedAt"), l.Int("ttlSeconds", 1, EngineeringJournal.MaxLeaseSeconds)));
+        var leases = o.List("leases", l => new LeaseEntry(l.Text("name", MaxName), l.Text("holder", MaxName), l.Long("epoch", 1), l.Long("renewals"), l.Time("renewedAt"), l.Int("ttlSeconds", 1, EngineeringJournal.MaxLeaseSeconds), l.TextIfAny("proof", 80)));
         var watches = o.List("watches", w =>
         {
             var (state, policy, why) = (w.Text("state"), w.Text("policy"), w.TextOrNull("why"));
@@ -501,9 +548,17 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         var cleared = o.ObjectIfAny("cleared") is { } c ? new ClearNote(c.Time("at"), c.Text("kind", 40), c.Int("count", 0), c.Text("why", MaxValue)) : null;
         var clearings = o.IntIfAny("clearings") ?? 0;
         if (goneActions.Count > MaxGone || goneRepairs.Count > MaxGone) throw o.NotWhole("It remembers more forgotten things than a journal does.");
+        var project = o.TextIfAny("project", MaxName);
+        long? afreshAt = null;
+        if (o.TextIfAny("afreshAt", 20) is { } since)
+            afreshAt = long.TryParse(since, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var at) ? at : throw o.NotWhole("\"afreshAt\" is not a revision.");
+        var asked = o.Texts("asked", optional: true, max: MarkLength);
+        var goneWatches = o.Texts("goneWatches", optional: true, max: 400);
+        if (asked.Count > MaxAsked || goneWatches.Count > MaxGoneWatches || asked.Any(m => m.Length != MarkLength)) throw o.NotWhole("It remembers more than a journal does of what the host was asked, or of forgotten watches.");
         var digest = o.Text("digest", 80);
         var state = new JournalState(revision, epoch, leases, watches, cursors, repairs, actions, invocations, receipts, recovered) {
             Forgotten = forgotten, Seen = seen, Starts = starts, Sent = sent, Unreconciled = unreconciled, GoneActions = goneActions, GoneRepairs = goneRepairs, Cleared = cleared, Clearings = clearings,
+            Project = project, AfreshAt = afreshAt, Asked = asked, GoneWatches = goneWatches,
         };
         // What it holds, written again in the one form, must come to the digest kept with it: a file that parses and was cut, joined or edited doesn't.
         var said = state.Said();

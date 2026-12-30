@@ -102,6 +102,16 @@ internal static class JournalPaths
     /// a path written by a Git that names folders another way). Nothing is guessed: a guess would be another name
     /// for the same repository.
     /// </summary>
+    /// <remarks>
+    /// A worktree is taken to be of a repository only when Git's own link holds both ways: the worktree's ".git"
+    /// file names a folder under the repository's "worktrees", and that folder's "gitdir" file names this very
+    /// worktree's ".git" back. A ".git" file is in the worktree, where whatever works there can rewrite it; the note
+    /// that points back is in the repository's own folder, where it can't. A link that holds one way only says
+    /// nothing, and there is then no identity to go by. What this cannot tell is a folder made to look like a
+    /// repository of its own (a ".git" folder made inside a checkout, a ".git" file changed into one): that comes to
+    /// another identity, not to none, which is why the host gives the main checkout it knows
+    /// (<see cref="EngineeringJournal.ProjectKey(string, string)"/>, <see cref="Main"/>).
+    /// </remarks>
     public static string? Identity(string folder, out string? why)
     {
         why = null;
@@ -140,7 +150,21 @@ internal static class JournalPaths
                     break;
                 default: return No(out why, "The worktree's commondir can't be read now.");
             }
-            return Surely(common) ?? No(out why, "The system gives no final name for the repository's Git folder now.");
+            if (Surely(common) is not { } repository) return No(out why, "The system gives no final name for the repository's Git folder now.");
+            if (ReferenceEquals(common, own)) return repository;
+            // A worktree: the repository's own note of it has to name this very worktree back, and to lie where Git keeps such notes.
+            var same = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (Surely(own) is not { } admin || !string.Equals(Path.GetDirectoryName(admin), Path.Combine(repository, "worktrees"), same))
+                return No(out why, "The folder the checkout's .git file names is not one of the repository's notes of its worktrees, so this folder is not shown to be a worktree of it.");
+            var back = Path.Combine(own, "gitdir");
+            if (At(back) != Thing.File || FirstLine(back) is not { } points || points.Trim().Length == 0) return No(out why, "The repository has no note that names this worktree back (its gitdir file), or it can't be read now.");
+            string theirs;
+            try { theirs = Path.GetFullPath(points.Trim(), own); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { return No(out why, "The repository's note of this worktree names something that is not a path here."); }
+            if (!string.Equals(Path.GetFileName(theirs), ".git", same) || Path.GetDirectoryName(theirs) is not { Length: > 0 } tree || At(tree) != Thing.Folder || Surely(tree) is not { } named2
+                || !string.Equals(named2, at, same))
+                return No(out why, "The repository's note of this worktree names another folder: Git's link does not hold both ways, so this folder is not shown to be a worktree of it.");
+            return repository;
         }
         return start;
 
@@ -149,6 +173,26 @@ internal static class JournalPaths
             why = said;
             return null;
         }
+    }
+
+    /// <summary>
+    /// What the repository whose main checkout is <paramref name="folder"/> is known by: the final name of the Git
+    /// folder at the top of that very folder. Null, with why, when the folder has none of its own (it is a worktree,
+    /// a folder inside a checkout, or no checkout), or that can't be told now. For the folder the host itself knows
+    /// as the repository's main checkout, never one that work under test names.
+    /// </summary>
+    public static string? Main(string folder, out string? why)
+    {
+        why = null;
+        string full;
+        try { full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { why = "The main checkout's folder is not a path."; return null; }
+        if (At(full) != Thing.Folder || Surely(full) is not { } top) { why = "The main checkout's folder is not there, or can't be reached now."; return null; }
+        var git = Path.Combine(top, ".git");
+        if (At(git) != Thing.Folder) { why = "The folder given as the repository's main checkout has no Git folder of its own at its top."; return null; }
+        if (Surely(git) is { } final) return final;
+        why = "The system gives no final name for the repository's Git folder now.";
+        return null;
     }
 
     /// <summary>

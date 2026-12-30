@@ -153,11 +153,15 @@ internal class JournalFiles
     /// were and the new file still under its other name, which is the caller's to remove.</para>
     /// <para>The copy is made by copying only on a file system that said it can't replace in one step, which is
     /// found out once for a folder and by that answer alone: no other failure (a full disk, a name that went away,
-    /// a file that is open) is ever a reason to copy. There the copy is written beside its name and given it only
-    /// once the file itself is in place, so a save that fails leaves the copy before as it was.</para>
+    /// a file that is open) is ever a reason to copy. There the copy is written beside its name and given it before
+    /// the new file is given the file's: the copy is then the file as it stands, and one change behind it once the
+    /// new file is in place. A copy that can't be given its name fails the save with the file untouched. So the copy
+    /// is never two changes behind the file, here or by the one step, which is what recovering from it counts on
+    /// (the revision a recovered journal goes on from is one the lost file cannot have had).</para>
     /// <para>The system can move the file to the copy's name and then fail to put the new one in place. The new one
     /// is then moved in here; if that is refused to the end, the file is moved back under its own name; and if that
-    /// is refused too, a note is left beside it (<see cref="MovedName"/>) saying that the copy is the file.</para>
+    /// is refused too, a note is left beside it (<see cref="MovedName"/>) saying which file the copy now is: a digest
+    /// of its bytes, so the note speaks for that file and for no other that later has the copy's name.</para>
     /// </remarks>
     public virtual void Replace(string temp, string path, string? backup)
     {
@@ -181,7 +185,8 @@ internal class JournalFiles
                         try { MoveFile(backup, path); }
                         catch (Exception again) when (again is IOException or UnauthorizedAccessException)
                         {
-                            Quietly(() => File.WriteAllText(path + MovedName, "The journal's file is under the name of the copy before it: a replace moved it there and could not finish, and it could not be moved back.\n"));
+                            // Which file it is that now has the copy's name, by a digest of its bytes: the note says nothing of any other.
+                            Quietly(() => File.WriteAllText(path + MovedName, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(backup))) + "\n"));
                         }
                         throw;
                     }
@@ -189,23 +194,24 @@ internal class JournalFiles
                     return;
                 }
             }
-            // No replace in one step here. The copy is made beside its name first, and given its name last.
+            // No replace in one step here. The copy is made beside its name, given its name, and only then is the new
+            // file put in place: were the file put in place first and the copy then refused its name, the copy left
+            // there would be two changes behind the file.
             var aside = backup + "." + Guid.NewGuid().ToString("N") + ".new";
             Patiently(() => CopyFile(path, aside));
             try
             {
                 // A copy takes the file's marks with it: one marked read-only would keep the next copy from being made.
                 if (OperatingSystem.IsWindows()) File.SetAttributes(aside, FileAttributes.Normal);
-                Patiently(() => MoveFile(temp, path));
+                Patiently(() => MoveFile(aside, backup));
             }
             catch
             {
                 Quietly(() => File.Delete(aside));
                 throw;
             }
-            // The file is in place. Should the copy not take its name, the copy that is there is one older, which is still a copy before.
-            try { Patiently(() => MoveFile(aside, backup)); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Quietly(() => File.Delete(aside)); }
+            // The copy is the file as it stands. A new file that is now refused its place leaves both whole and the same.
+            Patiently(() => MoveFile(temp, path));
             Quietly(() => File.Delete(path + MovedName));
             return;
         }

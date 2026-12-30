@@ -48,7 +48,7 @@ internal sealed partial class EngineeringStore(string dataFolder)
         var path = PathOf(run.RunId);
         if (Newer(path) is { } theirs)
             throw new InvalidOperationException($"This run was saved by a newer LlamaTree (format {theirs}; this one writes {EngineeringRun.CurrentSchema}), so it's left as it is.");
-        if (Beyond(path) is { } beyond)
+        if ((Beyond(path) ?? Beyond(JsonFile.BackupPath(path))) is { } beyond)
             throw new InvalidOperationException($"This run was saved by a newer LlamaTree ({beyond}), so it's left as it is.");
         MakeFolder(Path.GetDirectoryName(path)!);
         // The first time a run kept in an earlier format is written in this one, the file as that LlamaTree left it is
@@ -87,7 +87,7 @@ internal sealed partial class EngineeringStore(string dataFolder)
                     problems.Add($"The engineering run {id} was saved by a newer LlamaTree (format {theirs}), so it isn't shown here. It's kept as it is.");
                     continue;
                 }
-                if (Beyond(path) is { } beyond)
+                if ((Beyond(path) ?? Beyond(JsonFile.BackupPath(path))) is { } beyond)
                 {
                     problems.Add($"The engineering run {id} was saved by a newer LlamaTree ({beyond}), so it isn't shown here. It's kept as it is.");
                     continue;
@@ -198,7 +198,9 @@ internal sealed partial class EngineeringStore(string dataFolder)
     /// format is one it reads: its references (<see cref="RunReferences.CurrentVersion"/>), or the rules a result in it
     /// was judged by (<see cref="CheckPolicy.Version"/>). Such a run is neither opened nor written over: read as this
     /// version's, what it says would be taken for something else, and saved again, what this one doesn't know would be lost.
-    /// Null when there is nothing of the kind (also when there's no file, or it can't be parsed).
+    /// Null when there is nothing of the kind (also when there's no file, or it can't be parsed). Asked of the run's
+    /// file and of the copy before it alike: the copy is what is read when the file is gone, and what the next save
+    /// would put aside for good.
     /// </summary>
     private static string? Beyond(string path)
     {
@@ -211,7 +213,11 @@ internal sealed partial class EngineeringStore(string dataFolder)
             static int? Number(JsonElement of, string name) => of.ValueKind == JsonValueKind.Object && of.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : null;
             static int Rules(JsonElement of, string list) =>
                 of.ValueKind == JsonValueKind.Object && of.TryGetProperty(list, out var items) && items.ValueKind == JsonValueKind.Array ? items.EnumerateArray().Select(i => Number(i, "policyVersion") ?? 0).DefaultIfEmpty(0).Max() : 0;
-            if (root.TryGetProperty("references", out var references) && Number(references, "version") is { } version && version > RunReferences.CurrentVersion)
+            // A version said any other way than as a whole number ("3", 3.0) is not one this LlamaTree reads: never read past as though unsaid.
+            if (root.TryGetProperty("references", out var references) && references.ValueKind == JsonValueKind.Object && references.TryGetProperty("version", out var said) && said.ValueKind != JsonValueKind.Null
+                && (said.ValueKind != JsonValueKind.Number || !said.TryGetInt32(out _)))
+                return "its references to a pull request and to tests of the running application say their version in a way this one doesn't read";
+            if (root.TryGetProperty("references", out references) && Number(references, "version") is { } version && version > RunReferences.CurrentVersion)
                 return $"its references to a pull request and to tests of the running application are version {version}; this one reads up to {RunReferences.CurrentVersion}";
             var rules = Math.Max(Rules(root, "evidence"), root.TryGetProperty("preflight", out var preflight) ? Rules(preflight, "checks") : 0);
             return rules > CheckPolicy.Version ? $"a result in it was judged by the rules numbered {rules}; this one has up to {CheckPolicy.Version}" : null;

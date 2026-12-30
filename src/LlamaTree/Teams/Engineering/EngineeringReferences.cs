@@ -208,6 +208,15 @@ internal sealed record LinkPullRequest(string RequestId, string Actor, int Expec
 
 /// <summary>The owner, or someone who designs tests and writes none of the change, approves a scenario for the run as it is.</summary>
 /// <param name="ExpectedRevision">The references' revision as the approver read it: an approval made on an earlier one is refused.</param>
+/// <param name="Scenario">
+/// What is approved. Whoever sends this builds it from the scenario as the store keeps it, and from nothing a worker
+/// or a request said: <see cref="ScenarioRef.Of"/> of the stored, pinned and approved scenario (which is where
+/// <see cref="ScenarioRef.Required"/>, <see cref="ScenarioRef.Role"/> and the digest come from, the digest being made
+/// of the others), and for <see cref="ScenarioRef.Identity"/> the stored scenario's own identity
+/// (<see cref="ApplicationTests.AppKept.Identity"/>). The run cannot check these against a scenario it does not have;
+/// what it holds to by itself is less: who may approve as what, that nobody but the person approves a scenario as
+/// optional, and that an approval naming nothing to run with never takes the place of one that names something.
+/// </param>
 internal sealed record ApproveScenario(string RequestId, string Actor, int ExpectedRevision, ScenarioRef Scenario) : ReferenceCommand(RequestId, Actor);
 
 /// <summary>LlamaTree records what was seen of the running application, by reference, for one go at a task under the plan as it stood.</summary>
@@ -380,6 +389,13 @@ internal static class EngineeringReferences
             if (current.Required && !s.Required)
                 return No(NotAllowed, $"{s.Id} is required for this run. Only the person makes a required scenario optional; nothing was changed.");
         }
+        // Whether a result is held to a scenario is asked less of by the person only, and that goes for the first approval
+        // too: nobody else approves a scenario as optional unless the run already has it so (which only the person made it).
+        if (c.Actor != ReferenceActor.Person && !s.Required && current is not { Required: false })
+            return No(NotAllowed, $"Only the person approves {s.Id} as a scenario the result is not held to. Someone who designs tests approves it as required, or as the run already has it; nothing was changed.");
+        // Once the run knows what a scenario is approved to run with, no approval of it says less: one that names nothing is not good for running it on, and would be a way to switch it off.
+        if (s.Identity == null && run.References?.Scenarios.Any(a => a.Id == s.Id && a.Identity != null) == true)
+            return No(InvalidReference, $"{s.Id} is approved for this run to run with something that is named. An approval that names nothing does not take its place; nothing was changed.");
         if ((run.References?.Revision ?? 0) != c.ExpectedRevision) return No(StaleReferences, "What the run refers to has changed since the approver read it. Read it again and approve again; nothing was changed.");
         if (current != null && s.Version < current.Version) return No(StaleScenario, $"Version {current.Version} of {s.Id} is approved for this run. An earlier one doesn't come back.");
         if (current != null && s.Version == current.Version && !same) return No(ScenarioChanged, $"Version {s.Version} of {s.Id} is approved for this run with other contents. What was changed is another version.");
