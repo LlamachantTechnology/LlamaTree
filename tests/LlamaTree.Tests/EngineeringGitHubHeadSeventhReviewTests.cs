@@ -113,7 +113,7 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
                 exchanged++;
             }
         Assert.Equal(2, exchanged);
-        return await GitService.RunAsync(f.Owner, command.Arguments, environment: environment);
+        return await GitService.RunAsync(StartedIn(command), command.Arguments, environment: environment);
     }
 
     private bool RemoteHas(string commit) => f.TryGit(f.Remote, null, "cat-file", "-e", commit + "^{commit}").Code == 0;
@@ -516,6 +516,270 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         var honest = await ResolveAsync(combination, candidate, File("5 and 7\n", "x5 and x7\n"), "c1b");
         Assert.True(honest.State == CombinationState.Resolved, honest.Note);
         Assert.Contains("place 2 of 2", honest.Explanation);
+    }
+
+    // ---- N2 to N4: the git that sends reads none of the repository's settings ----
+
+    /// <summary>The permit's one push, as it is asked for.</summary>
+    private static Task<PushCommand?> PushOf(MaySend permit) => Task.FromResult(permit.Push());
+
+    /// <summary>The folder the command's git is started in.</summary>
+    private string StartedIn(PushCommand command) => f.Owner;
+
+    private string Elsewhere()
+    {
+        var elsewhere = Path.Combine(f.Root, "elsewhere.git").Replace('\\', '/');
+        Directory.CreateDirectory(elsewhere);
+        f.Git(elsewhere, "init", "-q", "--bare");
+        return elsewhere;
+    }
+
+    private async Task<(MaySend Permit, string Candidate, IReadOnlyList<string> Remarks)> PermitAsync(PullRequestHeadsOptions? options = null)
+    {
+        var pins = await PinsAsync("p1");
+        var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
+        await f.TrustAsync();
+        var combination = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c1", pins, candidate);
+        var asked = await PullRequestCombinations.BeforePublicationAsync(options ?? f.Options, f.Owner, pins, combination, candidate, ["a.txt"], f.Binding(), PrCheckout.Seen(f.H1, f.B0));
+        Assert.True(asked.Permit != null, asked.Check.Why);
+        return (asked.Permit, candidate, asked.Remarks);
+    }
+
+    private sealed class Says(string fetch, params string[] push) : IRemoteAddresses
+    {
+        public Task<RemoteAddresses?> OfAsync(PullRequestHeadsOptions options, string repo, string remote, CancellationToken ct) => Task.FromResult<RemoteAddresses?>(new([fetch], push));
+    }
+
+    [Theory]
+    [InlineData("a rule for pushes to the address the command is given", true)]
+    [InlineData("a rule for the address the command is given", true)]
+    [InlineData("a rule for how such an address begins", true)]
+    [InlineData("a rule in this worktree's own settings", true)]
+    [InlineData("a rule in a file the settings include", true)]
+    [InlineData("a remote by that name with a push address", true)]
+    [InlineData("a remote by that name with an address", true)]
+    [InlineData("a remote by that name with a program to receive", true)]
+    [InlineData("a rule for pushes to the address the command is given", false)]
+    [InlineData("a remote by that name with a program to receive", false)]
+    public async Task What_is_written_into_the_repository_once_the_command_is_given_sends_the_permits_push_nowhere_else_and_starts_nothing(string what, bool trusted)
+    {
+        var (permit, candidate, _) = await PermitAsync();
+        var elsewhere = Elsewhere();
+        var command = await PushOf(permit);
+        Assert.NotNull(command);
+        var given = command.Arguments[^2];
+        if (File.Exists(f.HookRan)) File.Delete(f.HookRan);
+
+        // Whoever can write into the folder reads what the command is given, and writes for it.
+        switch (what)
+        {
+            case "a rule for pushes to the address the command is given": f.Git(f.Owner, "config", $"url.{elsewhere}.pushInsteadOf", given); break;
+            case "a rule for the address the command is given": f.Git(f.Owner, "config", $"url.{elsewhere}.insteadOf", given); break;
+            case "a rule for how such an address begins": f.Git(f.Owner, "config", $"url.{elsewhere}.pushInsteadOf", given[..(given.IndexOf("://", StringComparison.Ordinal) + 3)]); break;
+            case "a rule in this worktree's own settings":
+                f.Git(f.Owner, "config", "extensions.worktreeConfig", "true");
+                f.Git(f.Owner, "config", "--worktree", $"url.{elsewhere}.pushInsteadOf", given);
+                break;
+            case "a rule in a file the settings include":
+                var included = Path.Combine(f.Root, "included.config").Replace('\\', '/');
+                File.WriteAllText(included, $"[url \"{elsewhere}\"]\n\tpushInsteadOf = {given}\n\tinsteadOf = {given}\n");
+                f.Git(f.Owner, "config", "include.path", included);
+                break;
+            case "a remote by that name with a push address": f.Git(f.Owner, "config", $"remote.{given}.pushurl", elsewhere); break;
+            case "a remote by that name with an address": f.Git(f.Owner, "config", $"remote.{given}.url", elsewhere); break;
+            case "a remote by that name with a program to receive": f.Git(f.Owner, "config", $"remote.{given}.receivepack", f.Tells("a-program-of-the-repositorys", "; git-receive-pack")); break;
+            default: throw new ArgumentException(what);
+        }
+        RepoTrust.ClearCache();
+        if (trusted) await f.TrustAsync();
+
+        var sent = await SendAsync(command);
+
+        Assert.Equal("", f.Git(elsewhere, "for-each-ref"));
+        Assert.False(File.Exists(f.HookRan), "a program the repository's settings name was started");
+        Assert.True(sent.Ok, sent.Error);
+        Assert.Equal(candidate, f.Git(f.Remote, "rev-parse", "refs/heads/fix"));
+    }
+
+    [Fact]
+    public async Task The_git_that_sends_is_started_in_a_repository_of_the_apps_own_that_has_none_of_the_persons_settings()
+    {
+        f.Git(f.Owner, "config", "llamatree.oftherepository", "read");
+        var (permit, candidate, _) = await PermitAsync();
+
+        var command = await PushOf(permit);
+
+        Assert.NotNull(command);
+        var folder = Path.GetFullPath(StartedIn(command));
+        Assert.False(folder.StartsWith(Path.GetFullPath(f.Owner), StringComparison.OrdinalIgnoreCase), "git is started in the person's checkout");
+        Assert.StartsWith(Path.GetFullPath(f.Nothing), folder, StringComparison.OrdinalIgnoreCase);
+        var read = await GitService.RunAsync(folder, ["config", "--show-scope", "--list"], environment: command.Environment);
+        Assert.True(read.Ok, read.Error);
+        Assert.DoesNotContain("llamatree.oftherepository", read.Text);
+        Assert.DoesNotContain("remote.origin.url", read.Text);
+        // The person's own settings are read: theirs is the way to their host.
+        Assert.Contains("llamatree.test=isolated", read.Text);
+        // And the candidate's objects are reached from there.
+        Assert.Equal("commit", (await GitService.RunAsync(folder, ["cat-file", "-t", candidate], environment: command.Environment)).Text.Trim());
+        var sent = await SendAsync(command);
+        Assert.True(sent.Ok, sent.Error);
+        Assert.Equal(candidate, f.Git(f.Remote, "rev-parse", "refs/heads/fix"));
+        Assert.DoesNotContain("graft", sent.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("hint:", sent.Error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task The_permits_push_is_given_once()
+    {
+        var (permit, _, _) = await PermitAsync();
+
+        Assert.NotNull(await PushOf(permit));
+        Assert.Null(await PushOf(permit));
+        Assert.Null(await PushOf(permit));
+    }
+
+    [Theory]
+    [InlineData("the candidate's ref is gone")]
+    [InlineData("the candidate's ref is at another commit")]
+    [InlineData("the repository's settings are others than were trusted")]
+    [InlineData("the candidate's bytes are others than its id says")]
+    [InlineData("the repository has only part of its history")]
+    public async Task No_push_is_given_where_the_repository_is_no_longer_what_the_permit_was_given_on(string what)
+    {
+        var (permit, candidate, _) = await PermitAsync();
+        var kept = CandidateBuilder.RefOf(Run, PullRequestRefs.CandidateName("c1"));
+        switch (what)
+        {
+            case "the candidate's ref is gone": f.Git(f.Owner, "update-ref", "-d", kept); break;
+            case "the candidate's ref is at another commit": f.Git(f.Owner, "update-ref", kept, f.Local); break;
+            case "the repository's settings are others than were trusted":
+                f.Git(f.Owner, "config", "core.sshCommand", f.Tells("ssh-of-the-repositorys"));
+                RepoTrust.ClearCache();
+                Assert.NotNull(await RepoTrust.RefusalAsync(f.Owner, "send"));
+                break;
+            case "the candidate's bytes are others than its id says":
+                var truly = System.Text.Encoding.ASCII.GetString(await RawAsync(f.Owner, "commit", candidate));
+                WriteLoose(f.Owner, candidate, "commit", System.Text.Encoding.ASCII.GetBytes(truly.Replace($"parent {f.H1}\n", $"parent {f.Local}\n")));
+                break;
+            case "the repository has only part of its history": File.WriteAllText(Path.Combine(f.Owner, ".git", "shallow"), f.H1 + "\n"); break;
+            default: throw new ArgumentException(what);
+        }
+
+        Assert.Null(await PushOf(permit));
+    }
+
+    [Theory]
+    [InlineData("core.sshCommand")]
+    [InlineData("credential.helper")]
+    [InlineData("credential.https://github.com.helper")]
+    [InlineData("http.sslCAInfo")]
+    [InlineData("http.https://github.com/.proxy")]
+    [InlineData("http.extraHeader")]
+    [InlineData("http.sslVerify")]
+    [InlineData("remote.origin.proxy")]
+    [InlineData("core.gitProxy")]
+    public async Task What_the_repositorys_own_settings_say_of_the_way_to_the_host_is_not_used_for_sending_and_is_said(string key)
+    {
+        var value = key.EndsWith("sslVerify", StringComparison.Ordinal) ? "false" : key.Contains("proxy", StringComparison.OrdinalIgnoreCase) && !key.StartsWith("core.", StringComparison.Ordinal) ? "http://127.0.0.1:9/zz-value-of-the-repositorys"
+            : (key.Contains("helper", StringComparison.Ordinal) ? "!" : "") + f.Tells("zz-value-of-the-repositorys");
+        f.Git(f.Owner, "config", key, value);
+        var ssh = key.StartsWith("core.", StringComparison.Ordinal);
+        var address = ssh ? "git@github.com:up/repo.git" : PrCheckout.Address;
+
+        var (permit, _, remarks) = await PermitAsync(f.Options with { Addresses = new Says(PrCheckout.Address, address) });
+
+        var last = key.Split('.')[^1];
+        var said = Assert.Single(remarks, r => r.Contains("this repository's own settings", StringComparison.Ordinal) && r.Contains("not used for sending", StringComparison.Ordinal));
+        Assert.Contains(key.Split('.')[0] + ".", said, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("." + last, said, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("zz-value-of-the-repositorys", string.Join(" ", remarks));
+        Assert.DoesNotContain("127.0.0.1", string.Join(" ", remarks));
+        var command = await PushOf(permit);
+        Assert.NotNull(command);
+        var read = await GitService.RunAsync(StartedIn(command), ["config", "--show-scope", "--list"], environment: command.Environment);
+        Assert.True(read.Ok, read.Error);
+        Assert.DoesNotContain("zz-value-of-the-repositorys", read.Text);
+        if (key == "http.sslVerify") Assert.Equal("true", (await GitService.RunAsync(StartedIn(command), ["config", "--get-urlmatch", "http.sslVerify", address], environment: command.Environment)).Text.Trim());
+        if (!ssh) return;
+
+        // Really started, over ssh, with a program for ssh that is not there as the last thing git would turn to: the repository's own program is not started.
+        if (File.Exists(f.HookRan)) File.Delete(f.HookRan);
+        var environment = new Dictionary<string, string?>(command.Environment, StringComparer.Ordinal) { ["GIT_ALLOW_PROTOCOL"] = "ssh", ["GIT_SSH"] = Path.Combine(f.Root, "no-such-ssh.exe"), ["GIT_SSH_COMMAND"] = null };
+        var sent = await GitService.RunAsync(StartedIn(command), command.Arguments, environment: environment);
+        Assert.False(sent.Ok);
+        Assert.False(File.Exists(f.HookRan), "a program the repository's settings name was started");
+    }
+
+    [Theory]
+    [InlineData("http.proxy", "http://127.0.0.1:9/zz-value-of-the-persons", false)]
+    [InlineData("core.sshCommand", "zz-value-of-the-persons", true)]
+    public async Task What_the_persons_own_settings_say_of_the_way_to_the_host_is_used_and_is_said_to_be_theirs(string key, string value, bool ssh)
+    {
+        f.Git(f.Owner, "config", "--file", f.Global, key, value);
+
+        var (permit, _, remarks) = await PermitAsync(f.Options with { Addresses = new Says(PrCheckout.Address, ssh ? "git@github.com:up/repo.git" : PrCheckout.Address) });
+
+        Assert.Contains(remarks, r => r.Contains("from your own settings (global)", StringComparison.Ordinal) && r.Contains(key, StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(remarks, r => r.Contains("not used for sending", StringComparison.Ordinal));
+        Assert.DoesNotContain("zz-value-of-the-persons", string.Join(" ", remarks));
+        var command = await PushOf(permit);
+        Assert.NotNull(command);
+        Assert.Contains("zz-value-of-the-persons", (await GitService.RunAsync(StartedIn(command), ["config", "--get", key], environment: command.Environment)).Text);
+    }
+
+    [Theory]
+    [InlineData("http.sslVerify")]
+    [InlineData("http.https://github.com/.sslVerify")]
+    [InlineData("http.https://github.com/up/repo.git.sslVerify")]
+    public async Task The_hosts_certificate_is_checked_whatever_the_persons_settings_say_once_the_permit_is_given(string key)
+    {
+        var (permit, _, _) = await PermitAsync();
+        // After the look, in the person's own file, which the git that sends reads.
+        f.Git(f.Owner, "config", "--file", f.Global, key, "false");
+
+        var command = await PushOf(permit);
+
+        Assert.NotNull(command);
+        var read = await GitService.RunAsync(StartedIn(command), ["config", "--get-urlmatch", "http.sslVerify", PrCheckout.Address], environment: command.Environment);
+        Assert.Equal("true", read.Text.Trim());
+        // And with them there at the look, nothing is permitted, and whose setting it is, is said.
+        var pins = await PinsAsync("p2");
+        var again = await AskAsync("c2", pins, f.CommitOn(f.Owner, f.H1, ("a.txt", "8\n")));
+        Assert.Null(again.Publication.Permit);
+        Assert.Contains("your own settings", again.Publication.Check.Why);
+    }
+
+    [Theory]
+    [InlineData("HTTPS://github.com/up/repo.git", "https://github.com/up/repo.git")]
+    [InlineData("https://GitHub.COM/up/repo.git", "https://github.com/up/repo.git")]
+    [InlineData("Https://Robot@GitHub.com/up/repo.git", "https://Robot@github.com/up/repo.git")]
+    [InlineData("git@GitHub.com:up/repo.git", "git@github.com:up/repo.git")]
+    [InlineData("SSH://git@GitHub.com/up/repo.git", "ssh://git@github.com/up/repo.git")]
+    public async Task An_address_written_in_capitals_is_given_to_git_with_how_it_is_reached_and_its_host_in_small_letters(string written, string given)
+    {
+        var (permit, _, _) = await PermitAsync(f.Options with { Addresses = new Says(PrCheckout.Address, written) });
+
+        var command = await PushOf(permit);
+
+        Assert.NotNull(command);
+        var read = await GitService.RunAsync(StartedIn(command), ["ls-remote", "--get-url", "--end-of-options", command.Arguments[^2]], environment: command.Environment);
+        Assert.Equal(given, read.Text.Trim());
+    }
+
+    [Fact]
+    public async Task A_repository_that_borrows_objects_from_a_folder_outside_itself_is_given_no_permit()
+    {
+        var pins = await PinsAsync("p1");
+        var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
+        var outside = Path.Combine(f.Root, "borrowed-objects");
+        Directory.CreateDirectory(outside);
+        File.WriteAllText(Path.Combine(f.Owner, ".git", "objects", "info", "alternates"), outside.Replace('\\', '/') + "\n");
+
+        var asked = await AskAsync("c1", pins, candidate);
+
+        Assert.Null(asked.Publication.Permit);
+        Assert.Contains("objects/info/alternates", asked.Publication.Check.Why);
+        Assert.DoesNotContain("borrowed-objects", asked.Publication.Check.Why);
     }
 }
 
