@@ -469,14 +469,15 @@ internal static partial class PullRequestCombinations
     /// stretch has several.
     /// </para>
     /// <para>
-    /// One line alone in a marker's form that is no suspect (three to six "&lt;", "&gt;" or "|", or "=" of any
-    /// number but seven, with no other marker character of that length in the proposal): where the file's own text
-    /// has that very line as often, it is the file's own. Where the proposal has it more often, it is taken for the
-    /// resolution's own only in a file that has lines in a marker's form of that character at all (a file of
-    /// doctests has "&gt;&gt;&gt;" lines, a file of headings has underlines of "="), in the base or on either
-    /// side. In a file that has none it is <see cref="MarkerVerdict.Lone"/>: it may be one mark a tool with marks
-    /// of another size left, and a person looks. Not recognised, and said so: such a mark left in a file that does
-    /// have lines of that character.
+    /// Lines in a marker's form that are no suspects (three to six "&lt;", "&gt;" or "|", or "=" of any number
+    /// but seven, with no other marker character of that length in the proposal) are counted by their character,
+    /// whatever the size of each: as many lines of "&gt;" as the file's own text has (the agreed lines, and of
+    /// each region the side that has more of them) are the file's own, so a title made longer with its underline
+    /// passes, and so does one side's doctest kept. More of them than that, in a file with no such line or in a
+    /// file of doctests or headings alike, is <see cref="MarkerVerdict.Lone"/>: one of them may be a mark that a
+    /// tool with marks of another size left, and a person looks. That costs a look where a resolution adds a
+    /// doctest line or a heading of its own, or keeps both sides' where each side added one: it can't be told
+    /// from a mark left by what the line is.
     /// </para>
     /// <para>
     /// This needs git <see cref="MarkersNeed"/> (to merge three objects without a folder); on an older one the
@@ -556,10 +557,11 @@ internal static partial class PullRequestCombinations
         }
         if (verdict != MarkerVerdict.None) return verdict;
 
-        // One line alone in a marker's form, of a size git doesn't write here.
-        var has = RawLines(layout.Before).Select(Read).Concat(oursLines).Concat(theirsLines).Select(Mark).Where(m => m != null).Select(m => m!.Value.Kind).ToHashSet();
-        foreach (var alone in proposal.Where(line => Mark(line) != null && !Suspect(line)).GroupBy(Key, StringComparer.Ordinal))
-            if (alone.Count() > Own(file, alone.Key) && !has.Contains(Mark(alone.Key)!.Value.Kind)) return MarkerVerdict.Lone;
+        // Lines in a marker's form of one character, of whatever size: more of them than the file's own text has.
+        static int OwnOf(IEnumerable<(string? Agreed, List<string> Ours, List<string> Theirs)> of, char kind) =>
+            of.Sum(item => item.Agreed != null ? Mark(item.Agreed)?.Kind == kind ? 1 : 0 : Math.Max(item.Ours.Count(l => Mark(l)?.Kind == kind), item.Theirs.Count(l => Mark(l)?.Kind == kind)));
+        foreach (var kind in proposal.Select(Mark).Where(m => m != null).GroupBy(m => m!.Value.Kind))
+            if (kind.Count() > OwnOf(file, kind.Key)) return MarkerVerdict.Lone;
         return MarkerVerdict.None;
     }
 

@@ -103,7 +103,11 @@ internal sealed record ProjectProtected
 /// be told from "requirements-dev.txt" and is named-only too; and any ".txt" directly in a folder named
 /// "requirements". "Jenkinsfile-" and anything can't be told from a pipeline by another name and is named-only.
 /// A script in a folder named "build" or "scripts" is a build's by more endings than one at the top is
-/// (<see cref="ScriptFolderEndings"/>): a source file at the top of a repository is not taken for a build's script.
+/// (<see cref="ScriptFolderEndings"/>), where that folder is at the top of the repository or directly in one of
+/// <see cref="ScriptFolderParents"/> at the top ("build/Sign.cs", "tools/scripts/lib/gen.py"): deeper, a folder
+/// of that name is a folder of source like any other ("src/Build/Compiler.cs", "web/scripts/main.ts"), and so
+/// is a source file at the top of a repository. Not told apart, and said so: a project's own source in a folder
+/// named "Build" or "Scripts" at the very top is changed only where it is named.
 /// </para>
 /// </summary>
 internal static class PullRequestProtected
@@ -207,11 +211,19 @@ internal static class PullRequestProtected
     /// <summary>A script by one of these endings is a build's when it lies at the top or anywhere under a folder of one of <see cref="ScriptFolders"/>.</summary>
     public static readonly IReadOnlyList<string> ScriptEndings = [".ps1", ".sh", ".cmd", ".bat"];
 
-    /// <summary>A file by one of these endings is a build's only when it lies somewhere under a folder of one of <see cref="ScriptFolders"/>: at the top of a repository these are source files.</summary>
+    /// <summary>
+    /// A file by one of these endings is a build's only when it lies somewhere under a folder of one of
+    /// <see cref="ScriptFolders"/> that is itself at the top of the repository or directly in one of
+    /// <see cref="ScriptFolderParents"/> at the top. At the top of a repository, and under a folder of such a name
+    /// anywhere deeper, these are source files.
+    /// </summary>
     public static readonly IReadOnlyList<string> ScriptFolderEndings = [".js", ".mjs", ".cjs", ".ts", ".py", ".cs"];
 
-    /// <summary>The folders, at any depth, whose scripts are a build's.</summary>
+    /// <summary>The folders whose scripts are a build's: at any depth for <see cref="ScriptEndings"/>, near the top only for <see cref="ScriptFolderEndings"/>.</summary>
     public static readonly IReadOnlyList<string> ScriptFolders = ["build", "scripts"];
+
+    /// <summary>The folders at the top of a repository directly in which a folder of <see cref="ScriptFolders"/> still holds a build's own <see cref="ScriptFolderEndings"/>.</summary>
+    public static readonly IReadOnlyList<string> ScriptFolderParents = ["tools", "eng", "ci"];
 
     private const StringComparison Any = StringComparison.OrdinalIgnoreCase;
 
@@ -347,6 +359,7 @@ internal static class PullRequestProtected
         var parts = path.Split('/');
         var name = parts[^1];
         var scripts = parts[..^1].Any(folder => Has(ScriptFolders, folder));
+        var near = parts.Length > 1 && Has(ScriptFolders, parts[0]) || parts.Length > 2 && Has(ScriptFolderParents, parts[0]) && Has(ScriptFolders, parts[1]);
         return Has(BuildNames, name)
             || Has(ActionNames, name)
             || BuildBeginnings.Any(b => IsOrDotted(name, b))
@@ -360,7 +373,7 @@ internal static class PullRequestProtected
             || At(BuildPaths, path)
             || parts[..^1].Any(folder => Has(BuildFolders, folder))
             || ScriptEndings.Any(e => name.EndsWith(e, Any)) && (parts.Length == 1 || scripts)
-            || ScriptFolderEndings.Any(e => name.EndsWith(e, Any)) && scripts;
+            || ScriptFolderEndings.Any(e => name.EndsWith(e, Any)) && near;
     }
 
     /// <summary>Whether <paramref name="name"/> is the beginning and the ending, or the beginning, one of <paramref name="joiners"/>, anything, and the ending.</summary>

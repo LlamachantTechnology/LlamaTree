@@ -353,7 +353,7 @@ internal static partial class PullRequestCombinations
                 case MarkerVerdict.Left:
                     return Not($"{path.Path} as proposed has a line that looks like a conflict marker, and nothing of the file's own where it stands is like it (in a place that was in conflict, or anywhere else in the file).", HumanReview.MarkersLeft);
                 case MarkerVerdict.Lone:
-                    return Not($"{path.Path} as proposed has a line in the form of a conflict marker of another size than git writes here (three or more of \"<\", \">\", \"|\" or \"=\"), and neither side's file nor what both began with has any line of that kind. It may be a mark that a tool left, or a line of the resolution's own: a person has to look.", HumanReview.MarkerUnclear);
+                    return Not($"{path.Path} as proposed has more lines in the form of a conflict marker of another size than git writes here (three or more of \"<\", \">\", \"|\" or \"=\") than the file's own text has: than the lines both sides agree on and, where they were in conflict, the side with more of them. One of them may be a mark that a tool left, or a line of the resolution's own (a doctest, a heading's underline): a person has to look.", HumanReview.MarkerUnclear);
                 case MarkerVerdict.Unclear:
                     return Not($"{path.Path} as proposed has a line that looks like a conflict marker where the two sides were in conflict, and the file's own text has a line like it at that very place (a title underlined with seven \"=\", say). Whether it is the file's own line or a marker that was left can't be told here: a person has to look.", HumanReview.MarkerUnclear);
                 case MarkerVerdict.OldGit:
@@ -383,11 +383,12 @@ internal static partial class PullRequestCombinations
         // And with no setting that can: every git here is started with the settings that leave what is a text to
         // the bytes (PullRequestHeads.Safe). "--text" is given too, though a diff against two parents goes by the settings alone.
         var shown = await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "--cc", "--no-commit-id", "-p", "--text", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", commit], ct, max: 1 << 20);
-        if (!shown.Ok || shown.Truncated || shown.Text.Trim().Length == 0)
+        var explanation = shown.Ok && !shown.Truncated ? options.DiffSeen?.Invoke(shown.Text) ?? shown.Text : "";
+        if (!shown.Ok || shown.Truncated || explanation.Trim().Length == 0)
             return Not("The proposed resolution can't be shown as a diff against both sides" + (shown.Truncated ? ": it is too much to show." : shown.ExitCode == 129 ? ": this git can't make a diff without the folder's attributes, which needs git 2.41 or later." : "."), HumanReview.Unexplained);
         // Every file in conflict here was read as text. A diff that says of one only that binary files differ shows nothing of it: that is never an explanation.
         // (No line of a file's own begins so in a diff: each of those begins with a blank, a "+" or a "-".)
-        if (shown.Text.Split('\n').Any(line => line.StartsWith("Binary files ", StringComparison.Ordinal)))
+        if (explanation.Split('\n').Any(line => line.StartsWith("Binary files ", StringComparison.Ordinal)))
             return Not("The proposed resolution can't be shown as a diff against both sides: git shows a file of it as a binary though it was read as text, so what was chosen in it would not be seen. A person has to look.", HumanReview.Unexplained);
         if (id != combination.Id && (await PullRequestHeads.PinAsync(options, repo, combination.RunId, PullRequestRefs.CandidateName(id), combination.Candidate, ct)).Pin == null)
             return Not($"The id {id} already keeps another candidate. What a name was given doesn't move.");
@@ -395,7 +396,7 @@ internal static partial class PullRequestCombinations
             return Not("Git couldn't keep the proposed resolution to be tested: " + keep.Error.Trim());
         return combination with
         {
-            Id = id, State = CombinationState.Resolved, Commit = commit, Tree = tree, Parents = [combination.Target, combination.Candidate], Ref = kept, Review = [], Explanation = shown.Text,
+            Id = id, State = CombinationState.Resolved, Commit = commit, Tree = tree, Parents = [combination.Target, combination.Candidate], Ref = kept, Review = [], Explanation = explanation,
             Note = $"A resolution was proposed for {combination.Conflicts.Count} file{(combination.Conflicts.Count == 1 ? "" : "s")} and nothing else, as {GitIds.Short(commit)}: a commit made to be tested, which is never published. The diff shows what it chose against both sides.",
         };
     }
@@ -529,12 +530,17 @@ internal static partial class PullRequestCombinations
     {
         string[] how = ["--no-commit-id", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--no-renames"];
         if (await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "-p", .. how, GitService.PlainSubmoduleDiff, from, to, "--"], ct, max: 4 << 20) is not { Ok: true, Truncated: false } diff) return null;
-        if (!diff.Text.Split('\n').Any(line => line.StartsWith("Binary files ", StringComparison.Ordinal))) return diff.Text;
+        var text = options.DiffSeen?.Invoke(diff.Text) ?? diff.Text;
+        var said = text.Split('\n').Count(line => line.StartsWith("Binary files ", StringComparison.Ordinal));
+        if (said == 0) return text;
         var counted = await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "--numstat", "-z", .. how, from, to, "--"], ct, max: 4 << 20);
         if (!counted.Ok || counted.Truncated) return null;
+        // Each file the diff says that of has to be one git counts no lines of, and a binary by its bytes: a diff that says it of more files than that says it of a text.
+        var binaries = 0;
         foreach (var entry in counted.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
         {
             if (entry.Split('\t', 3) is not ["-", "-", var path]) continue;
+            binaries++;
             var (sides, binary) = (0, false);
             foreach (var commit in new[] { from, to })
             {
@@ -547,7 +553,7 @@ internal static partial class PullRequestCombinations
             }
             if (sides == 0 || !binary) return null;
         }
-        return diff.Text;
+        return said == binaries ? text : null;
     }
 
     // ---------------------------------------------------------------- a folder to look at it in

@@ -315,7 +315,9 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// address of the remote's, a rewriting of addresses, a rewriting for pushes). The address a push is sent to is
     /// then the remote's own push address in the form git resolved it to: over ssh where the remote or the
     /// person's rewriting makes it ssh, over https where it is https, so that it is sent with the credential the
-    /// person has. Where several push addresses are set, all of them that repository, it is the first.
+    /// person has. Where the remote has more than one push address, though each is that repository, nothing is
+    /// permitted: git would send once to each, a permit is for one push to one address, and the person is told
+    /// which setting is set how often and to leave one.
     /// </para>
     /// <para>
     /// How it is kept there. Where a push goes is decided by the git that sends it, not by this look: the address
@@ -364,6 +366,16 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
                     keys.Add($"a url.*.{(table == "insteadof" ? "insteadOf" : "pushInsteadOf")} rule in {ScopeWords(scope)}");
             return (null, $"A push through the remote {remote} would not go to {into}, or not only there. What sends it elsewhere: {(keys.Count > 0 ? string.Join("; ", keys) : "the settings, in a way that couldn't be made out")}. Nothing is prepared to be sent. "
                 + "Take that setting away or change it so that a push through this remote goes to that repository (git remote get-url --push --all shows where it goes now), then ask again.");
+        }
+
+        if (addresses.Push.Count > 1)
+        {
+            // A push address of the remote's own set more than once; or none, and the remote's address set more than once, to each of which a push goes.
+            var own = settings.Where(s => s.Key == $"remote.{remote}.pushurl").ToList();
+            var (key, set) = own.Count > 0 ? ("pushurl", own) : ("url", settings.Where(s => s.Key == $"remote.{remote}.url").ToList());
+            var where = set.Count == addresses.Push.Count ? $"remote.{remote}.{key}, set {set.Count} times in {string.Join(" and ", set.Select(s => ScopeWords(s.Scope)).Distinct())}" : $"remote.{remote}.{key}";
+            return (null, $"The remote {remote} has {addresses.Push.Count} push addresses ({where}), each of them {into}. A push through it is sent once to each, and what is prepared here is one push to one address. Nothing is prepared to be sent. "
+                + $"Leave one (git config --get-all remote.{remote}.{key} shows them, git config --replace-all remote.{remote}.{key} ADDRESS leaves the one you give), then ask again.");
         }
 
         var address = addresses.Push[0].Trim();

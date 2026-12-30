@@ -43,10 +43,10 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         RepoTrust.ClearCache();
     }
 
-    private async Task<PullRequestPins> PinsAsync(string id, string? head = null, string? target = null)
+    private async Task<PullRequestPins> PinsAsync(string id, string? head = null, string? target = null, PullRequestHeads? window = null)
     {
         await f.TrustAsync();
-        var fetch = await w.FetchAsync(f.Owner, Run, id, f.Source(head, target));
+        var fetch = await (window ?? w).FetchAsync(f.Owner, Run, id, f.Source(head, target));
         Assert.True(fetch.Ok, fetch.Status + ": " + fetch.Message);
         return fetch.Pins!;
     }
@@ -267,19 +267,21 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
     [Fact]
     public async Task A_resolution_git_shows_as_a_binary_though_it_was_read_as_text_is_refused_as_unexplained()
     {
+        // One window for it all (a second one at the same preparation is refused), whose diffs are as git gave them until the test says otherwise.
+        var (seen, binary) = (new List<string>(), false);
+        using var told = new PullRequestHeads(f.State, f.Options with { DiffSeen = diff => { seen.Add(diff); return binary ? SaidBinary(diff, "a.txt") : diff; } });
         var target = f.Advance("main", ("a.txt", "5\n"));
-        var pins = await PinsAsync("p1", target: target);
+        var pins = await PinsAsync("p1", target: target, window: told);
         var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
-        var combination = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c1", pins, candidate);
+        var combination = await PullRequestCombinations.PrepareAsync(told, f.Owner, Run, "c1", pins, candidate);
         var proposal = f.CommitOn(f.Owner, candidate, ("a.txt", "5 and 7\n"));
-        var seen = new List<string>();
-        using var told = new PullRequestHeads(f.State, f.Options with { DiffSeen = diff => { seen.Add(diff); return SaidBinary(diff, "a.txt"); } });
         await f.TrustAsync();
+        binary = true;
 
         var refused = await PullRequestCombinations.ResolveAsync(told, f.Owner, combination, proposal, new ResolutionGrant(["a.txt"]));
 
         // What git gave was a diff with the lines in it; what the code was given says only that binaries differ.
-        Assert.Contains(seen, diff => diff.Contains("5 and 7", StringComparison.Ordinal));
+        Assert.True(seen.Any(diff => diff.Contains("5 and 7", StringComparison.Ordinal)), "git was not asked for the diff: " + refused.Note);
         Assert.Equal(CombinationState.Conflict, refused.State);
         Assert.Null(refused.Commit);
         Assert.Null(refused.Explanation);
@@ -287,29 +289,32 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         Assert.Contains("as a binary though it was read as text", refused.Note);
 
         // And with the diff as git gave it, the same proposal is taken.
-        var taken = await PullRequestCombinations.ResolveAsync(w, f.Owner, combination, proposal, new ResolutionGrant(["a.txt"]));
+        binary = false;
+        var taken = await PullRequestCombinations.ResolveAsync(told, f.Owner, combination, proposal, new ResolutionGrant(["a.txt"]));
         Assert.True(taken.State == CombinationState.Resolved, taken.Note);
     }
 
     [Fact]
     public async Task A_carried_change_git_shows_as_a_binary_though_it_is_a_text_has_no_diff_and_is_not_carried()
     {
-        var pins = await PinsAsync("p1");
+        var (seen, binary) = (new List<string>(), false);
+        using var told = new PullRequestHeads(f.State, f.Options with { DiffSeen = diff => { seen.Add(diff); return binary ? SaidBinary(diff, "b.txt") : diff; } });
+        var pins = await PinsAsync("p1", window: told);
         var candidate = f.CommitOn(f.Owner, f.H1, ("b.txt", "a line the diff has to show\n"), ("data.bin", "\0\u0001\0other\0"));
-        var again = await PinsAsync("p2", head: f.Rewrite(("a.txt", "8\n")));
-        var seen = new List<string>();
-        using var told = new PullRequestHeads(f.State, f.Options with { DiffSeen = diff => { seen.Add(diff); return SaidBinary(diff, "b.txt"); } });
+        var again = await PinsAsync("p2", head: f.Rewrite(("a.txt", "8\n")), window: told);
         await f.TrustAsync();
+        binary = true;
 
         var hidden = await PullRequestCombinations.CarryAsync(told, f.Owner, Run, "p2", pins, candidate, again);
 
-        Assert.Contains(seen, diff => diff.Contains("+a line the diff has to show", StringComparison.Ordinal));
+        Assert.True(seen.Any(diff => diff.Contains("+a line the diff has to show", StringComparison.Ordinal)), "git was not asked for the diff: " + hidden.Message);
         Assert.Equal(CarryStatus.Failed, hidden.Status);
         Assert.Null(hidden.Diff);
         Assert.Contains("can't be shown as a diff", hidden.Message);
 
         // A file that is a binary is said to differ by git itself, and that is no reason: the same change is carried as git shows it.
-        var carried = await PullRequestCombinations.CarryAsync(w, f.Owner, Run, "p2", pins, candidate, again);
+        binary = false;
+        var carried = await PullRequestCombinations.CarryAsync(told, f.Owner, Run, "p2", pins, candidate, again);
         Assert.True(carried.Status == CarryStatus.Carried, carried.Message);
         Assert.Contains("Binary files", carried.Diff);
     }
