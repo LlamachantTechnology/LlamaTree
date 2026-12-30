@@ -80,6 +80,21 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// <summary>For a test: the session's own clock for one of its limits ("prepare", "build", "startup", "interaction"), given how long it has really been.</summary>
     internal Func<string, TimeSpan, TimeSpan>? Clock { get; init; }
 
+    /// <summary>For a test: told when a stop has been asked for and is about to wait its turn.</summary>
+    internal Action<AppSession>? Stopping { get; init; }
+
+    /// <summary>For a test: told as a session is about to become prepared, everything for it done.</summary>
+    internal Action<AppSession>? Preparing { get; init; }
+
+    /// <summary>For a test: told as a start has its turn, with the journal's leave, before the application's process is made.</summary>
+    internal Action<AppSession>? BeforeStart { get; init; }
+
+    /// <summary>For a test: whether the LlamaTree a record names is still running ("live", "gone", "unknown"), in place of asking the system.</summary>
+    internal Func<int, long, string>? HostState { get; init; }
+
+    /// <summary>What a go this host vouches for says, for whoever judges it; null for one it does not vouch for.</summary>
+    public AppVouchedGo? Vouched(AppGoObserved? go) => null;
+
     /// <summary>
     /// Builds once, for several sessions to start from (<see cref="AppSessionRequest.Build"/>): the commit copied
     /// out and built as any session builds it, and never started. It holds nothing to itself and asks the journal

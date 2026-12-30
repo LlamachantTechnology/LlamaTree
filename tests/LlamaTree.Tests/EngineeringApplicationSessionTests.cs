@@ -20,7 +20,7 @@ namespace LlamaTree.Tests;
 /// the same program is left running that no session started (<see cref="DecoyAsync"/>): whatever a session does,
 /// that one has to be answering afterwards. Every process ended here is one a test or its session started.
 /// </summary>
-public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutputHelper said) : IClassFixture<BookingSample>, IDisposable
+public partial class EngineeringApplicationSessionTests(BookingSample sample, ITestOutputHelper said) : IClassFixture<BookingSample>, IDisposable
 {
     private readonly TempFolder temp = new();
     private readonly List<AppSession> made = [];
@@ -51,13 +51,13 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
     private sealed record Scenario(AppPinned Pinned, AppTrusted Trusted, ScenarioRef Approved);
 
     /// <summary>
-    /// The booking scenario, approved for a run and read back for running, against trusted profiles whose first is
-    /// the booking service as a session starts it: built in the copy by dotnet (named by its full path and digest),
-    /// told the file to answer in and this go's id, stopped by ending its input.
+    /// The trusted profiles as written for the sample, before anything has read them, with what a test changes in
+    /// them: the first is the booking service as a session starts it, built in the copy by dotnet (named by its
+    /// full path and digest), told the file to answer in and this go's id, stopped by ending its input.
     /// </summary>
-    private Scenario Approved(Action<JsonObject>? profile = null, string fixture = BookingSample.Seed, string[]? resources = null, Action<JsonObject>? catalog = null)
+    private static JsonObject Written(Action<JsonObject>? profile = null, string[]? resources = null, Action<JsonObject>? catalog = null)
     {
-        var trusted = AppSpecs.Trusted(all =>
+        var all = AppSpecs.Catalog();
         {
             var p = all["profiles"]![0]!.AsObject();
             p["build"] = new JsonObject { ["executable"] = Dotnet.Value.Name, ["digest"] = Dotnet.Value.Digest, ["arguments"] = Texts("build", "{copy}/src/Booking.Service/Booking.Service.csproj", "-nologo", "-v:q", "-m:1", "-nodeReuse:false") };
@@ -69,13 +69,23 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
             p["resources"] = Texts(resources ?? []);
             profile?.Invoke(p);
             catalog?.Invoke(all);
-        });
+        }
+        return all;
+    }
+
+    /// <summary>The booking scenario, approved for a run and read back for running, against the trusted profiles as <see cref="Written"/> and read.</summary>
+    private Scenario Approved(Action<JsonObject>? profile = null, string fixture = BookingSample.Seed, string[]? resources = null, Action<JsonObject>? catalog = null)
+    {
+        var trusted = AppSpecs.Ok(AppTrusted.Read(Written(profile, resources, catalog).ToJsonString()));
         var store = new AppScenarioStore(Path.Combine(temp.Path, "run-" + Interlocked.Increment(ref stores)), AppCollection.Disclosed, [sample.Repo]);
         var run = new AppSpecs.RunRecord();
-        var given = AppSpecs.Ok(store.Define(AppSpecs.Owner, AppSpecs.Booking(s => s["fixture"] = fixture), "approval-1", trusted, AppStage.Planning, run.Now));
+        var given = AppSpecs.Ok(store.Define(AppSpecs.Owner, AppSpecs.Booking(s => s["fixture"] = fixture), "approval-1", trusted, run.At(AppStage.Planning)));
         AppSpecs.Ok(AppSpecs.Recording(store, run, given, AppSpecs.Owner));
         var pinned = AppSpecs.Ok(store.Use(AppSpecs.Host, given.Kept.Spec.Id, trusted, run.Now));
-        return new Scenario(pinned, trusted, run.Approved.Single());
+        // The run's reference as the run keeps it: with what the scenario was approved to run with.
+        var reference = run.Approved.Single();
+        reference.Identity = pinned.Identity;
+        return new Scenario(pinned, trusted, reference);
     }
 
     private Scenario? usual;
@@ -86,17 +96,28 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
     private async Task<AppSessionRequest> RequestAsync(string variant = "correction", Scenario? scenario = null, AppSessionLimits? limits = null)
     {
         scenario ??= usual ??= Approved();
-        return new(sample.Repo, await sample.CommitAsync(variant), scenario.Pinned, scenario.Trusted, scenario.Approved, NewGo(), limits ?? Limits)
+        var (go, commit) = (NewGo(), await sample.CommitAsync(variant));
+        return new(sample.Repo, commit, scenario.Pinned, scenario.Trusted, scenario.Approved, go, limits ?? Limits)
         {
-            Attended = AppAttendance.ByPerson("a test"), Purpose = CheckPurpose.Diagnostic, PackageCache = Packages,
+            Attended = AppAttendance.ByPerson("a test", go, commit, scenario.Pinned.Identity), Purpose = CheckPurpose.Diagnostic, PackageCache = Packages,
         };
     }
 
     private AppSessions Host(EngineeringJournal? journal = null) => new(Sessions, HostData, journal);
 
+    /// <summary>
+    /// The request as a person asks for it now: their word is given for one go, of one commit and one scenario, and
+    /// is good once, so a test that changes any of those, or asks twice, has the person ask again. One that says
+    /// nobody is there stays that.
+    /// </summary>
+    private static AppSessionRequest Asked(AppSessionRequest request) =>
+        request.Attended == null ? request : request with { Attended = AppAttendance.ByPerson(request.Attended.Surface, request.InvocationId, request.Commit, request.Pinned.Identity) };
+
+    private static Task<AppSessionReport> RunAsync(AppSessions host, AppSessionRequest request, Func<AppBound, CancellationToken, Task> driver) => host.RunAsync(Asked(request), driver);
+
     private async Task<AppSession> PrepareAsync(AppSessions host, AppSessionRequest request)
     {
-        var session = await host.PrepareAsync(request);
+        var session = await host.PrepareAsync(Asked(request));
         lock (made) made.Add(session);
         return session;
     }
@@ -236,11 +257,17 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         var started = new ConcurrentDictionary<string, IReadOnlyDictionary<string, string>>();
         // A folder with spaces in its name, as a person's own often has.
         var host = new AppSessions(Path.Combine(temp.Path, "my sessions", "of today"), HostData) { Parent = planted, Environments = (role, all) => started[role] = all };
-        var request = await RequestAsync();
+        // The person's own packages, as far as the session is told of any: a folder with something in it, which has to be as it was afterwards, to the moment each thing in it was written.
+        var theirs = Path.Combine(temp.Path, "the person's packages");
+        Directory.CreateDirectory(Path.Combine(theirs, "some.package", "1.0.0"));
+        File.WriteAllText(Path.Combine(theirs, "some.package", "1.0.0", "some.package.nuspec"), "<package />");
+        string[] Kept() => [.. new DirectoryInfo(theirs).EnumerateFileSystemInfos("*", SearchOption.AllDirectories).Select(e => $"{Path.GetRelativePath(theirs, e.FullName)} {(e as FileInfo)?.Length} {e.LastWriteTimeUtc.Ticks}").Order(StringComparer.Ordinal)];
+        var asItWas = Kept();
+        var request = (await RequestAsync()) with { PackageCache = theirs };
 
         AppBound? given = null;
         var (count, refused) = (-1, 0);
-        var report = await host.RunAsync(request, async (bound, ct) =>
+        var report = await RunAsync(host, request, async (bound, ct) =>
         {
             given = bound;
             using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
@@ -290,6 +317,21 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         Assert.False(host.Vouches(go with { InvocationId = "go-another" }));
         Assert.False(host.Vouches(go with { Check = "" }));
         Assert.False(new AppSessions(Sessions, Path.Combine(temp.Path, "another host")).Vouches(go));
+        // What whoever judges goes is given of it: only by the host, only for a go it vouches for, and everything in it under the host's check value, how it was put away and what it was for included.
+        var vouched = host.Vouched(go);
+        Assert.NotNull(vouched);
+        Assert.Equal((request.InvocationId, report.SessionId, request.Commit, report.Build.Tree, request.Pinned.Spec.Profile, request.Pinned.Identity, report.Observed.Build, report.Observed.Process),
+            (vouched.InvocationId, vouched.SessionId, vouched.Commit, vouched.Tree, vouched.Profile, vouched.Identity, vouched.Build, vouched.Process));
+        Assert.Equal((AppCleanup.Complete, CheckPurpose.Diagnostic, (string?)null, (string?)null, (string?)null), (vouched.Cleanup, vouched.Purpose, vouched.RunId, vouched.TaskId, vouched.AttemptId));
+        Assert.True(vouched.Sequence > 0);
+        foreach (var altered in new[]
+        {
+            go with { Cleanup = AppCleanup.Uncertain }, go with { Purpose = CheckPurpose.Candidate }, go with { RunId = "run-9" }, go with { TaskId = "task-9" }, go with { AttemptId = "attempt-9" }, go with { Sequence = go.Sequence + 1 },
+            go with { Identity = Canonical.Digest("test", JsonValue.Create("another environment")) }, go with { Tree = new string('0', 40) }, go with { Profile = "another-profile" }, go with { Process = go.Build },
+        })
+            Assert.True(host.Vouched(altered) == null && !host.Vouches(altered));
+        Assert.Null(host.Vouched(null));
+        Assert.Null(new AppSessions(Sessions, Path.Combine(temp.Path, "another host")).Vouched(go));
         NothingLeft(host, report);
         // Nobody's working folder was built in: the repository's own has no build in it.
         Assert.False(Directory.Exists(Path.Combine(sample.Repo, "src", "Booking.Service", "bin")));
@@ -303,10 +345,12 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
             Assert.Equal(AppSessionEnvironment.NoProxy, all["HTTPS_PROXY"]);
             // The builder writes packages into a folder of the session's own; the person's are named only as somewhere to read from. The application is told of neither.
             Assert.Equal(role == AppSessionRole.Builder, all.ContainsKey("NUGET_PACKAGES"));
-            Assert.Equal(role == AppSessionRole.Builder ? Packages : null, all.GetValueOrDefault("RestoreFallbackFolders"));
+            Assert.Equal(role == AppSessionRole.Builder ? theirs : null, all.GetValueOrDefault("RestoreFallbackFolders"));
             if (role == AppSessionRole.Builder) Assert.True(OriginPaths.Inside(all["NUGET_PACKAGES"], report.Root));
-            Assert.DoesNotContain(all, v => v.Key != "RestoreFallbackFolders" && v.Value.Contains(Packages, StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(all, v => v.Key != "RestoreFallbackFolders" && v.Value.Contains(theirs, StringComparison.OrdinalIgnoreCase));
         }
+        // And the person's packages are as they were: nothing added, nothing changed, nothing written again.
+        Assert.Equal(asItWas, Kept());
         Assert.DoesNotContain(given.Environment, v => v.Value.StartsWith("planted-", StringComparison.Ordinal));
         Assert.True(OriginPaths.Inside(given.Environment["HOME"], given.DriverFolder));
         // What recovery goes by is nowhere the application was given, nor above it.
@@ -390,8 +434,19 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         Assert.Equal(AppSessionReason.OutputOutsideRoot, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("-p:OutDir=" + elsewhere))));
         Assert.Equal(AppSessionReason.OutputOutsideRoot, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("-o:" + elsewhere))));
         Assert.Equal(AppSessionReason.OutputOutsideRoot, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("/out:" + elsewhere))));
-        // A file of more arguments, which nobody approved the contents of.
-        Assert.Equal(AppSessionReason.ResponseFile, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("@{copy}/build.rsp"))));
+        // A file of more arguments, which nobody approved the contents of, is refused at every layer. Whoever reads the trusted
+        // profiles refuses to read such a profile at all. The session holds every profile to the same rule itself, here one from
+        // trusted profiles made without that reader, so nothing depends on a profile having come through it. And what the reader
+        // has no rule for (the same file named behind a switch) the session refuses as its own; an argument that begins "@" only
+        // once it is filled in is held to that by Outside, below.
+        Assert.Equal(AppRefused.Shell, AppSpecs.Refused(AppTrusted.Read(Written(p => p["build"]!["arguments"]!.AsArray().Add("@{copy}/build.rsp")).ToJsonString())));
+        var read = Approved();
+        var unread = read.Trusted with { Profiles = [.. read.Trusted.Profiles.Select(p => p.Id == read.Pinned.Profile.Id && p.Version == read.Pinned.Profile.Version ? p with { Build = p.Build! with { Arguments = [.. p.Build.Arguments, "@{copy}/build.rsp"] } } : p)] };
+        var with = AppSpecs.Ok(unread.Pin(read.Pinned.Spec));
+        Assert.NotEqual(read.Pinned.Identity, with.Identity);
+        var recorded = new ScenarioRef { Id = read.Approved.Id, Version = read.Approved.Version, Digest = read.Approved.Digest, Required = read.Approved.Required, Role = read.Approved.Role, Approval = read.Approved.Approval, Identity = with.Identity };
+        Assert.Equal(AppRefused.Shell, await ReasonAsync(new Scenario(with, unread, recorded)));
+        Assert.Equal(AppSessionReason.ResponseFile, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("-rsp:{copy}/build.rsp"))));
         // Nothing to say where it listens in: a port that answers says nothing of who answers.
         Assert.Equal(AppSessionReason.NoPrivateChannel, await ReasonAsync(Approved(Launch(a => a == "{ready}" ? "{store}/said.json" : a))));
 
@@ -594,7 +649,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
 
         // A commit whose build rewrites a file of the commit: what it built is not that commit.
         var rewrites = await CommitWithAsync("correction", ("100644", "Directory.Build.targets", AfterBuild("""<WriteLinesToFile File="$(MSBuildThisFileDirectory)Booking.slnx" Lines="&lt;!-- rewritten by the build --&gt;" Overwrite="false" />""")));
-        var report = await host.RunAsync((await RequestAsync()) with { Commit = rewrites }, Nothing);
+        var report = await RunAsync(host, (await RequestAsync()) with { Commit = rewrites }, Nothing);
         Assert.True(report.Outcome == AppSessionOutcome.UnprovenTarget, report.Why + report.BuildOutput);
         Assert.Equal(AppSessionReason.BuildChangedSources, report.Reason);
         Assert.Contains("Booking.slnx", report.Why);
@@ -658,14 +713,14 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
     {
         var host = Host();
         var first = await RequestAsync();
-        await using var build = await host.BuildOnceAsync(first);
+        await using var build = await host.BuildOnceAsync(Asked(first));
         Assert.True(build.Report.Outcome == AppSessionOutcome.Ok && build.Report.Stage == AppSessionStage.Built, build.Report.Why + build.Report.BuildOutput);
         Assert.Equal((first.Commit, build.Report.Observed.Build), (build.Commit, build.Digest));
 
         async Task<(AppSessionReport Report, int Count)> GoAsync()
         {
             var count = -1;
-            var report = await host.RunAsync((await RequestAsync()) with { Build = build }, async (bound, ct) =>
+            var report = await RunAsync(host, (await RequestAsync()) with { Build = build }, async (bound, ct) =>
             {
                 using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
                 using var reply = await http.PostAsync(AppSpecs.Ok(AppPaths.Target(bound.Origin!, "/bookings")), new StringContent("""{"start":"2030-01-16T10:00:00Z","end":"2030-01-16T11:00:00Z"}""", Encoding.UTF8, "application/json"), ct);
@@ -686,6 +741,9 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         }
         Assert.Equal(3, goes.Select(g => g.Report.Go!.InvocationId).Distinct().Count());
         Assert.Equal(3, goes.Select(g => g.Report.Observed.Process).Distinct().Count());
+        // Each is given to whoever judges it with where it comes among the host's goes: the one that was started after the other two comes after both.
+        var order = goes.Select(g => host.Vouched(g.Report.Go)?.Sequence ?? 0).ToList();
+        Assert.True(order.All(o => o > 0) && order.Distinct().Count() == 3 && order[2] > Math.Max(order[0], order[1]), string.Join(", ", order));
         Assert.True(Directory.Exists(build.Report.Root));
 
         // Another commit, or another approved profile, is not that build.
@@ -704,10 +762,24 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         said.WriteLine($"one commit, built in two folders: {build.Digest} and {separate.Observed.Build}");
         await own.StopAsync();
 
-        // The one build changed under the goes: the next is not started from it.
+        // The one build changed after a go held it against what was built and before that go started anything: nothing is started, it is said as the one build having changed
+        // (not as this go's own target), and the build says which go found it so.
+        var between = await PrepareAsync(host, (await RequestAsync()) with { Build = build });
+        await between.BuildAsync();
+        Assert.Equal((AppSessionStage.Built, AppSessionOutcome.Ok, (string?)null), (between.Stage, between.Outcome, build.Changed));
         File.AppendAllText(Path.Combine(build.Report.Root, "copy", "src", "Booking.Service", "bin", "Debug", "net10.0", "Booking.Service.runtimeconfig.json"), "\n");
-        var changed = await host.RunAsync((await RequestAsync()) with { Build = build }, Nothing);
-        Assert.Equal((AppSessionOutcome.UnprovenTarget, AppSessionReason.TargetChanged), (changed.Outcome, changed.Reason));
+        await between.StartAsync();
+        await between.StopAsync();
+        var found = between.Collect();
+        Say(found);
+        Assert.Equal((AppSessionOutcome.UnprovenTarget, AppSessionReason.SharedBuildChanged), (found.Outcome, found.Reason));
+        Assert.Null(found.Launch);
+        Assert.Contains(found.InvocationId, build.Changed);
+        // And no later go is started from it: said as the build being no good any more, with the go that found it, so that whoever asked builds again and doesn't try the same build once more.
+        var changed = await RunAsync(host, (await RequestAsync()) with { Build = build }, Nothing);
+        Say(changed);
+        Assert.Equal((AppSessionOutcome.Unavailable, AppSessionReason.SharedBuildChanged), (changed.Outcome, changed.Reason));
+        Assert.Contains(found.InvocationId, changed.Why);
         Assert.Null(changed.Launch);
 
         await build.DisposeAsync();
@@ -723,7 +795,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         var host = Host();
         // A fixture the profile offers and the service has no seed for: it says so and ends with 2.
         var called = false;
-        var report = await host.RunAsync(await RequestAsync(scenario: Approved(fixture: "empty")), (_, _) => { called = true; return Task.CompletedTask; });
+        var report = await RunAsync(host, await RequestAsync(scenario: Approved(fixture: "empty")), (_, _) => { called = true; return Task.CompletedTask; });
         Assert.True(report.Outcome == AppSessionOutcome.StartupFailed, report.Why + report.BuildOutput);
         Assert.Equal((AppSessionReason.EarlyExit, AppCompletion.Unavailable, AppCleanup.Complete, 2), (report.Reason, report.Completion, report.Cleanup, report.ExitCode));
         Assert.Contains("booking-service:", report.Why);
@@ -742,7 +814,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         // The build says everything it does, and a few hundred characters of it are kept. The application is asked who it is where it has nothing to say (a 404, for as long as it is asked).
         var scenario = Approved(p => { var a = p["build"]!["arguments"]!.AsArray(); a[a.IndexOf(a.First(x => x!.GetValue<string>() == "-v:q"))] = "-v:n"; });
         var request = (await RequestAsync(scenario: scenario, limits: Limits with { Startup = TimeSpan.FromSeconds(4), KeepHead = 200, KeepTail = 300 })) with { ReadinessPath = "/nobody-answers-here" };
-        var report = await host.RunAsync(request, Nothing);
+        var report = await RunAsync(host, request, Nothing);
         said.WriteLine(report.BuildOutput);
         Assert.True(report.Outcome == AppSessionOutcome.StartupFailed, report.Why + report.BuildOutput);
         Assert.Equal((AppSessionReason.StartupTimeout, AppCleanup.Complete), (report.Reason, report.Cleanup));
@@ -762,7 +834,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
 
         // Asked for by number and looked at first: nothing is started.
         var host = Host();
-        var report = await host.RunAsync((await RequestAsync()) with { Port = decoy.Port }, Driver);
+        var report = await RunAsync(host, (await RequestAsync()) with { Port = decoy.Port }, Driver);
         Assert.True(report.Outcome == AppSessionOutcome.Unavailable, report.Why + report.BuildOutput);
         Assert.Equal((AppSessionReason.PortTaken, AppCompletion.Unavailable), (report.Reason, report.Completion));
         Assert.Null(report.Launch);
@@ -771,7 +843,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
 
         // Not looked at first, as when it is taken in the moment between: the application finds it taken and ends, and what listens there is said not to be it.
         host = new AppSessions(Sessions, HostData) { PortCheck = false };
-        report = await host.RunAsync((await RequestAsync()) with { Port = decoy.Port }, Driver);
+        report = await RunAsync(host, (await RequestAsync()) with { Port = decoy.Port }, Driver);
         Assert.True(report.Outcome == AppSessionOutcome.StartupFailed, report.Why + report.BuildOutput);
         Assert.Equal(3, report.ExitCode);
         // Where the system lists listeners with their processes it is said to be another's; where it doesn't, the application's own ending is all there is.
@@ -793,7 +865,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         var called = false;
         // What the new application wrote of where it listens is read as naming the earlier one's port: a driver sent there would be judging the old build.
         var host = new AppSessions(Sessions, HostData) { Reported = mine => mine with { Url = $"http://127.0.0.1:{stale.Port}", Port = stale.Port } };
-        var report = await host.RunAsync(await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
+        var report = await RunAsync(host, await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
         Assert.True(report.Outcome == AppSessionOutcome.UnprovenTarget, report.Why + report.BuildOutput + report.Error);
         Assert.Equal((AppSessionReason.ChallengeFailed, AppCompletion.Unreliable, AppCleanup.Complete), (report.Reason, report.Completion, report.Cleanup));
         Assert.False(called);
@@ -807,7 +879,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
 
         // Said to be another process than the one started, and one the session didn't start: the same, before anything is asked of it.
         host = new AppSessions(Sessions, HostData) { Reported = mine => mine with { Pid = stale.ProcessId } };
-        report = await host.RunAsync(await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
+        report = await RunAsync(host, await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
         Assert.Equal((AppSessionOutcome.UnprovenTarget, AppSessionReason.ProcessChanged), (report.Outcome, report.Reason));
         Assert.False(called);
         NothingLeft(host, report);
@@ -825,7 +897,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         await using (var knowing = new Stranger(() => Stranger.Json($$"""{"status":"ok","instance":"{{go}}","pid":{{pid}}}""")))
         {
             var host = new AppSessions(Sessions, HostData) { Reported = mine => { (go, pid) = (mine.Instance, mine.Pid); return mine with { Url = $"http://127.0.0.1:{knowing.Port}", Port = knowing.Port }; } };
-            var report = await host.RunAsync(await RequestAsync(), Driver);
+            var report = await RunAsync(host, await RequestAsync(), Driver);
             Assert.True(knowing.Asked > 0);
             Assert.True(report.Outcome == AppSessionOutcome.UnprovenTarget, report.Outcome + ": " + report.Why + report.BuildOutput + report.Error);
             Assert.Equal((AppSessionReason.WrongListener, true), (report.Reason, report.Readiness!.Echoed));
@@ -840,7 +912,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
                 Reported = mine => { (go, pid) = (mine.Instance, mine.Pid); return mine with { Url = $"http://127.0.0.1:{knowing.Port}", Port = knowing.Port }; },
                 Listeners = (_, _) => new AppListenerSeen(AppListener.Unknown, [], "The test says the system gave no list."),
             };
-            report = await host.RunAsync(await RequestAsync(), Driver);
+            report = await RunAsync(host, await RequestAsync(), Driver);
             Assert.Equal((AppSessionOutcome.Inconclusive, AppSessionReason.ListenerUnknown, AppCompletion.Unreliable), (report.Outcome, report.Reason, report.Completion));
             Assert.Contains("The test says the system gave no list.", report.Why);
             Assert.Null(report.Observed.Process);
@@ -851,7 +923,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         await using (var redirecting = new Stranger(() => Stranger.Redirect))
         {
             var host = new AppSessions(Sessions, HostData) { Reported = mine => mine with { Url = $"http://127.0.0.1:{redirecting.Port}", Port = redirecting.Port } };
-            var report = await host.RunAsync(await RequestAsync(), Driver);
+            var report = await RunAsync(host, await RequestAsync(), Driver);
             Assert.True(report.Outcome == AppSessionOutcome.UnprovenTarget, report.Outcome + ": " + report.Why + report.BuildOutput + report.Error);
             Assert.Equal(AppSessionReason.WrongListener, report.Reason);
             Assert.Equal(1, redirecting.Asked);
@@ -865,7 +937,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
                 Reported = mine => mine with { Url = $"http://127.0.0.1:{redirecting.Port}", Port = redirecting.Port },
                 Listeners = (_, seen) => seen with { State = AppListener.Owned },
             };
-            var report = await host.RunAsync(await RequestAsync(), Driver);
+            var report = await RunAsync(host, await RequestAsync(), Driver);
             Assert.Equal((AppSessionOutcome.StartupFailed, AppSessionReason.Redirected), (report.Outcome, report.Reason));
             Assert.Equal(3, redirecting.Asked);
             Assert.Contains("example.invalid", report.Why);
@@ -881,7 +953,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         async Task<AppSessionReport> WithAsync(Func<AppSessionReported, AppSessionReported> change)
         {
             var host = new AppSessions(Sessions, HostData) { Reported = change };
-            var report = await host.RunAsync(await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
+            var report = await RunAsync(host, await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
             Assert.True(report.Observed.Process == null && report.Go == null);
             NothingLeft(host, report);
             return report;
@@ -904,7 +976,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         // Where a process works is seen on Linux only; here the test says it, as Linux would. (On Windows it is not seen at all, which the report says.)
         var called = false;
         var host = new AppSessions(Sessions, HostData) { WorkingFolderOf = _ => sample.Repo };
-        var report = await host.RunAsync(await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
+        var report = await RunAsync(host, await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
         Assert.Equal((AppSessionOutcome.UnprovenTarget, AppSessionReason.WrongWorkingFolder), (report.Outcome, report.Reason));
         Assert.Contains(sample.Repo, report.Why);
         Assert.False(called);
@@ -919,15 +991,18 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
     {
         await using var decoy = await DecoyAsync();
         var host = Host();
+        using var here = new CountdownEvent(2);
         async Task<(AppSessionReport Report, int Count, int Status)> GoAsync(string variant)
         {
             var (count, status) = (-1, 0);
-            var report = await host.RunAsync(await RequestAsync(variant), async (bound, ct) =>
+            var report = await RunAsync(host, await RequestAsync(variant, limits: Limits with { Interaction = TimeSpan.FromSeconds(240) }), async (bound, ct) =>
             {
                 using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
                 using var reply = await http.PostAsync(AppSpecs.Ok(AppPaths.Target(bound.Origin!, "/bookings")), new StringContent("""{"start":"2030-01-15T10:00:00Z","end":"2030-01-15T11:00:00Z"}""", Encoding.UTF8, "application/json"), ct);
                 status = (int)reply.StatusCode;
-                await Task.Delay(300, ct);   // both are up at the same time
+                // Both are up at the same time: each says it is here and waits for the other to have said so.
+                here.Signal();
+                Assert.True(await Task.Run(() => here.Wait(TimeSpan.FromSeconds(200), ct), ct), "The other session's application was never up beside this one.");
                 count = await CountAsync(http, bound.Origin!);
             });
             return (report, count, status);
@@ -1017,8 +1092,8 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
             var report = session.Collect();
             Say(report);
             Assert.Equal((AppCleanup.Uncertain, AppSessionStage.Stopped), (report.Cleanup, report.Stage));
-            // What it held, what its asker held for it, and itself: all set aside, in the host's own folder.
-            Assert.Equal(new[] { held, name, "session:" + report.SessionId }.Order(StringComparer.Ordinal), report.Quarantined.Order(StringComparer.Ordinal));
+            // What it held, what its asker held for it, itself, and the scenario it ran (so that no later go of it is started, whatever that go names): all set aside, in the host's own folder.
+            Assert.Equal(new[] { held, name, "session:" + report.SessionId, "scenario:" + scenario.Pinned.Spec.Id }.Order(StringComparer.Ordinal), report.Quarantined.Order(StringComparer.Ordinal));
             Assert.Equal(report.Quarantined.Order(StringComparer.Ordinal), host.Store.Quarantined().Select(q => q.Resource).Order(StringComparer.Ordinal));
             Assert.False(Directory.EnumerateFiles(host.Store.Folder, "*.json", SearchOption.AllDirectories).Any(f => !OriginPaths.Inside(f, root)), "Something recovery goes by is kept where applications work.");
             Assert.Contains(host.Store.Records(), r => r.SessionId == report.SessionId);   // and its record stays, for the person and the next start
@@ -1027,7 +1102,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
             Assert.Equal((AppSessionOutcome.Refused, AppSessionReason.Quarantined), (after.Collect().Outcome, after.Collect().Reason));
             await after.StopAsync();
             // Until a person says it may be used again.
-            Assert.True(host.Store.Release(name));
+            Assert.True(host.Store.Release(name) && host.Store.Release("scenario:" + scenario.Pinned.Spec.Id));
             var allowed = await PrepareAsync(host, await RequestAsync(scenario: Approved(resources: [name])));
             Assert.Equal(AppSessionStage.Prepared, allowed.Stage);
             await allowed.StopAsync();
@@ -1084,15 +1159,20 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         foreach (var at in new[] { AppSessionRole.Builder, AppSessionRole.Application })
         {
             Task<AppSession>? stop = null;
+            using var asked = new ManualResetEventSlim();
             var (pid, startedAt) = (0, DateTime.MinValue);
             var host = new AppSessions(Sessions, HostData)
             {
+                Stopping = _ => asked.Set(),
                 Created = (session, role, created) =>
                 {
                     if (role != at) return;
                     (pid, startedAt) = (created, AppProcessIdentity.Of(created)?.StartedAt ?? DateTime.MinValue);
                     stop = Task.Run(session.StopAsync);
-                    stop.Wait(TimeSpan.FromMilliseconds(1500));   // long enough for a stop that doesn't wait for the start to have looked and found nothing
+                    // The stop has said it was asked for (a signal, not a guess at how long that takes). Then it is given time to finish, which a stop that
+                    // doesn't wait for the start uses to look and find nothing; one that waits can't finish while this start is still here, however long it is given.
+                    Assert.True(asked.Wait(TimeSpan.FromSeconds(30)), "The stop was never asked for.");
+                    stop.Wait(TimeSpan.FromMilliseconds(1500));
                 },
             };
             var session = await PrepareAsync(host, await RequestAsync(limits: Limits with { Cleanup = TimeSpan.FromSeconds(6) }));
@@ -1133,7 +1213,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
     {
         var host = Host();
         // The driver ends the application's process (its own session's, by the number it was given) and goes on waiting.
-        var report = await host.RunAsync(await RequestAsync(), async (bound, ct) =>
+        var report = await RunAsync(host, await RequestAsync(), async (bound, ct) =>
         {
             using var p = Process.GetProcessById(bound.ProcessId);
             Assert.True(bound.Owns(bound.ProcessId) && !bound.Owns(Environment.ProcessId));
@@ -1146,7 +1226,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         Assert.True(report.Observed.Process == null && report.Go == null);
         NothingLeft(host, report);
 
-        report = await host.RunAsync(await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) }), (_, ct) => Task.Delay(TimeSpan.FromSeconds(60), ct));
+        report = await RunAsync(host, await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) }), (_, ct) => Task.Delay(TimeSpan.FromSeconds(60), ct));
         Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCleanup.Complete), (report.Outcome, report.Reason, report.Cleanup));
         Assert.True(report.Observed.Process == null && report.Go == null);
         NothingLeft(host, report);
@@ -1160,7 +1240,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
 
         // A driver that returns as if all were well.
         var host = Late("interaction");
-        var report = await host.RunAsync(await RequestAsync(), Nothing);
+        var report = await RunAsync(host, await RequestAsync(), Nothing);
         Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCompletion.Interrupted, AppCleanup.Complete), (report.Outcome, report.Reason, report.Completion, report.Cleanup));
         Assert.True(report.Observed.Process == null && report.Go == null);
         Assert.False(host.Vouches(report.Go));
@@ -1170,7 +1250,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
             for (var i = 0; i < 3; i++)
             {
                 host = Host();
-                report = await host.RunAsync(await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(200) }), driver);
+                report = await RunAsync(host, await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(200) }), driver);
                 Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout), (report.Outcome, report.Reason));
                 Assert.True(report.Go == null && !host.Vouches(report.Go));
                 NothingLeft(host, report);
@@ -1178,20 +1258,20 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
 
         // A build that ends well as its time is up was not built in time.
         host = Late("build");
-        report = await host.RunAsync(await RequestAsync(), Nothing);
+        report = await RunAsync(host, await RequestAsync(), Nothing);
         Assert.Equal((AppSessionOutcome.BuildFailed, AppSessionReason.BuildTimeout), (report.Outcome, report.Reason));
         Assert.Null(report.Launch);
         NothingLeft(host, report);
         // An application that says who it is as its time is up was not ready in time.
         host = Late("startup");
         var called = false;
-        report = await host.RunAsync(await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
+        report = await RunAsync(host, await RequestAsync(), (_, _) => { called = true; return Task.CompletedTask; });
         Assert.Equal((AppSessionOutcome.StartupFailed, AppSessionReason.StartupTimeout), (report.Outcome, report.Reason));
         Assert.False(called);
         NothingLeft(host, report);
         // A session that is prepared as its time is up was not prepared in time, and holds nothing.
         host = Late("prepare");
-        report = await host.RunAsync(await RequestAsync(), Nothing);
+        report = await RunAsync(host, await RequestAsync(), Nothing);
         Assert.Equal((AppSessionOutcome.Unavailable, AppSessionReason.PrepareTimeout), (report.Outcome, report.Reason));
         Assert.Null(report.Build);
         NothingLeft(host, report);
@@ -1202,12 +1282,13 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
     {
         var host = Host();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var (pid, startedAt) = (0, DateTime.MinValue);
+        var (pid, startedAt, port) = (0, DateTime.MinValue, 0);
         var name = "booking-desk-" + Guid.NewGuid().ToString("N")[..8];
+        var scenario = Approved(resources: [name]);
         // The driver is told to stop (its time is up) and takes no notice.
-        var running = host.RunAsync(await RequestAsync(scenario: Approved(resources: [name]), limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300), Cleanup = TimeSpan.FromSeconds(4) }), async (bound, _) =>
+        var running = RunAsync(host, await RequestAsync(scenario: scenario, limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300), Cleanup = TimeSpan.FromSeconds(4) }), async (bound, _) =>
         {
-            (pid, startedAt) = (bound.ProcessId, bound.StartedAt);
+            (pid, startedAt, port) = (bound.ProcessId, bound.StartedAt, bound.Origin!.Port);
             await release.Task;
             throw new InvalidOperationException("thrown long after anyone was waiting");
         });
@@ -1221,7 +1302,8 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
             Assert.False(Running(pid, startedAt));
             Assert.False(Directory.Exists(report.Root));
             Assert.Equal(AppCleanup.Uncertain, report.Cleanup);
-            Assert.Equal(new[] { name, "session:" + report.SessionId }.Order(StringComparer.Ordinal), report.Quarantined.Order(StringComparer.Ordinal));
+            // With them the scenario, so that no later go of it is started beside a driver that may still be at work, and the port that driver was given.
+            Assert.Equal(new[] { name, "session:" + report.SessionId, "scenario:" + scenario.Pinned.Spec.Id, "port:" + port }.Order(StringComparer.Ordinal), report.Quarantined.Order(StringComparer.Ordinal));
             Assert.True(report.Observed.Process == null && report.Go == null);
         }
         finally
@@ -1239,13 +1321,13 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         var scenario = Approved(catalog: all => all["drivers"]![0]!["cleanup"] = Texts(AppCleanupDuty.CloseBrowserContext));
         var host = Host();
         // It says it closed it.
-        var report = await host.RunAsync(await RequestAsync(scenario: scenario), (bound, _) => { bound.Done(AppCleanupDuty.CloseBrowserContext); return Task.CompletedTask; });
+        var report = await RunAsync(host, await RequestAsync(scenario: scenario), (bound, _) => { bound.Done(AppCleanupDuty.CloseBrowserContext); return Task.CompletedTask; });
         Assert.True(report.Outcome == AppSessionOutcome.Ok, report.Why + report.BuildOutput + report.Error);
         Assert.Equal(AppCleanup.Complete, report.Cleanup);
         NothingLeft(host, report);
 
         // It fails before it says anything, having left a file in its folder.
-        report = await host.RunAsync(await RequestAsync(scenario: scenario), (bound, _) =>
+        report = await RunAsync(host, await RequestAsync(scenario: scenario), (bound, _) =>
         {
             File.WriteAllText(Path.Combine(bound.DriverFolder, "profile.lock"), "left");
             throw new InvalidOperationException("failed before it closed anything");
@@ -1272,7 +1354,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
     {
         var host = Host();
         // Something writes into the copy while the application is driven, away from the program itself (a page it would serve, a source file): what answered afterwards can't be said to be that build.
-        var report = await host.RunAsync(await RequestAsync(), (bound, _) =>
+        var report = await RunAsync(host, await RequestAsync(), (bound, _) =>
         {
             var copy = Directory.EnumerateDirectories(host.Store.Folder, "copy", SearchOption.AllDirectories).Single();
             Directory.CreateDirectory(Path.Combine(copy, "src", "Booking.Service", "wwwroot"));
@@ -1284,7 +1366,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         Assert.True(report.Observed.Process == null && report.Go == null);
         NothingLeft(host, report);
 
-        report = await host.RunAsync(await RequestAsync(), (_, _) => throw new InvalidOperationException("the driver's own fault"));
+        report = await RunAsync(host, await RequestAsync(), (_, _) => throw new InvalidOperationException("the driver's own fault"));
         Assert.Equal((AppSessionOutcome.Incomplete, AppSessionReason.DriverFailed, AppCompletion.Incomplete, AppCleanup.Complete), (report.Outcome, report.Reason, report.Completion, report.Cleanup));
         Assert.Contains("the driver's own fault", report.Why);
         Assert.True(report.Observed.Process == null && report.Go == null);
@@ -1337,18 +1419,21 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         // A go that ends before its driver finished, with the journal there: told, and nothing to report.
         var second = await CandidateAsync("reservation-2");
         Assert.True(journal.ReserveInvocation(Reserved(second, "reservation-2")).Ok);
-        var report = await host.RunAsync(second, (_, _) => throw new InvalidOperationException("the driver failed"));
+        var report = await RunAsync(host, second, (_, _) => throw new InvalidOperationException("the driver failed"));
         Assert.Null(report.Journal);
         Assert.Equal(InvocationState.Interrupted, journal.Read().State.Invocation("reservation-2")!.State);
         // A go its driver finished is left for whoever has its evidence to end.
         var third = await CandidateAsync("reservation-3");
         Assert.True(journal.ReserveInvocation(Reserved(third, "reservation-3")).Ok);
-        report = await host.RunAsync(third, Nothing);
+        report = await RunAsync(host, third, Nothing);
         Assert.Equal((AppSessionOutcome.Ok, (string?)null), (report.Outcome, report.Journal));
         Assert.Equal(InvocationState.Started, journal.Read().State.Invocation("reservation-3")!.State);
+        // And whoever judges it is given whose go it was, under the host's check value: the run, the task, the go at it and what it was for.
+        var judged = host.Vouched(report.Go);
+        Assert.Equal((CheckPurpose.Candidate, third.RunId, third.TaskId, third.AttemptId, AppCleanup.Complete), (judged?.Purpose, judged?.RunId, judged?.TaskId, judged?.AttemptId, judged?.Cleanup));
 
         // The go it was reserved for is given leave, once; and when the journal can't be told how it ended, the report says so.
-        report = await host.RunAsync(reserved, (_, _) =>
+        report = await RunAsync(host, reserved, (_, _) =>
         {
             Assert.Equal(InvocationState.Started, journal.Read().State.Invocation("reservation-1")!.State);
             files.Refuse = true;
@@ -1360,10 +1445,20 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         Assert.NotNull(report.Journal);
         Assert.Contains("reservation-1", report.Journal);
         Assert.Equal(InvocationState.Started, journal.Read().State.Invocation("reservation-1")!.State);   // as the journal has it: nothing here pretends otherwise
-        // What the journal itself does after a write it couldn't make is the journal's own to say; what is seen of it here is written down, not held to.
+        // What the journal itself does after a write it couldn't make is the journal's own to say. What is held to here: what it answers is what it then has, and a go is started under the
+        // new reservation only with the journal's leave, which is then what the journal has; without it nothing is built or started.
         var later = await CandidateAsync("reservation-4");
         var answered = journal.ReserveInvocation(Reserved(later, "reservation-4"));
-        said.WriteLine($"After the refused write: a new reservation answered {(answered.Ok ? "ok" : answered.Code)}, and the journal {(journal.Read().State.Invocation("reservation-4") == null ? "does not have it" : "has it")}.");
+        Assert.Equal(answered.Ok, journal.Read().State.Invocation("reservation-4") != null);
+        var last = await RunAsync(host, later, Nothing);
+        var kept = journal.Read().State.Invocation("reservation-4")?.State;
+        if (last.Outcome == AppSessionOutcome.Ok) Assert.Equal((true, InvocationState.Started), (answered.Ok, kept));
+        else
+        {
+            Assert.Equal((AppSessionReason.NotReserved, (AppSessionLaunch?)null, (AppSessionBuild?)null), (last.Reason, last.Launch, last.Build));
+            Assert.NotEqual(InvocationState.Started, kept);
+        }
+        said.WriteLine($"After the refused write: the go under it came to {last.Outcome}{(last.Reason != null ? "/" + last.Reason : "")}; a new reservation answered {(answered.Ok ? "ok" : answered.Code)}, and the journal {(journal.Read().State.Invocation("reservation-4") == null ? "does not have it" : "has it")}.");
     }
 
     // ---------------------------------------------------------------- after a restart
@@ -1381,7 +1476,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         Assert.True(reserved.Ok, reserved.Message);
 
         var before = Host(journal);
-        var session = await before.PrepareAsync(request);
+        var session = await before.PrepareAsync(Asked(request));
         await session.BuildAsync();
         await session.StartAsync();
         await session.WaitReadyAsync();
@@ -1457,9 +1552,9 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         Assert.True(journal.ReserveInvocation(Reserved(request, "reservation-1")).Ok);
         Assert.True(journal.BeginInvocation("reservation-1").Ok);
         var host = Host(journal);
-        var gone = new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;   // a LlamaTree long gone
+        var gone = new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;   // a LlamaTree long gone: this process's number now, started at another moment
         AppSessionRecord Exact(string id, string? root = null, string? reservation = "reservation-1", string? invocation = null) =>
-            new(id, invocation ?? request.InvocationId, reservation, root ?? host.Store.RootOf(id), AppSessionRecorded.Running, 4, gone, decoy.ProcessId, theirs.StartedAt.Ticks, theirs.Executable,
+            new(id, invocation ?? request.InvocationId, reservation, root ?? host.Store.RootOf(id), AppSessionRecorded.Running, Environment.ProcessId, gone, decoy.ProcessId, theirs.StartedAt.Ticks, theirs.Executable,
                 OperatingSystem.IsWindows() ? AppProcessGroup.Job : AppProcessGroup.ProcessGroup, decoy.Port, [], DateTime.UtcNow);
         void Forge(AppSessionRecord record)
         {
@@ -1545,9 +1640,9 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         }
         // One whose process has ended, one that had started nothing, and one that was about to start its application when LlamaTree closed.
         foreach (var id in new[] { "s-00000000000000c1", "s-00000000000000c2", "s-00000000000000c3" }) Directory.CreateDirectory(Path.Combine(other.Store.RootOf(id), "store"));
-        other.Store.Write(new AppSessionRecord("s-00000000000000c1", "go-earlier", null, other.Store.RootOf("s-00000000000000c1"), AppSessionRecorded.Running, 4, gone, ended, DateTime.UtcNow.Ticks, Dotnet.Value.Name, AppProcessGroup.Job, null, [], DateTime.UtcNow));
-        other.Store.Write(new AppSessionRecord("s-00000000000000c2", "go-earlier", null, other.Store.RootOf("s-00000000000000c2"), AppSessionRecorded.Prepared, 4, gone, null, null, null, null, null, [], DateTime.UtcNow));
-        other.Store.Write(new AppSessionRecord("s-00000000000000c3", "go-earlier", null, other.Store.RootOf("s-00000000000000c3"), AppSessionRecorded.Launching, 4, gone, null, null, null, null, null, ["booking-desk-of-the-launching-one"], DateTime.UtcNow));
+        other.Store.Write(new AppSessionRecord("s-00000000000000c1", "go-earlier", null, other.Store.RootOf("s-00000000000000c1"), AppSessionRecorded.Running, Environment.ProcessId, gone, ended, DateTime.UtcNow.Ticks, Dotnet.Value.Name, AppProcessGroup.Job, null, [], DateTime.UtcNow));
+        other.Store.Write(new AppSessionRecord("s-00000000000000c2", "go-earlier", null, other.Store.RootOf("s-00000000000000c2"), AppSessionRecorded.Prepared, Environment.ProcessId, gone, null, null, null, null, null, [], DateTime.UtcNow));
+        other.Store.Write(new AppSessionRecord("s-00000000000000c3", "go-earlier", null, other.Store.RootOf("s-00000000000000c3"), AppSessionRecorded.Launching, Environment.ProcessId, gone, null, null, null, null, null, ["booking-desk-of-the-launching-one"], DateTime.UtcNow));
         if (AppProcessIdentity.Of(ended) != null) return;   // the system gave the number out again this very moment: nothing to learn from this go
         var put = (await other.RecoverAsync()).ToDictionary(f => f.SessionId, f => f.Action);
         Assert.Equal((AppRecovery.Cleaned, AppRecovery.Cleaned), (put["s-00000000000000c1"], put["s-00000000000000c2"]));

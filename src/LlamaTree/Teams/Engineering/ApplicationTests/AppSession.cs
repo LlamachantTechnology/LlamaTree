@@ -70,6 +70,7 @@ internal static class AppSessionReason
     // ---- refused ----
     public const string NotPinned = "notPinned", Invalid = "invalid", IsolationUnavailable = "isolationUnavailable", Quarantined = "quarantined", CommitUnknown = "commitUnknown",
         UnapprovedDependency = "unapprovedDependency", EscapingPath = "escapingPath", OutputOutsideRoot = "outputOutsideRoot", NoTarget = "noTarget", NoPrivateChannel = "noPrivateChannel", NotReserved = "notReserved", Misplaced = "misplaced", NotApproved = "notApproved", ResponseFile = "responseFile", Filter = "filter";
+    public const string Expansion = "expansion", SharedBuildChanged = "sharedBuildChanged", NotAttended = "notAttended", CopyDiffers = "copyDiffers", ListTimeout = "listTimeout";
     public const string PrepareTimeout = "prepareTimeout", LeaseTimeout = "leaseTimeout", NotLoopback = "notLoopback", ExecutableChanged = "executableChanged";
     // ---- unavailable ----
     public const string CopyFailed = "copyFailed", ExecutableMissing = "executableMissing", PortTaken = "portTaken", NoProcessGroup = "noProcessGroup";
@@ -171,6 +172,9 @@ internal sealed class AppAttendance
     /// that runs by itself (a scheduler, a watch, a worker's request, a recovery) calls this.
     /// </summary>
     public static AppAttendance ByPerson(string surface) => new(surface, DateTime.UtcNow);
+
+    /// <summary>The same, for one go: of this commit, for this approved scenario and environment.</summary>
+    public static AppAttendance ByPerson(string surface, string invocationId, string commit, string identity) => new(surface, DateTime.UtcNow);
 }
 
 /// <summary>
@@ -190,9 +194,45 @@ internal sealed class AppAttendance
 /// <param name="Process">The digest of which process it was (<see cref="AppObserved.Process"/>).</param>
 internal sealed record AppGoObserved(string InvocationId, string SessionId, string Commit, string Build, string Process, string Check)
 {
+    public string? Tree { get; init; }
+    public string? Profile { get; init; }
+    public string? Identity { get; init; }
+    public string? Cleanup { get; init; }
+    public string? Purpose { get; init; }
+    public string? RunId { get; init; }
+    public string? TaskId { get; init; }
+    public string? AttemptId { get; init; }
+    public long Sequence { get; init; }
+
     public JsonObject ToJson() => new() { ["invocation"] = InvocationId, ["session"] = SessionId, ["commit"] = Commit, ["build"] = Build, ["process"] = Process, ["check"] = Check };
 }
 
+
+/// <summary>
+/// One go as the host vouches for it (<see cref="AppSessions.Vouched"/>): everything whoever judges goes needs of
+/// it, and nothing a driver, an application or a request said.
+/// </summary>
+internal sealed class AppVouchedGo
+{
+    private AppVouchedGo(AppGoObserved go) => Go = go;
+
+    /// <summary>The go as the session reported it, with the host's check value on it.</summary>
+    public AppGoObserved Go { get; }
+    public string InvocationId => Go.InvocationId;
+    public string SessionId => Go.SessionId;
+    public string Commit => Go.Commit;
+    public string Tree => Go.Tree ?? "";
+    public string Profile => Go.Profile ?? "";
+    public string Identity => Go.Identity ?? "";
+    public string Build => Go.Build;
+    public string Process => Go.Process;
+    public string Cleanup => Go.Cleanup ?? AppCleanup.NotRun;
+    public string Purpose => Go.Purpose ?? "";
+    public string? RunId => Go.RunId;
+    public string? TaskId => Go.TaskId;
+    public string? AttemptId => Go.AttemptId;
+    public long Sequence => Go.Sequence;
+}
 /// <summary>
 /// A build made once, for several sessions to start from (<see cref="AppSessions.BuildOnceAsync"/>): a session of
 /// its own that was prepared and built and is never started. Sessions given it (<see cref="AppSessionRequest.Build"/>)
@@ -221,6 +261,8 @@ internal sealed class AppSharedBuild : IAsyncDisposable
     /// <summary>The approved scenario and environment it was built for (<see cref="AppPinned.Identity"/>).</summary>
     internal string Identity => session.Identity;
     internal string? Copy => session.Folders?.Copy;
+    /// <summary>Why nothing more is started from this build; null while it is as it was built.</summary>
+    public string? Changed => null;
     internal bool Usable => Volatile.Read(ref closed) == 0 && Report.Stage == AppSessionStage.Built && Report.Outcome == AppSessionOutcome.Ok;
 
     internal bool Join(AppSession user)
@@ -297,6 +339,8 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
     /// all be read, or when something in it is a link that leads out of the copy or nowhere (which is refused, not
     /// passed over: what a program reads through it is not something that was built).
     /// </summary>
+    public static AppBuildManifest? Of(string copy, string entry, out string? why, CancellationToken ct, TimeSpan? within = null) => Of(copy, entry, out why);
+
     public static AppBuildManifest? Of(string copy, string entry, out string? why)
     {
         why = null;
@@ -761,7 +805,7 @@ internal sealed class AppSession : IAsyncDisposable
             folders = made;
             foreach (var folder in new[] { made.Copy, made.Store, made.Home, made.Temp, made.Driver, made.Packages }) if (!joined || folder != made.Copy) Directory.CreateDirectory(folder);
             host.Store.Write(Record(AppSessionRecorded.Prepared));
-            if (joined) { if (!PreparedLate(watch)) Reach(AppSessionStage.Prepared); return; }
+            if (joined) { host.Preparing?.Invoke(this); if (!PreparedLate(watch)) Reach(AppSessionStage.Prepared); return; }
 
             // The commit's files, written out through an index of the session's own: the repository's index, folder and branches aren't involved.
             index = Path.Combine(root, "copy.index");
@@ -780,6 +824,7 @@ internal sealed class AppSession : IAsyncDisposable
             }
             var written = await GitService.RunAsync(request.Repo, ["checkout-index", "-a", "-u"], environment: env, timeout: Limits.Preparing, ct: token);
             if (!written.Ok) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "The commit's files couldn't be written out to build: " + written.Error.Trim()); return; }
+            host.Preparing?.Invoke(this);
             if (!PreparedLate(watch)) Reach(AppSessionStage.Prepared);
         }
         catch (OperationCanceledException) when (bound.IsCancellationRequested && !ct.IsCancellationRequested && !stopping.IsCancellationRequested)
@@ -927,6 +972,7 @@ internal sealed class AppSession : IAsyncDisposable
                     if (!leave.Ok || leave.Replayed) { End(AppSessionOutcome.Refused, AppSessionReason.NotReserved, $"The journal gave no leave to start this go ({leave.Code ?? "already started"}): {leave.Message ?? "it is noted as started already."} A go is started once."); return this; }
                     begun = true;
                 }
+                host.BeforeStart?.Invoke(this);
                 var environment = AppSessionEnvironment.For(AppSessionRole.Application, folders, host.Parent);
                 var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Application, e));
                 if (started == null) { End(because == AppSessionReason.ExecutableChanged ? AppSessionOutcome.Refused : AppSessionOutcome.Unavailable, because!, problem!); return this; }
@@ -1255,6 +1301,7 @@ internal sealed class AppSession : IAsyncDisposable
             if (!exercised && outcome == null && stage != AppSessionStage.Stopped) (outcome, reason, why) = (AppSessionOutcome.Interrupted, AppSessionReason.Stopped, $"The session was stopped when it was {stage}, before a driver had finished with the application.");
         }
         stopping.Cancel();   // never disposed: it holds no timer, and whatever is asked of a stopped session still reads it
+        host.Stopping?.Invoke(this);
         // A process being created this moment is kept before anything is looked for; after this nothing more is created.
         await acting.WaitAsync();
         acting.Release();
