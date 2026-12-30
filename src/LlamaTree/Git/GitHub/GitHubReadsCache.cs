@@ -46,8 +46,9 @@ internal interface IGitHubPageStore
 
     /// <summary>
     /// Forgets everything kept for <paramref name="scope"/>, the number of its last reading too: for a pull request that was unlinked
-    /// and is read by nobody any more. <paramref name="by"/> when the person is doing it here and now (they need no lease for it): what
-    /// the window's controls made when the person acted, never made by the caller.
+    /// and is read by nobody any more. What the journal names of it is removed under the watcher's lease where this window holds it; where
+    /// the person ends the watch, the journal removes that in the same change (<see cref="EngineeringJournal.EndWatch"/>), so this is
+    /// called first, while the pages can still be found, and with <paramref name="cursor"/> false: nothing is written to the journal here.
     /// </summary>
     void Forget(string scope, bool cursor = true);
 
@@ -126,6 +127,8 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
     private readonly Dictionary<string, string> ids = new(StringComparer.Ordinal);
     /// <summary>The pull requests whose leftovers were looked for already.</summary>
     private readonly HashSet<string> cleared = new(StringComparer.Ordinal);
+    /// <summary>The temporary store's id of the pages this store last put for each pull request: found by it once the journal names them no more.</summary>
+    private readonly Dictionary<string, string> last = new(StringComparer.Ordinal);
 
     /// <exception cref="JournalUnavailableException">There is none to go by now.</exception>
     public EngineeringJournal Journal => journal ?? Owner?.Journal ?? throw new JournalUnavailableException("No journal was given to keep pages under.");
@@ -277,6 +280,10 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
                     if (id != null) ids[digest] = id;
                 }
             }
+            lock (ids)
+            {
+                if (id != null) last[scope] = id;
+            }
         }
         // The pages not being kept only means they are read again. The reading's number is kept all the same.
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { }
@@ -308,24 +315,27 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
     {
         var (_, id, digest) = Cursor(scope);
         id ??= digest == null ? null : IdOf(digest);
-        if (id == null) return;
-        try { Temp.Remove(id); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        // What this store itself put last, too: the journal may name it no more (the person ended the watch in another window).
+        string? mine;
+        lock (ids) last.Remove(scope, out mine);
+        foreach (var one in new[] { id, mine }.Where(i => i != null).Distinct())
+        {
+            try { Temp.Remove(one!); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     /// <summary>
-    /// Forgets the pages and removes the cursor (<see cref="EngineeringJournal.DropCursor"/>): as the person where the person is
-    /// unlinking here (<paramref name="by"/>), who needs no lease and is not refused for a watch they stopped; under the lease where
-    /// this window holds it and the journal keeps nothing of the watch any more (the person forgot it). For a watch the person stopped
-    /// and that is still kept, the journal lets only the person remove it: the window the person unlinked in did.
+    /// Forgets the pages, and removes the cursor (<see cref="EngineeringJournal.DropCursor"/>) where this window holds the watcher's
+    /// lease: under it and for the watch, which the journal takes while the watch is kept and the person has not paused or stopped it.
+    /// Where the person ends the watch the journal removes the cursor with that same change, whoever holds the lease, so nothing here
+    /// is written as the person.
     /// </summary>
     public void Forget(string scope, bool cursor = true)
     {
         Drop(scope);
-        JournalPerson? by = null;
-        var how = by != null ? JournalWrite.ByPerson(by) : Owner?.Lease is { } lease ? new JournalWrite(Under: lease) : null;
-        if (how == null) return;
-        try { Journal.DropCursor(CursorName(scope), how); }
+        if (!cursor || Owner?.Lease is not { } lease) return;
+        try { Journal.DropCursor(CursorName(scope), new JournalWrite(Under: lease, Watch: scope)); }
         catch (JournalUnavailableException) { }
     }
 }
