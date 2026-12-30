@@ -605,11 +605,12 @@ public class EngineeringBehaviourTests
         string[] names = [.. set.Examples.Select(e => e.Name)];
 
         // Named by what it printed as it ended badly, as before; and named by its report, whatever it ended with.
-        foreach (var named in new[] { OnBase(1, "AssertionError: adjacent\n"), OnBase(1, "", new ExampleReport(["contained", "separated"], ["adjacent", "reverse adjacent"], [])), OnBase(0, "", new ExampleReport(["contained", "separated"], ["adjacent"], ["reverse adjacent"])) })
+        // Every example it reported as failing there is named, not the first alone.
+        foreach (var (named, failed) in new[] { (OnBase(1, "AssertionError: adjacent\n"), "\"adjacent\""), (OnBase(1, "", new ExampleReport(["contained", "separated"], ["adjacent", "reverse adjacent"], [])), "\"adjacent\", \"reverse adjacent\""), (OnBase(0, "", new ExampleReport(["contained", "separated"], ["adjacent"], ["reverse adjacent"])), "\"adjacent\"") })
         {
             var shown = AcceptanceRules.Judge(set, [named, fixedHere], TreeA);
             Assert.Equal((BehaviourOutcome.FailedExpectation, "adjacent", OriginState.Shown), (named.Outcome, named.Example, shown.State));
-            Assert.Contains("\"adjacent\" didn't on the commit the run started from", shown.Why);
+            Assert.Contains($"hold on this tree, and {failed} didn't on the commit the run started from", shown.Why);
         }
         // Ended badly and named none: exit code 1 alone, a build error, a missing module. Not the bug seen.
         foreach (var printed in new[] { "", "failed\n", "acceptance.proj(3,5): error MSB4019: The imported project was not found.\n", "ModuleNotFoundError: No module named 'booking'\n", "AssertionError: something that isn't one of the examples\n" })

@@ -112,7 +112,12 @@ internal sealed record ExampleReport(IReadOnlyList<string> Held, IReadOnlyList<s
 /// <param name="Version">The set's version, and <paramref name="Identity"/> its identity, as it was applied.</param>
 /// <param name="Role">A <see cref="BehaviourRole"/>.</param>
 /// <param name="Outcome">A <see cref="BehaviourOutcome"/>.</param>
-/// <param name="Example">The example that didn't hold, by name, when one didn't.</param>
+/// <param name="Example">
+/// An example that didn't hold, by name, when one didn't: the first of them as the set declares its examples where the
+/// evaluator reported which failed, and the one name it printed where it reported nothing. One name for a line of
+/// text and for results kept before failures were compared whole; what is decided goes by every failed name
+/// (<see cref="AcceptanceRules.Known"/>), never by this one.
+/// </param>
 /// <param name="Message">What the evaluator said as it ended badly: its assertion's message, or the last thing it printed.</param>
 /// <param name="LogRef">The artifact holding everything it printed.</param>
 /// <param name="Report">What the evaluator reported of the examples one by one; null when it reported nothing, as in every result kept before reports were read.</param>
@@ -181,8 +186,11 @@ internal sealed record ExampleTally(string State, int? Examples, int Reported, I
 /// <param name="Needed">What must still be applied, by role ("base", or the role of the tree asked about), under the current set.</param>
 /// <param name="Invalidated">Evidence that no longer counts, because the evaluator or the examples changed after it was made. It is kept, and not used.</param>
 /// <param name="Tally">What the go this rests on for the tree asked about came to, counted (<see cref="ExampleTally"/>); null while the examples as they are haven't been applied to it.</param>
-internal sealed record BehaviourVerdict(string State, string Why, IReadOnlyList<string> Needed, IReadOnlyList<BehaviourEvidence> Invalidated, ExampleTally? Tally = null)
+/// <param name="Failing">For <see cref="OriginState.Contradicted"/>: every example the tree is held to account for, by name, in ordinal order. Empty otherwise.</param>
+internal sealed record BehaviourVerdict(string State, string Why, IReadOnlyList<string> Needed, IReadOnlyList<BehaviourEvidence> Invalidated, ExampleTally? Tally = null, IReadOnlyList<string>? Failing = null)
 {
+    public IReadOnlyList<string> Failing { get; init; } = Failing ?? [];
+
     /// <summary>The verdict as the fourth fact of a step's origin.</summary>
     public OriginFact Fact => new(State, Why);
 }
@@ -557,6 +565,23 @@ internal static class AcceptanceRules
     public static bool Holds(AcceptanceSet set, BehaviourEvidence e) =>
         e is { Outcome: BehaviourOutcome.Passed, Report: { Whole: true } report } && report.Held.Count == set.Examples.Count && set.Examples.All(x => report.Held.Contains(x.Name, StringComparer.Ordinal));
 
+    /// <summary>
+    /// What a go knows of the examples one by one, by name: which it found failing and which holding. Of every other
+    /// example it knows nothing. A go whose evaluator reported has what the report says (and, where it ended badly
+    /// printing an assertion that names one more, that one as failing too); a go that only printed the name of one
+    /// example as it ended badly knows that one failed and nothing of the rest; any other go knows nothing by name.
+    /// Compared as sets of names, never by the place a name has in a report or among the declared examples.
+    /// </summary>
+    public static (IReadOnlyList<string> Failed, IReadOnlyList<string> Held) Known(BehaviourEvidence e)
+    {
+        var (failed, held) = e.Report is { Problem: null } r ? (r.Failed.ToList(), r.Held) : ([], []);
+        if (e is { Outcome: BehaviourOutcome.FailedExpectation, Example: { Length: > 0 } named } && !failed.Contains(named, StringComparer.Ordinal) && !held.Contains(named, StringComparer.Ordinal)) failed.Add(named);
+        return (failed, held);
+    }
+
+    /// <summary>Names as they are said in a sentence: each in quotes, in ordinal order, so that the words are the same whichever was reported or declared first.</summary>
+    private static string Names(IEnumerable<string> names) => string.Join(", ", names.Order(StringComparer.Ordinal).Select(n => $"\"{n}\""));
+
     /// <summary>What the examples are shown as: whether <paramref name="state"/> (an <see cref="OriginState"/>) is the examples shown to hold. Asked wherever something is called by it.</summary>
     public static bool Shown(string? state) => state == OriginState.Shown;
 
@@ -579,19 +604,36 @@ internal static class AcceptanceRules
         var onTree = evidence.LastOrDefault(e => Counts(e) && e.Tree == tree && e.Commit != current.BaseCommit) ?? evidence.LastOrDefault(e => Counts(e) && e.Tree == tree);
         var tally = onTree == null ? null : ExampleTally.Of(onTree);
         BehaviourVerdict Not(string state, string why, params string[] needed) => new(state, why + stale, needed, invalid, tally);
+        // Each side's failures by name, all of them: what is compared, and what is named.
+        var treeFailed = onTree?.Outcome == BehaviourOutcome.FailedExpectation ? Known(onTree).Failed : [];
+        var (baseFailed, baseHeld) = onBase is { Outcome: BehaviourOutcome.FailedExpectation } || (onBase != null && Holds(current, onBase)) ? Known(onBase) : ([], []);
+        static string One(IReadOnlyCollection<string> names, string one, string many) => names.Count == 1 ? one : many;
         string Said(BehaviourEvidence e) => e.Message is { Length: > 0 } m ? $" (\"{m}\")" : "";
 
         // A known failure first, whatever the starting commit shows: an example that doesn't hold on this tree is
         // contradicted behaviour, with the reason, also where the examples held on the starting commit (so that they
         // show no bug there), where the evaluator got nowhere there, or where they weren't applied there at all.
         // What the starting commit shows decides only whether a pass here shows anything.
-        // (One thing isn't a failure of this tree's: a refactor's example that fails here exactly as it fails on the
-        // starting commit describes no behaviour to keep, and is said as that below.)
-        if (onTree?.Outcome == BehaviourOutcome.FailedExpectation && !(current.Kind == AcceptanceKind.Refactor && onBase is { Outcome: BehaviourOutcome.FailedExpectation } && onBase.Example == onTree.Example))
-            return Not(OriginState.Contradicted, $"The example \"{onTree.Example}\" doesn't hold on this tree."
-                + (current.Kind == AcceptanceKind.Feature || onBase == null ? "" : Holds(current, onBase) ? " It held on the commit the run started from."
-                    : onBase.Outcome == BehaviourOutcome.Broken ? " On the commit the run started from the evaluator didn't get as far as an example." : ""),
-                current.Kind != AcceptanceKind.Feature && onBase == null ? [BehaviourRole.Base] : []);
+        // One kind of failure isn't this tree's: a refactor's example that is known to fail on the starting commit
+        // too describes no behaviour to keep, and is said as that below. Known, by its name among that go's
+        // failures: the whole of each side is compared, so which failure a report or the set has first changes
+        // nothing. A failure here that the starting commit's go says nothing of (it printed one name and stopped, or
+        // left the example out of its report) is not known to have failed there, and is this tree's.
+        var excused = current.Kind == AcceptanceKind.Refactor ? treeFailed.Where(n => baseFailed.Contains(n, StringComparer.Ordinal)).ToList() : [];
+        var owed = treeFailed.Where(n => !excused.Contains(n, StringComparer.Ordinal)).Order(StringComparer.Ordinal).ToList();
+        if (owed.Count > 0)
+        {
+            var (heldThere, unknownThere) = (owed.Where(n => baseHeld.Contains(n, StringComparer.Ordinal)).ToList(), owed.Where(n => !baseHeld.Contains(n, StringComparer.Ordinal)).ToList());
+            var there = current.Kind == AcceptanceKind.Feature || onBase == null ? ""
+                : Holds(current, onBase) ? $" {One(owed, "It", "They")} held on the commit the run started from."
+                : onBase.Outcome == BehaviourOutcome.Broken ? " On the commit the run started from the evaluator didn't get as far as an example."
+                : current.Kind != AcceptanceKind.Refactor || onBase.Outcome != BehaviourOutcome.FailedExpectation ? ""
+                : unknownThere.Count == 0 ? $" {One(owed, "It", "They")} held on the commit the run started from."
+                : heldThere.Count == 0 ? $" Nothing says whether {One(owed, "it", "they")} held on the commit the run started from: the evaluator there said nothing of {One(owed, "it", "them")}."
+                : $" {Names(heldThere)} held on the commit the run started from; nothing says whether {Names(unknownThere)} did: the evaluator there said nothing of {One(unknownThere, "it", "them")}.";
+            return Not(OriginState.Contradicted, $"{One(owed, "The example", "The examples")} {Names(owed)} {One(owed, "doesn't", "don't")} hold on this tree.{there}",
+                current.Kind != AcceptanceKind.Feature && onBase == null ? [BehaviourRole.Base] : []) with { Failing = owed };
+        }
         // Then the starting commit: what the examples are worth is decided there.
         if (current.Kind != AcceptanceKind.Feature)
         {
@@ -604,7 +646,7 @@ internal static class AcceptanceRules
                     ? $"On the commit the run started from the evaluator didn't get as far as an example{Said(onBase)}. A build error or something missing isn't the bug: the expected behaviour has to be seen to fail there."
                     : $"On the commit the run started from the evaluator didn't get as far as an example{Said(onBase)}, so nothing shows the behaviour that is to be kept.");
             if (current.Kind == AcceptanceKind.Refactor && onBase.Outcome == BehaviourOutcome.FailedExpectation)
-                return Not(OriginState.NotShown, $"The example \"{onBase.Example}\" doesn't hold on the commit the run started from, so it doesn't describe behaviour to keep. Change the examples (a new version), or call the work a bug fix.");
+                return Not(OriginState.NotShown, $"{One(baseFailed, "The example", "The examples")} {Names(baseFailed)} {One(baseFailed, "doesn't", "don't")} hold on the commit the run started from, so {One(baseFailed, "it doesn't", "they don't")} describe behaviour to keep. Change the examples (a new version), or call the work a bug fix.");
             // Whatever else it came to there shows nothing of the starting commit: a bug fix rests on an example seen to
             // fail there, by its name, and a refactor on every example reported as holding there. An evaluator that
             // only ended well, or whose report isn't enough to go by, is neither.
@@ -627,7 +669,7 @@ internal static class AcceptanceRules
         var all = n == 1 ? "The kept example holds" : $"All {n} kept examples hold";
         return Not(OriginState.Shown, current.Kind switch
         {
-            AcceptanceKind.BugFix => $"{all} on this tree, and \"{onBase!.Example}\" didn't on the commit the run started from: the behaviour asked for is there now and wasn't before.",
+            AcceptanceKind.BugFix => $"{all} on this tree, and {Names(baseFailed)} didn't on the commit the run started from: the behaviour asked for is there now and wasn't before.",
             AcceptanceKind.Refactor => $"{all} on this tree and on the commit the run started from: the behaviour is kept.",
             _ => $"{all} on this tree. They say what the new feature is to do"
                 + (onBase == null ? "; they weren't tried on the commit the run started from." : Holds(current, onBase) ? "; they held on the commit the run started from too, so they don't tell the feature from what was there." : "."),

@@ -291,7 +291,9 @@ internal static class EngineeringBehaviour
     public static void Fail(EngineeringRun run, EngineeringEvidence e, BehaviourVerdict verdict)
     {
         if (e.Outcome != CheckOutcome.Passed || verdict.State != OriginState.Contradicted) return;
-        var expects = Current(run)?.Examples.FirstOrDefault(x => verdict.Why.Contains($"\"{x.Name}\"", StringComparison.Ordinal)) is { Expected.Length: > 0 } example ? $" It expects: {example.Expected}." : "";
+        // What each example the tree is held to account for expects, by its name (never by which the sentence has first).
+        var failing = verdict.Failing.Select(n => Current(run)?.Examples.FirstOrDefault(x => x.Name == n)).Where(x => x is { Expected.Length: > 0 }).ToList();
+        var expects = failing.Count == 0 ? "" : verdict.Failing.Count == 1 ? $" It expects: {failing[0]!.Expected}." : " " + string.Join(" ", failing.Select(x => $"\"{x!.Name}\" expects: {x.Expected}."));
         (e.Outcome, e.Note) = (CheckOutcome.Failed, $"The checks' own commands ended well, and the examples you gave for this run don't hold: {verdict.Why}{expects}");
         (e.Reasons ??= []).Add(e.Note);
     }
