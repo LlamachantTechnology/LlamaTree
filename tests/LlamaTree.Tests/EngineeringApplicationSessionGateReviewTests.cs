@@ -84,7 +84,7 @@ public partial class EngineeringApplicationSessionTests
         var report = await RunAsync(host, request, (_, _) => Task.CompletedTask);
         Say(report);
         Assert.Empty(Directory.EnumerateDirectories(temp.Path, "a3-escaped", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }));
-        Assert.Equal((AppSessionOutcome.Refused, AppSessionReason.EscapingPath), (report.Outcome, report.Reason));
+        Assert.Equal((AppSessionOutcome.Refused, AppRefused.LaunchTarget), (report.Outcome, report.Reason));
         Assert.Null(report.Build);
     }
 
