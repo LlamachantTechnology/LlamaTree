@@ -1,18 +1,362 @@
+using System.Globalization;
+using LlamaTree.Teams.Engineering.Facts;
 using LlamaTree.Teams.Engineering.PullRequests;
 
 namespace LlamaTree.Git.GitHub;
 
-/// <summary>Not there yet (G1 of LT-244-P56-01): the shape only.</summary>
+/// <summary>
+/// Finds the pull request a run is to be linked to, and checks it, without linking anything: the result is offered
+/// to the person, and a run is linked only by their own <see cref="Teams.Engineering.LinkPullRequest"/>.
+/// <para>
+/// The repository comes from the checkout's own git configuration, and only once the person trusts that
+/// (<see cref="RepoTrust"/>). The pull request comes from an address the person pastes (<see cref="FromUrlAsync"/>),
+/// from the ones GitHub lists for a branch (<see cref="DiscoverAsync"/>), or from one of those the person chose
+/// (<see cref="ChooseAsync"/>). Whichever way, it is then read from GitHub by its number and everything a link stands
+/// on is checked: that the repository answering is the one asked and the one the pull request is into, by the ids
+/// GitHub gives and never by name; that its page is on the host that was asked; both refs in full, both commits by
+/// their full ids; whose the branch is and whether its repository is a fork or gone; that it is open; and that the
+/// checkout is of a repository it belongs to. More than one that fits is never narrowed to the first: they are listed.
+/// </para>
+/// <para>Everything here reads. Nothing is fetched into the checkout, written to it, or changed on GitHub.</para>
+/// </summary>
 internal sealed class PullRequestLinker(GitHubClient client)
 {
-    private static Task<PrResolution> NotYet() => Task.FromResult(PrResolution.Not(PrOutcome.Incomplete, PrReason.NotThereYet, "Not there yet."));
+    private static readonly string[] Tabs = ["files", "commits", "checks", "changes"];
 
-    public static PrAddress? ParseUrl(string? text) => null;
-    public static Task<LocalRemote> RemoteAsync(string root, string? branch, CancellationToken ct = default) => Task.FromResult(new LocalRemote(PrOutcome.Incomplete, PrReason.NotThereYet, "Not there yet."));
-    public Task<PrResolution> FromUrlAsync(PrLocal local, string url, CancellationToken ct = default) => NotYet();
-    public Task<PrResolution> ChooseAsync(PrLocal local, PrAddress address, CancellationToken ct = default) => NotYet();
-    public Task<PrResolution> DiscoverAsync(PrLocal local, CancellationToken ct = default) => NotYet();
-    public Task<PrResolution> ValidateAsync(PrLocal local, PrLink link, CancellationToken ct = default) => NotYet();
-    public Task<PrResolution> ConfirmAsync(PrLocal local, PrLink pending, int number, CancellationToken ct = default) => NotYet();
-    public Task<IReadOnlyList<CapabilityFact>> ProbeAsync(PrBinding binding, CancellationToken ct = default) => Task.FromResult(CapabilityFact.NoneProbed()) is var t && client != null ? t : t;
+    // ---------------------------------------------------------------- the address a person pastes
+
+    /// <summary>
+    /// The pull request a page's address names: <c>https://{host}/{owner}/{repo}/pull/{number}</c>, with one of the
+    /// page's own tabs, a query or a fragment after it. Null for anything else: another scheme, a name or password
+    /// or a port in it, a path that goes anywhere by "..", an escaped character, another kind of page. Whether the
+    /// host is one that is asked is not decided here (<see cref="GitHubClient.Allows"/>).
+    /// </summary>
+    public static PrAddress? ParseUrl(string? text)
+    {
+        var t = text?.Trim();
+        if (t is not { Length: > 0 and <= 2000 } || t.Any(c => char.IsControl(c) || char.IsWhiteSpace(c) || c is '\\' or '%')) return null;
+        if (!t.StartsWith("https://", StringComparison.Ordinal)) return null;
+        var rest = t["https://".Length..];
+        var cut = rest.IndexOfAny(['?', '#']);
+        var parts = (cut < 0 ? rest : rest[..cut]).Split('/');
+        if (parts.Length < 5) return null;
+        var host = parts[0].ToLowerInvariant();
+        if (!FactRules.Host(host) || !GitHubNames.Owner(parts[1]) || !GitHubNames.Repo(parts[2]) || parts[3] != "pull") return null;
+        if (parts[4] is not { Length: > 0 and <= 10 } digits || digits[0] == '0' || !digits.All(char.IsAsciiDigit)
+            || !int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number <= 0) return null;
+        var after = parts[5..];
+        if (after is [.., ""]) after = after[..^1];
+        if (after.Length > 2 || after.Length > 0 && !Tabs.Contains(after[0]) || after.Skip(1).Any(p => p.Length is 0 or > 100 || !p.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') || p is "." or "..")) return null;
+        return new PrAddress(host, parts[1], parts[2], number);
+    }
+
+    // ---------------------------------------------------------------- the repository here
+
+    /// <summary>
+    /// Which repository on GitHub a checkout's branch belongs to: its remote's (else origin's) address, read from the
+    /// checkout's git configuration. Not read at all while the repository's own settings are not trusted: the answer
+    /// then is <see cref="PrReason.Untrusted"/>, and when its settings change after that it is asked about again.
+    /// Nothing is sent anywhere by this.
+    /// </summary>
+    public static async Task<LocalRemote> RemoteAsync(string root, string? branch, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            if (await RepoTrust.RefusalAsync(root, "link a pull request") is { } refusal) return new(PrOutcome.Incomplete, PrReason.Untrusted, refusal);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return new(PrOutcome.Incomplete, PrReason.NoRemote, "Git couldn't be started here, so which repository this is isn't known.");
+        }
+        var remote = "";
+        if (branch != null)
+        {
+            if (!FactRules.Ref("refs/heads/" + branch)) return new(PrOutcome.Incomplete, PrReason.NoBranch, "That is not a branch's name.");
+            remote = (await GitService.RunAsync(root, ["config", "--get", $"branch.{branch}.remote"], ct: ct)).Text.Trim();
+        }
+        if (remote.Length == 0 || remote == ".") remote = "origin";
+        var url = await GitService.RunAsync(root, ["remote", "get-url", "--end-of-options", remote], ct: ct);
+        ct.ThrowIfCancellationRequested();
+        if (!url.Ok || url.Text.Trim().Length == 0)
+            return new(PrOutcome.Incomplete, PrReason.NoRemote, "This checkout has no remote, so there is no repository on GitHub to look for a pull request in.");
+        return PullRequestService.ParseRemote(url.Text) switch
+        {
+            { IsGitHub: true } host => new(PrOutcome.Found, PrReason.Verified, $"This checkout's remote is {host.Owner}/{host.Repo} on {host.Host}.", host),
+            { } => new(PrOutcome.Unsupported, PrReason.AzureDevOps, "This checkout's remote is on Azure DevOps. Its pull request can be opened from the branch as before; linking one to a run is for GitHub.com."),
+            null => new(PrOutcome.Unsupported, PrReason.UnknownHost, "This checkout's remote is not on GitHub.com. LlamaTree asks no other host about pull requests (GitHub Enterprise included)."),
+        };
+    }
+
+    private static PrResolution Not(string outcome, string reason, string message, IReadOnlyList<PrCandidate>? candidates = null) => PrResolution.Not(outcome, reason, message, candidates);
+
+    /// <summary>The checkout's repository on GitHub, or why nothing is asked.</summary>
+    private static async Task<(RepoHost? Remote, PrResolution? Stop)> HereAsync(PrLocal local, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!FactRules.Id(local.LocalRepository) || local.RunId != null && !FactRules.Id(local.RunId))
+            return (null, Not(PrOutcome.Incomplete, PrReason.LocalIdentity, "The repository here and the run are named by an id (not a path, and with no spaces): a link keeps them."));
+        var remote = await RemoteAsync(local.Root, local.Branch, ct);
+        return remote.Host is { } host ? (host, null) : (null, Not(remote.Outcome, remote.Reason, remote.Message));
+    }
+
+    // ---------------------------------------------------------------- finding one
+
+    /// <summary>The pull request whose page the person pasted the address of, read and checked.</summary>
+    public async Task<PrResolution> FromUrlAsync(PrLocal local, string url, CancellationToken ct = default)
+    {
+        var (remote, stop) = await HereAsync(local, ct);
+        if (stop != null) return stop;
+        return ParseUrl(url) is { } address ? await BindAsync(local, remote!, address, null, null, ct)
+            : Not(PrOutcome.Unsupported, PrReason.NotPullRequestUrl, "That is not the address of a pull request's page (https://github.com/owner/repository/pull/number).");
+    }
+
+    /// <summary>The pull request the person chose from the ones listed (<see cref="PrCandidate.Address"/>), read again by its number and checked.</summary>
+    public async Task<PrResolution> ChooseAsync(PrLocal local, PrAddress address, CancellationToken ct = default)
+    {
+        var (remote, stop) = await HereAsync(local, ct);
+        if (stop != null) return stop;
+        return FactRules.Host(address.Host) && GitHubNames.Owner(address.Owner) && GitHubNames.Repo(address.Repo) && address.Number > 0 ? await BindAsync(local, remote!, address, null, null, ct)
+            : Not(PrOutcome.Unsupported, PrReason.NotPullRequestUrl, "That is not a pull request's address.");
+    }
+
+    /// <summary>
+    /// The open pull requests from the branch <see cref="PrLocal.Branch"/> of the checkout's own repository, into
+    /// that repository or, when it is a fork, into the one it was forked from. A pull request counts only when
+    /// GitHub says its branch is in this very repository, by id: another fork's branch of the same name is another
+    /// pull request, whatever a list filtered by names returns. None, when every list was read whole, is
+    /// <see cref="PrOutcome.Absent"/>; one is read by its number and checked; more than one are listed, and none is chosen.
+    /// </summary>
+    public async Task<PrResolution> DiscoverAsync(PrLocal local, CancellationToken ct = default)
+    {
+        var (remote, stop) = await HereAsync(local, ct);
+        if (stop != null) return stop;
+        if (local.Branch is not { Length: > 0 } branch || branch.StartsWith('(') || !FactRules.Ref("refs/heads/" + branch))
+            return Not(PrOutcome.Incomplete, PrReason.NoBranch, "There is no branch to look for a pull request from (HEAD is detached). Paste the pull request's address instead.");
+        var asked = await client.RepositoryAsync(remote!.Host, remote.Owner, remote.Repo, ct);
+        if (!asked.Ok) return Failed(asked, "such repository");
+        var here = asked.Value!;
+        if (Renamed(here.Ref, remote.Owner, remote.Repo)) return Moved();
+
+        var into = new List<GitHubRepoRef> { here.Ref };
+        foreach (var other in new[] { here.Parent, here.Source })
+            if (other != null && into.All(r => r.NodeId != other.NodeId)) into.Add(other);
+        var candidates = new List<PrCandidate>();
+        var more = false;
+        foreach (var target in into)
+        {
+            var list = await client.OpenPullRequestsAsync(remote.Host, target.Owner, target.Name, here.Ref.Owner, branch, ct);
+            // One list that can't be read leaves what is in it unknown: neither none nor only one can be said.
+            if (!list.Ok) return Failed(list, $"list of pull requests of {target.FullName}", candidates);
+            more |= list.More;
+            foreach (var pull in list.Value!.Items)
+            {
+                if (pull.State != "open" || pull.Head.Ref != branch || pull.Head.Repo?.NodeId != here.Ref.NodeId || pull.Base.Repo?.NodeId != target.NodeId) continue;
+                if (Candidate(remote.Host, pull) is not { } candidate)
+                    return Not(PrOutcome.Incomplete, PrReason.Unread, $"GitHub's list of pull requests of {target.FullName} has one in it that can't be read whole.", candidates);
+                if (candidates.All(c => c.BaseRepositoryId != candidate.BaseRepositoryId || c.Number != candidate.Number)) candidates.Add(candidate);
+            }
+        }
+        if (more) return Not(PrOutcome.Incomplete, PrReason.Truncated, "GitHub has more pull requests for this branch than were read, so which one it is can't be said. Paste the pull request's address instead.", candidates);
+        return candidates.Count switch
+        {
+            0 => Not(PrOutcome.Absent, PrReason.NoneOpen, $"GitHub lists no open pull request from {here.Ref.FullName}'s branch {branch}."),
+            1 => await BindAsync(local, remote, candidates[0].Address, here, null, ct),
+            _ => Not(PrOutcome.Ambiguous, PrReason.SeveralOpen, $"{candidates.Count} open pull requests are from {here.Ref.FullName}'s branch {branch}. Choose one: none is chosen for you.", candidates),
+        };
+    }
+
+    // ---------------------------------------------------------------- a link that is there already
+
+    /// <summary>
+    /// Checks a link a run already has against GitHub as it is now. Found, with that very link, when everything it
+    /// names is still so. The repository is looked for by the id the link names, among the checkout's remote and what
+    /// that is a fork of: a repository renamed or moved is still found, and one of the same name with another id (or
+    /// a pull request of the same number with another id, another branch or another repository behind it) is not the
+    /// one linked: <see cref="PrReason.RepositoryChanged"/> or <see cref="PrReason.PullRequestChanged"/>, to be linked again by the person.
+    /// </summary>
+    public async Task<PrResolution> ValidateAsync(PrLocal local, PrLink link, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (link.Problem is { } problem) return Not(PrOutcome.Incomplete, PrReason.Unread, problem);
+        if (link.State != PrLinkState.Confirmed) return Not(PrOutcome.Incomplete, PrReason.Unread, "That link has no pull request yet: it is confirmed first, once its draft is made.");
+        return await AgainAsync(local, link, link.Number!.Value, ct);
+    }
+
+    /// <summary>
+    /// Puts the pull request that was made in place of the pending link a draft was prepared under: read back by its
+    /// number, it has to be into the repository and branch, and from the repository and branch, the pending link
+    /// names. Then the link is <see cref="PrLink.Confirm"/>ed with the number and the pull request's own id as read.
+    /// </summary>
+    public async Task<PrResolution> ConfirmAsync(PrLocal local, PrLink pending, int number, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (pending.Problem is { } problem) return Not(PrOutcome.Incomplete, PrReason.Unread, problem);
+        if (pending.State != PrLinkState.Pending) return Not(PrOutcome.Incomplete, PrReason.NotPending, "That link has its pull request already.");
+        if (number <= 0) return Not(PrOutcome.Unsupported, PrReason.NotPullRequestUrl, "That is not a pull request's number.");
+        return await AgainAsync(local, pending, number, ct);
+    }
+
+    private async Task<PrResolution> AgainAsync(PrLocal local, PrLink expected, int number, CancellationToken ct)
+    {
+        if (expected.LocalRepository != local.LocalRepository || expected.RunId != local.RunId)
+            return Not(PrOutcome.Incomplete, PrReason.LocalIdentity, "That link is of another checkout or another run than this one.");
+        if (!client.Allows(expected.Host)) return Not(PrOutcome.Unsupported, PrReason.HostNotAllowed, "That link is on a host LlamaTree doesn't ask.");
+        var (remote, stop) = await HereAsync(local, ct);
+        if (stop != null) return stop;
+        if (remote!.Host != expected.Host) return Not(PrOutcome.Incomplete, PrReason.RepositoryChanged, "This checkout's remote is on another host than the link.");
+        var asked = await client.RepositoryAsync(remote.Host, remote.Owner, remote.Repo, ct);
+        if (!asked.Ok) return Failed(asked, "such repository");
+        var here = asked.Value!;
+        if (Renamed(here.Ref, remote.Owner, remote.Repo)) return Moved();
+        // By id, never by name: the repository the link is into is this checkout's own, or the one that is a fork of.
+        var into = new[] { here.Ref, here.Parent, here.Source }.FirstOrDefault(r => r?.NodeId == expected.BaseRepositoryId);
+        if (into == null)
+            return Not(PrOutcome.Incomplete, PrReason.RepositoryChanged, "The repository this checkout's remote names now is not the one the link was made for, by GitHub's id for it, nor a fork of it. Link the pull request again.");
+        var bound = await BindAsync(local, remote, new PrAddress(expected.Host, into.Owner, into.Name, number), here, expected.PendingOperation, ct);
+        if (bound.Binding is not { } now) return bound;
+        var want = expected.State == PrLinkState.Confirmed ? expected : expected.Confirm(number, now.Link.NodeId!);
+        if (now.Link == want) return bound;
+        PrCandidate[] seen = [Candidate(now)];
+        return now.Link.BaseRepositoryId != want.BaseRepositoryId
+            ? Not(PrOutcome.Incomplete, PrReason.RepositoryChanged, "The pull request of that number is into another repository than the link names. Link the pull request again.", seen)
+            : Not(PrOutcome.Incomplete, PrReason.PullRequestChanged, "The pull request of that number is not the one the link names: its own id, its branch, the branch it is into or the repository it is from differs. Link the pull request again.", seen);
+    }
+
+    // ---------------------------------------------------------------- reading and checking one
+
+    private static bool Renamed(GitHubRepoRef answered, string owner, string repo) => !GitHubNames.Same(answered.Owner, owner) || !GitHubNames.Same(answered.Name, repo);
+
+    private static PrResolution Moved() => Not(PrOutcome.Incomplete, PrReason.RepositoryChanged, "GitHub answered for a repository of another name than was asked: it was renamed or moved. It has to be looked up again under the name it has now.");
+
+    /// <param name="known">The checkout's own repository, when it was read already.</param>
+    /// <param name="pendingOperation">The operation the link was pending under, which a link keeps.</param>
+    private async Task<PrResolution> BindAsync(PrLocal local, RepoHost remote, PrAddress address, GitHubRepository? known, string? pendingOperation, CancellationToken ct)
+    {
+        if (!client.Allows(address.Host))
+            return Not(PrOutcome.Unsupported, PrReason.HostNotAllowed, "That pull request is on a host LlamaTree doesn't ask. It asks GitHub.com only (GitHub Enterprise is not on its list).");
+        if (address.Host != remote.Host) return Other();
+        var same = GitHubNames.Same(remote.Owner, address.Owner) && GitHubNames.Same(remote.Repo, address.Repo);
+
+        GitHubRepository repository;
+        if (known != null && same) repository = known;
+        else
+        {
+            var asked = await client.RepositoryAsync(address.Host, address.Owner, address.Repo, ct);
+            if (!asked.Ok) return Failed(asked, "such repository");
+            repository = asked.Value!;
+        }
+        if (Renamed(repository.Ref, address.Owner, address.Repo)) return Moved();
+
+        var read = await client.PullRequestAsync(address.Host, address.Owner, address.Repo, address.Number, ct);
+        if (read.Status == GitHubStatus.NotFound)
+        {
+            // The repository shows. Whether its pull requests do is another question, asked by itself.
+            var listed = await client.CanListPullRequestsAsync(address.Host, address.Owner, address.Repo, ct);
+            return listed.Ok ? Not(PrOutcome.Absent, PrReason.NoSuchNumber, $"{repository.Ref.FullName} has no pull request #{address.Number}.") : Failed(listed, "such pull request");
+        }
+        if (!read.Ok) return Failed(read, "such pull request");
+        var pull = read.Value!;
+
+        PrResolution Unread(string what) => Not(PrOutcome.Incomplete, PrReason.Unread, $"GitHub's answer about pull request #{address.Number} can't be relied on: {what}.");
+        if (pull.Number != address.Number) return Unread("it is of another number");
+        if (pull.Base.Repo is not { } into) return Unread("it doesn't say which repository it is into");
+        if (into.NodeId != repository.Ref.NodeId || into.Id != repository.Ref.Id)
+            return Not(PrOutcome.Incomplete, PrReason.RepositoryChanged, $"Pull request #{address.Number} is into another repository than {repository.Ref.FullName} is now, by GitHub's ids. A repository is never taken for another by its name: look the pull request up again.");
+        if (ParseUrl(pull.HtmlUrl) is not { } page || page.Host != address.Host || page.Number != pull.Number || Renamed(repository.Ref, page.Owner, page.Repo) || !string.Equals(page.Url, pull.HtmlUrl, StringComparison.OrdinalIgnoreCase))
+            return Unread("its page is not this pull request's page on the host that was asked");
+        if (!GitIds.Full(pull.Head.Sha) || !GitIds.Full(pull.Base.Sha)) return Unread("a commit is not given by its full id");
+        if (pull.Merged == null) return Unread("it doesn't say whether it was merged");
+        if ((pull.Head.Repo?.Owner ?? pull.Head.Owner) is not { Length: > 0 } headOwner) return Unread("it doesn't say whose branch it is from");
+        if (Candidate(address.Host, pull) is not { } candidate) return Unread("a branch's name is not one a ref can have");
+
+        GitHubRepository? here = same ? repository : known;
+        if (here == null)
+        {
+            var mine = await client.RepositoryAsync(remote.Host, remote.Owner, remote.Repo, ct);
+            if (!mine.Ok) return Failed(mine, "such repository as this checkout's remote");
+            here = mine.Value!;
+            if (Renamed(here.Ref, remote.Owner, remote.Repo)) return Moved();
+        }
+        var relation = here.Ref.NodeId == into.NodeId ? PrRelation.Base
+            : pull.Head.Repo?.NodeId == here.Ref.NodeId ? PrRelation.Head
+            : here.Parent?.NodeId == into.NodeId || here.Source?.NodeId == into.NodeId ? PrRelation.Fork
+            : null;
+        if (relation == null) return Other();
+
+        if (pull.State != "open" || pull.Merged == true)
+            return Not(PrOutcome.Unsupported, PrReason.NotOpen, $"Pull request #{pull.Number} is {(pull.Merged == true ? "merged" : pull.State == "open" ? "not open" : "closed")}. Only an open pull request is linked.", [candidate]);
+
+        var link = new PrLink(address.Host, into.NodeId, pull.Head.Repo?.NodeId, candidate.BaseRef, candidate.HeadRef, local.LocalRepository, local.RunId, pull.Number, pull.NodeId, pendingOperation);
+        return PrResolution.Found(new PrBinding(link, new PrAddress(address.Host, repository.Ref.Owner, repository.Ref.Name, pull.Number), pull.Title.Length > 0 ? pull.Title : "(no title)", pull.Head.Sha, pull.Base.Sha,
+            repository.Ref.FullName, pull.Head.Repo?.FullName, headOwner, pull.Draft, pull.Head.Repo?.NodeId != into.NodeId, relation, client.Time.GetUtcNow()));
+    }
+
+    private static PrResolution Other() => Not(PrOutcome.Unsupported, PrReason.OtherRepository,
+        "That pull request belongs to another repository than this checkout's: its remote is neither the repository the pull request is into, nor the fork it is from, nor another fork of that repository.");
+
+    /// <summary>A pull request as one to show and choose by; null when a branch's name is not one a ref can have, or its repository isn't said.</summary>
+    private static PrCandidate? Candidate(string host, GitHubPull pull)
+    {
+        if (pull.Base.Repo is not { } into) return null;
+        string baseRef = "refs/heads/" + pull.Base.Ref, headRef = "refs/heads/" + pull.Head.Ref;
+        if (!FactRules.Ref(baseRef) || !FactRules.Ref(headRef) || !FactRules.Id(into.NodeId) || pull.Head.Repo is { } from && !FactRules.Id(from.NodeId)) return null;
+        return new(new PrAddress(host, into.Owner, into.Name, pull.Number), pull.Title, into.FullName, into.NodeId, baseRef, pull.Head.Repo?.FullName, pull.Head.Repo?.NodeId, pull.Head.Repo?.Owner ?? pull.Head.Owner, headRef, pull.Draft,
+            pull.Merged == true ? "merged" : pull.State);
+    }
+
+    private static PrCandidate Candidate(PrBinding b) =>
+        new(b.Address, b.Title, b.BaseRepository, b.Link.BaseRepositoryId, b.Link.BaseRef, b.HeadRepository, b.Link.HeadRepositoryId, b.HeadOwner, b.Link.HeadRef, b.Draft, "open");
+
+    /// <summary>What a request that got no usable answer makes of the whole: never that there is none.</summary>
+    private static PrResolution Failed<T>(GitHubAnswer<T> answer, string what, IReadOnlyList<PrCandidate>? candidates = null) where T : class
+    {
+        var (outcome, reason, message, state) = answer.Status switch
+        {
+            GitHubStatus.NotFound => (PrOutcome.AccessUnknown, PrReason.NotVisible, $"GitHub says there is no {what}. It says the same of one that is private and that the stored credential may not see{(answer.Authenticated ? "" : " (and no credential is stored)")}, so this doesn't show there is none.", CapabilityState.Unknown),
+            GitHubStatus.Unauthorized => (PrOutcome.AccessUnknown, PrReason.CredentialRejected, answer.Message + " Sign in to GitHub again and look again: nothing is known of the pull request until then.", CapabilityState.Denied),
+            GitHubStatus.Forbidden => (PrOutcome.AccessUnknown, PrReason.Forbidden, answer.Message + " Whether there is a pull request isn't known.", CapabilityState.Denied),
+            GitHubStatus.RateLimited => (PrOutcome.RateLimited, PrReason.RateLimit, answer.Message, CapabilityState.Unknown),
+            GitHubStatus.Offline => (PrOutcome.Offline, PrReason.NoAnswer, answer.Message + " Nothing is known of the pull request until it can.", CapabilityState.Unknown),
+            GitHubStatus.TimedOut => (PrOutcome.Offline, PrReason.TimedOut, answer.Message, CapabilityState.Unknown),
+            GitHubStatus.ServerError => (PrOutcome.Offline, PrReason.ServerError, answer.Message, CapabilityState.Unknown),
+            GitHubStatus.Redirected => (PrOutcome.Incomplete, PrReason.Redirected, answer.Message, CapabilityState.Unknown),
+            GitHubStatus.NotAllowed => (PrOutcome.Unsupported, PrReason.HostNotAllowed, answer.Message, CapabilityState.Unknown),
+            _ => (PrOutcome.Incomplete, PrReason.Unread, answer.Message, CapabilityState.Unknown),
+        };
+        return PrResolution.Not(outcome, reason, message, candidates, answer.ResetAt, new CapabilityFact(GitHubCapability.MetadataRead, state, answer.Status, answer.Message));
+    }
+
+    // ---------------------------------------------------------------- what may be done
+
+    /// <summary>
+    /// What can be read of a pull request that was found, each thing tried by itself: the pull request, the checks
+    /// and Actions runs of its head commit, and its reviews. Every request is a GET. What would change something
+    /// (a comment, a pull request, a retry, a push) is never tried here and is reported as not known, whatever could be read.
+    /// </summary>
+    public async Task<IReadOnlyList<CapabilityFact>> ProbeAsync(PrBinding binding, CancellationToken ct = default)
+    {
+        var a = binding.Address;
+        var pull = await client.PullRequestAsync(a.Host, a.Owner, a.Repo, a.Number, ct);
+        var checks = await client.CanReadChecksAsync(a.Host, a.Owner, a.Repo, binding.Head, ct);
+        var actions = await client.CanReadActionsAsync(a.Host, a.Owner, a.Repo, binding.Head, ct);
+        var reviews = await client.CanReadReviewsAsync(a.Host, a.Owner, a.Repo, a.Number, ct);
+
+        static string State(string status) => status switch { GitHubStatus.Ok => CapabilityState.Available, GitHubStatus.Unauthorized or GitHubStatus.Forbidden => CapabilityState.Denied, _ => CapabilityState.Unknown };
+        static CapabilityFact One(string capability, string status, string message, string what) =>
+            new(capability, State(status), status, status == GitHubStatus.Ok ? $"{what} read just now." : $"{what} not read. {message}");
+        // One capability, two things to read: it is there when both are, and says which wasn't. A refusal says more than a not-known.
+        var (worse, which) = State(checks.Status) == CapabilityState.Denied ? (checks, "Checks were") : State(actions.Status) == CapabilityState.Denied ? (actions, "Actions runs were")
+            : !checks.Ok ? (checks, "Checks were") : (actions, actions.Ok ? "Checks and Actions runs were" : "Actions runs were");
+        return
+        [
+            .. GitHubCapability.All.Select(capability => capability switch
+            {
+                GitHubCapability.MetadataRead => One(capability, pull.Status, pull.Message, "The pull request was"),
+                GitHubCapability.ChecksRead => One(capability, worse.Status, worse.Message, which),
+                GitHubCapability.ReviewRead => One(capability, reviews.Status, reviews.Message, "Reviews were"),
+                _ => CapabilityFact.Unprobed(capability),
+            }),
+        ];
+    }
 }

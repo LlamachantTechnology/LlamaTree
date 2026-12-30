@@ -1,3 +1,4 @@
+using LlamaTree.Teams.Engineering;
 using LlamaTree.Teams.Engineering.Facts;
 using LlamaTree.Teams.Engineering.PullRequests;
 
@@ -39,7 +40,7 @@ internal static class PrReason
         NoAnswer = "noAnswer", TimedOut = "timedOut", ServerError = "serverError", RateLimit = "rateLimit",
         AzureDevOps = "azureDevOps", UnknownHost = "unknownHost", HostNotAllowed = "hostNotAllowed", NotPullRequestUrl = "notPullRequestUrl", OtherRepository = "otherRepository", NotOpen = "notOpen",
         NoRemote = "noRemote", Untrusted = "untrusted", NoBranch = "noBranch", LocalIdentity = "localIdentity", Redirected = "redirected", RepositoryChanged = "repositoryChanged",
-        PullRequestChanged = "pullRequestChanged", Truncated = "truncated", Unread = "unread", NotPending = "notPending", NotThereYet = "notThereYet";
+        PullRequestChanged = "pullRequestChanged", Truncated = "truncated", Unread = "unread", NotPending = "notPending";
 }
 
 /// <summary>Where a pull request is asked for: the names as they are now. An address, never an identity: a repository renamed or moved answers to another.</summary>
@@ -187,6 +188,16 @@ internal sealed class PrResolution
     public PrLink? Link => Binding?.Link;
     /// <summary>GitHub said there is none. False for every way of not finding out.</summary>
     public bool KnownAbsent => Outcome == PrOutcome.Absent;
+
+    /// <summary>
+    /// The person's confirmation of what was found, as the command a run takes: sent only when they have said yes to
+    /// <see cref="PrBinding.Lines"/>. Null unless one was found: for any other outcome there is no command to send, and
+    /// in particular never the one with no link in it, which unlinks.
+    /// </summary>
+    /// <param name="expectedRevision">The run's references' revision as the person saw it.</param>
+    /// <param name="replaces">The link the run has now, as the person saw it; null for a run that has none.</param>
+    public LinkPullRequest? Confirmation(string requestId, int expectedRevision, string? replaces = null) =>
+        Link is { } link ? new(requestId, ReferenceActor.Person, expectedRevision, link.Fingerprint, replaces) : null;
 
     public static PrResolution Found(PrBinding binding) => (binding.Link.Problem ?? (binding.Link.State == PrLinkState.Confirmed ? null : "The pull request's number was not read back.")) is { } problem
         ? Not(PrOutcome.Incomplete, binding.Link.RunId is { } run && !FactRules.Id(run) || !FactRules.Id(binding.Link.LocalRepository) ? PrReason.LocalIdentity : PrReason.Unread, problem)

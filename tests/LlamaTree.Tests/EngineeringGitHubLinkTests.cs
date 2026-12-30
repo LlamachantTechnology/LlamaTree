@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json.Nodes;
 using LlamaTree.Git;
 using LlamaTree.Git.GitHub;
+using LlamaTree.Teams.Engineering;
 using LlamaTree.Teams.Engineering.PullRequests;
 using static LlamaTree.Tests.GitHubSamples;
 
@@ -441,6 +442,38 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
         NothingToActOn(PrResolution.Found(binding with { Link = FoundLink() with { HeadRef = "fix" } }));
         NothingToActOn(PrResolution.Found(binding with { Link = FoundLink() with { Number = null, NodeId = null, PendingOperation = "operation-2" } }));
         Assert.Equal(PrReason.LocalIdentity, PrResolution.Found(binding with { Link = FoundLink() with { LocalRepository = @"C:\my repos\thing" } }).Reason);
+    }
+
+    [Fact]
+    public async Task What_was_found_links_a_run_when_the_person_confirms_it_and_no_other_outcome_makes_a_command_at_all()
+    {
+        Origin("up/repo");
+        WithBranchOn("fix", "alice/repo");
+        var url = "https://github.com/up/repo/pull/7";
+        var found = await Linker(Network()).FromUrlAsync(Local(), url);
+        await using var run = new EngineeringCoordinator(Journals.NewRun(), Journals.Scheduler());
+        Journals.Ok(await run.SendAsync(new SubmitPlan("p1", 0, Journals.Plan("a"))));
+
+        // Finding it linked nothing. The person's yes is a command of the person's, naming the link by its fingerprint.
+        Assert.Null(run.Run.References);
+        var confirmation = found.Confirmation("link-1", 0)!;
+        Assert.Equal((ReferenceActor.Person, found.Link!.Fingerprint, null), (confirmation.Actor, confirmation.Link, confirmation.Replaces));
+        Journals.Ok(await run.SendAsync(confirmation));
+        Assert.Equal((found.Link.Fingerprint, 1), (run.Run.References!.Link, run.Run.References.Revision));
+
+        // Found again and confirmed again, it is the link the run has: not a second one.
+        var again = await Linker(Network()).FromUrlAsync(Local(), url);
+        Assert.True(Journals.Ok(await run.SendAsync(again.Confirmation("link-2", 1, found.Link.Fingerprint)!)).Replayed);
+        Assert.Equal((found.Link.Fingerprint, 1), (run.Run.References.Link, run.Run.References.Revision));
+
+        // Private, ambiguous, offline: nothing to confirm, so nothing to send. The run stays linked as it was (a command with no link would unlink it).
+        var hidden = await Linker(new FakeGitHub()).FromUrlAsync(Local(), url);
+        var offline = await Linker(new FakeGitHub { Always = (_, _) => throw new HttpRequestException("No such host is known.") }).FromUrlAsync(Local(), url);
+        var several = await Linker(Network().On(OpenFrom("alice", "repo", "alice", "fix"), List()).On(OpenFrom("up", "repo", "alice", "fix"), List(Pull(7, Alice, single: false), Pull(8, Alice, baseRef: "release", single: false))))
+            .DiscoverAsync(Local("fix"));
+        Assert.Equal((PrOutcome.AccessUnknown, PrOutcome.Offline, PrOutcome.Ambiguous), (hidden.Outcome, offline.Outcome, several.Outcome));
+        Assert.All(new[] { hidden, offline, several }, r => Assert.Null(r.Confirmation("link-3", 1, found.Link.Fingerprint)));
+        Assert.Equal((found.Link.Fingerprint, 1), (run.Run.References.Link, run.Run.References.Revision));
     }
 
     // ---- what doesn't agree ----

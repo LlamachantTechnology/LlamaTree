@@ -45,9 +45,6 @@ internal static class GitHubStatus
 internal sealed record GitHubAnswer<T>(string Status, T? Value, string Message, DateTimeOffset? ResetAt = null, bool More = false, bool Authenticated = false) where T : class
 {
     public bool Ok => Status == GitHubStatus.Ok && Value != null;
-
-    /// <summary>The same ending for a request that was to read something else.</summary>
-    public GitHubAnswer<TOther> As<TOther>() where TOther : class => new(Status == GitHubStatus.Ok ? GitHubStatus.Invalid : Status, null, Message, ResetAt, More, Authenticated);
 }
 
 /// <summary>A repository as another answer names it: by the ids GitHub gives it, which stay when it is renamed or moved, and by its name now.</summary>
@@ -154,6 +151,6 @@ internal static class GitHubJson
     internal static string Shown(string text)
     {
         var clean = new string([.. text.Select(c => char.IsControl(c) || c is '\u2028' or '\u2029' or (>= '\u202a' and <= '\u202e') or (>= '\u2066' and <= '\u2069') ? ' ' : c)]).Trim();
-        return clean.Length > MaxTitle ? clean[..MaxTitle] + "…" : clean;
+        return clean.Length <= MaxTitle ? clean : clean[..(char.IsHighSurrogate(clean[MaxTitle - 1]) ? MaxTitle - 1 : MaxTitle)] + "…";
     }
 }

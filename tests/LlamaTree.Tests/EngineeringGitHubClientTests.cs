@@ -144,6 +144,21 @@ public class EngineeringGitHubClientTests
         var sockets = Assert.IsType<SocketsHttpHandler>(handler);
         Assert.False(sockets.AllowAutoRedirect);
         Assert.False(sockets.UseCookies);
+
+        // The client the app makes for itself is on that handler, asks GitHub.com only, and has asked nothing by being made.
+        using var client = GitHubClient.OverNetwork();
+        Assert.True(client.Allows("github.com"));
+        Assert.Equal(["github.com"], client.Options.ApiHosts.Keys);
+    }
+
+    [Fact]
+    public async Task A_title_is_cut_to_a_length_without_splitting_a_character()
+    {
+        var github = Network().On("/repos/up/repo/pulls/7", Pull(7, Alice, title: new string('x', GitHubJson.MaxTitle - 1) + "\ud83d\ude00 and more"));
+
+        var title = (await Client(github).PullRequestAsync("github.com", "up", "repo", 7)).Value!.Title;
+
+        Assert.Equal(new string('x', GitHubJson.MaxTitle - 1) + "…", title);
     }
 
     [Fact]
@@ -257,13 +272,13 @@ public class EngineeringGitHubClientTests
     public async Task The_open_pull_requests_of_a_branch_are_asked_for_by_whose_branch_it_is_and_a_longer_list_says_so()
     {
         var github = new FakeGitHub()
-            .On(OpenFrom("up", "repo", "alice", "feat/x y"), List(Pull(7, Alice, headRef: "feat/x y", single: false)))
+            .On(OpenFrom("up", "repo", "alice", "feat/x#1"), List(Pull(7, Alice, headRef: "feat/x#1", single: false)))
             .On(OpenFrom("up", "repo", "bob", "fix"), _ => FakeGitHub.Answer(List(Pull(9, Bob, single: false)).ToJsonString(), HttpStatusCode.OK,
                 ("Link", "<https://api.github.com/repositories/101/pulls?page=2>; rel=\"next\", <https://api.github.com/repositories/101/pulls?page=3>; rel=\"last\"")));
 
-        var whole = await Client(github).OpenPullRequestsAsync("github.com", "up", "repo", "alice", "feat/x y");
+        var whole = await Client(github).OpenPullRequestsAsync("github.com", "up", "repo", "alice", "feat/x#1");
         Assert.Equal((GitHubStatus.Ok, false, 7, null), (whole.Status, whole.More, Assert.Single(whole.Value!.Items).Number, whole.Value.Items[0].Merged));
-        Assert.Equal("/repos/up/repo/pulls?state=open&head=alice%3Afeat%2Fx%20y&per_page=100", github.Paths[0]);
+        Assert.Equal("/repos/up/repo/pulls?state=open&head=alice%3Afeat%2Fx%231&per_page=100", github.Paths[0]);
 
         var cut = await Client(github).OpenPullRequestsAsync("github.com", "up", "repo", "bob", "fix");
         Assert.Equal((GitHubStatus.Ok, true), (cut.Status, cut.More));
