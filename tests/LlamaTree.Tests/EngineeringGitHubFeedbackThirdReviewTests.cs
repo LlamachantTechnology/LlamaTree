@@ -155,7 +155,7 @@ public class EngineeringGitHubFeedbackThirdReviewTests
     [Fact]
     public void What_the_person_named_as_protected_for_the_project_is_asked_with_the_one_list()
     {
-        var project = new ProjectProtected(["ops/", "src/Billing.cs"], ["src/Pricing.cs", "config/"]);
+        var project = ProjectProtected.Of(["ops/", "src/Billing.cs"], ["src/Pricing.cs", "config/"]).Lists!;
         static FeedbackCase On(string path, ProjectProtected? project, params string[] scope)
         {
             var c = new FeedbackCase().Review("801", Reviewer, CR).Thread("T1", "301", Reviewer, path: path);
@@ -204,7 +204,7 @@ public class EngineeringGitHubFeedbackThirdReviewTests
         {
             var c = new FeedbackCase().Review("801", Reviewer, CR).Thread("T1", "301", Reviewer, path: commentOn);
             c.Changes = new(HeadA, BaseSha, [new(now, old, [new("RIGHT", 30, 50)])]);
-            c.Settings = c.Settings with { Project = new(["ops/"], []) };
+            c.Settings = c.Settings with { Project = ProjectProtected.Of(["ops/"], []).Lists! };
             return c;
         }
         // The comment was made on the old name, or on the new: either way the file had a protected name.
