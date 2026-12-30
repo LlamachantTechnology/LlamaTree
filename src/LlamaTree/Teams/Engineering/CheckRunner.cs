@@ -21,6 +21,9 @@ namespace LlamaTree.Teams.Engineering;
 /// <param name="temp">The folder each go's copy is made in; the machine's temporary folder when null, as it is for every run. (A test gives a folder of its own, to see what a go leaves behind without other goes' folders beside it.)</param>
 internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = null, string? temp = null)
 {
+    /// <summary>What the git commands that read a commit and write its files out are started with, made from the go's own index and folder (a pull request's landing gives the variables that keep a stand-in for an object, a hook or a setting of the person's out). Null: as it always was.</summary>
+    internal Func<IReadOnlyDictionary<string, string?>, IReadOnlyDictionary<string, string?>>? Checkout { get; init; }
+
     /// <summary>The folder copies are made in, where one was given: what applies the person's examples for the same run makes its copies there too.</summary>
     public string? Temp => temp;
 
@@ -325,12 +328,13 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         var did = new List<Did>();
         Once Incomplete(string why, string? tree = null, int? code = null, int step = -1) => new(CheckOutcome.Incomplete, tree, code, null, why, step, did);
         if (profile.Steps.Count == 0) return Incomplete("This set of checks has no steps.");
-        var treeOf = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct);
+        var treeOf = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], environment: Checkout?.Invoke(new Dictionary<string, string?>()), ct: ct);
         if (!treeOf.Ok || treeOf.Text.Trim() is not { Length: >= 40 } tree) return Incomplete("That commit isn't in the repository.");
 
         var folder = Path.Combine(Real(temp ?? Path.GetTempPath()), "llamatree-check-" + Guid.NewGuid().ToString("N")[..12]);
         var index = folder + ".index";
-        var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
+        IReadOnlyDictionary<string, string?> env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
+        env = Checkout?.Invoke(env) ?? env;
         IDisposable? lease = null;
         List<string> traces = [];   // each folder a step's processes said what they loaded into: beside the copy, and gone with it whatever happens
         try
