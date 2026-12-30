@@ -1,0 +1,10 @@
+<Solution>
+  <!-- The service, what it is made of and its tests. The desktop client is a Windows program and is built by itself: src/Booking.Desktop. -->
+  <Folder Name="/src/">
+    <Project Path="src/Booking.Core/Booking.Core.csproj" />
+    <Project Path="src/Booking.Service/Booking.Service.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Booking.Tests/Booking.Tests.csproj" />
+  </Folder>
+</Solution>

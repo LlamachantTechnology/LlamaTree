@@ -1,0 +1,405 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+using LlamaTree.Teams.Engineering;
+
+namespace LlamaTree.Tests;
+
+/// <summary>A test that builds and runs the booking sample: skipped, saying so, where dotnet or git isn't there to do it, or where it is Windows' alone.</summary>
+public sealed class BookingSampleFactAttribute : FactAttribute
+{
+    public BookingSampleFactAttribute(bool windows = false) => Skip = BookingSample.Missing(windows);
+}
+
+/// <inheritdoc cref="BookingSampleFactAttribute"/>
+public sealed class BookingSampleTheoryAttribute : TheoryAttribute
+{
+    public BookingSampleTheoryAttribute() => Skip = BookingSample.Missing(windows: false);
+}
+
+/// <summary>What one request to the service came to: its status, the code its reply gave (if any), and how many bookings were there when asked again.</summary>
+public sealed record BookingSeen(int Status, string? Code, int Count);
+
+/// <summary>
+/// The expected answers (tests/fixtures/booking/expected/truth-table.json): what every build has to do for each case,
+/// and what each variant is known to do instead. Nothing in the sample reads it.
+/// </summary>
+internal sealed class BookingTruth
+{
+    public sealed record Case(string Id, string Start, string End, BookingSeen Expect);
+
+    public IReadOnlyList<Case> Cases { get; }
+
+    /// <summary>For each variant, the cases it is known to answer wrongly and what it answers.</summary>
+    public IReadOnlyDictionary<string, IReadOnlyDictionary<string, BookingSeen>> Observed { get; }
+
+    public JsonElement Root { get; }
+
+    private BookingTruth(JsonElement root)
+    {
+        static BookingSeen Seen(JsonElement e) => new(e.GetProperty("status").GetInt32(), e.GetProperty("code").GetString(), e.GetProperty("count").GetInt32());
+        Root = root;
+        Cases = [.. root.GetProperty("cases").EnumerateArray().Select(c => new Case(c.GetProperty("id").GetString()!, c.GetProperty("start").GetString()!, c.GetProperty("end").GetString()!, Seen(c.GetProperty("expect"))))];
+        Observed = root.GetProperty("variants").EnumerateArray().ToDictionary(v => v.GetProperty("name").GetString()!,
+            v => (IReadOnlyDictionary<string, BookingSeen>)v.GetProperty("observed").EnumerateObject().ToDictionary(o => o.Name, o => Seen(o.Value)));
+    }
+
+    public static string File => Path.Combine(BookingSample.Folder(), "expected", "truth-table.json");
+
+    public static BookingTruth Read()
+    {
+        using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(File));
+        return new BookingTruth(doc.RootElement.Clone());
+    }
+
+    public Case Of(string id) => Cases.Single(c => c.Id == id);
+
+    /// <summary>What <paramref name="variant"/> answers for a case: what is expected of every build, unless it is known to answer otherwise.</summary>
+    public BookingSeen Known(string variant, string id) => Observed[variant].GetValueOrDefault(id) ?? Of(id).Expect;
+}
+
+/// <summary>
+/// The booking sample (tests/fixtures/booking) as a repository made for the tests and thrown away after them: the
+/// sample's files are the starting commit, and each variant's files are laid over it and committed on a branch of its
+/// own. A variant is checked out into a folder of its own, built there by the SDK, and its service started for real.
+/// </summary>
+/// <remarks>
+/// <list type="bullet">
+/// <item>base, on main: the starting commit, which accepts a booking inside another.</item>
+/// <item>tests-only, on candidate/tests-only: main with only its tests changed.</item>
+/// <item>correction, on candidate/correction: main with the rule put right.</item>
+/// <item>target-moved, on target/moved: main with a second change, as the branch a correction is to land on moves.</item>
+/// <item>combined, on combined: candidate/correction merged into target/moved, which git does without a conflict.</item>
+/// <item>message-only, on candidate/message-only: the correction with a fault that stores what it refuses.</item>
+/// </list>
+/// The commits are the same on every machine: the files are written with one kind of line ending, by one author, at one time.
+/// </remarks>
+public sealed class BookingSample : IDisposable
+{
+    public const string Seed = "one-booking-0900-1200-utc";
+
+    public static readonly IReadOnlyDictionary<string, string> Branches = new Dictionary<string, string>
+    {
+        ["base"] = "main", ["tests-only"] = "candidate/tests-only", ["correction"] = "candidate/correction",
+        ["target-moved"] = "target/moved", ["combined"] = "combined", ["message-only"] = "candidate/message-only",
+    };
+
+    /// <summary>
+    /// For every build here: in one process. A build of several projects otherwise starts others that stay when it
+    /// has ended, holding its output open, and its end is waited for until they go.
+    /// </summary>
+    internal static readonly string[] OneNode = ["-m:1", "-nodeReuse:false"];
+
+    /// <summary>tests/fixtures/booking in this checkout.</summary>
+    internal static string Folder([CallerFilePath] string here = "") => Path.GetFullPath(Path.Combine(Path.GetDirectoryName(here)!, "..", "fixtures", "booking"));
+
+    /// <summary>Why a test of the sample can't run here, or null.</summary>
+    internal static string? Missing(bool windows) =>
+        windows && !OperatingSystem.IsWindows() ? "Windows only: the desktop client is a Windows program"
+        : Tools.Find("dotnet") == null ? "dotnet isn't on the path, and this test builds and runs the booking sample with it"
+        : Tools.Find("git") == null ? "git isn't on the path, and this test makes the booking sample's repository with it"
+        : null;
+
+    private readonly TempFolder root = new();
+    private readonly SemaphoreSlim one = new(1, 1);
+    private readonly Dictionary<string, string> folders = [];
+    private readonly HashSet<string> built = [];
+    private readonly List<BookingService> started = [];
+    private bool made;
+    private int stores;
+
+    /// <summary>The repository: every variant is a branch of it (<see cref="Branches"/>).</summary>
+    public string Repo => Path.Combine(root.Path, "repo");
+
+    /// <summary>The folder everything here is made under, the repository beside the checkouts and the stores.</summary>
+    public string Root => root.Path;
+
+    /// <summary>git in the repository, as the one author at the one time, so that a commit's id is the same wherever it is made.</summary>
+    public string Git(params string[] arguments) => GitIn(Repo, arguments);
+
+    private static string GitIn(string folder, params string[] arguments)
+    {
+        var psi = new ProcessStartInfo("git") { WorkingDirectory = folder, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        foreach (var a in arguments) psi.ArgumentList.Add(a);
+        foreach (var who in new[] { "AUTHOR", "COMMITTER" })
+        {
+            psi.Environment[$"GIT_{who}_NAME"] = "Booking Sample";
+            psi.Environment[$"GIT_{who}_EMAIL"] = "sample@example.invalid";
+            psi.Environment[$"GIT_{who}_DATE"] = "2030-01-01T00:00:00+00:00";
+        }
+        using var p = Process.Start(psi)!;
+        var (output, error) = (p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
+        p.WaitForExit();
+        if (p.ExitCode != 0) throw new InvalidOperationException($"git {string.Join(' ', arguments)} failed: {error.Result}");
+        return output.Result.Trim();
+    }
+
+    /// <summary>Makes the repository, once: the sample as main, and a branch for each variant.</summary>
+    public async Task MakeAsync()
+    {
+        await one.WaitAsync();
+        try
+        {
+            if (made) return;
+            Directory.CreateDirectory(Repo);
+            Git("init", "-q", "-b", "main");
+            Git("config", "core.autocrlf", "false");
+            Git("config", "commit.gpgsign", "false");
+
+            Lay("sample");
+            Commit("Bookings: a service, a page, a window and their tests");
+            Branch("candidate/tests-only", "main", "tests-only", "Bookings: a test for a booking inside another");
+            Branch("candidate/correction", "main", "correction", "Bookings: a booking that shares any time with another is refused");
+            Branch("candidate/message-only", "candidate/correction", "message-only", "Bookings: the booking is written before the others are asked");
+            Branch("target/moved", "main", "target-moved", "Bookings: only the bookings that start at or after the new one are asked");
+            Git("checkout", "-q", "-b", "combined", "target/moved");
+            Git("merge", "-q", "--no-ff", "-m", "Merge candidate/correction into target/moved", "candidate/correction");   // a conflict would end this with an error
+            Git("checkout", "-q", "main");
+            made = true;
+        }
+        finally
+        {
+            one.Release();
+        }
+
+        void Branch(string name, string from, string variant, string message)
+        {
+            Git("checkout", "-q", "-b", name, from);
+            Lay(Path.Combine("variants", variant));
+            Commit(message);
+        }
+        void Commit(string message)
+        {
+            Git("add", "-A");
+            Git("commit", "-q", "-m", message);
+        }
+        // The files of one folder of the fixture, written over the repository's: with "\n" for every line ending, whatever this checkout has.
+        void Lay(string part)
+        {
+            var from = Path.Combine(Folder(), part);
+            foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+            {
+                var relative = Path.GetRelativePath(from, file);
+                if (relative.Split(Path.DirectorySeparatorChar).Any(p => p is "bin" or "obj")) continue;   // a build someone made by hand in the fixture's folder
+                var to = Path.Combine(Repo, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                File.WriteAllText(to, File.ReadAllText(file).Replace("\r\n", "\n"), new UTF8Encoding(false));
+            }
+        }
+    }
+
+    /// <summary>The commit a variant is, by its whole id.</summary>
+    public async Task<string> CommitAsync(string variant)
+    {
+        await MakeAsync();
+        return Git("rev-parse", Branches[variant]);
+    }
+
+    /// <summary>A variant's files, checked out at its commit into a folder of their own called <paramref name="name"/> (the variant's own name when not given). Nothing is built.</summary>
+    public async Task<string> CheckoutAsync(string variant, string? name = null)
+    {
+        var commit = await CommitAsync(variant);
+        await one.WaitAsync();
+        try
+        {
+            if (folders.TryGetValue(name ?? variant, out var there)) return there;
+            var folder = Path.Combine(root.Path, "checkouts", name ?? variant);
+            Git("worktree", "add", "-q", "--detach", folder, commit);
+            return folders[name ?? variant] = folder;
+        }
+        finally
+        {
+            one.Release();
+        }
+    }
+
+    /// <summary>A variant's checkout with its service and its tests built (Booking.slnx), once. The folder is returned.</summary>
+    public async Task<string> BuildAsync(string variant)
+    {
+        var folder = await CheckoutAsync(variant);
+        await one.WaitAsync();
+        try
+        {
+            if (built.Contains(variant)) return folder;
+            var ran = await KeptProcess.RunAsync("dotnet", ["build", "Booking.slnx", "-nologo", "-v:q", .. OneNode], folder, null, 300);
+            Assert.True(ran.ExitCode == 0, $"The {variant} variant didn't build:\n{ran.Output}");
+            built.Add(variant);
+            return folder;
+        }
+        finally
+        {
+            one.Release();
+        }
+    }
+
+    /// <summary>The variant's own tests, run on what <see cref="BuildAsync"/> built: how they ended, and how many passed and failed.</summary>
+    public async Task<(int ExitCode, int Passed, int Failed, string Output)> OwnTestsAsync(string variant)
+    {
+        var folder = await BuildAsync(variant);
+        var ran = await KeptProcess.RunAsync("dotnet", ["test", "tests/Booking.Tests", "--no-build", "-nologo", .. OneNode], folder, null, 300);
+        var counts = System.Text.RegularExpressions.Regex.Match(ran.Output, @"Failed:\s*(\d+), Passed:\s*(\d+)");
+        Assert.True(counts.Success, $"The {variant} variant's tests didn't say how many passed:\n{ran.Output}");
+        return (ran.ExitCode, int.Parse(counts.Groups[2].Value), int.Parse(counts.Groups[1].Value), ran.Output);
+    }
+
+    /// <summary>A new, empty folder for one service's bookings.</summary>
+    public string NewStore()
+    {
+        var folder = Path.Combine(root.Path, "stores", "store-" + Interlocked.Increment(ref stores));
+        Directory.CreateDirectory(folder);
+        return folder;
+    }
+
+    /// <summary>
+    /// Starts a variant's service, built here, as a process of its own on 127.0.0.1, and waits until it has said
+    /// where it listens and answers as the one just started. A new store holding the seed, and a port of the
+    /// system's choosing, unless given otherwise.
+    /// </summary>
+    public async Task<BookingService> StartAsync(string variant, string? store = null, bool seed = true, int port = 0)
+    {
+        var tried = await TryStartAsync(variant, store, seed, port);
+        return tried.Service ?? throw new InvalidOperationException($"The {variant} variant's service ended with {tried.ExitCode} before it listened: {tried.Error}");
+    }
+
+    /// <summary>The same, for a start that may fail: the service, or how its process ended and what it wrote to standard error.</summary>
+    public async Task<(BookingService? Service, int ExitCode, string Error)> TryStartAsync(string variant, string? store = null, bool seed = true, int port = 0)
+    {
+        var folder = await BuildAsync(variant);
+        var dll = Path.Combine(folder, "src", "Booking.Service", "bin", "Debug", "net10.0", "Booking.Service.dll");
+        Assert.True(File.Exists(dll), $"The {variant} variant's build has no {dll}");
+        store ??= NewStore();
+        var service = new BookingService(variant, dll, store, Guid.NewGuid().ToString("N"));
+        lock (started) started.Add(service);
+        var failed = await service.StartAsync(seed ? Seed : null, port, workingFolder: root.Path);
+        return failed == null ? (service, 0, "") : (null, failed.Value.ExitCode, failed.Value.Error);
+    }
+
+    public void Dispose()
+    {
+        BookingService[] left;
+        lock (started) left = [.. started];
+        foreach (var service in left) service.DisposeAsync().AsTask().GetAwaiter().GetResult();   // any a test left running: only ever processes started here
+        try
+        {
+            FileSystemFixtures.DeleteTree(root.Path);   // git's objects are read-only, which a plain delete stops at
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        root.Dispose();
+    }
+}
+
+/// <summary>
+/// One running booking service: a process started here and stopped here. It is told a new <see cref="Instance"/>
+/// when it starts and says it back from GET /health, which is how it is told from any other that answers.
+/// </summary>
+public sealed class BookingService(string variant, string dll, string store, string instance) : IAsyncDisposable
+{
+    private readonly StringBuilder output = new(), error = new();
+    private Process? process;
+
+    public string Variant => variant;
+    public string Store => store;
+    public string Instance => instance;
+
+    /// <summary>Where it listens, as it wrote in the file it was given for that.</summary>
+    public Uri Address { get; private set; } = null!;
+    public int Port => Address.Port;
+
+    /// <summary>The process started here.</summary>
+    public int ProcessId { get; private set; }
+
+    /// <summary>What it wrote to the port file, whole.</summary>
+    public JsonElement Reported { get; private set; }
+
+    /// <summary>A client for this service only: no redirects followed, no proxy, ten seconds for an answer.</summary>
+    public HttpClient Http { get; private set; } = null!;
+
+    /// <summary>How the process ended, once stopped: 0 when it stopped because its input ended.</summary>
+    public int? ExitCode { get; private set; }
+
+    public string Output { get { lock (output) return output.ToString(); } }
+    public string Error { get { lock (error) return error.ToString(); } }
+
+    internal async Task<(int ExitCode, string Error)?> StartAsync(string? seed, int port, string workingFolder)
+    {
+        // A file of this start alone: one left in the store by an earlier start would say where that one listened.
+        var portFile = Path.Combine(store, $"listening-{instance}.json");
+        var psi = new ProcessStartInfo("dotnet")
+        {
+            WorkingDirectory = workingFolder, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            UseShellExecute = false, CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+        };
+        string[] arguments = [dll, "--store", store, "--port", port.ToString(), "--port-file", portFile, "--instance", instance, "--stop-on-stdin-close", .. seed == null ? Array.Empty<string>() : ["--seed", seed]];
+        foreach (var a in arguments) psi.ArgumentList.Add(a);
+        CheckRunner.Start(psi, CheckRunner.StepEnvironment());   // nothing an agent signs in with reaches the sample
+
+        process = new Process { StartInfo = psi };
+        process.OutputDataReceived += (_, e) => { if (e.Data != null) lock (output) output.AppendLine(e.Data); };
+        process.ErrorDataReceived += (_, e) => { if (e.Data != null) lock (error) error.AppendLine(e.Data); };
+        process.Start();
+        ProcessId = process.Id;
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        var waited = Stopwatch.StartNew();
+        while (!File.Exists(portFile))
+        {
+            if (process.HasExited)
+            {
+                await process.WaitForExitAsync();   // what it wrote is all read
+                var ended = (process.ExitCode, Error);
+                await DisposeAsync();
+                return ended;
+            }
+            if (waited.Elapsed > TimeSpan.FromSeconds(60))
+            {
+                await DisposeAsync();
+                throw new TimeoutException($"The {variant} variant's service didn't say where it listens within 60 seconds. It wrote: {Output}{Error}");
+            }
+            await Task.Delay(50);
+        }
+        using (var doc = JsonDocument.Parse(await File.ReadAllTextAsync(portFile))) Reported = doc.RootElement.Clone();
+        Address = new Uri(Reported.GetProperty("url").GetString()!);
+        Http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false }) { BaseAddress = Address, Timeout = TimeSpan.FromSeconds(10) };
+
+        // Listening isn't enough: it has to be this one that answers.
+        using var health = await Http.GetAsync("/health");
+        using var said = JsonDocument.Parse(await health.Content.ReadAsStringAsync());
+        if (said.RootElement.GetProperty("instance").GetString() != instance || said.RootElement.GetProperty("pid").GetInt32() != ProcessId)
+        {
+            await DisposeAsync();
+            throw new InvalidOperationException($"Something other than the {variant} variant's service just started answers at {Address}.");
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Stops it: its input is ended, which it takes as being asked to stop, and it is given 15 seconds. Only if it is
+    /// still there then is the process ended, and only ever this process, which was started here.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        var p = Interlocked.Exchange(ref process, null);
+        if (p == null) return;
+        try
+        {
+            Http?.Dispose();
+            try { p.StandardInput.Close(); } catch (Exception ex) when (ex is IOException or InvalidOperationException) { }
+            try
+            {
+                await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            catch (TimeoutException)
+            {
+                try { p.Kill(entireProcessTree: true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                try { await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); } catch (TimeoutException) { }
+            }
+            if (p.HasExited) ExitCode = p.ExitCode;
+        }
+        finally
+        {
+            p.Dispose();
+        }
+    }
+}
