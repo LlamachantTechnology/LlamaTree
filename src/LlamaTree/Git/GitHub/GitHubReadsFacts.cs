@@ -254,7 +254,21 @@ internal sealed record GitHubComment(string Id, GitHubAuthor Author, DateTime? U
 /// <summary>One review thread, with the comments in it.</summary>
 /// <param name="RootCommentId">The first comment's id, as <see cref="GitHubReviewComment.Id"/> has it; null when GitHub named none.</param>
 /// <param name="Resolved">Null when GitHub didn't say (its GraphQL API wasn't answered): neither resolved nor not.</param>
-internal sealed record GitHubThread(string Id, string? RootCommentId, IReadOnlyList<string> CommentIds, bool? Resolved, bool? Outdated, string Version);
+internal sealed record GitHubThread(string Id, string? RootCommentId, IReadOnlyList<string> CommentIds, bool? Resolved, bool? Outdated, string Version)
+{
+    /// <summary>
+    /// True when the thread has comments <see cref="CommentIds"/> doesn't list: more than are read of one thread
+    /// (<see cref="GitHubReadOptions.MaxThreadComments"/>), more than GitHub gave with nowhere to go on from, or the reading had to stop
+    /// in it. The threads are then not a whole source either. Who wrote the rest: <see cref="PrObservation.BeyondCut"/>.
+    /// </summary>
+    public bool Cut { get; init; }
+
+    /// <summary>How many comments GitHub counts in the thread (<c>totalCount</c>); null when it didn't say.</summary>
+    public int? Total { get; init; }
+}
+
+/// <summary>A review comment a thread lists that the list of review comments, cut short, did not give: known by its id and its thread alone.</summary>
+internal sealed record GitHubUnreadComment(string Id, string ThreadId);
 
 /// <summary>One check GitHub itself requires before a merge.</summary>
 /// <param name="AppId">The app it has to come from; null when any will do.</param>
@@ -513,6 +527,10 @@ internal sealed record PrObservation(GitHubPullState Pull, IReadOnlyList<GitHubC
 
     /// <summary>The ids of what was read that may be answered or gone at again (<see cref="GitHubSubjects"/>); null when the reading made none.</summary>
     public GitHubSubjects? Subjects { get; init; }
+
+    public IReadOnlyList<GitHubReviewComment>? BeyondCut(GitHubThread thread) => null;
+
+    public IReadOnlyList<GitHubUnreadComment>? ReviewCommentsNotRead => null;
 }
 
 /// <summary>Reads GitHub's answers into the records above. Anything an identity stands on that is missing or of the wrong sort is <see cref="FormatException"/>: then the whole of that source is unread, never part of it guessed.</summary>

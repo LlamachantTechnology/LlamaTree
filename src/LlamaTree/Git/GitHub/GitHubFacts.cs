@@ -208,6 +208,8 @@ internal static class GitHubJson
     private static bool Filler(int c) => c is 0x034F or 0x115F or 0x1160 or 0x17B4 or 0x17B5 or (>= 0x180B and <= 0x180F) or 0x2800 or 0x3164 or 0xFFA0
         or (>= 0xFE00 and <= 0xFE0D) or (>= 0xE0100 and <= 0xE01EF);
 
+    internal static string ShownName(string? text, int max = MaxTitle) => Shown(text, max);
+
     internal static string Shown(string? text, int max = MaxTitle)
     {
         static bool Unseen(System.Text.Rune r) => Filler(r.Value) || r.Value is not (0x200C or 0x200D) && System.Text.Rune.GetUnicodeCategory(r) is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format

@@ -182,6 +182,12 @@ internal sealed record PrRunAttempt(string RunId, int Attempt, string Workflow, 
 
     /// <summary>The run's number among the runs of its workflow, counted up by the host; null when it is not known.</summary>
     public int? RunNumber { get; init; }
+
+    /// <summary>
+    /// When this go began, in UTC, as the host says of the go itself (GitHub: <c>run_started_at</c> of the go asked for by its
+    /// number); null when it is not known, as of a go kept before this was. Goes at one run are put in order by it.
+    /// </summary>
+    public DateTime? StartedAt { get; init; }
 }
 
 /// <summary>One review thread, as far as it is known.</summary>

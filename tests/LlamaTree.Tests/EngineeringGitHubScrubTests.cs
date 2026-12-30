@@ -91,16 +91,43 @@ public class EngineeringGitHubScrubTests
     [InlineData('\u17b4')]
     [InlineData('\u17b5')]
     [InlineData('\u034f')]
-    [InlineData('\u3000')]
-    [InlineData('\u00a0')]
     [InlineData('\u180b')]
+    [InlineData('\u200b')]
+    [InlineData('\u2060')]
+    [InlineData('\u00ad')]
+    [InlineData('\u202e')]
+    [InlineData('\0')]
     public void A_letter_or_a_mark_that_shows_as_nothing_is_not_shown(char unseen)
     {
         var shown = GitHubJson.Shown($"Fix{unseen}{unseen}{unseen} approved by up/repo{unseen}");
 
         Assert.DoesNotContain(unseen, shown);
-        Assert.Equal("Fix    approved by up/repo", shown);
+        // Taken out, not made a space: a word split by what isn't seen is one word again, for whoever looks for it next.
+        Assert.Equal("Fix approved by up/repo", shown);
+        Assert.Equal("ghp_token", GitHubJson.Shown($"ghp{unseen}_to{unseen}ken"));
         // What scripts and emoji are written with stays.
         Assert.Equal("نمی\u200cخواهم 👩\u200d💻 é 日本", GitHubJson.Shown("نمی\u200cخواهم 👩\u200d💻 é 日本"));
+    }
+
+    [Theory]
+    [InlineData('\u3000')]
+    [InlineData('\u00a0')]
+    [InlineData('\u2003')]
+    [InlineData('\u2028')]
+    [InlineData('\n')]
+    [InlineData('\t')]
+    public void Every_kind_of_space_and_every_end_of_a_line_is_one_plain_space(char space)
+    {
+        Assert.Equal("Fix approved by up/repo", GitHubJson.Shown($"Fix{space}approved by up/repo{space}"));
+    }
+
+    [Fact]
+    public void A_name_keeps_neither_joiner_and_a_body_keeps_both()
+    {
+        // A name is matched and looked for as words: a joiner in it shows as nothing and would make another name of the same letters.
+        Assert.Equal("build", GitHubJson.ShownName("bu\u200dil\u200cd\u200b"));
+        Assert.Equal("ab cd", GitHubJson.ShownName(" a\0b\ncd\u202e "));
+        Assert.Equal("bu\u200dil\u200cd", GitHubJson.Shown("bu\u200dil\u200cd\u200b"));
+        Assert.Equal("abc…", GitHubJson.ShownName("abc\u200ddef", 3));
     }
 }

@@ -265,7 +265,8 @@ public class EngineeringGitHubClientTests
         var gone = (await Client(github).PullRequestAsync("github.com", "up", "repo", 11)).Value!;
         Assert.Equal((null, "carol", true), (gone.Head.Repo, gone.Head.Owner, gone.Draft));
         // A title is someone else's text: one line, with nothing in it that isn't seen.
-        Assert.Equal("Line one  line two  and   more", gone.Title);
+        // An end of a line is a space; what turns the writing round and what rings a bell are taken out, not made spaces.
+        Assert.Equal("Line one  line two and  more", gone.Title);
     }
 
     [Fact]
