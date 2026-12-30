@@ -48,15 +48,25 @@ public class EngineeringApplicationSpecFourthReviewTests
     [Fact]
     public void A_change_of_the_kind_of_work_is_marked_whichever_way_it_goes_because_the_judge_then_gives_the_same_evidence_another_verdict()
     {
-        // The judge: the application does not do what the scenario asks, on the starting commit and on the result alike. As a feature that is a
-        // failure of the change; as a refactor it is something the starting commit did too, and is not held against the change.
-        string Judged(string intent)
+        // The judge, on the same evidence under each kind of work. Three things seen, and between them every two kinds are judged apart.
+        (string Feature, string Refactor, string BugFix) Judged(bool holdsOnResult, bool holdsOnStarting)
         {
-            var pinned = Pinned(intent);
-            AppEvidence[] Twice(AppTarget target, string go) => [Seen(pinned, target, go + "-1", (Status, "201"), (Count, "2")), Seen(pinned, target, go + "-2", (Status, "201"), (Count, "2"))];
-            return Only(Judge(pinned, Candidate(), Twice(Candidate(), "go"), Twice(Starting(), "base"))).State;
+            string As(string intent)
+            {
+                var pinned = Pinned(intent);
+                AppEvidence[] Twice(AppTarget target, string go, bool holds) => holds
+                    ? [Seen(pinned, target, go + "-1"), Seen(pinned, target, go + "-2")]
+                    : [Seen(pinned, target, go + "-1", (Status, "201"), (Count, "2")), Seen(pinned, target, go + "-2", (Status, "201"), (Count, "2"))];
+                return Only(Judge(pinned, Candidate(), Twice(Candidate(), "go", holdsOnResult), Twice(Starting(), "base", holdsOnStarting))).State;
+            }
+            return (As(AppIntent.Feature), As(AppIntent.Refactor), As(AppIntent.BugFix));
         }
-        Assert.Equal((AppFact.Failed, AppFact.Inconclusive, AppFact.Failed), (Judged(AppIntent.Feature), Judged(AppIntent.Refactor), Judged(AppIntent.BugFix)));
+        // It holds on the result and failed on the commit the run started from: a feature and a bug fix hold, and a refactor shows no behaviour that was kept.
+        Assert.Equal((AppFact.Passed, AppFact.Inconclusive, AppFact.Passed), Judged(holdsOnResult: true, holdsOnStarting: false));
+        // It holds on both: a feature and a refactor hold, and a bug fix shows no bug.
+        Assert.Equal((AppFact.Passed, AppFact.Passed, AppFact.Inconclusive), Judged(holdsOnResult: true, holdsOnStarting: true));
+        // It fails the same way on both: only a bug fix owes it (a feature would for a scenario written for this run, which a scenario that is being changed is not).
+        Assert.Equal((AppFact.Inconclusive, AppFact.Inconclusive, AppFact.Failed), Judged(holdsOnResult: false, holdsOnStarting: false));
 
         // So the store shows every change of it as one an approval has to say it was shown, with what the judge then treats differently.
         foreach (var (from, to, mark) in new[]
@@ -75,7 +85,16 @@ public class EngineeringApplicationSpecFourthReviewTests
             var marked = Assert.Single(shown.Marked);
             Assert.Equal((from, to, "intent", mark), (from, to, marked.Where, marked.Mark));
             Assert.Contains("The kind of work decides how the same evidence is judged", marked.Why);
-            Assert.Contains(to == AppIntent.Refactor ? "a refactor has to hold on the commit the run started from" : to == AppIntent.BugFix ? "a bug fix has to fail on the commit the run started from" : "a feature only has to hold on the result", marked.Why);
+            // What it says of each of the two kinds is what the judge does above, and no more.
+            foreach (var kind in new[] { from, to })
+                Assert.Contains(kind switch
+                {
+                    AppIntent.Refactor => "a refactor has to hold on the commit the run started from and on the result: holding on the result alone shows no behaviour that was kept, and a failure the starting commit shows too is not held against the change",
+                    AppIntent.BugFix => "a bug fix has to fail on the commit the run started from and hold on the result: holding on both shows no fix, and a failure the starting commit shows too is the change's to put right",
+                    _ => "a feature has to hold on the result, whatever the commit the run started from showed, and a failure the starting commit shows too is the change's only for a scenario written for this run",
+                }, marked.Why);
+            Assert.DoesNotContain("a failure there is the change's whatever the starting commit shows", marked.Why);
+            Assert.EndsWith("The same evidence can hold as one and be held back, or fail, as the other.", marked.Why);
             // A designer who is not told approves nothing; told, the approval is kept as one that was.
             var silent = store.Approve(SecondDesigner, change.Id, shown.Identity, "approval-2", trusted, place.Run.Now, weakens: false);
             Assert.Equal((from, to, AppRefused.Weakens), (from, to, Refused(silent)));
