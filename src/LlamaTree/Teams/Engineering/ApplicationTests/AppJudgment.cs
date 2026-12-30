@@ -64,6 +64,8 @@ internal static class AppReason
     public const string NoLongerSeen = "noLongerSeen";
     /// <summary>Go after go was started at it and none went whole: more of the same settles nothing.</summary>
     public const string NeverWhole = "neverWhole";
+    /// <summary>In go after go the application ended while its driver was running, and none went whole: the driver can end the application itself, so the host's word for it shows nothing of the change.</summary>
+    public const string EndedUnderDriver = "endedUnderDriver";
 
     // ---- the scenario and what was asked ----
     /// <summary>The scenario is not pinned and approved, or its driver can't be given it: evidence can't be of it.</summary>
@@ -118,6 +120,7 @@ internal static class AppReason
         Trouble => "The host saw the application not run as it should in a go.",
         NoLongerSeen => "Something the commit the run started from showed is no longer seen on the result.",
         NeverWhole => "Go after go was started and none went whole.",
+        EndedUnderDriver => "The application ended each time while its driver was running.",
         NotApproved => "The scenario is not approved as it would have to be.",
         DuplicateScenario => "Two scenarios were given under one name.",
         TargetNotSaid => "What was asked about is not said exactly.",
@@ -218,8 +221,14 @@ internal sealed record AppRepair(bool Eligible, string Code, string Why, IReadOn
 /// <summary>How the host itself saw an application not run as it should, apart from anything a driver delivered.</summary>
 internal static class AppHostTrouble
 {
-    /// <summary>The application ended while its driver was at it.</summary>
+    /// <summary>The application ended with no driver running.</summary>
     public const string Ended = "ended";
+    /// <summary>
+    /// The application ended while its driver was running. A driver is given the application's process and can end
+    /// it, so this is never by itself a finding against the result, however often it is seen: it is none of
+    /// <see cref="All"/>. (The name is this file's until the session host has its own word for it.)
+    /// </summary>
+    public const string EndedUnderDriver = "endedUnderDriver";
     /// <summary>It was started and never became ready.</summary>
     public const string NotReady = "notReady";
     /// <summary>The driver's time ran out with the application no longer answering.</summary>

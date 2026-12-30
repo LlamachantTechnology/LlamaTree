@@ -152,6 +152,66 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(waiting));
     }
 
+    // ---- an application that ended while its driver ran: the driver can end it itself ----
+
+    [Fact]
+    public void An_application_that_ended_while_its_driver_ran_is_never_by_that_a_failure_of_the_change()
+    {
+        const string under = AppHostTrouble.EndedUnderDriver;
+        Assert.DoesNotContain(under, AppHostTrouble.All);
+        // The starting commit ran after the goes that went wrong: with any word that counts, this is the change's failure.
+        var before = Starting().Go(Feature, "base-1", 9);
+        AppEvidence[] held = [Seen(Feature, before, "base-1")];
+        static AppTarget Goes(AppPinned pinned, int goes, string trouble) => Enumerable.Range(1, goes).Aggregate(Candidate(), (t, i) => t.Troubled(pinned, "go-" + i, trouble, i));
+        var ended = Only(Asked(Feature, Goes(Feature, 2, AppHostTrouble.Ended), [], before, held));
+        Assert.Equal((AppFact.Failed, true), (ended.State, ended.Repair.Eligible));
+        Assert.Contains("the application ended with no driver running", ended.Explanation);
+
+        // Under the driver it is nothing against the change, in go after go: no finding, no key, and it is run again.
+        foreach (var goes in new[] { 1, 2, 3 })
+        {
+            var twice = Only(Asked(Feature, Goes(Feature, goes, under), [], before, held));
+            Assert.True(twice.State == AppFact.Inconclusive, $"{goes}: {twice.State}");
+            Assert.Empty(twice.Findings);
+            Assert.DoesNotContain(AppReason.DoesNotRun, Codes(twice));
+            Assert.Equal((false, AppRepairCode.Infrastructure, true, null), (twice.Repair.Eligible, twice.Repair.Code, twice.Repair.Retry, twice.Key));
+            Assert.Contains("ended while its driver was running", twice.Explanation);
+        }
+        // Nor beside an end with no driver running: two words are not one thing seen twice.
+        var two = Only(Asked(Feature, Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended, 1).Troubled(Feature, "go-2", under, 2), [], before, held));
+        Assert.Equal((AppFact.Inconclusive, false), (two.State, two.Repair.Eligible));
+        Assert.Empty(two.Findings);
+        // And a bug fix owes nothing by it where the starting commit shows the same.
+        var same = Enumerable.Range(1, 2).Aggregate(Starting(), (t, i) => t.Troubled(BugFix, "base-" + i, under, i));
+        var owed = Only(Asked(BugFix, Enumerable.Range(1, 2).Aggregate(Candidate(), (t, i) => t.Troubled(BugFix, "go-" + i, under, i + 2)), [], same, []));
+        Assert.Equal((AppFact.Inconclusive, false), (owed.State, owed.Repair.Eligible));
+        Assert.Empty(owed.Findings);
+
+        // A go that held beside one in which the application ended under its driver: two things that don't agree, for a person, and no pass.
+        foreach (var first in new[] { true, false })
+        {
+            var mixed = first ? Candidate().Go(Feature, "go-1", 1).Troubled(Feature, "go-2", under, 2) : Candidate().Troubled(Feature, "go-2", under, 1).Go(Feature, "go-1", 2);
+            var beside = Only(Asked(Feature, mixed, [Seen(Feature, mixed, "go-1")], before, held));
+            Assert.True(beside.State == AppFact.Inconclusive, $"{first}: {beside.State}");
+            Assert.Contains(AppReason.Contradictory, Codes(beside));
+            Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(beside));
+        }
+
+        // After four goes with none whole it is a person's, with what was seen each time said for itself.
+        var four = Only(Asked(Feature, Goes(Feature, AppJudge.Patience, under), [], before, held));
+        Assert.Equal(AppFact.Inconclusive, four.State);
+        Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(four));
+        Assert.Contains(AppReason.EndedUnderDriver, Codes(four));
+        Assert.DoesNotContain(AppReason.NeverWhole, Codes(four));
+        Assert.Empty(four.Findings);
+        Assert.Contains("ended each time while its driver was running", four.Explanation);
+        // Four goes that went wrong in other ways too are only four goes with none whole.
+        var other = Only(Asked(Feature, Goes(Feature, 3, under).Troubled(Feature, "go-4", AppHostTrouble.Other, 4), [], before, held));
+        Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(other));
+        Assert.Contains(AppReason.NeverWhole, Codes(other));
+        Assert.DoesNotContain(AppReason.EndedUnderDriver, Codes(other));
+    }
+
     // ---- J-3: what the kind of work owes where the application didn't run before either ----
 
     [Fact]

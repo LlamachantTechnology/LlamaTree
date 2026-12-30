@@ -144,7 +144,7 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         Assert.Equal(("application/ended", 2), (finding.Name, finding.Seen));
         Assert.Equal("application/ended", result.Fact.Assertion);
         Assert.Contains("application/ended", result.KeyParts);
-        Assert.Contains("ended while its driver was at it", result.Explanation);
+        Assert.Contains("the application ended with no driver running", result.Explanation);
         Assert.Equal(NextAction.Repair, Decide(judgment).Next);
         // The same with nothing delivered at all: it is the host's word, and needs nobody else's.
         var quiet = Only(Asked(Feature, target, [], before, held));
