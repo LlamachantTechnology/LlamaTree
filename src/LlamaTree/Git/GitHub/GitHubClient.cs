@@ -25,7 +25,8 @@ internal sealed record GitHubClientOptions
 /// Reads from GitHub's API, from LlamaTree itself and never from a worker. Every request is a GET, over HTTPS,
 /// to the API host of a host on the list (<see cref="GitHubClientOptions.ApiHosts"/>) and to nowhere else, but for one:
 /// which review threads are resolved is said only by the GraphQL API, which is asked by POST, and is asked that one
-/// question and no other (<see cref="ReviewThreadsAsync"/>). An address
+/// question, and for a thread of more than a hundred comments one more, and no other (<see cref="ReviewThreadsAsync"/>,
+/// <see cref="ThreadCommentsAsync"/>). An address
 /// is made here from names that were checked; the only one taken from an answer is the next page of what is being read,
 /// and only when it is that (<see cref="ReadAsync"/>); a redirect is never followed; no more than
 /// a limit is read, for no longer than a limit. The credential comes from <see cref="IGitCredentials"/> without ever
@@ -133,7 +134,7 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     /// <summary>The words of the one question asked of GitHub's GraphQL API. It reads; there is no other.</summary>
     internal const string ReviewThreadsQuery =
         "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){id reviewThreads(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} "
-        + "nodes{id isResolved isOutdated comments(first:100){totalCount nodes{databaseId}}}}}}}";
+        + "nodes{id isResolved isOutdated comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{databaseId}}}}}}}";
 
     /// <summary>
     /// The words of the second question asked of GitHub's GraphQL API: the comments of one review thread after the first hundred, a
@@ -167,25 +168,54 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
         return Page(await SendAsync(host, HttpMethod.Post, "/graphql", null, body, ct, only), null);
     }
 
+    /// <summary>
+    /// A further page of one review thread's comments (<see cref="ThreadCommentsQuery"/>, word for word), by the thread's id as GitHub
+    /// gave it and where the page before ended: both of plain characters only, checked here and again as the body is about to be
+    /// sent (<see cref="TheQuestion"/>). Not asked without a credential.
+    /// </summary>
+    public async Task<GitHubPage> ThreadCommentsAsync(string host, string thread, string? after, CancellationToken ct = default, string? only = null)
+    {
+        if (!NodeId(thread) || !Cursor(after))
+            return new(GitHubStatus.NameRefused, "Nothing was asked: an id or a cursor in the question is not one LlamaTree sends.", null, null, null, 0, Anonymous);
+        var body = new System.Text.Json.Nodes.JsonObject
+        {
+            ["query"] = ThreadCommentsQuery,
+            ["variables"] = new System.Text.Json.Nodes.JsonObject { ["id"] = thread, ["after"] = after },
+        }.ToJsonString();
+        return Page(await SendAsync(host, HttpMethod.Post, "/graphql", null, body, ct, only), null);
+    }
+
+    /// <summary>An id GitHub's GraphQL API gave a thing, as far as one is sent back to it: plain characters, as a cursor is.</summary>
+    private static bool NodeId(string? id) => id != null && Cursor(id);
+
     private static bool Cursor(string? after) => after == null || after.Length is > 0 and <= 200 && after.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/' or '=' or '_' or '-' or ':');
 
     /// <summary>
-    /// Whether <paramref name="body"/> is the one thing that is ever sent by POST: an object of exactly "query", which is
-    /// <see cref="ReviewThreadsQuery"/> letter for letter (constant words that begin "query("), and "variables", which is exactly an
-    /// owner's name, a repository's name, a number above zero and a cursor or null, each as LlamaTree checks them. Anything else is not sent.
+    /// Whether <paramref name="body"/> is one of the two things that are ever sent by POST: an object of exactly "query" and
+    /// "variables", where the query is <see cref="ReviewThreadsQuery"/> or <see cref="ThreadCommentsQuery"/> letter for letter (constant
+    /// words that begin "query("), and the variables are exactly that question's own: an owner's name, a repository's name, a number
+    /// above zero and a cursor or null for the first; a thread's id and a cursor or null for the second, each as LlamaTree checks
+    /// them. Anything else is not sent.
     /// </summary>
     internal static bool TheQuestion(string? body)
     {
-        if (body == null || !ReviewThreadsQuery.StartsWith("query(", StringComparison.Ordinal)) return false;
+        if (body == null) return false;
         try
         {
             using var doc = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 4 });
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
             var parts = doc.RootElement.EnumerateObject().ToList();
-            if (parts is not [{ Name: "query", Value.ValueKind: JsonValueKind.String }, { Name: "variables", Value.ValueKind: JsonValueKind.Object }] || parts[0].Value.GetString() != ReviewThreadsQuery) return false;
-            return parts[1].Value.EnumerateObject().ToList() is [{ Name: "owner", Value.ValueKind: JsonValueKind.String } owner, { Name: "name", Value.ValueKind: JsonValueKind.String } name, { Name: "number", Value.ValueKind: JsonValueKind.Number } number, { Name: "after" } after]
-                && GitHubNames.Owner(owner.Value.GetString()) && GitHubNames.Repo(name.Value.GetString()) && number.Value.TryGetInt32(out var n) && n > 0
-                && (after.Value.ValueKind == JsonValueKind.Null || after.Value.ValueKind == JsonValueKind.String && after.Value.GetString() is { } cursor && Cursor(cursor));
+            if (parts is not [{ Name: "query", Value.ValueKind: JsonValueKind.String }, { Name: "variables", Value.ValueKind: JsonValueKind.Object }]) return false;
+            var asked = parts[0].Value.GetString();
+            if (asked == null || !asked.StartsWith("query(", StringComparison.Ordinal)) return false;
+            var values = parts[1].Value.EnumerateObject().ToList();
+            static bool After(JsonElement after) => after.ValueKind == JsonValueKind.Null || after.ValueKind == JsonValueKind.String && after.GetString() is { } cursor && Cursor(cursor);
+            if (asked == ReviewThreadsQuery)
+                return values is [{ Name: "owner", Value.ValueKind: JsonValueKind.String } owner, { Name: "name", Value.ValueKind: JsonValueKind.String } name, { Name: "number", Value.ValueKind: JsonValueKind.Number } number, { Name: "after" } after]
+                    && GitHubNames.Owner(owner.Value.GetString()) && GitHubNames.Repo(name.Value.GetString()) && number.Value.TryGetInt32(out var n) && n > 0 && After(after.Value);
+            if (asked == ThreadCommentsQuery)
+                return values is [{ Name: "id", Value.ValueKind: JsonValueKind.String } id, { Name: "after" } from] && NodeId(id.Value.GetString()) && After(from.Value);
+            return false;
         }
         catch (JsonException) { return false; }
     }
@@ -286,7 +316,7 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     }
 
     /// <summary>
-    /// One request: a GET, or the one POST there is (<see cref="ReviewThreadsAsync"/>), of <paramref name="pathAndQuery"/>
+    /// One request: a GET, or one of the two POSTs there are (<see cref="TheQuestion"/>), of <paramref name="pathAndQuery"/>
     /// on the API host of <paramref name="host"/>.
     /// </summary>
     private async Task<Raw> SendAsync(string host, HttpMethod method, string pathAndQuery, GitHubCondition? unless, string? body, CancellationToken ct, string? must = null)
@@ -362,7 +392,10 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
                     DateTimeOffset? reset = after != null && int.TryParse(after, NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) && seconds is >= 0 and <= 86400 * 7 ? Time.GetUtcNow().AddSeconds(seconds)
                         : none && long.TryParse(Header(response, "x-ratelimit-reset"), NumberStyles.None, CultureInfo.InvariantCulture, out var epoch) && epoch is > 0 and < 253402300800 ? DateTimeOffset.FromUnixTimeSeconds(epoch)
                         : null;
-                    return Ended(GitHubStatus.RateLimited, "GitHub was asked too often." + (reset is { } at ? $" It says to ask again at {at.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC." : " It didn't say when to ask again."), reset);
+                    // A time that is past already says "now": never a time before the asking, which nothing can wait for.
+                    if (reset is { } said && said < Time.GetUtcNow()) reset = Time.GetUtcNow();
+                    // Written the one way whatever the machine's language and calendar are.
+                    return Ended(GitHubStatus.RateLimited, "GitHub was asked too often." + (reset is { } at ? $" It says to ask again at {at.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)} UTC." : " It didn't say when to ask again."), reset);
                 }
                 // A 403 with no word of a limit in its headers. GitHub sends one for a credential that may not read this, and also for
                 // asking too fast (its secondary limits) when it leaves the headers out. Only its text differs, and that is not taken as fact.
@@ -492,6 +525,18 @@ internal sealed record GitHubResource
 
     /// <summary>How many things a page holds at most (<c>per_page</c> in <see cref="Query"/>); GitHub's own thirty where the question doesn't say.</summary>
     public int PerPage => Query.Split('&').Select(p => p.Split('=')).FirstOrDefault(p => p is ["per_page", _]) is [_, var said] && int.TryParse(said, NumberStyles.None, CultureInfo.InvariantCulture, out var count) && count > 0 ? count : 30;
+
+    /// <summary>
+    /// The same list asked for in pages of <paramref name="perPage"/> things, for one whose page of more is a larger answer than is
+    /// read; null when it is one thing, when its question names no page size, or when its pages are that small already.
+    /// </summary>
+    public GitHubResource? Smaller(int perPage)
+    {
+        const string size = "per_page=";
+        if (Single || perPage <= 0 || perPage >= PerPage || !Query.Split('&').Any(p => p.StartsWith(size, StringComparison.Ordinal))) return null;
+        var query = string.Join('&', Query.Split('&').Select(p => p.StartsWith(size, StringComparison.Ordinal) ? size + perPage.ToString(CultureInfo.InvariantCulture) : p));
+        return new(Name, Owner, Repo, Tail, query, Items, Single) { RepositoryId = RepositoryId };
+    }
 
     /// <summary>The first page: path and query.</summary>
     public string First => $"/repos/{Owner}/{Repo}{Tail}{(Query.Length > 0 ? "?" + Query : "")}";
