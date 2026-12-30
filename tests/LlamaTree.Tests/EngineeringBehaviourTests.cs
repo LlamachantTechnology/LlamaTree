@@ -241,6 +241,46 @@ public class EngineeringBehaviourTests
         Assert.Equal(["base 1 1", "weakened 0 1", "constant 0 1", "fixed 0 0"], lines.Select(l => $"{l[0]} {l[2]} {l[3]}"));
     }
 
+    // ---------------------------------------------------------------- an evaluator that tries only some of the examples
+
+    /// <summary>The evaluator for two kept examples, "adjacent" and "contained". <paramref name="both"/>: whether it tries the second at all.</summary>
+    private static string TwoExamples(bool both) => $"""
+        <Project>
+          <Target Name="Accept">
+            <MSBuild Projects="$(Checkout)/booking.proj" Targets="Overlap" Properties="A=9;B=10;C=10;D=11"><Output TaskParameter="TargetOutputs" ItemName="Adjacent" /></MSBuild>
+            <Error Condition="'@(Adjacent)' != 'false'" Code="ACCEPT" Text="adjacent" />
+        {(both ? "    <MSBuild Projects=\"$(Checkout)/booking.proj\" Targets=\"Overlap\" Properties=\"A=9;B=12;C=10;D=11\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"Contained\" /></MSBuild>\n    <Error Condition=\"'@(Contained)' != 'true'\" Code=\"ACCEPT\" Text=\"contained\" />\n" : "")}  </Target>
+        </Project>
+
+        """;
+
+    private static readonly AcceptanceExample[] Two = [new("adjacent", "9-10 and 10-11 don't overlap"), new("contained", "9-12 and 10-11 overlap")];
+
+    /// <summary>
+    /// Two examples are kept, and the evaluator tries only the first. The work makes that one hold by never finding an
+    /// overlap at all, so the second, which nobody tried, is wrong. The evaluator ends well: that is all it shows.
+    /// It is not "all 2 kept examples hold", which nothing looked at. (It was said so: ending with 0 was a pass of
+    /// every example the person kept, however many the evaluator tried.)
+    /// </summary>
+    [Fact]
+    public async Task An_evaluator_that_tries_one_of_two_examples_isnt_said_to_show_that_both_hold()
+    {
+        using var f = new Fixture();
+        f.Repo.Commit(("booking.proj", Booking(null)));   // never an overlap: "adjacent" holds, and "contained" doesn't
+        var (commit, tree) = (f.Head(), f.Tree());
+        var partial = f.Sets.Keep(Fixture.Run, AcceptanceKind.Feature, commit, Command, Two, [("acceptance.proj", TwoExamples(both: false))], [], [f.Repo.Root]);
+        var ran = await f.Runner.RunAsync(Fixture.Run, partial, f.Repo.Root, commit, tree, BehaviourRole.Candidate);
+        Assert.True(ran.ExitCode == 0, f.Store.ReadArtifact(Fixture.Run, ran.LogRef ?? "none"));   // the control: the evaluator ended well
+        var said = AcceptanceRules.Judge(partial, [ran], tree);
+        Assert.True(said.State != OriginState.Shown && !said.Why.Contains("kept examples hold"), $"an evaluator that tried one example of two is said to show: {said.State}: {said.Why}");
+
+        // The control: an evaluator that tries both finds the one that is wrong, by name.
+        var whole = f.Sets.Keep(Fixture.Run, AcceptanceKind.Feature, commit, Command, Two, [("acceptance.proj", TwoExamples(both: true))], [], [f.Repo.Root], "Both are tried.");
+        var found = await f.Runner.RunAsync(Fixture.Run, whole, f.Repo.Root, commit, tree, BehaviourRole.Candidate);
+        Assert.True((found.Outcome, found.Example) == (BehaviourOutcome.FailedExpectation, "contained"), found.Message);
+        Assert.Equal(OriginState.Contradicted, AcceptanceRules.Judge(whole, [found], tree).State);
+    }
+
     // ---------------------------------------------------------------- what counts as showing the behaviour
 
     private static AcceptanceSet Set(string kind, string evaluator = "e1", string examples = "x1", int version = 1) =>
