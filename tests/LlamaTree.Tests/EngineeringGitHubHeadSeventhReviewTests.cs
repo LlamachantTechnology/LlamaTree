@@ -358,6 +358,165 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         Assert.Null(await PullRequestHeads.ParentsAsync(f.Options, repo, two));
         Assert.Null(await PullRequestHeads.TreeAsync(f.Options, repo, two));
     }
+    // ---- N5 to N9: what a resolution may be, and what is shown of it ----
+
+    /// <summary>
+    /// A conflict in a.txt: both sides begin with <paramref name="start"/> (on the branch the pull request is into),
+    /// the target then has <paramref name="ours"/> and the candidate <paramref name="theirs"/>. A content that begins
+    /// "mode:100755:" is a file that may be run. Null for a side or the start: no such file there.
+    /// </summary>
+    private async Task<(PullRequestCombination Combination, string Candidate)> ConflictAsync(string id, string? start, string ours, string theirs, string path = "a.txt")
+    {
+        string OnMain(string? content)
+        {
+            var commit = f.CommitOn(f.Seed, f.Git(f.Seed, "rev-parse", "refs/heads/main"), (path, content));
+            f.Git(f.Seed, "update-ref", "refs/heads/main", commit);
+            f.Git(f.Seed, "push", "-q", "origin", "refs/heads/main:refs/heads/main");
+            return commit;
+        }
+        var began = OnMain(start);
+        var head = f.CommitOn(f.Seed, began, ("pr.txt", "the pull request's own change\n"));
+        f.Git(f.Seed, "push", "-q", "--force", "origin", head + ":refs/heads/fix");
+        var target = OnMain(ours);
+        await f.TrustAsync();
+        var fetch = await w.FetchAsync(f.Owner, Run, "p" + id, f.Source(head, target));
+        Assert.True(fetch.Ok, fetch.Status + ": " + fetch.Message);
+        var candidate = f.CommitOn(f.Owner, head, (path, theirs));
+        var combination = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c" + id, fetch.Pins!, candidate);
+        Assert.True(combination.State == CombinationState.Conflict, combination.State + ": " + combination.Note);
+        return (combination, candidate);
+    }
+
+    private Task<PullRequestCombination> ResolveAsync(PullRequestCombination combination, string candidate, string content, string id, string path = "a.txt") =>
+        PullRequestCombinations.ResolveAsync(w, f.Owner, combination, f.CommitOn(f.Owner, candidate, (path, content)), new ResolutionGrant([path]), id: id);
+
+    private static string Body(string last) => "SAFE_looking_function()\n" + string.Concat(Enumerable.Range(1, 12).Select(i => $" line {i}\n")) + last;
+
+    [Theory]
+    [InlineData(null, null, false)]
+    [InlineData("diff.default.xfuncname", "^SAFE.*$", false)]
+    [InlineData("diff.default.xfuncname", "^SAFE.*$", true)]
+    [InlineData("core.abbrev", "5", false)]
+    public async Task A_shown_diff_says_where_a_change_is_by_numbers_alone_and_names_objects_in_full(string? key, string? value, bool personal)
+    {
+        var (combination, candidate) = await ConflictAsync("1", Body("4\n"), Body("5\n"), Body("7\n"));
+        if (key != null) if (personal) f.Git(f.Owner, "config", "--file", f.Global, key, value!); else f.Git(f.Owner, "config", key, value!);
+        await f.TrustAsync();
+
+        var taken = await ResolveAsync(combination, candidate, Body("5 and 7\n"), "c1");
+
+        Assert.True(taken.State == CombinationState.Resolved, taken.Note);
+        var diff = taken.Explanation!.Split('\n');
+        var headings = diff.Where(l => l.StartsWith("@@", StringComparison.Ordinal)).ToList();
+        Assert.NotEmpty(headings);
+        Assert.All(headings, l => Assert.Matches(@"^@@@ -\d+(,\d+)? -\d+(,\d+)? \+\d+(,\d+)? @@@$", l));
+        Assert.DoesNotContain(diff, l => l.StartsWith("@@", StringComparison.Ordinal) && l.Contains("SAFE", StringComparison.Ordinal));
+        Assert.All(diff.Where(l => l.StartsWith("index ", StringComparison.Ordinal)), l => Assert.Matches(@"^index [0-9a-f]{40},[0-9a-f]{40}\.\.[0-9a-f]{40}( \d+)?$", l));
+        Assert.Contains(diff, l => l.StartsWith("index ", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("diff.default.xfuncname", "^SAFE.*$")]
+    [InlineData("core.abbrev", "5")]
+    public async Task A_carried_changes_diff_says_where_a_change_is_by_numbers_alone_and_names_objects_in_full(string? key, string? value)
+    {
+        await f.TrustAsync();
+        var first = await w.FetchAsync(f.Owner, Run, "p1", f.Source(f.Rewrite(("c.txt", Body("1\n")))));
+        Assert.True(first.Ok, first.Message);
+        var candidate = f.CommitOn(f.Owner, first.Pins!.Head.Commit, ("c.txt", Body("2\n")));
+        var again = await w.FetchAsync(f.Owner, Run, "p2", f.Source(f.Rewrite(("c.txt", Body("1\n")), ("a.txt", "8\n"))));
+        Assert.True(again.Ok, again.Message);
+        if (key != null) f.Git(f.Owner, "config", key, value!);
+        await f.TrustAsync();
+
+        var carried = await PullRequestCombinations.CarryAsync(w, f.Owner, Run, "p2", first.Pins!, candidate, again.Pins!);
+
+        Assert.True(carried.Status == CarryStatus.Carried, carried.Message);
+        var diff = carried.Diff!.Split('\n');
+        Assert.Contains("@@ -11,4 +11,4 @@", diff);
+        Assert.DoesNotContain(diff, l => l.StartsWith("@@", StringComparison.Ordinal) && l.Contains("SAFE", StringComparison.Ordinal));
+        Assert.All(diff.Where(l => l.StartsWith("index ", StringComparison.Ordinal)), l => Assert.Matches(@"^index [0-9a-f]{40}\.\.[0-9a-f]{40}( \d+)?$", l));
+        Assert.Contains(diff, l => l.StartsWith("index ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_proposal_that_drops_what_one_side_did_to_whether_the_file_may_be_run_is_a_persons()
+    {
+        // The target made the file one that may be run and changed its text; the candidate changed its text only. Git merged the mode by itself.
+        var (combination, candidate) = await ConflictAsync("1", "4\n", "mode:100755:5\n", "7\n");
+        Assert.Equal(("100755", "100644"), (combination.Conflicts[0].OursMode, combination.Conflicts[0].TheirsMode));
+
+        var dropped = await ResolveAsync(combination, candidate, "5 and 7\n", "c1");
+        Assert.Equal(CombinationState.Conflict, dropped.State);
+        Assert.Equal([HumanReview.BeyondConflict], dropped.Review);
+        Assert.Contains("may be run", dropped.Note);
+
+        var kept = await ResolveAsync(combination, candidate, "mode:100755:5 and 7\n", "c1b");
+        Assert.True(kept.State == CombinationState.Resolved, kept.Note);
+    }
+
+    [Fact]
+    public async Task Where_git_marked_no_place_in_a_file_in_conflict_its_text_is_what_git_merged_or_a_persons()
+    {
+        // Both sides add the file with the same text; one of them as a file that may be run. No line is in conflict.
+        var (combination, candidate) = await ConflictAsync("1", null, "mode:100755:the same on both sides\n", "the same on both sides\n", "tools-run");
+        var path = Assert.Single(combination.Conflicts);
+
+        var other = await ResolveAsync(combination, candidate, "something nobody wrote\n", "c1", "tools-run");
+        Assert.Equal(CombinationState.Conflict, other.State);
+        Assert.True(other.Review.Count > 0, other.Note);
+        Assert.Null(other.Commit);
+        // Whether it is taken at all is the plan's; where it is, only with the text git merged.
+        var same = await ResolveAsync(combination, candidate, "mode:100755:the same on both sides\n", "c1b", "tools-run");
+        if (path.Human.Count == 0) Assert.True(same.State == CombinationState.Resolved, same.Note);
+        if (same.State != CombinationState.Resolved) Assert.DoesNotContain(HumanReview.BeyondConflict, same.Review);
+        Assert.Contains(other.Review, r => r == HumanReview.BeyondConflict || path.Human.Contains(r));
+    }
+
+    private static string Two(string first, string second, string between = "") =>
+        first + string.Concat(Enumerable.Range(1, 8).Select(i => $"kept line {i}\n")) + between + second + "the end\n";
+
+    [Fact]
+    public async Task Every_place_git_marked_is_listed_with_which_side_was_taken_and_what_stands_there_now()
+    {
+        var (combination, candidate) = await ConflictAsync("1", Two("4\n", "x4\n"), Two("5\n", "x5\nx5 more\n"), Two("7\n", "x7\n"));
+
+        // The first place settled by the target's side whole, which the diff against both sides shows nothing of; the second by something of both.
+        var taken = await ResolveAsync(combination, candidate, Two("5\n", "x5 and x7\n"), "c1");
+
+        Assert.True(taken.State == CombinationState.Resolved, taken.Note);
+        var shown = taken.Explanation!;
+        Assert.Contains("a.txt, place 1 of 2 (line 1 of the target's file, line 1 of the candidate's): the target's side taken", shown);
+        Assert.Contains("a.txt, place 2 of 2 (lines 10 to 11 of the target's file, line 10 of the candidate's): mixed", shown);
+        Assert.Contains("    | x5 and x7", shown);
+        Assert.Contains("    | 5", shown);
+        Assert.Contains("diff --cc a.txt", shown);
+        Assert.True(shown.IndexOf("place 1 of 2", StringComparison.Ordinal) < shown.IndexOf("diff --cc", StringComparison.Ordinal));
+
+        var other = await ResolveAsync(combination, candidate, Two("5 and 7\n", "x7\n"), "c1b");
+        Assert.True(other.State == CombinationState.Resolved, other.Note);
+        Assert.Contains("place 2 of 2 (lines 10 to 11 of the target's file, line 10 of the candidate's): the candidate's side taken", other.Explanation);
+    }
+
+    [Fact]
+    public async Task Lines_between_two_places_git_marked_are_lines_git_merged_however_few_letters_they_have()
+    {
+        // Five lines with no letter or digit between the two places: git, merging commits, marks two places and leaves those lines as they are.
+        const string Between = "}\n\n---\n{\n***\n";
+        string File(string first, string second, string between = Between) => first + between + second + "the end\n";
+        var (combination, candidate) = await ConflictAsync("1", File("4\n", "x4\n"), File("5\n", "x5\n"), File("7\n", "x7\n"));
+        var left = f.Git(f.Owner, "show", combination.AutoTree + ":a.txt");
+        Assert.Equal(2, left.Split('\n').Count(l => l.StartsWith("<<<<<<< ", StringComparison.Ordinal)));
+
+        var changed = await ResolveAsync(combination, candidate, File("5 and 7\n", "x5 and x7\n", "}\n\n---\n{ /* and something nobody asked for */\n***\n"), "c1");
+        Assert.Equal(CombinationState.Conflict, changed.State);
+        Assert.Equal([HumanReview.BeyondConflict], changed.Review);
+
+        var honest = await ResolveAsync(combination, candidate, File("5 and 7\n", "x5 and x7\n"), "c1b");
+        Assert.True(honest.State == CombinationState.Resolved, honest.Note);
+        Assert.Contains("place 2 of 2", honest.Explanation);
+    }
 }
 
 /// <summary>What the sixth reading found of the one list and of a project's own lists; nothing here starts git.</summary>
