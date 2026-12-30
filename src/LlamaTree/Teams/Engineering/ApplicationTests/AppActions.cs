@@ -92,6 +92,8 @@ internal static class AppRefused
     /// <summary>That version is there already. Nothing kept is written over.</summary>
     public const string AlreadyThere = "already_there";
     public const string Busy = "busy", TooMany = "too_many";
+    /// <summary>Codes of what the review asks for, named here so that the tests of it compile; nothing answers with them yet.</summary>
+    public const string CapturedValue = "captured_value", Weakens = "weakens", ApprovalPending = "approval_pending", UnapprovedForRun = "unapproved_for_run", NotAsRecorded = "not_as_recorded", NotThereYet = "not_there_yet";
 }
 
 /// <summary>A refusal: the code (an <see cref="AppRefused"/> or a <see cref="FactProblem"/>) and why, in words.</summary>
@@ -641,8 +643,18 @@ internal static class AppActions
 /// character, an encoded "/" or "\", "script:" anywhere, and anything written to be filled in later. A part that is
 /// exactly "{name}" stands for the value an earlier step captured under that name, and is the only thing filled in.
 /// </summary>
+/// <summary>A shape only: text is given back as it is.</summary>
+internal static class AppText
+{
+    public static string Shown(string? text, int max = 2000) => text ?? "";
+}
+
 internal static class AppPaths
 {
+    /// <summary>Shapes only: nothing fills a captured value in yet.</summary>
+    public const int MaxRounds = 8, MaxCaptured = 200;
+    public static AppOutcome<Uri> Target(Uri origin, string path, IReadOnlyDictionary<string, string>? captured = null) => AppOutcome<Uri>.No(AppRefused.NotThereYet, "Nothing fills a captured value into a path yet.");
+
     /// <summary>The longest path.</summary>
     public const int Max = 2000;
 
@@ -768,6 +780,9 @@ internal static class AppPaths
 /// </summary>
 internal static class AppExpect
 {
+    /// <summary>A shape only: the reader and the comparison still each have their own idea of a whole number.</summary>
+    public static int? Whole(JsonElement value) => value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var n) ? n : null;
+
     public const string Exact = "exact", Any = "any";
 
     public static readonly IReadOnlyList<string> Types = ["string", "number", "boolean", "null", "object", "array"];

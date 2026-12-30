@@ -40,7 +40,7 @@ internal static class AppCleanupDuty
 /// system as that list and never as a line for a shell to take apart, so nothing in an argument is ever a second
 /// command.
 /// </summary>
-internal sealed record AppCommand(string Executable, IReadOnlyList<string> Arguments)
+internal sealed record AppCommand(string Executable, IReadOnlyList<string> Arguments, string? Digest = null)
 {
     /// <summary>The longest executable or argument, and the most arguments.</summary>
     public const int MaxText = 1000, MaxArguments = 100;
@@ -308,6 +308,7 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
         if (profile.Json(name).StartsWith('"')) throw new FactRefused(AppRefused.Shell, $"The profile's \"{name}\" {line}");
         var c = profile.Object(name);
         var executable = c.Text("executable", AppCommand.MaxText);
+        c.TextIfAny("digest", 80);   // a shape only: read and not yet held to anything
         var written = c.Json("arguments");
         if (written.StartsWith('"')) throw new FactRefused(AppRefused.Shell, $"The \"arguments\" of the profile's \"{name}\" {line}");
         using var arguments = JsonDocument.Parse(written);
@@ -406,8 +407,20 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
 }
 
 /// <summary>Where what is approved may be kept: never where the work is done.</summary>
+/// <summary>Shapes only: nothing looks at the file a profile starts yet.</summary>
+internal static class AppExecutables
+{
+    public static bool Native(string path) => false;
+    public static string? DigestOf(string path) => OriginPaths.HashOf(path) is { } hash ? "sha256:" + hash : null;
+    public static AppOutcome<AppFileRef> Resolve(string name, IEnumerable<string> checkouts, string? path = null) => AppOutcome<AppFileRef>.No(AppRefused.NotThereYet, "Nothing resolves a name yet.");
+}
+
 internal static class AppPlaces
 {
+    /// <summary>Shapes only: the folders are the ones passed, compared as before.</summary>
+    public static bool Within(string path, string folder) => OriginPaths.Inside(path, folder);
+    public static IReadOnlyList<string> Known(IEnumerable<string> checkouts) => [.. checkouts];
+
     /// <summary>
     /// Why <paramref name="folder"/> is no place to keep <paramref name="what"/>, given the folders the work is
     /// done in (the repository and each worktree): null when it is outside all of them and none of them is inside

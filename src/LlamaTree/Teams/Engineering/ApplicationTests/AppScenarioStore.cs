@@ -23,6 +23,14 @@ internal static class AppCollection
     public const string Withheld = "withheld";
 
     public static readonly IReadOnlyList<string> All = [Disclosed, Withheld];
+    /// <summary>Shapes only: no name says yet which collection it is of, and everything is given to everyone.</summary>
+    public const string HeldPrefix = "held.";
+    public static string Of(string id) => Disclosed;
+    public static bool Names(string collection, string id) => true;
+    public static bool Given(string id, string role) => true;
+    public static IReadOnlyList<ScenarioRef> Given(IEnumerable<ScenarioRef> references, string role) => [.. references];
+    public static IReadOnlyList<AppEvidenceRef> Given(IEnumerable<AppEvidenceRef> evidence, string role) => [.. evidence];
+    public static int Kept(IEnumerable<ScenarioRef> references, string role) => 0;
 
     /// <summary>Whether someone in <paramref name="role"/> (an <see cref="AppActorRole"/>) is given what <paramref name="collection"/> holds.</summary>
     public static bool MayRead(string collection, string role) => collection switch
@@ -88,7 +96,7 @@ internal static class AppStage
 /// <param name="Base">The digest of the approved version it was written against; null for a new scenario. Approved only while that is still the approved one.</param>
 /// <param name="Digest">The <see cref="AppSpec.Digest"/> of what is proposed, as written: what an approver says it read.</param>
 /// <param name="Example">The name of the acceptance example this scenario explains, if any. Explanation only (<see cref="AppKept.Example"/>).</param>
-internal sealed record AppProposal(string Id, string Collection, AppSpec Spec, AppActor By, string Reason, string? Base, string Digest, DateTime At, string? Example);
+internal sealed record AppProposal(string Id, string Collection, AppSpec Spec, AppActor By, string Reason, string? Base, string Digest, DateTime At, string? Example, string? Approving = null);
 
 /// <summary>One approved version of a scenario as the store keeps it. Never written over.</summary>
 /// <param name="Spec">The scenario, pinned and approved.</param>
@@ -105,6 +113,8 @@ internal sealed record AppKept(string Collection, AppSpec Spec, string Environme
 {
     /// <summary>Whether the result is held to it or it only warns: fixed when it was approved, as part of what was approved.</summary>
     public bool Required => Spec.Required;
+    /// <summary>A shape only: nothing is kept yet of where a version asks less.</summary>
+    public IReadOnlyList<string> Weakens => [];
 }
 
 /// <summary>How one part of a scenario differs between two versions.</summary>
@@ -124,6 +134,17 @@ internal sealed record AppChange(string Where, string Kind, string? Before, stri
 /// <param name="Changes">How it differs from the version before it; everything as added for a first version.</param>
 /// <param name="Reference">What the run is told (<see cref="ApproveScenario"/>).</param>
 internal sealed record AppApproved(AppKept Kept, IReadOnlyList<AppChange> Changes, ScenarioRef Reference);
+
+/// <summary>Shapes only, of what the review asks for.</summary>
+internal sealed record AppPreview(AppProposal Proposal, AppSpec Spec, string Environment, string Identity, int? FromVersion, IReadOnlyList<AppChange> Changes, string Reason)
+{
+    public bool Weakens => Changes.Any(c => c.Weakens);
+    public bool EasesRequired => Changes.Any(c => c is { Where: "required", Weakens: true });
+}
+
+internal sealed record AppSetAside(string Scenario, int Version, string? Where, string Why);
+
+internal sealed record AppReconciled(IReadOnlyList<AppKept> Completed, IReadOnlyList<string> Dropped, IReadOnlyList<AppSetAside> SetAside, IReadOnlyList<ScenarioRef> Missing);
 
 /// <summary>
 /// The differences between two versions of a scenario, for a person to read before approving the second.
@@ -196,6 +217,9 @@ internal sealed record AppInvalidation(string Scenario, ScenarioRef? From, int T
 {
     /// <summary>Whether anything kept or decided is left standing for nothing.</summary>
     public bool Any => From != null && From.Digest != ToDigest;
+    /// <summary>Shapes only: everyone is told everything.</summary>
+    public const string Unnamed = "(held back)";
+    public AppInvalidation For(string role) => this;
 
     /// <summary>
     /// What approving <paramref name="next"/> for <paramref name="run"/> invalidates, worked out from what the run
@@ -281,7 +305,21 @@ internal sealed record AppRequirement(string Scenario, int Version, string Diges
 /// </remarks>
 internal sealed class AppScenarioStore(string runFolder, string collection, IEnumerable<string> checkouts, TimeProvider? time = null, JournalFiles? files = null)
 {
-    public const string FolderName = "app-scenarios", ScenarioFile = "scenario.json", KeptFile = "kept.json", ProposalFile = "proposal.json";
+    public const string FolderName = "app-scenarios", ScenarioFile = "scenario.json", KeptFile = "kept.json", ProposalFile = "proposal.json", ApprovedFolder = "approved", SetAsideFolder = "_set-aside";
+    public const int MaxProposalsEach = 20, MaxProposalsOwner = 50;
+
+    // Shapes only, of what the review asks for: the run's references are taken and not looked at, an approval is still kept among the versions at once, and nothing is completed, abandoned, brought back in step or cleared.
+    public AppOutcome<IReadOnlyList<AppKept>> Latest(AppActor reader) => Current(reader);
+    public AppOutcome<IReadOnlyList<AppKept>> Current(AppActor reader, IReadOnlyList<ScenarioRef> approved) => Current(reader);
+    public AppOutcome<AppPinned> Use(AppActor reader, string id, AppTrusted trusted, IReadOnlyList<ScenarioRef> approved) => Use(reader, id, trusted);
+    public AppOutcome<AppPreview> Diff(AppActor reader, string proposal, AppTrusted trusted) =>
+        Changes(reader, proposal, trusted) is { Value: { } changes } ? Proposals(reader).FirstOrDefault(p => p.Id == proposal) is { } p ? new AppOutcome<AppPreview>(new AppPreview(p, p.Spec, "", p.Digest, null, changes, p.Reason))
+            : AppOutcome<AppPreview>.No(AppRefused.UnknownProposal, "No such change is waiting.") : AppOutcome<AppPreview>.No(Changes(reader, proposal, trusted).Code!, Changes(reader, proposal, trusted).Why!);
+    public AppOutcome<AppKept> Complete(AppActor by, string proposal, IReadOnlyList<ScenarioRef> approved) =>
+        Current(by).Value?.FirstOrDefault(k => k.Proposal == proposal) is { } kept ? new AppOutcome<AppKept>(kept) : AppOutcome<AppKept>.No(AppRefused.NotThereYet, "Nothing is completed yet.");
+    public AppOutcome<AppProposal> Abandon(AppActor by, string proposal) => AppOutcome<AppProposal>.No(AppRefused.NotThereYet, "Nothing is abandoned yet.");
+    public AppOutcome<AppReconciled> Reconcile(AppActor by, IReadOnlyList<ScenarioRef> approved) => AppOutcome<AppReconciled>.No(AppRefused.NotThereYet, "Nothing is brought back in step yet.");
+    public AppOutcome<IReadOnlyList<AppProposal>> Clear(AppActor by, string? of = null) => AppOutcome<IReadOnlyList<AppProposal>>.No(AppRefused.NotThereYet, "Nothing is cleared yet.");
     public const int Schema = 1;
     /// <summary>The most changes waiting at once in a collection, the most versions of one scenario, and the longest reason.</summary>
     public const int MaxProposals = 200, MaxVersions = 1000, MaxReason = 2000;
@@ -433,7 +471,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// the versions it would run with filled in from <paramref name="trusted"/> as an approval would: what an
     /// approver is shown.
     /// </summary>
-    public AppOutcome<IReadOnlyList<AppChange>> Diff(AppActor reader, string proposal, AppTrusted trusted)
+    public AppOutcome<IReadOnlyList<AppChange>> Changes(AppActor reader, string proposal, AppTrusted trusted)
     {
         if (Closed(reader) is { } closed) return AppOutcome<IReadOnlyList<AppChange>>.No(closed);
         var read = OpenProposal(proposal);
@@ -550,7 +588,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// <param name="read">The <see cref="AppProposal.Digest"/> the approver read and means.</param>
     /// <param name="approval">The id of this approval, as the run will name it (<see cref="AppAuthority.Approval"/>).</param>
     /// <param name="stage">An <see cref="AppStage"/>: where the run stands (<see cref="AppStage.Of"/>).</param>
-    public AppOutcome<AppApproved> Approve(AppActor by, string proposal, string read, string approval, AppTrusted trusted, string stage)
+    public AppOutcome<AppApproved> Approve(AppActor by, string proposal, string read, string approval, AppTrusted trusted, string stage, bool weakens = false)
     {
         if (Closed(by) is { } closed) return AppOutcome<AppApproved>.No(closed);
         if (by.Role is not (AppActorRole.Owner or AppActorRole.TestDesigner) || !FactRules.Id(by.Id))

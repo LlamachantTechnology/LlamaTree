@@ -22,20 +22,26 @@ public class EngineeringApplicationSpecProfileTests
     [Fact]
     public void A_profile_is_resolved_by_the_host_to_an_executable_and_a_list_of_arguments()
     {
+        using var temp = new TempFolder();
         var trusted = Trusted();
         var pinned = Ok(trusted.Pin(FactFixtures.Spec()));
-        var copy = Path.Combine(Path.GetTempPath(), "a copy with spaces");
+        var copy = Path.Combine(temp.Path, "a copy with spaces");
+        var built = Path.Combine(copy, "src", "Booking.Desktop", "bin", "Debug", "net10.0-windows", "Booking.Desktop.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(built)!);
+        File.WriteAllBytes(built, NativeHead);
         var values = new Dictionary<string, string> { ["copy"] = copy, ["store"] = "/tmp/store; rm -rf ~ && echo \"$HOME\"", ["port"] = "50123" };
 
         var launch = Ok(trusted.Launch(pinned.Spec, values));
 
-        Assert.Equal("dotnet", launch.Executable);
+        // The program is the file the profile names in full, with the contents it was approved with.
+        Assert.Equal((Tool, ToolDigest), (launch.Executable, launch.Digest));
         // Each argument is one text, whatever a value holds: nothing is taken apart, and nothing is given to a shell.
         Assert.Equal([copy + "/src/Booking.Service/bin/Debug/net10.0/Booking.Service.dll", "--store", "/tmp/store; rm -rf ~ && echo \"$HOME\"", "--seed", "one-booking-0900-1200-utc", "--port", "50123"], launch.Arguments);
         Assert.Equal(["build", copy + "/Booking.slnx"], Ok(trusted.Build(pinned.Spec, values)).Arguments);
         // A program inside the copy is named from the copy, in this system's own way.
         var window = Ok(trusted.Pin(Ok(AppActions.Read(Window().ToJsonString()))));
-        Assert.Equal(Path.Combine(copy, "src", "Booking.Desktop", "bin", "Debug", "net10.0-windows", "Booking.Desktop.exe"), Ok(trusted.Launch(window.Spec, values)).Executable);
+        var started = Ok(trusted.Launch(window.Spec, values));
+        Assert.Equal((built, AppExecutables.DigestOf(built)), (started.Executable, started.Digest));   // with the digest of what the build produced, for whoever starts it to record
         Assert.Null(trusted.Build(window.Spec, values).Value);   // a profile that builds nothing
         Assert.Null(trusted.Build(window.Spec, values).Code);
 
@@ -83,6 +89,8 @@ public class EngineeringApplicationSpecProfileTests
             (c => Launch(c)["executable"] = "bin/app", AppRefused.LaunchTarget),                                            // neither a bare name, a full path nor inside the copy
             (c => Launch(c)["executable"] = @"..\app.exe", AppRefused.LaunchTarget),
             (c => Launch(c)["executable"] = "{copy}/../outside/app", AppRefused.LaunchTarget),
+            (c => Launch(c)["executable"] = "dotnet", AppRefused.LaunchTarget),                                             // a bare name: looked for when it is started
+            (c => Launch(c)["digest"] = null, AppRefused.LaunchTarget),                                                     // a full path without the digest of the file
             (c => Launch(c)["arguments"]![0] = "a\nb", AppRefused.LaunchTarget),
             (c => Launch(c)["arguments"] = new JsonArray("a", 1), FactProblem.Invalid),
             (c => Launch(c).Remove("arguments"), FactProblem.Missing),
@@ -96,6 +104,7 @@ public class EngineeringApplicationSpecProfileTests
         // A full path may have spaces in it: it is one program all the same.
         Trusted(c => Launch(c)["executable"] = @"C:\Program Files\dotnet\dotnet.exe");
         Trusted(c => Launch(c)["executable"] = "/usr/local/share/dot net/dotnet");
+        Assert.Equal(FactProblem.Missing, Refused(AppTrusted.Read(Catalog().ToJsonString().Replace("\"digest\":null,", ""))));   // what the copy holds has no digest, and says so
     }
 
     [Fact]
@@ -243,10 +252,11 @@ public class EngineeringApplicationSpecProfileTests
             ("the seed's version", Pinned(catalog: c => Second(c, "fixtures"))),
             ("the driver's version", Pinned(catalog: c => Second(c, "drivers")["build"] = "sha256:" + new string('9', 64))),
             ("the driver's build under the same version", Pinned(catalog: c => c["drivers"]![0]!["build"] = "sha256:" + new string('8', 64))),
-            ("the approved program", Pinned(catalog: c => Profile(c)["launch"]!["executable"] = "dotnet-preview")),
+            ("the approved program", Pinned(catalog: c => Profile(c)["launch"]!["executable"] = OtherTool)),
+            ("the approved program's contents at the same path", Pinned(catalog: c => Profile(c)["launch"]!["digest"] = "sha256:" + new string('c', 64))),
             ("an argument of the approved program", Pinned(catalog: c => Profile(c)["launch"]!["arguments"]!.AsArray().Add("--verbose"))),
             ("what builds it", Pinned(catalog: c => Profile(c)["build"] = null)),
-            ("the approved program's version", Pinned(catalog: c => Second(c, "profiles")["launch"]!["executable"] = "dotnet-preview")),
+            ("the approved program's version", Pinned(catalog: c => Second(c, "profiles")["launch"]!["executable"] = OtherTool)),
             ("a file the profile refers to", Pinned(catalog: c => Profile(c)["files"] = new JsonArray(new JsonObject { ["name"] = "appsettings.json", ["digest"] = "sha256:" + new string('b', 64) }))),
             ("required made advisory", Pinned(n => n["required"] = false)),
         };

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using LlamaTree.Teams.Engineering;
 using LlamaTree.Teams.Engineering.ApplicationTests;
@@ -16,6 +17,58 @@ internal static class AppSpecs
 
     private static string Digest(char digit) => "sha256:" + new string(digit, 64);
 
+    /// <summary>
+    /// A program that is on this machine, outside everything a test makes, for a profile to name by its full path:
+    /// the one running the tests. With the digest of its contents, and another path that could be a program's.
+    /// </summary>
+    public static readonly string Tool = Environment.ProcessPath!, ToolDigest = AppExecutables.DigestOf(Environment.ProcessPath!)!, OtherTool = Environment.ProcessPath! + "-preview";
+
+    private static string Named(string program) => JsonSerializer.Serialize(program);
+
+    /// <summary>The first bytes of a program the system runs itself, for a file a test's build "produced".</summary>
+    public static readonly byte[] NativeHead = [(byte)'M', (byte)'Z', 0x90, 0, 3, 0, 0, 0];
+
+    /// <summary>What a run recorded of the scenarios approved for it: the last approval of each name, as <see cref="EngineeringReferences.Approved"/> gives it.</summary>
+    internal sealed class RunRecord
+    {
+        public List<ScenarioRef> Approved { get; } = [];
+
+        /// <summary>The run takes the approval <paramref name="reference"/>, from <paramref name="by"/>.</summary>
+        public void Take(ScenarioRef reference, AppActor by)
+        {
+            Approved.RemoveAll(a => a.Id == reference.Id);
+            Approved.Add(new ScenarioRef { Id = reference.Id, Version = reference.Version, Digest = reference.Digest, Required = reference.Required, Role = reference.Role, Approval = reference.Approval, By = by.Id });
+        }
+    }
+
+    /// <summary>
+    /// An approval made in the order it is made in: the approver is shown the change, approves what was shown, the
+    /// run records it, and the store keeps the version. Refused where any of those is.
+    /// </summary>
+    public static AppOutcome<AppApproved> Approving(AppScenarioStore store, RunRecord run, AppActor by, string proposal, string approval, AppTrusted trusted, string stage, bool weakens = false)
+    {
+        var shown = store.Diff(by, proposal, trusted);
+        if (shown.Value is not { } preview) return AppOutcome<AppApproved>.No(shown.Code!, shown.Why!);
+        var approved = store.Approve(by, proposal, preview.Identity, approval, trusted, stage, weakens);
+        if (approved.Value is not { } given) return approved;
+        return Recording(store, run, given, by);
+    }
+
+    /// <summary>The run records <paramref name="given"/> and the store keeps it.</summary>
+    public static AppOutcome<AppApproved> Recording(AppScenarioStore store, RunRecord run, AppApproved given, AppActor by)
+    {
+        run.Take(given.Reference, by);
+        var kept = store.Complete(Host, given.Kept.Proposal, run.Approved);
+        return kept.Value != null ? new AppOutcome<AppApproved>(given) : AppOutcome<AppApproved>.No(kept.Code!, kept.Why!);
+    }
+
+    /// <summary>The booking scenario (or <paramref name="json"/>) defined while the run is planned, recorded by the run and kept.</summary>
+    public static AppApproved Defined(AppScenarioStore store, RunRecord run, string? json = null, AppActor? by = null, string approval = "approval-1", string? example = null, IReadOnlyCollection<string>? examples = null)
+    {
+        var given = Ok(store.Define(by ?? Owner, json ?? Booking(), approval, Trusted(), AppStage.Planning, example: example, examples: examples));
+        return Ok(Recording(store, run, given, by ?? Owner));
+    }
+
     /// <summary>The trusted profiles as the host keeps them, for a test to change one thing in.</summary>
     public static JsonObject Catalog() => JsonNode.Parse($$"""
         {
@@ -23,20 +76,20 @@ internal static class AppSpecs
           "profiles": [
             {
               "id": "booking-api-v1", "version": 1, "kind": "api", "drivers": ["http"],
-              "build": { "executable": "dotnet", "arguments": ["build", "{copy}/Booking.slnx"] },
-              "launch": { "executable": "dotnet", "arguments": ["{copy}/src/Booking.Service/bin/Debug/net10.0/Booking.Service.dll", "--store", "{store}", "--seed", "{fixture}", "--port", "{port}"] },
+              "build": { "executable": {{Named(Tool)}}, "digest": "{{ToolDigest}}", "arguments": ["build", "{copy}/Booking.slnx"] },
+              "launch": { "executable": {{Named(Tool)}}, "digest": "{{ToolDigest}}", "arguments": ["{copy}/src/Booking.Service/bin/Debug/net10.0/Booking.Service.dll", "--store", "{store}", "--seed", "{fixture}", "--port", "{port}"] },
               "fixtures": ["one-booking-0900-1200-utc", "empty"], "resources": ["booking-store", "loopback-port"], "cleanup": ["stopProcess", "removeStore", "releasePort"], "files": []
             },
             {
               "id": "booking-page-v1", "version": 1, "kind": "browser", "drivers": ["browser"],
               "build": null,
-              "launch": { "executable": "dotnet", "arguments": ["{copy}/src/Booking.Service/bin/Debug/net10.0/Booking.Service.dll", "--store", "{store}", "--seed", "{fixture}"] },
+              "launch": { "executable": {{Named(Tool)}}, "digest": "{{ToolDigest}}", "arguments": ["{copy}/src/Booking.Service/bin/Debug/net10.0/Booking.Service.dll", "--store", "{store}", "--seed", "{fixture}"] },
               "fixtures": ["one-booking-0900-1200-utc"], "resources": ["booking-store", "loopback-port"], "cleanup": ["stopProcess", "removeStore"], "files": []
             },
             {
               "id": "booking-window-v1", "version": 1, "kind": "desktop", "drivers": ["desktop"],
               "build": null,
-              "launch": { "executable": "{copy}/src/Booking.Desktop/bin/Debug/net10.0-windows/Booking.Desktop.exe", "arguments": ["--store", "{store}"] },
+              "launch": { "executable": "{copy}/src/Booking.Desktop/bin/Debug/net10.0-windows/Booking.Desktop.exe", "digest": null, "arguments": ["--store", "{store}"] },
               "fixtures": ["one-booking-0900-1200-utc"], "resources": ["booking-store"], "cleanup": ["stopProcess", "closeWindow"], "files": []
             }
           ],
