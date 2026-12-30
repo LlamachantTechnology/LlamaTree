@@ -405,4 +405,93 @@ public class EngineeringApplicationFactsTests
         // Approved as it now is, it is whole again, and another scenario.
         Assert.Null(changed.Approve(AppAuthorityRole.Owner, "approval-8").Problem);
     }
+
+    // ---- looked, and it was not there ----
+
+    /// <summary>The fixture with its second thing (json.code, seen as null) changed.</summary>
+    private static JsonObject Code(Action<JsonObject> change)
+    {
+        var node = FactFixtures.Node(FactFixtures.FailedEvidence);
+        change(node["assertions"]![1]!.AsObject());
+        return node;
+    }
+
+    [Fact]
+    public void Evidence_says_that_something_was_looked_for_and_was_not_there_apart_from_null_and_from_not_looked_at()
+    {
+        // Three things a driver can say where nothing was seen, and each is another piece of evidence.
+        var there = FactFixtures.Whole(AppEvidence.Read(Code(_ => { }).ToJsonString()));                                    // it was there, and null
+        var absent = FactFixtures.Whole(AppEvidence.Read(Code(a => a["absent"] = true).ToJsonString()));                    // looked, and it was not there
+        var unseen = FactFixtures.Whole(AppEvidence.Read(Code(a => a["outcome"] = AssertionOutcome.NotObserved).ToJsonString())); // not looked at
+
+        Assert.Equal(3, new[] { there.Fingerprint, absent.Fingerprint, unseen.Fingerprint }.Distinct().Count());
+        Assert.Null(absent.Problem);
+
+        // It is written again as it was said, and only where it is so.
+        JsonObject Written(AppEvidence e) => e.ToJson()["assertions"]!.AsArray().Select(a => a!.AsObject()).Single(a => (string)a["step"]! == "contained" && (string)a["id"]! == "json.code");
+        Assert.True((bool)Written(absent)["absent"]!);
+        Assert.True(Written(absent).ContainsKey("actual") && Written(absent)["actual"] == null);
+        Assert.False(Written(there).ContainsKey("absent"));
+        Assert.False(Written(unseen).ContainsKey("absent"));
+        Assert.Equal(1, absent.ToJson()["assertions"]!.AsArray().Count(a => a!.AsObject().ContainsKey("absent")));
+
+        // Read again it is the same thing, held or failed alike.
+        Assert.Equal(absent.Fingerprint, FactFixtures.Whole(AppEvidence.Read(absent.ToJson().ToJsonString())).Fingerprint);
+        var held = FactFixtures.Whole(AppEvidence.Read(Code(a => (a["absent"], a["outcome"], a["expected"]) = (true, AssertionOutcome.Held, new JsonObject { ["absent"] = true })).ToJsonString()));
+        Assert.Null(held.Problem);
+        Assert.NotEqual(absent.Fingerprint, held.Fingerprint);
+
+        // Said to be false it is the record that doesn't say it: one thing, one fingerprint, and written without it.
+        var saidNot = FactFixtures.Whole(AppEvidence.Read(Code(a => a["absent"] = false).ToJsonString()));
+        Assert.Equal(there.Fingerprint, saidNot.Fingerprint);
+        Assert.Equal(there.ToJson().ToJsonString(), saidNot.ToJson().ToJsonString());
+    }
+
+    [Fact]
+    public void Not_there_is_said_strictly_or_the_evidence_is_refused()
+    {
+        var changes = new (Action<JsonObject> Change, string Problem)[]
+        {
+            (a => (a["absent"], a["actual"]) = (true, "overlap"), FactProblem.Invalid),                        // not there, and something seen
+            (a => (a["absent"], a["actual"]) = (true, false), FactProblem.Invalid),
+            (a => (a["absent"], a["actual"]) = (true, new JsonObject()), FactProblem.Invalid),
+            (a => (a["absent"], a["outcome"]) = (true, AssertionOutcome.NotObserved), FactProblem.Invalid),    // not there, and not looked at
+            (a => a["absent"] = "true", FactProblem.Invalid),                                                  // true or false, and nothing like them
+            (a => a["absent"] = 1, FactProblem.Invalid),
+            (a => a["absent"] = null, FactProblem.Invalid),
+            (a => a["absent"] = new JsonObject(), FactProblem.Invalid),
+            (a => a["Absent"] = true, FactProblem.Unknown),                                                    // anything else is still no part of the record
+            (a => a["missing"] = true, FactProblem.Unknown),
+            (a => (a["absent"], a["present"]) = (true, false), FactProblem.Unknown),
+        };
+        foreach (var ((change, problem), i) in changes.Select((c, i) => (c, i)))
+            Assert.Equal((i, problem), (i, FactFixtures.RefusedFor(AppEvidence.Read(Code(change).ToJsonString()))));
+
+        // Said twice it is refused like anything said twice, whatever the two say.
+        var twice = Code(_ => { }).ToJsonString().Replace("\"id\":\"json.code\"", "\"id\":\"json.code\",\"absent\":true,\"absent\":true");
+        Assert.Contains("\"absent\":true,\"absent\":true", twice);
+        Assert.Equal(FactProblem.Duplicate, FactFixtures.RefusedFor(AppEvidence.Read(twice)));
+
+        // It is said of one thing seen, and nowhere else in the record.
+        var root = FactFixtures.Node(FactFixtures.FailedEvidence);
+        root["absent"] = true;
+        Assert.Equal(FactProblem.Unknown, FactFixtures.RefusedFor(AppEvidence.Read(root.ToJsonString())));
+    }
+
+    [Fact]
+    public void Evidence_that_doesnt_say_not_there_is_kept_byte_for_byte_as_it_was()
+    {
+        // The fixture was written before "absent" could be said: it reads, writes and fingerprints as it did.
+        var pinned = FactFixtures.Listed().Single(f => f.File == FactFixtures.FailedEvidence).Fingerprint;
+        Assert.Equal("sha256:31c4ff64b6a0a6c98c9425c1c0c95c139a4ee1cf38bc358ff9336598df1b1059", pinned);
+        var e = FactFixtures.Evidence();
+        Assert.Equal(pinned, e.Fingerprint);
+        // Written again it is the file, value for value, with what was seen in the one order a record keeps it in.
+        var file = FactFixtures.Node(FactFixtures.FailedEvidence);
+        var seen = file["assertions"]!.AsArray().Select(a => a!.DeepClone()).OrderBy(a => (string)a["step"]!, StringComparer.Ordinal).ThenBy(a => (string)a["id"]!, StringComparer.Ordinal).ToArray();
+        file["assertions"] = new JsonArray(seen);
+        Assert.Equal(Canonical.Text(file), Canonical.Text(e.ToJson()));
+        Assert.DoesNotContain("absent", e.ToJson().ToJsonString());
+        Assert.Equal(1, AppEvidence.Schema);
+    }
 }
