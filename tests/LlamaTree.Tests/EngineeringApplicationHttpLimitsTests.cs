@@ -151,12 +151,93 @@ public class EngineeringApplicationHttpLimitsTests
 
     public static IEnumerable<object[]> TooLarge() =>
     [
-        ["""{"type":"array","count":1}""", "[" + string.Join(",", Enumerable.Range(0, 2000)) + "]"],                                                                      // 2000 items where one is expected
-        ["""{"type":"array","count":1,"where":{"id":"x"}}""", $$"""[{"id":"x"},{"id":"x"},{"id":"pad","note":"{{new string('p', 4000)}}"}]"""],                            // a row twice, behind a long note in another
+        ["""{"type":"array","count":1}""", "[" + string.Join(",", Enumerable.Range(0, 60000)) + "]"],                                                                     // more than a record keeps of one thing
+        ["""{"type":"object"}""", $$"""{"a":"{{new string('p', 200000)}}","b":"{{new string('p', 200000)}}"}"""],
         ["1", "1e400"],
         ["1", "12345678901234567890123456789"],                                                                                                                          // 29 digits
-        ["""{"type":"object"}""", $$"""{"note":"{{new string('p', 4000)}}"}"""],
     ];
+
+    public static IEnumerable<object[]> Decidable() =>
+    [
+        ["""{"type":"array","count":1}""", "[" + string.Join(",", Enumerable.Range(0, 2000)) + "]"],                                                                      // 2000 items where one is expected
+        ["""{"type":"array","count":1,"where":{"id":"x"}}""", $$"""[{"id":"x"},{"id":"x"},{"id":"pad","note":"{{new string('p', 4000)}}"}]"""],                            // a row twice, behind a long note in another
+        ["""{"type":"array"}""", $$"""{"note":"{{new string('p', 4000)}}"}"""],
+    ];
+
+    [Theory]
+    [MemberData(nameof(Decidable))]
+    public async Task What_was_read_whole_and_is_wrong_has_failed_however_long_it_is_and_the_judge_says_so_from_the_record(string expected, string value)
+    {
+        var pinned = Look(new JsonObject { ["v"] = JsonNode.Parse(expected) });
+        await using var app = new LoopbackApp(_ => Answer.Json(200, $$"""{"v":{{value}}}"""));
+
+        var (first, second) = (await DriveAsync(pinned, app.Origin), await DriveAsync(pinned, app.Origin));
+
+        // Kept whole, so the judge can compare again: a go that is whole, and a failure.
+        Assert.All(new[] { first, second }, go => Assert.Equal((Failed, value, (AppCut?)null, AppCompletion.Complete), (Of(go, "look/json.v").Outcome, Of(go, "look/json.v").Actual, Of(go, "look/json.v").Cut, go.Completion)));
+        Assert.True(value.Length > FactObject.MaxText);
+        // Seen once it is a failure to be seen again; seen twice, a finding.
+        var once = Judged(pinned, first);
+        Assert.True(once.State != AppFact.Passed && once.State != AppFact.Inconclusive, once.Explanation);
+        var twice = Judged(pinned, first, second);
+        Assert.True(twice.State == AppFact.Failed, twice.Explanation);
+        Assert.Equal(["look/json.v"], twice.Findings.Select(f => f.Name));
+    }
+
+    [Theory]
+    [InlineData("p", 30)]
+    [InlineData("\\\"", 30)]                                   // a quote, which a record's file writes in six characters
+    [InlineData("\u00e9", 30)]
+    public async Task What_is_together_more_than_a_record_may_be_is_not_looked_at_from_where_it_no_longer_fits_and_the_record_reads_back(string fill, int fields)
+    {
+        // Thirty fields, each a text near the most a record keeps of one thing: a quarter of a million characters as it is written.
+        var units = fill.StartsWith('\\') && fill.Length == 2 ? 125000 : 250000;
+        var one = "\"" + string.Concat(Enumerable.Repeat(fill, units)) + "\"";
+        var json = new JsonObject();
+        for (var i = 0; i < fields; i++) json["f" + i.ToString("00")] = new JsonObject { ["type"] = "string" };
+        var pinned = Look(json);
+        var body = "{" + string.Join(",", Enumerable.Range(0, fields).Select(i => $"\"f{i:00}\":{one}")) + ",\"n\":1}";
+        await using var app = new LoopbackApp(_ => Answer.Json(200, body));
+
+        // Read back by the strict reader inside, written as the judge writes it.
+        var go = await DriveAsync(pinned, app.Origin, Quick with { MaxResponseBytes = AppHttpPolicy.MostResponseBytes });
+
+        var seen = go.Assertions.Where(a => a.Id.StartsWith("json.", StringComparison.Ordinal)).ToList();
+        var kept = seen.TakeWhile(a => a.Outcome == Held).Count();
+        // Some fit, and from the first that doesn't none is called anything but not looked at; the go is not whole.
+        Assert.InRange(kept, 2, 16);
+        Assert.All(seen.Skip(kept), a => Assert.Equal((NotObserved, "null"), (a.Outcome, a.Actual)));
+        Assert.All(seen.Take(kept), a => Assert.Null(a.Cut));
+        Assert.Equal((AppHttpWhy.TooLargeToKeep, AppCompletion.Incomplete), (Compared(go, "look", seen[kept].Id).Reason, go.Completion));
+        Assert.True(Encoding.UTF8.GetByteCount(Evidence(go, AppJudging.Candidate(), "go-1").ToJson().ToJsonString()) <= FactObject.MaxBytes);
+    }
+
+    [Fact]
+    public async Task The_most_that_is_read_of_a_reply_is_by_default_what_a_record_keeps_of_one_thing()
+    {
+        Assert.Equal((262144, AppEvidence.MaxValue), (AppHttpPolicy.Default.MaxResponseBytes, AppHttpPolicy.Default.MaxResponseBytes));
+        // A reply of plain text as long as is read is kept whole as one value, without a cut.
+        var text = new string('t', AppEvidence.MaxValue - 10 - 2);
+        var pinned = Look(new JsonObject { ["v"] = new JsonObject { ["type"] = "string" } });
+        await using var app = new LoopbackApp(_ => Answer.Json(200, $$"""{"v":"{{text}}"} """));
+
+        var go = await DriveAsync(pinned, app.Origin, AppHttpPolicy.Default);
+
+        Assert.Equal((AppEvidence.MaxValue, (long?)AppEvidence.MaxValue), (Encoding.UTF8.GetByteCount($$"""{"v":"{{text}}"} """), Exchange(go, "look").Bytes));
+        Assert.Equal((Held, text.Length + 2, (AppCut?)null, AppCompletion.Complete), (Of(go, "look/json.v").Outcome, Of(go, "look/json.v").Actual.Length, Of(go, "look/json.v").Cut, go.Completion));
+    }
+
+    [Fact]
+    public async Task A_server_of_these_tests_can_be_put_away_at_any_moment()
+    {
+        // Put away while it is still beginning to listen for its next connection: nothing is thrown, however the two fall.
+        for (var i = 0; i < 400; i++)
+        {
+            var app = new LoopbackApp(_ => Answer.Json(200, "{}"));
+            if (i % 2 == 0) await Task.Yield();
+            await app.DisposeAsync();
+        }
+    }
 
     [Theory]
     [MemberData(nameof(TooLarge))]
@@ -165,7 +246,7 @@ public class EngineeringApplicationHttpLimitsTests
         var pinned = Look(new JsonObject { ["v"] = JsonNode.Parse(expected), ["n"] = 2 });
         await using var app = new LoopbackApp(_ => Answer.Json(200, $$"""{"n":1,"v":{{value}}}"""));
 
-        var go = await DriveAsync(pinned, app.Origin);
+        var go = await DriveAsync(pinned, app.Origin, Quick with { MaxResponseBytes = 1024 * 1024 });
 
         Assert.Equal((NotObserved, "null", false), (Of(go, "look/json.v").Outcome, Of(go, "look/json.v").Actual, Of(go, "look/json.v").Absent));
         Assert.Equal((AppHttpWhy.TooLargeToKeep, (string?)null), (Compared(go, "look", "json.v").Reason, Compared(go, "look", "json.v").Rule));
@@ -428,7 +509,7 @@ public class EngineeringApplicationHttpLimitsTests
     [Fact]
     public async Task What_a_step_kept_is_kept_whole_for_later_steps_however_long_it_is()
     {
-        var note = new string('a', 4500);
+        var note = new string('a', 270000);   // longer than a record keeps of one thing: kept as its beginning, and compared whole all the same
         var pinned = Pinned("booking.note",
             Post("write", "/notes", new JsonObject { ["n"] = 1 }, 201, capture: new JsonObject { ["note"] = "text" }),
             Get("same", "/notes/1", 200, new JsonObject { ["text"] = new JsonObject { ["captured"] = "note" } }),
@@ -437,9 +518,10 @@ public class EngineeringApplicationHttpLimitsTests
         await using var app = new LoopbackApp(asked => asked.Method == "POST" ? Answer.Json(201, $$"""{"text":"{{note}}tail"}""")
             : Answer.Json(200, $$"""{"text":"{{note}}{{(asked.Target == "/notes/1" ? "tail" : "tale")}}"}"""));
 
-        var go = await DriveAsync(pinned, app.Origin);
+        var go = await DriveAsync(pinned, app.Origin, Quick with { MaxResponseBytes = 1024 * 1024 });
 
-        Assert.Equal((Held, 4504), (Of(go, "write/capture.note").Outcome, Of(go, "write/capture.note").Cut?.Characters));
+        Assert.True(note.Length + 6 > AppEvidence.MaxValue);
+        Assert.Equal((Held, 270004), (Of(go, "write/capture.note").Outcome, Of(go, "write/capture.note").Cut?.Characters));
         Assert.Equal((Held, Failed, AppCompletion.Complete), (Of(go, "same/json.text").Outcome, Of(go, "other/json.text").Outcome, go.Completion));
         Assert.Equal(Of(go, "same/json.text").Actual, Of(go, "other/json.text").Actual);
         Assert.NotEqual(Of(go, "same/json.text").Cut, Of(go, "other/json.text").Cut);

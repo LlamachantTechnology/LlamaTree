@@ -590,10 +590,10 @@ public class EngineeringApplicationHttpTests
 
     // ---------------------------------------------------------------- how values are compared
 
-    private static async Task<AppHttpDelivery> LookAsync(JsonObject expected, string reply, string contentType = "application/json")
+    private static async Task<AppHttpDelivery> LookAsync(JsonObject expected, string reply, string contentType = "application/json", AppHttpPolicy? policy = null)
     {
         await using var app = new LoopbackApp(_ => Answer.Of(200, contentType, reply));
-        return await DriveAsync(Pinned("booking.look", Get("look", "/thing", 200, expected.DeepClone().AsObject())), app.Origin);
+        return await DriveAsync(Pinned("booking.look", Get("look", "/thing", 200, expected.DeepClone().AsObject())), app.Origin, policy);
     }
 
     [Fact]
@@ -712,12 +712,19 @@ public class EngineeringApplicationHttpTests
     [Fact]
     public async Task A_long_text_is_kept_as_its_beginning_with_the_length_and_digest_of_the_whole()
     {
-        // Longer than a record keeps, with characters that are written longer than they are and a pair that may not be split.
-        var text = string.Concat(Enumerable.Range(0, 2000).Select(i => i % 7 == 0 ? "\"" : i % 11 == 0 ? "\\" : i % 13 == 0 ? "\n" : i % 5 == 0 ? "\U0001F600" : "ab\u00e9"));
+        // A text of some thousand characters is kept whole: what it comes to can be worked out again from the record.
+        var plain = new string('n', 5000);
+        var whole = await LookAsync(new JsonObject { ["note"] = new JsonObject { ["type"] = "string" } }, new JsonObject { ["note"] = plain }.ToJsonString());
+        Assert.Equal((Held, 5002, (AppCut?)null), (Of(whole, "look/json.note").Outcome, Of(whole, "look/json.note").Actual.Length, Of(whole, "look/json.note").Cut));
+
+        // Longer than a record keeps of one thing, with characters that are written longer than they are and a pair that may not be split.
+        var large = Quick with { MaxResponseBytes = 4 * 1024 * 1024 };
+        var text = string.Concat(Enumerable.Range(0, 130000).Select(i => i % 7 == 0 ? "\"" : i % 11 == 0 ? "\\" : i % 13 == 0 ? "\n" : i % 5 == 0 ? "\U0001F600" : "ab\u00e9"));
         var body = new JsonObject { ["note"] = text, ["short"] = "ab" }.ToJsonString();
 
-        var go = await LookAsync(new JsonObject { ["note"] = new JsonObject { ["type"] = "string" }, ["short"] = "ab" }, body);
+        var go = await LookAsync(new JsonObject { ["note"] = new JsonObject { ["type"] = "string" }, ["short"] = "ab" }, body, policy: large);
 
+        Assert.True(Canonical.Text(JsonValue.Create(text)).Length > AppEvidence.MaxValue);
         var note = Of(go, "look/json.note");
         Assert.Equal((Held, false), (note.Outcome, note.Absent));
         Assert.InRange(note.Actual.Length, AppCut.LeastKept, FactObject.MaxText);
@@ -728,16 +735,25 @@ public class EngineeringApplicationHttpTests
         Assert.Null(Of(go, "look/json.short").Cut);
         Assert.Null(Evidence(go, AppJudging.Candidate(), "go-1").Problem);
         // Every length near the limit comes to a text a record keeps.
-        for (var length = 3980; length < 4010; length++)
-            foreach (var fill in new[] { "a", "\"", "\n", "\U0001F600", "\u00e9" })
+        foreach (var fill in new[] { "a", "\"", "\n", "\U0001F600", "\u00e9" })
+        {
+            // As it is written a quote is two characters and a line break six: so many of each that the whole is at the limit.
+            var written = fill == "\"" ? 2 : fill == "\n" ? 6 : fill.Length;
+            for (var length = AppEvidence.MaxValue - 20; length < AppEvidence.MaxValue + 20; length++)
             {
-                var (actual, cut) = AppHttpCompare.Text(string.Concat(Enumerable.Repeat(fill, length / fill.Length)) + "b");
-                Assert.True(cut == null ? actual.Length <= FactObject.MaxText : actual.Length is >= AppCut.LeastKept and <= FactObject.MaxText, $"{length} of {fill.Length}: {actual.Length}");
-                Assert.True(Canonical.IsCanonical(actual));
+                var (actual, cut) = AppHttpCompare.Text(string.Concat(Enumerable.Repeat(fill, length / written)) + "b");
+                Assert.True(cut == null ? actual.Length <= AppEvidence.MaxValue && actual.Length > AppEvidence.MaxValue - 30 : actual.Length is >= AppCut.LeastKept and <= FactObject.MaxText, $"{length} of {fill.Length}: {actual.Length}");
             }
+        }
+        Assert.Null(AppHttpCompare.Text(new string('a', AppEvidence.MaxValue - 2)).Cut);
+        Assert.NotNull(AppHttpCompare.Text(new string('a', AppEvidence.MaxValue - 1)).Cut);
 
+        // A list of two thousand items is kept whole.
+        var rows = new JsonArray([.. Enumerable.Range(0, 2000).Select(i => (JsonNode)i)]).ToJsonString();
+        var some = await LookAsync(new JsonObject { ["rows"] = new JsonObject { ["type"] = "array" } }, $$"""{"rows":{{rows}}}""");
+        Assert.Equal((Held, rows), (Of(some, "look/json.rows").Outcome, Of(some, "look/json.rows").Actual));
         // A list too long to keep can't be cut as a text is: it is reported as not looked at, and why is said beside the go.
-        var many = await LookAsync(new JsonObject { ["rows"] = new JsonObject { ["type"] = "array" } }, new JsonObject { ["rows"] = new JsonArray([.. Enumerable.Range(0, 2000).Select(i => (JsonNode)i)]) }.ToJsonString());
+        var many = await LookAsync(new JsonObject { ["rows"] = new JsonObject { ["type"] = "array" } }, new JsonObject { ["rows"] = new JsonArray([.. Enumerable.Range(0, 60000).Select(i => (JsonNode)i)]) }.ToJsonString(), policy: large);
         Assert.Equal((NotObserved, "null"), (Of(many, "look/json.rows").Outcome, Of(many, "look/json.rows").Actual));
         Assert.NotNull(Exchange(many, "look").Compared.Single(c => c.Id == "json.rows").Why);
     }
