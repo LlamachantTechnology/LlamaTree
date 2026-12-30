@@ -179,10 +179,20 @@ public class EngineeringGitHubFeedbackSecondReviewTests
     [InlineData(".gitea/workflows/a.yml")]
     [InlineData(".forgejo/workflows/a.yml")]
     [InlineData(".gitlab-ci.yml")]
+    [InlineData(".husky/pre-commit")]
+    [InlineData("web/.husky/pre-push")]
+    [InlineData("action.yml")]
+    [InlineData(".pre-commit-config.yaml")]
+    [InlineData(".gitignore")]
+    [InlineData(".lfsconfig")]
+    [InlineData("bitbucket-pipelines.yml")]
+    [InlineData(".azure-pipelines.yml")]
     public void Nothing_is_ever_proposed_on_a_file_of_how_the_checks_are_set_up_who_owns_what_or_how_git_treats_files(string path)
     {
         Assert.Equal(PrFeedbackProtected.Ci, PullRequestFeedback.Guard(path));
-        Assert.True(PullRequestCombinations.Protected(path) || PrFeedbackProtected.Never(path));
+        // The one list says so, and the sorting asks it.
+        Assert.True(PullRequestProtected.Ci(path));
+        Assert.True(PrFeedbackProtected.Never(path));
         // Whatever the person's scope names, and with nothing excluded: a candidate that changes it would be refused, so no draft is made for it.
         var c = new FeedbackCase { Settings = new([Bot], [Reviewer], [path], []), Changes = new(HeadA, BaseSha, [new(path, null, [new("RIGHT", 30, 50)])]) }.Review("801", Reviewer, CR).Thread("T1", "301", Reviewer, path: path);
         var s = c.Sort();
@@ -201,22 +211,52 @@ public class EngineeringGitHubFeedbackSecondReviewTests
     [InlineData(".config/dotnet-tools.json")]
     [InlineData("Dockerfile")]
     [InlineData("docker/Dockerfile.release")]
-    [InlineData(".husky/pre-commit")]
+    [InlineData("scripts/release.sh")]
+    [InlineData("build/pack.cmd")]
+    [InlineData("requirements-dev.txt")]
+    [InlineData("gradle.properties")]
+    [InlineData("pnpm-workspace.yaml")]
+    [InlineData("LlamaTree.slnx")]
+    [InlineData("src/Common.props")]
     [InlineData("package-lock.json")]
     [InlineData("src/App/packages.lock.json")]
     [InlineData("package.json")]
     [InlineData("src/App/App.csproj")]
     public void A_file_a_build_reads_is_proposed_on_only_where_the_scope_names_that_very_file(string path)
     {
-        Assert.Contains(PullRequestFeedback.Guard(path), new[] { PrFeedbackProtected.Build, PrFeedbackProtected.Lockfile, PrFeedbackProtected.Manifest });
-        Assert.False(PullRequestCombinations.Protected(path));
+        Assert.Equal(PrFeedbackProtected.Build, PullRequestFeedback.Guard(path));
+        // The one list says so, and the sorting asks it.
+        Assert.True(PullRequestProtected.Build(path));
+        Assert.True(PrFeedbackProtected.NamedOnly(path));
         FeedbackCase On(params string[] scope) =>
             new FeedbackCase { Settings = new([Bot], [Reviewer], scope), Changes = new(HeadA, BaseSha, [new(path, null, [new("RIGHT", 30, 50)])]) }.Review("801", Reviewer, CR).Thread("T1", "301", Reviewer, path: path);
 
         // Its folder, or everything, is not the file.
         var folder = path.Contains('/') ? path[..(path.LastIndexOf('/') + 1)] : "src/";
-        Assert.Equal((PrFeedbackDisposition.AskPerson, PrFeedbackReason.Guarded), Of(On(folder, ".husky/", ".config/", "docker/", "src/").Sort().Thread()));
+        Assert.Equal((PrFeedbackDisposition.AskPerson, PrFeedbackReason.Guarded), Of(On(folder, ".config/", "docker/", "src/", "scripts/", "build/").Sort().Thread()));
         Assert.Equal((PrFeedbackDisposition.Propose, PrFeedbackReason.InScope), Of(On(path).Sort().Thread()));
+    }
+
+    [Fact]
+    public void The_sorting_and_the_one_list_of_protected_files_say_the_same_of_every_name_the_list_has()
+    {
+        // Every name, folder, beginning and ending the list has, through the sorting's own entry point: were either to keep a list of its own again, one of these would differ.
+        foreach (var folder in PullRequestProtected.CiFolders)
+            foreach (var path in new[] { folder + "/x.yml", "sub/" + folder + "/deep/x" }) Assert.Equal((PrFeedbackProtected.Ci, true, false), (PullRequestFeedback.Guard(path), PrFeedbackProtected.Never(path), PrFeedbackProtected.NamedOnly(path)));
+        foreach (var name in PullRequestProtected.CiNames.Concat(PullRequestProtected.CiBeginnings.Select(b => b + ".groovy")).Concat(PullRequestProtected.CiPipelines.Endings.Select(e => PullRequestProtected.CiPipelines.Beginning + "s-nightly" + e)))
+            foreach (var path in new[] { name, "sub/" + name, name.ToUpperInvariant() }) Assert.Equal((PrFeedbackProtected.Ci, true), (PullRequestFeedback.Guard(path), PrFeedbackProtected.Never(path)));
+        var build = PullRequestProtected.BuildNames.Concat(PullRequestProtected.BuildBeginnings.Select(b => b + ".release")).Concat(PullRequestProtected.BuildEndings.Select(e => "Thing" + e))
+            .Concat(PullRequestProtected.BuildPaths).Append(PullRequestProtected.BuildRequirements.Beginning + "-dev" + PullRequestProtected.BuildRequirements.Ending)
+            .Concat(PullRequestProtected.ScriptEndings.Select(e => "run" + e)).Concat(PullRequestProtected.ScriptFolders.SelectMany(f => PullRequestProtected.ScriptEndings.Select(e => f + "/run" + e)));
+        foreach (var name in build)
+            foreach (var path in new[] { name, name.ToLowerInvariant() }) Assert.Equal((PrFeedbackProtected.Build, false, true), (PullRequestFeedback.Guard(path), PrFeedbackProtected.Never(path), PrFeedbackProtected.NamedOnly(path)));
+        // And of any path the sorting says what the list says, no more: a script elsewhere is no build's, and what the list has not is in neither class.
+        foreach (var path in new[] { "src/tool.sh", "docs/run.ps1", "src/Bookings.cs", "docker-compose.yml", "src/rules.mk", "notes/Makefile.md", "README.md", "src/husky/a.cs" })
+        {
+            Assert.Equal(PullRequestProtected.Ci(path), PrFeedbackProtected.Never(path));
+            Assert.Equal(PullRequestProtected.Build(path), PrFeedbackProtected.NamedOnly(path));
+            Assert.Equal(PullRequestProtected.Ci(path) ? PrFeedbackProtected.Ci : PullRequestProtected.Build(path) ? PrFeedbackProtected.Build : null, PrFeedbackProtected.ClassOf(path));
+        }
     }
 
     [Theory]
