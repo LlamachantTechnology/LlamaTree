@@ -1,0 +1,304 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using LlamaTree.Git;
+using LlamaTree.Git.GitHub;
+using LlamaTree.Teams.Engineering;
+using LlamaTree.Teams.Engineering.PullRequests;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// A pull request as it is on a remote, and the person's checkout of that repository with their own work lying about
+/// in it, all under one temporary folder:
+/// <list type="bullet">
+/// <item><c>remote.git</c>, bare: <c>main</c> at <see cref="B0"/>, the pull request's branch <c>fix</c> at
+/// <see cref="H1"/> (one commit on B0), and as GitHub keeps them <c>refs/pull/7/head</c> at H1 and
+/// <c>refs/pull/7/merge</c> at <see cref="M"/>, a merge of the two that only the remote has.</item>
+/// <item><c>owner</c>: the person's checkout. On a branch of its own, <c>work</c>, at a commit the remote doesn't
+/// have (<see cref="Local"/>), with an upstream; another branch at another commit; a file edited, one staged, a
+/// staged edit, an untracked file; a stash; hooks that write a file if they ever run; a remote with settings of its
+/// own (a refspec that would bring every pull request's head, pruning, tags, a push address); a remote-tracking
+/// branch pruning would remove; and a FETCH_HEAD from when it last fetched, before the pull request was there.</item>
+/// <item><c>seed</c>: where the remote's commits are made and pushed from.</item>
+/// </list>
+/// Every git process started here is told the repository by name (-C) and only one under this folder, is given no
+/// variable beginning GIT_ of whatever started the tests, reads an empty file for the person's and the system's
+/// settings, and runs no hook. The code under test starts git as the app does (<see cref="GitService"/>); so that it
+/// too can only ever act in the folder it is given, the variables that would point git somewhere else are taken out
+/// of this process once (<see cref="GitService.RepositoryVariables"/>).
+/// </summary>
+internal sealed class PrCheckout : IDisposable
+{
+    static PrCheckout()
+    {
+        foreach (var name in GitService.RepositoryVariables) Environment.SetEnvironmentVariable(name, null);
+    }
+
+    public const string Run = "run1";
+
+    public string Root { get; }
+    public string Remote => Path.Combine(Root, "remote.git");
+    public string Owner => Path.Combine(Root, "owner");
+    public string Seed => Path.Combine(Root, "seed");
+    /// <summary>Where the windows of the project keep their locks: beside the checkout, never in it.</summary>
+    public string State => Path.Combine(Root, "state");
+    /// <summary>Written by every hook of the owner's, should one ever run.</summary>
+    public string HookRan => Path.Combine(Root, "hook-ran");
+
+    public string B0 { get; }
+    public string H1 { get; }
+    public string M { get; private set; }
+    public string Local { get; }
+
+    private int made;
+
+    public PrCheckout()
+    {
+        var root = Path.Combine(TestTemp.Root, "lt-pr-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(root);
+        Root = Path.TrimEndingDirectorySeparator(OriginPaths.Real(root));
+        foreach (var folder in new[] { Remote, Owner, Seed, State }) Directory.CreateDirectory(folder);
+
+        Git(Remote, "init", "-q", "--bare", "-b", "main");
+        Git(Seed, "init", "-q", "-b", "main");
+        Git(Seed, "remote", "add", "origin", Remote);
+        Write(Seed, "a.txt", "4\n");
+        Write(Seed, "b.txt", "4\n");
+        Write(Seed, "notes.txt", "notes\n");
+        Write(Seed, "package-lock.json", "{ \"lock\": 1 }\n");
+        Write(Seed, ".github/workflows/build.yml", "on: push\n");
+        File.WriteAllBytes(Path.Combine(Seed, "data.bin"), [0, 1, 2, 0, 3, 4, 0, 255]);
+        Git(Seed, "add", "-A");
+        Git(Seed, "commit", "-q", "-m", "base");
+        B0 = Git(Seed, "rev-parse", "HEAD");
+        Git(Seed, "push", "-q", "origin", "main");
+
+        // The person's checkout, fetched before the pull request was there: it has neither its head nor its merge.
+        Git(Owner, "init", "-q", "-b", "main");
+        Git(Owner, "config", "core.autocrlf", "false");
+        Git(Owner, "remote", "add", "origin", Remote);
+        Git(Owner, "fetch", "-q", "origin");
+        Git(Owner, "switch", "-q", "-c", "work", "--track", "origin/main");
+        Write(Owner, "local.txt", "the person's own commit\n");
+        Git(Owner, "add", "-A");
+        Git(Owner, "commit", "-q", "-m", "local work");
+        Local = Git(Owner, "rev-parse", "HEAD");
+        Git(Owner, "branch", "other", B0);
+        Git(Owner, "config", "remote.origin.prune", "true");
+        Git(Owner, "config", "fetch.prune", "true");
+        Git(Owner, "config", "remote.origin.tagOpt", "--tags");
+        Git(Owner, "config", "--add", "remote.origin.fetch", "+refs/pull/*/head:refs/remotes/origin/pr/*");
+        Git(Owner, "config", "remote.origin.pushurl", Remote);
+        Git(Owner, "update-ref", "refs/remotes/origin/gone", B0);
+        Write(Owner, "notes.txt", "notes, set aside\n");
+        Git(Owner, "stash", "push", "-q", "-m", "set aside");
+        Write(Owner, "a.txt", "4, edited and not committed\n");
+        Write(Owner, "staged.txt", "staged\n");
+        Write(Owner, "b.txt", "4, edited and staged\n");
+        Git(Owner, "add", "staged.txt", "b.txt");
+        Write(Owner, "untracked.txt", "new\n");
+        foreach (var hook in new[] { "post-checkout", "post-merge", "post-commit", "pre-push", "pre-auto-gc", "post-rewrite" })
+        {
+            Directory.CreateDirectory(Path.Combine(Owner, ".git", "hooks"));
+            var file = Path.Combine(Owner, ".git", "hooks", hook);
+            File.WriteAllText(file, $"#!/bin/sh\necho {hook} >> \"{HookRan.Replace('\\', '/')}\"\n");
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        // Then the pull request: its branch, and the two refs GitHub keeps for it. And a tag the checkout doesn't have.
+        Git(Seed, "switch", "-q", "-c", "fix");
+        Write(Seed, "a.txt", "6\n");
+        Git(Seed, "add", "-A");
+        Git(Seed, "commit", "-q", "-m", "fix");
+        H1 = Git(Seed, "rev-parse", "HEAD");
+        Git(Seed, "push", "-q", "origin", "fix");
+        Git(Seed, "tag", "v1", B0);
+        Git(Seed, "push", "-q", "origin", "v1");
+        M = Pull(H1, B0);
+    }
+
+    /// <summary>GitHub's refs for the pull request, with its branch at <paramref name="head"/> and what it is into at <paramref name="target"/>: the head, and a merge of the two of GitHub's own. Returns the merge.</summary>
+    public string Pull(string head, string target)
+    {
+        var merged = TryGit(Seed, null, "merge-tree", "--write-tree", target, head);
+        M = Git(Seed, "commit-tree", merged.Code == 0 ? merged.Output : head + "^{tree}", "-p", target, "-p", head, "-m", "Merge the pull request (as GitHub does)");
+        Git(Seed, "push", "-q", "--force", "origin", $"{head}:refs/pull/7/head", $"{M}:refs/pull/7/merge");
+        return M;
+    }
+
+    /// <summary>One more commit on the remote's <paramref name="branch"/>, changing files (null: removed). Returns it.</summary>
+    public string Advance(string branch, params (string Path, string? Content)[] files)
+    {
+        Git(Seed, "switch", "-q", branch);
+        foreach (var (path, content) in files)
+        {
+            if (content == null) File.Delete(Path.Combine(Seed, path));
+            else Write(Seed, path, content);
+        }
+        Git(Seed, "add", "-A");
+        Git(Seed, "commit", "-q", "-m", "more on " + branch);
+        Git(Seed, "push", "-q", "origin", branch);
+        return Git(Seed, "rev-parse", "HEAD");
+    }
+
+    /// <summary>The remote's <c>fix</c> made anew from <see cref="B0"/> and pushed over what was there: a rewrite. Returns the new head.</summary>
+    public string Rewrite(params (string Path, string? Content)[] files)
+    {
+        Git(Seed, "switch", "-q", "fix");
+        Git(Seed, "reset", "-q", "--hard", B0);
+        foreach (var (path, content) in files) Write(Seed, path, content!);
+        Git(Seed, "add", "-A");
+        Git(Seed, "commit", "-q", "-m", "fix, written again");
+        Git(Seed, "push", "-q", "--force", "origin", "fix");
+        return Git(Seed, "rev-parse", "HEAD");
+    }
+
+    /// <summary>
+    /// A commit on <paramref name="parent"/> in <paramref name="repo"/>'s object store, as a worker's would be: made
+    /// through an index of its own, so no folder, index or branch is involved. A change is a path with its content
+    /// (null: removed), or with "mode,object" for an entry that is not a file's content (a submodule).
+    /// </summary>
+    public string CommitOn(string repo, string parent, params (string Path, string? Content)[] files)
+    {
+        var index = new Dictionary<string, string> { ["GIT_INDEX_FILE"] = Path.Combine(Root, "index-" + ++made) };
+        Git(repo, index, "read-tree", parent);
+        foreach (var (path, content) in files)
+        {
+            if (content == null) { Git(repo, index, "update-index", "--force-remove", "--", path); continue; }
+            var entry = content;
+            if (!content.StartsWith("160000,", StringComparison.Ordinal))
+            {
+                var file = Path.Combine(Root, "blob-" + ++made);
+                File.WriteAllText(file, content);
+                entry = "100644," + Git(repo, "hash-object", "-w", "--", file);
+            }
+            Git(repo, index, "update-index", "--add", "--cacheinfo", entry + "," + path);
+        }
+        return Git(repo, "commit-tree", Git(repo, index, "write-tree"), "-p", parent, "-m", "a worker's commit " + made);
+    }
+
+    public string Show(string repo, string commit, string path) => Git(repo, "show", commit + ":" + path);
+
+    public static void Write(string repo, string path, string content)
+    {
+        var full = Path.Combine(repo, path);
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        File.WriteAllText(full, content);
+    }
+
+    /// <summary>The owner's settings are trusted as they are now (its hooks make them ones that can run programs).</summary>
+    public async Task TrustAsync()
+    {
+        RepoTrust.ClearCache();
+        var trust = (await RepoTrust.DescribeAsync(Owner))!;
+        Assert.True(await RepoTrust.SetAsync(Owner, true, trust.Hash));
+    }
+
+    /// <summary>Where the pull request is fetched from, as observed at <paramref name="head"/> and <paramref name="target"/>.</summary>
+    public PullRequestSource Source(string? head = null, string? target = null, string headRef = "refs/heads/fix", string remote = "origin") =>
+        new(remote, headRef, "refs/heads/main", head ?? H1, target ?? B0, HeadKind.Branch, true, null);
+
+    /// <summary>The pull request as it was read from GitHub and checked: its branch in the repository it is into, in a fork, or in one that is gone.</summary>
+    public PrBinding Binding(string kind = HeadKind.Branch, string? head = null, string? target = null) => new(
+        new PrLink("github.com", "R_base", kind switch { HeadKind.Branch => "R_base", HeadKind.Fork => "R_fork", _ => null }, "refs/heads/main", "refs/heads/fix", "repo-1", Run, 7, "PR_7", null),
+        new PrAddress("github.com", "up", "repo", 7), "Fix", head ?? H1, target ?? B0, "up/repo", kind switch { HeadKind.Branch => "up/repo", HeadKind.Fork => "someone/repo", _ => null },
+        kind == HeadKind.Branch ? "up" : "someone", false, kind != HeadKind.Branch, PrRelation.Base, DateTimeOffset.UnixEpoch);
+
+    /// <summary>The refs of LlamaTree's own in the owner's repository, each as "name commit".</summary>
+    public string[] OwnRefs() => Git(Owner, "for-each-ref", "--format=%(refname) %(objectname)", "refs/llamatree/").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    // ---------------------------------------------------------------- what must not change
+
+    /// <summary>
+    /// Everything of the owner's, each thing by a digest of its bytes: every file of the working folder; and of the
+    /// repository's own folder the index, the settings, HEAD, FETCH_HEAD, every hook, every ref and its log (branches,
+    /// remote-tracking branches, tags, the stash), the list of worktrees and whatever else is there, but for the
+    /// objects themselves and the refs of LlamaTree's own. With it, what git says of the stash, the refs and the folder.
+    /// </summary>
+    public SortedDictionary<string, string> Snapshot()
+    {
+        var seen = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var file in Directory.EnumerateFiles(Owner, "*", SearchOption.AllDirectories))
+        {
+            var name = Path.GetRelativePath(Owner, file).Replace('\\', '/');
+            if (name.StartsWith(".git/objects/", StringComparison.Ordinal) || name.StartsWith(".git/refs/llamatree/", StringComparison.Ordinal) || name.StartsWith(".git/logs/refs/llamatree/", StringComparison.Ordinal)) continue;
+            seen[name] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file)));
+        }
+        seen["(stash)"] = Git(Owner, "stash", "list", "--format=%H %gd %gs");
+        seen["(refs)"] = string.Join("\n", Git(Owner, "for-each-ref", "--format=%(refname) %(objectname) %(upstream) %(push)").Split('\n').Where(line => !line.StartsWith("refs/llamatree/", StringComparison.Ordinal)));
+        seen["(status)"] = Git(Owner, "status", "--porcelain=v2", "--branch", "--untracked-files=all");
+        seen["(worktrees)"] = Git(Owner, "worktree", "list", "--porcelain");
+        return seen;
+    }
+
+    /// <summary>Nothing of the owner's differs from <paramref name="before"/>, and no hook of theirs ran.</summary>
+    public void Untouched(SortedDictionary<string, string> before)
+    {
+        var after = Snapshot();
+        Assert.Equal(string.Join("\n", before.Select(p => p.Key + " " + p.Value)), string.Join("\n", after.Select(p => p.Key + " " + p.Value)));
+        Assert.False(File.Exists(HookRan), "a hook of the owner's ran");
+    }
+
+    // ---------------------------------------------------------------- git, here and nowhere else
+
+    public string Git(string repo, params string[] arguments) => Git(repo, null, arguments);
+
+    public string Git(string repo, IReadOnlyDictionary<string, string>? environment, params string[] arguments)
+    {
+        var (code, output, error) = TryGit(repo, environment, arguments);
+        return code == 0 ? output : throw new InvalidOperationException($"git {string.Join(' ', arguments)} failed: {error}");
+    }
+
+    public (int Code, string Output, string Error) TryGit(string repo, IReadOnlyDictionary<string, string>? environment, params string[] arguments)
+    {
+        using var p = Process.Start(GitStart(repo, environment, arguments))!;
+        var (output, error) = (p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
+        p.WaitForExit();
+        return (p.ExitCode, output.Result.Trim(), error.Result.Trim());
+    }
+
+    /// <summary>How git is started by the fixture: in a repository under this fixture's own folder or not at all, with nothing of the person's, the system's or whatever started the tests.</summary>
+    internal ProcessStartInfo GitStart(string repo, IReadOnlyDictionary<string, string>? environment, params string[] arguments)
+    {
+        var full = Path.GetFullPath(repo);
+        if (!full.StartsWith(Root + Path.DirectorySeparatorChar, StringComparison.Ordinal) || !Directory.Exists(full))
+            throw new InvalidOperationException($"{full} isn't a folder under this fixture's own, {Root}: git isn't started.");
+        var (none, hooks) = (Path.Combine(Root, "git-empty-config"), Path.Combine(Root, "git-no-hooks"));
+        Directory.CreateDirectory(hooks);
+        if (!File.Exists(none)) File.WriteAllText(none, "");
+
+        var psi = new ProcessStartInfo("git") { WorkingDirectory = Root, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        foreach (var name in psi.Environment.Keys.Where(n => n.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToList()) psi.Environment.Remove(name);
+        foreach (var who in new[] { "AUTHOR", "COMMITTER" })
+        {
+            psi.Environment[$"GIT_{who}_NAME"] = "Pull Request Fixture";
+            psi.Environment[$"GIT_{who}_EMAIL"] = "fixture@example.invalid";
+            psi.Environment[$"GIT_{who}_DATE"] = "2030-01-01T00:00:00+00:00";
+        }
+        (psi.Environment["GIT_CONFIG_GLOBAL"], psi.Environment["GIT_CONFIG_SYSTEM"], psi.Environment["GIT_CONFIG_NOSYSTEM"]) = (none, none, "1");
+        (psi.Environment["GIT_CEILING_DIRECTORIES"], psi.Environment["GIT_TERMINAL_PROMPT"], psi.Environment["GIT_OPTIONAL_LOCKS"]) = (Root, "0", "0");
+        foreach (var (name, value) in environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
+
+        string[] settings =
+        [
+            "core.hooksPath=" + hooks, "core.autocrlf=false", "core.safecrlf=false", "core.fileMode=false", "core.excludesFile=", "core.attributesFile=", "core.fsmonitor=false",
+            "init.defaultBranch=main", "init.templateDir=", "commit.gpgsign=false", "tag.gpgsign=false", "gc.auto=0", "maintenance.auto=false", "advice.detachedHead=false", "protocol.file.allow=always",
+        ];
+        psi.ArgumentList.Add("-C");
+        psi.ArgumentList.Add(full);
+        foreach (var setting in settings)
+        {
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add(setting);
+        }
+        foreach (var argument in arguments) psi.ArgumentList.Add(argument);
+        return psi;
+    }
+
+    public void Dispose()
+    {
+        try { FileSystemFixtures.DeleteTree(Root); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+}
