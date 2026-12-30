@@ -113,4 +113,5 @@ service's is; anything else ends it with 2.
 They build every variant, start its service as a real process and ask it over HTTP. They build the window on Windows
 and read its controls' ids from `--describe`. They don't open a browser and they don't drive the window: the page is
 checked as text, and nothing clicks. Where the sample's packages aren't on the computer and can't be fetched, they are
-skipped, saying so. A build that fails for any other reason is a failure.
+skipped, with the reason `sample not built: packages unreachable`. A build that fails for any other reason is a failure,
+and one test is never skipped: it fails unless the sample was built or that was the one reason it wasn't.

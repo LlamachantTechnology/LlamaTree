@@ -303,6 +303,32 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
         catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException) { }   // nothing answers, or something that isn't a booking service
     }
 
+    [Fact]
+    public void The_file_a_service_says_where_it_listens_in_is_read_while_it_is_still_being_put_in_place_and_is_not_there_yet_until_it_is_whole()
+    {
+        using var folder = new TempFolder();
+        var file = folder.File("listening.json");
+        const string whole = "{\"url\":\"http://127.0.0.1:50000\",\"port\":50000,\"pid\":1,\"instance\":\"abc\"}";
+
+        // Not there, and there in part: not yet.
+        Assert.Null(BookingService.ReadReported(file));
+        File.WriteAllText(file, whole[..20]);
+        Assert.Null(BookingService.ReadReported(file));
+        File.WriteAllText(file, "{}");
+        Assert.Null(BookingService.ReadReported(file));
+
+        // Held as whatever is moving it into place holds it for a moment after its name is there (open, and to be deleted or renamed): it is read.
+        File.WriteAllText(file, whole);
+        if (OperatingSystem.IsWindows())
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.DeleteOnClose))
+                Assert.Equal(50000, BookingService.ReadReported(file)?.GetProperty("port").GetInt32());
+        // Held so that nobody else may open it at all: not yet, and no error. Let go, it is read.
+        File.WriteAllText(file, whole);
+        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.Null(BookingService.ReadReported(file));
+        Assert.Equal("abc", BookingService.ReadReported(file)?.GetProperty("instance").GetString());
+    }
+
     [BookingSampleFact]
     public async Task The_file_it_says_where_it_listens_in_has_to_be_a_new_one_in_its_own_store()
     {
@@ -411,6 +437,27 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
         foreach (var (variant, commit) in Truth.Commits) Assert.Equal((variant, commit), (variant, await sample.CommitAsync(variant)));
     }
 
+    /// <summary>
+    /// Never skipped. Every other test here is skipped where the sample's packages can't be reached, and a run in
+    /// which all of them were would end well with nothing tried: this one fails unless the sample was built, or the
+    /// one reason it wasn't is that one (which the skipped tests say, as "sample not built: packages unreachable").
+    /// </summary>
+    [Fact]
+    public async Task The_sample_is_built_here_or_the_one_reason_it_isnt_is_that_its_packages_cant_be_reached()
+    {
+        Assert.Null(BookingSample.Missing(windows: false));   // no dotnet or no git is a failure here, where the others say it and are skipped
+        try
+        {
+            var folder = await sample.BuildAsync("base");
+            Assert.True(File.Exists(Path.Combine(folder, "src", "Booking.Service", "bin", "Debug", "net10.0", "Booking.Service.dll")));
+            said.WriteLine("The sample was built.");
+        }
+        catch (BookingSampleUnavailableException ex)
+        {
+            said.WriteLine($"{ex.Message}: {ex.Detail}");
+        }
+    }
+
     [BookingSampleFact]
     public async Task A_build_that_cant_reach_its_packages_is_a_test_skipped_saying_so_and_any_other_build_that_fails_is_a_failure()
     {
@@ -423,9 +470,9 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
             BuildEnvironment = new Dictionary<string, string> { ["NUGET_ENHANCED_MAX_NETWORK_TRY_COUNT"] = "1", ["NUGET_ENHANCED_NETWORK_RETRY_DELAY_MILLISECONDS"] = "10" },   // one try, not six: it is refused at once every time
         };
         var skipped = await Record.ExceptionAsync(() => cut.BuildAsync("base"));
-        Assert.IsType<BookingSampleUnavailableException>(skipped);
-        Assert.StartsWith("The booking sample's packages aren't on this computer and NuGet couldn't reach where they come from", skipped.Message);
-        Assert.Contains("NU1301", skipped.Message);
+        var unavailable = Assert.IsType<BookingSampleUnavailableException>(skipped);
+        Assert.Equal("sample not built: packages unreachable", unavailable.Message);   // the reason a skipped test gives, exactly
+        Assert.Contains("NU1301", unavailable.Detail);
 
         // A sample that doesn't compile is not that: the build is said to have failed, with what the compiler wrote.
         var broken = await sample.CheckoutAsync("base", "broken");

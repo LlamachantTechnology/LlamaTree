@@ -110,7 +110,14 @@ public sealed record BookingSeen(int Status, string? Code, int Count, int? Found
 /// computer and where they come from can't be reached. The test that meets this is skipped, saying so
 /// (<see cref="BookingSampleSkips"/>); it has not passed.
 /// </summary>
-public sealed class BookingSampleUnavailableException(string why) : Exception(why);
+public sealed class BookingSampleUnavailableException(string detail) : Exception(BookingSampleUnavailableException.Reason)
+{
+    /// <summary>The reason every test skipped for this gives, word for word, so that a run can be asked how many there were.</summary>
+    public const string Reason = "sample not built: packages unreachable";
+
+    /// <summary>What NuGet wrote of the source it couldn't reach.</summary>
+    public string Detail => detail;
+}
 
 /// <summary>
 /// The expected answers (tests/fixtures/booking/expected/truth-table.json): what every build has to do for each case,
@@ -394,7 +401,7 @@ public sealed class BookingSample : IDisposable
     {
         var ran = await KeptProcess.RunAsync("dotnet", ["build", "Booking.slnx", "-nologo", "-v:q", .. OneNode, .. BuildArguments], folder, BuildEnvironment, 300);
         if (ran.ExitCode != 0 && !ran.TimedOut && Unreachable(ran.Output))
-            throw new BookingSampleUnavailableException("The booking sample's packages aren't on this computer and NuGet couldn't reach where they come from, so it wasn't built: " + ran.Output.Split('\n').First(l => l.Contains("NU1301")).Trim());
+            throw new BookingSampleUnavailableException(ran.Output.Split('\n').First(l => l.Contains("NU1301")).Trim());
         Assert.True(ran.ExitCode == 0, $"{what} didn't build:\n{ran.Output}");
     }
 
@@ -502,6 +509,11 @@ public sealed class BookingService(string variant, string dll, string store, str
     internal async Task<(int ExitCode, string Error)?> StartAsync(string? seed, int port, string workingFolder, string? portFile = null)
     {
         // A file of this start alone: one left in the store by an earlier start would say where that one listened.
+        // Looked for before anything is started, so that what is found is known not to be this start's. Where the
+        // name was chosen here it is new, and a file under it is a mistake to say. Where a test gave the name, a
+        // file under it is one the service has to refuse to write over: only its ending is waited for.
+        var there = File.Exists(portFile ?? Path.Combine(store, $"listening-{instance}.json"));
+        if (there && portFile == null) throw new InvalidOperationException($"There is already a file called listening-{instance}.json in {store}, before the service that is to write it was started.");
         portFile ??= Path.Combine(store, $"listening-{instance}.json");
         var psi = new ProcessStartInfo("dotnet")
         {
@@ -521,8 +533,8 @@ public sealed class BookingService(string variant, string dll, string store, str
         process.BeginErrorReadLine();
 
         var waited = Stopwatch.StartNew();
-        var there = File.Exists(portFile);   // a file already there says nothing of this start: only the process ending does
-        while (there || !File.Exists(portFile))
+        JsonElement? reported = null;
+        while (there || (reported = ReadReported(portFile)) == null)
         {
             if (process.HasExited)
             {
@@ -538,7 +550,7 @@ public sealed class BookingService(string variant, string dll, string store, str
             }
             await Task.Delay(50);
         }
-        using (var doc = JsonDocument.Parse(await File.ReadAllTextAsync(portFile))) Reported = doc.RootElement.Clone();
+        Reported = reported.Value;
         Address = new Uri(Reported.GetProperty("url").GetString()!);
         Http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false }) { BaseAddress = Address, Timeout = TimeSpan.FromSeconds(10) };
 
@@ -551,6 +563,26 @@ public sealed class BookingService(string variant, string dll, string store, str
             throw new InvalidOperationException($"Something other than the {variant} variant's service just started answers at {Address}.");
         }
         return null;
+    }
+
+    /// <summary>
+    /// What the service wrote in <paramref name="portFile"/>, or null while it isn't there to read: not made yet, not
+    /// whole, or held by whatever is putting it in place. The service writes it beside its name and moves it there, and
+    /// for a moment after the name is there the mover still holds it as a file to be renamed or deleted: opened as
+    /// most readers open a file, that is an error, so it is opened allowing that. Any error opening it is "not yet".
+    /// </summary>
+    internal static JsonElement? ReadReported(string portFile)
+    {
+        try
+        {
+            using var file = new FileStream(portFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var doc = JsonDocument.Parse(file);
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("url", out _) ? doc.RootElement.Clone() : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
