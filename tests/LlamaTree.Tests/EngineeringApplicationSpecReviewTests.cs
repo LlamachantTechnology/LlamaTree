@@ -35,7 +35,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         public string[] Checkouts => [Repo, Worktree];
         public RunRecord Run { get; } = new();
 
-        public AppScenarioStore Store(string collection = AppCollection.Disclosed) => new(RunFolder, collection, Checkouts);
+        public AppScenarioStore Store(string collection = AppCollection.Disclosed) => new(RunFolder, RunId, collection, Checkouts);
 
         public string Scenarios(string collection = AppCollection.Disclosed) => Path.Combine(RunFolder, AppScenarioStore.FolderName, collection);
 
@@ -240,7 +240,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         using var bare = new Place();
         store = bare.Store();
         first = Defined(store, bare.Run).Kept;
-        var silent = bare.Run.Now with { Identities = new Dictionary<string, string>() };
+        var silent = bare.Run.With(new Dictionary<string, string>());
         foreach (var with in new[] { trusted, changed })
         {
             var refused = store.Use(Host, Name, with, silent);
@@ -248,7 +248,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
             Assert.Contains("does not say what it was approved to run with", refused.Why);
         }
         Assert.Equal(AppRefused.IdentityNotRecorded, Refused(store.Current(Host, silent)));
-        Assert.Equal(AppRefused.IdentityNotRecorded, Refused(store.Use(Host, Name, trusted, bare.Run.Now with { Identities = new Dictionary<string, string> { [AppRunRecord.Key(Name, 1)] = "not a digest" } })));
+        Assert.Equal(AppRefused.IdentityNotRecorded, Refused(store.Use(Host, Name, trusted, bare.Run.With(new Dictionary<string, string> { [AppRunRecord.Key(Name, 1)] = "not a digest" }))));
         File.WriteAllText(Path.Combine(bare.Version(Name, 1), AppScenarioStore.KeptFile), File.ReadAllText(Path.Combine(bare.Version(Name, 1), AppScenarioStore.KeptFile)).Replace(first.Environment, now.Environment).Replace(first.Identity, now.Identity));
         Assert.Equal(AppRefused.IdentityNotRecorded, Refused(store.Use(Host, Name, changed, silent)));
         // Nor is an approval kept among the versions before the run's side holds what it runs with.
@@ -1073,9 +1073,9 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
                 () => store.Approve(Owner, text, text, text, trusted, place.Run.Now), () => store.Approve(Owner, change.Id, text, "approval-2", trusted, place.Run.At(AppStage.Implementation)),
                 () => store.Approve(Owner, change.Id, Nothing, text, trusted, place.Run.At(AppStage.Implementation)), () => store.Define(Owner, text, text, trusted, place.Run.At(AppStage.Planning), text, text, [text]),
                 () => store.Complete(Host, text, place.Run.Now), () => store.Abandon(Host, text, place.Run.Now), () => store.Reject(Owner, text), () => store.Clear(Owner, text),
-                () => store.Use(Host, Name, trusted, place.Run.Now with { Identities = new Dictionary<string, string> { [AppRunRecord.Key(Name, 1)] = text } }),
-                () => store.Reconcile(Host, place.Run.Now with { Approved = [new ScenarioRef { Id = text, Version = 1, Digest = text, Role = text, Approval = text, By = text }] }),
-                () => new AppScenarioStore(place.RunFolder, text, place.Checkouts).Latest(Host), () => AppExpect.Holds(System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(text)).RootElement, System.Text.Json.JsonDocument.Parse("1").RootElement),
+                () => store.Use(Host, Name, trusted, place.Run.With(new Dictionary<string, string> { [AppRunRecord.Key(Name, 1)] = text })),
+                () => store.Reconcile(Host, place.Run.Holding(new ScenarioRef { Id = text, Version = 1, Digest = text, Role = text, Approval = text, By = text })),
+                () => new AppScenarioStore(place.RunFolder, RunId, text, place.Checkouts).Latest(Host), () => AppExpect.Holds(System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(text)).RootElement, System.Text.Json.JsonDocument.Parse("1").RootElement),
             };
             for (var i = 0; i < asked.Length; i++)
             {
@@ -1151,14 +1151,14 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
 
         foreach (var folder in new[] { root, root + "data", Path.Combine(root, "data", "engineering", "run1") })
         {
-            var store = new AppScenarioStore(folder, AppCollection.Disclosed, place.Checkouts);
+            var store = new AppScenarioStore(folder, RunId, AppCollection.Disclosed, place.Checkouts);
             Assert.Equal((folder, AppRefused.Misplaced), (folder, Refused(store.Define(Owner, Booking(), "approval-1", Trusted(), place.Run.At(AppStage.Planning)))));
             Assert.Equal(AppRefused.Misplaced, Refused(store.Latest(Host)));
             Assert.Equal(AppRefused.Misplaced, Refused(AppTrusted.Load(folder, place.Checkouts)));
         }
         Assert.Empty(Directory.GetFileSystemEntries(place.Worktree));
         // And the other way about: the work is done on the drive, and the store is in the folder the drive stands for.
-        Assert.Equal(AppRefused.Misplaced, Refused(new AppScenarioStore(Path.Combine(place.Worktree, "data"), AppCollection.Disclosed, [root]).Latest(Host)));
+        Assert.Equal(AppRefused.Misplaced, Refused(new AppScenarioStore(Path.Combine(place.Worktree, "data"), RunId, AppCollection.Disclosed, [root]).Latest(Host)));
         Assert.NotNull(AppPlaces.Misplaced(Path.Combine(place.Worktree, "data"), [root], "The approved scenarios"));
     }
 
@@ -1178,14 +1178,14 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         Assert.Contains(AppPlaces.Known(passed), k => AppPlaces.Within(other, k) && AppPlaces.Within(k, other));
         foreach (var folder in new[] { Path.Combine(other, "data", "run1"), other, Path.Combine(git, "llamatree", "run1"), Path.Combine(place.Repo, "data") })
         {
-            Assert.Equal((folder, AppRefused.Misplaced), (folder, Refused(new AppScenarioStore(folder, AppCollection.Disclosed, passed).Latest(Host))));
+            Assert.Equal((folder, AppRefused.Misplaced), (folder, Refused(new AppScenarioStore(folder, RunId, AppCollection.Disclosed, passed).Latest(Host))));
             Assert.Equal(AppRefused.Misplaced, Refused(AppTrusted.Load(folder, passed)));
         }
         // Passed the second worktree only, the first checkout and the repository's own folder are known the same way.
-        Assert.Equal(AppRefused.Misplaced, Refused(new AppScenarioStore(Path.Combine(place.Repo, "data"), AppCollection.Disclosed, [other]).Latest(Host)));
-        Assert.Equal(AppRefused.Misplaced, Refused(new AppScenarioStore(Path.Combine(git, "x"), AppCollection.Disclosed, [other]).Latest(Host)));
+        Assert.Equal(AppRefused.Misplaced, Refused(new AppScenarioStore(Path.Combine(place.Repo, "data"), RunId, AppCollection.Disclosed, [other]).Latest(Host)));
+        Assert.Equal(AppRefused.Misplaced, Refused(new AppScenarioStore(Path.Combine(git, "x"), RunId, AppCollection.Disclosed, [other]).Latest(Host)));
         // A folder beside them all, in no checkout, is where it may be.
-        Assert.Empty(Ok(new AppScenarioStore(place.RunFolder, AppCollection.Disclosed, passed).Latest(Host)));
+        Assert.Empty(Ok(new AppScenarioStore(place.RunFolder, RunId, AppCollection.Disclosed, passed).Latest(Host)));
         // On Windows and on macOS a name in other capitals is the same folder; elsewhere it is another.
         var shouted = Path.Combine(place.Root, "REPO", "data");
         Assert.Equal(OperatingSystem.IsWindows() || OperatingSystem.IsMacOS(), AppPlaces.Within(shouted, place.Repo));

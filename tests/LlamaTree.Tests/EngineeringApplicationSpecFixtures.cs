@@ -31,7 +31,10 @@ internal static class AppSpecs
     public static AppActor Actor(string id) => AppActor.Of(Team(), id);
 
     /// <summary>The owner, as the person's own controls make one; and the others, each read from the run.</summary>
-    public static readonly AppActor Owner = AppActor.ByPerson("a test"), Designer = Actor("worker:designer"), SecondDesigner = Actor("worker:designer-2"), Writer = Actor("worker:w1"), Host = Actor(ReferenceActor.Host);
+    public static readonly AppActor Owner = AppActor.ByPerson("a test"), Designer = Actor("worker:designer"), SecondDesigner = Actor("worker:designer-2"), Writer = Actor("worker:w1");
+
+    /// <summary>LlamaTree itself, as its own scheduler makes one for that run.</summary>
+    public static readonly AppActor Host = AppActor.ByHost(Team(), "a test");
 
     private static string Digest(char digit) => "sha256:" + new string(digit, 64);
 
@@ -74,6 +77,25 @@ internal static class AppSpecs
 
         /// <summary>The run read as it would be at <paramref name="stage"/>: where a run stands is said by a reading of it and by nothing else.</summary>
         public AppRunRecord At(string stage) => AppRunRecord.Of(Run(stage), new Dictionary<string, string>(Identities));
+
+        /// <summary>The run read now, with <paramref name="identities"/> as what its side keeps of what each approval runs with.</summary>
+        public AppRunRecord With(IReadOnlyDictionary<string, string> identities) => AppRunRecord.Of(Run(), identities);
+
+        /// <summary>The run as a window read it when its references were at <paramref name="revision"/>, holding what it holds now: an older reading.</summary>
+        public AppRunRecord Earlier(int revision)
+        {
+            var run = Run();
+            run.References!.Revision = revision;
+            return AppRunRecord.Of(run, new Dictionary<string, string>(Identities));
+        }
+
+        /// <summary>A run of this id that recorded exactly <paramref name="approved"/>, read now.</summary>
+        public AppRunRecord Holding(params ScenarioRef[] approved)
+        {
+            var run = Run();
+            run.References = new RunReferences { Revision = Revision, Scenarios = [.. approved] };
+            return AppRunRecord.Of(run, new Dictionary<string, string>(Identities));
+        }
 
         /// <summary>The run takes the approval <paramref name="given"/>, from <paramref name="by"/>, with what it was approved to run with.</summary>
         public void Take(AppApproved given, AppActor by)

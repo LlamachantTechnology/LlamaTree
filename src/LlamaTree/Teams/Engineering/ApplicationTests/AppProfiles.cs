@@ -73,13 +73,26 @@ internal static class AppCleanupDuty
 /// containment is the session's (<see cref="AppSessions"/>), which starts it, and where the session has none
 /// there is none. A trusted profile is code the owner chose to trust: these checks stop mistakes and stop the
 /// work under test from choosing which program is started, and they do not stop an owner who means harm.</para>
-/// <para>The argument spellings refused, for what they are worth: for an interpreter known by name (python, node
-/// and their like), any option that hands it code or something to load before the file it is given: "-" (the
-/// code is read from its input), a short option with c, e, E, p, m, r or i in it ("-c", "-e1", "-ic", "-m",
-/// "-r"), and "--eval", "--print", "--require", "--import", "--loader", "--command" with or without "=…"; for any
-/// program, an argument that begins "@" (a file of more arguments, read by the program and seen by nobody), one
-/// that runs a command through a build ("-t:Exec", "-p:Command=…"), and one with a ".." part wherever it stands
-/// ("-I../x", "-o..\x").</para>
+/// <para>The argument spellings refused, for what they are worth. For an interpreter known by name (python, node,
+/// deno, bun, ruby, perl, php, lua, Rscript, julia and their like), among the arguments that stand before the
+/// file it is given (what stands after that file is the file's own, and is not looked at: "node
+/// {copy}/server.js -p {port}" is a server told its port): any option that hands it code or something to load,
+/// "-" (the code is read from its input), a short option with c, e, E, p, m, r, i, l, d, I or M in it ("-c",
+/// "-e1", "-ic", "-m", "-r", "-l os", "-d auto_prepend_file=…", "-I", "-MSocket"), "--eval", "--print",
+/// "--require", "--import", "--loader", "--command" with or without "=…", and "--inspect" on an address that is
+/// not this computer's own; "deno eval", "deno repl", "bun x", and a file given as an address ("deno run
+/// https://…"). For dotnet: "fsi", "script", and an assembly named as a shell is ("pwsh.dll"). For git: "-c",
+/// "--config-env" and "--exec-path=" before the command. For any program: an argument that begins "@" (a file
+/// of more arguments, read by the program and seen by nobody; after "java -jar FILE" it is the program's own
+/// and is let be), one that runs a command through a build ("-t:Exec" alone or in a list, "-p:Command=…",
+/// "--property:Command=…", "-p:PreBuildEvent=…", "-p:PostBuildEvent=…"), one with a ".." part wherever it
+/// stands ("-I../x", "-o..\x"), and one with the shape of an issued credential (<see cref="AppSecrets.Known"/>).</para>
+/// <para>The file a runtime is given. Where a known runtime (those interpreters, dotnet, java) is given the file
+/// to run by a full path on this machine ("dotnet C:/tools/x.dll", "python /opt/x.py", "java -jar C:/x.jar"),
+/// it is refused: such a file is code this profile runs that no digest here says anything of, where the file of
+/// the copy is at least the work under test, built by the approved build. A tool of the owner's that is not in
+/// the copy is named as the profile's executable, with its digest. Which argument is the file is told by
+/// position for the programs known; for any other program, and for any later argument, nothing is told.</para>
 /// </remarks>
 /// <param name="Digest">For an executable said by its full path: "sha256:" and the digest of the file. Null for one inside the copy as a profile writes it; filled in when it is resolved.</param>
 internal sealed record AppCommand(string Executable, IReadOnlyList<string> Arguments, string? Digest = null)
@@ -91,6 +104,7 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
 
     private static readonly string[] Shells =
     [
+        // SHAPE ONLY (tests first): what fetches a program and starts it is not listed yet
         "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "fish", "csh", "tcsh", "cmd", "command", "powershell", "powershell_ise", "pwsh",   // shells
         "wscript", "cscript", "mshta", "osascript",                                                                                             // script hosts
         "env", "busybox", "toybox", "wsl", "rundll32", "regsvr32", "msiexec", "forfiles", "xargs", "sudo", "doas", "nohup", "start", "open", "xdg-open",   // what starts something else
@@ -102,13 +116,47 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
     internal static bool Device(string name) => Devices.Contains(name.Split('.')[0].TrimEnd(' ', ':').ToLowerInvariant());
 
     private static readonly string[] Loads = ["--eval", "--print", "--require", "--import", "--loader", "--experimental-loader", "--command"];
-    private static readonly Regex Builds = new(@"^[-/](t|target):exec\b|^[-/](p|property):command=", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex Builds = new(@"^[-/](t|target):exec\b|^[-/](p|property):command=", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);   // SHAPE ONLY (tests first)
+    /// <summary>A file given as an address of somewhere ("https://…", "npm:…", "data:…"): a scheme of two letters or more, so that a drive's letter is none.</summary>
+    private static readonly Regex Fetched = new(@"^[A-Za-z][A-Za-z0-9+.\-]+:", RegexOptions.CultureInvariant);
+    private static readonly Regex Inspect = new(@"^--inspect(-brk|-wait)?=(.+)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    /// <summary>What dotnet builds or runs by its ending.</summary>
+    private static readonly string[] Built = [".dll", ".exe", ".csproj", ".fsproj", ".vbproj", ".proj", ".sln", ".slnx", ".targets", ".props", ".fsx", ".csx"];
+    /// <summary>Options of an interpreter, and of git, whose next argument is their value and not the file or the command.</summary>
+    private static readonly string[] Valued = ["-W", "-X", "-C", "--git-dir", "--work-tree", "--namespace"];
+
+    /// <summary>Whether <paramref name="argument"/> names a file by its full path on this machine: a drive and a separator, or a separator, at its start.</summary>
+    private static bool Full(string argument) =>
+        argument.Length > 2 && char.IsAsciiLetter(argument[0]) && argument[1] == ':' && argument[2] is '/' or '\\' || argument.Length > 1 && argument[0] is '/' or '\\' && !Regex.IsMatch(argument, "^/[A-Za-z]+:");
+
+    /// <summary>Where among the arguments the file (or, for git, the command) stands that <paramref name="program"/> is given: the first that is no option and no option's value, after "run" or "test" for deno and bun. The count of them when there is none.</summary>
+    private int Given(string program)
+    {
+        var i = program is "deno" or "bun" && Arguments.Count > 0 && Arguments[0] is "run" or "test" ? 1 : 0;
+        for (i = Arguments.Count; i < Arguments.Count; i++)   // SHAPE ONLY (tests first): every argument is taken for the interpreter's
+        {
+            if (!Arguments[i].StartsWith('-')) return i;
+            if (Valued.Contains(Arguments[i], StringComparer.Ordinal)) i++;
+        }
+        return Arguments.Count;
+    }
+
+    /// <summary>Whether an inspector is opened on an address that is not this computer's own ("--inspect=0.0.0.0:9229"); a port alone, or no address, is this computer's.</summary>
+    private static bool Listens(string argument)
+    {
+        if (Inspect.Match(argument) is not { Success: true } m || argument.Length >= 0) return false;   // SHAPE ONLY (tests first)
+        var value = m.Groups[2].Value;
+        if (value.All(char.IsAsciiDigit)) return false;
+        var host = value.LastIndexOf(':') is > 0 and var at && value[(at + 1)..].All(char.IsAsciiDigit) ? value[..at] : value;
+        return host.ToLowerInvariant() is not ("127.0.0.1" or "localhost" or "[::1]");
+    }
 
     /// <summary>Whether <paramref name="argument"/> is an option that hands an interpreter code, or something to load before the file it is given, in a spelling that is known (the remarks say which).</summary>
     private static bool Evaluator(string argument) =>
         argument == "-"
         || argument.StartsWith("--", StringComparison.Ordinal) && Loads.Any(l => argument.Equals(l, StringComparison.OrdinalIgnoreCase) || argument.StartsWith(l + "=", StringComparison.OrdinalIgnoreCase))
-        || argument.Length > 1 && argument[0] == '-' && argument[1] != '-' && argument.Skip(1).TakeWhile(c => c is not ('=' or ':')).Any(c => c is 'c' or 'e' or 'E' or 'p' or 'm' or 'r' or 'i');
+        || Listens(argument)
+        || argument.Length > 1 && argument[0] == '-' && argument[1] != '-' && argument.Skip(1).TakeWhile(c => c is not ('=' or ':')).Any(c => c is 'c' or 'e' or 'E' or 'p' or 'm' or 'r' or 'i');   // SHAPE ONLY (tests first)
     private static readonly string[] Scripts =
         [".cmd", ".bat", ".ps1", ".psm1", ".sh", ".bash", ".zsh", ".vbs", ".vbe", ".js", ".jse", ".mjs", ".cjs", ".wsf", ".wsh", ".hta", ".py", ".pyw", ".rb", ".pl", ".php", ".lua", ".msi", ".lnk", ".scr", ".pif", ".cpl"];
     private static readonly Regex Interpreter = new(@"^(python[0-9.]*|pythonw|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua[0-9.]*)$", RegexOptions.CultureInvariant);
@@ -139,6 +187,8 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         if (Arguments.Count > MaxArguments || Arguments.Any(a => a.Length > MaxText)) return new AppRefusal(AppRefused.LaunchTarget, $"{what} has more than {MaxArguments} arguments, or one longer than {MaxText} characters.");
         if (Arguments.Prepend(Executable).Any(t => t.Any(c => c < ' ' || c == 0x7f) || AppText.Hidden(t) != null))
             return new AppRefusal(AppRefused.LaunchTarget, $"{what} has a control character in it, or one that is not seen or that changes how the text beside it reads. Whoever approves a profile reads its command as it is.");
+        if (Arguments.Prepend(Executable).Select(AppSecrets.Known).FirstOrDefault(k => k != null) is { } credential)
+            return new AppRefusal(AppRefused.Secret, $"{what} has {credential} written into it. A profile is kept and shown in clear, and is part of what an identity is of: a credential is given to the application by the session that starts it, never written here.");
         if (new[] { @"\\?\", @"\\.\", "//?/", "//./" }.Any(d => Executable.StartsWith(d, StringComparison.Ordinal))) return Target("which is the spelling of a device and not of a file.");
         if (Executable.IndexOfAny(['|', '&', ';', '<', '>', '`', '"', '\'', '*', '?']) >= 0 || Executable.Contains("$(", StringComparison.Ordinal))
             return new AppRefusal(AppRefused.Shell, $"{what} names as its executable something a shell would act on. An executable is one program, and its arguments are said apart, each one text.");
@@ -156,9 +206,31 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         if (Device(file)) return Target("which is the name of a device and not of a file.");
         if (Shells.Contains(program) || Scripts.Any(s => file.EndsWith(s, StringComparison.Ordinal) || program.EndsWith(s, StringComparison.Ordinal)))
             return new AppRefusal(AppRefused.Shell, $"{what} would start a shell, a script for one, or something whose work is to start another program ({Shown(file)}), which runs whatever it is given. A profile names the program itself.");
-        if (Interpreter.IsMatch(program) && Arguments.FirstOrDefault(a => Evaluates.Contains(a, StringComparer.Ordinal) || Evaluator(a)) is { } evaluates)
+        var interpreter = Interpreter.IsMatch(program);
+        var given = interpreter || program == "git" ? Given(program) : Arguments.Count;
+        // Only what stands before the file it is given is the interpreter's: what stands after is the file's own ("server.js -p 8080").
+        if (interpreter && Arguments.Take(given).FirstOrDefault(a => Evaluates.Contains(a, StringComparer.Ordinal) || Evaluator(a)) is { } evaluates)
             return new AppRefusal(AppRefused.Shell, $"{what} hands {Shown(file)} code to run, or something to load before the file it is given (\"{Shown(evaluates)}\"). A profile starts a program with the files it is given; it doesn't carry a script of its own.");
-        if (Arguments.FirstOrDefault(a => a.StartsWith('@')) is { } more)
+        if (Arguments.Count >= 0) goto shape;   // SHAPE ONLY (tests first): none of the rules below is there yet
+        if (program is "deno" or "bun" && Arguments.FirstOrDefault(a => !a.StartsWith('-')) is "eval" or "repl" or "x"
+            || program == "dotnet" && Arguments.FirstOrDefault(a => !a.StartsWith('-')) is "fsi" or "script" or "repl"
+            || interpreter && given < Arguments.Count && Fetched.IsMatch(Arguments[given]))
+            return new AppRefusal(AppRefused.Shell, $"{what} has {Shown(file)} run code that is written in its arguments or fetched from somewhere (\"{Shown(Arguments.First(a => !a.StartsWith('-') && a is not ("run" or "test")))}\"). A profile starts a program with the files it is given; it doesn't carry a script of its own.");
+        if (program == "git" && Arguments.Take(given).FirstOrDefault(a => a == "-c" || a.StartsWith("--config-env", StringComparison.OrdinalIgnoreCase) || a.StartsWith("--exec-path=", StringComparison.OrdinalIgnoreCase)) is { } configured)
+            return new AppRefusal(AppRefused.Shell, $"{what} gives git a setting or a place for its own programs on the command (\"{Shown(configured)}\"), by which it starts whatever the setting names. A profile names the program itself.");
+        // The file a known runtime is given to run: one named by its full path is code no digest here says anything of.
+        var started = interpreter && given < Arguments.Count ? Arguments[given]
+            : program == "dotnet" ? Arguments.FirstOrDefault(a => Full(a) && Built.Any(b => a.EndsWith(b, StringComparison.OrdinalIgnoreCase)))
+            : program is "java" or "javaw" ? Arguments.Zip(Arguments.Skip(1)).FirstOrDefault(p => p.First is "-jar" or "-cp" or "-classpath" or "--class-path" or "-p" or "--module-path").Second
+            : null;
+        if (started != null && Full(started))
+            return new AppRefusal(AppRefused.LaunchTarget, $"{what} gives {Shown(file)} a file to run by its full path (\"{Shown(started)}\"), outside the copy. Nothing here says what that file holds: the file a runtime is given is one of the copy ({{copy}}/…), and a tool of the owner's own is named as the executable, with its digest.");
+        if (program == "dotnet" && Arguments.FirstOrDefault(a => Built.Any(b => a.EndsWith(b, StringComparison.OrdinalIgnoreCase)) && Shells.Contains(Program(a[..^Path.GetExtension(a).Length] + ".exe"))) is { } shell)
+            return new AppRefusal(AppRefused.Shell, $"{what} would start a shell by its assembly (\"{Shown(shell)}\"), which runs whatever it is given. A profile names the program itself.");
+        // After "java -jar FILE" an argument is the program's own, and "@scope/name" is a name there.
+        shape:
+        var own = Arguments.Count;   // SHAPE ONLY (tests first)
+        if (Arguments.Take(own).FirstOrDefault(a => a.StartsWith('@')) is { } more)
             return new AppRefusal(AppRefused.Shell, $"{what} has an argument that names a file of more arguments (\"{Shown(more)}\"). The arguments a profile gives are the ones written in it, each one text, where whoever approves it reads them.");
         if (Arguments.FirstOrDefault(a => Builds.IsMatch(a)) is { } runs)
             return new AppRefusal(AppRefused.Shell, $"{what} has an argument that runs a command through a build (\"{Shown(runs)}\"). A profile names the program itself.");
@@ -431,6 +503,7 @@ internal sealed record AppPinned(AppSpec Spec, AppProfile Profile, AppDriverVers
     public static IReadOnlyList<string> NotCovered { get; } =
     [
         "The environment variables the build and the application are started with: they are the session's to set, and no profile says them.",
+        "Any file an argument names. An argument is covered as the text it is, and what the file holds is not: the file a known runtime is given to run is refused when it is named by its full path outside the copy (dotnet, java, python, node and their like, by its place among the arguments), and for any other program, and any other argument, a path is only a text.",
         "The working folder they are started in: the session's.",
         "What the named program loads. Only the one executable is hashed: a runtime's own libraries, a framework, and the files of the copy it is given are not.",
         "A program started from inside the copy ({copy}/…): it is built each time, hashed at each go and reported with that go, and is no part of the identity.",

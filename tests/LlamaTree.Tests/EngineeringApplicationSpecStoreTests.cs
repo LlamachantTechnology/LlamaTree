@@ -34,7 +34,7 @@ public class EngineeringApplicationSpecStoreTests
         public string RunFolder => Path.Combine(temp.Path, "data", "engineering", "run1");
         public string[] Checkouts => [Repo, Worktree];
 
-        public AppScenarioStore Store(string collection = AppCollection.Disclosed) => new(RunFolder, collection, Checkouts);
+        public AppScenarioStore Store(string collection = AppCollection.Disclosed) => new(RunFolder, RunId, collection, Checkouts);
 
         /// <summary>What the run these scenarios are of has recorded.</summary>
         public RunRecord Run { get; } = new();
@@ -309,7 +309,8 @@ public class EngineeringApplicationSpecStoreTests
 
         // Who someone is to a run's scenarios is read from the run, by the rule the run approves by.
         Assert.Equal(AppStage.Planning, AppStage.Of(run.Run));
-        Assert.Equal((Designer.Who, Host.Who), (AppActor.Of(run.Run, "worker:designer").Who, AppActor.Of(run.Run, ReferenceActor.Host).Who));
+        Assert.Equal((Designer.Who, Host.Who), (AppActor.Of(run.Run, "worker:designer").Who, AppActor.ByHost(run.Run, "a test").Who));
+        Assert.NotEqual(AppActorRole.Host, AppActor.Of(run.Run, ReferenceActor.Host).Role);       // nor is LlamaTree itself: that is made by its own scheduler
         Assert.NotEqual(AppActorRole.Owner, AppActor.Of(run.Run, ReferenceActor.Person).Role);   // the owner is made by the person's own controls, never read from a word
         Assert.Equal(AppActorRole.Writer, AppActor.Of(run.Run, EngineeringScheduler.Lead).Role);
         Assert.Equal(AppActorRole.Writer, AppActor.Of(run.Run, "worker:nobody").Role);
@@ -466,7 +467,7 @@ public class EngineeringApplicationSpecStoreTests
             foreach (var folder in inside)
                 foreach (var collection in AppCollection.All)
                 {
-                    var store = new AppScenarioStore(folder, collection, place.Checkouts);
+                    var store = new AppScenarioStore(folder, RunId, collection, place.Checkouts);
                     Assert.Equal((folder, AppRefused.Misplaced), (folder, Refused(store.Define(Owner, Booking(), "approval-1", Trusted(), place.Run.At(AppStage.Planning)))));
                     Assert.Equal(AppRefused.Misplaced, Refused(store.Propose(Writer, Booking(), "A reason.", null)));
                     Assert.Equal(AppRefused.Misplaced, Refused(store.Approve(Owner, new string('0', 32), "sha256:" + new string('0', 64), "approval-1", Trusted(), place.Run.At(AppStage.Planning))));
@@ -491,11 +492,11 @@ public class EngineeringApplicationSpecStoreTests
                 var copied = Path.Combine(place.Worktree, "run1");
                 CopyTree(planted.RunFolder, copied);
                 Assert.True(File.Exists(Path.Combine(copied, AppScenarioStore.FolderName, AppCollection.Disclosed, Name, "v1", AppScenarioStore.ScenarioFile)));
-                Assert.Equal(AppRefused.Misplaced, Refused(new AppScenarioStore(copied, AppCollection.Disclosed, place.Checkouts).Read(Host, Name)));
+                Assert.Equal(AppRefused.Misplaced, Refused(new AppScenarioStore(copied, RunId, AppCollection.Disclosed, place.Checkouts).Read(Host, Name)));
                 Directory.Delete(copied, recursive: true);
             }
             // A folder beside the repository, its name beginning the same, is not inside it.
-            AppSpecs.Defined(new AppScenarioStore(Path.Combine(place.Root, "repo-data", "run1"), AppCollection.Disclosed, place.Checkouts), new RunRecord());
+            AppSpecs.Defined(new AppScenarioStore(Path.Combine(place.Root, "repo-data", "run1"), RunId, AppCollection.Disclosed, place.Checkouts), new RunRecord());
             Defined(place);
         }
         finally { Directory.Delete(link); }
@@ -566,7 +567,7 @@ public class EngineeringApplicationSpecStoreTests
         // A scenario is in one collection, and which is said by its name: a held-back case can't be disclosed under its name, nor a disclosed one held back under its own.
         Assert.Equal(FactProblem.Invalid, Refused(open.Propose(Owner, same, null, null)));
         Assert.Equal(FactProblem.Invalid, Refused(held.Propose(Designer, Booking(), null, null)));
-        Assert.Equal(FactProblem.Invalid, Refused(new AppScenarioStore(place.RunFolder, "public", place.Checkouts).Read(Owner, Name)));
+        Assert.Equal(FactProblem.Invalid, Refused(new AppScenarioStore(place.RunFolder, RunId, "public", place.Checkouts).Read(Owner, Name)));
     }
 
     [Fact]

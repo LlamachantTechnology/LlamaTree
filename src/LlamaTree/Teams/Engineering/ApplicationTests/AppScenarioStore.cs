@@ -88,7 +88,7 @@ internal sealed record AppWho(string Role, string Id)
     /// (<see cref="AppActor.Of"/>); this is what can be told from the two alone, and what is kept is held to it
     /// when it is read back, so that "approved by the owner" beside a worker's id is not taken for an approval.
     /// </summary>
-    public bool Fits => FactRules.Id(Id) && Role switch
+    public bool Fits => FactRules.Id(Id) && Role switch   // SHAPE ONLY (tests first)
     {
         AppActorRole.Owner => Id == ReferenceActor.Person,
         AppActorRole.Host => Id == ReferenceActor.Host,
@@ -100,15 +100,17 @@ internal sealed record AppWho(string Role, string Id)
 
 /// <summary>
 /// Someone acting on a run's scenarios: the role LlamaTree found them in, and who they are. Everything the store
-/// does is done by one, and there are two ways to come by one and no third: read from the run
-/// (<see cref="Of"/>), which never gives the owner, and the person's own controls (<see cref="ByPerson"/>),
-/// which give nothing else. A role and an id written by a caller are not one (that is an <see cref="AppWho"/>,
-/// which the store takes for nothing).
+/// does is done by one, and there are three ways to come by one and no fourth: read from the run
+/// (<see cref="Of"/>), which gives a test designer or a writer and never the owner or LlamaTree itself; the
+/// person's own controls (<see cref="ByPerson"/>), which give the owner and nothing else; and LlamaTree's own
+/// scheduler (<see cref="ByHost"/>), which gives LlamaTree itself and nothing else. A role and an id written by
+/// a caller are not one (that is an <see cref="AppWho"/>, which the store takes for nothing).
 /// </summary>
 /// <remarks>
-/// Nothing in the language keeps other code in this program from calling <see cref="ByPerson"/>. What it gives is
-/// one place to look for who does: every caller is a control of the person's, and a review of a new one is a
-/// review of that (as with <see cref="AppAttendance.ByPerson"/>).
+/// Nothing in the language keeps other code in this program from calling <see cref="ByPerson"/> or
+/// <see cref="ByHost"/>. What each gives is one place to look for who does: every caller of the first is a control
+/// of the person's, every caller of the second is LlamaTree's own scheduler acting for the run it holds, and a
+/// review of a new caller is a review of that (as with <see cref="AppAttendance.ByPerson"/>).
 /// </remarks>
 internal sealed class AppActor
 {
@@ -120,7 +122,7 @@ internal sealed class AppActor
     public string Id { get; }
     /// <summary>The id of the run this was read from; null for the person, who is the owner of every run. Someone's standing in one run is none in another (<see cref="AppRunRecord.Run"/>).</summary>
     public string? Run { get; }
-    /// <summary>Where the person acted (a control's name); null for anyone read from a run.</summary>
+    /// <summary>Where the person acted (a control's name), or which part of LlamaTree did (<see cref="ByHost"/>); null for anyone read from a run.</summary>
     public string? Surface { get; }
 
     /// <summary>The same as it is kept and shown.</summary>
@@ -131,20 +133,23 @@ internal sealed class AppActor
 
     /// <summary>
     /// Who <paramref name="actor"/> (the session a call came in on, as the run names it: "worker:" and the
-    /// worker's id, the lead, or LlamaTree itself) is to the scenarios of <paramref name="run"/>, by the rule the
-    /// run itself approves by: a worker whose role writes nothing, and who never had a go that wrote, is a test
-    /// designer; LlamaTree is the host; everyone else, the lead among them, is counted with those who write, and
-    /// can approve nothing.
+    /// worker's id, or the lead) is to the scenarios of <paramref name="run"/>, by the rule the run itself approves
+    /// by: a worker whose role writes nothing, and who never had a go that wrote, is a test designer; everyone
+    /// else, the lead among them, is counted with those who write, and can approve nothing.
     /// </summary>
     /// <remarks>
-    /// Never the owner. A caller that says it is the person (<see cref="ReferenceActor.Person"/>) is given what
-    /// nobody has: it may read what is disclosed, and proposes, approves and clears nothing. The owner is made by
-    /// the person's own controls alone (<see cref="ByPerson"/>). What comes back is as true as the run was when it
-    /// was read: read it again, from the run as it is, for each thing that is done.
+    /// Never the owner and never LlamaTree itself. A caller that says it is the person
+    /// (<see cref="ReferenceActor.Person"/>) or the host (<see cref="ReferenceActor.Host"/>), and one whose id is
+    /// no id or holds a character that is not seen (<see cref="AppText.Hidden"/>: "worker:designer" and a space of
+    /// no width is nobody the run knows), is given what nobody has: it may read what is disclosed, and proposes,
+    /// approves, completes and clears nothing (<see cref="Fits"/> is false). The owner is made by the person's own
+    /// controls alone (<see cref="ByPerson"/>), and the host by LlamaTree's own scheduler alone
+    /// (<see cref="ByHost"/>). What comes back is as true as the run was when it was read: read it again, from the
+    /// run as it is, for each thing that is done.
     /// </remarks>
     public static AppActor Of(EngineeringRun run, string actor)
     {
-        if (actor == ReferenceActor.Host) return new AppActor(AppActorRole.Host, actor, run.RunId, null);
+        if (actor == ReferenceActor.Host) return new AppActor(AppActorRole.Host, actor, run.RunId, null);   // SHAPE ONLY (tests first): the host is still whoever says the name
         bool Writes(string? roleId) => run.Roles.FirstOrDefault(r => r.Id == roleId) is not { Writes: false };
         var designs = actor.StartsWith("worker:", StringComparison.Ordinal) && run.Worker(actor["worker:".Length..]) is { } worker
             && !Writes(worker.RoleId) && !run.Attempts.Any(a => a.WorkerId == worker.Id && Writes(a.RoleId ?? worker.RoleId));
@@ -158,6 +163,15 @@ internal sealed class AppActor
     /// word in a request stands in for it.
     /// </summary>
     public static AppActor ByPerson(string surface) => new(AppActorRole.Owner, ReferenceActor.Person, null, surface);
+
+    /// <summary>
+    /// LlamaTree itself, acting for <paramref name="run"/>. For LlamaTree's own scheduler only: the code that
+    /// reads the run from its store and then runs, completes, abandons or reconciles for it, which says which part
+    /// of it that is (<paramref name="part"/>). Nothing a session, a worker, a tool or a request says makes one,
+    /// and no id in a call stands in for it (<see cref="Of"/> gives the host to nobody). It reads what it runs,
+    /// and neither proposes nor approves.
+    /// </summary>
+    public static AppActor ByHost(EngineeringRun run, string part) => new(AppActorRole.Host, ReferenceActor.Host, run.RunId, part);
 
     public override string ToString() => Role + " " + Id;
 }
@@ -212,26 +226,33 @@ internal sealed record AppKept(string Collection, AppSpec Spec, string Environme
 internal static class AppChangeKind
 {
     public const string Added = "added", Removed = "removed", Changed = "changed", Moved = "moved";
+    /// <summary>Not changed, and said all the same: a version of a profile, driver or fixture kept where the trusted profiles hold a newer one.</summary>
+    public const string Kept = "kept";
 }
 
 /// <summary>One difference between two versions of a scenario, for showing.</summary>
 /// <param name="Where">What differs: a property ("required", "fixture"), a step ("steps.contained"), or a part of one ("steps.contained.expect").</param>
 /// <param name="Kind">An <see cref="AppChangeKind"/>.</param>
-/// <param name="Before">What it was, as canonical JSON; null when it wasn't there. Likewise <paramref name="After"/>.</param>
+/// <param name="Before">
+/// What it was, as canonical JSON for showing; null when it wasn't there. Likewise <paramref name="After"/>. A value
+/// under a name that says it is a secret is masked in it, and a character that is not seen is written out
+/// (<see cref="AppSecrets.Shown(string?)"/>): it is what a person is shown, and the scenario itself is what is kept.
+/// </param>
 /// <param name="Weakens">Whether the change asks less of the application (<see cref="AppDiff"/> says exactly which changes are marked). Said so that it is seen, and approved as that.</param>
 /// <param name="AsksElse">
 /// Whether the change asks the application something else than was asked: another request (its method, path,
 /// query or body), another thing done to a page or a window or done to another part of it, another action, another
 /// driver, kind, profile or seed, or the same steps in another order. Whether that asks less can't be told from the
 /// two texts, so it is said as what it is, shown as that, and approved only as a change that asks less is
-/// (<see cref="AppScenarioStore.Approve"/>'s <c>weakens</c>).
+/// (<see cref="AppScenarioStore.Approve"/>'s <c>weakens</c>). A change can be both, and then says both.
 /// </param>
-internal sealed record AppChange(string Where, string Kind, string? Before, string? After, bool Weakens = false, bool AsksElse = false)
+/// <param name="Why">What is to be known of the mark that the two texts do not say, in words: which version is pinned and which is the newest there is; why a step that was added is marked. Null where the two texts say it all.</param>
+internal sealed record AppChange(string Where, string Kind, string? Before, string? After, bool Weakens = false, bool AsksElse = false, string? Why = null)
 {
     /// <summary>Whether it is approved only by an approval that says it was shown: it asks less, or something else.</summary>
     public bool Marked => Weakens || AsksElse;
-    /// <summary>How it is said beside the change where it is shown: "asks less", "asks something else", or null.</summary>
-    public string? Mark => Weakens ? "asks less" : AsksElse ? "asks something else" : null;
+    /// <summary>How it is said beside the change where it is shown: "asks less", "asks something else", "asks less and asks something else", or null.</summary>
+    public string? Mark => Weakens && AsksElse ? "asks less and asks something else" : Weakens ? "asks less" : AsksElse ? "asks something else" : null;
 }
 
 /// <summary>
@@ -273,38 +294,61 @@ internal sealed record AppPreview(AppProposal Proposal, AppSpec Spec, string Env
 /// What the run says of its approved scenarios, as the caller read it from the run: the only authority there is
 /// on what was approved. Everything the store does that shows, approves, keeps, runs or clears anything takes one.
 /// </summary>
-/// <param name="Revision">The revision of the run's references it was read at (<see cref="RunReferences.Revision"/>). A reading older than one the store has already acted on is not acted on.</param>
-/// <param name="Approved">The last approval of each scenario (<see cref="EngineeringReferences.Approved"/>).</param>
-/// <param name="Identities">
-/// For each approval, under <see cref="Key"/>, the identity it was approved with (<see cref="AppKept.Identity"/>,
-/// as <see cref="AppApproved"/> gave it when the run was told): the scenario and the profile, driver and fixture it
-/// runs with. It is the run's side of the record that says this, never the store's: a scenario whose approval the
-/// run's side has no identity for is not run. Kept by the caller beside the run until a reference carries it itself.
-/// </param>
-/// <param name="History">Every approval the run recorded, oldest first (<see cref="RunReferences.Scenarios"/>), by which earlier versions are known; null when only the last of each is known.</param>
-internal sealed record AppRunRecord(int Revision, IReadOnlyList<ScenarioRef> Approved, IReadOnlyDictionary<string, string> Identities, IReadOnlyList<ScenarioRef>? History = null)
+/// <remarks>
+/// <para>There is one way to come by one: <see cref="Of(EngineeringRun)"/> (and the same with the identities kept
+/// beside the run), from a run. It has no constructor a caller can reach, and nothing of it can be set or changed
+/// afterwards, by a copy either: what it says of the revision, the approvals, the identities, the stage and the
+/// run's id is what was read. <see cref="None"/> is read from no run, and the store does nothing with it.</para>
+/// <para>What it trusts, said plainly: the <see cref="EngineeringRun"/> object it is given. It can't tell a run
+/// read from the run's store from one a caller made in memory, and a made one says whatever its maker wrote.
+/// Whoever calls (the scheduler's code that tells the run and completes, A9) reads the run from
+/// <see cref="EngineeringStore"/> for each thing that is done and gives that reading here, and never a run it was
+/// handed by a session, a worker or a request. That is the one place this record's worth rests on.</para>
+/// </remarks>
+internal sealed record AppRunRecord
 {
+    private AppRunRecord(int revision, IReadOnlyList<ScenarioRef> approved, IReadOnlyDictionary<string, string> identities, IReadOnlyList<ScenarioRef>? history, string stage, string? run) =>
+        (Revision, Approved, Identities, History, Stage, Run) = (revision, approved, identities, history, stage, run);
+
+    /// <summary>The revision of the run's references it was read at (<see cref="RunReferences.Revision"/>). A reading older than one the store has already acted on is not acted on.</summary>
+    public int Revision { get; }
+
+    /// <summary>The last approval of each scenario (<see cref="EngineeringReferences.Approved"/>).</summary>
+    public IReadOnlyList<ScenarioRef> Approved { get; }
+
+    /// <summary>
+    /// For each approval, under <see cref="Key"/>, the identity it was approved with (<see cref="AppKept.Identity"/>,
+    /// as <see cref="AppApproved"/> gave it when the run was told): the scenario and the profile, driver and fixture it
+    /// runs with. It is the run's side of the record that says this, never the store's: a scenario whose approval the
+    /// run's side has no identity for is not run.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Identities { get; }
+
+    /// <summary>Every approval the run recorded, oldest first (<see cref="RunReferences.Scenarios"/>), by which earlier versions are known; null when only the last of each is known.</summary>
+    public IReadOnlyList<ScenarioRef>? History { get; }
+
     /// <summary>
     /// Where the run stood when it was read (an <see cref="AppStage"/>): said by <see cref="Of(EngineeringRun)"/>
     /// from the run and by nothing else. No caller sets it. A record that was not read from a run says writing has
     /// begun, which is the stage nothing is defined on one person's word in.
     /// </summary>
-    public string Stage { get; private init; } = AppStage.Implementation;
+    public string Stage { get; }
 
-    /// <summary>The id of the run it was read from; null for a record that was read from none.</summary>
-    public string? Run { get; private init; }
+    /// <summary>The id of the run it was read from; null for a record that was read from none. A store acts only on a reading of its own run (<see cref="AppScenarioStore"/>).</summary>
+    public string? Run { get; }
 
-    /// <summary>A run that has approved nothing, read from no run: it says nothing of where a run stands (<see cref="Stage"/>).</summary>
-    public static AppRunRecord None { get; } = new(0, [], new Dictionary<string, string>());
+    /// <summary>A run that has approved nothing, read from no run: it says nothing of where a run stands (<see cref="Stage"/>), and no store acts on it.</summary>
+    public static AppRunRecord None { get; } = new(0, [], new Dictionary<string, string>(), null, AppStage.Implementation, null);
 
-    /// <summary>What <paramref name="run"/> says now, with the identities kept beside it.</summary>
+    /// <summary>What <paramref name="run"/> says now, with the identities kept beside it (a copy of them: what is changed in the caller's afterwards is no part of this reading).</summary>
     public static AppRunRecord Of(EngineeringRun run, IReadOnlyDictionary<string, string> identities) =>
-        new(run.References?.Revision ?? 0, EngineeringReferences.Approved(run), identities, run.References == null ? [] : [.. run.References.Scenarios]) { Stage = AppStage.Of(run), Run = run.RunId };
+        new(run.References?.Revision ?? 0, EngineeringReferences.Approved(run), new Dictionary<string, string>(identities, StringComparer.Ordinal), run.References == null ? [] : [.. run.References.Scenarios], AppStage.Of(run), run.RunId);
 
     /// <summary>
     /// What <paramref name="run"/> says now, with what each approval runs with as the run's own references say it
     /// (<see cref="ScenarioRef.Identity"/>; of two approvals of one version, the later). An approval kept without
-    /// one has none here, and is not run.
+    /// one has none here, and is not run. <paramref name="run"/> is believed as it is given: read it from the
+    /// run's store (the remarks of the type say why).
     /// </summary>
     public static AppRunRecord Of(EngineeringRun run)
     {
@@ -366,24 +410,45 @@ internal sealed record AppApproved(AppKept Kept, IReadOnlyList<AppChange> Change
 /// and body, a page's or a window's target (a label, a role and name, a test id, an automation id), a value, a key,
 /// an item;</item>
 /// <item>a step's action (the method, for http: getJson made postJson);</item>
-/// <item>the driver, the kind, the profile or the fixture by name; and the steps both versions have in another order.</item>
+/// <item>the driver, the kind, the profile or the fixture by name; the resources it is said to need to itself; and the steps both versions have in another order;</item>
+/// <item>a step added that changes what the application keeps (a request that posts, a click, a value set), or
+/// that stands before a step the version before had: what the approved steps meet is then what it left;</item>
+/// <item>an older program or seed (<see cref="AppChange.Why"/> says which and what the newest is): a version of
+/// the profile, the driver or the fixture lower than the one the version before ran with, and, where the trusted
+/// profiles are given, one that is not the newest they hold, also when it is the one the version before ran with
+/// (then said as <see cref="AppChangeKind.Kept"/>) and also in a first version.</item>
 /// </list>
-/// <para>Both marks need the same thing of an approval: that it says it was shown them. What is still not marked:
-/// a step added (it asks more, though a step put before others can change what they meet), a shorter time, and
-/// the versions of the profile, driver and fixture, which are filled in from the trusted profiles and are part of
-/// the identity an approval names. An unmarked change is not thereby shown to ask as much; the marks say where to
-/// look first.</para>
+/// <para>Both marks need the same thing of an approval: that it says it was shown them, and one change can carry
+/// both (what a step is given changed, and with it a captured value is no longer kept). What is still not marked:
+/// a step added after every step there was that only looks, a value newly captured, a shorter time, and a newer
+/// version of the profile, driver or fixture, which is part of the identity an approval names. An unmarked change
+/// is not thereby shown to ask as much; the marks say where to look first.</para>
+/// <para>What is shown of a step is for showing: a value under a name that says it is a secret is masked, and a
+/// character that is not seen is written out (<see cref="AppSecrets.Shown(string?)"/>).</para>
 /// </remarks>
 internal static class AppDiff
 {
     /// <summary>How <paramref name="after"/> differs from <paramref name="before"/> (null: there was none), in the order a scenario is written. Who approved either is no part of it.</summary>
-    public static IReadOnlyList<AppChange> Between(AppSpec? before, AppSpec after)
+    /// <param name="trusted">The trusted profiles as they are, by which a version that is not the newest there is is told; without them only a version lower than the one before is.</param>
+    public static IReadOnlyList<AppChange> Between(AppSpec? before, AppSpec after, AppTrusted? trusted = null)
     {
         var changes = new List<AppChange>();
         var (was, now) = (before?.ToJson(), after.ToJson());
         foreach (var name in new[] { "id", "version", "kind", "intent", "required", "profile", "profileVersion", "driver", "driverVersion", "fixture", "fixtureVersion", "timeoutSeconds", "resources" })
         {
             var (a, b) = (was == null ? null : Canonical.Text(was[name]), Canonical.Text(now[name]));
+            // An older program or seed is another thing asked of, whether the proposal went back to it or stayed on it.
+            if (name is "profileVersion" or "driverVersion" or "fixtureVersion")
+            {
+                var older = name switch
+                {
+                    "profileVersion" => Older("profile", after.Profile, before?.Profile == after.Profile ? before.ProfileVersion : null, after.ProfileVersion, trusted?.Profiles.Where(p => p.Id == after.Profile).Select(p => (int?)p.Version).Max()),
+                    "driverVersion" => Older("driver", after.Driver, before?.Driver == after.Driver ? before.DriverVersion : null, after.DriverVersion, trusted?.Drivers.Where(d => d.Id == after.Driver).Select(d => (int?)d.Version).Max()),
+                    _ => Older("fixture", after.Fixture, before?.Fixture == after.Fixture ? before.FixtureVersion : null, after.FixtureVersion, trusted?.Fixtures.Where(f => f.Id == after.Fixture).Select(f => (int?)f.Version).Max()),
+                };
+                if (a != b || older != null) changes.Add(new AppChange(name, a == null ? AppChangeKind.Added : a == b ? AppChangeKind.Kept : AppChangeKind.Changed, a, b, AsksElse: older != null, Why: older));
+                continue;
+            }
             if (a == b) continue;
             var weakens = before != null && name switch
             {
@@ -393,18 +458,25 @@ internal static class AppDiff
                 _ => false,
             };
             // Another driver, kind, program or seed is another thing asked of another thing.
-            var asksElse = before != null && name is "kind" or "driver" or "profile" or "fixture";
+            // And another set of things it has to itself is another way of running beside everything else.
+            var asksElse = before != null && name is "kind" or "driver" or "profile" or "fixture";   // SHAPE ONLY (tests first)
             changes.Add(new AppChange(name, a == null ? AppChangeKind.Added : AppChangeKind.Changed, a, b, weakens, AsksElse: asksElse && !weakens));
         }
         var (old, steps) = (before?.Steps ?? [], after.Steps);
         var (expected, expects) = (before == null ? [] : AppActions.Expected(before), AppActions.Expected(after));
         foreach (var gone in old.Where(o => steps.All(s => s.Id != o.Id)))
             changes.Add(new AppChange("steps." + gone.Id, AppChangeKind.Removed, Step(gone), null, Weakens: true));
-        foreach (var step in steps)
+        for (var at = 0; at < steps.Count; at++)
         {
+            var step = steps[at];
             if (old.FirstOrDefault(o => o.Id == step.Id) is not { } earlier)
             {
-                changes.Add(new AppChange("steps." + step.Id, AppChangeKind.Added, null, Step(step)));
+                // A step added to steps that were approved: one that changes what the application keeps, or that stands before any of them, changes what they meet.
+                var acts = before != null && AppActions.Of(after.Driver)?.Actions.FirstOrDefault(a => a.Name == step.Action) is { Changes: true };
+                var precedes = before != null && steps.Skip(at + 1).Any(s => old.Any(o => o.Id == s.Id));
+                changes.Add(new AppChange("steps." + step.Id, AppChangeKind.Added, null, Step(step), AsksElse: at < 0 && (acts || precedes),   // SHAPE ONLY (tests first): a step added is not marked yet
+                    Why: acts && precedes ? "It changes what the application keeps, and stands before steps that were approved: they now meet what it left."
+                        : acts ? "It changes what the application keeps." : precedes ? "It stands before steps that were approved: they now meet what it left." : null));
                 continue;
             }
             var (had, has) = (expected.Where(e => e.Step == step.Id).ToList(), expects.Where(e => e.Step == step.Id).ToList());
@@ -413,10 +485,10 @@ internal static class AppDiff
             if (earlier.Arguments != step.Arguments)
             {
                 var less = Less(e => e.Id.StartsWith("capture.", StringComparison.Ordinal)) || Longer(earlier, step);
-                changes.Add(new AppChange($"steps.{step.Id}.given", AppChangeKind.Changed, earlier.Arguments, step.Arguments, Weakens: less, AsksElse: !less && Asked(earlier) != Asked(step)));
+                changes.Add(new AppChange($"steps.{step.Id}.given", AppChangeKind.Changed, AppSecrets.Shown(earlier.Arguments), AppSecrets.Shown(step.Arguments), Weakens: less, AsksElse: !less && Asked(earlier) != Asked(step)));   // SHAPE ONLY (tests first): one mark only
             }
             if (earlier.Expect != step.Expect)
-                changes.Add(new AppChange($"steps.{step.Id}.expect", earlier.Expect == null ? AppChangeKind.Added : step.Expect == null ? AppChangeKind.Removed : AppChangeKind.Changed, earlier.Expect, step.Expect,
+                changes.Add(new AppChange($"steps.{step.Id}.expect", earlier.Expect == null ? AppChangeKind.Added : step.Expect == null ? AppChangeKind.Removed : AppChangeKind.Changed, AppSecrets.Shown(earlier.Expect), AppSecrets.Shown(step.Expect),
                     Weakens: Less(e => !e.Id.StartsWith("capture.", StringComparison.Ordinal))));
         }
         // The order things are done in is part of what is approved: the steps both versions have, in another order.
@@ -440,8 +512,15 @@ internal static class AppDiff
         o["id"] = step.Id;
         o["action"] = step.Action;
         if (step.Expect != null) o["expect"] = FactRules.Node(step.Expect);
-        return Canonical.Text(o);
+        return AppSecrets.Shown(Canonical.Text(o))!;
     }
+
+    /// <summary>Why version <paramref name="now"/> of something is an older one, in words: lower than the version before ran with (<paramref name="was"/>), or not the newest the trusted profiles hold (<paramref name="newest"/>). Null when it is neither.</summary>
+    private static string? Older(string what, string id, int? was, int? now, int? newest) =>
+        now is not { } pinned || now != null ? null   // SHAPE ONLY (tests first): no version is said to be an older one yet
+        : was is { } approved && pinned < approved ? $"Version {pinned} of the {what} {id}, where the version before this ran with version {approved}{(newest > pinned ? $"; the newest the trusted profiles hold is version {newest}" : "")}."
+        : newest is { } top && pinned < top ? $"Version {pinned} of the {what} {id}; the newest the trusted profiles hold is version {top}."
+        : null;
 
     /// <summary>Whether a step is given more time of its own than it was, or is no longer given a time of its own (and so has the scenario's).</summary>
     private static bool Longer(AppStep before, AppStep after)
@@ -661,20 +740,26 @@ internal sealed record AppReconciled(IReadOnlyList<AppKept> Completed, IReadOnly
 /// the owner makes a required scenario optional (the run holds to the same two rules). A change that asks less
 /// anywhere, or asks something else in place of what was asked (<see cref="AppChange.AsksElse"/>), is approved
 /// only by an approval that says it was shown that.</para>
-/// <para>Who someone is, and where the run stands, are never a caller's word. Whoever acts is an
-/// <see cref="AppActor"/>, which is read from the run (<see cref="AppActor.Of"/>: a test designer, a writer or
-/// LlamaTree itself, never the owner) or made by the person's own controls in the window
-/// (<see cref="AppActor.ByPerson"/>: the owner, and only there); someone read from one run does nothing with a
-/// reading of another. Where the run stands is part of a reading of the run (<see cref="AppRunRecord.Stage"/>,
-/// set by <see cref="AppRunRecord.Of(EngineeringRun)"/> alone), and a record that was read from no run says
-/// writing has begun. Both are as true as the run was when it was read: whoever calls reads the run, makes the
-/// two from that one reading, and calls, each time; the run's own command (<see cref="ApproveScenario"/>) is
-/// what finally takes or refuses the approval.</para>
-/// <para>What is never kept. A scenario's name is none the store keeps its own files under, and does not end as
-/// they do. No text of a scenario, and no reason, holds a character that is not seen (<see cref="AppText.Hidden"/>)
-/// or has the shape of a credential (<see cref="AppRefused.Secret"/>): what is approved is kept and shown in
-/// clear, and there is no way yet to give a scenario a credential, so one that needs a sign-in is refused, with
-/// that said.</para>
+/// <para>Who someone is, which run this is, and where the run stands, are never a caller's word. Whoever acts is
+/// an <see cref="AppActor"/>, which is read from the run (<see cref="AppActor.Of"/>: a test designer or a writer,
+/// never the owner or LlamaTree itself), made by the person's own controls in the window
+/// (<see cref="AppActor.ByPerson"/>: the owner, and only there), or made by LlamaTree's own scheduler
+/// (<see cref="AppActor.ByHost"/>: the host, and only there). The store is told which run it is of when it is
+/// made, and everything but reading what it holds takes a reading of that run (<see cref="AppRunRecord"/>, which
+/// only <see cref="AppRunRecord.Of(EngineeringRun)"/> makes): a record read from no run, a record of another run,
+/// and someone read from another run are refused, by every call, the owner's reconciling among them. Where the
+/// run stands is part of that reading (<see cref="AppRunRecord.Stage"/>). All of it is as true as the run object
+/// was that the caller read: whoever calls reads the run from its store, makes the actor and the record from that
+/// one reading, and calls, each time; the run's own command (<see cref="ApproveScenario"/>) is what finally takes
+/// or refuses the approval.</para>
+/// <para>What is never kept, and what is. A scenario's name is none the store keeps its own files under, and does
+/// not end as they do. No name, label or reason holds a character that is not seen (<see cref="AppText.Hidden"/>);
+/// a value that is sent or expected back may hold the joiners and selectors writing needs, and they are written out
+/// wherever it is shown. Nothing holds a credential someone was issued (<see cref="AppSecrets.Known"/>,
+/// <see cref="AppRefused.Secret"/>): there is no way yet to give a scenario one. Everything else is kept as written,
+/// a password a sign-in sends among it, and what stands under a name that says it is a secret is masked where the
+/// store shows it (<see cref="AppChange.Before"/>, <see cref="AppSecrets.Shown(AppSpec)"/>) and kept and sent as
+/// it is: whoever shows a scenario shows it through those, and the files themselves hold it in clear.</para>
 /// <para>Concurrency. A proposal names the approved version it was written against (<see cref="AppProposal.Base"/>),
 /// and an approval names what it was shown by identity. Under the store's lock, at the moment of saving, the
 /// approved version has to be that one still and the new version the one after it: an editor who read an earlier
@@ -684,8 +769,28 @@ internal sealed record AppReconciled(IReadOnlyList<AppKept> Completed, IReadOnly
 /// another approved version, and a machine that lacks a driver reports the scenario unavailable
 /// (<see cref="AppRequirement"/>).</para>
 /// </remarks>
-internal sealed class AppScenarioStore(string runFolder, string collection, IEnumerable<string> checkouts, TimeProvider? time = null, JournalFiles? files = null)
+internal sealed class AppScenarioStore(string runFolder, string run, string collection, IEnumerable<string> checkouts, TimeProvider? time = null, JournalFiles? files = null)
 {
+    private const string Unsaid = "\0";
+
+    /// <summary>
+    /// A store that was not told which run it is of, for a caller written before a store was told. It takes the
+    /// first reading of a run it is given as its run's, and from then on is held to that run as any store is. So
+    /// it does not keep a caller from giving it another run's reading first: say the run. To be taken away once
+    /// nothing calls it.
+    /// </summary>
+    [Obsolete("Say which run the store is of: new AppScenarioStore(runFolder, runId, collection, checkouts).")]
+    public AppScenarioStore(string runFolder, string collection, IEnumerable<string> checkouts, TimeProvider? time = null, JournalFiles? files = null) : this(runFolder, Unsaid, collection, checkouts, time, files) { }
+
+    /// <summary>The store of one collection of the run <paramref name="runId"/>, in that run's folder as <paramref name="store"/> keeps it.</summary>
+    public static AppScenarioStore Of(EngineeringStore store, string runId, string collection, IEnumerable<string> checkouts) => new(FolderOf(store, runId), runId, collection, checkouts);
+
+    /// <summary>The id of the run this store is of: said when it is made, and by no call afterwards. Null only for a store made the old way that has been given no reading of a run yet.</summary>
+    private string? _run = run == Unsaid ? null : run;
+
+    /// <summary>The id of the run this store's scenarios are of.</summary>
+    public string? Run => _run;
+
     public const string FolderName = "app-scenarios", ScenarioFile = "scenario.json", KeptFile = "kept.json", ProposalFile = "proposal.json", ApprovedFolder = "approved", SetAsideFolder = "_set-aside";
     public const int Schema = 1;
     /// <summary>The most versions of one scenario, and the longest reason.</summary>
@@ -735,35 +840,55 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
 
     private AppRefusal? Closed(AppActor reader) =>
         Unusable() ?? (!AppActorRole.All.Contains(reader.Role) ? new AppRefusal(AppRefused.NotAllowed, "That is nobody a run's scenarios are given to or changed by. Nothing was changed.")
+            // Who someone is to one run's scenarios says nothing of another's: someone read from another run reads and changes nothing here.
+            : reader.Run != null && _run != null && reader.Run != _run && collection.Length == 0 /* SHAPE ONLY (tests first): the store does not hold anyone to its run yet */ ? new AppRefusal(AppRefused.NotAllowed, "Who that is was read from another run than the one these scenarios are of. Who someone is to a run's scenarios is read from that run. Nothing was shown or changed.")
             : AppCollection.MayRead(collection, reader.Role) ? null
             : new AppRefusal(AppRefused.Withheld, $"The {collection} scenarios are not given to {(reader.Role == AppActorRole.Writer ? "whoever writes the change" : "that reader")}."));
 
-    /// <summary>As <see cref="Closed(AppActor)"/>, and for someone read from one run who comes with a reading of another: who someone is to one run's scenarios says nothing of another's.</summary>
-    private AppRefusal? Closed(AppActor reader, AppRunRecord record) =>
-        Closed(reader) ?? (reader.Run != null && record.Run != null && reader.Run != record.Run
-            ? new AppRefusal(AppRefused.NotAllowed, "Who that is was read from one run, and the record that was given is another run's. Who someone is to a run's scenarios is read from that run. Nothing was changed.")
-            : null);
+    /// <summary>
+    /// As <see cref="Closed(AppActor)"/>, and for a record that is not a reading of this store's own run: one read
+    /// from no run (<see cref="AppRunRecord.None"/>), and one read from another. The store knows which run it is
+    /// of, and acts on nothing else, whoever asks.
+    /// </summary>
+    private AppRefusal? Closed(AppActor reader, AppRunRecord record)
+    {
+        if (Unusable() is { } unusable) return unusable;
+        if (record.Run == null && collection.Length == 0)   // SHAPE ONLY (tests first): a record of no run, or of another, is taken unless whoever acts was read from a third
+            return new AppRefusal(AppRefused.NotAllowed, "That record was read from no run. What a run approved is said by a reading of that run (AppRunRecord.Of), and nothing is shown, approved, kept, run or cleared on anything else. Nothing was changed.");
+        _run ??= record.Run;   // only a store made the old way, which was not told its run
+        if (reader.Run != null && record.Run != null && reader.Run != record.Run)
+            return new AppRefusal(AppRefused.NotAllowed, "That record is a reading of another run than the one these scenarios are of. Nothing was shown or changed.");
+        return Closed(reader);
+    }
 
     /// <summary>
-    /// Why what was written is not kept: a text of the scenario (<paramref name="spec"/>), or the reason given
-    /// with it, has the shape of a credential (<see cref="JournalSecrets.InWords"/>, the journal's own detector;
-    /// a name with its value is looked at as the two together, so "password" beside a text is seen), or the reason
-    /// holds a character that is not seen. The place is said, never the text. Null when nothing was found.
+    /// Why what was written is not kept: the scenario's name, a step's, a text of the scenario
+    /// (<paramref name="spec"/>), the reason given with it or the example it names has the shape of a credential
+    /// someone was issued (<see cref="AppSecrets.Known"/>), or the reason holds a character that is not seen. The
+    /// place is said, never the text. Null when nothing was found.
     /// </summary>
     /// <remarks>
     /// What is approved is kept and shown in clear, to whoever approves it and whoever the collection is given to,
-    /// so a credential has no place in it. There is no way yet for a scenario to be given one (a sign-in to send, a
-    /// token a request needs): such a scenario is refused here, and that is all there is. The detector knows
-    /// shapes: a long run of hexadecimal or base64 is taken for a key whatever it is, and a short password in a
-    /// field of another name is not seen.
+    /// so an issued credential has no place in it, and there is no way yet for a scenario to be given one (a token
+    /// a request needs). Everything else is kept as written: a scenario of a sign-in sends a password, and one of
+    /// a validation sends a bad one. What stands under a name that says it is a secret is masked where it is shown
+    /// (<see cref="AppSecrets"/>), and kept and sent as it is.
     /// </remarks>
-    private static AppRefusal? Unkeepable(AppSpec spec, string? reason)
+    private static AppRefusal? Unkeepable(AppSpec spec, string? reason, string? example)
     {
-        static AppRefusal Secret(string where) => new(AppRefused.Secret,
-            $"{where} has the shape of a credential (a token, a key, a password beside its name). Nothing was kept: what is approved is kept and shown in clear, and there is no way yet to give a scenario a credential. Write the scenario without one.");
-        foreach (var (where, text, name) in AppActions.Texts(spec))
-            if (JournalSecrets.InWords(text) || name != null && JournalSecrets.InWords(name + "=" + text)) return Secret(name == null ? $"A name in {where}" : where);
-        if (JournalSecrets.InWords(reason)) return Secret("The reason");
+        static AppRefusal Secret(string where, string kind) => new(AppRefused.Secret,
+            $"{where} has {kind} in it. Nothing was kept: what is approved is kept and shown in clear, and there is no way yet to give a scenario a credential someone was issued. Write the scenario without one.");
+        // SHAPE ONLY (tests first): the journal's detector still decides, as it did before the third review.
+        foreach (var (where, text, name, _) in AppActions.Texts(spec))
+            if (JournalSecrets.InWords(text) || name != null && JournalSecrets.InWords(name + "=" + text)) return Secret(name == null ? $"A name in {where}" : where, "the shape of a credential");
+        if (JournalSecrets.InWords(reason)) return Secret("The reason", "the shape of a credential");
+        if (AppSecrets.Known(spec.Id) is { } named) return Secret("The scenario's name", named);
+        for (var i = 0; i < spec.Steps.Count; i++)
+            if (AppSecrets.Known(spec.Steps[i].Id) is { } step) return Secret($"The name of step {i + 1}", step);
+        foreach (var (where, text, name, _) in AppActions.Texts(spec))
+            if (AppSecrets.Known(text) is { } kind) return Secret(name == null ? $"A name in {where}" : where, kind);
+        if (AppSecrets.Known(reason) is { } said) return Secret("The reason", said);
+        if (AppSecrets.Known(example) is { } explained) return Secret("The name of the example", explained);
         if (AppText.Hidden(reason) is { } hidden)
             return new AppRefusal(AppRefused.HiddenCharacter, $"The reason holds a character that is not seen or that changes how the text beside it reads ({hidden}). Whoever approves weighs what they read: write it without that.");
         return null;
@@ -1117,7 +1242,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
         if (p.Spec.Version != version + 1) return (null, null, null, null, new AppRefusal(AppRefused.StaleVersion, $"The next version of {p.Spec.Id} is {version + 1}, and this is version {p.Spec.Version}."));
         var pinned = trusted.Pin(p.Spec);
         if (pinned.Value is not { } next) return (null, null, null, null, new AppRefusal(pinned.Code!, pinned.Why!));
-        var changes = AppDiff.Between(held.Head?.Spec, next.Spec);
+        var changes = AppDiff.Between(held.Head?.Spec, next.Spec, trusted);
         // The version before is one the run recorded and the store lost: nothing of how this differs can be shown, and that is said as asking less.
         if (held.Recorded != null && held.Head == null)
             changes = [new AppChange(AppPreview.Gone, AppChangeKind.Removed, $"version {version} ({held.Recorded.Digest}), which the store no longer holds", null, Weakens: true),
@@ -1125,7 +1250,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
         var identity = Canonical.Digest("appScenarioShown", new JsonObject
         {
             ["identity"] = next.Identity, ["proposal"] = p.Id, ["by"] = Actor(p.By), ["reason"] = p.Reason, ["example"] = p.Example, ["base"] = p.Base, ["fromVersion"] = version,
-            ["changes"] = new JsonArray([.. changes.Select(c => (JsonNode)new JsonObject { ["where"] = c.Where, ["kind"] = c.Kind, ["before"] = c.Before, ["after"] = c.After, ["weakens"] = c.Weakens, ["asksElse"] = c.AsksElse })]),
+            ["changes"] = new JsonArray([.. changes.Select(c => (JsonNode)new JsonObject { ["where"] = c.Where, ["kind"] = c.Kind, ["before"] = c.Before, ["after"] = c.After, ["weakens"] = c.Weakens, ["asksElse"] = c.AsksElse, ["why"] = c.Why })]),
         });
         return (new AppPreview(p, next.Spec, next.Environment, identity, version == 0 ? null : version, changes, AppText.Shown(p.Reason)), next, held.Recorded, held.Head, null);
     }
@@ -1190,11 +1315,12 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
         var read = AppActions.Read(json);
         if (read.Value is not { } spec) return No<AppProposal>(read.Code!, read.Why!);
         if (spec.Authority != null) return No<AppProposal>(AppRefused.NotAllowed, "A proposed change says nothing of who approved it: that is said by whoever approves it, when they do.");
+        // Before anything else is said of it: a refusal below may show a name, and a name with a credential in it is not shown.
+        if (Unkeepable(spec, reason, example) is { } unkept) return AppOutcome<AppProposal>.No(unkept);
         if (Unkeepable(spec.Id) is { } unkeepable) return AppOutcome<AppProposal>.No(unkeepable);
         if (@base == null ? by.Role == AppActorRole.Writer && !FactRules.Words(reason) : !FactRules.Words(reason))
             return No<AppProposal>(AppRefused.ReasonRequired, "A change to what is approved says why, in words: whoever approves it has to be able to weigh it.");
         if (reason is { Length: > MaxReason }) return No<AppProposal>(AppRefused.ReasonRequired, $"The reason is said in at most {MaxReason} characters.");
-        if (Unkeepable(spec, reason) is { } unkept) return AppOutcome<AppProposal>.No(unkept);
         if (record != null && Closed(by, record) is { } foreign) return AppOutcome<AppProposal>.No(foreign);
         if (example != null && (examples == null || !examples.Contains(example, StringComparer.Ordinal)))
             return No<AppProposal>(AppRefused.UnknownExample, $"\"{AppText.Shown(example, 80)}\" is not the name of one of this run's acceptance examples. What a scenario explains is said by an example's exact name.");
@@ -1289,7 +1415,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
             }
             var less = changes.Where(c => c.Marked).Select(c => c.Where).ToList();
             if (less.Count > 0 && !weakens)
-                return No<AppApproved>(AppRefused.Weakens, $"This change asks less of the application than the version before it, or something else in its place ({string.Join(", ", changes.Where(c => c.Marked).Take(5).Select(c => $"{c.Where}: {c.Mark}"))}{(less.Count > 5 ? ", …" : "")}). It is approved only by an approval that says so: nothing was changed.");
+                return No<AppApproved>(AppRefused.Weakens, $"This change asks less of the application than the version before it, or something else in its place ({string.Join(", ", changes.Where(c => c.Marked).Take(5).Select(c => $"{AppText.Shown(c.Where, 120)}: {c.Mark}"))}{(less.Count > 5 ? ", …" : "")}).{(changes.FirstOrDefault(c => c.Marked && c.Why != null) is { } told ? " " + told.Why : "")} It is approved only by an approval that says so: nothing was changed.");
             var approved = next.Spec.Approve(by.Role, approval);
             if (approved.Problem is { } problem) return No<AppApproved>(FactProblem.Invalid, problem);
             var (reference, unreferenced) = ScenarioRef.Of(approved);
@@ -1448,7 +1574,8 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// have seen an approval yet does not forget it: an approval is forgotten only when the run has gone on past
     /// the revision it was made on without recording it, which is when the run can no longer take it.</para>
     /// <para>The one way past that note: the owner, from the window (<see cref="AppActor.ByPerson"/>), reconciles
-    /// with the run as it is, and the note is set to that reading's revision whatever it held. That is what clears
+    /// with a reading of this store's own run (no other record is taken, by anyone: one made by hand does not
+    /// exist, and one of another run or of none is refused), and the note is set to that reading's revision whatever it held. That is what clears
     /// a note written higher than the run ever was (a file anyone under this account can write), which would
     /// otherwise make every reading stale for ever. An owner who does it with a reading that really is old sets
     /// aside what a newer one named, and the next reconciling with the run as it is puts it back.</para>

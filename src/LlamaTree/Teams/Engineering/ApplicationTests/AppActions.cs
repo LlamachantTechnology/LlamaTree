@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using LlamaTree.Teams.Engineering.Facts;
 
@@ -51,7 +52,7 @@ internal static class AppRefused
     public const string CapturedValue = "captured_value";
     /// <summary>A text of the scenario, or a reason given with it, holds a character that is not seen or that changes how what is beside it reads: one that turns the direction of the text, one with no width, or a control character of the second set. What a person approves is what they read.</summary>
     public const string HiddenCharacter = "hidden_character";
-    /// <summary>A text of the scenario, or a reason given with it, has the shape of a credential. It is not kept: what is approved is kept and shown in clear.</summary>
+    /// <summary>A name or a text of the scenario, a reason given with it, the name of the example it explains, or an argument of a profile's command has the shape of a credential someone was issued (<see cref="AppSecrets.Known"/>). It is not kept: what is approved is kept and shown in clear. A password a sign-in sends is no such thing: it is kept, and masked where it is shown.</summary>
     public const string Secret = "secret";
 
     // ---- what the trusted profiles say ----
@@ -122,12 +123,13 @@ internal sealed record AppOutcome<T>(T? Value, string? Code = null, string? Why 
     public static AppOutcome<T> No(AppRefusal refusal) => new(null, refusal.Code, refusal.Why);
 }
 
-/// <summary>How a text someone wrote (a reason, a name) is shown to a person who has to decide on it.</summary>
+/// <summary>How a text someone wrote (a reason, a name, a value) is shown to a person who has to decide on it.</summary>
 internal static class AppText
 {
     /// <summary>
     /// <paramref name="text"/> for showing as plain text on one line: a line break or a tab becomes a space, and a
-    /// control character or one that changes the direction text is read in (so that what is shown is not what
+    /// control character, one that changes the direction text is read in, one that is not seen, one that is blank
+    /// where a letter stands, and a space that only looks like the ordinary one (so that what is shown is not what
     /// was written) is written out as its number ("\u202E"), never left to act.
     /// </summary>
     public static string Shown(string? text, int max = 2000)
@@ -140,11 +142,11 @@ internal static class AppText
             if (shown.Length >= max) return shown.Append('…').ToString();
             void Number(char x) => shown.Append("\\u").Append(((int)x).ToString("X4", CultureInfo.InvariantCulture));
             if (c is '\n' or '\r' or '\t') shown.Append(' ');
-            else if (char.IsControl(c) || c is '\u2028' or '\u2029' || Unseen(c)) Number(c);
+            else if (char.IsControl(c) || Unseen(c) || Blank(c)) Number(c);
             else if (!char.IsSurrogate(c)) shown.Append(c);
             // Half of a pair standing alone is no character, and a tag character is one nobody sees: each half is written out.
             else if (!char.IsHighSurrogate(c) || i + 1 >= text.Length || !char.IsLowSurrogate(text[i + 1])) Number(c);
-            else if (char.ConvertToUtf32(c, text[i + 1]) is >= 0xE0000 and <= 0xE007F) { Number(c); Number(text[++i]); }
+            else if (Unseen(char.ConvertToUtf32(c, text[i + 1]))) { Number(c); Number(text[++i]); }
             else shown.Append(c).Append(text[++i]);
         }
         return shown.ToString();
@@ -154,26 +156,208 @@ internal static class AppText
     /// Whether <paramref name="c"/> is not seen where it stands, or changes how what is beside it reads: a mark
     /// that turns the direction of text (the overrides, embeddings and isolates, and the marks of one direction),
     /// a character with no width (the spaces and joiners of none, the soft hyphen, the word joiner and the unseen
-    /// operators, the mark a file may begin with), an annotation mark, or a control character of the second set
-    /// (U+0080 to U+009F).
+    /// operators, the mark a file may begin with, the joiner of marks U+034F, the Khmer vowels nobody writes
+    /// U+17B4 and U+17B5, a selector of how the character before it is drawn U+FE00 to U+FE0F), a letter that is
+    /// drawn as nothing (the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0, the empty Braille pattern U+2800),
+    /// an annotation mark, or a control character of the second set (U+0080 to U+009F).
     /// </summary>
     public static bool Unseen(char c) =>
+        // SHAPE ONLY (tests first): the characters that were known before the third review.
         c is >= '\u0080' and <= '\u009F' or '\u00AD' or '\u061C' or '\u180E' or >= '\u200B' and <= '\u200F' or >= '\u202A' and <= '\u202E' or >= '\u2060' and <= '\u2064' or >= '\u2066' and <= '\u2069'
             or '\uFEFF' or >= '\uFFF9' and <= '\uFFFB';
 
-    /// <summary>The first character of <paramref name="text"/> that is not seen (<see cref="Unseen"/>, a tag character, or half of a pair standing alone, which is no character), as its number ("U+202E"); null when there is none.</summary>
-    public static string? Hidden(string? text)
+    /// <summary>As <see cref="Unseen(char)"/>, of a character written as a pair: a tag character (U+E0000 to U+E007F), a selector of how the character before it is drawn (U+E0100 to U+E01EF), or a mark of how music is set (U+1D173 to U+1D17A).</summary>
+    public static bool Unseen(int point) => point is >= 0xE0000 and <= 0xE007F;   // SHAPE ONLY (tests first)
+
+    /// <summary>
+    /// Whether <paramref name="c"/> is a space that is not the ordinary one, or a break of a line that is not the
+    /// ordinary one: the space that does not break (U+00A0), the spaces of other widths (U+1680, U+2000 to U+200A,
+    /// U+202F, U+205F, U+3000) and the separators of lines and paragraphs (U+2028, U+2029). Nothing refuses one: a
+    /// text may hold it. It is written out where the text is shown, so that two texts that look alike are seen to differ.
+    /// </summary>
+    public static bool Blank(char c) => c is '\u2028' or '\u2029';   // SHAPE ONLY (tests first)
+
+    /// <summary>Whether <paramref name="point"/> is one of the few unseen characters a text that is sent may hold, because writing needs them: the two joiners (U+200C, U+200D: Persian, and a picture made of several) and the selectors of how a character is drawn (U+FE00 to U+FE0F, U+E0100 to U+E01EF).</summary>
+    private static bool Written(int point) => point < 0;   // SHAPE ONLY (tests first): nothing is let through
+
+    /// <summary>
+    /// The first character of <paramref name="text"/> that is not seen (<see cref="Unseen(char)"/>, or half of a
+    /// pair standing alone, which is no character), as its number ("U+202E"); null when there is none.
+    /// </summary>
+    /// <param name="sent">
+    /// That the text is a value the scenario sends or expects back, and not a name, a label, an id, a reason or an
+    /// argument of a program: then the joiners and selectors writing needs are let through, and are written out
+    /// where the value is shown (<see cref="Shown"/>, <see cref="Json"/>). Everything else is refused there too.
+    /// </param>
+    public static string? Hidden(string? text, bool sent = false)
     {
         if (text == null) return null;
         for (var i = 0; i < text.Length; i++)
         {
             var c = text[i];
-            if (Unseen(c)) return "U+" + ((int)c).ToString("X4", CultureInfo.InvariantCulture);
+            if (Unseen(c) && !(sent && Written(c))) return "U+" + ((int)c).ToString("X4", CultureInfo.InvariantCulture);
             if (!char.IsSurrogate(c)) continue;
             if (!char.IsHighSurrogate(c) || i + 1 >= text.Length || !char.IsLowSurrogate(text[i + 1])) return "U+" + ((int)c).ToString("X4", CultureInfo.InvariantCulture);
-            if (char.ConvertToUtf32(c, text[++i]) is >= 0xE0000 and <= 0xE007F and var tag) return "U+" + tag.ToString("X5", CultureInfo.InvariantCulture);
+            if (char.ConvertToUtf32(c, text[++i]) is var point && Unseen(point) && !(sent && Written(point))) return "U+" + point.ToString("X5", CultureInfo.InvariantCulture);
         }
         return null;
+    }
+
+    /// <summary>
+    /// <paramref name="json"/> (a JSON text) with every character of it that <see cref="Shown"/> would write out
+    /// written as JSON's own escape ("\u200D"): the same JSON, saying the same values, with nothing in it that is
+    /// not seen. For a value shown as it will be sent.
+    /// </summary>
+    public static string? Json(string? json)
+    {
+        if (json == null || !json.Any(c => char.IsControl(c) || Unseen(c) || Blank(c) || char.IsSurrogate(c))) return json;
+        var shown = new StringBuilder(json.Length + 16);
+        for (var i = 0; i < json.Length; i++)
+        {
+            var c = json[i];
+            void Number(char x) => shown.Append("\\u").Append(((int)x).ToString("X4", CultureInfo.InvariantCulture));
+            if (c is '\n' or '\r' or '\t') shown.Append(c);   // between the values of a JSON text written on several lines
+            else if (char.IsControl(c) || Unseen(c) || Blank(c)) Number(c);
+            else if (!char.IsSurrogate(c)) shown.Append(c);
+            else if (!char.IsHighSurrogate(c) || i + 1 >= json.Length || !char.IsLowSurrogate(json[i + 1])) Number(c);
+            else if (Unseen(char.ConvertToUtf32(c, json[i + 1]))) { Number(c); Number(json[++i]); }
+            else shown.Append(c).Append(json[++i]);
+        }
+        return shown.ToString();
+    }
+}
+
+/// <summary>
+/// What a scenario or a profile may say of credentials, and how what it says is shown. Two things are told apart.
+/// </summary>
+/// <remarks>
+/// <para>A text with the shape of a credential someone was issued (<see cref="Known"/>: a provider's token by how it
+/// begins, a private key's first line, an address with a name and a password in it, a signed token of three parts,
+/// a connection string with its password or key) is refused wherever it stands: in a scenario's name, a step's, a
+/// value, a name of a field, a reason, an example's name, an argument of a profile. Nothing that is approved needs
+/// one written into it, and what is approved is kept and shown in clear.</para>
+/// <para>Everything else is kept as written, because a scenario has to be able to say it: a sign-in that sends a
+/// password, a validation that sends a short one and expects a refusal, an expected error text "token: expired", a
+/// commit's id, a digest, a picture in base64. What is under a name that says it is a secret (<see cref="Named"/>)
+/// is masked wherever the store shows it (<see cref="Shown(string?)"/>, <see cref="Shown(AppSpec)"/>): in its
+/// place stands "(not shown: 3f9a1c2e)", the first characters of a digest of the value, so that two values are
+/// told apart and neither is read. What is kept, and what is sent, is the value itself: the masking is of what a
+/// person is shown, and the files of a collection hold the text in clear for anyone the account lets read them.</para>
+/// <para>What this does not see: a password under a name that says nothing ("p", "field3"), one in a text beside
+/// other words, and a credential of a shape not listed. The lists are what is known, not a promise.</para>
+/// </remarks>
+internal static partial class AppSecrets
+{
+    [GeneratedRegex(@"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}\b|xox[abeoprs]-[A-Za-z0-9\-]{10,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{20,}|AIza[0-9A-Za-z_\-]{35}|npm_[A-Za-z0-9]{36}|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex Issued();
+
+    [GeneratedRegex(@"-----BEGIN [A-Z0-9 ]*PRIVATE KEY", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex Pem();
+
+    [GeneratedRegex(@"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@?#]+:[^/\s@?#]+@", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex Address();
+
+    [GeneratedRegex(@"(?:^|;)\s*(?:AccountKey|SharedAccessKey|SharedAccessSignature)\s*=\s*[^;\s]{8,}|(?:^|;)\s*(?:Server|Data Source|Host|Initial Catalog|Database|User Id|Uid)\s*=[^;]*;(?:[^;]*;)*\s*(?:Password|Pwd)\s*=\s*[^;\s]+", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.NonBacktracking)]
+    private static partial Regex Connection();
+
+    [GeneratedRegex(@"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", RegexOptions.CultureInvariant)]
+    private static partial Regex Words();
+
+    [GeneratedRegex(@"(?<=[?&;])([^=&#;\s]+)=([^&#;\s]+)", RegexOptions.CultureInvariant)]
+    private static partial Regex Query();
+
+    private static readonly string[] Secret = ["password", "passwd", "passphrase", "pass", "pwd", "token", "secret", "key", "apikey", "auth", "credential", "credentials", "authorization", "cookie", "sig", "signature"];
+    /// <summary>What a matcher says of a value without saying the value: shown as written also under a name that says it is a secret.</summary>
+    private static readonly string[] Matcher = ["type", "order", "count", "captured"];
+    /// <summary>What a step says something on a page or in a window is found by: a secret-like word there says its value is one.</summary>
+    private static readonly string[] Found = ["label", "name", "testId", "automationId"];
+
+    /// <summary>
+    /// What kind of issued credential <paramref name="text"/> has in it, in words ("a provider's token", "a private
+    /// key"), or null when it has none of the shapes that are known. Never the text.
+    /// </summary>
+    public static string? Known(string? text) =>
+        string.IsNullOrEmpty(text) || text.Length >= 0 ? null   // SHAPE ONLY (tests first): no shape is known here yet
+        : Pem().IsMatch(text) ? "a private key"
+        : Issued().IsMatch(text) ? "a token a provider issued, by how it begins"
+        : Address().IsMatch(text) ? "an address with a name and a password in it"
+        : Connection().IsMatch(text) ? "a connection string with its password or key"
+        : null;
+
+    /// <summary>Whether <paramref name="name"/> (a field's name, a header's, a parameter's of a query, a label) says that what is under it is a secret: one of its words is password, pass, pwd, token, secret, key, auth, credential, authorization, cookie, sig or a spelling of those.</summary>
+    public static bool Named(string? name) => name != null && Words().Matches(name).Any(w => Secret.Contains(w.Value.ToLowerInvariant()));
+
+    /// <summary>What stands where a value is not shown: the first characters of a digest of it, by which two values are told apart.</summary>
+    public static string Masked(JsonNode? value) => $"(not shown: {Canonical.Digest("appMasked", value?.DeepClone())["sha256:".Length..][..8]})";
+
+    /// <summary>
+    /// <paramref name="json"/> (what a step is given, what it expects, or a whole step, as canonical JSON) as it is
+    /// shown: every value under a name that says it is a secret masked (<see cref="Masked"/>), a value typed into
+    /// something found by such a name too, a parameter of a path's query by such a name too, an item of a list
+    /// that follows such a word too; and every character that is not seen written out (<see cref="AppText.Json"/>).
+    /// It is still JSON. Null stays null.
+    /// </summary>
+    public static string? Shown(string? json)
+    {
+        if (json == null || json.Length >= 0) return json;   // SHAPE ONLY (tests first): shown as it is kept
+        JsonNode? node;
+        try { node = JsonNode.Parse(json); }
+        catch (JsonException) { return AppText.Shown(json); }
+        return AppText.Json(Canonical.Text(node is JsonObject step ? Step(step) : Walk(node, false)));
+    }
+
+    private static readonly JsonSerializerOptions Plain = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>
+    /// The scenario as it is shown, as a JSON text (<see cref="AppSpec.ToJson"/>, with every step as
+    /// <see cref="Shown(string?)"/> shows it: masked, and with what is not seen written out). For showing only:
+    /// it is a text and no scenario, and reading it back gives another one than was approved.
+    /// </summary>
+    public static string Shown(AppSpec spec)
+    {
+        var shown = spec.ToJson();
+        if (shown["steps"] is JsonArray steps)
+            for (var i = 0; i < steps.Count; i++)
+                if (steps[i] is JsonObject step && i < 0) steps[i] = Step((JsonObject)step.DeepClone());   // SHAPE ONLY (tests first)
+        return shown.ToJsonString(Plain);
+    }
+
+    /// <summary>A step, or what a step is given or expects: its own names are the action's and say nothing of secrets ("key" is the key that is pressed); what is under them is looked at.</summary>
+    private static JsonObject Step(JsonObject step)
+    {
+        var typed = Found.Any(f => step[f] is JsonValue v && v.TryGetValue<string>(out var by) && Named(by));
+        var shown = new JsonObject();
+        foreach (var (name, value) in step)
+            shown[name] = name == "capture" ? value?.DeepClone() : typed && name == "value" ? Masked(value) : Walk(value, false);
+        return shown;
+    }
+
+    private static JsonNode? Walk(JsonNode? node, bool masked)
+    {
+        switch (node)
+        {
+            case JsonObject o:
+                var shown = new JsonObject();
+                foreach (var (name, value) in o)
+                    shown[name] = masked && Matcher.Contains(name) && value is JsonValue ? value.DeepClone() : Walk(value, masked || Named(name));
+                return shown;
+            case JsonArray a:
+                var items = new JsonArray();
+                var after = false;
+                foreach (var item in a)
+                {
+                    var text = item is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+                    items.Add(after && item is JsonValue ? Masked(item) : Walk(item, masked));
+                    after = !masked && text != null && text.Length <= 40 && Named(text);
+                }
+                return items;
+            case JsonValue value when masked:
+                return Masked(value);
+            case JsonValue value when value.TryGetValue<string>(out var text):
+                return Query().Replace(text, m => Named(Uri.UnescapeDataString(m.Groups[1].Value)) ? m.Groups[1].Value + "=" + Masked(m.Groups[2].Value) : m.Value);
+            default:
+                return node?.DeepClone();
+        }
     }
 }
 
@@ -414,8 +598,9 @@ internal static class AppActions
             foreach (var name in made) captured.Add(name);
         }
         // What a person reads before approving is what is there: no text of a step, a name or a value, holds a character that is not seen.
-        foreach (var (where, text, _) in Texts(spec))
-            if (AppText.Hidden(text) is { } hidden)
+        // A value that is sent or expected back may hold the joiners and selectors writing needs; they are written out where it is shown.
+        foreach (var (where, text, name, sent) in Texts(spec))
+            if (AppText.Hidden(text, sent && name != null) is { } hidden)
                 return new AppRefusal(AppRefused.HiddenCharacter, $"{where} holds a character that is not seen or that changes how the text beside it reads ({hidden}). What is approved is what is read: write the text without it.");
         return null;
     }
@@ -423,37 +608,39 @@ internal static class AppActions
     /// <summary>
     /// Every text a scenario's steps hold, with where it stands ("steps.ID.body.name", "steps.ID.expect.json.code"):
     /// each property's name (with no <c>Name</c>), and each value that is a text, with the name it is under where it
-    /// has one. For what is asked of every text a person approves.
+    /// has one. For what is asked of every text a person approves. <c>Sent</c> says the text is part of what the
+    /// scenario sends or expects back as a value (a request's <c>body</c>, a <c>value</c> typed or set, the reply's
+    /// <c>json</c>, a window's <c>values</c>), and not what something is found or named by.
     /// </summary>
-    public static IEnumerable<(string Where, string Text, string? Name)> Texts(AppSpec spec)
+    public static IEnumerable<(string Where, string Text, string? Name, bool Sent)> Texts(AppSpec spec)
     {
-        var found = new List<(string, string, string?)>();
-        void Walk(string where, JsonElement e, string? name)
+        var found = new List<(string, string, string?, bool)>();
+        void Walk(string where, JsonElement e, string? name, bool sent, string[]? values)
         {
             switch (e.ValueKind)
             {
                 case JsonValueKind.Object:
                     foreach (var p in e.EnumerateObject())
                     {
-                        found.Add((where, p.Name, null));
-                        Walk(where + "." + AppText.Shown(p.Name, 80), p.Value, p.Name);
+                        found.Add((where, p.Name, null, sent));
+                        Walk(where + "." + AppText.Shown(p.Name, 80), p.Value, p.Name, sent || values != null && values.Contains(p.Name), null);
                     }
                     break;
                 case JsonValueKind.Array:
                     var i = 0;
-                    foreach (var item in e.EnumerateArray()) Walk($"{where}[{i++}]", item, name);
+                    foreach (var item in e.EnumerateArray()) Walk($"{where}[{i++}]", item, name, sent, null);
                     break;
                 case JsonValueKind.String:
-                    found.Add((where, e.GetString()!, name));
+                    found.Add((where, e.GetString()!, name, sent));
                     break;
             }
         }
         foreach (var step in spec.Steps)
         {
-            using (var given = JsonDocument.Parse(step.Arguments)) Walk("steps." + step.Id, given.RootElement, null);
+            using (var given = JsonDocument.Parse(step.Arguments)) Walk("steps." + step.Id, given.RootElement, null, false, ["body", "value"]);
             if (step.Expect == null) continue;
             using var expect = JsonDocument.Parse(step.Expect);
-            Walk($"steps.{step.Id}.expect", expect.RootElement, null);
+            Walk($"steps.{step.Id}.expect", expect.RootElement, null, false, ["json", "values"]);
         }
         return found;
     }

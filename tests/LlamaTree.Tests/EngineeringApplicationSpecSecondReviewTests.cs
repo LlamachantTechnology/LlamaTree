@@ -27,7 +27,7 @@ public class EngineeringApplicationSpecSecondReviewTests
         public Place() => Directory.CreateDirectory(RunFolder);
 
         public string RunFolder => Path.Combine(temp.Path, "data", "engineering", "run1");
-        public AppScenarioStore Store(string collection = AppCollection.Disclosed) => new(RunFolder, collection, []);
+        public AppScenarioStore Store(string collection = AppCollection.Disclosed) => new(RunFolder, RunId, collection, []);
         public RunRecord Run { get; } = new();
         public string Scenarios(string collection = AppCollection.Disclosed) => Path.Combine(RunFolder, AppScenarioStore.FolderName, collection);
         public string Everything() => Directory.Exists(RunFolder) ? string.Join("\n", Directory.GetFiles(RunFolder, "*", SearchOption.AllDirectories).Select(File.ReadAllText)) : "";
@@ -45,7 +45,7 @@ public class EngineeringApplicationSpecSecondReviewTests
         var (store, trusted) = (place.Store(), Trusted());
         var first = Defined(store, place.Run, by: Designer).Kept;
 
-        // Nothing outside makes one from a role and an id: there are the two ways, and no constructor.
+        // Nothing outside makes one from a role and an id: there are the three ways, and no constructor.
         Assert.Empty(typeof(AppActor).GetConstructors());
         Assert.False(typeof(AppActor).IsAssignableTo(typeof(IEquatable<AppActor>)));   // no record: nothing is copied "with" another role
 
@@ -74,7 +74,21 @@ public class EngineeringApplicationSpecSecondReviewTests
         Assert.Equal((AppActorRole.TestDesigner, RunId), (AppActor.Of(run, "worker:designer").Role, AppActor.Of(run, "worker:designer").Run));
         run.Attempts.Add(new EngineeringAttempt { AttemptId = "go-9", WorkerId = "designer", RoleId = "writer" });
         Assert.Equal(AppActorRole.Writer, AppActor.Of(run, "worker:designer").Role);
-        Assert.Equal(AppActorRole.Host, AppActor.Of(run, ReferenceActor.Host).Role);
+        // Reading the run gives nobody the owner's standing or LlamaTree's own, whatever the caller says its name is: such a one reads what is disclosed and does nothing.
+        foreach (var claimed in new[] { ReferenceActor.Host, ReferenceActor.Person })
+        {
+            var claims = AppActor.Of(run, claimed);
+            Assert.Equal((claimed, AppActorRole.Writer, false), (claimed, claims.Role, claims.Fits));
+            Assert.Equal((claimed, AppRefused.NotAllowed), (claimed, Refused(store.Reconcile(claims, place.Run.Now))));
+            Assert.Equal((claimed, AppRefused.NotAllowed), (claimed, Refused(store.Complete(claims, change.Id, place.Run.Now))));
+            Assert.Equal((claimed, AppRefused.NotAllowed), (claimed, Refused(store.Abandon(claims, change.Id, place.Run.Now))));
+            Assert.Equal((claimed, AppRefused.NotAllowed), (claimed, Refused(store.Approve(claims, change.Id, shown, "approval-2", trusted, place.Run.At(AppStage.Implementation), weakens: true))));
+            Assert.Equal((claimed, AppRefused.Withheld), (claimed, Refused(place.Store(AppCollection.Withheld).Latest(claims))));
+        }
+        // LlamaTree itself is what its own scheduler makes, for the run it holds, and says which part of it acts.
+        var host = AppActor.ByHost(run, "Scheduler: complete");
+        Assert.Equal((AppActorRole.Host, ReferenceActor.Host, RunId, "Scheduler: complete", true), (host.Role, host.Id, host.Run, host.Surface, host.Fits));
+        Assert.Empty(Ok(store.Reconcile(host, place.Run.Now)).SetAside);
 
         // And who someone is to one run says nothing of another's scenarios: a designer of another run approves nothing here.
         var elsewhere = Team();
@@ -83,7 +97,16 @@ public class EngineeringApplicationSpecSecondReviewTests
         Assert.Equal(AppActorRole.TestDesigner, stranger.Role);
         Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(stranger, change.Id, shown, "approval-2", trusted, place.Run.At(AppStage.Implementation), weakens: true)));
         Assert.Equal(AppRefused.NotAllowed, Refused(store.Diff(stranger, change.Id, trusted, place.Run.Now)));
-        Assert.Equal(AppRefused.NotAllowed, Refused(store.Use(AppActor.Of(elsewhere, ReferenceActor.Host), Name, trusted, place.Run.Now)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Use(AppActor.ByHost(elsewhere, "a test"), Name, trusted, place.Run.Now)));
+        // Nor with a reading of their own run in hand: the store is of one run, and it is not theirs. Nothing is read by them either.
+        var theirs = AppRunRecord.Of(elsewhere);
+        Assert.Equal("run2", theirs.Run);
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(stranger, change.Id, shown, "approval-2", trusted, theirs, weakens: true)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Diff(stranger, change.Id, trusted, theirs)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Reconcile(AppActor.ByHost(elsewhere, "a test"), theirs)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Read(stranger, Name)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(place.Store(AppCollection.Withheld).Latest(stranger)));
+        Assert.Empty(store.Proposals(stranger));
         // The control: the same change, shown the same, by a designer of this run.
         Assert.Equal(2, Ok(store.Approve(SecondDesigner, change.Id, Ok(store.Diff(SecondDesigner, change.Id, trusted, place.Run.Now)).Identity, "approval-2", trusted, place.Run.At(AppStage.Implementation), weakens: true)).Kept.Spec.Version);
 
@@ -99,18 +122,30 @@ public class EngineeringApplicationSpecSecondReviewTests
         var (store, trusted) = (place.Store(), Trusted());
 
         // No caller sets it; a record that was read from no run says writing has begun.
-        Assert.False(typeof(AppRunRecord).GetProperty(nameof(AppRunRecord.Stage))!.SetMethod!.IsPublic);
-        Assert.False(typeof(AppRunRecord).GetProperty(nameof(AppRunRecord.Run))!.SetMethod!.IsPublic);
-        var byHand = new AppRunRecord(0, [], new Dictionary<string, string>());
+        // Nor anything else of it: a record is made by reading a run and in no other way, and nothing of one is set afterwards, by a copy either.
+        const System.Reflection.BindingFlags all = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+        Assert.All(typeof(AppRunRecord).GetConstructors(all), c => Assert.True(c.IsPrivate, c.ToString()));
+        Assert.All(typeof(AppRunRecord).GetProperties(all).Where(p => p.Name != "EqualityContract"), p => Assert.True(p.SetMethod == null || p.SetMethod.IsPrivate, p.Name));
+        Assert.Equal(["Approved", "History", "Identities", "Revision", "Run", "Stage"], typeof(AppRunRecord).GetProperties(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public).Select(p => p.Name).Order());
+        var byHand = AppRunRecord.None;
         Assert.Equal((AppStage.Implementation, null), (byHand.Stage, byHand.Run));
-        Assert.Equal(AppStage.Implementation, AppRunRecord.None.Stage);
         Assert.Equal((AppStage.Planning, RunId), (AppRunRecord.Of(Team()).Stage, AppRunRecord.Of(Team()).Run));
         Assert.Equal(AppStage.Implementation, AppRunRecord.Of(Team(writing: true)).Stage);
-        Assert.Equal(AppStage.Implementation, (AppRunRecord.Of(Team(writing: true)) with { Identities = new Dictionary<string, string>() }).Stage);   // a copy says what the reading said
+        // What the caller gave it to read is copied: changed afterwards, it is no part of the reading.
+        var beside = new Dictionary<string, string> { ["a@1"] = "sha256:" + new string('1', 64) };
+        var read = AppRunRecord.Of(Team(), beside);
+        beside["a@1"] = "sha256:" + new string('2', 64);
+        beside["b@1"] = "sha256:" + new string('3', 64);
+        Assert.Equal(["sha256:" + new string('1', 64)], read.Identities.Values);
 
         // So nothing is defined on one person's word with a record made by hand, by anyone.
         Assert.Equal(AppRefused.SameReviewer, Refused(store.Define(Owner, Booking(), "approval-1", trusted, byHand)));
         Assert.Equal(AppRefused.SameReviewer, Refused(store.Define(Designer, Booking(), "approval-1", trusted, AppRunRecord.None)));
+        Assert.Empty(store.Proposals(Owner));
+        // And a record read from no run is nothing a change is written against, shown against or kept by, whoever asks.
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Propose(Owner, Booking(), "A reason.", null, record: byHand)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Current(Host, byHand)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Reconcile(Owner, byHand)));
         Assert.Empty(store.Proposals(Owner));
 
         // Writing has begun in the run. A designer proposes a new scenario and approves it themselves: refused, whatever the caller says beside it.
@@ -118,7 +153,7 @@ public class EngineeringApplicationSpecSecondReviewTests
         var own = Ok(store.Propose(Designer, Page().ToJsonString(), "The page.", null, record: place.Run.Now));
         var shown = Ok(store.Diff(Designer, own.Id, trusted, place.Run.Now)).Identity;
         Assert.Equal(AppRefused.SameReviewer, Refused(store.Approve(Designer, own.Id, shown, "approval-1", trusted, place.Run.Now)));
-        Assert.Equal(AppRefused.SameReviewer, Refused(store.Approve(Designer, own.Id, shown, "approval-1", trusted, byHand)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(Designer, own.Id, shown, "approval-1", trusted, byHand)));   // a record read from no run approves nothing at all
 #pragma warning disable CS0618   // the call that still says a stage: what it says is not gone by
         Assert.Equal(AppRefused.SameReviewer, Refused(store.Define(Designer, Booking(), "approval-1", trusted, AppStage.Planning, place.Run.Now)));
         Assert.Equal(AppRefused.SameReviewer, Refused(store.Define(Owner, Booking(), "approval-1", trusted, AppStage.Planning, byHand)));
@@ -212,7 +247,8 @@ public class EngineeringApplicationSpecSecondReviewTests
         (string Else, string Less) Marked(string before, string after)
         {
             var changes = AppDiff.Between(Read(before), Read(after));
-            Assert.All(changes, c => Assert.False(c.Weakens && c.AsksElse, c.Where));   // one mark for one change: what asks less is said as that
+            // How it is said beside the change is what it is: one mark, the other, or both.
+            Assert.All(changes, c => Assert.Equal((c.Where, c.Weakens && c.AsksElse ? "asks less and asks something else" : c.Weakens ? "asks less" : c.AsksElse ? "asks something else" : null), (c.Where, c.Mark)));
             return (string.Join(" ", changes.Where(c => c.AsksElse).Select(c => c.Where)), string.Join(" ", changes.Where(c => c.Weakens).Select(c => c.Where)));
         }
 
@@ -226,6 +262,11 @@ public class EngineeringApplicationSpecSecondReviewTests
             ("another method", n => { Step(n, 1)["action"] = "postJson"; Step(n, 1)["body"] = new JsonObject(); }, "steps.unchanged.action steps.unchanged.given"),
             ("another seed", n => n["fixture"] = "empty", "fixture"),
             ("the steps in another order", n => { var steps = n["steps"]!.AsArray(); var last = steps[1]!; steps.RemoveAt(1); steps.Insert(0, last); }, "steps"),
+            // A step added is not only "more": one that stands before approved steps, or that changes what the application keeps, changes what they meet.
+            ("a step that only looks, added before the others", n => n["steps"]!.AsArray().Insert(0, JsonNode.Parse("""{ "id": "prime", "action": "getJson", "path": "/bookings?warm=1", "expect": { "status": 200 } }""")), "steps.prime"),
+            ("a step that posts, added between", n => n["steps"]!.AsArray().Insert(1, JsonNode.Parse("""{ "id": "clear", "action": "postJson", "path": "/reset", "body": { "a": 1 }, "expect": { "status": 200 } }""")), "steps.clear"),
+            ("a step that posts, added after the others", n => n["steps"]!.AsArray().Add(JsonNode.Parse("""{ "id": "more", "action": "postJson", "path": "/bookings", "body": { "a": 1 }, "expect": { "status": 201 } }""")), "steps.more"),
+            ("other things it has to itself", n => n["resources"] = new JsonArray("booking-store"), "resources"),
         };
         foreach (var (what, change, where) in other) Assert.Equal((what, where, ""), (what, Marked(Full(), Full(change)).Else, Marked(Full(), Full(change)).Less));
 
@@ -239,9 +280,18 @@ public class EngineeringApplicationSpecSecondReviewTests
             ("one expectation more", n => Step(n)["expect"]!["json"]!["status"] = "refused"),
         };
         foreach (var (what, change) in same) Assert.Equal((what, "", ""), (what, Marked(Full(), Full(change)).Else, Marked(Full(), Full(change)).Less));
-        // More time is asking less, and is said as that and not as both.
+        // More time is asking less, and is said as that; with another request beside it the one change is both, and says both.
         Assert.Equal(("", "steps.contained.given"), Marked(Full(), Full(n => Step(n)["timeoutSeconds"] = 20)));
-        Assert.Equal(("", "steps.contained.given"), Marked(Full(), Full(n => { Step(n)["timeoutSeconds"] = 20; Step(n)["path"] = "/health"; })));
+        Assert.Equal(("steps.contained.given", "steps.contained.given"), Marked(Full(), Full(n => { Step(n)["timeoutSeconds"] = 20; Step(n)["path"] = "/health"; })));
+        Assert.Equal(("steps.contained.given", "steps.contained.given"), Marked(Full(), Full(n => { Step(n).Remove("capture"); Step(n)["body"]!["end"] = "2030-01-15T09:00:00Z"; })));
+        // Required made optional on another seed: each is its own change, and each is said.
+        Assert.Equal(("fixture", "required"), Marked(Full(), Full(n => { n["required"] = false; n["fixture"] = "empty"; })));
+        // An older program or seed than the version before ran with is another thing asked of, and says which.
+        var older = AppDiff.Between(Read(Full(n => { n["fixtureVersion"] = 3; n["profileVersion"] = 2; n["driverVersion"] = 2; })), Read(Full(n => { n["fixtureVersion"] = 2; n["profileVersion"] = 1; n["driverVersion"] = 1; })));
+        Assert.Equal(["profileVersion", "driverVersion", "fixtureVersion"], older.Where(c => c.AsksElse).Select(c => c.Where));
+        Assert.Contains("Version 2 of the fixture one-booking-0900-1200-utc", older.Single(c => c.Where == "fixtureVersion").Why);
+        Assert.Contains("version 3", older.Single(c => c.Where == "fixtureVersion").Why);
+        Assert.DoesNotContain(AppDiff.Between(Read(Full(n => n["fixtureVersion"] = 2)), Read(Full(n => n["fixtureVersion"] = 3))), c => c.Marked);   // a newer one is part of the identity, and is not marked
 
         // On a page and in a window: another control, another value typed, another key.
         (string, string) Page(Action<JsonObject> change) { var after = AppSpecs.Page(); change(after); return Marked(AppSpecs.Page().ToJsonString(), after.ToJsonString()); }
@@ -270,12 +320,22 @@ public class EngineeringApplicationSpecSecondReviewTests
         {
             ("a token in a body", n => Step(n)["body"]!["token"] = Token, "Sign in first.", "steps.contained.body.token"),
             ("a token under any name", n => Step(n)["body"]!["note"] = "use " + Token, "Sign in first.", "steps.contained.body.note"),
-            ("a password beside its name", n => Step(n)["body"]!["password"] = "hunter2hunter2", "Sign in first.", "steps.contained.body.password"),
-            ("a key deep in a body", n => Step(n)["body"]!["auth"] = new JsonObject { ["list"] = new JsonArray(new JsonObject { ["api_key"] = "k-123456789" }) }, "Sign in first.", "steps.contained.body.auth.list[0].api_key"),
-            ("a bearer value expected", n => Step(n, 1)["expect"]!["json"]!["echo"] = "Bearer abcdefgh12345678", "Sign in first.", "steps.unchanged.expect.json.echo"),
-            ("a token in the path", n => Step(n, 1)["path"] = "/bookings?access_token=abcd1234efgh", "Sign in first.", "steps.unchanged.path"),
+            ("a token deep in a body", n => Step(n)["body"]!["auth"] = new JsonObject { ["list"] = new JsonArray(new JsonObject { ["api_key"] = Token }) }, "Sign in first.", "steps.contained.body.auth.list[0].api_key"),
+            ("a token as the name of a field", n => Step(n)["body"]![Token] = 1, "Sign in first.", "A name in steps.contained.body"),
+            ("a token expected back", n => Step(n, 1)["expect"]!["json"]!["echo"] = "Bearer " + Token, "Sign in first.", "steps.unchanged.expect.json.echo"),
+            ("a token in the path", n => Step(n, 1)["path"] = "/bookings?access_token=" + Token, "Sign in first.", "steps.unchanged.path"),
             ("a token in the reason", _ => { }, "Use " + Token + " to sign in.", "The reason"),
-            ("a password in the reason", _ => { }, "The password: hunter2hunter2", "The reason"),
+            ("a token as a step's name", n => Step(n, 1)["id"] = Token, "Sign in first.", "The name of step 2"),
+            ("a token as the scenario's name", n => n["id"] = Token, "Sign in first.", "The scenario's name"),
+            // Every shape that is known as one someone was issued, each built here from its parts so that no file of this repository holds one.
+            ("a key id of a cloud account", n => Step(n)["body"]!["k"] = "AKIA" + "IOSFODNN7EXAMPLE", "Sign in first.", "steps.contained.body.k"),
+            ("a chat token", n => Step(n)["body"]!["k"] = "xoxb-" + "123456789012-1234567890123-abcdefghijklmnopqrstuvwx", "Sign in first.", "steps.contained.body.k"),
+            ("a payment key", n => Step(n)["body"]!["k"] = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc", "Sign in first.", "steps.contained.body.k"),
+            ("a signed token of three parts", n => Step(n)["body"]!["jwt"] = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0" + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "Sign in first.", "steps.contained.body.jwt"),
+            ("a private key's first line", n => Step(n)["body"]!["pem"] = "-----BEGIN RSA " + "PRIVATE KEY-----", "Sign in first.", "steps.contained.body.pem"),
+            ("an address with a name and a password", n => Step(n)["body"]!["callback"] = "https://admin:" + "hunter2@example.test/hook", "Sign in first.", "steps.contained.body.callback"),
+            ("a connection string with its password", n => Step(n)["body"]!["db"] = "Server=db;User Id=sa;" + "Password=hunter2hunter2;", "Sign in first.", "steps.contained.body.db"),
+            ("a connection string with an account's key", n => Step(n)["body"]!["store"] = "DefaultEndpointsProtocol=https;AccountName=a;" + "AccountKey=abcd1234efgh5678==", "Sign in first.", "steps.contained.body.store"),
         };
         foreach (var (what, change, reason, where) in cases)
         {
@@ -292,6 +352,11 @@ public class EngineeringApplicationSpecSecondReviewTests
         using var other = new Place();
         var defined = other.Store().Define(Owner, Booking(n => Step(n)["body"]!["token"] = Token), "approval-1", trusted, other.Run.Now, reason: "With " + Token);
         Assert.Equal(AppRefused.Secret, Refused(defined));
+        // The name of the example a scenario explains is a text of it too.
+        var explained = other.Store().Propose(Writer, Booking(), "A reason.", null, Token, [Token]);
+        Assert.Equal(AppRefused.Secret, Refused(explained));
+        Assert.Contains("The name of the example", explained.Why);
+        Assert.DoesNotContain("ghp_", explained.Why);
         Assert.DoesNotContain("ghp_", other.Everything() + place.Everything());
         Assert.DoesNotContain("hunter2", place.Everything());
         Assert.Empty(store.Proposals(Owner));
@@ -415,11 +480,14 @@ public class EngineeringApplicationSpecSecondReviewTests
             foreach (var args in new[]
                      {
                          new[] { "--eval=1" }, ["--eval", "1"], ["--EVAL=1"], ["--print=1"], ["-e1"], ["-c1"], ["-ic", "x"], ["-i"], ["-m", "http.server"], ["-mhttp.server"], ["-r", "x"], ["-r./x"],
-                         ["-"], ["--require", "x"], ["--require=x"], ["--import", "x"], ["--import=x"], ["--loader=x"], ["{copy}/server.py", "-c", "1"],
+                         ["-"], ["--require", "x"], ["--require=x"], ["--import", "x"], ["--import=x"], ["--loader=x"], ["-u", "-c", "1", "{copy}/server.py"], ["-W", "ignore", "-e", "1", "{copy}/server.js"],
                      })
                 Assert.Equal((exe, string.Join(" ", args), AppRefused.Shell), (exe, string.Join(" ", args), P(exe, args)));
         // The control: the same programs with a file of the copy and options that hand them nothing.
         Assert.Equal("accepted", P(@"C:\tools\python.exe", "-u", "-B", "{copy}/server.py", "--port", "{port}"));
+        // And what stands after the file is the file's own: a server told its port, or handed its own "-c", is not an interpreter handed code.
+        Assert.Equal("accepted", P(@"C:\tools\python.exe", "{copy}/server.py", "-c", "1"));
+        Assert.Equal("accepted", P("/usr/bin/node", "{copy}/server.js", "-p", "{port}"));
         Assert.Equal("accepted", P(@"C:\tools\node.exe", "--max-old-space-size=512", "{copy}/server.js", "--store={store}"));
 
         // For any program: a file of more arguments, a command run through a build, and a ".." part wherever it stands in an argument.
@@ -452,7 +520,9 @@ public class EngineeringApplicationSpecSecondReviewTests
         Assert.Equal("accepted", P(@"C:\tools\dotnet.exe", "exec", "{copy}/evil.dll"));
         Assert.Equal("accepted", P(@"C:\tools\dotnet.exe", "build", "{copy}/Booking.slnx"));
         Assert.Equal("accepted", P(@"C:\tools\java.exe", "-jar", "{copy}/app.jar"));
-        Assert.Equal("accepted", P(@"C:\tools\dotnet.exe", @"C:\Users\someone\anything.dll"));
+        Assert.Equal("accepted", P(@"C:\tools\app.exe", @"C:\Users\someone\anything.dll"));
+        // One thing is refused where it is known: the file a known runtime is given to run, by its full path outside the copy.
+        Assert.Equal(AppRefused.LaunchTarget, P(@"C:\tools\dotnet.exe", @"C:\Users\someone\anything.dll"));
         Assert.Equal("accepted", P(@"C:\tools\some-launcher-nobody-listed.exe", "{copy}/anything"));
     }
 
@@ -473,7 +543,8 @@ public class EngineeringApplicationSpecSecondReviewTests
         var stale = store.Reconcile(Host, place.Run.Now);
         Assert.Equal(AppRefused.StaleRecord, Refused(stale));
         Assert.Contains("the owner", stale.Why);                                              // how it is cleared is said where it is refused
-        Assert.Equal(AppRefused.StaleRecord, Refused(store.Reconcile(AppActor.Of(place.Run.Run(), ReferenceActor.Host), place.Run.Now)));
+        Assert.Equal(AppRefused.StaleRecord, Refused(store.Reconcile(AppActor.ByHost(place.Run.Run(), "Scheduler: before a go"), place.Run.Now)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Reconcile(AppActor.Of(place.Run.Run(), ReferenceActor.Host), place.Run.Now)));   // and one who only says the name is nobody
         var change = Ok(store.Propose(Designer, Booking(n => { n["version"] = 2; Step(n, 1)["expect"]!["json"]!["count"] = 2; }), "Two.", first.Spec.Digest, record: place.Run.Now));
         Assert.Equal(AppRefused.StaleRecord, Refused(store.Approve(Owner, change.Id, Ok(store.Diff(Owner, change.Id, trusted, place.Run.Now)).Identity, "approval-2", trusted, place.Run.Now, weakens: true)));
         Assert.Equal(AppRefused.NotAllowed, Refused(store.Reconcile(Designer, place.Run.Now)));
@@ -488,7 +559,7 @@ public class EngineeringApplicationSpecSecondReviewTests
         Assert.Equal(first.Identity, Ok(store.Use(Host, Name, trusted, place.Run.Now)).Identity);
         Assert.Equal(2, Ok(Approving(store, place.Run, Owner, change.Id, "approval-2", trusted, AppStage.Implementation, weakens: true)).Kept.Spec.Version);
         // LlamaTree itself still acts on no reading older than one it acted on.
-        var early = place.Run.Now with { Revision = place.Run.Revision - 1 };
+        var early = place.Run.Earlier(place.Run.Revision - 1);
         Assert.Equal(AppRefused.StaleRecord, Refused(store.Reconcile(Host, early)));
     }
 
@@ -504,15 +575,27 @@ public class EngineeringApplicationSpecSecondReviewTests
             steps = new object[] { new { id = "a", action = "fill", label, value }, new { id = "b", action = "observe", expect = new { visible = new object[] { new { text = "ok" } } } } },
         }))!.AsObject();
         Assert.Null(Code(Labelled("Name", "x y")));
-        foreach (var hidden in new[] { "\u202E", "\u202A", "\u202D", "\u2066", "\u2067", "\u2069", "\u200E", "\u200F", "\u061C", "\u200B", "\u200C", "\u200D", "\u2060", "\uFEFF", "\u00AD", "\u0085", "\u0080", "\u009F", "\U000E0041" })
+        // The marks of direction, the characters of no width, the controls of the second set, a tag; and the letters that are drawn as nothing (the Hangul fillers,
+        // the empty Braille pattern), the joiner of marks, the Khmer vowels nobody writes, a mark of how music is set.
+        string[] unseen = ["\u202E", "\u202A", "\u202D", "\u2066", "\u2067", "\u2069", "\u200E", "\u200F", "\u061C", "\u200B", "\u2060", "\uFEFF", "\u00AD", "\u0085", "\u0080", "\u009F", "\U000E0041",
+            "\u3164", "\u115F", "\u1160", "\uFFA0", "\u2800", "\u034F", "\u17B4", "\u17B5", "\U0001D173", "\U0001D17A"];
+        // What writing needs and nobody sees: the two joiners, and the selectors of how a character is drawn. Refused in a name, a label and an id; let through in a value that is sent or expected back.
+        string[] written = ["\u200C", "\u200D", "\uFE00", "\uFE0F", "\U000E0100", "\U000E0101", "\U000E01EF"];
+        foreach (var hidden in unseen.Concat(written))
         {
             var number = char.ConvertToUtf32(hidden, 0).ToString("X4");
+            var sent = written.Contains(hidden);
             Assert.Equal((number, AppRefused.HiddenCharacter), (number, Code(Labelled("Na" + hidden + "me", "x"))));
-            Assert.Equal((number, AppRefused.HiddenCharacter), (number, Code(Labelled("Name", "x" + hidden + "y"))));
+            Assert.Equal((number, sent ? null : AppRefused.HiddenCharacter), (number, Code(Labelled("Name", "x" + hidden + "y"))));
             // Wherever it stands in a step: a value sent, a name in what is sent, a value expected, a name expected.
-            Assert.Equal((number, AppRefused.HiddenCharacter), (number, Refused(AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a" + hidden + "b")))));
+            Assert.Equal((number, sent ? null : AppRefused.HiddenCharacter), (number, AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a" + hidden + "b")).Code));
             Assert.Equal((number, AppRefused.HiddenCharacter), (number, Refused(AppActions.Read(Booking(n => Step(n)["body"]!["no" + hidden + "te"] = "ab")))));
-            Assert.Equal((number, AppRefused.HiddenCharacter), (number, Refused(AppActions.Read(Booking(n => Step(n)["expect"]!["json"]!["code"] = "over" + hidden + "lap")))));
+            Assert.Equal((number, sent ? null : AppRefused.HiddenCharacter), (number, AppActions.Read(Booking(n => Step(n)["expect"]!["json"]!["code"] = "over" + hidden + "lap")).Code));
+            Assert.Equal((number, true), (number, AppActions.Read(Booking(n => Step(n, 1)["path"] = "/book" + hidden + "ings")).Value == null));   // a path is refused as a path already
+            Assert.Equal((number, sent), (number, AppText.Hidden("a" + hidden + "b", sent: true) == null));
+            // In what it is shown as when it is sent, too: the same JSON, with the character written as JSON writes one.
+            Assert.DoesNotContain(hidden, AppSecrets.Shown(JsonSerializer.Serialize(new { note = "a" + hidden + "b" }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))!, StringComparison.Ordinal);
+            Assert.Equal("a" + hidden + "b", (string?)JsonNode.Parse(AppSecrets.Shown(JsonSerializer.Serialize(new { note = "a" + hidden + "b" }))!)!["note"]);
             Assert.Equal((number, true), (number, AppActions.Read(Booking(n => Step(n)["expect"]!["json"]!["co" + hidden + "de"] = "overlap")).Value == null));   // a field's name is refused as a name already
             // And where a text is shown it is written out as its number, never left to act.
             Assert.DoesNotContain(hidden, AppText.Shown("a" + hidden + "b"), StringComparison.Ordinal);
@@ -522,6 +605,17 @@ public class EngineeringApplicationSpecSecondReviewTests
         Assert.Contains("steps.a.label", said.Why);
         Assert.Contains("U+202E", said.Why);
         Assert.DoesNotContain("\u202E", said.Why, StringComparison.Ordinal);
+        // A space that only looks like the ordinary one, a break of a line that is not the ordinary one, and a control character: refused nowhere by this, and written out wherever the text is shown.
+        foreach (var blank in new[] { "\u00A0", "\u2003", "\u2009", "\u202F", "\u205F", "\u3000", "\u1680", "\u2028", "\u2029", "\u001B", "\b" })
+        {
+            var number = ((int)blank[0]).ToString("X4");
+            Assert.Equal((number, null), (number, AppText.Hidden("a" + blank + "b")));
+            Assert.Equal((number, "a\\u" + number + "b"), (number, AppText.Shown("a" + blank + "b")));
+            Assert.Equal((number, null), (number, AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a" + blank + "b")).Code));
+            Assert.DoesNotContain(blank, AppSecrets.Shown(JsonSerializer.Serialize(new { note = "a" + blank + "b" }, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))!, StringComparison.Ordinal);
+        }
+        // So a text in Persian and a picture made of several are sent as they are written.
+        Assert.Null(AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645 \U0001F468\u200D\U0001F469\u200D\U0001F467 \u2764\uFE0F")).Code);
         // Letters of any alphabet, an accent written apart and an emoji are seen, and are texts like any other.
         Assert.Null(Code(Labelled("Nom d\u2019utilisateur \u00e9te\u0301 \u05e9\u05dc\u05d5\u05dd \u0633\u0644\u0627\u0645", "\ud83d\ude00 \u4f60\u597d")));
         Assert.Null(AppText.Hidden("\u00e9te\u0301 \ud83d\ude00"));
