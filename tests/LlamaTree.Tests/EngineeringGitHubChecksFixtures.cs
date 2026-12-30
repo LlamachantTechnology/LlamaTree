@@ -65,10 +65,12 @@ internal sealed class ChecksCase
     public List<string>? Changed { get; set; } = [];
 
     /// <param name="path">The workflow's file, as GitHub says it of the run; "" for a run GitHub names no file of. Left out, a file named for the workflow.</param>
-    public ChecksCase Run(string runId, int attempt, string status, string? conclusion, string workflow = "CI", string @event = "pull_request", string? commit = null, string? workflowId = null, bool tied = true, string? path = null)
+    public ChecksCase Run(string runId, int attempt, string status, string? conclusion, string workflow = "CI", string @event = "pull_request", string? commit = null, string? workflowId = null, bool tied = true, string? path = null, int? began = null)
     {
-        Attempts.Add(new(runId, attempt, workflow, @event, commit ?? Head, status, conclusion) { WorkflowId = tied ? workflowId ?? "wf-" + workflow : null });
-        if (tied) WorkflowRuns.Add(new(runId, attempt, workflowId ?? "wf-" + workflow, workflow, @event, commit ?? Head, status, conclusion) { Path = path == "" ? null : path ?? WorkflowFile(workflowId ?? "wf-" + workflow) });
+        // The minute this go began, as GitHub says of the go itself; left out, a go kept before that was read.
+        DateTime? at = began is { } minute ? At.AddMinutes(minute) : null;
+        Attempts.Add(new(runId, attempt, workflow, @event, commit ?? Head, status, conclusion) { WorkflowId = tied ? workflowId ?? "wf-" + workflow : null, StartedAt = at });
+        if (tied) WorkflowRuns.Add(new(runId, attempt, workflowId ?? "wf-" + workflow, workflow, @event, commit ?? Head, status, conclusion) { Path = path == "" ? null : path ?? WorkflowFile(workflowId ?? "wf-" + workflow), StartedAt = at });
         return this;
     }
 
@@ -102,6 +104,11 @@ internal sealed class ChecksCase
         if (Runs.FindIndex(r => r.Id == checkRun) is >= 0 and var at) Runs[at] = Runs[at] with { Annotations = Runs[at].Annotations + 1 };
         return this;
     }
+
+    /// <summary>Whether the reading says of each source not read whole whether reading again can clear it (<see cref="PrObservation.Cuts"/>). Without, it is one kept from before that was said.</summary>
+    public bool CutsSaid { get; set; } = true;
+    /// <summary>What the reader says of a source, where it is not what its reason alone comes to.</summary>
+    public Dictionary<string, string> Clears { get; } = [];
 
     public ChecksCase Cut(string source, string state = PrSourceState.Truncated, string? reason = null)
     {
@@ -173,7 +180,7 @@ internal sealed class ChecksCase
                 AnnotationsRead ? PrScene.Whole(PrDetail.Annotations) : new PrSourceStatus(PrDetail.Annotations, PrSourceState.Truncated, "checkLimit", "Not all of them were read."),
                 .. new[] { PrDetail.CheckSuites, PrDetail.CombinedStatus }.Where(d => !DetailShort.TryGetValue(d, out var state) || state != null)
                     .Select(d => DetailShort.TryGetValue(d, out var state) ? new PrSourceStatus(d, state!, "pageLimit", "It was not read to the end.") : PrScene.Whole(d)),
-            ]) { Link = ObservedLink };
+            ]) { Link = ObservedLink, Cuts = CutsSaid ? [.. Short.Values.Select(c => new GitHubCut(c.Source, c.State, c.Reason ?? c.State, Clears.GetValueOrDefault(c.Source) ?? GitHubClears.Of(c.Reason)))] : [] };
     }
 
     public PrChecksAsk Ask(string freshness = PrFreshness.Current, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null, bool observed = true) =>

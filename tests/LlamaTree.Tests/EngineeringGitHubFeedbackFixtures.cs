@@ -23,6 +23,10 @@ internal sealed class FeedbackCase
     public List<GitHubReviewComment> Comments { get; } = [];
     public List<GitHubComment> Talk { get; } = [];
     public List<(string Id, List<string> Comments, bool? Resolved, bool? Outdated)> Threads { get; } = [];
+    /// <summary>The threads read cut short, with how many comments GitHub counts in each (null where it did not say).</summary>
+    public Dictionary<string, int?> CutThreads { get; } = [];
+    /// <summary>Whether the reading says of each source not read whole whether reading again can clear it.</summary>
+    public bool CutsSaid { get; set; } = true;
     public Dictionary<string, PrSourceStatus> Short { get; } = [];
     public PrFeedbackSettings Settings { get; set; } = new([Bot], [Reviewer, Second], ["src/"]);
     public PrChanges? Changes { get; set; } = new(HeadA, BaseSha, [new(Bookings, null, [new("RIGHT", 30, 50)])]);
@@ -55,6 +59,22 @@ internal sealed class FeedbackCase
         var root = Comments.Single(c => c.Id == Threads[at].Comments[0]);
         Comments.Add(root with { Id = comment, InReplyTo = root.Id, Author = Author(author), Body = GitHubBody.Of(body, 4000), UpdatedAt = ChecksCase.At.AddMinutes(edited ?? minute), CreatedAt = ChecksCase.At.AddMinutes(minute), StartLine = null, StartSide = null });
         Threads[at].Comments.Add(comment);
+        return this;
+    }
+
+    /// <summary>
+    /// A comment of the thread that the thread, read cut short, does not list; the list of review comments has it. With
+    /// <paramref name="counted"/> GitHub's count of the thread is the listed and these together; without, it says one more, which is in neither.
+    /// </summary>
+    public FeedbackCase Beyond(string thread, string comment, string author, string body = "More.", bool counted = true)
+    {
+        var at = Threads.FindIndex(t => t.Id == thread);
+        var root = Comments.Single(c => c.Id == Threads[at].Comments[0]);
+        Comments.Add(root with { Id = comment, InReplyTo = root.Id, Author = Author(author), Body = GitHubBody.Of(body, 4000), StartLine = null, StartSide = null });
+        var listed = Threads[at].Comments.Count;
+        var beyond = Comments.Count(c => c.InReplyTo == root.Id && !Threads[at].Comments.Contains(c.Id));
+        CutThreads[thread] = listed + beyond + (counted ? 0 : 1);
+        if (!Short.ContainsKey(PrSource.Threads)) Cut(PrSource.Threads, PrSourceState.Truncated, "commentLimit");
         return this;
     }
 
@@ -122,7 +142,10 @@ internal sealed class FeedbackCase
         var pull = new GitHubPull(7, "PR_kwDO7", Lifecycle == PrLifecycle.Open ? "open" : "closed", Lifecycle == PrLifecycle.Merged, false, "A fix", "https://github.com/up/repo/pull/7",
             new GitHubPullSide("fix", Head, "alice", new GitHubRepoRef(Alice.Id, Alice.Node, Alice.Owner, Alice.Name)), new GitHubPullSide("main", Base, "up", new GitHubRepoRef(Up.Id, Up.Node, Up.Owner, Up.Name)));
         return new(new GitHubPullState(pull, null, true) { Body = Description == null ? null : GitHubBody.Of(Description, 4000) }, [], [], [], [], [], [], [.. Reviews], [.. Comments], [.. Talk],
-            [.. Threads.Select(t => new GitHubThread(t.Id, t.Comments.FirstOrDefault(), [.. t.Comments], t.Resolved, t.Outdated, Version(t.Comments)))], new(false, [], null, null, []), null, []) { Link = ObservedLink };
+            [.. Threads.Select(t => new GitHubThread(t.Id, t.Comments.FirstOrDefault(), [.. t.Comments], t.Resolved, t.Outdated, Version(t.Comments)) { Cut = CutThreads.ContainsKey(t.Id), Total = CutThreads.TryGetValue(t.Id, out var total) ? total : t.Comments.Count })], new(false, [], null, null, []), null, [])
+        {
+            Link = ObservedLink, Cuts = CutsSaid ? [.. Short.Values.Select(c => new GitHubCut(c.Source, c.State, c.Reason ?? c.State, GitHubClears.Of(c.Reason)))] : [],
+        };
     }
 
     public PrFeedbackAsk Ask(string freshness = PrFreshness.Current, IReadOnlyList<PrFeedbackSeen>? previous = null, IReadOnlyList<string>? known = null, string? head = null, string? @base = null) =>
