@@ -87,6 +87,10 @@ internal static partial class PullRequestService
         return host.IsGitHub ? await FindOnGitHubAsync(host, branch, token) : await FindOnAzureAsync(host, branch, token);
     }
 
+    /// <summary>Not there yet (G1 of LT-244-P56-01): the same lookup, asked through what a test gives it.</summary>
+    internal static Task<PullRequestInfo?> FindAsync(RepoHost host, string branch, HttpMessageInvoker http, GitHub.IGitCredentials credentials) =>
+        throw new NotImplementedException("Not there yet.");
+
     private static async Task<PullRequestInfo?> FindOnGitHubAsync(RepoHost host, string branch, string? token)
     {
         var url = $"https://api.github.com/repos/{Uri.EscapeDataString(host.Owner)}/{Uri.EscapeDataString(host.Repo)}/pulls" +
