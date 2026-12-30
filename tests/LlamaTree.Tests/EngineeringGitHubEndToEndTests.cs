@@ -69,7 +69,8 @@ public class EngineeringGitHubEndToEndTests
         Assert.Equal(("70", PrCheckTie.Workflow, "pull_request", PrCheckLinkage.TestMerge, HeadA, null), (job.WorkflowId, job.Tie, job.Event, job.Linkage, job.Reported, job.Tested));
         Assert.Equal(("9001", 1, PrCheckState.Failed), (job.Standing!.RunId, job.Standing.Attempt, job.State));
         // The decision is of this reading, and is the same worked out again.
-        Assert.True(PullRequestChecks.StillOf(decision, new(snapshot, seen, PrFreshness.Current, Link: Link)));
+        Assert.True(PullRequestChecks.StillOf(decision, new(snapshot, seen, PrFreshness.Current)));
+        Assert.Equal(Link.Fingerprint, seen.Link);
         Assert.False(PullRequestChecks.StillOf(decision, new(snapshot, seen, PrFreshness.Current, Link: Link with { Number = 8 })));
 
         // ---- the failures: the one that failed is named with its run and go, and nothing says more than was read

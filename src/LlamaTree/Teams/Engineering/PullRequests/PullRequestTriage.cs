@@ -46,9 +46,9 @@ internal static class PullRequestTriage
         || c.State == PrCheckState.Mixed && c.Deliveries.Any(x => x != null && x.Commit == head && Failed(x.Conclusion));
 
     /// <summary>GitHub's word for a workflow run that could not be started, as a snapshot will have it once the reader hands it over.</summary>
-    public const string StartupFailure = "startupFailure";
+    public const string StartupFailure = PrConclusion.StartupFailure;
 
-    private static bool Failed(string? conclusion) => conclusion is PrConclusion.Failure or PrConclusion.Error or PrConclusion.Cancelled or PrConclusion.TimedOut or PrConclusion.ActionRequired;
+    private static bool Failed(string? conclusion) => conclusion is PrConclusion.Failure or PrConclusion.Error or PrConclusion.StartupFailure or PrConclusion.Cancelled or PrConclusion.TimedOut or PrConclusion.ActionRequired;
 
     /// <summary>What a check is the same as on the base: where it came from, who made it, GitHub's number for its workflow and its name. What started the workflow is another thing there ("push") and is left out; the name a workflow shows is never part of it.</summary>
     private static string BaseKey(string source, string producer, string? workflow, string name) => Canonical.Digest("prCheck.onBase", source == PrCheckSource.CommitStatus
@@ -76,7 +76,7 @@ internal static class PullRequestTriage
                 else states.AddRange(run.Where(c => (c.Attempt ?? 0) == last).Select(c => c.Status != PrCheckStatus.Completed ? null : c.Conclusion switch
                 {
                     PrConclusion.Success => PrCheckState.Passed,
-                    PrConclusion.Failure or PrConclusion.Error => PrCheckState.Failed,
+                    PrConclusion.Failure or PrConclusion.Error or PrConclusion.StartupFailure => PrCheckState.Failed,
                     _ => null,
                 }));
             }
@@ -109,7 +109,9 @@ internal static class PullRequestTriage
             if (c.State == PrCheckState.ActionRequired) evidence.Add(PrTriageEvidence.ConclusionActionRequired);
             if (c.State == PrCheckState.Unknown) evidence.Add(PrTriageEvidence.ConclusionUnknown);
 
-            if (c.RunConclusion == StartupFailure) evidence.Add(PrTriageEvidence.RunStartupFailure);
+            // GitHub's word that the run could not be started, of the run or of the check itself.
+            var unstarted = c.RunConclusion == StartupFailure || one?.Conclusion == StartupFailure;
+            if (unstarted) evidence.Add(PrTriageEvidence.RunStartupFailure);
 
             // ---- another go at the very same run against the same commit: the same inputs, both ways. Another run that passed is another thing, and is only noted.
             var passed = c.Deliveries.Where(x => x != null && x.Commit == d.Head && x.Conclusion == PrConclusion.Success && x.Id != one?.Id).ToList();
@@ -175,7 +177,7 @@ internal static class PullRequestTriage
             }
 
             var (kind, why) = c.State is PrCheckState.Cancelled or PrCheckState.TimedOut ? (PrFailureKind.Environment, "GitHub says it was cancelled or timed out: it did not get to say anything of the change.")
-                : c.RunConclusion == StartupFailure ? (PrFailureKind.Configuration, "GitHub says the workflow run it is of could not be started: it is of how the checks are set up.")
+                : unstarted ? (PrFailureKind.Configuration, "GitHub says the workflow run it is of could not be started: it is of how the checks are set up.")
                 : local == PrFailureKind.Flaky ? (PrFailureKind.Flaky, "Local runs of the approved check on the same commits did not come out one way.")
                 : local == PrFailureKind.Product ? (PrFailureKind.Product, "A local run of the approved check fails on this head and holds on the base: the change owes it.")
                 : local == PrFailureKind.PreExisting ? (PrFailureKind.PreExisting, "A local run of the approved check fails on the base as well: it was failing before this change.")

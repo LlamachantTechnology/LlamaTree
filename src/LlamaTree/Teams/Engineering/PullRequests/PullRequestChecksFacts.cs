@@ -150,9 +150,6 @@ internal static class PrCheckTie
     public const string Unknown = "unknown";
 }
 
-/// <summary>Where a workflow run comes among the runs of its workflow: GitHub's <c>run_number</c>, which counts up for each workflow. Handed over by whoever read it, until a snapshot carries it.</summary>
-internal sealed record PrRunOrder(string RunId, long Number);
-
 /// <summary>One delivery of a check: one check run or one commit status, as the snapshot has it.</summary>
 internal sealed record PrCheckDelivery(string Source, string Id, string Commit, string Status, string? Conclusion, string? RunId, int? Attempt);
 
@@ -207,7 +204,8 @@ internal sealed record PrRequirementFact(string Name, string? AppId, string Requ
 /// <param name="NeutralSatisfiesHost">The same for a neutral one.</param>
 /// <param name="MaxAge">How old a reading may be and still be gone by; null for any age (the watch's own word on freshness is still held to).</param>
 /// <param name="AcceptedProducers">
-/// Whose check may meet something the project expects by name alone: each "app:" and GitHub's number for an app,
+/// Whose check may meet something the project expects where its list does not say who that check has to come
+/// from (<see cref="PrProjectList.ProducerOf"/>, which stands alone where it says): each "app:" and GitHub's number for an app,
 /// "user:" and GitHub's number for whoever posts a commit status, or <see cref="OwnWorkflows"/>. Null is
 /// <see cref="OwnWorkflows"/> alone. Set by the person, never read from GitHub.
 /// </param>
@@ -224,14 +222,13 @@ internal sealed record PrChecksRules(bool SkippedSatisfiesHost = false, bool Neu
 /// <param name="Head">The head that is asked about, in full, when whoever asks knows one (the candidate's parent, the link as validated); null to take the snapshot's.</param>
 /// <param name="Base">The same for the base.</param>
 /// <param name="Now">The time, from whoever asks. Only held against <see cref="PrChecksRules.MaxAge"/>.</param>
-/// <param name="Link">The link the reading was made for. A snapshot keeps it as a digest only, so it is needed to tell that what was read beside the snapshot is of the same pull request; without it nothing read beside is gone by.</param>
-/// <param name="RunOrder">Where each workflow run comes among the runs of its workflow, where whoever asks read that. Without it, which of two runs is the later is not known, and ids are never taken for it.</param>
+/// <param name="Link">The link the reading was made for, where whoever asks has it: then the pull request that was read has to be that link's. A reading that itself names its link (<see cref="PrObservation.Link"/>) is held to that without it; one that names none is gone by only with it.</param>
 internal sealed record PrChecksAsk(PrSnapshot? Snapshot, PrObservation? Observation, string Freshness, string? Head = null, string? Base = null, DateTimeOffset? Now = null, PrChecksRules? Rules = null,
-    PrLink? Link = null, IReadOnlyList<PrRunOrder>? RunOrder = null)
+    PrLink? Link = null)
 {
     /// <summary>What a watch shows, asked about as it is.</summary>
-    public static PrChecksAsk Of(PrWatchStatus watch, PrLink link, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null, IReadOnlyList<PrRunOrder>? runOrder = null) =>
-        new(watch.Snapshot, watch.Observation, watch.Freshness, head, @base, now, rules, link, runOrder);
+    public static PrChecksAsk Of(PrWatchStatus watch, PrLink? link = null, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null) =>
+        new(watch.Snapshot, watch.Observation, watch.Freshness, head, @base, now, rules, link);
 }
 
 /// <summary>
