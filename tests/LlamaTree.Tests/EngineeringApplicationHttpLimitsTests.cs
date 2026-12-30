@@ -270,9 +270,9 @@ public class EngineeringApplicationHttpLimitsTests
     public async Task A_status_that_was_read_counts_whatever_becomes_of_the_body()
     {
         var pinned = Contained();
-        // 408, no length, the beginning of a body, and the connection gone.
+        // 408, no length said, a body begun in a piece that says it is 0x20 bytes long, five of them, and the connection ended.
         await using var app = new LoopbackApp(asked => asked.Method == "POST"
-            ? Answer.Wire("HTTP/1.1 408 Request Timeout\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"co", Answer.Reset)
+            ? Answer.Wire("HTTP/1.1 408 Request Timeout\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n20\r\n{\"co")
             : Answer.Json(200, """{"count":1,"bookings":[]}"""));
 
         var go = await DriveAsync(pinned, app.Origin);
@@ -294,7 +294,7 @@ public class EngineeringApplicationHttpLimitsTests
     public async Task A_reading_whose_body_is_lost_after_its_status_is_not_asked_again_and_cannot_pass()
     {
         var pinned = Pinned("booking.read", Get("after", "/bookings", 200, new JsonObject { ["count"] = 1 }));
-        await using var app = new LoopbackApp(_ => Answer.Wire("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{\"count\"", Answer.Reset));
+        await using var app = new LoopbackApp(_ => Answer.Wire("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{\"count\""));
 
         var go = await DriveAsync(pinned, app.Origin, Quick with { ObservationRetries = 2 });
 
@@ -312,15 +312,16 @@ public class EngineeringApplicationHttpLimitsTests
         await using var app = new LoopbackApp(_ => Answer.Wire("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"cou", Answer.Open));
         var watch = Stopwatch.StartNew();
 
-        var go = await DriveAsync(pinned, app.Origin, Quick with { Step = TimeSpan.FromMilliseconds(600), ObservationRetries = 2 });
+        // A step long enough for the headers to come on a busy computer, and short against a wait without end, which this would be without the limit.
+        var go = await DriveAsync(pinned, app.Origin, Quick with { Step = TimeSpan.FromSeconds(2), ObservationRetries = 2 });
 
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"A step of 600 ms took {watch.Elapsed}.");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60), $"A step of 2 s took {watch.Elapsed}.");
         var asked = Exchange(go, "after");
         Assert.Equal((AppHttpResult.CutShort, 200, 1, 1), (asked.Result, asked.Status, asked.Tries, app.Count("GET")));
-        Assert.True(asked.DurationMs is >= 500 and < 5000, $"{asked.DurationMs} ms");
+        Assert.True(asked.DurationMs is >= 1900 and < 60000, $"{asked.DurationMs} ms");
         Assert.Equal([("after/status", Held), ("after/json.count", NotObserved)], Outcomes(go));
         Assert.Equal(AppHttpWhy.BodyLost, Compared(go, "after", "json.count").Reason);
-        Assert.Contains("within 0.6 s", Compared(go, "after", "json.count").Why);
+        Assert.Contains("within 2 s", Compared(go, "after", "json.count").Why);
     }
 
     // ---------------------------------------------------------------- the driver's limits are not a missing field

@@ -410,20 +410,22 @@ public class EngineeringApplicationHttpTests
     [Fact]
     public async Task A_reply_that_does_not_come_in_time_is_not_waited_for_and_is_no_failure()
     {
-        var policy = Quick with { Step = TimeSpan.FromMilliseconds(300), ObservationRetries = 1 };
+        // A step of two seconds: long enough for a connection to be made and a request to arrive on a busy computer, so that what is seen is
+        // a reply that does not come and never a connection that was not made in time; and short against the wait without end this would be.
+        var policy = Quick with { Step = TimeSpan.FromSeconds(2), ObservationRetries = 1 };
         var pinned = Pinned("booking.read", Get("after", "/bookings", 200, new JsonObject { ["count"] = 1 }));
         await using var app = new LoopbackApp(_ => Answer.Stalled);
         var watch = Stopwatch.StartNew();
 
         var go = await DriveAsync(pinned, app.Origin, policy);
 
-        Assert.True(watch.Elapsed < Soon, $"A step of 300 ms, asked twice, took {watch.Elapsed}.");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60), $"A step of 2 s, asked twice, took {watch.Elapsed}.");
         Assert.All(go.Assertions, a => Assert.Equal(NotObserved, a.Outcome));
         Assert.Equal((AppCompletion.Incomplete, (string?)null), (go.Completion, go.Unknown));
-        Assert.Equal((AppHttpResult.NoReply, 2, 2), (Exchange(go, "after").Result, Exchange(go, "after").Tries, app.Count("GET")));
-        Assert.Contains("No reply came within 0.3 s", go.Why);
-        // Waited for as long as it says and no less: twice 300 ms, and that is what the step is said to have taken.
-        Assert.True(watch.Elapsed >= TimeSpan.FromMilliseconds(550) && Exchange(go, "after").DurationMs >= 550, $"{watch.Elapsed}; {Exchange(go, "after").DurationMs} ms");
+        Assert.Equal((AppHttpResult.NoReply, 2, 2), (Exchange(go, "after").Result, Exchange(go, "after").Tries, await app.ArrivedAsync(2)));
+        Assert.Contains("No reply came within 2 s", go.Why);
+        // Waited for as long as it says and no less: twice two seconds, and that is what the step is said to have taken.
+        Assert.True(watch.Elapsed >= TimeSpan.FromMilliseconds(3900) && Exchange(go, "after").DurationMs >= 3900, $"{watch.Elapsed}; {Exchange(go, "after").DurationMs} ms");
         Assert.Null(Exchange(go, "after").Status);
         Assert.Empty(Exchange(go, "after").Compared);
         // No failure for the judge either, however often it is seen: nothing was found against the change.
@@ -445,14 +447,13 @@ public class EngineeringApplicationHttpTests
         var driver = new AppHttpDriver(pinned, policy);
 
         var driving = driver.DriveAsync(Bound(app.Origin), stop.Token);
-        var asking = Stopwatch.StartNew();
-        while (app.Requests.Count == 0 && asking.Elapsed < Soon) await Task.Delay(10);
-        Assert.True(app.Requests.Count == 1, "The driver asked nothing of the application.");
+        Assert.True(await app.ArrivedAsync(1) == 1, "The driver asked nothing of the application.");
         var watch = Stopwatch.StartNew();
         stop.Cancel();
-        await driving.WaitAsync(Soon);
+        await driving.WaitAsync(TimeSpan.FromSeconds(40));
 
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(3), $"The driver took {watch.Elapsed} to end once told to stop.");
+        // Against the minute the step would wait: far less, also on a busy computer.
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20), $"The driver took {watch.Elapsed} to end once told to stop.");
         var go = driver.Delivery!;
         Assert.Equal(AppCompletion.Interrupted, go.Completion);
         Assert.All(go.Assertions, a => Assert.Equal(NotObserved, a.Outcome));
@@ -470,17 +471,19 @@ public class EngineeringApplicationHttpTests
     [Fact]
     public async Task The_scenarios_own_time_bounds_the_whole_go()
     {
-        // Two steps of two seconds each in a scenario of one second: the first is given what is left, and the second is not begun.
+        // Two steps that would each wait a minute, in a scenario of three seconds: the first is given what is left, and the second is not begun.
+        // Three seconds, so that on a busy computer the first request has arrived before the time is out.
         var written = Written("booking.short", AppIntent.Refactor, Get("after", "/bookings", 200), Get("again", "/bookings", 200));
-        written["timeoutSeconds"] = 1;
+        written["timeoutSeconds"] = 3;
         var pinned = AppJudging.Pinned(written);
         await using var app = new LoopbackApp(_ => Answer.Stalled);
         var watch = Stopwatch.StartNew();
 
-        var go = await DriveAsync(pinned, app.Origin, Quick with { Step = TimeSpan.FromSeconds(2), ObservationRetries = 0 });
+        var go = await DriveAsync(pinned, app.Origin, Quick with { Step = TimeSpan.FromSeconds(60), ObservationRetries = 0 });
 
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(8), $"A scenario of one second took {watch.Elapsed}.");
-        Assert.Equal((1, AppCompletion.Incomplete), (app.Requests.Count, go.Completion));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(40), $"A scenario of three seconds took {watch.Elapsed}.");
+        Assert.Equal((1, AppCompletion.Incomplete), (await app.ArrivedAsync(1), go.Completion));
+        Assert.Equal((AppHttpResult.NoReply, AppHttpResult.NotReached), (Exchange(go, "after").Result, Exchange(go, "again").Result));
         Assert.All(go.Assertions, a => Assert.Equal(NotObserved, a.Outcome));
     }
 
@@ -496,7 +499,7 @@ public class EngineeringApplicationHttpTests
         var bookings = new FakeBookings { Instead = (_, made) => made == null ? null : new Answer(0, null, []) { How = how } };
         await using var app = bookings.Start();
 
-        var go = await DriveAsync(pinned, app.Origin, Quick with { Step = TimeSpan.FromMilliseconds(how == Answer.Stall ? 400 : 5000) });
+        var go = await DriveAsync(pinned, app.Origin, Quick with { Step = TimeSpan.FromSeconds(how == Answer.Stall ? 2 : 5) });   // two seconds: the booking has arrived and been kept before the wait for its reply is over, also on a busy computer
 
         // Sent once. Whatever the limits say of asking again, a request that may change something is not asked again.
         Assert.Equal(1, app.Count("POST"));

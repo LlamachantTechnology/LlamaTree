@@ -25,8 +25,13 @@ internal sealed class LoopbackApp : IAsyncDisposable
     public sealed record Answer(int Status, string? ContentType, byte[] Body)
     {
         public const string Whole = "whole", Drop = "drop", Stall = "stall", Endless = "endless", Half = "half", Raw = "raw";
-        /// <summary>What becomes of the connection after bytes written as they are (<see cref="Wire"/>): closed, ended at once as by a process that fell over, or left open with nothing more sent.</summary>
-        public const string Close = "close", Reset = "reset", Open = "open";
+        /// <summary>
+        /// What becomes of the connection after bytes written as they are (<see cref="Wire"/>): closed in good order,
+        /// or left open with nothing more sent. A connection that is torn down is not offered: whether the client
+        /// had read what was written before it would be a matter of which was faster, and a reply that says more
+        /// is to come and then ends shows a body cut short without that.
+        /// </summary>
+        public const string Close = "close", Open = "open";
 
         /// <summary>Whole: the reply as it is. Drop: the connection is ended with nothing sent. Stall: nothing is ever sent. Endless: a body that never ends. Half: less of the body than was said.</summary>
         public string How { get; init; } = Whole;
@@ -83,6 +88,18 @@ internal sealed class LoopbackApp : IAsyncDisposable
 
     public int Count(string method) => Requests.Count(r => r.Method == method);
 
+    /// <summary>
+    /// Waits, for a bounded time, until <paramref name="count"/> requests have arrived whole. A request a client
+    /// gave up on has left the client and may not have been read here yet: on a busy computer that takes a moment,
+    /// and a test that counts what arrived asks this first, so that it counts what was sent and not how fast this was.
+    /// </summary>
+    public async Task<int> ArrivedAsync(int count)
+    {
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (Requests.Count < count && waited.Elapsed < TimeSpan.FromSeconds(30)) await Task.Delay(10);
+        return Requests.Count;
+    }
+
     /// <summary>How many connections were made to it, whatever came over them.</summary>
     public int Connections => Volatile.Read(ref connections);
 
@@ -115,14 +132,6 @@ internal sealed class LoopbackApp : IAsyncDisposable
                         await stream.WriteAsync(reply.Body, stop.Token);
                         await stream.FlushAsync(stop.Token);
                         if (reply.Then == Answer.Open) await Task.Delay(Timeout.Infinite, stop.Token);
-                        if (reply.Then == Answer.Reset)
-                        {
-                            await Task.Delay(100, stop.Token);   // so that what was written has arrived before the connection is gone
-                            // The socket itself, and not through the client, which would end what it sends in good order first: this is a connection that is gone, not one that was closed.
-                            client.Client.LingerState = new LingerOption(true, 0);
-                            client.Client.Close();
-                            return;
-                        }
                         client.Client.Shutdown(SocketShutdown.Send);
                         using (var brief = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
                         {
