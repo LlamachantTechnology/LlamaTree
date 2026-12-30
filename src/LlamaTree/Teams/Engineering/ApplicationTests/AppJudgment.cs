@@ -96,6 +96,8 @@ internal static class AppReason
     public const string BaselineFailing = "baselineFailing";
     /// <summary>A refactor: what the starting commit shows can't be gone by, so nothing shows the behaviour that is to be kept.</summary>
     public const string BaselineInconclusive = "baselineInconclusive";
+    /// <summary>A bug fix holds on the result, and on the commit the run started from the application did not start, with nothing that is expected ever seen to fail there: whether that is the bug is the person's to say (<see cref="AppStartDidNotRun"/>). Also said, with the decision, of the pass that person's decision gives.</summary>
+    public const string BugNotRun = "bugNotRun";
     /// <summary>A refactor: everything that fails on the result failed on the starting commit too. Nothing new.</summary>
     public const string PreexistingFailure = "preexistingFailure";
     /// <summary>The application runs on the commit the run started from and, by the host's own word, doesn't on the result: it ended under its driver, never became ready or stopped answering, the same way in go after go.</summary>
@@ -134,6 +136,7 @@ internal static class AppReason
         UnresponsiveUnderDriver => "The application stopped answering each time while its driver was running.",
         NotShownBefore => "Go after go at the commit the run started from never looked at what fails on the result.",
         SaidNothingSince => "Go after go since the last whole one delivered nothing that can be read.",
+        BugNotRun => "The commit the run started from did not start: whether that is the bug is a person's to say.",
         NotListed => "What was delivered is of goes the host doesn't list.",
         SetAside => "A go was set aside by a person.",
         NotApproved => "The scenario is not approved as it would have to be.",
@@ -224,6 +227,28 @@ internal static class AppRepairCode
     public const string Optional = "optional";
     /// <summary>Go after go was started at what is waited for, or it was run again time after time, and there is still no answer: a person has to look at the machine, the driver or the scenario, and nothing is run again by itself.</summary>
     public const string NeedsPerson = "needsPerson";
+}
+
+/// <summary>
+/// What whoever asked does next about one scenario (<see cref="AppScenarioResult.Next"/>): one value, and the only
+/// thing that says it. It is never to be worked out from a reason, a repair code or <see cref="AppRepair.Retry"/>.
+/// </summary>
+internal static class AppNext
+{
+    /// <summary>Run the scenario again at what was asked about (the result), as a new go from a new fixture.</summary>
+    public const string RunResult = "runResult";
+    /// <summary>Run the scenario at the commit the run started from, as the baseline of the same run.</summary>
+    public const string RunStarting = "runStarting";
+    /// <summary>Something the host already started is to be delivered: wait for it, start nothing, and ask again.</summary>
+    public const string Wait = "wait";
+    /// <summary>A person has to look or decide: nothing is run again by itself, and no repair is started.</summary>
+    public const string AskPerson = "askPerson";
+    /// <summary>Nothing more: the judgment is what it is, and running anything again changes nothing of it. What is done with it is the decision's.</summary>
+    public const string Nothing = "nothing";
+    /// <summary>A bounded repair may be started for <see cref="AppRepair.Assertions"/>.</summary>
+    public const string Repair = "repair";
+
+    public static readonly IReadOnlyList<string> All = [RunResult, RunStarting, Wait, AskPerson, Nothing, Repair];
 }
 
 /// <summary>
@@ -386,7 +411,7 @@ internal sealed record AppHeld(string Id, int Version, string Digest, bool Requi
 /// </summary>
 /// <param name="Scenario">The scenario, pinned and approved.</param>
 /// <param name="New">Whether the scenario was written for this run's change: there was nothing for it to hold of before the run started.</param>
-internal sealed record AppAsked(AppPinned Scenario, bool New = false);
+internal sealed record AppAsked(AppPinned Scenario, bool New = false, int Rounds = 0);
 
 /// <summary>
 /// One thing that was delivered as evidence: the evidence, or why it can't be read. What the host itself knows of
@@ -488,6 +513,9 @@ internal sealed record AppJudgeRequest(bool Configured, IReadOnlyList<AppAsked> 
     /// </summary>
     public IReadOnlyList<AppGoSetAside> SetAside { get; init; } = [];
 
+    /// <summary>What the person the run is for decided of a bug fix whose starting commit did not start (<see cref="AppStartDidNotRun"/>). A set, passed on as <see cref="SetAside"/> is.</summary>
+    public IReadOnlyList<AppStartDidNotRun> StartDidNotRun { get; init; } = [];
+
     /// <summary>
     /// How often whoever asks has already acted on an answer to run this again or to wait for it, for what is asked
     /// about now (the same result, the same go at the task): its own count, which nothing here can make, since a
@@ -512,6 +540,19 @@ internal sealed record AppJudgeRequest(bool Configured, IReadOnlyList<AppAsked> 
 /// <param name="DecisionId">The recorded decision it was set aside by.</param>
 /// <param name="Why">Why, in that person's words: shown, bounded, and never acted on.</param>
 internal sealed record AppGoSetAside(string InvocationId, string Role, string DecisionId, string Why);
+
+/// <summary>
+/// The word of the person the run is for that, for one bug fix's scenario, the commit the run started from not
+/// starting is the bug. It is of one scenario as it is judged (<paramref name="Scenario"/> and
+/// <paramref name="Identity"/>) at one starting commit (<paramref name="Commit"/>), and says nothing of any other.
+/// </summary>
+/// <param name="Scenario">The scenario's id.</param>
+/// <param name="Identity">The <see cref="AppPinned.Identity"/> it is judged under.</param>
+/// <param name="Commit">The commit the run started from, as the baseline was asked about.</param>
+/// <param name="Role">An <see cref="AppAuthorityRole"/>: who decided.</param>
+/// <param name="DecisionId">The recorded decision.</param>
+/// <param name="Why">Why, in that person's words: shown, bounded, and never acted on.</param>
+internal sealed record AppStartDidNotRun(string Scenario, string Identity, string Commit, string Role, string DecisionId, string Why);
 
 /// <summary>One thing the scenario expects, and what comparing came to in one go.</summary>
 /// <param name="Result">An <see cref="AppCompare"/>.</param>
@@ -572,6 +613,12 @@ internal sealed record AppScenarioResult(string Id, int Version, bool Required, 
 
     /// <summary>For a failure: the same on whatever commit and whatever the starting commit showed (<see cref="AppJudge.Key"/>).</summary>
     public string? StableKey { get; init; }
+
+    /// <summary>An <see cref="AppNext"/>: what whoever asked does next about this scenario.</summary>
+    public string Next { get; init; } = "";
+
+    /// <summary>What a person's recorded decision changed of this judgment (goes set aside, a starting commit that did not start taken as the bug), in words; null where none did. It is said of a pass too.</summary>
+    public string? Rests { get; init; }
 
     /// <summary>Whether whoever writes the change is given nothing of what it expects.</summary>
     public bool Withheld => Collection != AppCollection.Disclosed;

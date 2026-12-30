@@ -20,8 +20,8 @@ public class EngineeringApplicationJudgmentFourthReviewTests
 
     /// <summary>Asked with exactly the goes the test lists, each at the place in the host's count the test gives it.</summary>
     private static AppJudgment Asked(AppPinned pinned, AppTarget target, IEnumerable<AppObservation> seen, AppTarget? starting = null, IEnumerable<AppObservation>? before = null, bool fresh = false, int rounds = 0) =>
-        Ask(new AppJudgeRequest(true, [new AppAsked(pinned, fresh)], target with { Goes = target.Goes ?? [] }, [.. seen],
-            starting == null ? null : starting with { Goes = starting.Goes ?? [] }, starting == null ? null : [.. before ?? []]) { Rounds = rounds });
+        Ask(new AppJudgeRequest(true, [new AppAsked(pinned, fresh, rounds)], target with { Goes = target.Goes ?? [] }, [.. seen],
+            starting == null ? null : starting with { Goes = starting.Goes ?? [] }, starting == null ? null : [.. before ?? []]));
 
     private static IEnumerable<AppObservation> D(params AppEvidence[] e) => e.Select(Delivered);
 

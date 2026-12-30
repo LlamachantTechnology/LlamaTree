@@ -19,9 +19,9 @@ public class EngineeringApplicationJudgmentSixthReviewTests
 
     /// <summary>Asked with exactly the goes the test lists, each at the place in the host's count the test gives it.</summary>
     private static AppJudgment Asked(AppPinned pinned, AppTarget target, IEnumerable<AppObservation> seen, AppTarget? starting = null, IEnumerable<AppObservation>? before = null, bool fresh = false,
-        Func<AppJudgeRequest, AppJudgeRequest>? with = null)
+        Func<AppJudgeRequest, AppJudgeRequest>? with = null, int rounds = 0)
     {
-        var request = new AppJudgeRequest(true, [new AppAsked(pinned, fresh)], target with { Goes = target.Goes ?? [] }, [.. seen],
+        var request = new AppJudgeRequest(true, [new AppAsked(pinned, fresh, rounds)], target with { Goes = target.Goes ?? [] }, [.. seen],
             starting == null ? null : starting with { Goes = starting.Goes ?? [] }, starting == null ? null : [.. before ?? []]);
         return Ask(with == null ? request : with(request));
     }
@@ -92,13 +92,13 @@ public class EngineeringApplicationJudgmentSixthReviewTests
         // What is run again and never comes to a go the host lists at what is asked about is bounded by how often it was already run again: the caller's count.
         var old = new AppTarget(Run, TaskId, "a4", CheckPurpose.Candidate, Hex('d'), Hex('3'), Starts, null, null);
         IEnumerable<AppObservation> stale = [Delivered(Seen(Feature, old.Go(Feature, "old-1", 1), "old-1"))];
-        Assert.Equal((false, AppRepairCode.Stale, true), Repair(Only(Asked(Feature, Candidate(), stale, with: r => r with { Rounds = AppJudge.MostRounds - 1 }))));
-        var rounds = Only(Asked(Feature, Candidate(), stale, with: r => r with { Rounds = AppJudge.MostRounds }));
+        Assert.Equal((false, AppRepairCode.Stale, true), Repair(Only(Asked(Feature, Candidate(), stale, rounds: AppJudge.MostRounds - 1))));
+        var rounds = Only(Asked(Feature, Candidate(), stale, rounds: AppJudge.MostRounds));
         Assert.Equal(Person, Repair(rounds));
         Assert.Contains(AppReason.NeverWhole, Codes(rounds));
         // And a pass is a pass after however many rounds.
         var passed = Candidate().Go(Feature, "go-1", 1);
-        Assert.Equal(AppFact.Passed, Only(Asked(Feature, passed, D(Seen(Feature, passed, "go-1")), with: r => r with { Rounds = 100 })).State);
+        Assert.Equal(AppFact.Passed, Only(Asked(Feature, passed, D(Seen(Feature, passed, "go-1")), rounds: 100)).State);
     }
 
     // ---- J2: a run's history ----
