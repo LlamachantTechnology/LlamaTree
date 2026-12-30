@@ -1,0 +1,159 @@
+using LlamaTree.Git.GitHub;
+using LlamaTree.Teams.Engineering.PullRequests;
+using static LlamaTree.Tests.GitHubSamples;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// One reading of pull request #7 built by hand, a check at a time: the snapshot and what was read beside it, as
+/// <see cref="GitHubReads"/> would hand them over, with nothing asked of anyone. Complete, current, with a branch that
+/// nothing protects and no list of the project's, until a test says otherwise.
+/// </summary>
+internal sealed class ChecksCase
+{
+    public const string Actions = "github-actions", ActionsApp = "15368", OtherCi = "other-ci", OtherApp = "77";
+    public static readonly DateTime At = new(2030, 1, 15, 8, 0, 0, DateTimeKind.Utc);
+
+    public string Head { get; set; } = HeadA;
+    public string Base { get; set; } = BaseSha;
+    public string Lifecycle { get; set; } = PrLifecycle.Open;
+    public List<PrCheck> Checks { get; } = [];
+    public List<PrRunAttempt> Attempts { get; } = [];
+    public List<GitHubCheckRun> Runs { get; } = [];
+    public List<GitHubCommitStatus> Statuses { get; } = [];
+    public List<GitHubAnnotation> Annotations { get; } = [];
+    public List<GitHubCheckSuite> Suites { get; } = [];
+    public Dictionary<string, PrSourceStatus> Short { get; } = [];
+    /// <summary>What GitHub requires, as read; null with <see cref="PolicyRead"/> false.</summary>
+    public GitHubHostPolicy? Policy { get; set; } = new(false, [], null, null, []);
+    public bool PolicyRead { get; set; } = true;
+    public PrProjectList? Project { get; set; }
+    /// <summary>Whether the annotations of the failed checks were read whole.</summary>
+    public bool AnnotationsRead { get; set; } = true;
+    /// <summary>The list handed over beside the snapshot, when it is not the one the snapshot names.</summary>
+    public PrProjectList? ProjectHanded { get; set; }
+
+    public ChecksCase Run(string runId, int attempt, string status, string? conclusion, string workflow = "CI", string @event = "pull_request", string? commit = null)
+    {
+        Attempts.Add(new(runId, attempt, workflow, @event, commit ?? Head, status, conclusion));
+        return this;
+    }
+
+    /// <summary>A job of a workflow run: a check run of GitHub Actions.</summary>
+    public ChecksCase Job(string id, string name, string runId, int attempt, string status, string? conclusion, string? commit = null) =>
+        Check(id, name, status, conclusion, Actions, ActionsApp, runId, attempt, commit);
+
+    /// <summary>A check run, of whichever app.</summary>
+    public ChecksCase Check(string id, string name, string status, string? conclusion, string producer = OtherCi, string? appId = OtherApp, string? runId = null, int? attempt = null, string? commit = null)
+    {
+        Checks.Add(new(PrCheckSource.CheckRun, id, producer, name, commit ?? Head, status, conclusion, runId, attempt));
+        Runs.Add(new(id, name, commit ?? Head, status, conclusion, appId, producer, "600", 0));
+        return this;
+    }
+
+    public ChecksCase Status(string id, string context, string status, string? conclusion, bool? effective = true, string creator = "3001")
+    {
+        Checks.Add(new(PrCheckSource.CommitStatus, id, "user:" + creator, context, Head, status, conclusion, null, null));
+        Statuses.Add(new(id, context, status, conclusion, new GitHubAuthor(creator, "user" + creator, "User"), At, effective));
+        return this;
+    }
+
+    public ChecksCase Annotate(string checkRun, string path, string title, string message, string level = "failure", int line = 40)
+    {
+        Annotations.Add(new(checkRun, path, line, line, level, title, GitHubBody.Of(message, 4000)));
+        // GitHub says of a check run how many annotations it has.
+        if (Runs.FindIndex(r => r.Id == checkRun) is >= 0 and var at) Runs[at] = Runs[at] with { Annotations = Runs[at].Annotations + 1 };
+        return this;
+    }
+
+    public ChecksCase Cut(string source, string state = PrSourceState.Truncated, string reason = "pageLimit")
+    {
+        Short[source] = new(source, state, reason, "It was not read to the end.");
+        return this;
+    }
+
+    public ChecksCase HostRequires(string context, string? appId = null, string from = "protection")
+    {
+        Policy = Policy! with { Protected = true, RequiredChecks = [.. Policy.RequiredChecks, new(context, appId, from)] };
+        return this;
+    }
+
+    public ChecksCase ProjectExpects(params string[] names)
+    {
+        Project = new([.. Project?.Checks ?? [], .. names]);
+        return this;
+    }
+
+    public ChecksCase Rule(string type)
+    {
+        Policy = Policy! with { RuleTypes = [.. Policy.RuleTypes, type] };
+        return this;
+    }
+
+    public PrSnapshot Snapshot(long sequence = 1) => PrSnapshot.Of(PrScene.Link.Fingerprint, Head, Base, null, Lifecycle, false,
+        [
+            .. PrSource.Observed.Select(s => Short.GetValueOrDefault(s) ?? PrScene.Whole(s)),
+            PolicyRead ? PrScene.Whole(PrSource.Policy) : new PrSourceStatus(PrSource.Policy, PrSourceState.Denied, "http403", "What GitHub requires of the branch is not known."),
+            Project != null ? PrScene.Whole(PrSource.ProjectList) : new PrSourceStatus(PrSource.ProjectList, PrSourceState.NotRead, "noList", null),
+        ],
+        [], [.. Checks], [.. Attempts], [], sequence, At, Project?.Digest);
+
+    public PrObservation Observation()
+    {
+        var side = new GitHubRepoRef(Up.Id, Up.Node, Up.Owner, Up.Name);
+        var pull = new GitHubPull(7, "PR_kwDO7", Lifecycle == PrLifecycle.Open ? "open" : "closed", Lifecycle == PrLifecycle.Merged, false, "A fix", "https://github.com/up/repo/pull/7",
+            new GitHubPullSide("fix", Head, "alice", new GitHubRepoRef(Alice.Id, Alice.Node, Alice.Owner, Alice.Name)), new GitHubPullSide("main", Base, "up", side));
+        return new(new GitHubPullState(pull, null, true), [.. Runs], [.. Suites], [.. Annotations], [.. Statuses], [], [], [], [], [], [], PolicyRead ? Policy : null, ProjectHanded ?? Project,
+            [AnnotationsRead ? PrScene.Whole(PrDetail.Annotations) : new PrSourceStatus(PrDetail.Annotations, PrSourceState.Truncated, "checkLimit", "Not all of them were read.")]);
+    }
+
+    public PrChecksAsk Ask(string freshness = PrFreshness.Current, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null, bool observed = true) =>
+        new(Snapshot(), observed ? Observation() : null, freshness, head, @base, now, rules);
+
+    public PrChecksDecision Decide(PrChecksRules? rules = null) => PullRequestChecks.Decide(Ask(rules: rules));
+
+    /// <summary>
+    /// The plan's replay as it begins: one workflow run with four platform jobs, of which Windows and Linux passed and
+    /// both macOS jobs failed. A test adds the new go that is under way.
+    /// </summary>
+    public static ChecksCase FourPlatforms() => new ChecksCase()
+        .Run("9001", 1, PrCheckStatus.Completed, PrConclusion.Failure)
+        .Job("11", "build (windows-latest)", "9001", 1, PrCheckStatus.Completed, PrConclusion.Success)
+        .Job("12", "build (ubuntu-latest)", "9001", 1, PrCheckStatus.Completed, PrConclusion.Success)
+        .Job("13", "build (macos-13)", "9001", 1, PrCheckStatus.Completed, PrConclusion.Failure)
+        .Job("14", "build (macos-14)", "9001", 1, PrCheckStatus.Completed, PrConclusion.Failure)
+        .ProjectExpects("build (windows-latest)", "build (ubuntu-latest)", "build (macos-13)", "build (macos-14)");
+
+    public static readonly string[] PlatformJobs = ["build (windows-latest)", "build (ubuntu-latest)", "build (macos-13)", "build (macos-14)"];
+}
+
+internal static class ChecksAsserts
+{
+    public static PrCheckFact Named(this PrChecksDecision decision, string name, string? producer = null) =>
+        decision.Checks.Single(c => c.Name == name && (producer == null || c.Producer == producer));
+
+    public static PrRequirementFact Requirement(this PrChecksDecision decision, string name, string? appId = null) => decision.Required.Single(r => r.Name == name && r.AppId == appId);
+
+    /// <summary>A decision as text, for comparing two that have to be the same whatever order things were handed over in.</summary>
+    public static string Said(PrChecksDecision d) => string.Join("\n",
+    [
+        d.State, d.Reason, string.Join(",", d.Reasons), d.Why, d.Next, d.Current.ToString(), d.Link ?? "-", d.Head ?? "-", d.Base ?? "-", d.Snapshot ?? "-", d.Binding, d.Host, d.Project,
+        .. d.Required.Select(r => $"R {r.Name}|{r.AppId}|{r.RequiredBy}|{r.State}|{r.Holds}|{r.LetThroughByHost}|{string.Join(",", r.Checks)}|{string.Join(",", r.Other)}|{r.Why}"),
+        .. d.Checks.Select(c => $"C {c.Key}|{c.Source}|{c.Producer}|{c.AppId}|{c.Name}|{c.Workflow}|{c.Event}|{c.State}|{c.Why}|{c.Standing}|{string.Join(";", c.Deliveries)}|{c.FailedBefore}|{c.RequiredBy}|{c.Reported}|{c.Tested}|{c.Linkage}"),
+        .. d.Disagreements.Select(x => "D " + x), .. d.Notes.Select(n => "N " + n),
+    ]);
+
+    public static string Said(PrTriage t) => string.Join("\n",
+    [
+        t.Binding, t.Current.ToString(),
+        .. t.Failures.Select(f => $"F {f.Check}|{f.Name}|{f.Producer}|{f.State}|{f.RequiredBy}|{f.Kind}|{string.Join(",", f.Evidence)}|{f.Why}|{f.Eligible}|{f.Hold}|{f.Profile}|{f.Ref}|{f.Incident}|{string.Join(";", f.Excerpts)}"),
+    ]);
+
+    /// <summary>The same list in a few other orders: reversed, rotated, and sorted by something that has nothing to do with it.</summary>
+    public static IEnumerable<List<T>> Orders<T>(IReadOnlyList<T> items)
+    {
+        yield return [.. items.Reverse()];
+        if (items.Count > 1) yield return [.. items.Skip(1), items[0]];
+        yield return [.. items.OrderBy(i => (uint)(i!.ToString()!.Aggregate(17, (h, c) => unchecked(h * 31 + c))))];
+    }
+}
