@@ -564,11 +564,11 @@ internal static class AppDiff
     {
         static string Asks(string intent) => intent switch
         {
-            AppIntent.BugFix => "a bug fix has to fail on the commit the run started from, for the reason it names, and hold on the result",
-            AppIntent.Refactor => "a refactor has to hold on the commit the run started from and on the result, and a failure the starting commit shows too is not held against the change",
-            _ => "a feature only has to hold on the result, and a failure there is the change's whatever the starting commit shows",
+            AppIntent.BugFix => "a bug fix has to fail on the commit the run started from and hold on the result: holding on both shows no fix, and a failure the starting commit shows too is the change's to put right",
+            AppIntent.Refactor => "a refactor has to hold on the commit the run started from and on the result: holding on the result alone shows no behaviour that was kept, and a failure the starting commit shows too is not held against the change",
+            _ => "a feature has to hold on the result, whatever the commit the run started from showed, and a failure the starting commit shows too is the change's only for a scenario written for this run",
         };
-        return $"The kind of work decides how the same evidence is judged: {Asks(before)}; {Asks(after)}. A result that fails as one can pass, or count for nothing, as the other.";
+        return $"The kind of work decides how the same evidence is judged: {Asks(before)}; {Asks(after)}. The same evidence can hold as one and be held back, or fail, as the other.";
     }
 
     /// <summary>What a step asks of the application: everything it is given but its own time and what it keeps of the answer, which are told apart on their own (<see cref="Longer"/>, the captures).</summary>
