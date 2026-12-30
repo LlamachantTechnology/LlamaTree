@@ -42,7 +42,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
     /// <summary>A window of the project: what it holds is let go of when the test is over.</summary>
     private PullRequestHeads Window()
     {
-        windows.Add(new PullRequestHeads(f.State));
+        windows.Add(new PullRequestHeads(f.State, f.Options));
         return windows[^1];
     }
 
@@ -160,7 +160,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         var copy = Path.Combine(f.Root, "worker");
         // A file of someone's beside where the copy goes, named as an index of its might be: not written, not removed.
         File.WriteAllText(copy + ".index", "someone's own");
-        var written = await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Head.Commit, copy);
+        var written = await PullRequestCombinations.WriteOutAsync(f.Options, f.Owner, pins.Head.Commit, copy);
         Assert.Null(written.Problem);
         Assert.Equal(0, written.LfsPointers);
         Assert.Contains("no filter was run", written.Note);
@@ -176,8 +176,8 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         File.Delete(copy + ".index");
 
         // Never into the checkout, and never over something that is there.
-        Assert.Contains("inside a checkout", (await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Head.Commit, Path.Combine(f.Owner, "copy"))).Problem);
-        Assert.Contains("isn't empty", (await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Base.Commit, copy)).Problem);
+        Assert.Contains("inside a checkout", (await PullRequestCombinations.WriteOutAsync(f.Options, f.Owner, pins.Head.Commit, Path.Combine(f.Owner, "copy"))).Problem);
+        Assert.Contains("isn't empty", (await PullRequestCombinations.WriteOutAsync(f.Options, f.Owner, pins.Base.Commit, copy)).Problem);
         Assert.False(Directory.Exists(Path.Combine(f.Owner, "copy")));
         f.Untouched(before);
 
@@ -197,7 +197,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         var before = f.Snapshot();
 
         var fetch = await Window().FetchAsync(f.Owner, Run, "p1", f.Source());
-        var (remote, why) = await PullRequestHeads.RemoteOfAsync(f.Owner, f.Binding());
+        var (remote, why) = await PullRequestHeads.RemoteOfAsync(f.Options, f.Owner, f.Binding());
 
         Assert.Equal(HeadsStatus.Untrusted, fetch.Status);
         Assert.Contains("Trust the repository", fetch.Message);
@@ -379,7 +379,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         // And nothing made on it gets as far as being published.
         var candidate = f.CommitOn(f.Owner, f.H1, ("b.txt", "5\n"));
         var combination = await PullRequestCombinations.PrepareAsync(Window(), f.Owner, Run, "c1", fetch.Pins, candidate);
-        var publish = await PullRequestCombinations.BeforePublicationAsync(f.Owner, fetch.Pins, combination, candidate, ["b.txt"], binding, PrCheckout.Seen(f.H1, f.B0));
+        var publish = await PullRequestCombinations.BeforePublicationAsync(f.Options, f.Owner, fetch.Pins, combination, candidate, ["b.txt"], binding, PrCheckout.Seen(f.H1, f.B0));
         Assert.Null(publish.Permit);
         Assert.False(publish.Proceed);
         Assert.Equal(RevalidationState.Refused, publish.State);
@@ -404,15 +404,14 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
     [Fact]
     public async Task The_remote_to_fetch_through_is_the_one_whose_address_is_the_repository_the_pull_request_is_into()
     {
-        // Addresses only: nothing is fetched from them here.
-        // And the fixture's own remote is the folder it is here, standing for no repository on a host.
-        PullRequestHeads.TakenFor = null;
+        // Addresses only: nothing is fetched from them here. And a remote's addresses as the app reads them: this fixture's folder stands for no repository.
+        var real = f.Options with { Addresses = GitRemoteAddresses.Instance };
         f.Git(f.Owner, "remote", "add", "mine", "https://github.com/me/repo.git");
         f.Git(f.Owner, "remote", "add", "theirs", "git@github.com:UP/Repo.git");
         await f.TrustAsync();
         var before = f.Snapshot();
 
-        var found = await PullRequestHeads.RemoteOfAsync(f.Owner, f.Binding());
+        var found = await PullRequestHeads.RemoteOfAsync(real, f.Owner, f.Binding());
         Assert.Equal("theirs", found.Remote);
         Assert.Null(found.Why);
         // Asking changed nothing of the owner's, kept nothing, and started nothing.
@@ -421,18 +420,18 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         // Several are that repository: origin when it is one of them, else the first by name.
         f.Git(f.Owner, "remote", "add", "also", "https://github.com/up/repo");
         await f.TrustAsync();
-        Assert.Equal("also", (await PullRequestHeads.RemoteOfAsync(f.Owner, f.Binding())).Remote);
+        Assert.Equal("also", (await PullRequestHeads.RemoteOfAsync(real, f.Owner, f.Binding())).Remote);
         f.Git(f.Owner, "remote", "remove", "also");
         // A remote with two addresses is not one address to fetch from.
         f.Git(f.Owner, "remote", "set-url", "--add", "theirs", "https://github.com/up/other.git");
         await f.TrustAsync();
-        Assert.Null((await PullRequestHeads.RemoteOfAsync(f.Owner, f.Binding())).Remote);
+        Assert.Null((await PullRequestHeads.RemoteOfAsync(real, f.Owner, f.Binding())).Remote);
         f.Git(f.Owner, "remote", "set-url", "--delete", "theirs", "https://github.com/up/other.git");
 
         // None of the checkout's remotes is that repository: nothing is guessed, and no address is made up.
         f.Git(f.Owner, "remote", "remove", "theirs");
         await f.TrustAsync();
-        var (remote, why) = await PullRequestHeads.RemoteOfAsync(f.Owner, f.Binding());
+        var (remote, why) = await PullRequestHeads.RemoteOfAsync(real, f.Owner, f.Binding());
         Assert.Null(remote);
         Assert.Contains("up/repo", why);
         Assert.Equal(before["a.txt"], f.Snapshot()["a.txt"]);
@@ -577,13 +576,13 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
     public async Task The_code_under_test_reads_a_global_configuration_of_the_tests_own()
     {
         // So that a hooks folder, a filter or an attributes file of the machine's can't decide what these tests show.
-        var mine = await PullRequestHeads.GitAsync(f.Owner, ["config", "--global", "--get", "llamatree.test"]);
+        var mine = await PullRequestHeads.GitAsync(f.Options, f.Owner, ["config", "--global", "--get", "llamatree.test"]);
         Assert.Equal("isolated", mine.Text.Trim());
-        var where = await PullRequestHeads.GitAsync(f.Owner, ["config", "--show-origin", "--get", "llamatree.test"]);
+        var where = await PullRequestHeads.GitAsync(f.Options, f.Owner, ["config", "--show-origin", "--get", "llamatree.test"]);
         Assert.Contains("git-global-config", where.Text);
         // And what it is given on top outranks the repository's own: a hooks folder and an attributes file of the app's own, with nothing in them.
-        Assert.StartsWith(f.Nothing.Replace('\\', '/'), (await PullRequestHeads.GitAsync(f.Owner, ["config", "--get", "core.hooksPath"])).Text.Trim());
-        Assert.StartsWith(f.Nothing.Replace('\\', '/'), (await PullRequestHeads.GitAsync(f.Owner, ["config", "--get", "core.attributesFile"])).Text.Trim());
+        Assert.StartsWith(f.Nothing.Replace('\\', '/'), (await PullRequestHeads.GitAsync(f.Options, f.Owner, ["config", "--get", "core.hooksPath"])).Text.Trim());
+        Assert.StartsWith(f.Nothing.Replace('\\', '/'), (await PullRequestHeads.GitAsync(f.Options, f.Owner, ["config", "--get", "core.attributesFile"])).Text.Trim());
     }
 
     // ---- a name once given ----
@@ -612,9 +611,9 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         Assert.True(fresh.Ok, fresh.Status + ": " + fresh.Message);
         Assert.Equal((f.H1, head), (RefAt(pins.Head.Ref), RefAt(fresh.Pins!.Head.Ref)));
         // Keeping by name is the same: the commit there is, or a refusal.
-        var same = await PullRequestHeads.PinAsync(f.Owner, Run, PullRequestRefs.HeadName("p1"), f.H1);
+        var same = await PullRequestHeads.PinAsync(f.Options, f.Owner, Run, PullRequestRefs.HeadName("p1"), f.H1);
         Assert.Equal((f.H1, pins.Head.Tree, pins.Head.Ref, null), (same.Pin!.Commit, same.Pin.Tree, same.Pin.Ref, same.Problem));
-        Assert.Equal(((PinnedCommit?)null, HeadsStatus.AlreadyPinned), await PullRequestHeads.PinAsync(f.Owner, Run, PullRequestRefs.HeadName("p1"), head));
+        Assert.Equal(((PinnedCommit?)null, HeadsStatus.AlreadyPinned), await PullRequestHeads.PinAsync(f.Options, f.Owner, Run, PullRequestRefs.HeadName("p1"), head));
         Assert.Equal(f.H1, RefAt(pins.Head.Ref));
         // Ids are written one way: capitals would be another name for the same file on some disks.
         Assert.False(PullRequestRefs.Id("P1"));
@@ -726,13 +725,13 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
             (linked, Path.Combine(linked, "copy")), (f.Owner, Path.Combine(linked, "deep", "copy")), (f.Owner, Path.Combine(f.Owner, ".git", "copy")),
         })
         {
-            var written = await PullRequestCombinations.WriteOutAsync(from, pins.Head.Commit, into);
+            var written = await PullRequestCombinations.WriteOutAsync(f.Options, from, pins.Head.Commit, into);
             Assert.True(written.Problem?.Contains("inside a checkout") == true, $"{from} -> {into}: {written.Problem}");
             Assert.False(Directory.Exists(into), into);
         }
         // Beside them it is written, from either.
         var copy = Path.Combine(f.Root, "copy");
-        Assert.Null((await PullRequestCombinations.WriteOutAsync(linked, pins.Head.Commit, copy)).Problem);
+        Assert.Null((await PullRequestCombinations.WriteOutAsync(f.Options, linked, pins.Head.Commit, copy)).Problem);
         Assert.Equal("6\n", File.ReadAllText(Path.Combine(copy, "a.txt")));
         Assert.Empty(Directory.EnumerateFileSystemEntries(f.Root, "*.index"));
         f.Untouched(before);
@@ -751,7 +750,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         var before = f.Snapshot();
         var copy = Path.Combine(f.Root, "copy");
 
-        var written = await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Head.Commit, copy);
+        var written = await PullRequestCombinations.WriteOutAsync(f.Options, f.Owner, pins.Head.Commit, copy);
 
         Assert.Null(written.Problem);
         Assert.Equal(1, written.LfsPointers);
@@ -764,7 +763,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         PrCheckout.Write(f.Owner, ".git/info/attributes", "*.txt filter=evil\n");
         await f.TrustAsync();
         var other = Path.Combine(f.Root, "other");
-        var refused = await PullRequestCombinations.WriteOutAsync(f.Owner, pins.Head.Commit, other);
+        var refused = await PullRequestCombinations.WriteOutAsync(f.Options, f.Owner, pins.Head.Commit, other);
         Assert.Contains("info/attributes", refused.Problem);
         Assert.False(Directory.Exists(other));
         Assert.False(File.Exists(f.HookRan));

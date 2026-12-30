@@ -32,8 +32,12 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// </para>
 /// </summary>
 /// <param name="folder">Where the locks are kept: the same folder for every window, outside any checkout.</param>
-internal sealed partial class PullRequestHeads(string folder, JournalFiles? files = null) : IDisposable
+/// <param name="options">What this window's git commands are given (<see cref="PullRequestHeadsOptions"/>): the app's own, or a test's.</param>
+internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOptions options, JournalFiles? files = null) : IDisposable
 {
+    /// <summary>What this window was given, for the operations that are given the window.</summary>
+    internal PullRequestHeadsOptions Options => options;
+
     private readonly JournalFiles files = files ?? new JournalFiles();
     private readonly Dictionary<string, Holding> held = new(StringComparer.Ordinal);
 
@@ -47,15 +51,9 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     public const string Everything = "*";
 
     /// <summary>
-    /// For tests: variables given to every git command started here. With it a test gives the code under test a
-    /// global and a system configuration of the test's own, whatever the machine's are.
-    /// </summary>
-    internal static volatile IReadOnlyDictionary<string, string?>? Isolation;
-
-    /// <summary>
     /// Settings every git command here is given, which outrank the repository's and the person's own. With the
     /// hooks' folder and the attributes file of <see cref="Nothing"/>: text is merged by git's own way whatever
-    /// "merge.default" names and never renormalised through a filter, a log verifies no signature (which starts
+    /// "merge.default" names, never renormalised through a filter and with conflicts marked the plain way, a diff ignores nothing of a submodule, a log verifies no signature (which starts
     /// gpg), alternates aren't listed by a command, a file is written
     /// whatever a sparse checkout says, nothing is cleaned up or maintained on the side, nothing is taken from an
     /// address a remote only suggests, and no remote is a command line ("ext::").
@@ -68,12 +66,6 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
         ("fetch.recurseSubmodules", "false"), ("submodule.recurse", "false"), ("protocol.ext.allow", "never"),
     ];
 
-    /// <summary>
-    /// Where the folder with no hooks in it and the file with nothing in it are kept, when the host says: a folder
-    /// of the app's own. Null for one under the app's data.
-    /// </summary>
-    internal static volatile string? SafeRoot;
-
     private static readonly object NothingLock = new();
     private static (string Root, string Hooks, string Empty)? nothing;
 
@@ -85,7 +77,7 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     /// nothing in it, the file a real file of no length. When they are not that any more they are left where they
     /// are and a fresh pair is made. Throws when none can be made: no git command is started then.
     /// </summary>
-    internal static (string Hooks, string Empty) Nothing()
+    internal static (string Hooks, string Empty) Nothing(PullRequestHeadsOptions options)
     {
         static bool Good(string hooks, string empty)
         {
@@ -97,7 +89,7 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return false; }
         }
-        var root = Path.GetFullPath(SafeRoot ?? Path.Combine(SessionStore.AppDataFolder, "engineering", "git-nothing"));
+        var root = Path.GetFullPath(options.SafeRoot ?? Path.Combine(SessionStore.AppDataFolder, "engineering", "git-nothing"));
         lock (NothingLock)
         {
             if (nothing is { } known && known.Root == root && Good(known.Hooks, known.Empty)) return (known.Hooks, known.Empty);
@@ -116,25 +108,37 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
         }
     }
 
+    private static readonly string[] Own = ["GIT_INDEX_FILE", "GIT_WORK_TREE"];
+
+    /// <summary>The variables by which git is told to write down what it does: each turned off, which outranks a target the settings name.</summary>
+    private static readonly string[] Traces =
+    [
+        "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE_PACKFILE", "GIT_TRACE_PACK_ACCESS", "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_SETUP", "GIT_TRACE_SHALLOW", "GIT_TRACE_CURL", "GIT_TRACE_REFS", "GIT_TRACE_FSMONITOR", "GIT_TRACE_BLOOM_FILTER",
+    ];
+
     /// <summary>
     /// Git in <paramref name="repo"/> and nowhere else, whatever started LlamaTree, and with nothing of the
     /// repository's or the person's choosing run by it, as far as git can be told (<see cref="SafeEnvironment"/>).
     /// Where that can't be arranged, git is not started and the answer is a failure.
     /// </summary>
     /// <param name="settings">More settings for this command, after <see cref="Safe"/>.</param>
-    internal static async Task<GitResult> GitAsync(string repo, IEnumerable<string> args, CancellationToken ct = default, TimeSpan? timeout = null, int? max = null,
+    internal static async Task<GitResult> GitAsync(PullRequestHeadsOptions options, string repo, IEnumerable<string> args, CancellationToken ct = default, TimeSpan? timeout = null, int? max = null,
         IReadOnlyDictionary<string, string?>? environment = null, string? stdin = null, bool network = false, IReadOnlyList<(string Key, string Value)>? settings = null)
     {
         IReadOnlyDictionary<string, string?> env;
-        try { env = SafeEnvironment(environment, network, settings); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException) { return new GitResult(1, [], ex.Message); }
+        // Whatever keeps the variables from being made (a root that is no path, a folder that can't be made): git
+        // is not started, and that is a failure like any other of git's. Only being cancelled is let through.
+        try { env = SafeEnvironment(options, environment, network, settings); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException) { return new GitResult(1, [], "Git wasn't started: what it is to be started with couldn't be made ready. " + ex.Message); }
         return await GitService.RunAsync(repo, args, stdin, ct, max, env, timeout ?? TimeSpan.FromMinutes(2));
     }
 
     /// <summary>
     /// The variables <see cref="GitAsync"/> starts git with, also for a git command that something else starts and
-    /// that is to run nothing of the repository's choosing either. What a test gives (<see cref="Isolation"/>) comes
-    /// first, so that it can change none of what follows: the variables that would point git at another repository
+    /// that is to run nothing of the repository's choosing either. What a test gives
+    /// (<see cref="PullRequestHeadsOptions.Isolation"/>) and what the operation itself asks for
+    /// (<paramref name="environment"/>) come first, so that neither can change any of what follows: the variables that would point git at another repository
     /// or add settings are taken out (<see cref="GitService.RepositoryVariables"/>); objects are read as they are,
     /// never as a replace ref or a graft would have them (GIT_NO_REPLACE_OBJECTS, and a graft file of the app's own
     /// with nothing in it); the system's attributes aren't read; no credential is asked for; unless it is the fetch
@@ -142,17 +146,20 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     /// with the hooks' folder and the attributes file of <see cref="Nothing"/> is given as settings. Throws when
     /// <see cref="Nothing"/> does.
     /// </summary>
-    internal static IReadOnlyDictionary<string, string?> SafeEnvironment(IReadOnlyDictionary<string, string?>? environment = null, bool network = false, IReadOnlyList<(string Key, string Value)>? settings = null)
+    internal static IReadOnlyDictionary<string, string?> SafeEnvironment(PullRequestHeadsOptions options, IReadOnlyDictionary<string, string?>? environment = null, bool network = false, IReadOnlyList<(string Key, string Value)>? settings = null)
     {
-        var (hooks, empty) = Nothing();
+        var (hooks, empty) = Nothing(options);
         var env = new Dictionary<string, string?>(StringComparer.Ordinal);
-        foreach (var (name, value) in Isolation ?? new Dictionary<string, string?>()) env[name] = value;
+        foreach (var (name, value) in options.Isolation) env[name] = value;
+        // What an operation asks for itself (who commits; an index and a folder of its own) comes before the safety
+        // variables too, and can change none of them. Of the variables that point git somewhere, it keeps only the
+        // two that are an operation's own index and the folder it writes a copy into.
         foreach (var name in GitService.RepositoryVariables) env[name] = null;
+        // Nothing is traced into a file the person's settings name ("trace2.*Target"), or one a variable names.
         foreach (var (name, value) in PullRequestService.CredentialEnvironment) env[name] = value;
         (env["GIT_ATTR_NOSYSTEM"], env["GIT_NO_REPLACE_OBJECTS"], env["GIT_GRAFT_FILE"]) = ("1", "1", empty);
         (env["GIT_REPLACE_REF_BASE"], env["GIT_SHALLOW_FILE"], env["GIT_EXTERNAL_DIFF"]) = (null, null, null);
         env["GIT_NO_LAZY_FETCH"] = network ? null : "1";
-        // What an operation here asks for itself (an index and a folder of its own, who commits) comes after.
         foreach (var (name, value) in environment ?? new Dictionary<string, string?>()) env[name] = value;
         static string Slashes(string path) => path.Replace('\\', '/');
         return GitService.WithOverrides(env, [("core.hooksPath", Slashes(hooks)), ("core.attributesFile", Slashes(empty)), .. Safe, .. settings ?? []])!;
@@ -163,24 +170,24 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     /// of its history (a shallow one) shows a commit at its edge as one with no parents, which is a graft by another
     /// name, so nothing that goes by parents is decided there. Refused too when git can't say.
     /// </summary>
-    internal static async Task<string?> ShallowAsync(string repo, CancellationToken ct = default)
+    internal static async Task<string?> ShallowAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct = default)
     {
         const string Why = "This repository has only part of its history (it is shallow), so what a commit is built on can't be told from it and nothing is decided by it. Fetch the whole history (git fetch --unshallow) first.";
-        var asked = await GitAsync(repo, ["rev-parse", "--is-shallow-repository", "--path-format=absolute", "--git-common-dir"], ct);
+        var asked = await GitAsync(options, repo, ["rev-parse", "--is-shallow-repository", "--path-format=absolute", "--git-common-dir"], ct);
         if (!asked.Ok || asked.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is not [var shallow, var common])
             return "Git couldn't say whether this repository has its whole history, so nothing is decided by it.";
         return shallow != "false" || File.Exists(Path.Combine(common, "shallow")) ? Why : null;
     }
 
     /// <summary>The tree of <paramref name="commit"/>, read as the commit is and not as a replace ref would have it; null when it isn't a commit here.</summary>
-    internal static async Task<string?> TreeAsync(string repo, string commit, CancellationToken ct = default) =>
-        GitIds.Full(commit) && await GitAsync(repo, ["rev-parse", "--verify", "-q", commit + "^{tree}"], ct) is { Ok: true } r && GitIds.Full(r.Text.Trim()) ? r.Text.Trim() : null;
+    internal static async Task<string?> TreeAsync(PullRequestHeadsOptions options, string repo, string commit, CancellationToken ct = default) =>
+        GitIds.Full(commit) && await GitAsync(options, repo, ["rev-parse", "--verify", "-q", commit + "^{tree}"], ct) is { Ok: true } r && GitIds.Full(r.Text.Trim()) ? r.Text.Trim() : null;
 
     /// <summary>
     /// Why nothing is run in <paramref name="repo"/> for <paramref name="action"/>, or null when it may be: asked
     /// before the first git command of every operation of a pull request's preparation, whatever it is.
     /// </summary>
-    internal static async Task<(string? Status, string? Why)> GateAsync(string repo, string action)
+    internal static async Task<(string? Status, string? Why)> GateAsync(PullRequestHeadsOptions options, string repo, string action)
     {
         try
         {
@@ -200,37 +207,61 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     /// name. Null, with why, when none does, or while the checkout's settings aren't trusted. Nothing is ever fetched
     /// from an address that isn't a remote of the checkout's own.
     /// </summary>
-    public static async Task<(string? Remote, string? Why)> RemoteOfAsync(string repo, PrBinding binding, CancellationToken ct = default)
+    public static async Task<(string? Remote, string? Why)> RemoteOfAsync(PullRequestHeadsOptions options, string repo, PrBinding binding, CancellationToken ct = default)
     {
-        var (fits, why) = await RemotesOfAsync(repo, binding, ct);
+        var (fits, why) = await RemotesOfAsync(options, repo, binding, ct);
         return fits.Count == 0 ? (null, why) : (fits.Contains("origin") ? "origin" : fits.Order(StringComparer.Ordinal).First(), null);
     }
 
     /// <summary>
-    /// For tests, which fetch from a folder and never from a host: the address a remote's address stands for when
-    /// it is asked which repository the remote is. Null everywhere else.
+    /// Whether <paramref name="address"/> is the repository <paramref name="binding"/>'s pull request is into: it
+    /// parses as a repository on a GitHub host, and the host, owner and name are that repository's (owner and name
+    /// as GitHub compares them). The one rule for "this address is that repository", for fetching and for sending.
     /// </summary>
-    internal static volatile Func<string, string>? TakenFor;
+    internal static bool Is(string address, PrBinding binding) =>
+        PullRequestService.ParseRemote(address) is { IsGitHub: true } host && host.Host == binding.Address.Host
+        && GitHubNames.Same(host.Owner, binding.Address.Owner) && GitHubNames.Same(host.Repo, binding.Address.Repo);
 
     /// <summary>
     /// Every remote of the checkout that is the repository <paramref name="binding"/>'s pull request is into, by
     /// its one address as git would use it; none, with why, when there is none or the settings aren't trusted.
     /// </summary>
-    internal static async Task<(IReadOnlyList<string> Remotes, string? Why)> RemotesOfAsync(string repo, PrBinding binding, CancellationToken ct = default)
+    internal static async Task<(IReadOnlyList<string> Remotes, string? Why)> RemotesOfAsync(PullRequestHeadsOptions options, string repo, PrBinding binding, CancellationToken ct = default)
     {
-        var gate = await GateAsync(repo, "fetch the pull request's commits");
+        var gate = await GateAsync(options, repo, "fetch the pull request's commits");
         if (gate.Status != null) return ([], gate.Why);
-        var listed = await GitAsync(repo, ["remote"], ct);
+        var listed = await GitAsync(options, repo, ["remote"], ct);
         if (!listed.Ok) return ([], "Git couldn't list this checkout's remotes: " + listed.Error.Trim());
         var fits = new List<string>();
         foreach (var name in listed.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Where(n => PullRequestRefs.RemoteProblem(n) == null))
-        {
-            var urls = await GitAsync(repo, ["remote", "get-url", "--all", "--end-of-options", name], ct);
-            if (!urls.Ok || urls.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is not [var url]) continue;
-            if (PullRequestService.ParseRemote(TakenFor?.Invoke(url) ?? url) is { IsGitHub: true } host && host.Host == binding.Address.Host
-                && GitHubNames.Same(host.Owner, binding.Address.Owner) && GitHubNames.Same(host.Repo, binding.Address.Repo)) fits.Add(name);
-        }
+            if (await options.Addresses.OfAsync(options, repo, name, ct) is { Fetch: [var url] } && Is(url, binding)) fits.Add(name);
         return fits.Count == 0 ? ([], $"No remote of this checkout is {binding.BaseRepository} on {binding.Address.Host}, the repository the pull request is into, so its commits aren't fetched.") : (fits, null);
+    }
+
+    /// <summary>
+    /// Where a push through <paramref name="remote"/> would go, when that is the repository
+    /// <paramref name="binding"/>'s pull request is into and nowhere else: the remote's one fetch address is that
+    /// repository, and so is every address a push to it would go to (a push address of its own, or one the
+    /// settings rewrite pushes to, is read as git resolves it). The address returned is that repository's over
+    /// https, written out from the host, owner and name of the pull request's repository (which every push address was found to be), for a push to be sent to by
+    /// address and never by the remote's name. Else why not.
+    /// </summary>
+    internal static async Task<(string? Address, string? Why)> PushAddressAsync(PullRequestHeadsOptions options, string repo, string remote, PrBinding binding, CancellationToken ct = default)
+    {
+        var into = $"{binding.BaseRepository} on {binding.Address.Host}, the repository the pull request is into";
+        var gate = await GateAsync(options, repo, "prepare publication");
+        if (gate.Status != null) return (null, gate.Why);
+        if (PullRequestRefs.RemoteProblem(remote) is { } unnamed) return (null, unnamed);
+        var listed = await GitAsync(options, repo, ["remote"], ct);
+        if (!listed.Ok || !listed.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Contains(remote, StringComparer.Ordinal))
+            return (null, $"This checkout has no remote named {remote} now.");
+        if (await options.Addresses.OfAsync(options, repo, remote, ct) is not { } addresses) return (null, $"Git couldn't say what addresses the remote {remote} has.");
+        if (addresses.Fetch is not [var fetch] || !Is(fetch, binding))
+            return (null, $"The remote the pull request's commits came through ({remote}) is not {into}, by the address this checkout has for it now. Nothing is prepared to be sent through it.");
+        // The addresses themselves are not said: one may carry a password.
+        if (addresses.Push.Count < 0)
+            return (null, $"A push through the remote {remote} would not go to {into}, or not only there: this checkout's settings (a push address of the remote's own, or a rewriting of addresses for pushes) send it somewhere else. Nothing is prepared to be sent.");
+        return ($"https://{binding.Address.Host}/{binding.Address.Owner}/{binding.Address.Repo}.git", null);
     }
 
     // ---------------------------------------------------------------- a preparation that is being worked at
@@ -371,7 +402,7 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
         if (!PullRequestRefs.Run(runId) || !PullRequestRefs.Id(id)) return Not(HeadsStatus.Refused, "A preparation is named by the app's own ids.");
         if (source.Problem is { } problem) return Not(HeadsStatus.Refused, problem);
         // Then trust: before the first command that reads this repository's settings.
-        var gate = await GateAsync(repo, "fetch the pull request's commits");
+        var gate = await GateAsync(options, repo, "fetch the pull request's commits");
         if (gate.Status != null) return Not(gate.Status, gate.Why!);
 
         var had = HeldHere(runId, id);
@@ -381,21 +412,21 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
         {
             // An id keeps what it was first given: other commits under it are another preparation, with an id of its own.
             foreach (var (name, commit) in new[] { (PullRequestRefs.HeadName(id), source.Head), (PullRequestRefs.BaseName(id), source.Base) })
-                if (await ObjectAtAsync(repo, CandidateBuilder.RefOf(runId, name), ct) is { } there && there != commit)
+                if (await ObjectAtAsync(options, repo, CandidateBuilder.RefOf(runId, name), ct) is { } there && there != commit)
                     return Not(HeadsStatus.AlreadyPinned, $"The preparation {id} already keeps {GitIds.Short(there)} as its {(name.EndsWith("head", StringComparison.Ordinal) ? "head" : "base")}. What a name was given doesn't move: a pull request that moved is fetched under an id of its own.");
 
-            if (await ShallowAsync(repo, ct) is { } shallow) return Not(HeadsStatus.Refused, shallow);
+            if (await ShallowAsync(options, repo, ct) is { } shallow) return Not(HeadsStatus.Refused, shallow);
 
             // The remote is one the checkout's settings name, with one address: a name they don't have would be taken by git for an address.
-            var remotes = await GitAsync(repo, ["remote"], ct);
+            var remotes = await GitAsync(options, repo, ["remote"], ct);
             if (!remotes.Ok) return Not(HeadsStatus.Failed, "Git couldn't list this checkout's remotes: " + remotes.Error.Trim());
             if (!remotes.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Contains(source.Remote, StringComparer.Ordinal))
                 return Not(HeadsStatus.NoRemote, $"This checkout has no remote named {source.Remote}.");
-            var urls = await GitAsync(repo, ["remote", "get-url", "--all", "--end-of-options", source.Remote], ct);
+            var urls = await GitAsync(options, repo, ["remote", "get-url", "--all", "--end-of-options", source.Remote], ct);
             if (!urls.Ok || urls.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Length != 1)
                 return Not(HeadsStatus.NoRemote, $"The remote {source.Remote} doesn't have exactly one address to fetch from.");
             foreach (var name in new[] { source.HeadRef, source.BaseRef })
-                if (!(await GitAsync(repo, ["check-ref-format", name], ct)).Ok) return Not(HeadsStatus.Refused, "Git doesn't take that for a ref's name.");
+                if (!(await GitAsync(options, repo, ["check-ref-format", name], ct)).Ok) return Not(HeadsStatus.Refused, "Git doesn't take that for a ref's name.");
 
             if (beforeFetch != null) await beforeFetch();
 
@@ -405,7 +436,7 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
             // refspecs out), nothing pruned, no submodule fetched, no cleanup started, no bundle taken from an address
             // the remote suggests. Each source begins "refs/" and follows --end-of-options, so whatever a branch is
             // called, it is a ref's name to git.
-            var fetched = await GitAsync(repo,
+            var fetched = await GitAsync(options, repo,
             [
                 "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", "--no-prune", "--no-show-forced-updates",
                 "--atomic", "--refmap=", "--end-of-options", source.Remote, $"+{source.HeadRef}:{inHead}", $"+{source.BaseRef}:{inBase}",
@@ -414,7 +445,7 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
             {
                 if (fetched.TimedOut) return Not(HeadsStatus.TimedOut, fetched.Error);
                 // Whether a ref is no longer there is asked of the remote itself, not read out of what git printed.
-                var there = await GitAsync(repo, ["ls-remote", "--refs", "--end-of-options", source.Remote, source.HeadRef, source.BaseRef], ct, FetchWithin, network: true);
+                var there = await GitAsync(options, repo, ["ls-remote", "--refs", "--end-of-options", source.Remote, source.HeadRef, source.BaseRef], ct, FetchWithin, network: true);
                 var names = there.Ok ? there.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => line.Split('\t') is [_, var name] ? name.Trim() : "").ToHashSet(StringComparer.Ordinal) : null;
                 return names != null && (!names.Contains(source.HeadRef) || !names.Contains(source.BaseRef))
                     ? Not(HeadsStatus.Gone, $"{(names.Contains(source.HeadRef) ? source.BaseRef : source.HeadRef)} is no longer on {source.Remote}: nothing was fetched, and what was observed of the pull request no longer stands.")
@@ -422,23 +453,23 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
             }
 
             // What the fetch made, read as it is: the object each ref names, before anything is made of it.
-            var (rawHead, rawBase) = (await ObjectAtAsync(repo, inHead, ct), await ObjectAtAsync(repo, inBase, ct));
+            var (rawHead, rawBase) = (await ObjectAtAsync(options, repo, inHead, ct), await ObjectAtAsync(options, repo, inBase, ct));
             try
             {
                 if (rawHead == null || rawBase == null) return Not(HeadsStatus.Failed, "Git fetched, and what it fetched can't be read back.", rawHead, rawBase);
                 if (rawHead != source.Head || rawBase != source.Base)
                     return Not(HeadsStatus.Moved, $"{(rawHead != source.Head ? "The pull request's branch" : "The branch it is into")} moved after it was observed ({GitIds.Short(rawHead != source.Head ? source.Head : source.Base)} then, {GitIds.Short(rawHead != source.Head ? rawHead : rawBase)} now). Nothing is kept of this fetch, and what was reserved on the observation no longer stands: observe the pull request again.", rawHead, rawBase);
                 foreach (var commit in new[] { rawHead, rawBase })
-                    if ((await GitAsync(repo, ["cat-file", "-t", commit], ct)) is not { Ok: true } type || type.Text.Trim() != "commit")
+                    if ((await GitAsync(options, repo, ["cat-file", "-t", commit], ct)) is not { Ok: true } type || type.Text.Trim() != "commit")
                         return Not(HeadsStatus.NotCommit, $"{GitIds.Short(commit)} is not a commit.", rawHead, rawBase);
 
-                var (head, headProblem) = await PinAsync(repo, runId, PullRequestRefs.HeadName(id), rawHead, ct);
-                var (@base, baseProblem) = head == null ? (null, null) : await PinAsync(repo, runId, PullRequestRefs.BaseName(id), rawBase, ct);
+                var (head, headProblem) = await PinAsync(options, repo, runId, PullRequestRefs.HeadName(id), rawHead, ct);
+                var (@base, baseProblem) = head == null ? (null, null) : await PinAsync(options, repo, runId, PullRequestRefs.BaseName(id), rawBase, ct);
                 if (head == null || @base == null)
                     return (headProblem ?? baseProblem) == HeadsStatus.AlreadyPinned
                         ? Not(HeadsStatus.AlreadyPinned, $"The preparation {id} was given other commits meanwhile. What a name was given doesn't move.", rawHead, rawBase)
                         : Not(HeadsStatus.Failed, "The pull request's commits are here, and couldn't be confirmed and kept for the run.", rawHead, rawBase);
-                var common = await GitAsync(repo, ["merge-base", rawHead, rawBase], ct);
+                var common = await GitAsync(options, repo, ["merge-base", rawHead, rawBase], ct);
                 if (common.ExitCode is not (0 or 1)) return Not(HeadsStatus.Failed, "Git couldn't say what the two commits build on: " + common.Error.Trim(), rawHead, rawBase);
                 var pins = new PullRequestPins(runId, id, source, head, @base, common.Ok && GitIds.Full(common.Text.Trim()) ? common.Text.Trim() : null);
                 kept = true;
@@ -447,8 +478,8 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
             finally
             {
                 // The fetch's own refs go again, each only while it is still what this fetch made it.
-                if (rawHead != null) await GitAsync(repo, ["update-ref", "--no-deref", "-d", inHead, rawHead], CancellationToken.None);
-                if (rawBase != null) await GitAsync(repo, ["update-ref", "--no-deref", "-d", inBase, rawBase], CancellationToken.None);
+                if (rawHead != null) await GitAsync(options, repo, ["update-ref", "--no-deref", "-d", inHead, rawHead], CancellationToken.None);
+                if (rawBase != null) await GitAsync(options, repo, ["update-ref", "--no-deref", "-d", inBase, rawBase], CancellationToken.None);
             }
         }
         finally
@@ -459,14 +490,14 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     }
 
     /// <summary>The object <paramref name="name"/> names, as it is (a tag stays a tag); null when it can't be read.</summary>
-    internal static async Task<string?> ObjectAtAsync(string repo, string name, CancellationToken ct) =>
-        await GitAsync(repo, ["rev-parse", "--verify", "-q", name], ct) is { Ok: true } r && GitIds.Full(r.Text.Trim()) ? r.Text.Trim() : null;
+    internal static async Task<string?> ObjectAtAsync(PullRequestHeadsOptions options, string repo, string name, CancellationToken ct) =>
+        await GitAsync(options, repo, ["rev-parse", "--verify", "-q", name], ct) is { Ok: true } r && GitIds.Full(r.Text.Trim()) ? r.Text.Trim() : null;
 
     /// <summary>The parents of <paramref name="commit"/>, in order; null when git can't say.</summary>
-    internal static async Task<IReadOnlyList<string>?> ParentsAsync(string repo, string commit, CancellationToken ct = default)
+    internal static async Task<IReadOnlyList<string>?> ParentsAsync(PullRequestHeadsOptions options, string repo, string commit, CancellationToken ct = default)
     {
         if (!GitIds.Full(commit)) return null;
-        var r = await GitAsync(repo, ["rev-list", "--parents", "-n", "1", commit, "--"], ct);
+        var r = await GitAsync(options, repo, ["rev-list", "--parents", "-n", "1", commit, "--"], ct);
         return r.Ok && r.Text.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries) is [var self, .. var parents] && self == commit && parents.All(GitIds.Full) ? parents : null;
     }
 
@@ -476,16 +507,16 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     /// once given to a commit never moves: for the same commit the answer is the one there was, for another it is
     /// refused (<see cref="HeadsStatus.AlreadyPinned"/> as the problem). Null with another problem when git can't.
     /// </summary>
-    internal static async Task<(PinnedCommit? Pin, string? Problem)> PinAsync(string repo, string runId, string name, string commit, CancellationToken ct = default)
+    internal static async Task<(PinnedCommit? Pin, string? Problem)> PinAsync(PullRequestHeadsOptions options, string repo, string runId, string name, string commit, CancellationToken ct = default)
     {
-        if (await TreeAsync(repo, commit, ct) is not { } tree || await ParentsAsync(repo, commit, ct) is not { } parents) return (null, HeadsStatus.Failed);
+        if (await TreeAsync(options, repo, commit, ct) is not { } tree || await ParentsAsync(options, repo, commit, ct) is not { } parents) return (null, HeadsStatus.Failed);
         var at = CandidateBuilder.RefOf(runId, name);
-        var kept = await ObjectAtAsync(repo, at, ct);
+        var kept = await ObjectAtAsync(options, repo, at, ct);
         if (kept == null)
         {
             // Only where there is none yet. One that turned up meanwhile is read again and held to the same rule.
-            var set = await GitAsync(repo, ["update-ref", "--no-deref", at, commit, Zero], ct);
-            kept = set.Ok ? commit : await ObjectAtAsync(repo, at, ct);
+            var set = await GitAsync(options, repo, ["update-ref", "--no-deref", at, commit, Zero], ct);
+            kept = set.Ok ? commit : await ObjectAtAsync(options, repo, at, ct);
             if (kept == null) return (null, HeadsStatus.Failed);
         }
         return kept == commit ? (new PinnedCommit(commit, tree, parents, at), null) : (null, HeadsStatus.AlreadyPinned);
@@ -584,10 +615,10 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
     {
         var swept = new List<RefSwept>();
         if (!PullRequestRefs.Run(runId)) return swept;
-        var gate = await GateAsync(repo, "clear up what a pull request's preparation left");
+        var gate = await GateAsync(options, repo, "clear up what a pull request's preparation left");
         if (gate.Status != null) return [new RefSwept("refs/llamatree/", null, false, gate.Why!)];
-        var listed = await GitAsync(repo, ["for-each-ref", "--format=%(objectname) %(refname)", PullRequestRefs.IncomingRoot + runId + "/", PullRequestRefs.DisposableRoot + runId + "/", CandidateBuilder.RefRoot + runId + "/"], ct, max: 4 << 20);
-        var common = await GitAsync(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct);
+        var listed = await GitAsync(options, repo, ["for-each-ref", "--format=%(objectname) %(refname)", PullRequestRefs.IncomingRoot + runId + "/", PullRequestRefs.DisposableRoot + runId + "/", CandidateBuilder.RefRoot + runId + "/"], ct, max: 4 << 20);
+        var common = await GitAsync(options, repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct);
         if (!listed.Ok || listed.Truncated || !common.Ok) return swept;
         var (after, at) = (grace ?? SweepGrace, now ?? DateTime.UtcNow);
         var mine = listed.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => line.Trim().Split(' ', 2))
@@ -617,7 +648,7 @@ internal sealed partial class PullRequestHeads(string folder, JournalFiles? file
                         if (at - written < after) { swept.Add(new(r.Ref, r.Commit, false, $"It was made less than {(int)Math.Ceiling(after.TotalMinutes)} minutes ago: what made it may not be saved yet.")); continue; }
                     }
                     if (beforeRemoving != null) await beforeRemoving(r.Ref);
-                    var gone = await GitAsync(repo, ["update-ref", "--no-deref", "-d", r.Ref, r.Commit], ct);
+                    var gone = await GitAsync(options, repo, ["update-ref", "--no-deref", "-d", r.Ref, r.Commit], ct);
                     swept.Add(new(r.Ref, r.Commit, gone.Ok, gone.Ok ? "Nothing needed it any more." : "It was no longer what it was seen to be, so it was left."));
                 }
             }

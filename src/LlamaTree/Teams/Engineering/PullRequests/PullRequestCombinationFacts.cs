@@ -72,7 +72,7 @@ internal sealed record ConflictPath(string Path, string Kind, IReadOnlyList<stri
 /// What the person granted for settling conflicts. Nothing read from GitHub, and nothing a worker says, makes one.
 /// </summary>
 /// <param name="Scope">The files a resolution may touch: each a path, or a folder ending in "/". None: nothing is granted.</param>
-/// <param name="Protected">Files no task settles, beside the ones that never are (<see cref="PullRequestCombinations.AlwaysProtected"/>).</param>
+/// <param name="Protected">Files no task settles, beside the ones that never are (<see cref="PullRequestProtected.Ci"/>).</param>
 /// <param name="Generated">Files that are made by a tool, beside the ones known by name (<see cref="PullRequestCombinations.Generated"/>).</param>
 internal sealed record ResolutionGrant(IReadOnlyList<string> Scope, IReadOnlyList<string>? Protected = null, IReadOnlyList<string>? Generated = null);
 

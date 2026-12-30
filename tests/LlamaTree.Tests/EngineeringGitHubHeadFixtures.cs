@@ -29,7 +29,7 @@ namespace LlamaTree.Tests;
 /// too can only ever act in the folder it is given, the variables that would point git somewhere else are taken out
 /// of this process once (<see cref="GitService.RepositoryVariables"/>); and while a fixture lives it reads a global
 /// configuration of the fixture's own (the process's GIT_CONFIG_GLOBAL, as the trust tests do, and
-/// <see cref="PullRequestHeads.Isolation"/>, which leaves the system's out as well), so that a setting of the
+/// <see cref="PullRequestHeadsOptions.Isolation"/> in <see cref="Options"/>, which leaves the system's out as well), so that a setting of the
 /// machine's can't decide what these tests show.
 /// </summary>
 internal sealed class PrCheckout : IDisposable
@@ -73,8 +73,26 @@ internal sealed class PrCheckout : IDisposable
     /// <summary>The address <see cref="Remote"/> stands for: the repository <see cref="Binding"/> says the pull request is into.</summary>
     public const string Address = "https://github.com/up/repo.git";
 
-    private static bool SameFolder(string one, string other) =>
-        string.Equals(one.Replace('\\', '/').TrimEnd('/'), other.Replace('\\', '/').TrimEnd('/'), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    /// <summary>What every operation under test is given (<see cref="PullRequestHeadsOptions"/>): the tests' own, never the app's.</summary>
+    public PullRequestHeadsOptions Options { get; }
+
+    /// <summary>The clock the code under test is given.</summary>
+    public JournalClock Clock { get; } = new(new DateTime(2026, 12, 30, 10, 0, 0, DateTimeKind.Utc));
+
+    /// <summary>
+    /// A remote's addresses as git says them (the code the app runs), but that an address that is the folder
+    /// <paramref name="folder"/> is given as <paramref name="address"/>: a test's remote is a folder, and which
+    /// repository an address is, is a rule about hosts. Every other address is as git said it.
+    /// </summary>
+    private sealed class FolderStandsFor(string folder, string address) : IRemoteAddresses
+    {
+        private static bool Same(string one, string other) =>
+            string.Equals(one.Replace('\\', '/').TrimEnd('/'), other.Replace('\\', '/').TrimEnd('/'), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+        public async Task<RemoteAddresses?> OfAsync(PullRequestHeadsOptions options, string repo, string remote, CancellationToken ct) =>
+            await GitRemoteAddresses.Instance.OfAsync(options, repo, remote, ct) is { } said
+                ? new([.. said.Fetch.Select(a => Same(a, folder) ? address : a)], [.. said.Push.Select(a => Same(a, folder) ? address : a)]) : null;
+    }
 
     public PrCheckout()
     {
@@ -139,11 +157,15 @@ internal sealed class PrCheckout : IDisposable
         // The code under test reads a global configuration of the tests' own and not the system's.
         File.WriteAllText(Global, "[llamatree]\n\ttest = isolated\n");
         Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", Global);
-        PullRequestHeads.Isolation = new Dictionary<string, string?> { ["GIT_CONFIG_GLOBAL"] = Global, ["GIT_CONFIG_NOSYSTEM"] = "1" };
-        // The folder with no hooks and the file with nothing in it are made under this fixture's folder, never under the app's data.
-        PullRequestHeads.SafeRoot = Nothing;
-        // The remote is a folder here, and stands for the repository the pull request is into where its address is asked.
-        PullRequestHeads.TakenFor = url => SameFolder(url, Remote) ? Address : url;
+        // What the code under test is given: that configuration, a folder under this fixture's own for the folder with
+        // no hooks and the file with nothing in it (never under the app's data), a clock a test can move, and a
+        // remote's addresses as git says them, but that this fixture's remote, a folder, stands for the repository
+        // the pull request is into.
+        Options = new PullRequestHeadsOptions
+        {
+            Isolation = new Dictionary<string, string?> { ["GIT_CONFIG_GLOBAL"] = Global, ["GIT_CONFIG_NOSYSTEM"] = "1" },
+            SafeRoot = Nothing, Time = Clock, Addresses = new FolderStandsFor(Remote, Address),
+        };
 
         // Then the pull request: its branch, and the two refs GitHub keeps for it. And a tag the checkout doesn't have.
         Git(Seed, "switch", "-q", "-c", "fix");
@@ -353,7 +375,6 @@ internal sealed class PrCheckout : IDisposable
 
     public void Dispose()
     {
-        (PullRequestHeads.Isolation, PullRequestHeads.SafeRoot, PullRequestHeads.TakenFor) = (null, null, null);
         Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", previousGlobal);
         try { FileSystemFixtures.DeleteTree(Root); }
         catch (IOException) { }

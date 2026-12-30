@@ -30,7 +30,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
     {
         RepoTrust.Store = new RepoTrustStore(null);
         RepoTrust.ClearCache();
-        w = new PullRequestHeads(f.State);
+        w = new PullRequestHeads(f.State, f.Options);
     }
 
     public void Dispose()
@@ -58,7 +58,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
 
     /// <summary>The same look, with what it permits.</summary>
     private Task<PublicationCheck> PermitAsync(PullRequestPins pins, PullRequestCombination combination, string publish, HeadsObservation now, CandidateTerms? terms = null, string[]? scope = null) =>
-        PullRequestCombinations.BeforePublicationAsync(f.Owner, pins, combination, publish, scope ?? Files, f.Binding(HeadKind.Branch, now.Head, now.Base), now with { MergeKnown = true }, terms);
+        PullRequestCombinations.BeforePublicationAsync(f.Options, f.Owner, pins, combination, publish, scope ?? Files, f.Binding(HeadKind.Branch, now.Head, now.Base), now with { MergeKnown = true }, terms);
 
     private static readonly string[] Files = ["a.txt", "b.txt", "notes.txt"];
 
@@ -138,7 +138,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         Assert.Equal([$"refs/llamatree/disposable/{Run}/c2"], f.OwnRefs().Select(r => r.Split(' ')[0]).Where(PullRequestRefs.IsDisposable));
 
         // Published: neither GitHub's merge, nor the combination, nor anything built on either. Only the candidate.
-        Task<string?> Refusal(string commit) => PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c2", commit, f.H1, m);
+        Task<string?> Refusal(string commit) => PullRequestCombinations.PublishRefusalAsync(f.Options, f.Owner, Run, "c2", commit, f.H1, m);
         Assert.Contains("GitHub's own test merge", await Refusal(m.Commit));
         Assert.Contains("made here to be tested", await Refusal(clean.Commit!));
         Assert.Contains("isn't one the person approved", await Refusal(f.CommitOn(f.Owner, m.Commit, ("notes.txt", "on top\n"))));
@@ -326,7 +326,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         // Kept as any combination is: to be tested, never to be published; and it is not what is published in its stead.
         Assert.True(PullRequestRefs.IsDisposable(resolved.Ref));
         Assert.Equal(x, RefAt(resolved.Ref!));
-        Assert.NotNull(await PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c1", x, f.H1));
+        Assert.NotNull(await PullRequestCombinations.PublishRefusalAsync(f.Options, f.Owner, Run, "c1", x, f.H1));
         var publish = await PublishAsync(pins, resolved, candidate, new HeadsObservation(f.H1, target));
         Assert.False(publish.Proceed);
         Assert.Contains("approved as a merge", publish.Why);
@@ -424,9 +424,9 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         Assert.DoesNotContain(PullRequestCombinations.Marker, f.Git(f.Owner, "show", "-s", "--format=%B", c2));
         // The combination stays unpublishable; the approved merge is not refused for being one.
         var terms = new CandidateTerms(Approved: [merge]);
-        Assert.NotNull(await PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c1", combination.Commit!, f.H1, terms: terms));
+        Assert.NotNull(await PullRequestCombinations.PublishRefusalAsync(f.Options, f.Owner, Run, "c1", combination.Commit!, f.H1, terms: terms));
         // The merge is what a combination of its own may publish, and only while the run says it was approved.
-        Assert.Contains("not the one this combination keeps", await PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c1", c2, f.H1, terms: terms));
+        Assert.Contains("not the one this combination keeps", await PullRequestCombinations.PublishRefusalAsync(f.Options, f.Owner, Run, "c1", c2, f.H1, terms: terms));
 
         // A new candidate: what was combined for the earlier one says nothing of it, and it is combined anew.
         var stale = await PublishAsync(pins, combination, c2, now);
@@ -437,8 +437,8 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         Assert.Contains("isn't one the person approved", unsaid.Note);
         var anew = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c2", pins, c2, terms: terms);
         Assert.Equal(CombinationState.UpToDate, anew.State);
-        Assert.Null(await PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c2", c2, f.H1, terms: terms));
-        Assert.NotNull(await PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c2", c2, f.H1));
+        Assert.Null(await PullRequestCombinations.PublishRefusalAsync(f.Options, f.Owner, Run, "c2", c2, f.H1, terms: terms));
+        Assert.NotNull(await PullRequestCombinations.PublishRefusalAsync(f.Options, f.Owner, Run, "c2", c2, f.H1));
         Assert.False((await PublishAsync(pins, anew, c2, now)).Proceed);
         Assert.True((await PublishAsync(pins, anew, c2, now, terms)).Proceed);
 
@@ -469,7 +469,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         Assert.Equal("5 and 7", f.Show(f.Owner, merge.Commit!, "a.txt"));
         var terms = new CandidateTerms(Approved: [merge]);
         Assert.Equal(CombinationState.UpToDate, (await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c2", pins, merge.Commit!, terms: terms)).State);
-        Assert.Null(await PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c2", merge.Commit!, f.H1, terms: terms));
+        Assert.Null(await PullRequestCombinations.PublishRefusalAsync(f.Options, f.Owner, Run, "c2", merge.Commit!, f.H1, terms: terms));
     }
 
     // ---- looking again ----
@@ -482,8 +482,8 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var combination = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c1", pins, candidate);
         var now = HeadsObservation.Of(f.Binding());
 
-        var schedule = await PullRequestCombinations.BeforeSchedulingAsync(f.Owner, pins, now);
-        var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, candidate, ["b.txt"], now, combination);
+        var schedule = await PullRequestCombinations.BeforeSchedulingAsync(f.Options, f.Owner, pins, now);
+        var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, candidate, ["b.txt"], now, combination);
         var publish = await PublishAsync(pins, combination, candidate, now);
 
         Assert.Equal((RevalidationStage.Scheduling, RevalidationStage.Accepting, RevalidationStage.Publication), (schedule.Stage, accept.Stage, publish.Stage));
@@ -491,12 +491,12 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         Assert.All(new[] { schedule, accept, publish }, r => Assert.Null(r.History));
 
         // A result outside what it may change, or not made on the pinned head, is not accepted.
-        var outside = await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, candidate, ["a.txt"], now);
+        var outside = await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, candidate, ["a.txt"], now);
         Assert.Equal((RevalidationState.Refused, false), (outside.State, outside.Proceed));
         Assert.Contains("outside what the task may change", outside.Why);
-        Assert.False((await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, f.CommitOn(f.Owner, f.B0, ("b.txt", "5\n")), ["b.txt"], now)).Proceed);
+        Assert.False((await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, f.CommitOn(f.Owner, f.B0, ("b.txt", "5\n")), ["b.txt"], now)).Proceed);
         // What was read doesn't name commits: nothing goes on.
-        Assert.False((await PullRequestCombinations.BeforeSchedulingAsync(f.Owner, pins, new HeadsObservation("fix", "main"))).Proceed);
+        Assert.False((await PullRequestCombinations.BeforeSchedulingAsync(f.Options, f.Owner, pins, new HeadsObservation("fix", "main"))).Proceed);
     }
 
     [Fact]
@@ -508,8 +508,8 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var target = f.Advance("main", ("notes.txt", "moved on\n"));
         var now = new HeadsObservation(f.H1, target);
 
-        var schedule = await PullRequestCombinations.BeforeSchedulingAsync(f.Owner, pins, now);
-        var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, candidate, ["b.txt"], now, first);
+        var schedule = await PullRequestCombinations.BeforeSchedulingAsync(f.Options, f.Owner, pins, now);
+        var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, candidate, ["b.txt"], now, first);
         var publish = await PublishAsync(pins, first, candidate, now);
 
         Assert.All(new[] { schedule, accept, publish }, r => Assert.Equal((RevalidationState.BaseMoved, false, true, false), (r.State, r.Proceed, r.FreshCombination, r.NewDecision)));
@@ -564,11 +564,11 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var now = new HeadsObservation(head, f.B0);
 
         // Its commit isn't here yet: how it moved can't be said, and it is taken for the worse.
-        var unseen = await PullRequestCombinations.BeforeSchedulingAsync(f.Owner, pins, now);
+        var unseen = await PullRequestCombinations.BeforeSchedulingAsync(f.Options, f.Owner, pins, now);
         Assert.Equal((RevalidationState.HeadMoved, false, true, true), (unseen.State, unseen.Proceed, unseen.FreshCombination, unseen.NewDecision));
 
         await PinsAsync("p2", head: head);
-        var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, candidate, ["b.txt"], now, combination);
+        var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, candidate, ["b.txt"], now, combination);
         var publish = await PublishAsync(pins, combination, candidate, now);
         Assert.All(new[] { accept, publish }, r => Assert.Equal((RevalidationState.HeadAdvanced, false, true, true), (r.State, r.Proceed, r.FreshCombination, r.NewDecision)));
         Assert.Equal(CombinationState.Superseded, publish.History!.State);
@@ -653,7 +653,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = f.H1 };
         var before = f.Snapshot();
 
-        var (landing, evidence) = await PullRequestCombinations.LandingAsync(run, pins, candidate, Still(f.H1, target), checks, "l1", new DateTime(2026, 12, 30, 0, 0, 0, DateTimeKind.Utc));
+        var (landing, evidence) = await PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, Still(f.H1, target), checks, "l1", new DateTime(2026, 12, 30, 0, 0, 0, DateTimeKind.Utc));
 
         // The base that was pinned: not the branch the folder has checked out, which is read as it always was.
         Assert.Equal((target, "main"), (landing.Tip, landing.Branch));
@@ -674,14 +674,14 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var onIt = f.CommitOn(f.Owner, landing.Commit!, ("notes.txt", "on top\n"));
         foreach (var wrong in new[] { landing.Commit!, onIt })
         {
-            Assert.NotNull(await PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c1", wrong, f.H1));
-            Assert.False((await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, wrong, Files, PrCheckout.Seen(f.H1, target))).Proceed);
+            Assert.NotNull(await PullRequestCombinations.PublishRefusalAsync(f.Options, f.Owner, Run, "c1", wrong, f.H1));
+            Assert.False((await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, wrong, Files, PrCheckout.Seen(f.H1, target))).Proceed);
             Assert.False((await PublishAsync(pins, combination, wrong, PrCheckout.Seen(f.H1, target))).Proceed);
             Assert.Equal(CombinationState.Refused, (await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c5", pins, wrong)).State);
         }
 
         var conflicting = f.CommitOn(f.Owner, f.H1, ("b.txt", "9\n"));
-        var (conflict, _) = await PullRequestCombinations.LandingAsync(run, pins, conflicting, Still(f.H1, target), checks, "l2", DateTime.UtcNow);
+        var (conflict, _) = await PullRequestCombinations.LandingAsync(f.Options, run, pins, conflicting, Still(f.H1, target), checks, "l2", DateTime.UtcNow);
         Assert.Equal(LandingOutcome.Conflict, conflict.Outcome);
         Assert.Null(conflict.Commit);
         Assert.Contains("The pull request's base and the result change the same lines in b.txt", conflict.Note);
@@ -702,19 +702,19 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
 
         // Where it was when the round began, and somewhere else once the two were combined.
         var asked = 0;
-        var (moved, _) = await PullRequestCombinations.LandingAsync(run, pins, candidate,
+        var (moved, _) = await PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate,
             () => Task.FromResult<HeadsObservation?>(++asked == 1 ? PrCheckout.Seen(f.H1, target) : PrCheckout.Seen(f.H1, f.B0)), checks, "l1", DateTime.UtcNow);
         Assert.True(asked >= 2);
         Assert.Equal(LandingOutcome.Unknown, moved.Outcome);
         Assert.Contains("no longer where it was pinned", moved.Note);
         Assert.Null(moved.Commit);
         // Not read at all: nothing is prepared on what was pinned once.
-        var (unread, _) = await PullRequestCombinations.LandingAsync(run, pins, candidate, () => Task.FromResult<HeadsObservation?>(null), checks, "l2", DateTime.UtcNow);
+        var (unread, _) = await PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, () => Task.FromResult<HeadsObservation?>(null), checks, "l2", DateTime.UtcNow);
         Assert.Equal(LandingOutcome.Unknown, unread.Outcome);
 
         // A result that brings the person's own commit with it is not combined, checked or kept.
         var withTheirs = f.CommitOf(candidate, "with something of the person's", f.H1, f.Local);
-        var (refused, _) = await PullRequestCombinations.LandingAsync(run, pins, withTheirs, Still(f.H1, target), checks, "l3", DateTime.UtcNow);
+        var (refused, _) = await PullRequestCombinations.LandingAsync(f.Options, run, pins, withTheirs, Still(f.H1, target), checks, "l3", DateTime.UtcNow);
         Assert.Equal(LandingOutcome.Unknown, refused.Outcome);
         Assert.Contains("isn't one the person approved", refused.Note);
         Assert.Equal("", RefAt(CandidateBuilder.RefOf(Run, "landing-l3")));
@@ -761,10 +761,10 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
             var combined = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, id, pins, bad);
             Assert.True(combined.State == CombinationState.Refused, $"{why}: combined as {combined.State}");
             Assert.Contains(why, combined.Note);
-            var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, bad, Files, now);
+            var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, bad, Files, now);
             Assert.Equal((RevalidationState.Refused, false), (accept.State, accept.Proceed));
             Assert.Contains(why, accept.Why);
-            Assert.Contains(why, await PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c1", bad, f.H1));
+            Assert.Contains(why, await PullRequestCombinations.PublishRefusalAsync(f.Options, f.Owner, Run, "c1", bad, f.H1));
             Assert.Equal(refs, f.OwnRefs());
 
             // Even were it kept as a combination's candidate, by whatever wrote that down: asked of git, it is refused.
@@ -781,15 +781,15 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         // A branch the run says is its worker's own is the run's: a change made on it is taken.
         var terms = new CandidateTerms(RunRefs: ["refs/heads/mine"]);
         Assert.Equal(CombinationState.Clean, (await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c7", pins, onTheirs, terms: terms)).State);
-        Assert.True((await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, onTheirs, Files, now, terms: terms)).Proceed);
+        Assert.True((await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, onTheirs, Files, now, terms: terms)).Proceed);
         // And a commit that is checked out somewhere that isn't the run's is the person's.
         var elsewhere = Path.Combine(f.Root, "elsewhere");
         var checkedOut = f.CommitOn(f.Owner, f.H1, ("notes.txt", "checked out\n"));
         f.Git(f.Owner, "worktree", "add", "-q", "--detach", elsewhere, checkedOut);
         await f.TrustAsync();
         var onCheckedOut = f.CommitOn(f.Owner, checkedOut, ("a.txt", "7\n"));
-        Assert.Contains("is checked out in", (await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, onCheckedOut, Files, now)).Why);
-        Assert.True((await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, onCheckedOut, Files, now, terms: new CandidateTerms(RunFolders: [elsewhere]))).Proceed);
+        Assert.Contains("is checked out in", (await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, onCheckedOut, Files, now)).Why);
+        Assert.True((await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, onCheckedOut, Files, now, terms: new CandidateTerms(RunFolders: [elsewhere]))).Proceed);
     }
 
     // ---- what may be sent ----
@@ -806,7 +806,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var now = PrCheckout.Seen(f.H1, target, m);
         var before = f.Snapshot();
         Task<PublicationCheck> Ask(PullRequestPins? p = null, PullRequestCombination? c = null, string? publish = null, string[]? scope = null, PrBinding? b = null, HeadsObservation? seen = null) =>
-            PullRequestCombinations.BeforePublicationAsync(f.Owner, p ?? pins, c ?? combination, publish ?? candidate, scope ?? ["a.txt"], b ?? binding, seen ?? now);
+            PullRequestCombinations.BeforePublicationAsync(f.Options, f.Owner, p ?? pins, c ?? combination, publish ?? candidate, scope ?? ["a.txt"], b ?? binding, seen ?? now);
 
         var ok = await Ask();
 
@@ -816,7 +816,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         Assert.Equal((candidate, "refs/heads/fix", f.H1, "origin"), (permit.Commit, permit.Branch, permit.ExpectedOld, permit.Remote));
         // Nothing else makes one, and it says what is left to whoever sends.
         Assert.Empty(typeof(MaySend).GetConstructors());
-        Assert.Contains(ok.Remarks, r => r.Contains("pushurl") && r.Contains("pushInsteadOf"));
+        Assert.Contains(ok.Remarks, r => r.Contains("PushAddress") && r.Contains("never to the remote's name"));
         Assert.Contains(ok.Remarks, r => r.Contains("only while the branch is still at the expected commit"));
 
         // A reading that doesn't say what GitHub's merge is (a link alone) permits nothing.
@@ -869,11 +869,11 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var candidate = f.CommitOn(f.Owner, f.H1, ("b.txt", "5\n"));
 
         // No scope is not "anywhere".
-        var none = await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, candidate, [], now);
+        var none = await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, candidate, [], now);
         Assert.Equal((RevalidationState.Refused, false), (none.State, none.Proceed));
         Assert.Contains("none named is none allowed", none.Why);
-        Assert.False((await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, candidate, [""], now)).Proceed);
-        Assert.True((await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, candidate, ["b.txt"], now)).Proceed);
+        Assert.False((await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, candidate, [""], now)).Proceed);
+        Assert.True((await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, candidate, ["b.txt"], now)).Proceed);
 
         // What runs in CI, who owns what, and what tells git how to treat files: a person's, though the scope names them.
         foreach (var path in new[]
@@ -884,7 +884,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         {
             Assert.True(PullRequestCombinations.Protected(path), path);
             var touching = f.CommitOn(f.Owner, f.H1, ("b.txt", "5\n"), (path, "changed\n"));
-            var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, touching, ["b.txt", path, ".github/", "src/", "docs/", ".circleci/", ".buildkite/", ".GitHub/"], now);
+            var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, touching, ["b.txt", path, ".github/", "src/", "docs/", ".circleci/", ".buildkite/", ".GitHub/"], now);
             Assert.True(accept is { Proceed: false, State: RevalidationState.Refused }, path);
             Assert.Contains("no task changes", accept.Why);
             Assert.Contains(path, accept.Why);
@@ -895,7 +895,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         // Each commit is held by what it changes: a protected file changed and changed back is still a change to it.
         var there = f.CommitOn(f.Owner, f.H1, (".github/workflows/build.yml", "on: [push, pull_request_target]\n"));
         var andBack = f.CommitOn(f.Owner, there, (".github/workflows/build.yml", "on: push\n"), ("b.txt", "5\n"));
-        Assert.Contains("no task changes", (await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, andBack, ["b.txt"], now)).Why);
+        Assert.Contains("no task changes", (await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, andBack, ["b.txt"], now)).Why);
     }
 
     // ---- attributes ----
@@ -1102,19 +1102,19 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var carried = await PullRequestCombinations.CarryAsync(w, f.Owner, Run, "p1", pins, candidate, pins);
         Assert.Equal(CarryStatus.Untrusted, carried.Status);
         var copy = Path.Combine(f.Root, "copy");
-        Assert.Contains(Trust, (await PullRequestCombinations.WriteOutAsync(f.Owner, candidate, copy)).Problem);
+        Assert.Contains(Trust, (await PullRequestCombinations.WriteOutAsync(f.Options, f.Owner, candidate, copy)).Problem);
         Assert.False(Directory.Exists(copy));
         var swept = Assert.Single(await w.SweepAsync(f.Owner, Run, Named(), grace: TimeSpan.Zero));
         Assert.False(swept.Removed);
         Assert.Contains(Trust, swept.Why);
-        Assert.Contains(Trust, await PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c1", candidate, f.H1));
-        var schedule = await PullRequestCombinations.BeforeSchedulingAsync(f.Owner, pins, now);
-        var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Owner, pins, candidate, Files, now, clean);
+        Assert.Contains(Trust, await PullRequestCombinations.PublishRefusalAsync(f.Options, f.Owner, Run, "c1", candidate, f.H1));
+        var schedule = await PullRequestCombinations.BeforeSchedulingAsync(f.Options, f.Owner, pins, now);
+        var accept = await PullRequestCombinations.BeforeAcceptingAsync(f.Options, f.Owner, pins, candidate, Files, now, clean);
         var publish = await PermitAsync(pins, clean, candidate, now);
         Assert.All(new[] { schedule, accept, publish.Check }, r => Assert.Equal((RevalidationState.Refused, false), (r.State, r.Proceed)));
         Assert.All(new[] { schedule, accept, publish.Check }, r => Assert.Contains(Trust, r.Why));
         Assert.Null(publish.Permit);
-        var (landing, _) = await PullRequestCombinations.LandingAsync(run, pins, candidate, Still(f.H1, target), new CheckRunner(new EngineeringStore(data.Path)), "l1", DateTime.UtcNow);
+        var (landing, _) = await PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, Still(f.H1, target), new CheckRunner(new EngineeringStore(data.Path)), "l1", DateTime.UtcNow);
         Assert.Equal(LandingOutcome.Unknown, landing.Outcome);
         Assert.Contains(Trust, landing.Note);
 
@@ -1140,33 +1140,33 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var target = f.Advance("main", ("a.txt", "5\n"));
         await f.TrustAsync();
         var before = f.Snapshot();
-        var mine = PullRequestHeads.Isolation;
-        PullRequestHeads.Isolation = new Dictionary<string, string?> { ["GIT_CONFIG_GLOBAL"] = global, ["GIT_CONFIG_NOSYSTEM"] = "1" };
+        var given = f.Options with { Isolation = new Dictionary<string, string?> { ["GIT_CONFIG_GLOBAL"] = global, ["GIT_CONFIG_NOSYSTEM"] = "1" } };
+        var theirs = new PullRequestHeads(f.State, given);
         try
         {
             // That it is these settings git is given: asked for one of them, it says so.
-            Assert.Equal(hooks.Replace('\\', '/'), (await PullRequestHeads.GitAsync(f.Owner, ["config", "--global", "--get", "core.hooksPath"])).Text.Trim());
+            Assert.Equal(hooks.Replace('\\', '/'), (await PullRequestHeads.GitAsync(given, f.Owner, ["config", "--global", "--get", "core.hooksPath"])).Text.Trim());
 
-            var pins = (await w.FetchAsync(f.Owner, Run, "p1", f.Source(target: target))).Pins!;
+            var pins = (await theirs.FetchAsync(f.Owner, Run, "p1", f.Source(target: target))).Pins!;
             var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
-            var conflict = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c1", pins, candidate);
+            var conflict = await PullRequestCombinations.PrepareAsync(theirs, f.Owner, Run, "c1", pins, candidate);
             Assert.Equal(CombinationState.Conflict, conflict.State);
-            var resolved = await PullRequestCombinations.ResolveAsync(w, f.Owner, conflict, f.CommitOn(f.Owner, candidate, ("a.txt", "5 and 7\n")), new ResolutionGrant(["a.txt"]));
+            var resolved = await PullRequestCombinations.ResolveAsync(theirs, f.Owner, conflict, f.CommitOn(f.Owner, candidate, ("a.txt", "5 and 7\n")), new ResolutionGrant(["a.txt"]));
             Assert.Equal(CombinationState.Resolved, resolved.State);
-            var merge = await PullRequestCombinations.ApproveMergeAsync(w, f.Owner, resolved, new MergeApproval(resolved.Fingerprint, "decision-1"));
+            var merge = await PullRequestCombinations.ApproveMergeAsync(theirs, f.Owner, resolved, new MergeApproval(resolved.Fingerprint, "decision-1"));
             Assert.Equal(MergeStatus.Made, merge.Status);
             var head = f.Advance("fix", ("notes.txt", "more\n"));
-            var later = (await w.FetchAsync(f.Owner, Run, "p2", f.Source(head, target))).Pins!;
-            Assert.Equal(CarryStatus.Carried, (await PullRequestCombinations.CarryAsync(w, f.Owner, Run, "p2", pins, f.CommitOn(f.Owner, f.H1, ("b.txt", "5\n")), later)).Status);
+            var later = (await theirs.FetchAsync(f.Owner, Run, "p2", f.Source(head, target))).Pins!;
+            Assert.Equal(CarryStatus.Carried, (await PullRequestCombinations.CarryAsync(theirs, f.Owner, Run, "p2", pins, f.CommitOn(f.Owner, f.H1, ("b.txt", "5\n")), later)).Status);
             var copy = Path.Combine(f.Root, "copy");
-            Assert.Null((await PullRequestCombinations.WriteOutAsync(f.Owner, merge.Commit!, copy)).Problem);
+            Assert.Null((await PullRequestCombinations.WriteOutAsync(given, f.Owner, merge.Commit!, copy)).Problem);
             Assert.Equal("5 and 7\n", File.ReadAllText(Path.Combine(copy, "a.txt")));
-            foreach (var id in new[] { "p1", "p2", "c1" }) w.Saved(Run, id);
-            Assert.Contains(await w.SweepAsync(f.Owner, Run, Named(), grace: TimeSpan.Zero), s => s.Removed);
+            foreach (var id in new[] { "p1", "p2", "c1" }) theirs.Saved(Run, id);
+            Assert.Contains(await theirs.SweepAsync(f.Owner, Run, Named(), grace: TimeSpan.Zero), s => s.Removed);
         }
         finally
         {
-            PullRequestHeads.Isolation = mine;
+            theirs.Dispose();
         }
         f.Untouched(before);
     }

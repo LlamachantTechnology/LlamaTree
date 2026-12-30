@@ -10,31 +10,6 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 // person's whatever was granted, what the repository's attributes may not decide, and what a conflict marker is.
 internal static partial class PullRequestCombinations
 {
-    /// <summary>
-    /// Files no task changes or settles a conflict in, whatever was granted or allowed: what runs in CI, who owns
-    /// what, and what tells git how to treat files. Each a path at the top, or a folder ending in "/".
-    /// <para>
-    /// What is not here, on purpose: files a build reads (a Makefile, Directory.Build.props, nuget.config, .npmrc,
-    /// a package manifest, a hook manager's settings). A task may well have to change those; whether a change to
-    /// one is asked for by feedback that may be acted on is for the code that sorts feedback to guard, not this.
-    /// </para>
-    /// </summary>
-    public static readonly IReadOnlyList<string> AlwaysProtected =
-    [
-        ".github/", ".gitlab/", ".circleci/", ".buildkite/", ".teamcity/", ".woodpecker/", ".azure-pipelines/", ".gitea/", ".forgejo/",
-        ".gitlab-ci.yml", "bitbucket-pipelines.yml", ".travis.yml", "appveyor.yml", ".appveyor.yml", ".drone.yml", ".woodpecker.yml",
-    ];
-
-    /// <summary>
-    /// Files that are protected in whatever folder they lie: git reads each of the first four where it finds it, a
-    /// pipeline can be pointed at a Jenkinsfile anywhere, and a CODEOWNERS is one wherever a host looks for it.
-    /// </summary>
-    public static readonly IReadOnlyList<string> ProtectedAnywhere = [".gitattributes", ".gitignore", ".gitmodules", ".lfsconfig", "Jenkinsfile", "CODEOWNERS"];
-
-    /// <summary>Whether a file of this name is an Azure Pipelines definition as this repository and others name them: azure-pipelines, anything, .yml or .yaml, in whatever folder.</summary>
-    private static bool AzurePipeline(string name) =>
-        name.StartsWith("azure-pipelines", StringComparison.OrdinalIgnoreCase) && (name.EndsWith(".yml", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".yaml", StringComparison.OrdinalIgnoreCase));
-
     /// <summary>How many commits a candidate may add to the pull request's head: more is not looked through, and is refused.</summary>
     public const int MaxChain = 200;
 
@@ -55,8 +30,7 @@ internal static partial class PullRequestCombinations
 
     /// <summary>Whether <paramref name="path"/> is one no task changes or settles. Held without regard to case: a file that is protected is protected however it is spelled.</summary>
     public static bool Protected(string path, ResolutionGrant? grant = null) =>
-        CandidateBuilder.Within(path, AlwaysProtected, StringComparison.OrdinalIgnoreCase)
-        || ProtectedAnywhere.Contains(path[(path.LastIndexOf('/') + 1)..], StringComparer.OrdinalIgnoreCase) || AzurePipeline(path[(path.LastIndexOf('/') + 1)..])
+        PullRequestProtected.Ci(path)
         || grant?.Protected is { Count: > 0 } said && CandidateBuilder.Within(path, said, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
@@ -113,15 +87,15 @@ internal static partial class PullRequestCombinations
     /// it is held only for commits LlamaTree made itself; that a worker's commits are the worker's follows from
     /// their being on no ref that isn't the run's, not from what they say.
     /// </summary>
-    internal static async Task<(string? Problem, IReadOnlyList<ChainCommit> Chain)> HistoryAsync(string repo, string runId, string head, string candidate, CandidateTerms? terms, CancellationToken ct = default)
+    internal static async Task<(string? Problem, IReadOnlyList<ChainCommit> Chain)> HistoryAsync(PullRequestHeadsOptions options, string repo, string runId, string head, string candidate, CandidateTerms? terms, CancellationToken ct = default)
     {
         static (string?, IReadOnlyList<ChainCommit>) No(string why) => (why, []);
         terms ??= CandidateTerms.None;
         if (!GitIds.Full(head) || !GitIds.Full(candidate)) return No("A candidate and the head it was made on are named by full commit ids.");
-        if (await PullRequestHeads.ShallowAsync(repo, ct) is { } shallow) return No(shallow);
+        if (await PullRequestHeads.ShallowAsync(options, repo, ct) is { } shallow) return No(shallow);
         if (candidate == head) return (null, []);
 
-        var listed = await Git(repo, ["rev-list", "--first-parent", "--parents", $"--max-count={MaxChain + 1}", candidate, "^" + head, "--"], ct, max: 1 << 20);
+        var listed = await Git(options, repo, ["rev-list", "--first-parent", "--parents", $"--max-count={MaxChain + 1}", candidate, "^" + head, "--"], ct, max: 1 << 20);
         if (!listed.Ok || listed.Truncated) return No("Git couldn't read what the candidate adds to the pull request's head, so it isn't taken.");
         var chain = new List<ChainCommit>();
         foreach (var line in listed.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -132,7 +106,7 @@ internal static partial class PullRequestCombinations
         if (chain.Count == 0 || chain[0].Commit != candidate) return No("The candidate doesn't build on the pull request's head as it was pinned.");
         if (chain.Count > MaxChain) return No($"The candidate adds more than {MaxChain} commits to the pull request's head, which is more than is looked through.");
 
-        var kept = await Git(repo, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/llamatree/"], ct, max: 4 << 20);
+        var kept = await Git(options, repo, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/llamatree/"], ct, max: 4 << 20);
         if (!kept.Ok || kept.Truncated) return No("Git couldn't list what is kept here, so the candidate's history can't be checked and it isn't taken.");
         var keptBy = kept.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(l => l.Split(' ', 2)).Where(p => p.Length == 2)
             .ToLookup(p => p[0], p => p[1], StringComparer.Ordinal);
@@ -149,7 +123,7 @@ internal static partial class PullRequestCombinations
             {
                 var record = (terms.Approved ?? []).FirstOrDefault(a => a.Status == MergeStatus.Made && a.Commit == commit && a.Parents != null && a.Parents.SequenceEqual(parents));
                 var pinned = keptBy[commit].Any(name => PullRequestRefs.Kind(runId, name) == "merge");
-                var who = parents.Count == 2 && record != null && pinned ? await Git(repo, ["log", "-1", "--format=%cn%x00%ce", commit, "--"], ct) : null;
+                var who = parents.Count == 2 && record != null && pinned ? await Git(options, repo, ["log", "-1", "--format=%cn%x00%ce", commit, "--"], ct) : null;
                 approved = who is { Ok: true } && who.Text.Trim().Split('\0') is [var name, var address]
                     && name == CandidateBuilder.Identity["GIT_COMMITTER_NAME"] && address == CandidateBuilder.Identity["GIT_COMMITTER_EMAIL"];
                 if (!approved)
@@ -165,17 +139,17 @@ internal static partial class PullRequestCombinations
             }
         }
 
-        var marked = await Git(repo, ["rev-list", "--first-parent", "--max-count=1", "--fixed-strings", "--grep=" + Marker, candidate, "^" + head, "--"], ct);
+        var marked = await Git(options, repo, ["rev-list", "--first-parent", "--max-count=1", "--fixed-strings", "--grep=" + Marker, candidate, "^" + head, "--"], ct);
         if (!marked.Ok) return No("Whether the candidate holds a commit made only to be tested couldn't be checked, so it isn't taken.");
         if (marked.Text.Trim().Length > 0) return No("The candidate is, or holds, a commit that says of itself that it was made to be tested. A commit made to be tested is never published: only a candidate is.");
 
         // Whatever holds the oldest of them holds every commit it could share with the candidate.
         var oldest = chain[^1].Commit;
-        var holders = await Git(repo, ["for-each-ref", "--contains=" + oldest, "--format=%(refname)"], ct, max: 4 << 20);
+        var holders = await Git(options, repo, ["for-each-ref", "--contains=" + oldest, "--format=%(refname)"], ct, max: 4 << 20);
         if (!holders.Ok || holders.Truncated) return No("Git couldn't say which branches hold the candidate's commits, so it isn't taken.");
         if (holders.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault(name => !PullRequestRefs.IsInternal(name) && !runRefs.Contains(name)) is { } theirs)
             return No($"A commit the candidate adds ({GitIds.Short(oldest)}) is also on {theirs}, which is not the run's. A commit that is the person's own, or anyone's but the run's, is not sent with a candidate.");
-        var trees = await Git(repo, ["worktree", "list", "--porcelain"], ct, max: 1 << 20);
+        var trees = await Git(options, repo, ["worktree", "list", "--porcelain"], ct, max: 1 << 20);
         if (!trees.Ok || trees.Truncated) return No("Git couldn't list the checkouts of this repository, so the candidate's history can't be checked and it isn't taken.");
         var detached = new List<(string Folder, string Commit)>();
         foreach (var block in trees.Text.Replace("\r", "").Split("\n\n", StringSplitOptions.RemoveEmptyEntries))
@@ -188,7 +162,7 @@ internal static partial class PullRequestCombinations
         foreach (var (folder, at) in detached)
         {
             if ((terms.RunFolders ?? []).Any(f => SameFolder(f, folder))) continue;
-            var holds = !GitIds.Full(at) ? null : at == oldest ? "yes" : (await Git(repo, ["merge-base", "--is-ancestor", oldest, at], ct)).ExitCode switch { 0 => "yes", 1 => "no", _ => null };
+            var holds = !GitIds.Full(at) ? null : at == oldest ? "yes" : (await Git(options, repo, ["merge-base", "--is-ancestor", oldest, at], ct)).ExitCode switch { 0 => "yes", 1 => "no", _ => null };
             if (holds == null) return No("Git couldn't compare the candidate with a commit that is checked out, so it isn't taken.");
             if (holds == "yes") return No($"A commit the candidate adds ({GitIds.Short(oldest)}) is checked out in {folder}, which is not the run's. A commit that is the person's own is not sent with a candidate.");
         }
@@ -206,19 +180,21 @@ internal static partial class PullRequestCombinations
     /// null when it may. Each commit is held by what it itself changes (a merge the person approved was approved as
     /// a whole, and is not gone through again). No scope is no leave: it never means anywhere. A protected file
     /// (<see cref="Protected"/>) is a person's to change whatever the scope says, and so are which commit of
-    /// another repository is used (a submodule's entry, changed, added or taken away) and a link that is made or
-    /// pointed somewhere else.
+    /// another repository is used (a submodule's entry, changed, added or taken away, read whatever the settings
+    /// say to ignore of submodules) and a link that is made or pointed somewhere else. Inside the scope, a file a
+    /// build is read from (<see cref="PullRequestProtected.Build"/>) and a change of whether a file may be run are
+    /// taken only where the scope names that very file.
     /// </summary>
-    internal static async Task<string?> ScopeProblemAsync(string repo, IReadOnlyList<ChainCommit> chain, IReadOnlyList<string> scope, CancellationToken ct = default)
+    internal static async Task<string?> ScopeProblemAsync(PullRequestHeadsOptions options, string repo, IReadOnlyList<ChainCommit> chain, IReadOnlyList<string> scope, CancellationToken ct = default)
     {
         if (scope.Count == 0 || scope.Any(string.IsNullOrWhiteSpace)) return "No files were named that the result may change. A result is taken only within what was named: none named is none allowed, never anywhere.";
         var changed = new SortedSet<string>(StringComparer.Ordinal);
-        var (modules, links) = (new List<string>(), new List<string>());
+        var (modules, links, modes) = (new List<string>(), new List<string>(), new List<string>());
         foreach (var commit in chain.Where(c => c.Parents.Count == 1))
         {
             // Both names of a rename count: it changes the place it left as well. With what each was and is (a
             // file, a link, another repository's commit), which the names alone don't say.
-            var diff = await Git(repo, ["diff-tree", "-r", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", commit.Parents[0], commit.Commit, "--"], ct, max: 4 << 20);
+            var diff = await Git(options, repo, ["diff-tree", "-r", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", commit.Parents[0], commit.Commit, "--"], ct, max: 4 << 20);
             if (!diff.Ok || diff.Truncated) return "Git couldn't list what the result changed" + (diff.Truncated ? ": it's too much to check." : ": " + diff.Error.Trim());
             var parts = diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length % 2 != 0) return "Git's list of what the result changed couldn't be read, so it isn't taken.";
@@ -228,6 +204,7 @@ internal static partial class PullRequestCombinations
                 changed.Add(parts[i + 1]);
                 if (was == "160000" || @is == "160000") modules.Add(parts[i + 1]);
                 else if (@is == "120000") links.Add(parts[i + 1]);
+                // May be run where it might not before, or the other way about: also a new file that may be run.
             }
         }
         static string Some(IReadOnlyList<string> paths) => $"{string.Join(", ", paths.Take(10))}{(paths.Count > 10 ? "…" : "")}";
@@ -239,7 +216,17 @@ internal static partial class PullRequestCombinations
         if (kept.Count > 0)
             return $"The result changes {kept.Count} file{(kept.Count == 1 ? "" : "s")} that no task changes ({Some(kept)}): what runs in CI, who owns what and what tells git how to treat files are a person's to change, whatever a task was allowed.";
         var outside = changed.Where(p => !CandidateBuilder.Within(p, scope)).ToList();
-        if (outside.Count == 0) return null;
+        if (outside.Count == 0)
+        {
+            // Inside what may be changed, two things still have to be named by the file itself, never only by a folder it lies in.
+            var runnable = modes.Where(p => !scope.Contains(p, StringComparer.Ordinal)).Distinct(StringComparer.Ordinal).ToList();
+            if (runnable.Count > 0)
+                return $"The result changes whether {Some(runnable)} may be run as a program. That is taken only where what the task may change names the file itself, not a folder it lies in.";
+            var built = changed.Where(p => PullRequestProtected.Build(p) && !scope.Contains(p, StringComparer.Ordinal)).ToList();
+            if (built.Count > 0)
+                return $"The result changes {built.Count} file{(built.Count == 1 ? "" : "s")} a build or its dependencies are read from ({Some(built)}). Such a file is changed only where what the task may change names the file itself, not a folder it lies in.";
+            return null;
+        }
         var cased = outside.FirstOrDefault(p => CandidateBuilder.Within(p, scope, StringComparison.OrdinalIgnoreCase));
         return $"The result changes {outside.Count} file{(outside.Count == 1 ? "" : "s")} outside what the task may change ({string.Join(", ", scope)}): {Some(outside)}"
             + (cased == null ? "" : $" Paths are compared exactly as Git names them, capitals included: {cased} is not under a scope that is written in another case.");
@@ -252,17 +239,17 @@ internal static partial class PullRequestCombinations
     /// here: then no .gitattributes of the working folder, of the index or of a commit says how, and no merge driver
     /// or filter they name is started. Null when git can't say.
     /// </summary>
-    internal static async Task<string?> EmptyTreeAsync(string repo, CancellationToken ct = default) =>
-        await Git(repo, ["hash-object", "-t", "tree", "--stdin"], ct, stdin: "") is { Ok: true } made && GitIds.Full(made.Text.Trim()) ? made.Text.Trim() : null;
+    internal static async Task<string?> EmptyTreeAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct = default) =>
+        await Git(options, repo, ["hash-object", "-t", "tree", "--stdin"], ct, stdin: "") is { Ok: true } made && GitIds.Full(made.Text.Trim()) ? made.Text.Trim() : null;
 
     /// <summary>
     /// The lines of the repository's own attributes file (info/attributes in its folder) that say anything: the one
     /// place attributes are read from that is in no commit and that git can't be told to leave out. Null when it
     /// can't be read.
     /// </summary>
-    internal static async Task<IReadOnlyList<string>?> OwnAttributesAsync(string repo, CancellationToken ct = default)
+    internal static async Task<IReadOnlyList<string>?> OwnAttributesAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct = default)
     {
-        var at = await Git(repo, ["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"], ct);
+        var at = await Git(options, repo, ["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"], ct);
         if (!at.Ok || at.Text.Trim().Length == 0) return null;
         try
         {
@@ -272,10 +259,10 @@ internal static partial class PullRequestCombinations
     }
 
     /// <summary>What git's attributes say of <paramref name="paths"/> as <paramref name="source"/> (a commit) has them committed, for the attributes named; null when git can't say.</summary>
-    internal static async Task<IReadOnlyList<(string Path, string Attribute, string Value)>?> AttributesAsync(string repo, string source, IReadOnlyCollection<string> paths, string[] attributes, CancellationToken ct = default)
+    internal static async Task<IReadOnlyList<(string Path, string Attribute, string Value)>?> AttributesAsync(PullRequestHeadsOptions options, string repo, string source, IReadOnlyCollection<string> paths, string[] attributes, CancellationToken ct = default)
     {
         if (paths.Count == 0) return [];
-        var asked = await Git(repo, ["--attr-source=" + source, "check-attr", "-z", "--stdin", .. attributes], ct, max: 8 << 20, stdin: string.Concat(paths.Select(p => p + "\0")));
+        var asked = await Git(options, repo, ["--attr-source=" + source, "check-attr", "-z", "--stdin", .. attributes], ct, max: 8 << 20, stdin: string.Concat(paths.Select(p => p + "\0")));
         if (!asked.Ok || asked.Truncated) return null;
         var parts = asked.Text.Split('\0');
         var said = new List<(string, string, string)>();
@@ -293,15 +280,15 @@ internal static partial class PullRequestCombinations
     /// git do something else, which is then a person's to see and not silently different here.
     /// </summary>
     /// <returns>A problem when it can't be looked at; else the paths both sides changed whose merging a committed attribute hands to something else, and whether the repository's own attributes file says anything of merging.</returns>
-    internal static async Task<(string? Problem, IReadOnlyList<string> Custom, bool OwnFile)> MergeAttributesAsync(string repo, string ours, string theirs, string? common, CancellationToken ct = default)
+    internal static async Task<(string? Problem, IReadOnlyList<string> Custom, bool OwnFile)> MergeAttributesAsync(PullRequestHeadsOptions options, string repo, string ours, string theirs, string? common, CancellationToken ct = default)
     {
-        if (await OwnAttributesAsync(repo, ct) is not { } own) return ("The repository's own attributes file couldn't be read, so nothing is merged.", [], false);
+        if (await OwnAttributesAsync(options, repo, ct) is not { } own) return ("The repository's own attributes file couldn't be read, so nothing is merged.", [], false);
         if (own.Any(l => l.Contains("merge", StringComparison.OrdinalIgnoreCase))) return (null, [], true);
         if (common == null) return (null, [], false);
         var both = new List<HashSet<string>>();
         foreach (var side in new[] { ours, theirs })
         {
-            var diff = await Git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", common, side, "--"], ct, max: 8 << 20);
+            var diff = await Git(options, repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", common, side, "--"], ct, max: 8 << 20);
             if (!diff.Ok || diff.Truncated) return ("Git couldn't list what each side changed, so nothing is merged.", [], false);
             both.Add(diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal));
         }
@@ -309,15 +296,15 @@ internal static partial class PullRequestCombinations
         var custom = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var side in new[] { ours, theirs })
         {
-            if (await AttributesAsync(repo, side, both[0], ["merge"], ct) is not { } said) return ("Git couldn't say how the repository's attributes would have these files merged, so nothing is merged.", [], false);
+            if (await AttributesAsync(options, repo, side, both[0], ["merge"], ct) is not { } said) return ("Git couldn't say how the repository's attributes would have these files merged, so nothing is merged.", [], false);
             custom.UnionWith(said.Where(a => !PlainMerge(a.Value)).Select(a => a.Path));
         }
         return (null, [.. custom], false);
     }
 
     /// <summary>Whether the blob <paramref name="blob"/> is a Git LFS pointer: a small text that stands for a file kept elsewhere.</summary>
-    internal static async Task<bool> LfsPointerAsync(string repo, string blob, CancellationToken ct = default) =>
-        await Git(repo, ["cat-file", "blob", blob], ct, max: 1024) is { Ok: true, Truncated: false } text && text.Text.StartsWith("version https://git-lfs.github.com/spec/", StringComparison.Ordinal);
+    internal static async Task<bool> LfsPointerAsync(PullRequestHeadsOptions options, string repo, string blob, CancellationToken ct = default) =>
+        await Git(options, repo, ["cat-file", "blob", blob], ct, max: 1024) is { Ok: true, Truncated: false } text && text.Text.StartsWith("version https://git-lfs.github.com/spec/", StringComparison.Ordinal);
 
     // ---------------------------------------------------------------- what a conflict marker is
 
@@ -325,13 +312,98 @@ internal static partial class PullRequestCombinations
     /// Whether <paramref name="line"/> has the form of a conflict marker of any size: three or more of "&lt;", "&gt;"
     /// or "|" at its start and then a space or its end, or three or more "=" and nothing else.
     /// </summary>
-    internal static bool MarkerForm(string line)
+    internal static bool MarkerForm(string line) => MarkerRun(line) is var n && n >= 3 && (n == line.TrimEnd('\r').Length || line[0] != '=' && line[n] == ' ');
+
+    /// <summary>How many of the same marker character <paramref name="line"/> begins with; 0 when it begins with none.</summary>
+    private static int MarkerRun(string line)
     {
         line = line.TrimEnd('\r');
-        if (line.Length < 3 || line[0] is not ('<' or '=' or '>' or '|')) return false;
+        if (line.Length == 0 || line[0] is not ('<' or '=' or '>' or '|')) return 0;
         var n = 0;
         while (n < line.Length && line[n] == line[0]) n++;
-        return n >= 3 && (n == line.Length || line[0] != '=' && line[n] == ' ');
+        return n;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="text"/>, proposed for a file both sides changed, has a line in the form of a conflict
+    /// marker that is not the file's own; null when it can't be told. Counting such lines is not enough (a title's
+    /// underline dropped and a separator left make the same count), so each is placed: git merges the three inputs
+    /// once more with markers longer than any line of theirs begins with, which says exactly which lines both
+    /// sides agree on and which regions are in conflict. The proposal is laid against that: the lines before the
+    /// first region and after the last are matched one by one, the agreed lines between regions are looked for in
+    /// order, and what lies between two matches is what was made of a region. There, a marker-form line is the
+    /// file's own only as often as one side of that very region has it. Where agreed lines can't be found again
+    /// (the proposal changed text nobody was in conflict about), what is left is held to the regions that are left
+    /// and to nothing else: a marker-form line there that no region has is refused, which is on the safe side.
+    /// <para>
+    /// Chosen over matching each marker-form line to an input by a longest common subsequence, because where a line
+    /// occurs twice such a match is not unique and can pair a leftover separator with the underline that was dropped.
+    /// </para>
+    /// </summary>
+    internal static async Task<bool?> MarkersLeftAsync(PullRequestHeadsOptions options, string repo, string? before, string ours, string theirs, string text, CancellationToken ct = default)
+    {
+        static string[] Lines(string of) => [.. of.Split('\n').Select(l => l.TrimEnd('\r'))];
+        async Task<string?> TextAsync(string blob) => await Git(options, repo, ["cat-file", "blob", blob], ct, max: 8 << 20) is { Ok: true, Truncated: false } read ? read.Text : null;
+        if (before == null)
+        {
+            var none = await Git(options, repo, ["hash-object", "-w", "-t", "blob", "--stdin"], ct, stdin: "");
+            if (!none.Ok || !GitIds.Full(none.Text.Trim())) return null;
+            before = none.Text.Trim();
+        }
+        if (await TextAsync(before) is not { } beforeText || await TextAsync(ours) is not { } oursText || await TextAsync(theirs) is not { } theirsText) return null;
+        var proposal = Lines(text);
+        static Dictionary<string, int> Counted(string of) => Lines(of).Where(MarkerForm).GroupBy(l => l, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+        var had = new[] { Counted(oursText), Counted(theirsText), Counted(beforeText) };
+        if (!ct.IsCancellationRequested) return Counted(text).Any(m => m.Value > had.Max(h => h.GetValueOrDefault(m.Key)));
+        if (!proposal.Any(MarkerForm)) return false;
+        var size = Math.Max(7, 1 + new[] { beforeText, oursText, theirsText }.SelectMany(Lines).Select(MarkerRun).DefaultIfEmpty(0).Max());
+        if (size > 1000) return null;
+        var merged = await Git(options, repo, ["merge-file", "-p", "--object-id", "--marker-size=" + size, "-L", "a", "-L", "b", "-L", "c", ours, before, theirs], ct, max: 24 << 20);
+        if (merged.ExitCode is < 0 or > 127 || merged.Truncated) return null;
+
+        // What git says both agree on, and between those the regions with what each side has there.
+        var (agreed, regions) = (new List<List<string>> { new() }, new List<(List<string> Ours, List<string> Theirs)>());
+        var part = 0;   // 0 agreed, 1 the target's side of a region, 2 what both began with, 3 the candidate's side
+        foreach (var line in Lines(merged.Text))
+        {
+            var mark = MarkerRun(line) == size ? line[0] : ' ';
+            if (part == 0 && mark == '<') { regions.Add((new(), new())); part = 1; }
+            else if (part == 1 && mark == '|') part = 2;
+            else if (part is 1 or 2 && mark == '=' && line.Length == size) part = 3;
+            else if (part == 3 && mark == '>') { agreed.Add(new()); part = 0; }
+            else if (part == 0) agreed[^1].Add(line);
+            else if (part == 1) regions[^1].Ours.Add(line);
+            else if (part == 3) regions[^1].Theirs.Add(line);
+        }
+        if (part != 0) return null;
+        // No region of git's (the conflict is of another kind than two texts): the whole of each side is one.
+        if (regions.Count == 0) (agreed, regions) = ([new(), new()], [([.. Lines(oursText)], [.. Lines(theirsText)])]);
+
+        bool Beyond(IEnumerable<string> made, IEnumerable<(List<string> Ours, List<string> Theirs)> of)
+        {
+            static Dictionary<string, int> Marks(IEnumerable<string> lines) => lines.Where(MarkerForm).GroupBy(l => l, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            var may = of.Select(r => (Ours: Marks(r.Ours), Theirs: Marks(r.Theirs))).ToList();
+            return Marks(made).Any(m => m.Value > may.Sum(r => Math.Max(r.Ours.GetValueOrDefault(m.Key), r.Theirs.GetValueOrDefault(m.Key))));
+        }
+        var (first, last) = (agreed[0], agreed[^1]);
+        var head = 0;
+        while (head < first.Count && head < proposal.Length && proposal[head] == first[head]) head++;
+        var tail = 0;
+        while (tail < last.Count && tail < proposal.Length - head && proposal[^(tail + 1)] == last[^(tail + 1)]) tail++;
+        var middle = proposal[head..(proposal.Length - tail)];
+        var at = 0;
+        for (var i = 0; i < regions.Count - 1; i++)
+        {
+            var block = agreed[i + 1];
+            var found = -1;
+            for (var j = at; found < 0 && j + block.Count <= middle.Length; j++)
+                if (middle.AsSpan(j, block.Count).SequenceEqual(block.ToArray())) found = j;
+            // Not found again: everything from here on is held to the regions from here on, together.
+            if (found < 0) return Beyond(middle[at..], regions.Skip(i));
+            if (Beyond(middle[at..found], [regions[i]])) return true;
+            at = found + block.Count;
+        }
+        return Beyond(middle[at..], [regions[^1]]);
     }
 
     [GeneratedRegex(@"\s+")]
