@@ -32,11 +32,19 @@ internal static class PrWatchReason
     // stopped
     public const string Closed = "closed", Merged = "merged", Deleted = "deleted", Unlinked = "unlinked", Revoked = "revoked", BudgetExhausted = "budgetExhausted", Shutdown = "shutdown", Off = "off";
     // still watching: what the last reading ran into
-    /// <summary>Shapes only, until the watch goes by the journal as it is now.</summary>
-    public const string JournalBusy = "journalBusy", JournalUnavailable = "journal_unavailable";
+    /// <summary>
+    /// Paused: which journal is this repository's can't be told now (<see cref="JournalCode.Unavailable"/>, and the same word), so there is
+    /// none to watch under. The host sets it going again once there is (<see cref="PullRequestWatch.Resume()"/>).
+    /// </summary>
+    public const string JournalUnavailable = JournalCode.Unavailable;
+    /// <summary>
+    /// Still watching, and not reading: the journal could not be read or changed just now (another window or process is at it, <see cref="JournalCode.Busy"/>).
+    /// Nothing is known from that and nothing is done on it; it is asked again when a reading is next due.
+    /// </summary>
+    public const string JournalBusy = "journalBusy";
     public const string Offline = "offline", RateLimited = "rateLimited", Moving = "moving", Unread = "unread", Late = "late", Refused = "refused";
 
-    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, Journal, Held, WaitTooLong];
+    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, Journal, Held, WaitTooLong, JournalUnavailable];
     /// <summary>The pauses only the person ends.</summary>
     public static readonly IReadOnlyList<string> PersonOnly = [ByPerson, Held, WaitTooLong];
     public static readonly IReadOnlyList<string> Stops = [Closed, Merged, Deleted, Unlinked, Revoked, BudgetExhausted, Shutdown, Off];
@@ -84,7 +92,8 @@ internal sealed record PullRequestWatchOptions
     /// <summary>
     /// The most that may be done about the pull request (a <see cref="PrPolicy"/>) as far as this window is concerned. What the
     /// journal keeps is the authority: this can only lower it, never raise it (raising is the person's, <see cref="PullRequestWatch.SetPolicy"/>).
-    /// It is what a watch the journal has nothing of yet is kept with. Under <see cref="PrPolicy.Off"/> nothing is read.
+    /// A watch the journal has nothing of yet is first kept with this, and with no more than <see cref="PrPolicy.Observe"/>: leave to repair
+    /// is the person's to give. Under <see cref="PrPolicy.Off"/> nothing is read.
     /// </summary>
     public string Policy { get; init; } = PrPolicy.Observe;
     /// <summary>The project's own list of expected checks, when it keeps one.</summary>
@@ -156,59 +165,109 @@ internal sealed class LinkedPullRequest(PullRequestLinker linker, PrLocal local)
 /// watch of the project in this window shares it; what a watch keeps in the journal is written under it, so a window
 /// that lost it writes nothing.
 /// </summary>
-/// <param name="holder">This window's name for itself: its own for one process and one start of it.</param>
-internal sealed class PullRequestWatchOwner(EngineeringJournal journal, string holder, TimeSpan? ttl = null)
+internal sealed class PullRequestWatchOwner
 {
     public const string LeaseName = "watch";
 
-    /// <summary>A shape only: the journal is opened here and now.</summary>
-    public PullRequestWatchOwner(Func<EngineeringJournal> open, string holder, TimeSpan? ttl = null) : this(open(), holder, ttl) { }
+    private readonly object gate = new();
+    private readonly Func<EngineeringJournal>? open;
+    private EngineeringJournal? journal;
 
-    public EngineeringJournal Journal { get; } = journal;
-    public string Holder { get; } = holder;
+    /// <param name="holder">This window's name for itself: its own for one process and one start of it.</param>
+    public PullRequestWatchOwner(EngineeringJournal journal, string holder, TimeSpan? ttl = null)
+    {
+        (this.journal, Holder, Ttl) = (journal, holder, ttl ?? TimeSpan.FromMinutes(10));
+    }
+
+    /// <summary>
+    /// For a host that can't always say which journal is the repository's (<see cref="EngineeringJournal.ProjectKey"/> throws
+    /// <see cref="JournalUnavailableException"/> while the repository's identity can't be told): <paramref name="open"/> is asked each
+    /// time the journal is wanted, until it gives one, which is then kept. While it throws that, every watch under this owner is paused
+    /// for <see cref="PrWatchReason.JournalUnavailable"/> and nothing is read: no other journal, and no watching without one, takes its place.
+    /// </summary>
+    public PullRequestWatchOwner(Func<EngineeringJournal> open, string holder, TimeSpan? ttl = null)
+    {
+        (this.open, Holder, Ttl) = (open, holder, ttl ?? TimeSpan.FromMinutes(10));
+    }
+
+    /// <summary>The journal.</summary>
+    /// <exception cref="JournalUnavailableException">There is none to go by now (an <see cref="IOException"/>).</exception>
+    public EngineeringJournal Journal
+    {
+        get { lock (gate) return journal ??= open!(); }
+    }
+
+    public string Holder { get; }
     /// <summary>How long the lease lasts without a sign of life: ten minutes unless said, which is well above how often a reading renews it and how long one reading may take.</summary>
-    public TimeSpan Ttl { get; } = ttl ?? TimeSpan.FromMinutes(10);
+    public TimeSpan Ttl { get; }
     /// <summary>The lease as held; null while it isn't.</summary>
     public JournalLease? Lease { get; private set; }
 
-    /// <summary>Takes the lease, or says it is alive when it is held already. Null when it is this window's; else the journal's code for why not (<see cref="JournalCode.LeaseHeld"/> when another window holds it).</summary>
+    /// <summary>
+    /// Takes the lease, or says it is alive when it is held already. Null when it is this window's; else the journal's code for why
+    /// not: <see cref="JournalCode.LeaseHeld"/> when another window holds it, <see cref="JournalCode.Busy"/> when the journal could not
+    /// be changed just now (the lease is then neither given up nor assumed: asked again later), <see cref="JournalCode.Unavailable"/> when there is no journal now.
+    /// </summary>
     public string? Take()
     {
-        lock (this)
+        lock (gate)
         {
-            if (Lease is { } held)
+            try
             {
-                if (Journal.Renew(held).Ok) return null;
-                Lease = null;   // it ran out and someone else may have it: asked for afresh, never assumed
+                if (Lease is { } held)
+                {
+                    var alive = Journal.Renew(held);
+                    if (alive.Ok) return null;
+                    // Only the journal saying so takes it away. A journal that was busy says nothing of whose it is.
+                    if (alive.Code != JournalCode.LeaseLost) return alive.Code ?? JournalCode.Unknown;
+                    Lease = null;   // it ran out and someone else may have it: asked for afresh, never assumed
+                }
+                var answer = Journal.Acquire(LeaseName, Holder, Ttl);
+                if (answer is { Ok: true, Lease: { } lease })
+                {
+                    Lease = lease;
+                    return null;
+                }
+                return answer.Code ?? JournalCode.Unknown;
             }
-            var answer = Journal.Acquire(LeaseName, Holder, Ttl);
-            if (answer is { Ok: true, Lease: { } lease })
-            {
-                Lease = lease;
-                return null;
-            }
+            catch (JournalUnavailableException) { return JournalCode.Unavailable; }
+        }
+    }
+
+    /// <summary>
+    /// Says this window is alive, in the middle of a reading for <paramref name="watch"/> (a link's fingerprint). Null when renewed.
+    /// <see cref="JournalCode.LeaseLost"/> when the lease is no longer this window's: then it is not asked for again here.
+    /// <see cref="JournalCode.PausedByPerson"/>, <see cref="JournalCode.StoppedByPerson"/> or <see cref="JournalCode.PersonOnly"/> when the
+    /// person paused or stopped that watch, or a recovery holds it: reading for it stops, and the lease stays this window's.
+    /// Anything else (the journal was busy) says nothing either way.
+    /// </summary>
+    public string? Renew(string? watch)
+    {
+        lock (gate)
+        {
+            if (Lease is not { } held) return JournalCode.LeaseLost;
+            JournalAnswer answer;
+            try { answer = Journal.Renew(held, watch); }
+            catch (JournalUnavailableException) { return JournalCode.Unavailable; }
+            if (answer.Ok) return null;
+            if (answer.Code == JournalCode.LeaseLost) Lease = null;
             return answer.Code ?? JournalCode.Unknown;
         }
     }
 
-    /// <summary>Says this window is alive, in the middle of a reading. False when the lease is no longer its own: then it is not asked for again here.</summary>
-    public bool Renew()
-    {
-        lock (this)
-        {
-            if (Lease is not { } held) return false;
-            if (Journal.Renew(held).Ok) return true;
-            Lease = null;
-            return false;
-        }
-    }
+    /// <summary>The same for no watch in particular. False when the lease is no longer this window's.</summary>
+    public bool Renew() => Renew(null) != JournalCode.LeaseLost;
 
     /// <summary>Gives the lease back.</summary>
     public void Release()
     {
-        lock (this)
+        lock (gate)
         {
-            if (Lease is { } held) Journal.Release(held);
+            try
+            {
+                if (Lease is { } held) Journal.Release(held);
+            }
+            catch (JournalUnavailableException) { }
             Lease = null;
         }
     }

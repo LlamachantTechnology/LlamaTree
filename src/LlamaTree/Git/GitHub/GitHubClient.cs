@@ -172,6 +172,19 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
 
     // ---------------------------------------------------------------- one request
 
+    private static readonly AsyncLocal<Action?> told = new();
+
+    /// <summary>
+    /// Called once for every request that is sent from here on by whatever the caller awaits (it goes with the flow of the call, and
+    /// ends with the method that set it): how a watch counts what a check of its link sent, whatever that check asked and wherever it
+    /// stopped. It is called just before the request goes out, and is to do no more than count.
+    /// </summary>
+    internal static Action? Told
+    {
+        get => told.Value;
+        set => told.Value = value;
+    }
+
     /// <summary>What one request came to, before anything is made of the answer.</summary>
     private sealed record Raw(string Status, string Message, string? Text, int Bytes, string? ETag, string? NextLink, bool More, DateTimeOffset? ResetAt, bool Authenticated, string Principal);
 
@@ -255,6 +268,7 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
             if (token != null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             if (validator != null) request.Headers.TryAddWithoutValidation("If-None-Match", validator);
             if (body != null) request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            told.Value?.Invoke();
             using var response = await http.SendAsync(request, both.Token);
 
             // A handler that followed a redirect by itself says where the answer came from. Anywhere but where it was asked is not an answer.
@@ -298,8 +312,9 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
             if (response.Content.Headers.ContentLength > Options.MaxResponseBytes) return Ended(GitHubStatus.TooLarge, "GitHub's answer is larger than LlamaTree reads.");
             if (await BodyAsync(response, both.Token) is not { } bytes) return Ended(GitHubStatus.TooLarge, "GitHub's answer is larger than LlamaTree reads.");
             var text = Encoding.UTF8.GetString(bytes);
-            // An answer never has the credential in it. Should one repeat it, it goes no further than here.
-            if (token != null && text.Contains(token, StringComparison.Ordinal)) text = text.Replace(token, Scrubbed, StringComparison.Ordinal);
+            // An answer never has the credential in it. Should one repeat it, it goes no further than here. One of fewer characters than
+            // are looked for (CredentialScrub.MinLength) is in every answer by chance, in names too: replacing it would leave no answer to read.
+            if (token is { Length: >= CredentialScrub.MinLength } && text.Contains(token, StringComparison.Ordinal)) text = text.Replace(token, Scrubbed, StringComparison.Ordinal);
             // And again once the answer is read as JSON, where an escape is the character it stands for: every text
             // and name in it is looked at for the credential as it is and encoded (see CredentialScrub for which ways).
             // Without a credential there is nothing to look for, and the answer is gone through all the same: a name twice in one object is no answer to go by.

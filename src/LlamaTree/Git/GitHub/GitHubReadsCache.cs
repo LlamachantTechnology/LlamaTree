@@ -44,6 +44,8 @@ internal interface IGitHubPageStore
     void Drop(string scope);
 
     public const string Late = "late", NotOwner = "notOwner", NotSaved = "notSaved";
+    /// <summary>Not kept because the person paused or stopped the watch the pages are of, or a recovery holds it: whoever reads for it stops.</summary>
+    public const string Fenced = "fenced";
 }
 
 /// <summary>Keeps pages for as long as the process runs.</summary>
@@ -80,18 +82,19 @@ internal sealed class MemoryPageStore : IGitHubPageStore
 /// later one was kept is refused there (<see cref="JournalCode.Late"/>). Nothing GitHub sent is in the journal:
 /// not a validator, not an address, not a word.
 /// </summary>
-internal sealed class JournalPageStore(EngineeringJournal journal, EngineeringTempStore temp, PullRequestWatchOwner? owner = null) : IGitHubPageStore
+internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringTempStore temp, PullRequestWatchOwner? owner = null) : IGitHubPageStore
 {
     /// <summary>What the temporary store is told the pages are for.</summary>
-    /// <summary>A shape only.</summary>
-    public JournalPageStore(PullRequestWatchOwner owner, EngineeringTempStore temp) : this(owner.Journal, temp, owner) { }
+    /// <summary>Under an owner whose journal is opened when it can be (<see cref="PullRequestWatchOwner(Func{EngineeringJournal}, string, TimeSpan?)"/>): the owner's journal, whenever it is asked for.</summary>
+    public JournalPageStore(PullRequestWatchOwner owner, EngineeringTempStore temp) : this(null, temp, owner ?? throw new ArgumentNullException(nameof(owner))) { }
 
     public const string Purpose = "github-pages";
     /// <summary>How long pages are kept: as long as the temporary store keeps anything.</summary>
     public static readonly TimeSpan Lifetime = EngineeringTempStore.MaxLifetime;
     private const string Nothing = "none";
 
-    public EngineeringJournal Journal { get; } = journal;
+    /// <exception cref="JournalUnavailableException">There is none to go by now.</exception>
+    public EngineeringJournal Journal => journal ?? Owner?.Journal ?? throw new JournalUnavailableException("No journal was given to keep pages under.");
     public EngineeringTempStore Temp { get; } = temp;
     public PullRequestWatchOwner? Owner { get; } = owner;
 
@@ -100,7 +103,10 @@ internal sealed class JournalPageStore(EngineeringJournal journal, EngineeringTe
 
     private (long Sequence, string? Id, string? Digest) Cursor(string scope)
     {
-        if (Journal.Read() is not { Problem: null } view || view.State.Cursor(CursorName(scope)) is not { } cursor) return (0, null, null);
+        JournalView view;
+        try { view = Journal.Read(); }
+        catch (JournalUnavailableException) { return (0, null, null); }
+        if (view.Problem != null || view.State.Cursor(CursorName(scope)) is not { } cursor) return (0, null, null);
         var parts = cursor.Value.Split(' ');
         return parts is ["v1", var id, var digest] && id != Nothing ? (cursor.Sequence, id, digest) : (cursor.Sequence, null, null);
     }
@@ -153,14 +159,23 @@ internal sealed class JournalPageStore(EngineeringJournal journal, EngineeringTe
         // The pages not being kept only means they are read again. The reading's number is kept all the same.
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { }
 
-        var answer = Journal.Cursor(CursorName(scope), sequence, $"v1 {id} {digest}", Owner?.Lease is { } lease ? new JournalWrite(Under: lease) : null);
+        // Written for the watch (the scope is its link's fingerprint): the journal refuses it once the person paused or stopped that watch.
+        JournalAnswer answer;
+        try { answer = Journal.Cursor(CursorName(scope), sequence, $"v1 {id} {digest}", new JournalWrite(Under: Owner?.Lease, Watch: scope)); }
+        catch (JournalUnavailableException) { answer = new JournalAnswer(false, JournalCode.Unavailable, null, 0); }
         if (answer.Ok)
         {
             if (before.Id != null && before.Id != id) Temp.Remove(before.Id);
             return null;
         }
         if (id != Nothing) Temp.Remove(id);
-        return answer.Code switch { JournalCode.Late => IGitHubPageStore.Late, JournalCode.LeaseLost => IGitHubPageStore.NotOwner, _ => IGitHubPageStore.NotSaved };
+        return answer.Code switch
+        {
+            JournalCode.Late => IGitHubPageStore.Late,
+            JournalCode.LeaseLost => IGitHubPageStore.NotOwner,
+            JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.PersonOnly => IGitHubPageStore.Fenced,
+            _ => IGitHubPageStore.NotSaved,
+        };
     }
 
     /// <summary>Forgets the pages, and has the cursor name none. (The journal has no way to take a cursor away: it stays, naming nothing, with the number of the last reading.)</summary>
@@ -170,7 +185,10 @@ internal sealed class JournalPageStore(EngineeringJournal journal, EngineeringTe
         if (id == null) return;
         try { Temp.Remove(id); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        Journal.Cursor(CursorName(scope), sequence + 1, $"v1 {Nothing} {Nothing}", Owner?.Lease is { } lease ? new JournalWrite(Under: lease) : null);
+        // Not written for the watch: this is the clearing up after the person stopped it, which a write for the watch is refused for.
+        // SWITCH HERE to removing the cursor once the journal can (it is adding a way to): until then it names nothing.
+        try { Journal.Cursor(CursorName(scope), sequence + 1, $"v1 {Nothing} {Nothing}", Owner?.Lease is { } lease ? new JournalWrite(Under: lease) : null); }
+        catch (JournalUnavailableException) { }
     }
 }
 
