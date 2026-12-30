@@ -443,9 +443,19 @@ public class EngineeringApplicationFactsTests
         Assert.NotEqual(absent.Fingerprint, held.Fingerprint);
 
         // Said to be false it is the record that doesn't say it: one thing, one fingerprint, and written without it.
-        var saidNot = FactFixtures.Whole(AppEvidence.Read(Code(a => a["absent"] = false).ToJsonString()));
-        Assert.Equal(there.Fingerprint, saidNot.Fingerprint);
-        Assert.Equal(there.ToJson().ToJsonString(), saidNot.ToJson().ToJsonString());
+        // And null is not said at all, as "says" and "cut" that are null are not.
+        foreach (JsonNode? not in new JsonNode?[] { JsonValue.Create(false), null })
+        {
+            var saidNot = FactFixtures.Whole(AppEvidence.Read(Code(a => a["absent"] = not).ToJsonString()));
+            Assert.Equal(there.Fingerprint, saidNot.Fingerprint);
+            Assert.Equal(there.ToJson().ToJsonString(), saidNot.ToJson().ToJsonString());
+        }
+        // All three null at once are the record that says none of them.
+        var nulls = FactFixtures.Node(FactFixtures.FailedEvidence);
+        (nulls["says"], nulls["assertions"]![1]!["absent"], nulls["assertions"]![1]!["cut"]) = (null, null, null);
+        var unsaid = FactFixtures.Whole(AppEvidence.Read(nulls.ToJsonString()));
+        Assert.Equal(FactFixtures.Evidence().Fingerprint, unsaid.Fingerprint);
+        Assert.Equal(FactFixtures.Evidence().ToJson().ToJsonString(), unsaid.ToJson().ToJsonString());
     }
 
     [Fact]
@@ -490,23 +500,24 @@ public class EngineeringApplicationFactsTests
         AppEvidence With(Func<AppAssertion, AppAssertion> change) => e with { Says = [AppSays.Absent], Assertions = [.. e.Assertions.Select(a => a.Id == "json.code" ? change(a) : a)] };
         Assert.All(e.Assertions, a => Assert.Null(a.Cut));
 
-        var cut = With(a => a with { Actual = Canonical.Text(JsonValue.Create(Long[..3000])), Cut = new AppCut(5000, Sha(Long)) });
+        var cut = With(a => a with { Actual = Canonical.Text(JsonValue.Create(Full)), Cut = new AppCut(5000, Sha(Long)) });
         Assert.Null(cut.Problem);
         var read = FactFixtures.Whole(AppEvidence.Read(cut.ToJson().ToJsonString())).Assertions.Single(a => a.Id == "json.code");
-        Assert.Equal((new AppCut(5000, Sha(Long)), Long[..3000]), (read.Cut, read.ActualText));
+        Assert.Equal((new AppCut(5000, Sha(Long)), Full), (read.Cut, read.ActualText));
         Assert.Equal(cut.Fingerprint, Fingerprint(cut.ToJson()));
-        Assert.Equal(Fingerprint(Cut(Long[..3000], Whole(5000, Sha(Long)), n => n["says"] = new JsonArray("absent"))), cut.Fingerprint);
+        Assert.Equal(Fingerprint(Cut(Full, Whole(5000, Sha(Long)), n => n["says"] = new JsonArray("absent"))), cut.Fingerprint);
 
         // What is seen as anything but a text has no text, and nothing of it can have been cut.
         Assert.Null(e.Assertions.Single(a => a.Id == "json.code").ActualText);
         Assert.Null(e.Assertions.Single(a => a.Id == "status" && a.Step == "contained").ActualText);
         Assert.NotNull(With(a => a with { Cut = new AppCut(5000, Sha(Long)) }).Problem);                                              // nothing seen
         Assert.NotNull(With(a => a with { Actual = "201", Cut = new AppCut(5000, Sha(Long)) }).Problem);
-        Assert.NotNull(With(a => a with { Actual = "\"over\"", Cut = new AppCut(4, Sha(Long)) }).Problem);                            // no longer than its beginning
-        Assert.NotNull(With(a => a with { Actual = "\"over\"", Cut = new AppCut(5000, "sha256:abc") }).Problem);
+        var full = Canonical.Text(JsonValue.Create(Full));
+        Assert.NotNull(With(a => a with { Actual = full, Cut = new AppCut(Full.Length, Sha(Long)) }).Problem);                        // no longer than its beginning
+        Assert.NotNull(With(a => a with { Actual = full, Cut = new AppCut(5000, "sha256:abc") }).Problem);
         Assert.NotNull(With(a => a with { Absent = true, Cut = new AppCut(5000, Sha(Long)) }).Problem);
         Assert.NotNull(With(a => a with { Outcome = AssertionOutcome.NotObserved, Cut = new AppCut(5000, Sha(Long)) }).Problem);
-        Assert.Null(With(a => a with { Actual = "\"over\"", Cut = new AppCut(5, Sha("over!")) }).Problem);
+        Assert.Null(With(a => a with { Actual = full, Cut = new AppCut(Full.Length + 1, Sha(Full + "!")) }).Problem);
     }
 
     [Fact]
@@ -520,7 +531,6 @@ public class EngineeringApplicationFactsTests
             (a => (a["absent"], a["outcome"]) = (true, AssertionOutcome.NotObserved), FactProblem.Invalid),    // not there, and not looked at
             (a => a["absent"] = "true", FactProblem.Invalid),                                                  // true or false, and nothing like them
             (a => a["absent"] = 1, FactProblem.Invalid),
-            (a => a["absent"] = null, FactProblem.Invalid),
             (a => a["absent"] = new JsonObject(), FactProblem.Invalid),
             (a => a["Absent"] = true, FactProblem.Unknown),                                                    // anything else is still no part of the record
             (a => a["missing"] = true, FactProblem.Unknown),
@@ -642,6 +652,9 @@ public class EngineeringApplicationFactsTests
 
     private static readonly string Long = string.Concat(Enumerable.Range(0, 5000).Select(i => (char)('a' + i % 26)));
 
+    /// <summary>As much of the beginning of <see cref="Long"/> as may be kept: 4000 characters as it is written, with its quotes.</summary>
+    private static readonly string Full = Long[..3998];
+
     /// <summary>The fixture with json.code seen as the beginning of a longer text.</summary>
     private static JsonObject Cut(string prefix, JsonNode? cut, Action<JsonObject>? more = null)
     {
@@ -657,13 +670,13 @@ public class EngineeringApplicationFactsTests
     [Fact]
     public void A_text_too_long_to_keep_is_kept_as_its_beginning_with_how_long_it_was_and_its_digest()
     {
-        var node = Cut(Long[..3000], Whole(5000, Sha(Long)));
+        var node = Cut(Full, Whole(5000, Sha(Long)));
         var e = FactFixtures.Whole(AppEvidence.Read(node.ToJsonString()));
         Assert.Null(e.Problem);
 
         // Written again it says the same, and is the same evidence.
         var written = e.ToJson()["assertions"]!.AsArray().Select(a => a!.AsObject()).Single(a => (string)a["step"]! == "contained" && (string)a["id"]! == "json.code");
-        Assert.Equal(Long[..3000], (string)written["actual"]!);
+        Assert.Equal(Full, (string)written["actual"]!);
         Assert.Equal((5000L, Sha(Long)), ((long)written["cut"]!["characters"]!, (string)written["cut"]!["sha256"]!));
         Assert.Equal(2, written["cut"]!.AsObject().Count);
         Assert.Equal(1, e.ToJson()["assertions"]!.AsArray().Count(a => a!.AsObject().ContainsKey("cut")));
@@ -673,10 +686,10 @@ public class EngineeringApplicationFactsTests
         var prints = new[]
         {
             e.Fingerprint,
-            Fingerprint(Cut(Long[..3000], null, n => n["assertions"]![1]!.AsObject().Remove("cut"))),
-            Fingerprint(Cut(Long[..3000], Whole(5001, Sha(Long)))),
-            Fingerprint(Cut(Long[..3000], Whole(5000, Sha(Long + "!")))),
-            Fingerprint(Cut(Long[..2999], Whole(5000, Sha(Long)))),
+            Fingerprint(Cut(Full, null, n => n["assertions"]![1]!.AsObject().Remove("cut"))),
+            Fingerprint(Cut(Full, Whole(5001, Sha(Long)))),
+            Fingerprint(Cut(Full, Whole(5000, Sha(Long + "!")))),
+            Fingerprint(Cut(Long[..3997], Whole(5000, Sha(Long)))),
         };
         Assert.Equal(prints.Length, prints.Distinct().Count());
 
@@ -687,9 +700,10 @@ public class EngineeringApplicationFactsTests
 
         // It may have held as well as failed, and the beginning is as long as anything kept may be (4000 characters as it is written).
         Assert.Null(FactFixtures.Whole(AppEvidence.Read(Cut(Long[..3998], Whole(3999, Sha(Long[..3999])), n => n["assertions"]![1]!["outcome"] = AssertionOutcome.Held).ToJsonString())).Problem);
-        // How long the beginning is goes by the text, not by how it is written: three characters here, written as five.
-        Assert.Null(FactFixtures.Whole(AppEvidence.Read(Cut("a\"\n", Whole(4, Sha("a\"\nb"))).ToJsonString())).Problem);
-        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Cut("a\"\n", Whole(3, Sha("a\"\n"))).ToJsonString())));
+        // How long the beginning is goes by the text, not by how it is written: 3992 characters here, written as 3998.
+        var escaped = "\"\n" + Long[..3990];   // 3992 characters, escaped as 3998 and the quotes
+        Assert.Null(FactFixtures.Whole(AppEvidence.Read(Cut(escaped, Whole(3993, Sha(escaped + "b"))).ToJsonString())).Problem);
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Cut(escaped, Whole(3992, Sha(escaped))).ToJsonString())));
     }
 
     [Fact]
@@ -708,46 +722,120 @@ public class EngineeringApplicationFactsTests
         var sha = Sha(Long);
         var changes = new (string Prefix, JsonNode? Cut, Action<JsonObject>? More, string Problem)[]
         {
-            ("over", Whole(4, sha), null, FactProblem.Invalid),                                   // no longer than its beginning
-            ("over", Whole(3, sha), null, FactProblem.Invalid),
-            ("over", Whole(0, sha), null, FactProblem.Invalid),
-            ("over", Whole(-9, sha), null, FactProblem.Invalid),
-            ("over", new JsonObject { ["characters"] = 9.5, ["sha256"] = sha }, null, FactProblem.Invalid),
-            ("over", new JsonObject { ["characters"] = "9", ["sha256"] = sha }, null, FactProblem.Invalid),
-            ("over", new JsonObject { ["characters"] = null, ["sha256"] = sha }, null, FactProblem.Missing),
-            ("over", new JsonObject { ["sha256"] = sha }, null, FactProblem.Missing),
-            ("over", new JsonObject { ["characters"] = 9 }, null, FactProblem.Missing),
-            ("over", Whole(9, sha[7..]), null, FactProblem.Invalid),                              // a digest, said as every digest is
-            ("over", Whole(9, sha.ToUpperInvariant()), null, FactProblem.Invalid),
-            ("over", Whole(9, "sha256:" + sha[7..].ToUpperInvariant()), null, FactProblem.Invalid),
-            ("over", Whole(9, sha[..^1]), null, FactProblem.Invalid),
-            ("over", Whole(9, "sha1:" + sha[7..]), null, FactProblem.Invalid),
-            ("over", new JsonObject { ["characters"] = 9, ["sha256"] = 7 }, null, FactProblem.Invalid),
-            ("over", new JsonObject { ["characters"] = 9, ["sha256"] = sha, ["bytes"] = 9 }, null, FactProblem.Unknown),
-            ("over", new JsonObject { ["Characters"] = 9, ["characters"] = 9, ["sha256"] = sha }, null, FactProblem.Unknown),
-            ("over", new JsonArray(9, sha), null, FactProblem.Invalid),                           // an object, and nothing like one
-            ("over", JsonValue.Create(true), null, FactProblem.Invalid),
-            ("over", JsonValue.Create(9), null, FactProblem.Invalid),
+            (Full, Whole(3998, sha), null, FactProblem.Invalid),                                   // no longer than its beginning
+            (Full, Whole(3997, sha), null, FactProblem.Invalid),
+            (Full, Whole(0, sha), null, FactProblem.Invalid),
+            (Full, Whole(-9, sha), null, FactProblem.Invalid),
+            (Full, new JsonObject { ["characters"] = 5000.5, ["sha256"] = sha }, null, FactProblem.Invalid),
+            (Full, new JsonObject { ["characters"] = "5000", ["sha256"] = sha }, null, FactProblem.Invalid),
+            (Full, new JsonObject { ["characters"] = null, ["sha256"] = sha }, null, FactProblem.Missing),
+            (Full, new JsonObject { ["sha256"] = sha }, null, FactProblem.Missing),
+            (Full, new JsonObject { ["characters"] = 5000 }, null, FactProblem.Missing),
+            (Full, Whole(5000, sha[7..]), null, FactProblem.Invalid),                              // a digest, said as every digest is
+            (Full, Whole(5000, sha.ToUpperInvariant()), null, FactProblem.Invalid),
+            (Full, Whole(5000, "sha256:" + sha[7..].ToUpperInvariant()), null, FactProblem.Invalid),
+            (Full, Whole(5000, sha[..^1]), null, FactProblem.Invalid),
+            (Full, Whole(5000, "sha1:" + sha[7..]), null, FactProblem.Invalid),
+            (Full, new JsonObject { ["characters"] = 5000, ["sha256"] = 7 }, null, FactProblem.Invalid),
+            (Full, new JsonObject { ["characters"] = 5000, ["sha256"] = sha, ["bytes"] = 5000 }, null, FactProblem.Unknown),
+            (Full, new JsonObject { ["Characters"] = 5000, ["characters"] = 5000, ["sha256"] = sha }, null, FactProblem.Unknown),
+            (Full, new JsonArray(5000, sha), null, FactProblem.Invalid),                           // an object, and nothing like one
+            (Full, JsonValue.Create(true), null, FactProblem.Invalid),
+            (Full, JsonValue.Create(5000), null, FactProblem.Invalid),
             // Only a text has a beginning: a number, a list, an object, true and nothing seen have none.
-            ("over", Whole(9, sha), n => n["assertions"]![1]!["actual"] = 201, FactProblem.Invalid),
-            ("over", Whole(9, sha), n => n["assertions"]![1]!["actual"] = true, FactProblem.Invalid),
-            ("over", Whole(9, sha), n => n["assertions"]![1]!["actual"] = new JsonArray("over"), FactProblem.Invalid),
-            ("over", Whole(9, sha), n => n["assertions"]![1]!["actual"] = new JsonObject { ["text"] = "over" }, FactProblem.Invalid),
-            ("over", Whole(9, sha), n => n["assertions"]![1]!["actual"] = null, FactProblem.Invalid),
+            (Full, Whole(5000, sha), n => n["assertions"]![1]!["actual"] = 201, FactProblem.Invalid),
+            (Full, Whole(5000, sha), n => n["assertions"]![1]!["actual"] = true, FactProblem.Invalid),
+            (Full, Whole(5000, sha), n => n["assertions"]![1]!["actual"] = new JsonArray("over"), FactProblem.Invalid),
+            (Full, Whole(5000, sha), n => n["assertions"]![1]!["actual"] = new JsonObject { ["text"] = "over" }, FactProblem.Invalid),
+            (Full, Whole(5000, sha), n => n["assertions"]![1]!["actual"] = null, FactProblem.Invalid),
             // Not looked at, and not there: nothing was seen, so nothing was cut.
-            ("over", Whole(9, sha), n => (n["assertions"]![1]!["actual"], n["assertions"]![1]!["outcome"]) = (null, AssertionOutcome.NotObserved), FactProblem.Invalid),
-            ("over", Whole(9, sha), n => n["assertions"]![1]!["outcome"] = AssertionOutcome.NotObserved, FactProblem.Invalid),
-            ("over", Whole(9, sha), n => (n["says"], n["assertions"]![1]!["actual"], n["assertions"]![1]!["absent"]) = (new JsonArray("absent"), null, true), FactProblem.Invalid),
-            ("over", Whole(9, sha), n => (n["says"], n["assertions"]![1]!["absent"]) = (new JsonArray("absent"), true), FactProblem.Invalid),
+            (Full, Whole(5000, sha), n => (n["assertions"]![1]!["actual"], n["assertions"]![1]!["outcome"]) = (null, AssertionOutcome.NotObserved), FactProblem.Invalid),
+            (Full, Whole(5000, sha), n => n["assertions"]![1]!["outcome"] = AssertionOutcome.NotObserved, FactProblem.Invalid),
+            (Full, Whole(5000, sha), n => (n["says"], n["assertions"]![1]!["actual"], n["assertions"]![1]!["absent"]) = (new JsonArray("absent"), null, true), FactProblem.Invalid),
+            (Full, Whole(5000, sha), n => (n["says"], n["assertions"]![1]!["absent"]) = (new JsonArray("absent"), true), FactProblem.Invalid),
             // It is said of one thing seen, and nowhere else in the record.
-            ("over", null, n => n["cut"] = Whole(9, sha), FactProblem.Unknown),
-            ("over", null, n => n["assertions"]![1]!["Cut"] = Whole(9, sha), FactProblem.Unknown),
-            ("over", null, n => n["assertions"]![1]!["truncated"] = true, FactProblem.Unknown),
+            (Full, null, n => n["cut"] = Whole(5000, sha), FactProblem.Unknown),
+            (Full, null, n => n["assertions"]![1]!["Cut"] = Whole(5000, sha), FactProblem.Unknown),
+            (Full, null, n => n["assertions"]![1]!["truncated"] = true, FactProblem.Unknown),
         };
         foreach (var ((prefix, cut, more, problem), i) in changes.Select((c, i) => (c, i)))
             Assert.Equal((i, problem), (i, FactFixtures.RefusedFor(AppEvidence.Read(Cut(prefix, cut, more).ToJsonString()))));
 
         // The same rows, with the cut said well, are whole: each is refused for what it says and nothing else.
-        Assert.Null(FactFixtures.Whole(AppEvidence.Read(Cut("over", Whole(9, sha)).ToJsonString())).Problem);
+        Assert.Null(FactFixtures.Whole(AppEvidence.Read(Cut(Full, Whole(5000, sha)).ToJsonString())).Problem);
+    }
+
+    [Fact]
+    public void A_cut_keeps_as_much_of_the_beginning_as_may_be_kept()
+    {
+        // What may be kept of a text is 4000 characters as it is written, quotes and escapes counted; a cut keeps
+        // at least 3992 of them, so nobody is shown one character and a digest of something that failed.
+        Assert.Equal(4000, FactObject.MaxText);
+        string Seen(string prefix, long whole) => FactFixtures.Read(AppEvidence.Record, Cut(prefix, Whole(whole, Sha(Long))).ToJsonString()).Problem ?? "whole";
+
+        Assert.Equal("whole", Seen(Long[..3998], 5000));                             // 4000 as written
+        Assert.Equal("whole", Seen(Long[..3990], 5000));                             // 3992 as written: the least
+        Assert.Equal(FactProblem.Invalid, Seen(Long[..3989], 5000));                 // 3991 as written
+        Assert.Equal(FactProblem.Invalid, Seen(Long[..3000], 5000));
+        Assert.Equal(FactProblem.Invalid, Seen("o", 2));                             // one character of two
+        Assert.Equal(FactProblem.Invalid, Seen("", 1));                              // none of one
+        Assert.Equal(FactProblem.Invalid, Seen("", 5000));
+        Assert.Equal(FactProblem.Invalid, Seen("over", 5000));
+
+        // It goes by how the beginning is written, so a text of characters that are written long is cut sooner:
+        // 665 of them written as six each are 3992 with the quotes, and 664 are too few.
+        Assert.Equal("whole", Seen(new string('\u0001', 665), 5000));
+        Assert.Equal(FactProblem.Invalid, Seen(new string('\u0001', 664), 5000));
+        // Whatever comes next, a beginning can always be made that long: the longest thing one more character
+        // adds is six, or a pair of two, so stopping before the one that would go past 4000 leaves 3995 at least.
+        Assert.Equal("whole", Seen(Long[..3993], 5000));                             // 3995: where a driver stops when the next is written as six
+        Assert.Equal(FactProblem.Invalid, Seen(Long[..3993] + "\u0001", 5000));      // 4001: with it, more than may be kept
+    }
+
+    [Fact]
+    public void Nothing_unseen_is_left_in_why_evidence_is_refused()
+    {
+        // What a driver wrote is quoted in why it was refused, and may hold anything: a line break, a mark that
+        // turns the direction of what follows, a character nobody sees. Each is written out, never left to act.
+        const string Bad = "ab\u202Ecd\ne\u200Bf\u0007";
+        static void Clean(string? why)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(why));
+            Assert.DoesNotContain(why!, c => char.IsControl(c) || AppText.Unseen(c));
+        }
+        var changes = new (Action<JsonObject> Change, string? Shows)[]
+        {
+            (n => n["says"] = new JsonArray(Bad), "\\u202E"),
+            (n => n["says"] = new JsonArray(new string('\u202E', 300)), "\\u202E"),
+            (n => n["purpose"] = Bad, "\\u202E"),
+            (n => n["completion"] = Bad, "\\u202E"),
+            (n => n["cleanup"] = Bad, "\\u202E"),
+            (n => n["assertions"]![1]![Bad] = true, "\\u202E"),                      // a member of a thing seen that is no part of the record
+            (n => n[Bad] = true, "\\u202E"),                                         // and one of the record itself
+            (n => n["observed"]![Bad] = true, "\\u202E"),
+            (n => n["assertions"]![1]!["cut"] = new JsonObject { ["characters"] = 9, ["sha256"] = "sha256:x", [Bad] = 1 }, "\\u202E"),
+            (n => n["scenario"] = Bad, null),
+            (n => n["assertions"]![1]!["step"] = Bad, null),
+            (n => n["assertions"]![1]!["outcome"] = Bad, null),
+            (n => n["commit"] = Bad, null),
+        };
+        foreach (var ((change, shows), i) in changes.Select((c, i) => (c, i)))
+        {
+            var node = FactFixtures.Node(FactFixtures.FailedEvidence);
+            change(node);
+            var read = AppEvidence.Read(node.ToJsonString());
+            Assert.True(read.Value == null, i.ToString());
+            Clean(read.Why);
+            if (shows != null) Assert.True(read.Why!.Contains(shows), $"{i}: {read.Why}");
+        }
+        // A member said twice, by a name with such a character in it.
+        var twice = FactFixtures.Text(FactFixtures.FailedEvidence).Replace("\"schema\": 1,", "\"schema\": 1, \"a\\u202Eb\": 1, \"a\\u202Eb\": 2,");
+        Assert.Equal(FactProblem.Duplicate, AppEvidence.Read(twice).Problem);
+        Clean(AppEvidence.Read(twice).Why);
+
+        // And in what keeps evidence made here from being whole.
+        var e = FactFixtures.Evidence();
+        foreach (var made in new[] { e with { Purpose = Bad }, e with { Completion = Bad }, e with { Cleanup = Bad }, e with { Says = [Bad] } })
+            Clean(made.Problem);
     }
 }
