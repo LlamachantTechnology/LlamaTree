@@ -9,6 +9,7 @@ using LlamaTree.Teams.Engineering;
 using LlamaTree.Teams.Engineering.ApplicationTests;
 using LlamaTree.Teams.Engineering.Facts;
 using LlamaTree.Teams.Engineering.Journal;
+using LlamaTree.Teams.Engineering.PullRequests;
 using Xunit.Abstractions;
 
 namespace LlamaTree.Tests;
@@ -103,7 +104,21 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         };
     }
 
-    private AppSessions Host(EngineeringJournal? journal = null) => new(Sessions, HostData, journal);
+    /// <summary>Where the tests' git keeps the folder with no hooks in it and the file with nothing in it: under the test's own folder, never under the app's data.</summary>
+    private string GitNothing => Path.Combine(temp.Path, "git-nothing");
+
+    /// <summary>
+    /// What the sessions' git commands are given in these tests: a global configuration of the tests' own (and the
+    /// system's left out), so that a setting of the machine's or of whoever runs the tests changes nothing here.
+    /// </summary>
+    private PullRequestHeadsOptions GitOptions()
+    {
+        var global = Path.Combine(temp.Path, "git-global.config");
+        if (!File.Exists(global)) File.WriteAllText(global, "[llamatree]\n\ttest = isolated\n");
+        return new PullRequestHeadsOptions { Isolation = new Dictionary<string, string?> { ["GIT_CONFIG_GLOBAL"] = global, ["GIT_CONFIG_NOSYSTEM"] = "1" }, SafeRoot = GitNothing };
+    }
+
+    private AppSessions Host(EngineeringJournal? journal = null) => new(Sessions, HostData, journal, GitOptions());
 
     /// <summary>
     /// The request as a person asks for it now: their word is given for one go, of one commit and one scenario, and

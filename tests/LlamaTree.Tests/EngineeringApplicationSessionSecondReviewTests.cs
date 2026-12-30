@@ -4,6 +4,7 @@ using LlamaTree.Teams.Engineering;
 using LlamaTree.Teams.Engineering.ApplicationTests;
 using LlamaTree.Teams.Engineering.Facts;
 using LlamaTree.Teams.Engineering.Journal;
+using LlamaTree.Teams.Engineering.PullRequests;
 
 namespace LlamaTree.Tests;
 
@@ -548,5 +549,21 @@ public partial class EngineeringApplicationSessionTests
         Assert.Equal((AppSessionOutcome.Unavailable, AppSessionReason.SharedBuildChanged, (AppSessionLaunch?)null), (later.Outcome, later.Reason, later.Launch));
         Assert.Contains(writer.InvocationId, later.Why);
         NothingLeft(host, later);
+    }
+
+    [BookingSampleFact]
+    public async Task A_sessions_git_is_given_what_its_host_was_made_with()
+    {
+        // The folder with no hooks in it is made where the host's options say, by the first git command a session starts; and a session of a host
+        // made with nothing said uses the app's own, as before, which this test doesn't look for.
+        Assert.False(Directory.Exists(GitNothing));
+        var host = Host();
+        Assert.Same(PullRequestHeadsOptions.Default, new AppSessions(Sessions, HostData).Git);
+        Assert.Equal(GitNothing, host.Git.SafeRoot);
+        var session = await PrepareAsync(host, await RequestAsync());
+        Assert.Equal(AppSessionStage.Prepared, session.Stage);
+        await session.StopAsync();
+        Assert.True(Directory.Exists(GitNothing), "The session's git commands were not given the host's options: the folder with no hooks in it was not made where they say.");
+        NothingLeft(host, session.Collect());
     }
 }

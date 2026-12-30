@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using LlamaTree.Teams.Engineering.Journal;
+using LlamaTree.Teams.Engineering.PullRequests;
 
 namespace LlamaTree.Teams.Engineering.ApplicationTests;
 
@@ -68,9 +69,16 @@ internal sealed record AppSessionRecovered(string SessionId, string? InvocationI
 /// </remarks>
 /// <param name="folder">Where sessions are made: outside the repository and every worktree, and removed session by session. Builds and applications are given folders under it and work there.</param>
 /// <param name="hostFolder">Where the host keeps what it goes by afterwards (each session's record, what is set aside, the key records and reports are checked with): with the host's other data, outside <paramref name="folder"/> and not above it, outside every checkout, made for this account alone. No process a session starts is told of it. The same account can still read and write there: it is kept apart, not locked away.</param>
-internal sealed class AppSessions(string folder, string hostFolder, EngineeringJournal? journal = null)
+internal sealed class AppSessions(string folder, string hostFolder, EngineeringJournal? journal = null, PullRequestHeadsOptions? git = null)
 {
     /// <summary>The sessions this LlamaTree has now, by id: a new start's look at what was left behind never takes one of these for left behind.</summary>
+    /// <summary>
+    /// What every git command a session of this host starts is given (<see cref="PullRequestHeadsOptions"/>): the
+    /// app's own unless whoever made the host gave another, as a test does to keep git's settings and the folder with
+    /// no hooks in it its own. Given when the host is made, and read from nowhere else.
+    /// </summary>
+    internal PullRequestHeadsOptions Git { get; } = git ?? PullRequestHeadsOptions.Default;
+
     internal static readonly ConcurrentDictionary<string, byte> Live = new(StringComparer.Ordinal);
 
     /// <summary>When this LlamaTree was started (ticks, UTC): with its process's number, which LlamaTree a session is.</summary>
