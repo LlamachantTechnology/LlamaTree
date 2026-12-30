@@ -104,7 +104,7 @@ internal static class AppReason
         Interrupted => "A go was stopped.",
         Unreliable => "A go's report can't be relied on.",
         OutcomeDisagrees => "The driver's own word and the comparison made here don't agree.",
-        NotComparable => "Something it saw can't be compared with what is expected.",
+        NotComparable => "Something it saw can't be compared with what is expected, or it expects something evidence has no way to say.",
         ReusedProcess => "Two goes were answered by one process.",
         Contradictory => "Goes on the same build don't agree with each other.",
         Unattributed => "A result that can't be read may be of this scenario.",
@@ -254,11 +254,13 @@ internal sealed record AppHeld(string Id, int Version, string Digest, bool Requi
         [.. EngineeringReferences.Approved(run).Select(r => new AppHeld(r.Id, r.Version, r.Digest, r.Required, EngineeringReferences.Voided(run, r)))];
 }
 
-/// <summary>One approved scenario that is asked about.</summary>
+/// <summary>
+/// One approved scenario that is asked about. Whether it is held back from whoever writes the change is said by its
+/// name and by nothing else (<see cref="AppCollection.Of"/>): nobody who asks can call a held-back case disclosed.
+/// </summary>
 /// <param name="Scenario">The scenario, pinned and approved.</param>
-/// <param name="Collection">An <see cref="AppCollection"/>: whether whoever writes the change is given what it expects.</param>
 /// <param name="Environment">The environment registered for it on this run; null for the one it was pinned with (<see cref="AppPinned.Environment"/>).</param>
-internal sealed record AppAsked(AppPinned Scenario, string Collection = AppCollection.Disclosed, string? Environment = null);
+internal sealed record AppAsked(AppPinned Scenario, string? Environment = null);
 
 /// <summary>
 /// One thing that was delivered as evidence: the evidence, or why it can't be read. What the host itself knows of
@@ -283,10 +285,10 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
 
 /// <summary>Everything a judgment is made from. Nothing else is looked at: no clock, no file, no process.</summary>
 /// <param name="Configured">Whether application tests are set up for the run at all.</param>
-/// <param name="Scenarios">The approved scenarios. A set.</param>
+/// <param name="Scenarios">The scenarios asked about, as whoever asks has them. A set. Each is judged only as one the run approved (<paramref name="Approved"/>).</param>
 /// <param name="Target">What is asked about.</param>
 /// <param name="Observations">What was delivered for it. A set: the order says nothing.</param>
-/// <param name="Starting">The commit the run started from, as it was asked about; null where it wasn't.</param>
+/// <param name="Starting">The commit the run started from, as it was asked about; null where it wasn't. It has to be the commit <paramref name="Target"/> names as its base, asked about as the baseline of the same run: anything else shows nothing of where the result started.</param>
 /// <param name="Baseline">What was delivered for <paramref name="Starting"/>. A set.</param>
 /// <param name="Availability">Whether each scenario can be run on this machine, where that was looked at.</param>
 /// <param name="Approved">The scenarios the run approved, as the run recorded them. A scenario is judged only when it is exactly one of them; null where the run says nothing, and then none is.</param>
@@ -295,8 +297,8 @@ internal sealed record AppJudgeRequest(bool Configured, IReadOnlyList<AppAsked> 
 
 /// <summary>One thing the scenario expects, and what comparing came to in one go.</summary>
 /// <param name="Result">An <see cref="AppCompare"/>.</param>
-/// <param name="Expected">What the approved scenario expects, as canonical JSON: never what the evidence says was expected.</param>
-/// <param name="Actual">What the go says it saw, as canonical JSON; null where it reports nothing.</param>
+/// <param name="Expected">What the approved scenario expects, as canonical JSON: never what the evidence says was expected. As it is shown (<see cref="AppJudge.Show"/>).</param>
+/// <param name="Actual">What the go says it saw, as canonical JSON and as it is shown (<see cref="AppJudge.Show"/>): bounded, with nothing in it left to act; null where it reports nothing.</param>
 /// <param name="Reported">What the driver itself called it (an <see cref="AssertionOutcome"/>); null where it reports nothing. Shown, and never gone by.</param>
 internal sealed record AppCompared(string Step, string Id, string Result, string Expected, string? Actual, string? Reported)
 {
@@ -307,17 +309,21 @@ internal sealed record AppCompared(string Step, string Id, string Result, string
 /// <param name="Outcome">What this go alone comes to: <see cref="AppFact.Passed"/>, <see cref="AppFact.Failed"/>, <see cref="AppFact.Inconclusive"/> or <see cref="AppFact.Cancelled"/>.</param>
 /// <param name="Reasons">What its evidence is worth.</param>
 /// <param name="WrongBuild">Whether something else answered than the host built and started for this go (another build, or another process): it blocks, and nothing it saw is compared.</param>
+/// <param name="Sequence">Where the go comes among the host's goes (<see cref="AppHostGo.Sequence"/>).</param>
+/// <param name="Completion">An <see cref="AppCompletion"/>, as the go says of itself. What a go that didn't go to its end saw counts neither as held nor as failed.</param>
+/// <param name="Whole">Whether it is a go that settles what came before it: what the host built and started for it answered, it went to its end, and everything it started was put away, by the driver's word and by the host's.</param>
 internal sealed record AppAttempt(string EvidenceId, string InvocationId, string Fingerprint, string Outcome, IReadOnlyList<AppWhy> Reasons, IReadOnlyList<AppCompared> Assertions,
-    string? Process, string? Build, bool WrongBuild);
+    string? Process, string? Build, bool WrongBuild, long Sequence, string Completion, bool Whole);
 
 /// <summary>A delivery that is not gone by, and why.</summary>
 /// <param name="Code">An <see cref="AppReason"/>.</param>
 /// <param name="Moved">For one of something else: what differs, each an <see cref="AppStale"/>.</param>
-internal sealed record AppRejected(string? EvidenceId, string? InvocationId, string Code, string Why, IReadOnlyList<string> Moved);
+/// <param name="Differs">Where it reports something the scenario doesn't expect: what, of the things that are expected, it saw not to be as approved, compared here. Shown; nothing of a refused delivery counts.</param>
+internal sealed record AppRejected(string? EvidenceId, string? InvocationId, string Code, string Why, IReadOnlyList<string> Moved, IReadOnlyList<AppCompared>? Differs = null);
 
 /// <summary>One failure on the result, or one thing put right, by its stable name.</summary>
 /// <param name="Kind">An <see cref="AppFindingKind"/>.</param>
-/// <param name="Actual">What was seen on the result; where goes saw different things, each of them.</param>
+/// <param name="Actual">What was seen on the result, as it is shown (<see cref="AppJudge.Show"/>); where goes saw different things, the first few of them.</param>
 /// <param name="Before">What was seen on the starting commit, where it failed there.</param>
 /// <param name="Seen">In how many goes of their own it was seen so on the result.</param>
 internal sealed record AppFinding(string Step, string Id, string Kind, string Expected, string? Actual, string? Before, int Seen)
@@ -337,7 +343,7 @@ internal sealed record AppBaseline(string State, string Quality, IReadOnlyList<s
 /// </summary>
 /// <param name="State">An <see cref="AppFact"/>.</param>
 /// <param name="Quality">An <see cref="AppEvidenceQuality"/>.</param>
-/// <param name="Key">For a failure: what exactly this is a judgment of (<see cref="AppJudge.Key"/>), which a recorded exception has to name.</param>
+/// <param name="Key">For a failure: what exactly this is a judgment of (<see cref="AppJudge.Key"/>), which a recorded exception has to name. A digest: bounded however much failed.</param>
 /// <param name="Explanation">All of it in words, the same for the same facts in whatever order they came.</param>
 /// <param name="Summary">The short of it, for a line.</param>
 internal sealed record AppScenarioResult(string Id, int Version, bool Required, string Collection, string Intent, string Identity, string State, string Quality, IReadOnlyList<AppWhy> Reasons,
@@ -348,6 +354,8 @@ internal sealed record AppScenarioResult(string Id, int Version, bool Required, 
 
     /// <summary>Whether whoever writes the change is given nothing of what it expects.</summary>
     public bool Withheld => Collection != AppCollection.Disclosed;
+
+    private static string Count(int n) => n.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>The failure a decision shows first: the first the change owes in the approved order, or the first of all.</summary>
     public AppFinding? First => Findings.FirstOrDefault(f => f.Kind == AppFindingKind.New) ?? Findings.FirstOrDefault(f => f.Kind == AppFindingKind.Existing);
@@ -370,10 +378,10 @@ internal sealed record AppScenarioResult(string Id, int Version, bool Required, 
     {
         get
         {
-            var failed = Findings.Count(f => f.Kind != AppFindingKind.Corrected);
+            var failed = Findings.Count(f => f.Kind is AppFindingKind.New or AppFindingKind.Existing);
             var fresh = Findings.Count(f => f.Kind == AppFindingKind.New);
             var said = new List<string>();
-            if (State == AppFact.Failed) said.Add($"{failed} of the things it expects {(failed == 1 ? "was" : "were")} not seen as expected, {fresh} of them not known to fail before this change.");
+            if (State == AppFact.Failed) said.Add($"{Count(failed)} of the things it expects {(failed == 1 ? "was" : "were")} not seen as expected, {Count(fresh)} of them not known to fail before this change.");
             said.AddRange(Reasons.Select(r => r.Code).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).Select(AppReason.Text));
             said.Add("What it expects is held back from whoever writes the change.");
             return string.Join(" ", said);
@@ -401,10 +409,10 @@ internal sealed record AppJudgment(bool Configured, IReadOnlyList<AppScenarioRes
     public AppVerdict Verdict => Configured ? new AppVerdict(true, [.. Scenarios.Select(s => s.Fact)]) : AppVerdict.NotConfigured;
 
     /// <summary>The same as someone in <paramref name="role"/> (an <see cref="AppActorRole"/>) may be given it: a scenario of a collection they are not given is said in its redacted form.</summary>
-    public AppVerdict For(string role) => Configured ? new AppVerdict(true, [.. Scenarios.Select(s => AppCollection.MayRead(s.Collection, role) ? s.Fact : s.Redacted)]) : AppVerdict.NotConfigured;
+    public AppVerdict For(string role) => Configured ? new AppVerdict(true, [.. Scenarios.Select(s => AppCollection.Given(s.Id, role) ? s.Fact : s.Redacted)]) : AppVerdict.NotConfigured;
 
     /// <summary>Every scenario's explanation, a line each, as someone in <paramref name="role"/> may be given it.</summary>
-    public string Explain(string role = AppActorRole.Host) => string.Join("\n", Scenarios.Select(s => AppCollection.MayRead(s.Collection, role) ? s.Explanation : s.RedactedExplanation));
+    public string Explain(string role = AppActorRole.Host) => string.Join("\n", Scenarios.Select(s => AppCollection.Given(s.Id, role) ? s.Explanation : s.RedactedExplanation));
 
     public AppScenarioResult? Of(string scenario) => Scenarios.FirstOrDefault(s => s.Id == scenario);
 }

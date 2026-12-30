@@ -154,13 +154,14 @@ public class EngineeringApplicationJudgmentReviewTests
         Assert.Equal(AppFact.Inconclusive, Only(Both(hostLeft, pass, Seen(Feature, target, "go-2"))).State);
         Assert.Equal(AppFact.Passed, Only(Both(target, Seen(Feature, target, "go-1") with { Cleanup = AppCleanup.Failed }, Seen(Feature, target, "go-2"))).State);
 
-        // What comes after has to be a whole go itself: one cut short settles nothing, one that went to its end does, whichever way it comes out.
+        // What comes after has to be a whole go itself: one cut short settles nothing, and one that went to its end does.
         var three = target.Hosting(Feature, "go-3");
         AppJudgment Third(AppEvidence third) => Judge(Feature, three, [pass, stale, third]);
         Assert.Equal(AppFact.Inconclusive, Only(Third(Seen(Feature, three, "go-3") with { Completion = AppCompletion.Incomplete })).State);
         Assert.Equal(AppFact.Inconclusive, Only(Third(Seen(Feature, three, "go-3") with { Cleanup = AppCleanup.Uncertain })).State);
         Assert.Equal(AppFact.Passed, Only(Third(Seen(Feature, three, "go-3"))).State);
-        Assert.Equal(AppFact.Failed, Only(Third(Seen(Feature, three, "go-3", (Count, "2")))).State);
+        // (A whole go that fails where the first one held is two goes that differ, which is for a person: still no pass.)
+        Assert.Contains(AppReason.Contradictory, Codes(Only(Third(Seen(Feature, three, "go-3", (Count, "2"))))));
     }
 
     // ---- what an application answered is data ----
@@ -181,7 +182,7 @@ public class EngineeringApplicationJudgmentReviewTests
         Assert.True(code.Actual!.Length < 1_000, code.Actual.Length.ToString());
         Assert.Contains("20005 characters", code.Actual);
         Assert.Equal(2, code.Actual.Split("sha256:").Length - 1);
-        Assert.Equal(1, code.Seen);
+        Assert.Equal(2, code.Seen);
         // Nothing that turns the direction of reading, or acts on a terminal, is left to act.
         Assert.Contains("\\u202E", count.Actual);
         var everything = string.Join("\n", result.Explanation, result.Summary, result.Fact.ToString(), string.Join("\n", result.Reasons.Select(r => r.Why)), string.Join("\n", Decide(judgment).Notes),

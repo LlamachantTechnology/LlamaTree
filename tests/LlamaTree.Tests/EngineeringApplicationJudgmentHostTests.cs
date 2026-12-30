@@ -16,7 +16,7 @@ public class EngineeringApplicationJudgmentHostTests
     private static readonly AppPinned Feature = Pinned(AppIntent.Feature);
 
     private static AppJudgment Direct(AppTarget target, params AppEvidence[] seen) =>
-        AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], target, [.. seen.Select(e => AppObservation.Of(e))]));
+        AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], target, [.. seen.Select(e => AppObservation.Of(e))], Approved: Approving(Feature)));
 
     [Fact]
     public void Two_goes_each_with_a_build_of_its_own_are_both_goes_at_the_commit_asked_about()
@@ -127,7 +127,7 @@ public class EngineeringApplicationJudgmentHostTests
         var go = AppHostGo.Of(request, report, 3);
 
         Assert.Equal(new AppHostGo("go-1", Result, ResultTree, Profile, Feature.Identity, observed, 3, AppCleanup.Complete), go);
-        Assert.Equal(AppFact.Passed, Only(AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate() with { Goes = [go] }, [AppObservation.Of(Seen(Feature, Candidate(), "go-1"))]))).State);
+        Assert.Equal(AppFact.Passed, Only(AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate() with { Goes = [go] }, [AppObservation.Of(Seen(Feature, Candidate(), "go-1"))], Approved: Approving(Feature)))).State);
         // A session that built nothing is of no commit, so no evidence is a go at it.
         var unbuilt = AppHostGo.Of(request, report with { Build = null, Observed = new AppObserved(null, null), Cleanup = AppCleanup.NotRun }, 3);
         Assert.Equal(("", "", AppCleanup.NotRun), (unbuilt.Commit, unbuilt.Tree, unbuilt.Cleanup));
