@@ -415,7 +415,7 @@ public partial class EngineeringGitHubSnapshotTests
         scene.Route($"{R}/commits/{HeadA}/check-runs?per_page=100&filter=all", () => new JsonObject
         {
             ["total_count"] = 4,
-            ["check_runs"] = new JsonArray(CheckRun(11, "a", HeadA, "completed", "startup_failure"), CheckRun(12, "b", HeadA, "paused_by_something_new", "success"), CheckRun(13, "c", HeadA, "completed", null), CheckRun(14, "d", HeadA, "in_progress", "success")),
+            ["check_runs"] = new JsonArray(CheckRun(11, "a", HeadA, "completed", "exploded"), CheckRun(12, "b", HeadA, "paused_by_something_new", "success"), CheckRun(13, "c", HeadA, "completed", null), CheckRun(14, "d", HeadA, "in_progress", "success")),
         });
         scene.Route($"{R}/commits/{HeadA}/statuses?per_page=100", () => new JsonArray(Status(501, "ci/legacy", "splendid")));
         scene.Route($"{R}/pulls/7/reviews?per_page=100", () => new JsonArray(Review(801, 2001, "ENDORSED", HeadA), Review(802, 2002, "APPROVED", "abc123"), Review(803, 2003, "APPROVED", null)));

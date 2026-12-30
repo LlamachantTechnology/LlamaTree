@@ -120,9 +120,11 @@ internal static class PrCheckStatus
 internal static class PrConclusion
 {
     public const string Success = "success", Failure = "failure", Neutral = "neutral", Cancelled = "cancelled", Skipped = "skipped", TimedOut = "timedOut", ActionRequired = "actionRequired", Stale = "stale", Error = "error";
+    /// <summary>It never began: the host could not start it (a workflow file that can't be read, for one). Not a pass, and not a failure of what was to be checked.</summary>
+    public const string StartupFailure = "startupFailure";
     /// <summary>A word of the host's that this LlamaTree doesn't know. Never taken for <see cref="Success"/>.</summary>
     public const string Unknown = "unknown";
-    public static readonly IReadOnlyList<string> All = [Success, Failure, Neutral, Cancelled, Skipped, TimedOut, ActionRequired, Stale, Error, Unknown];
+    public static readonly IReadOnlyList<string> All = [Success, Failure, Neutral, Cancelled, Skipped, TimedOut, ActionRequired, Stale, Error, StartupFailure, Unknown];
 }
 
 /// <summary>How far one source was read, and why not further.</summary>
@@ -153,12 +155,34 @@ internal sealed record PrApproval(string ReviewId, string AuthorId, string State
 /// <param name="Conclusion">A <see cref="PrConclusion"/> once it is over; null until then.</param>
 /// <param name="RunId">The workflow run it is a job of; null for one that is part of none.</param>
 /// <param name="Attempt">Which go at that run; null with <paramref name="RunId"/>.</param>
-internal sealed record PrCheck(string Source, string Id, string Producer, string Name, string Commit, string Status, string? Conclusion, string? RunId, int? Attempt);
+internal sealed record PrCheck(string Source, string Id, string Producer, string Name, string Commit, string Status, string? Conclusion, string? RunId, int? Attempt)
+{
+    /// <summary>
+    /// The digest of the name exactly as the host gave it (<see cref="DigestOfName"/>), before anything was taken out of it to show it.
+    /// <see cref="Name"/> is made fit to show: letters that show as nothing and spaces at its ends are gone from it, so two different
+    /// names of the host's can show as one. Whether a check is the one a requirement names is told by this, never by <see cref="Name"/>.
+    /// Null when it is not known (a record from before this was kept): then the name is not known to be the host's own, and meets no requirement.
+    /// </summary>
+    public string? NameDigest { get; init; }
+
+    /// <summary>Whether <see cref="Name"/> is, letter for letter, the name the host gave. False also when that is not known.</summary>
+    public bool NameIsExact => NameDigest != null && NameDigest == DigestOfName(Name);
+
+    /// <summary>What a name is known by: "sha256:" and the SHA-256 of its UTF-8, as it is, with nothing taken out or folded.</summary>
+    public static string DigestOfName(string? name) => "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(name ?? "")));
+}
 
 /// <summary>One go at a workflow run. An earlier go is kept beside a later one.</summary>
 /// <param name="Event">What started it, in the host's word ("pull_request").</param>
 /// <param name="Commit">The commit the host reports the run against, in full.</param>
-internal sealed record PrRunAttempt(string RunId, int Attempt, string Workflow, string Event, string Commit, string Status, string? Conclusion);
+internal sealed record PrRunAttempt(string RunId, int Attempt, string Workflow, string Event, string Commit, string Status, string? Conclusion)
+{
+    /// <summary>The host's id for the workflow the run is of, which stays when the workflow is renamed; null when the host named none, or it is not known.</summary>
+    public string? WorkflowId { get; init; }
+
+    /// <summary>The run's number among the runs of its workflow, counted up by the host; null when it is not known.</summary>
+    public int? RunNumber { get; init; }
+}
 
 /// <summary>One review thread, as far as it is known.</summary>
 /// <param name="Version">What changes whenever the thread does (a digest of its comments as they are): the same version read twice asks for nothing new.</param>

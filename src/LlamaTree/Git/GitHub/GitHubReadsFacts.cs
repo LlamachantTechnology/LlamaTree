@@ -41,6 +41,13 @@ internal static class GitHubText
         return clean.Length > 0 ? clean : none;
     }
 
+    /// <summary>
+    /// What a name of GitHub's (a check's, a status's context, a required check's) is known by, exactly as GitHub gave it:
+    /// <see cref="PrCheck.DigestOfName"/>. <see cref="Line"/> takes out what doesn't show, so "test" and "test" with a letter of no
+    /// width in it show the same; their digests differ.
+    /// </summary>
+    public static string NameDigest(string? raw) => PrCheck.DigestOfName(raw);
+
     /// <summary>A word of GitHub's that is kept as it is when it is a plain one (a path, an event, a slug), else null.</summary>
     public static string? Plain(string? text, int max = 400) => text is { Length: > 0 } && text.Length <= max && text.All(c => c > ' ' && c != 0x7f) && GitHubJson.Shown(text, max) == text ? text : null;
 }
@@ -101,7 +108,11 @@ internal static class GitHubWords
 /// <summary>The pull request as it was read at the beginning and the end of a reading.</summary>
 /// <param name="MergeCommit">The commit GitHub names as its test merge (<c>merge_commit_sha</c>), in full; null when it names none. It may be of an earlier head: only its parents say.</param>
 /// <param name="Mergeable">Whether GitHub says it can be merged without conflict; null while it hasn't worked that out.</param>
-internal sealed record GitHubPullState(GitHubPull Pull, string? MergeCommit, bool? Mergeable);
+internal sealed record GitHubPullState(GitHubPull Pull, string? MergeCommit, bool? Mergeable)
+{
+    /// <summary>The pull request's description (<c>body</c>), as someone else's text: bounded, shown only, never an instruction. Null when it was not read.</summary>
+    public GitHubBody? Body { get; init; }
+}
 
 /// <summary>Who wrote something: GitHub's number for them, which stays, and the name they have now, which is for showing.</summary>
 /// <param name="Id">GitHub's number; "unknown" when the answer names no one (an account that is gone).</param>
@@ -121,10 +132,21 @@ internal sealed record GitHubCheckRun(string Id, string Name, string Commit, str
 {
     /// <summary>Who made it, as a snapshot names a producer: the app's short name, else its number, else unknown.</summary>
     public string Producer => AppSlug ?? (AppId != null ? "app:" + AppId : GitHubAuthor.Unknown);
+
+    /// <summary>The digest of <c>name</c> as GitHub gave it (<see cref="GitHubText.NameDigest"/>); null when not known. <see cref="Name"/> is the name made fit to show.</summary>
+    public string? NameDigest { get; init; }
+    /// <summary>When it began (<c>started_at</c>), in UTC; null when GitHub doesn't say.</summary>
+    public DateTime? StartedAt { get; init; }
+    /// <summary>When it ended (<c>completed_at</c>), in UTC; null until it has, or when GitHub doesn't say.</summary>
+    public DateTime? CompletedAt { get; init; }
 }
 
 /// <summary>One check suite of a commit: one that is queued with no runs yet is work that hasn't shown as a check.</summary>
-internal sealed record GitHubCheckSuite(string Id, string Commit, string Status, string? Conclusion, string? AppSlug, int? LatestRuns);
+internal sealed record GitHubCheckSuite(string Id, string Commit, string Status, string? Conclusion, string? AppSlug, int? LatestRuns)
+{
+    /// <summary>GitHub's number for the app the suite is of (<c>app.id</c>); null when it names none, or it is not known.</summary>
+    public string? AppId { get; init; }
+}
 
 /// <summary>One annotation of a check run: where in the change, how bad, and what it says.</summary>
 internal sealed record GitHubAnnotation(string CheckRunId, string? Path, int? StartLine, int? EndLine, string Level, string Title, GitHubBody Message);
@@ -135,11 +157,26 @@ internal sealed record GitHubAnnotation(string CheckRunId, string? Path, int? St
 internal sealed record GitHubCommitStatus(string Id, string Context, string Status, string? Conclusion, GitHubAuthor Creator, DateTime? CreatedAt, bool? Effective)
 {
     public string Producer => Creator.Id == GitHubAuthor.Unknown ? GitHubAuthor.Unknown : "user:" + Creator.Id;
+
+    /// <summary>The digest of <c>context</c> as GitHub gave it (<see cref="GitHubText.NameDigest"/>); null when not known. <see cref="Context"/> is the name made fit to show.</summary>
+    public string? NameDigest { get; init; }
 }
 
 /// <summary>One go at a workflow run.</summary>
 /// <param name="WorkflowId">GitHub's number for the workflow; null when it names none.</param>
-internal sealed record GitHubWorkflowRun(string RunId, int Attempt, string? WorkflowId, string Workflow, string Event, string Commit, string Status, string? Conclusion);
+internal sealed record GitHubWorkflowRun(string RunId, int Attempt, string? WorkflowId, string Workflow, string Event, string Commit, string Status, string? Conclusion)
+{
+    /// <summary>The run's number among the runs of its workflow (<c>run_number</c>); null when GitHub doesn't say.</summary>
+    public int? RunNumber { get; init; }
+    /// <summary>When the run was made (<c>created_at</c>), in UTC; null when GitHub doesn't say.</summary>
+    public DateTime? CreatedAt { get; init; }
+    /// <summary>
+    /// The workflow's file in the repository (<c>path</c>, ".github/workflows/ci.yml"), when it is a plain path; null otherwise.
+    /// UNVERIFIED (from memory, not looked up): that a workflow run's answer has <c>path</c>, and that it can carry "@" and a ref after the
+    /// file's name. What follows an "@" is left off here.
+    /// </summary>
+    public string? Path { get; init; }
+}
 
 /// <summary>One job of one go at a workflow run. Its id is the id of its check run.</summary>
 internal sealed record GitHubJob(string Id, string RunId, int Attempt, string Name, string Commit, string Status, string? Conclusion);
@@ -156,7 +193,17 @@ internal sealed record GitHubReview(string Id, GitHubAuthor Author, string State
 /// <param name="OriginalCommit">The commit it was made on.</param>
 /// <param name="Position">Where in the diff it is now; null once the lines it was on are gone.</param>
 internal sealed record GitHubReviewComment(string Id, string? ReviewId, string? InReplyTo, GitHubAuthor Author, string? Path, string? Side, int? Line, int? OriginalLine, string? Commit, string? OriginalCommit,
-    int? Position, int? OriginalPosition, DateTime? UpdatedAt, GitHubBody Body);
+    int? Position, int? OriginalPosition, DateTime? UpdatedAt, GitHubBody Body)
+{
+    /// <summary>The first line of a comment on several lines (<c>start_line</c>); null for a comment on one line, or when GitHub doesn't say.</summary>
+    public int? StartLine { get; init; }
+    /// <summary>The side that first line is on (<c>start_side</c>): "LEFT" or "RIGHT"; null when GitHub says neither.</summary>
+    public string? StartSide { get; init; }
+    /// <summary>The piece of the diff the comment was made on (<c>diff_hunk</c>), as someone else's text: bounded like a body, shown only. Null when it was not read.</summary>
+    public GitHubBody? DiffHunk { get; init; }
+    /// <summary>When it was written (<c>created_at</c>), in UTC; null when GitHub doesn't say.</summary>
+    public DateTime? CreatedAt { get; init; }
+}
 
 /// <summary>One comment of the conversation: on no line, and by default no request to change anything.</summary>
 internal sealed record GitHubComment(string Id, GitHubAuthor Author, DateTime? UpdatedAt, GitHubBody Body);
@@ -169,7 +216,38 @@ internal sealed record GitHubThread(string Id, string? RootCommentId, IReadOnlyL
 /// <summary>One check GitHub itself requires before a merge.</summary>
 /// <param name="AppId">The app it has to come from; null when any will do.</param>
 /// <param name="From">"rules" or "protection".</param>
-internal sealed record GitHubRequiredCheck(string Context, string? AppId, string From);
+internal sealed record GitHubRequiredCheck(string Context, string? AppId, string From)
+{
+    /// <summary>
+    /// The digest of the required name as GitHub gave it (<see cref="GitHubText.NameDigest"/>); null when not known. A check meets
+    /// this requirement when its own <see cref="PrCheck.NameDigest"/> is the same, never because the two show the same.
+    /// </summary>
+    public string? NameDigest { get; init; }
+}
+
+/// <summary>
+/// The kinds of rule a ruleset can hold for a branch, by what each asks of a pull request's checks. The one place they are listed.
+/// UNVERIFIED: every name below is from memory of GitHub's documentation, not looked up, and none was seen in a real answer.
+/// A kind that is not listed is not understood, and then what GitHub requires is not known (<see cref="PrSource.Policy"/> is not complete).
+/// </summary>
+internal static class GitHubRules
+{
+    /// <summary>Read: what each requires is taken from its parameters (<c>required_status_checks</c>: the checks and whether the branch has to be up to date; <c>pull_request</c>: how many approvals).</summary>
+    public static readonly IReadOnlyList<string> Read = ["required_status_checks", "pull_request"];
+
+    /// <summary>Understood as requiring no check and no review of a pull request: they are about which pushes, names, files and histories a branch takes.</summary>
+    public static readonly IReadOnlyList<string> NoCheck =
+    [
+        "creation", "update", "deletion", "required_linear_history", "required_signatures", "non_fast_forward", "commit_message_pattern", "commit_author_email_pattern",
+        "committer_email_pattern", "branch_name_pattern", "tag_name_pattern", "file_path_restriction", "max_file_path_length", "file_extension_restriction", "max_file_size",
+    ];
+
+    /// <summary>Known by name and deliberately not understood: each can require something that is not read here (a workflow, a scan, a queue, a deployment).</summary>
+    public static readonly IReadOnlyList<string> NotUnderstood = ["workflows", "code_scanning", "merge_queue", "required_deployments", "code_quality"];
+
+    /// <summary>Whether a rule of this kind leaves what GitHub requires known: it is read, or known to require no check. Anything else, listed or not, does not.</summary>
+    public static bool Understood(string? type) => type != null && (Read.Contains(type) || NoCheck.Contains(type));
+}
 
 /// <summary>
 /// What GitHub requires of the branch a pull request is into, as far as it was read: the branch's protection and
@@ -189,9 +267,47 @@ internal sealed record GitHubHostPolicy(bool? Protected, IReadOnlyList<GitHubReq
 internal sealed record PrProjectList(IReadOnlyList<string> Checks)
 {
     public const string Record = "prProjectList";
-    /// <summary>What a snapshot names the list by (<see cref="PrSnapshot.ProjectList"/>).</summary>
-    public string Digest => Canonical.Digest(Record, new JsonObject { ["checks"] = FactRules.Set(Checks.Distinct(StringComparer.Ordinal)) });
+
+    /// <summary>Made by a workflow of the repository's (GitHub Actions).</summary>
+    public const string Workflows = "workflows";
+
+    /// <summary>
+    /// Who each expected check has to come from, where the person said: <see cref="Workflows"/>, "app:" and GitHub's number for an app, or
+    /// "user:" and GitHub's number for an account (a commit status's creator). A check with no entry here has no producer said: that is
+    /// not known, and is for whoever decides to treat as such, never as "anyone".
+    /// </summary>
+    public IReadOnlyList<PrExpectedProducer> Producers { get; init; } = [];
+
+    /// <summary>Who <paramref name="check"/> has to come from; null when the list doesn't say.</summary>
+    public string? ProducerOf(string check) => Producers.FirstOrDefault(p => p.Check == check)?.Producer;
+
+    /// <summary>Whether <paramref name="producer"/> is of a form a producer is said in.</summary>
+    public static bool IsProducer(string? producer) => producer == Workflows
+        || producer is { Length: > 4 and <= 24 } && (producer.StartsWith("app:", StringComparison.Ordinal) || producer.StartsWith("user:", StringComparison.Ordinal))
+            && producer[(producer.IndexOf(':') + 1)..] is { Length: > 0 } id && id[0] != '0' && id.All(char.IsAsciiDigit);
+
+    /// <summary>What keeps the list from being gone by, in words; null when nothing does.</summary>
+    public string? Problem =>
+        Producers.Any(p => !Checks.Contains(p.Check)) ? "A producer is said for a check the list doesn't expect."
+        : FactRules.Twice(Producers, p => p.Check) != null ? "Two producers are said for one check."
+        : Producers.Any(p => !IsProducer(p.Producer)) ? "A producer is not \"workflows\", \"app:\" with an app's number or \"user:\" with an account's number."
+        : null;
+
+    /// <summary>What a snapshot names the list by (<see cref="PrSnapshot.ProjectList"/>). A list with no producers said has the digest it had before producers could be.</summary>
+    public string Digest
+    {
+        get
+        {
+            var o = new JsonObject { ["checks"] = FactRules.Set(Checks.Distinct(StringComparer.Ordinal)) };
+            if (Producers.Count > 0)
+                o["producers"] = new JsonArray([.. Producers.OrderBy(p => p.Check, StringComparer.Ordinal).ThenBy(p => p.Producer, StringComparer.Ordinal).Select(p => (JsonNode)new JsonObject { ["check"] = p.Check, ["producer"] = p.Producer })]);
+            return Canonical.Digest(Record, o);
+        }
+    }
 }
+
+/// <summary>Who one check the project expects has to come from (<see cref="PrProjectList.Producers"/>).</summary>
+internal sealed record PrExpectedProducer(string Check, string Producer);
 
 /// <summary>What was read beside the sources a snapshot counts, each with how far (<see cref="PrSourceStatus"/>).</summary>
 internal static class PrDetail
@@ -207,7 +323,15 @@ internal static class PrDetail
 /// <param name="Details">How far each thing beside the snapshot's sources was read (a <see cref="PrDetail"/> each).</param>
 internal sealed record PrObservation(GitHubPullState Pull, IReadOnlyList<GitHubCheckRun> CheckRuns, IReadOnlyList<GitHubCheckSuite> Suites, IReadOnlyList<GitHubAnnotation> Annotations,
     IReadOnlyList<GitHubCommitStatus> Statuses, IReadOnlyList<GitHubWorkflowRun> Runs, IReadOnlyList<GitHubJob> Jobs, IReadOnlyList<GitHubReview> Reviews, IReadOnlyList<GitHubReviewComment> ReviewComments,
-    IReadOnlyList<GitHubComment> Conversation, IReadOnlyList<GitHubThread> Threads, GitHubHostPolicy? HostPolicy, PrProjectList? ProjectExpectations, IReadOnlyList<PrSourceStatus> Details);
+    IReadOnlyList<GitHubComment> Conversation, IReadOnlyList<GitHubThread> Threads, GitHubHostPolicy? HostPolicy, PrProjectList? ProjectExpectations, IReadOnlyList<PrSourceStatus> Details)
+{
+    /// <summary>
+    /// The <see cref="PrLink.Fingerprint"/> of the link the reading was of, which the pull request read was held to (its number, its own
+    /// id, both repositories' ids and both branches: <see cref="Pull"/> has them as GitHub gave them). The same as <see cref="PrSnapshot.Link"/>
+    /// of the snapshot made beside it. Null when it is not known: then the observation is of no link in particular.
+    /// </summary>
+    public string? Link { get; init; }
+}
 
 /// <summary>Reads GitHub's answers into the records above. Anything an identity stands on that is missing or of the wrong sort is <see cref="FormatException"/>: then the whole of that source is unread, never part of it guessed.</summary>
 internal static class GitHubReadsJson
