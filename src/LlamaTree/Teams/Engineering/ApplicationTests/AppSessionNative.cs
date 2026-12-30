@@ -39,28 +39,69 @@ internal static unsafe class AppSessionNative
 
     private const int TcpTableOwnerPidListener = 3, Inet = 2, Inet6 = 23;
 
-    /// <summary>The listeners on <paramref name="port"/> in a table of them as Windows hands it over: each with its process, and whether it listens on this computer's own address alone.</summary>
-    internal static IReadOnlyList<(int Pid, bool Loopback)> Rows(byte[] table, bool ipv6, int port) => [];
-
-    /// <summary>Whether an address as Linux writes it in /proc/net/tcp is this computer's own.</summary>
-    internal static bool LoopbackHex(string address) => false;
-
-    /// <summary>Whether a listener's name as lsof writes it is on this computer's own address.</summary>
-    internal static bool LoopbackName(string name) => false;
+    private static bool Loopback(IPAddress address) => IPAddress.IsLoopback(address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address);
 
     /// <summary>
-    /// Who listens on <paramref name="port"/> of this computer (any address of it), held against the processes the
-    /// session started: <paramref name="owns"/> says whether one is among them, and <paramref name="members"/> lists them.
+    /// The listeners on <paramref name="port"/> in a table of them as Windows hands it over (a count, then a row
+    /// each): each with its process, and whether the address it listens on is this computer's own (127.0.0.0/8,
+    /// ::1). One that listens on every address (0.0.0.0, ::) or on a network's can be reached from outside.
+    /// </summary>
+    internal static IReadOnlyList<(int Pid, bool Loopback)> Rows(byte[] table, bool ipv6, int port)
+    {
+        // MIB_TCPROW_OWNER_PID: state, local address, local port, remote address, remote port, process. MIB_TCP6ROW_OWNER_PID: local address (16), scope, local port, remote…, state, process.
+        var (row, addressAt, addressBytes, portAt, pidAt) = ipv6 ? (56, 0, 16, 20, 52) : (24, 4, 4, 8, 20);
+        var found = new List<(int, bool)>();
+        if (table.Length < 4) return found;
+        var count = BitConverter.ToInt32(table, 0);
+        for (var i = 0; i < count; i++)
+        {
+            var at = 4 + i * row;
+            if (at + row > table.Length) break;
+            // The port is kept as the network sends it: its high byte first, in the low two bytes of the field.
+            if ((table[at + portAt] << 8 | table[at + portAt + 1]) != port) continue;
+            found.Add((BitConverter.ToInt32(table, at + pidAt), Loopback(new IPAddress(table.AsSpan(at + addressAt, addressBytes)))));
+        }
+        return found;
+    }
+
+    /// <summary>Whether an address as Linux writes it in /proc/net/tcp (hexadecimal, each four bytes as they lie in memory) is this computer's own.</summary>
+    internal static bool LoopbackHex(string address)
+    {
+        if (address.Length is not (8 or 32) || !address.All(char.IsAsciiHexDigit)) return false;
+        var bytes = new byte[address.Length / 2];
+        for (var word = 0; word < bytes.Length / 4; word++)
+        {
+            // Each word is printed as a number of this computer's: on the usual (little-endian) one, its bytes back to front.
+            var value = uint.Parse(address.AsSpan(word * 8, 8), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            var four = BitConverter.GetBytes(value);
+            four.CopyTo(bytes, word * 4);
+        }
+        return Loopback(new IPAddress(bytes));
+    }
+
+    /// <summary>Whether a listener's name as lsof writes it ("127.0.0.1:5000", "[::1]:5000", "*:5000") is on this computer's own address.</summary>
+    internal static bool LoopbackName(string name)
+    {
+        var colon = name.LastIndexOf(':');
+        if (colon <= 0) return false;
+        var host = name[..colon].Trim('[', ']');
+        return host == "localhost" || IPAddress.TryParse(host, out var address) && Loopback(address);
+    }
+
+    /// <summary>
+    /// Who listens on <paramref name="port"/> of this computer (on any address of it), held against the processes
+    /// the session started: <paramref name="owns"/> says whether one is among them, and <paramref name="members"/>
+    /// lists them. With whether every one of them listens on this computer's own address alone.
     /// </summary>
     public static AppListenerSeen Listener(int port, Func<int, bool> owns, IReadOnlyList<int> members)
     {
         try
         {
-            IReadOnlyList<int>? found = OperatingSystem.IsWindows() ? Windows(port) : OperatingSystem.IsLinux() ? Linux(port, members) : Lsof(port);
+            IReadOnlyList<(int Pid, bool Loopback)>? found = OperatingSystem.IsWindows() ? Windows(port) : OperatingSystem.IsLinux() ? Linux(port, members) : Lsof(port);
             if (found == null) return new AppListenerSeen(AppListener.Unknown, [], "The system gave no list of who listens on which port.");
             if (found.Count == 0) return new AppListenerSeen(AppListener.None, []);
             // 0 stands for a listener no process of the session holds (Linux, where only the session's own processes are looked into).
-            return new AppListenerSeen(found.All(p => p != 0 && owns(p)) ? AppListener.Owned : AppListener.Foreign, found);
+            return new AppListenerSeen(found.All(p => p.Pid != 0 && owns(p.Pid)) ? AppListener.Owned : AppListener.Foreign, [.. found.Select(p => p.Pid).Distinct()], Loopback: found.All(p => p.Loopback));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException or FormatException or DllNotFoundException or EntryPointNotFoundException)
         {
@@ -69,10 +110,10 @@ internal static unsafe class AppSessionNative
     }
 
     /// <summary>Windows: the system's table of listeners with the process each belongs to, for IPv4 and IPv6.</summary>
-    private static List<int>? Windows(int port)
+    private static List<(int Pid, bool Loopback)>? Windows(int port)
     {
-        var pids = new List<int>();
-        foreach (var (family, row, portAt, pidAt) in new[] { (Inet, 24, 8, 20), (Inet6, 56, 20, 52) })
+        var all = new List<(int, bool)>();
+        foreach (var family in new[] { Inet, Inet6 })
         {
             var size = 0;
             GetExtendedTcpTable(null, ref size, false, family, TcpTableOwnerPidListener, 0);
@@ -86,25 +127,18 @@ internal static unsafe class AppSessionNative
                 error = GetExtendedTcpTable(table, ref size, false, family, TcpTableOwnerPidListener, 0);
             } while (error == 122 /* ERROR_INSUFFICIENT_BUFFER: the table grew meanwhile */ && ++tries < 5);
             if (error != 0) return null;
-            var count = BitConverter.ToInt32(table, 0);
-            for (var i = 0; i < count; i++)
-            {
-                var at = 4 + i * row;
-                if (at + row > table.Length) break;
-                // The port is kept as the network sends it: its high byte first, in the low two bytes of the field.
-                if ((table[at + portAt] << 8 | table[at + portAt + 1]) == port) pids.Add(BitConverter.ToInt32(table, at + pidAt));
-            }
+            all.AddRange(Rows(table, family == Inet6, port));
         }
-        return [.. pids.Distinct()];
+        return all;
     }
 
     /// <summary>
     /// Linux: the listening sockets on the port from /proc/net/tcp and tcp6, each by its inode, and which of the
     /// session's processes has that socket open (/proc/PID/fd). A listener none of them holds is given as process 0.
     /// </summary>
-    private static List<int>? Linux(int port, IReadOnlyList<int> members)
+    private static List<(int Pid, bool Loopback)>? Linux(int port, IReadOnlyList<int> members)
     {
-        var inodes = new List<string>();
+        var sockets = new List<(string Inode, bool Loopback)>();
         var read = false;
         foreach (var file in new[] { "/proc/net/tcp", "/proc/net/tcp6" })
         {
@@ -115,31 +149,31 @@ internal static unsafe class AppSessionNative
                 var f = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (f.Length < 10 || f[3] != "0A") continue;   // 0A: listening
                 var colon = f[1].LastIndexOf(':');
-                if (colon >= 0 && int.Parse(f[1][(colon + 1)..], NumberStyles.HexNumber, CultureInfo.InvariantCulture) == port) inodes.Add(f[9]);
+                if (colon >= 0 && int.Parse(f[1][(colon + 1)..], NumberStyles.HexNumber, CultureInfo.InvariantCulture) == port) sockets.Add((f[9], LoopbackHex(f[1][..colon])));
             }
         }
         if (!read) return null;
-        var pids = new List<int>();
-        foreach (var inode in inodes)
+        var all = new List<(int, bool)>();
+        foreach (var (inode, loopback) in sockets)
         {
             var holders = members.Where(pid =>
             {
                 try { return Directory.EnumerateFileSystemEntries($"/proc/{pid}/fd").Any(fd => new FileInfo(fd).LinkTarget == $"socket:[{inode}]"); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
             }).ToList();
-            if (holders.Count == 0) pids.Add(0);
-            else pids.AddRange(holders);
+            if (holders.Count == 0) all.Add((0, loopback));
+            else all.AddRange(holders.Select(h => (h, loopback)));
         }
-        return [.. pids.Distinct()];
+        return all;
     }
 
-    /// <summary>macOS and the rest: lsof, where it is installed, asked for the listeners on the port. Null where it isn't there or doesn't answer.</summary>
-    private static List<int>? Lsof(int port)
+    /// <summary>macOS and the rest: lsof, where it is installed, asked for the listeners on the port with the address of each. Null where it isn't there or doesn't answer.</summary>
+    private static List<(int Pid, bool Loopback)>? Lsof(int port)
     {
         var lsof = new[] { "/usr/sbin/lsof", "/usr/bin/lsof" }.FirstOrDefault(File.Exists);
         if (lsof == null) return null;
         var psi = new ProcessStartInfo(lsof) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-        foreach (var a in new[] { "-nP", "-iTCP:" + port.ToString(CultureInfo.InvariantCulture), "-sTCP:LISTEN", "-Fp" }) psi.ArgumentList.Add(a);
+        foreach (var a in new[] { "-nP", "-iTCP:" + port.ToString(CultureInfo.InvariantCulture), "-sTCP:LISTEN", "-Fpn" }) psi.ArgumentList.Add(a);
         using var p = Process.Start(psi);
         if (p == null) return null;
         var said = p.StandardOutput.ReadToEndAsync();
@@ -148,8 +182,15 @@ internal static unsafe class AppSessionNative
             try { p.Kill(); } catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { }   // the lsof started just here
             return null;
         }
-        // It ends with 1 when it found nothing, having printed nothing.
-        return [.. said.Result.Split('\n').Where(l => l.StartsWith('p') && int.TryParse(l.AsSpan(1), out _)).Select(l => int.Parse(l.AsSpan(1), CultureInfo.InvariantCulture)).Distinct()];
+        // A "p" line names a process, and each "n" line after it one of its listeners. It ends with 1 when it found nothing, having printed nothing.
+        var all = new List<(int, bool)>();
+        var pid = 0;
+        foreach (var line in said.Result.Split('\n').Select(l => l.TrimEnd('\r')))
+        {
+            if (line.StartsWith('p') && int.TryParse(line.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var id)) pid = id;
+            else if (line.StartsWith('n') && pid != 0) all.Add((pid, LoopbackName(line[1..])));
+        }
+        return all;
     }
 
     /// <summary>Whether nothing listens on <paramref name="port"/> at 127.0.0.1 now: it can be listened on, alone.</summary>
@@ -193,19 +234,28 @@ internal static unsafe class AppSessionNative
 
     // ---------------------------------------------------------------- Unix: a process group
 
+    /// <summary>
+    /// The system's own library, by whichever of its names is there (glibc's, musl's, the plain one): found once.
+    /// Where none is, nothing here throws: a group is then not known, and nothing is signalled.
+    /// </summary>
     private static readonly Lazy<(IntPtr Kill, IntPtr GetPgid)> C = new(() =>
     {
-        var library = NativeLibrary.Load(OperatingSystem.IsMacOS() ? "/usr/lib/libSystem.B.dylib" : "libc.so.6");
-        return (NativeLibrary.GetExport(library, "kill"), NativeLibrary.GetExport(library, "getpgid"));
+        foreach (var name in OperatingSystem.IsMacOS() ? new[] { "/usr/lib/libSystem.B.dylib", "libSystem" } : ["libc", "libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "libc.so"])
+            if (NativeLibrary.TryLoad(name, typeof(AppSessionNative).Assembly, null, out var library) && NativeLibrary.TryGetExport(library, "kill", out var kill) && NativeLibrary.TryGetExport(library, "getpgid", out var getpgid))
+                return (kill, getpgid);
+        return (IntPtr.Zero, IntPtr.Zero);
     });
+
+    /// <summary>What <see cref="GroupOf"/> answers where the system's library couldn't be found: not known, which is never taken for a group of the session's.</summary>
+    public const int GroupUnknown = -2;
 
     public const int SigTerm = 15, SigKill = 9;
 
-    /// <summary>The group a process is in; -1 when there is no such process.</summary>
-    public static int GroupOf(int pid) => ((delegate* unmanaged<int, int>)C.Value.GetPgid)(pid);
+    /// <summary>The group a process is in; -1 when there is no such process, and <see cref="GroupUnknown"/> where that can't be asked.</summary>
+    public static int GroupOf(int pid) => OperatingSystem.IsWindows() || C.Value.GetPgid == IntPtr.Zero ? GroupUnknown : ((delegate* unmanaged<int, int>)C.Value.GetPgid)(pid);
 
     /// <summary>Sends a signal to every process of the group <paramref name="group"/>, and to nothing else. False when the group has no process left.</summary>
-    public static bool SignalGroup(int group, int signal) => group > 1 && ((delegate* unmanaged<int, int, int>)C.Value.Kill)(-group, signal) == 0;
+    public static bool SignalGroup(int group, int signal) => group > 1 && !OperatingSystem.IsWindows() && C.Value.Kill != IntPtr.Zero && ((delegate* unmanaged<int, int, int>)C.Value.Kill)(-group, signal) == 0;
 
     /// <summary>
     /// The processes in the group <paramref name="group"/> now; null when that can't be listed. Linux: every

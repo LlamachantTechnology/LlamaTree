@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
 using LlamaTree.Teams.Engineering.Journal;
 
 namespace LlamaTree.Teams.Engineering.ApplicationTests;
@@ -10,9 +13,9 @@ internal static class AppRecovery
 {
     /// <summary>Nothing of it was running: its folder was removed.</summary>
     public const string Cleaned = "cleaned";
-    /// <summary>Its application was still running, and was shown to be that very process (its number, the moment it started and its program all as kept): it was ended, and the folder removed.</summary>
+    /// <summary>Its application was still running, was that very process (its number, the moment it started and its program all as kept) and was shown to be the session's own: its group was ended, and the folder removed. Never on Windows, where no process is ended at a new start.</summary>
     public const string Terminated = "terminated";
-    /// <summary>Whose the process with its number is can't be said, or what it left can't be removed: nothing was ended, and it is set aside.</summary>
+    /// <summary>Whose the process with its number is can't be said, what it left can't be removed, or what was kept of it is not the host's or doesn't fit what is there: nothing was ended, and it is set aside.</summary>
     public const string Quarantined = "quarantined";
     /// <summary>A LlamaTree that is still running has it: left alone.</summary>
     public const string Live = "live";
@@ -31,10 +34,11 @@ internal sealed record AppSessionRecovered(string SessionId, string? InvocationI
 /// <see cref="EngineeringJournal.EndInvocation"/> as interrupted when a begun go's session ends before its driver
 /// did, and at a new start for a go found noted as started; <see cref="EngineeringJournal.Read"/> to find that.
 /// Reserving a go, and saying it finished with its evidence, are whoever makes the evidence's to do.</para>
-/// <para>Which process a session's application was is kept beside the session's folder
-/// (<see cref="AppSessionRecord"/>), not in the journal, whose record of a go has no place for it.</para>
+/// <para>Which process a session's application was is kept in the host's own folder, apart from the sessions' folders
+/// (<see cref="AppSessionRecord"/>, <see cref="AppSessionStore.Host"/>), not in the journal, whose record of a go has no place for it.</para>
 /// </remarks>
-/// <param name="folder">Where sessions are made: the host's own, outside the repository and every worktree, and removed session by session.</param>
+/// <param name="folder">Where sessions are made: outside the repository and every worktree, and removed session by session. Builds and applications are given folders under it and work there.</param>
+/// <param name="hostFolder">Where the host keeps what it goes by afterwards (each session's record, what is set aside, the key records and reports are checked with): with the host's other data, outside <paramref name="folder"/> and not above it, outside every checkout, made for this account alone. No process a session starts is told of it. The same account can still read and write there: it is kept apart, not locked away.</param>
 internal sealed class AppSessions(string folder, string hostFolder, EngineeringJournal? journal = null)
 {
     /// <summary>The sessions this LlamaTree has now, by id: a new start's look at what was left behind never takes one of these for left behind.</summary>
@@ -73,11 +77,45 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// <summary>For a test: whether a folder may be removed; false is a folder that couldn't be.</summary>
     internal Func<string, bool>? Removing { get; init; }
 
-    /// <summary>Builds once, for several sessions to start from.</summary>
-    public Task<AppSharedBuild> BuildOnceAsync(AppSessionRequest request, CancellationToken ct = default) => throw new NotSupportedException("Building once for several goes is not there yet.");
+    /// <summary>
+    /// Builds once, for several sessions to start from (<see cref="AppSessionRequest.Build"/>): the commit copied
+    /// out and built as any session builds it, and never started. It holds nothing to itself and asks the journal
+    /// nothing, because it starts nothing; it does run the commit's build as the person, so it needs their word
+    /// like any other (<see cref="AppSessionRequest.Attended"/>). What comes back always says how the build went
+    /// (<see cref="AppSharedBuild.Report"/>); disposing it removes the build.
+    /// </summary>
+    public async Task<AppSharedBuild> BuildOnceAsync(AppSessionRequest request, CancellationToken ct = default)
+    {
+        var session = new AppSession(this, request with { Build = null }, buildOnly: true);
+        Live[session.SessionId] = 0;
+        await session.PrepareAsync(ct);
+        await session.BuildAsync(ct);
+        return new AppSharedBuild(session);
+    }
 
-    /// <summary>Whether <paramref name="go"/> is what a session of this host said of a go, unchanged.</summary>
-    public bool Vouches(AppGoObserved? go) => false;
+    private string CheckOf(AppGoObserved go) => AppSessionStore.Check(Store.Key(), "appGo",
+        new JsonObject { ["invocation"] = go.InvocationId, ["session"] = go.SessionId, ["commit"] = go.Commit, ["build"] = go.Build, ["process"] = go.Process }.ToJsonString());
+
+    /// <summary>What a session of this host saw answer one go, with the host's check value on it. Throws when the host's key can't be read or made.</summary>
+    internal AppGoObserved Vouch(string invocationId, string sessionId, string commit, string build, string process)
+    {
+        var go = new AppGoObserved(invocationId, sessionId, commit, build, process, "");
+        return go with { Check = CheckOf(go) };
+    }
+
+    /// <summary>
+    /// Whether <paramref name="go"/> is what a session of this installation's host said of a go, unchanged in
+    /// every part: its check value is the one only the host's key makes of the rest. What whoever judges goes asks
+    /// before it counts one. The key is in the host's own folder, which the same account can read: this tells a
+    /// report passed along and altered from one that wasn't, and is not proof against code that runs as the person
+    /// and goes looking for the key.
+    /// </summary>
+    public bool Vouches(AppGoObserved? go)
+    {
+        if (go is not { Check.Length: > 0 }) return false;
+        try { return CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(CheckOf(go)), Encoding.UTF8.GetBytes(go.Check)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
 
     /// <summary>
     /// Makes a session for <paramref name="request"/> and prepares it: the commit resolved, a clean copy of its
@@ -115,49 +153,99 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
         return session.Collect();
     }
 
+    private static bool SameFolder(string a, string b) => string.Equals(Path.GetFullPath(a).TrimEnd('\\', '/'), Path.GetFullPath(b).TrimEnd('\\', '/'), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
     /// <summary>
-    /// At a new start: every session an earlier LlamaTree left without putting it away. A go the journal has noted
-    /// as started is ended there as interrupted, and is never started again. The application's process is ended
-    /// only when the process that has its number now is that very one: started at the moment that was kept, and
-    /// running the program that was kept. A number alone names nothing after a restart, and a process that has it
-    /// and differs in either is somebody else's: it is left alone, and the session is set aside with what it held
-    /// (<see cref="AppSessionStore.Quarantine"/>) for a person to look at. Sessions a running LlamaTree has are left alone.
+    /// At a new start: every session an earlier LlamaTree left without putting it away. Nothing is done on a
+    /// record's word alone, and everything a record says is held against what is there before anything is done:
+    /// <list type="bullet">
+    /// <item>A record that can't be read, or that doesn't carry the host's check value, is acted on in nothing: no
+    /// process is ended, nothing is removed from a session's folder, the journal is told nothing. All of them
+    /// together are one thing set aside, saying how many (<see cref="AppSessionStore.UnreadableRecords"/>); those
+    /// that name no folder here are junk and are removed.</item>
+    /// <item>A record whose folder is not the one a session with its id has here, or whose reservation the journal
+    /// has for another go, is set aside, and nothing else is done on it.</item>
+    /// <item>Only then is a go the journal has as started ended there as interrupted; it is never started again.</item>
+    /// <item>On Windows no process is ended here at all. A session's processes are in a job that ends with the
+    /// LlamaTree that held it, so a process still running with the recorded number, start and program is not
+    /// something that LlamaTree left: it is left alone, the session is set aside, and the person is told.</item>
+    /// <item>On macOS and Linux, where a group outlives its LlamaTree, the group is ended only when its leader is
+    /// that very process (number, start, program) and is shown to be the session's: its program is a file under
+    /// the session's own folder, or (Linux) it works inside that folder. Otherwise it is left alone and set aside.</item>
+    /// </list>
+    /// Sessions a running LlamaTree has are left alone.
     /// </summary>
     public async Task<IReadOnlyList<AppSessionRecovered>> RecoverAsync(CancellationToken ct = default)
     {
         var all = new List<AppSessionRecovered>();
+        var unread = new List<string>();
         foreach (var (id, record) in Store.Records())
         {
             ct.ThrowIfCancellationRequested();
             if (Live.ContainsKey(id)) { all.Add(new AppSessionRecovered(id, record?.InvocationId, record?.Reservation, AppRecovery.Live, "This LlamaTree has it.")); continue; }
-            if (record == null)
-            {
-                const string unread = "What was kept of this session can't be read, so which process and which folder were its isn't known. Nothing was ended or removed.";
-                Store.Quarantine("session:" + id, id, unread);
-                all.Add(new AppSessionRecovered(id, null, null, AppRecovery.Quarantined, unread));
-                continue;
-            }
+            if (record == null) { unread.Add(id); continue; }
             if (record.HostPid != Environment.ProcessId && AppProcessIdentity.Of(record.HostPid) is { } other && (other.StartedAt.Ticks - record.HostStarted is var apart) && Math.Abs(apart) <= AppProcessIdentity.Slack.Ticks)
             { all.Add(new AppSessionRecovered(id, record.InvocationId, record.Reservation, AppRecovery.Live, $"The LlamaTree that started it (process {record.HostPid}) is still running.")); continue; }
-
-            // The journal first: whatever becomes of the process, the go is over and is not started again.
-            if (record.Reservation is { } reservation && journal?.Read().State.Invocation(reservation) is { State: InvocationState.Started })
-                journal.EndInvocation(reservation, InvocationState.Interrupted, why: "LlamaTree closed while this go's application was running, so the go did not end. Nothing is said of the application by it, and it is not started again under this reservation.");
-
-            var (action, why) = await PutAwayAsync(record);
-            if (action != AppRecovery.Quarantined && string.Equals(Path.GetFullPath(record.Root), Store.RootOf(id), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-            {
-                if (Remove(record.Root)) Store.Forget(id);
-                else (action, why) = (AppRecovery.Quarantined, "Its folder couldn't be removed, so something may still be using it.");
-            }
-            else if (action != AppRecovery.Quarantined) (action, why) = (AppRecovery.Quarantined, "The folder it names is not the one a session with its id has here. Nothing is removed on a record's word.");
-            if (action == AppRecovery.Quarantined)
-                foreach (var name in record.Resources.Append("session:" + id)) Store.Quarantine(name, id, $"{why} Look at what is left under {record.Root}, and release this when nothing of it is.");
+            var (action, why) = await RecoverOneAsync(id, record);
             all.Add(new AppSessionRecovered(id, record.InvocationId, record.Reservation, action, why));
+        }
+        if (unread.Count > 0)
+        {
+            // Junk that names nothing here is removed; what names a folder that is there stays, for a person to look at. One thing is set aside for all of them, saying how many there were this time.
+            var junk = 0;
+            foreach (var id in unread.Where(id => !Directory.Exists(Store.RootOf(id))))
+            {
+                Store.Forget(id);
+                junk++;
+            }
+            var why = $"{unread.Count} record(s) of sessions can't be read, or were not written by this installation's host. Nothing was ended, nothing was removed from a session's folder and the journal was told nothing on their word. "
+                + (junk > 0 ? $"Those that named no folder here were removed ({junk}). " : "") + (unread.Count > junk ? $"The rest name folders under {Store.Folder} that are there: look at them, and release this when nothing of them is left." : "Release this when you have seen it.");
+            Store.Quarantine(AppSessionStore.UnreadableRecords, "", why, again: true);
+            all.Add(new AppSessionRecovered(AppSessionStore.UnreadableRecords, null, null, AppRecovery.Quarantined, why));
         }
         return all;
     }
 
+    private async Task<(string Action, string Why)> RecoverOneAsync(string id, AppSessionRecord record)
+    {
+        (string, string) Aside(string why)
+        {
+            foreach (var name in record.Resources.Append("session:" + id)) Store.Quarantine(name, id, $"{why} Look at what is left under {Store.RootOf(id)}, and release this when nothing of it is.");
+            return (AppRecovery.Quarantined, why);
+        }
+        // Where it says it was: the one folder a session with its id has here. Nothing is looked for, ended or removed anywhere a record merely names.
+        if (!SameFolder(record.Root, Store.RootOf(id)))
+            return Aside($"The folder it names ({record.Root}) is not the one a session with its id has here. Nothing is ended, removed or noted on a record that says so.");
+        // Whose go it says it was: the journal's reservation has to have been made for this very go.
+        AppInvocation? kept = null;
+        if (record.Reservation is { } reservation)
+        {
+            if (journal == null) return Aside($"It names the reservation {reservation}, and there is no journal here to hold that against. Nothing is done on it.");
+            try { kept = journal.Read().State.Invocation(reservation); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException) { return Aside($"The journal couldn't be read to see whose the reservation {reservation} is ({ex.Message.TrimEnd('.')}). Nothing is done on it."); }
+            if (kept == null || kept.InvocationId != record.InvocationId)
+                return Aside($"The reservation it names ({reservation}) is not one the journal has for its go: {(kept == null ? "the journal has none under that id" : "the journal has it for another go")}. Nothing is ended or noted on it.");
+        }
+
+        // The journal now: whatever becomes of the process, the go is over and is not started again.
+        var journalSaid = "";
+        if (kept is { State: InvocationState.Started })
+            try
+            {
+                var told = journal!.EndInvocation(kept.Reservation, InvocationState.Interrupted, why: "LlamaTree closed while this go's application was running, so the go did not end. Nothing is said of the application by it, and it is not started again under this reservation.");
+                if (!told.Ok) journalSaid = $" The journal did not take that the go ended ({told.Code}): {told.Message}";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException) { journalSaid = $" The journal could not be told that the go ended: {ex.Message}"; }
+
+        var (action, why) = await PutAwayAsync(record);
+        why += journalSaid;
+        if (action == AppRecovery.Quarantined) return Aside(why);
+        if (!Remove(record.Root, TimeSpan.FromSeconds(3))) return Aside("Its folder couldn't be removed, so something may still be using it." + journalSaid);
+        Store.Forget(id);
+        return (action, why);
+    }
+
+    /// <summary>What becomes of the process a record names, the record having been held against the journal and its folder already (see <see cref="RecoverAsync"/>).</summary>
     private static async Task<(string Action, string Why)> PutAwayAsync(AppSessionRecord record)
     {
         if (record.Pid is not { } pid)
@@ -185,24 +273,42 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
                     + (kept.Executable.Length == 0 || !string.Equals(kept.Executable, now.Executable, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
                         ? "it runs another program." : "it was started at another moment.")
                     + " It was left alone: a number alone says nothing of whose a process is.");
+            if (OperatingSystem.IsWindows())
+                return (AppRecovery.Quarantined, $"A process with the number, the start and the program that were kept is still running ({pid}). On Windows a session's processes end with the LlamaTree that started them, so this is not something that LlamaTree left behind, "
+                    + "and a new start ends no process here. It was left alone: look at it, and end it yourself if it is yours to end.");
+
+            // macOS and Linux: that very process, still leading the group it was started in, and shown to be the session's by more than what a record says of it.
+            if (record.Group != AppProcessGroup.ProcessGroup || AppSessionNative.GroupOf(pid) != pid)
+                return (AppRecovery.Quarantined, $"Its application (process {pid}) is still running and does not lead a group of its own, so which processes are the session's can't be said. It was left alone.");
+            var works = OperatingSystem.IsLinux() ? WorksIn(pid) : null;
+            if (!OriginPaths.Inside(now.Executable, record.Root) && !(works != null && OriginPaths.Inside(works, record.Root)))
+                return (AppRecovery.Quarantined, $"A process with the number, the start and the program that were kept is still running ({pid}), and nothing shows it to be this session's: its program is not a file of the session's folder, "
+                    + (works != null ? $"and it works in {works}." : "and where it works can't be seen on this system.") + " It was left alone: a program many processes run names none of them.");
             try
             {
-                // That very process, and with it what it started: on Unix its group while it still leads it, on Windows its descendants.
-                if (!OperatingSystem.IsWindows() && record.Group == AppProcessGroup.ProcessGroup && AppSessionNative.GroupOf(pid) == pid) AppSessionNative.SignalGroup(pid, AppSessionNative.SigKill);
-                else p.Kill(entireProcessTree: OperatingSystem.IsWindows());
+                AppSessionNative.SignalGroup(pid, AppSessionNative.SigKill);
                 await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
             }
             catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or TimeoutException or AggregateException)
             {
                 if (!p.HasExited) return (AppRecovery.Quarantined, $"Its application (process {pid}) is still running and couldn't be ended ({ex.Message.TrimEnd('.')}).");
             }
-            return (AppRecovery.Terminated, $"Its application was still running as process {pid}, started at the moment and from the program that were kept. It was ended.");
+            return (AppRecovery.Terminated, $"Its application was still running as process {pid}: the leader of its own group, started at the moment and from the program that were kept, and working in the session's own folder. Its group was ended.");
         }
     }
 
-    private static bool Remove(string folder)
+    private static string? WorksIn(int pid)
     {
-        for (var attempt = 0; ; attempt++)
+        try { return Directory.ResolveLinkTarget($"/proc/{pid}/cwd", returnFinalTarget: true)?.FullName; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>Removes <paramref name="folder"/> and everything in it, trying again for <paramref name="within"/> while something holds it. Whether it is gone. A link in it is removed as a link: nothing it points at is touched.</summary>
+    internal bool Remove(string folder, TimeSpan within)
+    {
+        if (Removing?.Invoke(folder) == false) return false;
+        var watch = Stopwatch.StartNew();
+        while (true)
             try
             {
                 if (!Directory.Exists(folder)) return true;
@@ -213,7 +319,7 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                if (attempt >= 30) return false;
+                if (watch.Elapsed >= within) return false;
                 Thread.Sleep(100);
             }
     }

@@ -134,12 +134,12 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         said.WriteLine($"{report.SessionId}: {report.Stage}, {report.Outcome}{(report.Reason != null ? "/" + report.Reason : "")}, cleanup {report.Cleanup}. {report.Why}{(report.Journal != null ? " Journal: " + report.Journal : "")}");
 
     /// <summary>What a session has to have left: no process of its own, nothing listening where it listened, no folder, no record.</summary>
-    private void NothingLeft(AppSessions host, AppSessionReport report)
+    private void NothingLeft(AppSessions host, AppSessionReport report, bool itsPort = true)
     {
         Say(report);
         Assert.Equal(AppSessionStage.Stopped, report.Stage);
         if (report.Launch is { } launch) Assert.False(Running(launch.ProcessId, launch.StartedAt), $"Process {launch.ProcessId} of {report.SessionId} is still running.");
-        if (report.Readiness?.Port is { } port && report.Readiness.Listener == AppListener.Owned) Assert.True(AppSessionNative.Free(port), $"Something still listens on {port}.");
+        if (itsPort && report.Readiness?.Port is { } port && report.Readiness.Listener == AppListener.Owned) Assert.True(AppSessionNative.Free(port), $"Something still listens on {port}.");
         if (report.Root.Length > 0) Assert.False(Directory.Exists(report.Root), $"{report.Root} is still there.");
         Assert.DoesNotContain(host.Store.Records(), r => r.SessionId == report.SessionId);
         Assert.Empty(report.Quarantined);
@@ -869,7 +869,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
             Assert.Equal((AppSessionOutcome.StartupFailed, AppSessionReason.Redirected), (report.Outcome, report.Reason));
             Assert.Equal(3, redirecting.Asked);
             Assert.Contains("example.invalid", report.Why);
-            NothingLeft(host, report);
+            NothingLeft(host, report, itsPort: false);   // the port is the stranger's, said to be the session's only by this test
         }
         Assert.False(called);
     }
@@ -1252,7 +1252,7 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         request.Pinned.Spec.Id, request.Pinned.Spec.Version, request.Pinned.Spec.Digest, null, 1, InvocationState.Reserved, null, null, null);
 
     private async Task<AppSessionRequest> CandidateAsync(string reservation, string variant = "correction") =>
-        (await RequestAsync(variant)) with { Reservation = reservation, Purpose = CheckPurpose.Candidate, RunId = "run-1", TaskId = "task-1", AttemptId = "attempt-1" };
+        (await RequestAsync(variant)) with { Reservation = reservation, Purpose = CheckPurpose.Candidate, RunId = "run-1", TaskId = "task-1", AttemptId = "attempt-of-" + reservation };   // each reservation for a go of its own: the journal keeps one for one need
 
     /// <summary>Files that can be made to refuse every write: a journal on a disk that has gone away.</summary>
     private sealed class Refusing : JournalFiles
@@ -1289,8 +1289,21 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         // No journal to ask: not started either.
         Assert.Equal(AppSessionReason.NotReserved, (await RefusedAsync(Host(), reserved)).Reason);
 
+        // A go that ends before its driver finished, with the journal there: told, and nothing to report.
+        var second = await CandidateAsync("reservation-2");
+        Assert.True(journal.ReserveInvocation(Reserved(second, "reservation-2")).Ok);
+        var report = await host.RunAsync(second, (_, _) => throw new InvalidOperationException("the driver failed"));
+        Assert.Null(report.Journal);
+        Assert.Equal(InvocationState.Interrupted, journal.Read().State.Invocation("reservation-2")!.State);
+        // A go its driver finished is left for whoever has its evidence to end.
+        var third = await CandidateAsync("reservation-3");
+        Assert.True(journal.ReserveInvocation(Reserved(third, "reservation-3")).Ok);
+        report = await host.RunAsync(third, Nothing);
+        Assert.Equal((AppSessionOutcome.Ok, (string?)null), (report.Outcome, report.Journal));
+        Assert.Equal(InvocationState.Started, journal.Read().State.Invocation("reservation-3")!.State);
+
         // The go it was reserved for is given leave, once; and when the journal can't be told how it ended, the report says so.
-        var report = await host.RunAsync(reserved, (_, _) =>
+        report = await host.RunAsync(reserved, (_, _) =>
         {
             Assert.Equal(InvocationState.Started, journal.Read().State.Invocation("reservation-1")!.State);
             files.Refuse = true;
@@ -1302,19 +1315,10 @@ public class EngineeringApplicationSessionTests(BookingSample sample, ITestOutpu
         Assert.NotNull(report.Journal);
         Assert.Contains("reservation-1", report.Journal);
         Assert.Equal(InvocationState.Started, journal.Read().State.Invocation("reservation-1")!.State);   // as the journal has it: nothing here pretends otherwise
-
-        // A go that ends before its driver finished, with the journal there: told, and nothing to report.
-        var second = await CandidateAsync("reservation-2");
-        Assert.True(journal.ReserveInvocation(Reserved(second, "reservation-2")).Ok);
-        report = await host.RunAsync(second, (_, _) => throw new InvalidOperationException("the driver failed"));
-        Assert.Null(report.Journal);
-        Assert.Equal(InvocationState.Interrupted, journal.Read().State.Invocation("reservation-2")!.State);
-        // A go its driver finished is left for whoever has its evidence to end.
-        var third = await CandidateAsync("reservation-3");
-        Assert.True(journal.ReserveInvocation(Reserved(third, "reservation-3")).Ok);
-        report = await host.RunAsync(third, Nothing);
-        Assert.Equal((AppSessionOutcome.Ok, (string?)null), (report.Outcome, report.Journal));
-        Assert.Equal(InvocationState.Started, journal.Read().State.Invocation("reservation-3")!.State);
+        // What the journal itself does after a write it couldn't make is the journal's own to say; what is seen of it here is written down, not held to.
+        var later = await CandidateAsync("reservation-4");
+        var answered = journal.ReserveInvocation(Reserved(later, "reservation-4"));
+        said.WriteLine($"After the refused write: a new reservation answered {(answered.Ok ? "ok" : answered.Code)}, and the journal {(journal.Read().State.Invocation("reservation-4") == null ? "does not have it" : "has it")}.");
     }
 
     // ---------------------------------------------------------------- after a restart

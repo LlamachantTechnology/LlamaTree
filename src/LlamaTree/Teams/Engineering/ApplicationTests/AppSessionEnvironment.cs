@@ -22,6 +22,7 @@ internal static class AppSessionRole
 /// <param name="Home">What the builder and the application are told is the person's home and application data. Empty to begin with.</param>
 /// <param name="Temp">Their temporary folder.</param>
 /// <param name="Driver">The driver's own home (a browser's profile is made here): never the person's, never the application's.</param>
+/// <param name="Packages">Where the builder keeps the packages it restores: the session's own, never the person's.</param>
 internal sealed record AppSessionFolders(string Root, string Copy, string Store, string Home, string Temp, string Driver, string Packages);
 
 /// <summary>
@@ -43,6 +44,18 @@ internal sealed record AppSessionFolders(string Root, string Copy, string Store,
 /// the environment how to reach the network from reaching it, and nothing more. Code that isn't trusted needs a
 /// boundary the system enforces, and where there is none a session nobody attends is refused
 /// (<see cref="AppSessionIsolation"/>).</para>
+/// <para>What building and running the work under test can do, as the person, with all of the above in force. The
+/// copy is the candidate's own files, and a build reads them as instructions: Directory.Build.props and .targets
+/// and every project file run their targets and Exec tasks as programs; nuget.config names where packages are
+/// asked for; global.json picks the SDK; a .rsp file beside a project adds arguments to the compiler; an analyzer
+/// or a source generator the project names is loaded and run. The application then runs whatever was built. Each
+/// of those can read and write any file the person can, start any program, and open any address: outbound
+/// connections are NOT denied by anything here (the proxy that isn't there turns away only programs that ask the
+/// environment). The folder of packages the person already has is named to the builder as somewhere to read from
+/// (<c>RestoreFallbackFolders</c>), and the builder writes its own into the session's folder; that keeps a build
+/// from changing the person's packages by the ordinary way, and nothing keeps one from writing there that goes
+/// looking. Packages are not fetched from the network unless the build finds its own way to it: no profile can
+/// ask for that yet.</para>
 /// </remarks>
 internal static class AppSessionEnvironment
 {
@@ -106,7 +119,8 @@ internal static class AppSessionEnvironment
     /// <param name="parent">The environment LlamaTree runs in (this process's when not given): only what <see cref="Inherited"/> lists is taken from it.</param>
     /// <param name="packageCache">
     /// For the builder: the folder of packages already on this computer, which is the dependencies the person has
-    /// let onto it. A build takes its packages from there; one that needs another is told the network isn't there
+    /// let onto it, named as somewhere to read from and never as where the build keeps its own (those go in the
+    /// session's folder). A build takes its packages from there; one that needs another is told the network isn't there
     /// (<see cref="NoProxy"/>) and fails saying which. Null: the builder has no packages but the SDK's own.
     /// </param>
     /// <param name="extra">What a driver adds for its own process (where its browser is installed). A name that is <see cref="Denied"/> is left out all the same.</param>
@@ -140,7 +154,9 @@ internal static class AppSessionEnvironment
         {
             // A build that leaves a worker or a compiler running behind it leaves a process holding the copy: each does its work in the one process and ends with it.
             (all["MSBUILDDISABLENODEREUSE"], all["UseSharedCompilation"], all["DOTNET_CLI_USE_MSBUILD_SERVER"]) = ("1", "false", "0");
-            if (!string.IsNullOrWhiteSpace(packageCache)) all["NUGET_PACKAGES"] = packageCache;
+            // Its own packages in the session's own folder; the person's only to read from, where they were offered. MSBuild takes a variable for a property a project doesn't set.
+            all["NUGET_PACKAGES"] = folders.Packages;
+            if (!string.IsNullOrWhiteSpace(packageCache)) all["RestoreFallbackFolders"] = packageCache;
         }
         foreach (var (name, value) in extra ?? new Dictionary<string, string>())
             if (role == AppSessionRole.Driver && !Denied(name)) all[name] = value;

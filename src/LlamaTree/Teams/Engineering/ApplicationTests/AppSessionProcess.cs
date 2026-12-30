@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace LlamaTree.Teams.Engineering.ApplicationTests;
@@ -147,6 +148,8 @@ internal sealed class AppSessionProcess : IDisposable
 {
     private readonly Process process;
     private readonly IntPtr job;
+    /// <summary>Ends when everything the process wrote has been read (which is after it and everything holding its output has ended).</summary>
+    public Task Drained => drained;
     private readonly Task drained;
     private int closed, abandoned;
 
@@ -184,20 +187,30 @@ internal sealed class AppSessionProcess : IDisposable
     }
 
     /// <summary>
-    /// Starts <paramref name="command"/> (already filled in) in <paramref name="folder"/> with exactly
-    /// <paramref name="environment"/>, as an executable and a list of arguments, in a group of the session's own.
-    /// Null, with why, when the program isn't there or no such group can be made: then nothing is left running.
+    /// Starts <paramref name="command"/> (resolved by the trusted profiles: its executable a full path, with the
+    /// digest of the contents it was approved or built with) in <paramref name="folder"/> with exactly
+    /// <paramref name="environment"/>, as that one file and a list of arguments, in a group of the session's own.
+    /// Nothing is looked for along PATH or in the working folder. Null, with why and an
+    /// <see cref="AppSessionReason"/>, when the file isn't there, is no longer those contents, or no such group can
+    /// be made: then nothing is left running.
     /// </summary>
+    /// <remarks>
+    /// The file is hashed again here, immediately before it is started, and held open against writing and
+    /// replacing from before it is hashed until after the system has started it. On Windows that closes the gap
+    /// between looking and starting: nobody can change or replace a file held so. On macOS and Linux no such hold
+    /// exists (another process may still replace the file under its name in that moment), so there the gap is only
+    /// made as short as it can be, and the process's own program is looked at again once it runs
+    /// (<see cref="Look"/>).
+    /// </remarks>
     /// <param name="started">Told what the process is started with, as it is handed to the system (a test asks).</param>
-    public static AppSessionProcess? Start(AppCommand command, string folder, IReadOnlyDictionary<string, string> environment, int keepHead, int keepTail, out string? problem, out bool missing,
+    public static AppSessionProcess? Start(AppCommand command, string folder, IReadOnlyDictionary<string, string> environment, int keepHead, int keepTail, out string? problem, out string? reason,
         Action<IReadOnlyDictionary<string, string>>? started = null)
     {
-        (problem, missing) = (null, false);
-        // Found by this process, so that what is started is known by its whole path before it is. The folder it is looked for in is the one it will run in.
-        var found = command.Executable.Contains('/') || command.Executable.Contains('\\') ? (File.Exists(command.Executable) ? Path.GetFullPath(command.Executable) : null) : CheckRunner.Where(command.Executable);
-        if (found == null)
+        (problem, reason) = (null, null);
+        var found = command.Executable;
+        if (!Path.IsPathFullyQualified(found) || !File.Exists(found))
         {
-            (problem, missing) = ($"\"{command.Executable}\" isn't installed here, or isn't on the path.", true);
+            (problem, reason) = ($"\"{found}\" is not a program on this computer by its full path, or is no longer there.", AppSessionReason.ExecutableMissing);
             return null;
         }
         var program = AppProcessIdentity.Program(found);
@@ -211,7 +224,7 @@ internal sealed class AppSessionProcess : IDisposable
         {
             if (AppSessionNative.GroupLauncher() is not { } launcher)
             {
-                problem = "Neither setsid nor perl is installed here, so the application can't be started in a process group of its own, and nothing could say afterwards which processes were its. Install util-linux (setsid) or perl.";
+                (problem, reason) = ("Neither setsid nor perl is installed here, so the application can't be started in a process group of its own, and nothing could say afterwards which processes were its. Install util-linux (setsid) or perl.", AppSessionReason.NoProcessGroup);
                 return null;
             }
             psi.FileName = launcher.Executable;
@@ -224,12 +237,21 @@ internal sealed class AppSessionProcess : IDisposable
         var process = new Process { StartInfo = psi };
         try
         {
+            // Held open so that it can be read and run and not written or replaced, hashed, and started while it is still held.
+            using var held = new FileStream(found, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var now = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(held));
+            if (command.Digest == null || now != command.Digest)
+            {
+                process.Dispose();
+                (problem, reason) = ($"{found} is not the file that was resolved to be started: its contents are other than they were a moment ago{(command.Digest == null ? " (no digest came with it)" : "")}. Nothing was started.", AppSessionReason.ExecutableChanged);
+                return null;
+            }
             process.Start();
         }
-        catch (Win32Exception ex)
+        catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException)
         {
             process.Dispose();
-            (problem, missing) = ($"\"{command.Executable}\" couldn't be started: {ex.Message}", true);
+            (problem, reason) = ($"\"{found}\" couldn't be started: {ex.Message}", AppSessionReason.ExecutableMissing);
             return null;
         }
         var job = IntPtr.Zero;
@@ -242,7 +264,7 @@ internal sealed class AppSessionProcess : IDisposable
                 try { process.Kill(); } catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { }
                 if (job != IntPtr.Zero) Terminal.Native.CloseHandle(job);
                 process.Dispose();
-                problem = "The application couldn't be put in a job of its own, so nothing could say afterwards which processes were its. It was ended at once and nothing was run.";
+                (problem, reason) = ("The application couldn't be put in a job of its own, so nothing could say afterwards which processes were its. It was ended at once and nothing was run.", AppSessionReason.NoProcessGroup);
                 return null;
             }
         }
