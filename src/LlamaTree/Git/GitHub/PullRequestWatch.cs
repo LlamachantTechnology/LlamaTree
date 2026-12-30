@@ -115,8 +115,10 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     internal static string? JournalKind(string kind) => kind switch
     {
         PrSubjectKind.Thread => WatchSubjectKind.Thread,
-        PrSubjectKind.ReviewComment or PrSubjectKind.ConversationComment => WatchSubjectKind.Comment,
+        PrSubjectKind.ReviewComment => WatchSubjectKind.ReviewComment,
+        PrSubjectKind.ConversationComment => WatchSubjectKind.ConversationComment,
         PrSubjectKind.Run => WatchSubjectKind.Run,
+        PrSubjectKind.PullRequest => WatchSubjectKind.PullRequest,
         _ => null,   // the pull request's own id: the journal has no set for it yet
     };
 
@@ -376,7 +378,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
 
     private static bool Fence(string? code) => code is JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.ForgottenByPerson or JournalCode.PersonOnly;
 
-    private string CounterName => "github.watch." + Link.Fingerprint.Replace(':', '.');
+    private string CounterName => EngineeringJournal.CounterName(Link.Fingerprint);
 
     /// <summary>Takes up how much this watch has asked in its life, how long GitHub said to wait and who it was last read as, as the journal keeps them: numbers, and names for a credential that say nothing of it.</summary>
     private void TakeUp(JournalState state)
@@ -406,7 +408,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
 
     /// <summary>How many requests the journal counts for this watch; none when it keeps no count.</summary>
     private long Counted(JournalState state) =>
-        state.Cursor(CounterName)?.Value.Split(' ') is ["v1" or "v2", var asked, ..] && long.TryParse(asked, NumberStyles.None, CultureInfo.InvariantCulture, out var count) ? count : 0;
+        state.Cursor(CounterName) is { } kept ? EngineeringJournal.CountOf(kept.Value) ?? 0 : 0;
 
     /// <summary>
     /// Takes up what the journal counts now: that, and beside it what this window asked and has not written yet (never the larger of
@@ -445,23 +447,37 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             if (Owner?.Lease is not { } lease || ended) return;
             // Unlinked or forgotten, the person's ending took the count with the rest: nothing of the pull request is named again. (The journal would take a count for a stopped watch.)
             if (Status is { State: PrWatchState.Stopped, Reason: PrWatchReason.Unlinked or PrWatchReason.Forgotten }) return;
-            (string Value, long Count) Now()
-            {
-                lock (gate)
-                {
-                    var count = Interlocked.Read(ref spent);
-                    return ($"v2 {count.ToString(CultureInfo.InvariantCulture)} {(limitedUntil > this.Now ? limitedUntil.ToUnixTimeSeconds() : 0).ToString(CultureInfo.InvariantCulture)} {limitedFor ?? "-"} {readAs ?? "-"}", count);
-                }
-            }
             bool nothing;
             lock (gate) nothing = Interlocked.Read(ref spent) == basis;
-            if (unwritten && nothing || Now().Value == keptAs || Owner.Journal.Read() is not { Problem: null } view) return;
+            // A watch that reads has a count in the journal from before its first request, be it of nothing: through a pause the journal
+            // takes a count only where one is kept already, and what a first reading asked before the person paused it is to be counted.
+            if (unwritten && nothing && keptAs != null || Now().Value == keptAs) return;
+            // A count the journal has higher than what is written here (another window wrote meanwhile) is answered "late": read again,
+            // what it counts taken up beside this window's own, and written again. Twice at most; then at the next write.
+            for (var tries = 0; tries < 2 && !ended; tries++)
+                if (!Write(lease)) return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
+
+        (string Value, long Count) Now()
+        {
+            lock (gate)
+            {
+                var count = Interlocked.Read(ref spent);
+                return ($"v2 {count.ToString(CultureInfo.InvariantCulture)} {(limitedUntil > this.Now ? limitedUntil.ToUnixTimeSeconds() : 0).ToString(CultureInfo.InvariantCulture)} {limitedFor ?? "-"} {readAs ?? "-"}", count);
+            }
+        }
+
+        // Whether to read and write again.
+        bool Write(JournalLease lease)
+        {
+            if (Owner!.Journal.Read() is not { Problem: null } view) return false;
             // The journal is asked first, whatever this window shows: where the person unlinked or forgot the watch in any window, no
             // cursor of it is written again by this watch, now or later (a watch linked again is a new one).
             if (view.State.Watch(Link.Fingerprint) is var entry && (entry is { State: WatchState.Stopped, By: ReferenceActor.Person } || entry == null && view.State.WatchForgotten(Link.Fingerprint)))
             {
                 ended = true;
-                return;
+                return false;
             }
             Merge(view.State);
             var (value, counted) = Now();
@@ -469,17 +485,17 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             // A count of what was sent, not a reading: the journal takes it also while the person has the watch paused or stopped, or it is held.
             var answer = Owner.Journal.Cursor(CounterName, number, value, new JournalWrite(Under: lease, Watch: Link.Fingerprint), count: true);
             if (answer.Code is JournalCode.StoppedByPerson or JournalCode.ForgottenByPerson) ended = true;   // the journal's no to that is final
-            if (!answer.Ok) return;
+            if (!answer.Ok) return answer.Code == JournalCode.Late;
             keptAs = value;
             lock (gate) basis = counted;
+            return false;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
     }
 
     /// <summary>
     /// Forgets what was kept of the pull request's pages and of its counting. Their cursors go from the journal with the person's own
-    /// ending of the watch, in that one change (<see cref="EngineeringJournal.EndWatch"/>); here they are removed only under the
-    /// watcher's lease and for the watch, where this window holds the lease and the journal still takes that. Nothing here is the person's.
+    /// ending of the watch, in that one change (<see cref="EngineeringJournal.EndWatch"/>). The count is removed by nothing else: the
+    /// journal lets no lease's holder remove a kept watch's count, so that it never begins from nothing while the watch is kept.
     /// </summary>
     private void Forget()
     {
@@ -487,7 +503,6 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         {
             Reads.Store.Forget(Link.Fingerprint);
             keptAs = null;
-            if (Owner?.Lease is { } lease) Owner.Journal.DropCursor(CounterName, new JournalWrite(Under: lease, Watch: Link.Fingerprint));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
     }
@@ -694,17 +709,22 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             return journalPolicy ?? First();
         }
+        long? Seen()
+        {
+            try { return Owner?.Journal.Read() is { Problem: null } view ? view.State.Revision : null; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+        }
         switch (what)
         {
             case PrActs.Pause or PrActs.Resume:
-                return new(what, JournalActs.SetState, JournalActs.StateOf(link, what == PrActs.Pause ? WatchState.Paused : WatchState.Watching), null);
+                return new(what, JournalActs.SetState, JournalActs.StateOf(link, what == PrActs.Pause ? WatchState.Paused : WatchState.Watching), null) { Seen = Seen() };
             case PrActs.Relink:
                 var going = Kept();
-                return new(what, JournalActs.Watch, JournalActs.WatchTo(link, WatchState.Watching, going), going);
+                return new(what, JournalActs.Watch, JournalActs.WatchTo(link, WatchState.Watching, going), going) { Seen = Seen() };
             case PrActs.Unlink or PrActs.Forget:
-                return new(what, JournalActs.EndWatch, JournalActs.Ending(link, what == PrActs.Forget), null);
+                return new(what, JournalActs.EndWatch, JournalActs.Ending(link, what == PrActs.Forget), null) { Seen = Seen() };
             case PrActs.Policy when policy != null && PrPolicy.All.Contains(policy):
-                return new(what, JournalActs.WatchPolicy, JournalActs.PolicyOf(link, policy), policy);
+                return new(what, JournalActs.WatchPolicy, JournalActs.PolicyOf(link, policy), policy) { Seen = Seen() };
             default:
                 throw new ArgumentException("That is not something the person does to a watch.", nameof(what));
         }

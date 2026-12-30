@@ -234,7 +234,15 @@ internal sealed record PrWatchStatus(string State, string? Reason, string? Why, 
     /// <see cref="NotKept"/> in words for the person, with what they do about it where that is known; null when it was kept. The one
     /// place a window takes the words from (the journal's own message names calls, which are nothing to the person).
     /// </summary>
-    public string? NotKeptWhy => null;
+    public string? NotKeptWhy => NotKept switch
+    {
+        null => null,
+        JournalCode.TimeAhead => "The journal's time is ahead of this computer's clock: the clock was ahead once, or is behind now. A pause, a stop and an unlink are kept all the same; for anything else the person sets the journal's time back in the project's settings and does it again.",
+        JournalCode.ProjectsLost => "What LlamaTree remembered of which journal this checkout has is gone, and older journals are there: the person says in the project's settings which of them this checkout goes on with, and does this again.",
+        JournalCode.StaleRevision => "The journal changed since this window read it: look again, and do it again.",
+        JournalCode.PersonActSpent => "The journal took this click for something already, or it was made too long ago: do it again.",
+        var code => $"The journal did not keep it ({code}): it holds for this window only, and another window of LlamaTree may go on as before.",
+    };
 
     /// <summary>How much may be done about the pull request now (a <see cref="PrPolicy"/>): the lower of what the journal keeps and what this window allows. Null before <see cref="PullRequestWatch.Start()"/>.</summary>
     public string? Policy { get; init; }
