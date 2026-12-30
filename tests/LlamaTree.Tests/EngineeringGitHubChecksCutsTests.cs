@@ -95,7 +95,7 @@ public class EngineeringGitHubChecksCutsTests
         var failure = Assert.Single(PullRequestTriage.Sort(new(unstarted.Decide(), unstarted.Observation())).Failures);
         Assert.Equal("cix", failure.Name);
         Assert.Equal("`cix`", failure.Shown);
-        Assert.Equal("ab", PrQuoted.Of(PrQuotedFrom.ReviewComment, "x", author: new GitHubAuthor("1", "a\u200db", "User")).Author);
+        Assert.Equal("`ab`", PrQuoted.Of(PrQuotedFrom.ReviewComment, "x", author: new GitHubAuthor("1", "a\u200db", "User")).Author);
         Assert.Equal("`ab`", PrShown.Name("a\u200d\u200cb"));
     }
 }

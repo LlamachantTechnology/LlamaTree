@@ -6,7 +6,9 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 // What the checks of a pull request come to, worked out from one reading of it (PrSnapshot, and what was read
 // beside it, PrObservation). Nothing here asks GitHub anything, looks at a clock of its own or does anything about
 // what it finds. A check's name, a workflow's name and every other word of GitHub's are data: they are compared
-// whole and shown through GitHubJson.Shown, and nothing is read out of them.
+// whole, and nothing is read out of them. Each has a form to show beside the one to compare (Shown, WorkflowShown,
+// ProducerShown, DisagreementsShown: PrShown.Name, a code span with nothing unseen in it), which is the only form
+// that is put on a page or into a sentence; the other is for comparing alone.
 
 /// <summary>
 /// What one check, or one thing that is required, comes to on the pull request's head. Each is itself, and only
@@ -207,8 +209,8 @@ internal sealed record PrCheckFact(string Key, string Source, string Producer, s
     /// <summary>The digest of its name as GitHub gave it, where every delivery of it has one and the same; null where that is not known. What a name is compared by: <see cref="Name"/> is the name made fit to show.</summary>
     public string? NameDigest { get; init; }
     /// <summary><see cref="Workflow"/> and <see cref="Producer"/> as they may be shown (<see cref="PrShown.Name"/>). The two themselves are GitHub's text as it came, for comparing, and are never put on a page or into a sentence.</summary>
-    public string WorkflowShown { get; init; } = "";
-    public string ProducerShown { get; init; } = "";
+    public string WorkflowShown => Workflow == null ? "" : PrShown.Name(Workflow);
+    public string ProducerShown => Producer == null ? "" : PrShown.Name(Producer);
     /// <summary><see cref="Name"/> as it is put into a sentence or shown to a person (<see cref="PrShown.Name"/>): the name itself is data to compare, and is someone else's text.</summary>
     public string Shown => PrShown.Name(Name);
 }
@@ -347,5 +349,5 @@ internal sealed record PrChecksDecision(string State, string Reason, IReadOnlyLi
 internal sealed record PrUnstartedRun(string RunId, int Attempt, string? Workflow, string? Event)
 {
     /// <summary><see cref="Workflow"/> as it may be shown (<see cref="PrShown.Name"/>).</summary>
-    public string WorkflowShown { get; init; } = "";
+    public string WorkflowShown => Workflow == null ? "" : PrShown.Name(Workflow);
 }

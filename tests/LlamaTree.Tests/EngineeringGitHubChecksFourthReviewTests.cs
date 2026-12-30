@@ -248,9 +248,11 @@ public class EngineeringGitHubChecksFourthReviewTests
     public void Every_name_of_GitHubs_in_the_decision_has_a_form_to_show_beside_the_one_to_compare()
     {
         var hostile = ShownAsserts.Hostile(1);
+        // Who made a check is known by a word without blanks.
+        const string maker = "[x](//evil.example)<img/src=x>`@admin`";
         var c = new ChecksCase().Run("9001", 1, Done, Bad, workflow: hostile, workflowId: "wf-x").Job("11", "test", "9001", 1, Done, Bad)
             .Run("9002", 1, Done, PrConclusion.StartupFailure, workflow: hostile, workflowId: "wf-y")
-            .Check("31", "ext", Done, Bad, producer: hostile).HostRequires("test").ProjectExpects(hostile);
+            .Check("31", "ext", Done, Bad, producer: maker).HostRequires("test").ProjectExpects(hostile);
 
         var d = c.Decide();
 
@@ -259,8 +261,9 @@ public class EngineeringGitHubChecksFourthReviewTests
         Assert.Equal(PrShown.Name(hostile), job.WorkflowShown);
         ShownAsserts.Inert(job.WorkflowShown);
         var ext = d.Named("ext");
-        Assert.Equal(hostile, ext.Producer);
-        Assert.Equal(PrShown.Name(hostile), ext.ProducerShown);
+        Assert.Equal(maker, ext.Producer);
+        Assert.Equal(PrShown.Name(maker), ext.ProducerShown);
+        ShownAsserts.Inert(ext.ProducerShown);
         var unstarted = Assert.Single(d.Unstarted);
         Assert.Equal(hostile, unstarted.Workflow);
         Assert.Equal(PrShown.Name(hostile), unstarted.WorkflowShown);
@@ -283,7 +286,7 @@ public class EngineeringGitHubChecksFourthReviewTests
     public void A_name_with_the_shape_of_a_credential_is_left_out_of_what_is_shown()
     {
         var token = ShownAsserts.FakeToken;
-        var c = new ChecksCase().Run("9001", 1, Done, Bad, workflow: "deploy " + token).Job("11", "build " + token, "9001", 1, Done, Bad).HostRequires("build " + token);
+        var c = new ChecksCase().Run("9001", 1, Done, Bad, workflow: "deploy " + token, workflowId: "wf-x").Job("11", "build " + token, "9001", 1, Done, Bad).HostRequires("build " + token);
 
         var d = c.Decide();
 
@@ -306,8 +309,6 @@ public class EngineeringGitHubChecksFourthReviewTests
     [InlineData(0x0B)]
     [InlineData(0x0C)]
     [InlineData(0x0D)]
-    [InlineData(0x1C)]
-    [InlineData(0x1F)]
     [InlineData(0x85)]
     [InlineData(0xA0)]
     [InlineData(0x2028)]
@@ -320,6 +321,19 @@ public class EngineeringGitHubChecksFourthReviewTests
         Assert.Equal(GitHubJson.Shown(text, 100), PrShown.Fold(text));
         Assert.Equal("a b", PrShown.Fold(text));
         Assert.Equal("`a b`", PrShown.Name(text));
+    }
+
+    [Fact]
+    public void What_is_not_seen_is_folded_away_as_the_reader_folds_it_for_every_character_there_is_but_the_end_of_a_line_and_the_joiners()
+    {
+        // One rule: the reader's. The two differ only where they are meant to: the end of a line is kept here (a quotation has lines), and the reader keeps the joiners in a text.
+        for (var c = 0; c <= 0x10FFFF; c++)
+        {
+            // (And two this folds away that the reader shows: the character that stands for what could not be read, and the selectors of an emoji's form.)
+            if (c is '\n' or 0x200C or 0x200D or 0xFFFD or 0xFE0E or 0xFE0F || c is >= 0xD800 and <= 0xDFFF) continue;
+            var text = "a" + char.ConvertFromUtf32(c) + "b";
+            Assert.True(GitHubJson.Shown(text, 100) == PrShown.Fold(text), $"U+{c:X4}");
+        }
     }
 
     [Fact]

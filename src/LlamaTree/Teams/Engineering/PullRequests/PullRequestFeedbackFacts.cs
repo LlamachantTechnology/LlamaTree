@@ -269,8 +269,8 @@ internal sealed record PrFeedbackItem(FeedbackRef Ref, string AuthorId, string A
     /// <summary>What it is known by whatever it says now and whichever head it is on: a digest of the link, its kind and GitHub's id.</summary>
     public string Identity { get; init; } = "";
     /// <summary><see cref="Path"/> and <see cref="File"/> as they may be shown (<see cref="PrShown.Name"/>); "" where there is none. The two themselves are GitHub's text as it came, for comparing and for git, and are never put on a page or into a sentence.</summary>
-    public string PathShown { get; init; } = "";
-    public string FileShown { get; init; } = "";
+    public string PathShown => Path == null ? "" : PrShown.Name(Path);
+    public string FileShown => File == null ? "" : PrShown.Name(File);
     /// <summary>How many comments of the reviewers the person named are on it, and how many comments of anyone on it are not among <see cref="Quoted"/>.</summary>
     public int NamedComments { get; init; }
     public int QuotedMore { get; init; }

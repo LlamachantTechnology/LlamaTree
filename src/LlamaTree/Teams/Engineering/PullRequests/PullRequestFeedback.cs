@@ -36,8 +36,21 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// of comments cut short beside threads read whole (<see cref="PrObservation.ReviewCommentsNotRead"/>): a thread all
 /// of whose comments were read is whole. It does for a list of threads cut short where every comment that was read
 /// is in a listed thread. Of reviews cut short nothing accounts, and nothing is proposed.
+/// While any listed thread's first comment was not read (where it is and who wrote it are then not known: it may be
+/// another named reviewer's on the same lines), nothing is proposed either.
 /// Requests of different reviewers in one hunk of a file are one question for the lead whichever side of the diff
-/// each is on. Anything short of that is shown, asked about or left, with why.
+/// each is on, and so is a thread more than one named reviewer wrote on. Anything short of that is shown, asked
+/// about or left, with why.
+/// </para>
+/// <para>
+/// What a named reviewer asked last may take back what they asked first, and that is not read out of words here. So
+/// a proposal carries the latest words of every thread in it before the first and those between, and says how many
+/// comments it does not carry (<see cref="PrTaskProposal.NotCarried"/>); and a thread with more comments of the
+/// named reviewers than one piece carries (<see cref="MaxQuotedPerItem"/>), or a run of changed lines with more
+/// threads than a proposal carries the latest words of (<see cref="MaxQuoted"/>), is no proposal at all: it is the
+/// lead's to read whole (<see cref="PrFeedbackReason.LongThread"/>), with every comment counted. A comment last
+/// changed by another account than its author's, or hidden on GitHub, is not a named reviewer's word: it is shown
+/// beside with why (<see cref="PrFeedbackAsk.Marked"/>).
 /// </para>
 /// <para>
 /// The request is what the named reviewers wrote, and nothing else: a thread's version, a proposal's key and a
@@ -68,10 +81,19 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// <para>
 /// The words themselves decide nothing that lets anything through. They are carried as quoted text
 /// (<see cref="PrQuoted"/>). A few marks of form are looked at, and each can only make an item something a person
-/// is asked about instead of a draft: GitHub's suggestion block, a closing question mark, and something with the
-/// shape of a credential in it. What its words touch on is carried as a label for the person
+/// is asked about instead of a draft: a closing question mark, something with the shape of a credential in it, and
+/// GitHub's suggestion block in a review that requests nothing. In a review that requests changes a suggestion
+/// block is part of the request like any other words: it is only ever quoted, and is never applied as given. What its words touch on is carried as a label for the person
 /// (<see cref="PrMention"/>) and decides nothing: it is no filter. What keeps a comment from getting something done
 /// is that its words are only quoted, the scope, the guarded files, and the person's choice.
+/// </para>
+/// <para>
+/// Every text is bounded before it is looked through for a credential's shape (<see cref="PrShown.MaxLooked"/>), by
+/// a detector whose every look ends in a time that grows with the text and no faster. Should the detector fail on a
+/// text all the same, that one text is left out and counted, a named reviewer's is for a person
+/// (<see cref="PrFeedbackReason.CredentialUnknown"/>), and everything else is sorted as it would have been: one
+/// stranger's comment, the description or one piece that can't be made never stops a named reviewer's request or
+/// loses the sorting.
 /// </para>
 /// <para>
 /// Whoever can comment cannot stop the named reviewers' requests by writing a great deal: the pieces of the named
@@ -151,6 +173,9 @@ internal static partial class PullRequestFeedback
         PrFeedbackReason.UnknownState => "What kind of review it was made in isn't known, or it is not by that review's author.",
         PrFeedbackReason.Incomplete => "Not all of the feedback was read, so what else was said about it isn't known.",
         PrFeedbackReason.Malformed => "It could not be read.",
+        PrFeedbackReason.LongThread => "The reviewers you named wrote more on it than a proposal carries. What was asked last may take back what was asked first, and that is not read out of words here: all of it has to be read before anything is done.",
+        PrFeedbackReason.EditedByAnother => "The comment it begins with was last changed by another account than its author's: it is not taken to be the reviewer's own words.",
+        PrFeedbackReason.Minimized => "The comment it begins with is hidden on GitHub (minimised): it is not taken to be a request that stands.",
         PrFeedbackReason.UntrustedAuthor => "It is by someone who is not one of the reviewers you named.",
         PrFeedbackReason.NoLocation => "It asks for a change and is on no line: which files it is about has to be said.",
         PrFeedbackReason.LocationUnknown => "It is not shown to be on lines the change has now.",
@@ -164,7 +189,7 @@ internal static partial class PullRequestFeedback
         PrFeedbackReason.Question => "It is a question.",
         PrFeedbackReason.Suggestion => "It is a suggestion, in a review that requests nothing.",
         PrFeedbackReason.Remark => "It is a remark, in a review that requests nothing.",
-        PrFeedbackReason.Contradiction => "More than one reviewer requests a change in the same run of changed lines. Which is to be done has to be decided first.",
+        PrFeedbackReason.Contradiction => "More than one reviewer requests a change in the same run of changed lines, or wrote on the same thread. Which is to be done has to be decided first.",
         PrFeedbackReason.Acknowledgement => "It is an approval.",
         PrFeedbackReason.VerdictOnly => "It is the review itself, with no words of its own: what it asks for is in its comments.",
         _ => "It is a general comment: shown, and no request.",
@@ -182,13 +207,18 @@ internal static partial class PullRequestFeedback
     private static bool AFile(string? path) => FactRules.Path(path) && !path!.EndsWith('/');
 
     private sealed record Piece(FeedbackRef Ref, GitHubAuthor Author, string? ReviewState, string? Commit, string? Path, string? Side, int? Line, string Located, string? File, string? Group, bool? Resolved, bool? Outdated,
-        string Class, string Disposition, string Reason, PrFeedbackSeen Seen, string? Source, IReadOnlyList<PrQuoted> Quoted, IReadOnlyList<PrQuoted> Asked, IReadOnlyList<PrQuoted> Also, IReadOnlyList<string> Flags);
+        string Class, string Disposition, string Reason, PrFeedbackSeen Seen, string? Source, IReadOnlyList<PrQuoted> Quoted, IReadOnlyList<PrQuoted> Asked, IReadOnlyList<PrQuoted> Also, IReadOnlyList<string> Flags)
+    {
+        /// <summary>GitHub's number for every named reviewer whose words are part of it, and how many comments of anyone on it are not among <see cref="Quoted"/>.</summary>
+        public IReadOnlyList<string> Reviewers { get; init; } = [];
+        public int More { get; init; }
+    }
 
     /// <summary>A piece that could not be read: recorded, asked of a person, and never anything more.</summary>
-    private static Piece Unread(string kind, string id)
+    private static Piece Unread(string kind, string id, GitHubAuthor? by = null)
     {
         var version = Canonical.Digest("prFeedback.malformed", new JsonObject { ["kind"] = kind, ["id"] = id });
-        return new(new(kind, id, version), GitHubAuthor.None, null, null, null, null, null, PrLocated.Unknown, null, null, null, null, PrFeedbackClass.Unknown, PrFeedbackDisposition.AskPerson, PrFeedbackReason.Malformed,
+        return new(new(kind, id, version), by ?? GitHubAuthor.None, null, null, null, null, null, PrLocated.Unknown, null, null, null, null, PrFeedbackClass.Unknown, PrFeedbackDisposition.AskPerson, PrFeedbackReason.Malformed,
             new(kind, id, version, null, null, "none", 0, false), null, [], [], [], []);
     }
 
@@ -220,10 +250,6 @@ internal static partial class PullRequestFeedback
         // Whether reading again can help is the reader's word for each source.
         bool Later(PrSourceStatus u) => PullRequestChecks.ClearsByReadingAgain(u, o);
         var readingAgainHelps = unread.Where(u => u.Source != PrSource.Conversation).All(Later);
-        IReadOnlyList<string> notRead = [.. unread.Select(u => $"{u.Source} ({u.Reason ?? u.State}): "
-            + (u.Source == PrSource.Conversation ? "comments on no line were not all read; no request is among those, and nothing is held back for it."
-                : Later(u) ? "not read whole this time. A request whose review, thread or comments could not all be accounted for is not proposed until it is read again."
-                : "not read whole, and reading again will not change that (there is more than one reading reads, or GitHub does not answer it to this account). A request whose review, thread or comments could not all be accounted for is not proposed: what is missing could be a named reviewer's later word, so a person has to read it on GitHub."))];
 
         var (reason, why) = s.Lifecycle == PrLifecycle.Merged ? (PrChecksReason.Merged, "The pull request was merged.")
             : s.Lifecycle != PrLifecycle.Open ? (PrChecksReason.Closed, "The pull request was closed.")
@@ -239,6 +265,13 @@ internal static partial class PullRequestFeedback
         static List<string> Paths(IReadOnlyList<string>? paths) => [.. (paths ?? []).Where(FactRules.Path).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
         var project = settings?.Project is { Never: not null, NamedOnly: not null } named ? named : null;
         var (bots, trusted, scope, exclusions) = (Ids(settings?.BotIds), Ids(settings?.TrustedReviewers), Paths(settings?.Scope), Paths(settings?.Exclusions ?? PrFeedbackSettings.DefaultExclusions));
+
+        // What GitHub says of single comments beside their words: one last changed by another account than its author's, or hidden there, is not a named reviewer's word.
+        var marked = (ask.Marked ?? []).Where(m => m is { CommentId: not null } && (m.EditedByAnother || m.Minimized)).GroupBy(m => m.CommentId, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => (Edited: g.Any(m => m.EditedByAnother), Hidden: g.Any(m => m.Minimized)), StringComparer.Ordinal);
+        string? NotTheirs(GitHubReviewComment c) => !marked.TryGetValue(c.Id, out var fact) ? null
+            : fact.Edited ? "It was last changed by another account than its author's: it is not taken to be their own words, and is no part of what is asked."
+            : "It is hidden on GitHub (minimised): it is no part of what is asked.";
 
         // ---- the change's own files, gone by only for this very head and base
         var files = ask.Changes is { Files: not null } changes && changes.Head == head && changes.Base == s.Base ? changes.Files.Where(f => f is { Hunks: not null } && AFile(f.Path)).ToList() : null;
@@ -279,8 +312,8 @@ internal static partial class PullRequestFeedback
         var conversation = Readable(o.Conversation, c => c.Id, c => Read(c.Author, c.Body), FeedbackKind.Comment, true);
         var threads = Readable(o.Threads, t => t.Id, t => t.CommentIds != null && t.Version != null, FeedbackKind.Thread, true);
 
-        string Shown(GitHubAuthor author) => GitHubJson.ShownName(author.Login, 100) is { Length: > 0 } name ? name : "(no name)";
-        PrQuoted Quote(string from, GitHubAuthor author, GitHubBody body, string? path = null, int? line = null) => PrQuoted.Of(from, body.Text, body.Digest, body.Cut, path, line, author: author, trusted: trusted.Contains(author.Id));
+        PrQuoted Quote(string from, GitHubAuthor author, GitHubBody body, string? path = null, int? line = null, string? note = null) =>
+            PrQuoted.Of(from, body.Text, body.Digest, body.Cut, path, line, author: author, trusted: trusted.Contains(author.Id)) with { Note = note };
 
         // ---- threads of comments on lines
         var threaded = new HashSet<string>(StringComparer.Ordinal);
@@ -298,7 +331,9 @@ internal static partial class PullRequestFeedback
         if (!commentsWhole && threadsWhole) try { unreadComments = o.ReviewCommentsNotRead; } catch (Exception ex) when (ex is not OutOfMemoryException) { }
         // Every draft rests on the reviews read whole, and on every comment on a line being in a thread that was listed: the comments whole or each one left unread known by its
         // thread, and no comment that was read in no listed thread while the list of threads was cut (then there is a thread nobody listed, which may be another reviewer's on the same lines).
-        var requestsRead = reviewsWhole && (commentsWhole || unreadComments != null) && (threadsWhole || commentsWhole && comments.Keys.All(inThreads.Contains));
+        // And on every listed thread's first comment being among what was read: of a thread without it, neither where it is nor who began it is known.
+        var requestsRead = reviewsWhole && (commentsWhole || unreadComments != null) && (threadsWhole || commentsWhole && comments.Keys.All(inThreads.Contains))
+            && threads.Values.All(t => (t.RootCommentId ?? t.CommentIds.FirstOrDefault(id => id != null)) is { } first && comments.ContainsKey(first));
         Piece Thread(GitHubThread t)
         {
             var ids = t.CommentIds.Where(id => id != null).ToList();
@@ -310,8 +345,10 @@ internal static partial class PullRequestFeedback
             var reviewState = review?.State;
             var (path, side, line) = (AFile(root?.Path) ? root!.Path : null, root?.Side is "LEFT" or "RIGHT" ? root.Side : null, root?.Line is > 0 ? root.Line : null);
             // The request is what the named reviewers wrote. Beside them only LlamaTree's own answer counts for anything: what anyone else wrote is shown, and changes nothing.
-            var asked = found.Where(c => c != null && trusted.Contains(c.Author.Id)).Select(c => c!).ToList();
-            var also = found.Where(c => c != null && !trusted.Contains(c.Author.Id)).Select(c => c!).ToList();
+            // A comment of theirs that GitHub says was last changed by another account, or is hidden, is not their word: it is shown beside like anyone else's, with why.
+            var asked = found.Where(c => c != null && trusted.Contains(c.Author.Id) && NotTheirs(c) == null).Select(c => c!).ToList();
+            var also = found.Where(c => c != null && !asked.Contains(c)).Select(c => c!).ToList();
+            var notTheirs = root != null && trusted.Contains(author.Id) ? NotTheirs(root) : null;
             var self = bots.Contains(author.Id);
             // A thread read cut short is whole for this only where everything it did not list is at hand and none of it is by a named reviewer or by LlamaTree itself:
             // then the request is what was listed. Otherwise their later word, or LlamaTree's own answer, may be in what was not weighed.
@@ -384,6 +421,7 @@ internal static partial class PullRequestFeedback
                 : @class == PrFeedbackClass.Suggestion ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Suggestion)
                 : @class == PrFeedbackClass.Remark ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Remark)
                 : !trusted.Contains(author.Id) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.UntrustedAuthor)
+                : notTheirs != null ? (PrFeedbackDisposition.AskPerson, marked[root.Id].Edited ? PrFeedbackReason.EditedByAnother : PrFeedbackReason.Minimized)
                 : approvedPast ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.ReviewSuperseded)
                 : credential ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.CredentialShape)
                 : credentialUnknown ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.CredentialUnknown)
@@ -409,20 +447,32 @@ internal static partial class PullRequestFeedback
                 ["asked"] = new JsonArray([.. asked.Select(c => (JsonNode)new JsonObject { ["id"] = c.Id, ["body"] = c.Body.Digest })]),
             });
             var bodies = Canonical.Digest("prFeedback.bodies", new JsonArray([.. found.Select(c => (JsonNode)new JsonObject { ["id"] = c?.Id, ["body"] = c?.Body.Digest })]));
-            PrQuoted Of(GitHubReviewComment c) => Quote(PrQuotedFrom.ReviewComment, c.Author, c.Body, AFile(c.Path) ? c.Path : null, c.Line);
+            PrQuoted Of(GitHubReviewComment c) => Quote(PrQuotedFrom.ReviewComment, c.Author, c.Body, AFile(c.Path) ? c.Path : null, c.Line, trusted.Contains(c.Author.Id) ? NotTheirs(c) : null);
+            // What is shown of the thread: where it began and how it ended, before anything between.
+            var read = found.Where(c => c != null).Select(c => c!).ToList();
+            var shown = read.Count <= MaxQuotedPerItem ? read : [read[0], .. read.Skip(read.Count - (MaxQuotedPerItem - 1))];
             return new(new(FeedbackKind.Thread, t.Id, version), author, reviewState, root?.Commit, path, side, line, located, file, group, t.Resolved, t.Outdated, @class, disposition, because,
                 new(FeedbackKind.Thread, t.Id, version, t.Resolved, reviewState, bodies, ids.Count, answered), address != null && rootId != null && Numbered(rootId) ? $"{address}#discussion_r{rootId}" : null,
-                [.. found.Where(c => c != null).Take(MaxQuotedPerItem).Select(c => Of(c!))], [.. asked.Take(MaxQuotedPerItem).Select(Of)], [.. also.Take(MaxQuotedPerItem).Select(Of)], flags);
+                [.. shown.Select(Of)], [.. asked.Select(Of)], [.. also.Take(MaxQuotedPerItem).Select(Of)], flags)
+            {
+                Reviewers = [.. asked.Select(c => c.Author.Id).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)], More = read.Count - shown.Count,
+            };
         }
 
-        void Add(string kind, string id, Func<Piece> make)
+        // How many of the pieces that could not be made are known to be by someone the person did not name, and are no thread: those take nothing away.
+        var malformedByOthers = 0;
+        void Add(string kind, string id, GitHubAuthor? by, Func<Piece> make)
         {
             try { pieces.Add(make()); }
-            // One piece that is not of the shape that is read is recorded as that. The others are still sorted.
+            // One piece that can't be made, whatever the cause, is recorded as that, with whose it is where that is known. The others are still sorted. A thread, or a piece
+            // of a named reviewer, of LlamaTree itself or of nobody known, leaves the reading not whole (it may hold their later word); a review or a comment of the
+            // conversation by anyone else does not: anyone can write one, and that does not stop a named reviewer's request.
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 malformed++;
-                pieces.Add(Unread(kind, id));
+                var others = kind != FeedbackKind.Thread && by is { Id: not null } && by.Id != GitHubAuthor.Unknown && !trusted.Contains(by.Id) && !bots.Contains(by.Id);
+                if (others) malformedByOthers++;
+                pieces.Add(Unread(kind, id, others ? by : null));
             }
         }
 
@@ -431,12 +481,12 @@ internal static partial class PullRequestFeedback
             foreach (var id in t.CommentIds.Where(id => id != null)) threaded.Add(id);
             // What a cut thread did not list is the thread's own, and no piece beside it.
             if (beyond.GetValueOrDefault(t.Id) is { } rest) foreach (var c in rest) threaded.Add(c.Id);
-            Add(FeedbackKind.Thread, t.Id, () => Thread(t));
+            Add(FeedbackKind.Thread, t.Id, null, () => Thread(t));
         }
 
         // ---- comments on lines that are in no thread that was read: kept, and never acted on
         foreach (var c in comments.Values.Where(c => !threaded.Contains(c.Id)))
-            Add(FeedbackKind.ReviewComment, c.Id, () =>
+            Add(FeedbackKind.ReviewComment, c.Id, c.Author, () =>
             {
                 var version = Canonical.Digest("prFeedback.reviewComment", new JsonObject { ["body"] = c.Body.Digest, ["commit"] = c.Commit });
                 var quoted = Quote(PrQuotedFrom.ReviewComment, c.Author, c.Body, AFile(c.Path) ? c.Path : null, c.Line);
@@ -447,7 +497,7 @@ internal static partial class PullRequestFeedback
 
         // ---- reviews: the verdict, and the review's own words
         foreach (var r in reviews.Values)
-            Add(FeedbackKind.Review, r.Id, () =>
+            Add(FeedbackKind.Review, r.Id, r.Author, () =>
             {
                 var words = r.Body.Text.Length > 0;
                 // The same reviewer's later verdict is the one that stands. A review that only comments changes no verdict.
@@ -481,7 +531,7 @@ internal static partial class PullRequestFeedback
 
         // ---- the conversation: shown, and by default no request
         foreach (var c in conversation.Values)
-            Add(FeedbackKind.Comment, c.Id, () =>
+            Add(FeedbackKind.Comment, c.Id, c.Author, () =>
             {
                 var version = Canonical.Digest("prFeedback.comment", new JsonObject { ["body"] = c.Body.Digest, ["updatedAt"] = c.UpdatedAt is { } at ? FactRules.Time(at) : null });
                 var self = bots.Contains(c.Author.Id);
@@ -495,11 +545,11 @@ internal static partial class PullRequestFeedback
 
         // ---- a reading with a piece that can't be read, or with more pieces of the named reviewers than are listed, is not whole: nothing is drafted from it.
         // What others wrote is listed after, as far as there is room, and by itself takes nothing away: anyone can comment, and that does not stop a named reviewer's request.
-        bool Named1(Piece p) => trusted.Contains(p.Author.Id) || bots.Contains(p.Author.Id) || p.Asked.Count > 0 || p.Reason == PrFeedbackReason.Malformed;
+        bool Named1(Piece p) => trusted.Contains(p.Author.Id) || bots.Contains(p.Author.Id) || p.Asked.Count > 0 || p.Reason == PrFeedbackReason.Malformed && p.Author.Id == GitHubAuthor.Unknown;
         var byNamed = pieces.Count(Named1);
         var more = Math.Max(0, pieces.Count - MaxItems);
         var moreByOthers = Math.Min(more, pieces.Count - byNamed);
-        if (malformed > 0 || more > moreByOthers)
+        if (malformed > malformedByOthers || more > moreByOthers)
         {
             (complete, requestsRead) = (false, false);
             pieces = [.. pieces.Select(p => p.Disposition == PrFeedbackDisposition.Propose ? p with { Disposition = PrFeedbackDisposition.AskPerson, Reason = PrFeedbackReason.Incomplete } : p)];
@@ -525,9 +575,16 @@ internal static partial class PullRequestFeedback
             joined.Add((reached, of));
         }
         var groups = joined.OrderBy(g => g.Runs.Min(StringComparer.Ordinal), StringComparer.Ordinal).Select(g => InOrder(g.Of).ToList()).ToList();
-        var opposed = groups.Where(g => g.Select(p => p.Author.Id).Distinct(StringComparer.Ordinal).Count() > 1).ToList();
+        // Every named reviewer whose words are in a group: whoever began each thread, and whoever of them wrote on it after.
+        static IReadOnlyList<string> By(List<Piece> g) => [.. g.SelectMany(p => p.Reviewers.Append(p.Author.Id)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+        var opposed = groups.Where(g => By(g).Count > 1).ToList();
+        // More of one reviewer's words than a proposal carries: a thread with more comments of theirs than one piece carries, or more threads than a proposal carries the latest words of.
+        // Their latest word may take back their first, which is not read out of words here: all of it goes to the lead, counted, and none of it to a writer.
+        var lengthy = groups.Except(opposed).Where(g => g.Count > MaxQuoted || g.Any(p => p.Asked.Count > MaxQuotedPerItem)).ToList();
         var against = opposed.SelectMany(g => g).Select(p => p.Ref).ToHashSet();
-        pieces = [.. pieces.Select(p => against.Contains(p.Ref) ? p with { Disposition = PrFeedbackDisposition.AskLead, Reason = PrFeedbackReason.Contradiction } : p)];
+        var beyond1 = lengthy.SelectMany(g => g).Select(p => p.Ref).ToHashSet();
+        pieces = [.. pieces.Select(p => against.Contains(p.Ref) ? p with { Disposition = PrFeedbackDisposition.AskLead, Reason = PrFeedbackReason.Contradiction }
+            : beyond1.Contains(p.Ref) ? p with { Disposition = PrFeedbackDisposition.AskLead, Reason = PrFeedbackReason.LongThread } : p)];
 
         // ---- how each differs from when it was last seen
         var previous = ask.Previous?.Where(p => p is { Kind: not null, Id: not null, Version: not null }).GroupBy(p => p.Kind + "\n" + p.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
@@ -546,8 +603,8 @@ internal static partial class PullRequestFeedback
         string Identity(FeedbackRef f) => Canonical.Digest("prFeedback.identity", new JsonObject { ["link"] = s.Link, ["kind"] = f.Kind, ["id"] = f.Id });
         // What is listed: what something is to be done about first, then the rest, each in the one order.
         var listed = InOrder(pieces.OrderBy(p => Named1(p) ? 0 : 1).ThenBy(p => Rank(p.Disposition)).ThenBy(p => p.Ref.Kind, StringComparer.Ordinal).ThenBy(p => p.Ref.Id.Length).ThenBy(p => p.Ref.Id, StringComparer.Ordinal).Take(MaxItems));
-        var items = listed.Select(p => new PrFeedbackItem(p.Ref, p.Author.Id, Shown(p.Author), trusted.Contains(p.Author.Id), p.ReviewState, p.Commit, p.Commit == null ? null : p.Commit == head, p.Path, p.Side, p.Line, p.Located, p.File,
-            p.Resolved, p.Outdated, p.Class, p.Disposition, p.Reason, WhyOf(p.Reason), Change(p), p.Seen, p.Source, p.Quoted) { Mentions = p.Flags, Identity = Identity(p.Ref) }).ToList();
+        var items = listed.Select(p => new PrFeedbackItem(p.Ref, p.Author.Id, PrShown.Name(p.Author.Login), trusted.Contains(p.Author.Id), p.ReviewState, p.Commit, p.Commit == null ? null : p.Commit == head, p.Path, p.Side, p.Line, p.Located, p.File,
+            p.Resolved, p.Outdated, p.Class, p.Disposition, p.Reason, WhyOf(p.Reason), Change(p), p.Seen, p.Source, p.Quoted) { Mentions = p.Flags, Identity = Identity(p.Ref), NamedComments = p.Asked.Count, QuotedMore = p.More }).ToList();
         bool WasRead(string kind) => kind switch
         {
             FeedbackKind.Review => Whole(PrSource.Reviews),
@@ -569,16 +626,26 @@ internal static partial class PullRequestFeedback
             var known = (ask.Known ?? []).Where(k => k != null).ToHashSet(StringComparer.Ordinal);
             static JsonArray Refs(IEnumerable<FeedbackRef> refs) => new([.. refs.Select(f => (JsonNode)new JsonObject { ["kind"] = f.Kind, ["id"] = f.Id, ["version"] = f.Version })]);
             var fingerprint = s.Fingerprint;
-            foreach (var group in groups.Except(opposed))
+            foreach (var group in groups.Except(opposed).Except(lengthy))
             {
+                // What is carried of what was asked: the latest word of every thread first (they all fit: there are no more threads than are carried), then where each began,
+                // then what is between, as far as there is room; shown in the order it was written, thread by thread. What is not carried is counted and said.
+                var words = group.SelectMany((p, piece) => p.Asked.Select((q, at) => (Piece: piece, At: at, Quote: q, Rank: at == p.Asked.Count - 1 ? 0 : at == 0 ? 1 : 2))).ToList();
+                var carried = words.OrderBy(w => w.Rank).ThenBy(w => w.Piece).ThenBy(w => w.At).Take(MaxQuoted).OrderBy(w => w.Piece).ThenBy(w => w.At).Select(w => w.Quote).ToList();
+                var notCarried = words.Count - carried.Count;
+                var beside = new List<string>();
+                if (s.Draft) beside.Add("The pull request is a draft: whether anything is done for a draft is for whoever takes this up to decide.");
+                if (notCarried > 0) beside.Add($"{notCarried.ToString(System.Globalization.CultureInfo.InvariantCulture)} of the comments the reviewers you named wrote on these threads are not carried here (the latest of each thread is, then the first, then those between as far as there is room). They are on GitHub, where the sources lead.");
                 var key = Canonical.Digest("prTaskProposal", new JsonObject { ["link"] = s.Link, ["head"] = head, ["base"] = s.Base, ["feedback"] = Refs(group.Select(p => p.Ref)) });
                 IReadOnlyList<string> members = [.. group.Select(p => Identity(p.Ref))];
-                proposals.Add(new(key, s.Link, head, s.Base, fingerprint, [.. group.Select(p => p.Ref)], [.. group.Select(p => p.Author.Id).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)],
-                    [.. group.Select(p => p.File!).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)], exclusions, [.. group.Select(p => p.Source).OfType<string>().Take(MaxQuoted)],
-                    [.. group.SelectMany(p => p.Asked).Take(MaxQuoted)], [PrProposalNeeds.ObservableChange, PrProposalNeeds.AcceptanceCriteria], !known.Contains(key))
+                var permitted = group.Select(p => p.File!).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+                proposals.Add(new(key, s.Link, head, s.Base, fingerprint, [.. group.Select(p => p.Ref)], By(group),
+                    permitted, exclusions, [.. group.Select(p => p.Source).OfType<string>().Take(MaxQuoted)],
+                    carried, [PrProposalNeeds.ObservableChange, PrProposalNeeds.AcceptanceCriteria], !known.Contains(key))
                 {
                     Identity = Canonical.Digest("prTaskProposal.identity", new JsonObject { ["link"] = s.Link, ["members"] = FactRules.Set(members.Distinct(StringComparer.Ordinal)) }),
                     Members = members, Carried = members.Any(known.Contains), AlsoSaid = [.. group.SelectMany(p => p.Also).Take(MaxQuoted)],
+                    PermittedFilesShown = [.. permitted.Select(PrShown.Name)], Draft = s.Draft, NotCarried = notCarried, Notes = beside,
                 });
             }
             PrDecisionRequest Request(string to, string code, IReadOnlyList<FeedbackRef> refs)
@@ -586,7 +653,14 @@ internal static partial class PullRequestFeedback
                 var key = Canonical.Digest("prDecisionRequest", new JsonObject { ["link"] = s.Link, ["head"] = head, ["base"] = s.Base, ["to"] = to, ["reason"] = code, ["feedback"] = Refs(refs) });
                 return new(key, to, code, [.. refs.Take(MaxRequestRefs)], WhyOf(code), !known.Contains(key)) { More = Math.Max(0, refs.Count - MaxRequestRefs) };
             }
-            requests.AddRange(opposed.Select(g => Request(PrDecisionRequest.Lead, PrFeedbackReason.Contradiction, [.. g.Select(p => p.Ref)])));
+            // For the lead: who of the named reviewers wrote on it, and how many comments of theirs there are in all, carried or not.
+            PrDecisionRequest ForLead(List<Piece> g, string code)
+            {
+                var (request, count) = (Request(PrDecisionRequest.Lead, code, [.. g.Select(p => p.Ref)]), g.Sum(p => p.Asked.Count));
+                return request with { Authors = By(g), Comments = count, Why = $"{request.Why} The reviewers you named wrote {count.ToString(System.Globalization.CultureInfo.InvariantCulture)} comments on it in all, and what is shown here of each thread is where it began and how it ended." };
+            }
+            requests.AddRange(opposed.Select(g => ForLead(g, PrFeedbackReason.Contradiction)));
+            requests.AddRange(lengthy.Select(g => ForLead(g, PrFeedbackReason.LongThread)));
             var person = pieces.Where(p => p.Disposition == PrFeedbackDisposition.AskPerson).ToList();
             // What is about the reading is asked once, with the pieces it is about; what is about one piece is asked of that piece.
             requests.AddRange(person.Where(p => Conditions.Contains(p.Reason)).GroupBy(p => p.Reason, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal)
@@ -597,13 +671,36 @@ internal static partial class PullRequestFeedback
         // The description: what whoever opened the pull request wrote of it. Quoted beside, flagged like a comment, and nothing is made of it.
         var description = o.Pull.Body is { Text: not null, Digest: not null } said ? said : null;
         if (moreByOthers > 0) why += $" {moreByOthers.ToString(System.Globalization.CultureInfo.InvariantCulture)} more pieces by people you did not name are not listed here; nothing a reviewer you named wrote was left out for them.";
-        var describedCredential = description is { Text.Length: > 0 } && PrShown.Credential(description.Text, description.Cut) != false;
+        // Whatever goes wrong with it, the description never loses the sorting: it is then left out whole, counted, and labelled as something that may have a credential in it.
+        var (describedCredential, described) = (false, (PrQuoted?)null);
+        IReadOnlyList<string> describedMentions = [];
+        if (description is { Text.Length: > 0 })
+            try
+            {
+                describedCredential = PrShown.Credential(description.Text, description.Cut) != false;
+                described = PrQuoted.Of(PrQuotedFrom.Description, description.Text, description.Digest, description.Cut, trusted: false);
+                describedMentions = PrMention.In(description.Text, describedCredential);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                (describedCredential, described, describedMentions) = (true, new(PrQuotedFrom.Description, RecordRedaction.Mark, description.Digest, true, Redacted: 1, Trusted: false), [PrMention.Secrets]);
+            }
+        if (s.Draft) why += " The pull request is a draft.";
+        // What is said of each source that was not read whole. Beside a proposal it never says that nothing is proposed: what is proposed was accounted for all the same.
+        var proposed = proposals.Count > 0;
+        IReadOnlyList<string> notRead = [.. unread.Select(u => $"{u.Source} ({u.Reason ?? u.State}): "
+            + (u.Source == PrSource.Conversation ? "comments on no line were not all read; no request is among those, and nothing is held back for it."
+                : Later(u) ? "not read whole this time. " + (proposed ? "What is proposed here was accounted for all the same; a request that could not be is held back until it is read again."
+                    : "A request whose review, thread or comments could not all be accounted for is not proposed until it is read again.")
+                : "not read whole, and reading again will not change that (there is more than one reading reads, or GitHub does not answer it to this account). "
+                    + (proposed ? "What is proposed here was accounted for all the same; a request that could not be is held back: what is missing of it could be a named reviewer's later word, so a person has to read it on GitHub."
+                        : "A request whose review, thread or comments could not all be accounted for is not proposed: what is missing could be a named reviewer's later word, so a person has to read it on GitHub.")))];
         var heldBack = pieces.Any(p => p.Ref.Kind == FeedbackKind.Thread && p.Disposition == PrFeedbackDisposition.AskPerson && p.Reason == PrFeedbackReason.Incomplete);
         if ((!requestsRead || heldBack) && notRead.Any(x => !x.StartsWith(PrSource.Conversation, StringComparison.Ordinal))) why += (requestsRead ? " Something is held back" : " Nothing is proposed") + ", since not everything a request rests on was read: " + string.Join(" ", notRead.Where(x => !x.StartsWith(PrSource.Conversation, StringComparison.Ordinal)));
+        else if (!requestsRead && state == PrFeedbackState.Current && pieces.Any(p => p.Ref.Kind == FeedbackKind.Thread)) why += " Nothing is proposed: a listed thread's first comment is not among what was read, so where that thread is and who began it are not known, or a piece could not be read.";
         return new(state, reason, why, complete, s.Link, head, s.Base, s.Fingerprint, items, [.. proposals.Take(MaxProposals)], [.. requests.Take(MaxRequests)], gone)
         {
-            DescriptionRead = description != null, DescriptionMentions = PrMention.In(description?.Text, describedCredential),
-            Description = description is { Text.Length: > 0 } ? PrQuoted.Of(PrQuotedFrom.Description, description.Text, description.Digest, description.Cut, trusted: false) : null,
+            DescriptionRead = description != null, DescriptionMentions = describedMentions, Description = described, Draft = s.Draft,
             MoreItems = more, MoreByOthers = moreByOthers, MoreProposals = Math.Max(0, proposals.Count - MaxProposals), MoreRequests = Math.Max(0, requests.Count - MaxRequests), Malformed = malformed,
             RequestsRead = requestsRead, NotRead = notRead, ReadingAgainHelps = readingAgainHelps,
         };

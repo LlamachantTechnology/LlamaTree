@@ -9,7 +9,12 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// What each check that did not pass is taken to be: one function of what the checks came to
 /// (<see cref="PrChecksDecision"/>) and of what else there is to show it. It asks nobody anything, reads no log,
 /// takes no meaning from any message, comes to the same for the same evidence in whatever order it is given, and
-/// throws nothing. What nothing shows is <see cref="PrFailureKind.Unknown"/>.
+/// throws nothing. What nothing shows is <see cref="PrFailureKind.Unknown"/>. Nothing a job writes about itself
+/// empties the list or holds it up: an annotation is bounded before it is looked through for a credential's shape
+/// (<see cref="PrShown.MaxLooked"/>), one nothing can be said of is left out and counted, a check that can't be
+/// sorted is listed all the same as a failure nothing is known of (<see cref="PrRepairHold.NotSorted"/>), and where
+/// nothing could be sorted at all that is said (<see cref="PrTriage.Problem"/>): a list with no failures in it is
+/// only ever a decision with none.
 /// <para>
 /// In this order: a check GitHub says was cancelled or timed out did not get to say anything of the change
 /// (environment); one whose workflow run GitHub says could not be started is of how the checks are set up
@@ -55,9 +60,21 @@ internal static class PullRequestTriage
     public static PrTriage Sort(PrTriageAsk ask)
     {
         try { return Work(ask); }
-        // Nothing here is meant to throw. What was handed over in a shape nobody reads sorts nothing, and allows nothing.
-        catch (Exception ex) when (ex is not OutOfMemoryException) { return new(ask?.Decision?.Binding ?? "", false, []); }
+        // Nothing here is meant to throw. What was handed over in a shape nobody reads allows nothing, and is never an empty list that reads as "no failures":
+        // every check that did not pass is still listed, as one nothing is known of, and that nothing was sorted is said.
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            IReadOnlyList<PrFailureFact> listed = [];
+            try { listed = [.. (ask?.Decision?.Checks ?? []).Where(c => c is { Key: not null, Name: not null, State: not null } && c.State != PrCheckState.Passed).Select(c => Unsorted(c, ask!.Decision))]; }
+            catch (Exception again) when (again is not OutOfMemoryException) { }
+            return new(ask?.Decision?.Binding ?? "", false, listed) { Problem = "What was handed over could not be sorted. Nothing is known of what failed or why: this is not a list of every failure, and no failures listed does not mean there are none." };
+        }
     }
+
+    /// <summary>A check that could not be sorted: listed all the same, as a failure nothing is known of, for which nothing is planned.</summary>
+    private static PrFailureFact Unsorted(PrCheckFact c, PrChecksDecision d) =>
+        new(c.Key ?? "", c.Name ?? "", c.Producer ?? "", c.State ?? PrCheckState.Unknown, c.RequiredBy ?? PrRequiredBy.Unknown, PrFailureKind.Unknown, [], "What there is to show of this check could not be sorted: nothing is known of what kind of failure it is.",
+            false, PrRepairHold.NotSorted, null, null, Canonical.Digest("prFailure", new JsonObject { ["link"] = d.Link, ["head"] = d.Head, ["check"] = c.Key }), [], null, null, c.Tie ?? PrCheckTie.Unknown);
 
     private static bool Sorted(PrCheckFact c, string? head) =>
         c.State is PrCheckState.Failed or PrCheckState.Cancelled or PrCheckState.TimedOut or PrCheckState.ActionRequired
@@ -106,12 +123,12 @@ internal static class PullRequestTriage
 
     private static PrTriage Work(PrTriageAsk? ask)
     {
-        if (ask?.Decision is not { } d) return new("", false, []);
+        if (ask?.Decision is not { } d) return new("", false, []) { Problem = "No decision about the checks was handed over: nothing is sorted, and nothing is known of what failed." };
         var o = ask.Observation;
         var onBase = OnBase(ask.BaseChecks, d.Base);
         var annotationsWhole = (o?.Details ?? []).Any(x => x is { Source: PrDetail.Annotations, State: PrSourceState.Complete });
         var failures = new List<PrFailureFact>();
-        foreach (var c in (d.Checks ?? []).Where(c => c is { Key: not null, Name: not null, Deliveries: not null, State: not null } && Sorted(c, d.Head)))
+        PrFailureFact Of(PrCheckFact c)
         {
             var evidence = new SortedSet<string>(StringComparer.Ordinal);
             // The delivery it is of: the one that stands; or, where several stand, the one of them that failed, when it is one.
@@ -225,16 +242,22 @@ internal static class PullRequestTriage
                 .. notes.Where(a => a.Message != null).OrderBy(a => a.Path ?? "", StringComparer.Ordinal).ThenBy(a => a.StartLine ?? 0).ThenBy(a => a.Title ?? "", StringComparer.Ordinal).ThenBy(a => a.Message.Digest, StringComparer.Ordinal)
                     .Take(MaxExcerpts).Select(a => PrQuoted.Of(PrQuotedFrom.Annotation, (string.IsNullOrEmpty(a.Title) ? "" : a.Title + "\n") + a.Message.Text, a.Message.Digest, a.Message.Cut, FactRules.Path(a.Path) ? a.Path : null, a.StartLine)),
             ];
-            failures.Add(new(c.Key, c.Name, c.Producer, c.State, c.RequiredBy, kind, [.. evidence], why, hold == null, hold, profile, reference, incident, excerpts, one?.RunId, one?.Attempt, c.Tie ?? PrCheckTie.Unknown));
+            return new(c.Key, c.Name, c.Producer, c.State, c.RequiredBy, kind, [.. evidence], why, hold == null, hold, profile, reference, incident, excerpts, one?.RunId, one?.Attempt, c.Tie ?? PrCheckTie.Unknown);
+        }
+        foreach (var c in (d.Checks ?? []).Where(c => c is { Key: not null, Name: not null, Deliveries: not null, State: not null } && Sorted(c, d.Head)))
+        {
+            // One check that can't be sorted, whatever the cause, is listed as that. The others are still sorted.
+            try { failures.Add(Of(c)); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { failures.Add(Unsorted(c, d)); }
         }
         // A run GitHub could not start left no job and no check: it is sorted from the run itself, as of how the checks are set up. Nothing is repaired for it here.
         foreach (var run in (d.Unstarted ?? []).Where(r => r is { RunId: not null } && !failures.Any(f => f.RunId == r.RunId)).GroupBy(r => r.RunId, StringComparer.Ordinal).Select(g => g.First()))
         {
             var key = Canonical.Digest("prCheck.unstartedRun", new JsonObject { ["run"] = run.RunId });
-            failures.Add(new(key, GitHubJson.ShownName(run.Workflow, 80) is { Length: > 0 } workflow ? workflow : "(a workflow run)", "github-actions", PrCheckState.Failed, PrRequiredBy.Unknown, PrFailureKind.Configuration,
+            failures.Add(new(key, GitHubJson.ShownName(run.Workflow, PrShown.MaxName - 1) is { Length: > 0 } workflow ? workflow : "(a workflow run)", "github-actions", PrCheckState.Failed, PrRequiredBy.Unknown, PrFailureKind.Configuration,
                 [PrTriageEvidence.RunStartupFailure], "GitHub says this workflow run could not be started: none of its jobs ran. It is of how the checks are set up.", false, d.Current ? PrRepairHold.Kind : PrRepairHold.NotCurrent, null, null,
                 Canonical.Digest("prFailure", new JsonObject { ["link"] = d.Link, ["head"] = d.Head, ["run"] = run.RunId, ["attempt"] = run.Attempt }), [], run.RunId, run.Attempt, PrCheckTie.Unknown));
         }
-        return new(d.Binding ?? "", d.Current, [.. failures.OrderBy(f => f.Name, StringComparer.Ordinal).ThenBy(f => f.Producer ?? "", StringComparer.Ordinal).ThenBy(f => f.Check, StringComparer.Ordinal)]);
+        return new(d.Binding ?? "", d.Current, [.. failures.OrderBy(f => f.Name, StringComparer.Ordinal).ThenBy(f => f.Producer ?? "", StringComparer.Ordinal).ThenBy(f => f.Check, StringComparer.Ordinal)]) { Draft = d.Draft };
     }
 }

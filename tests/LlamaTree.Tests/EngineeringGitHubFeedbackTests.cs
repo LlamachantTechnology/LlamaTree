@@ -480,9 +480,22 @@ public class EngineeringGitHubFeedbackTests
 
         var s = c.Sort();
 
-        var p = Assert.Single(s.Proposals);
-        Assert.Equal(150, p.Feedback.Count);
-        Assert.InRange(p.Quoted.Count, 1, PullRequestFeedback.MaxQuoted);
+        // More of one reviewer's words than a proposal carries: the lead's, with every comment counted and no more pieces listed than a request lists.
+        Assert.Empty(s.Proposals);
+        var asked = Assert.Single(s.Requests, r => r.To == PrDecisionRequest.Lead);
+        Assert.Equal((PrDecisionRequest.Lead, PrFeedbackReason.LongThread, 150 * 7), (asked.To, asked.Reason, asked.Comments));
+        Assert.Equal((PullRequestFeedback.MaxRequestRefs, 150 - PullRequestFeedback.MaxRequestRefs), (asked.Feedback.Count, asked.More));
+        Assert.InRange(asked.Why.Length, 1, 600);
+        // As many threads as a proposal carries the latest words of, three comments each: one proposal, bounded.
+        var few = new FeedbackCase().Review("801", Reviewer, CR);
+        for (var i = 0; i < PullRequestFeedback.MaxQuoted; i++)
+        {
+            few.Thread("T" + i, (1000 + i * 10).ToString(), Reviewer, $"Request {i} " + new string('x', 3_000), line: 40);
+            for (var r = 1; r <= 2; r++) few.Reply("T" + i, (1000 + i * 10 + r).ToString(), Reviewer, new string('y', 3_000));
+        }
+        var p = Assert.Single(few.Sort().Proposals);
+        Assert.Equal(PullRequestFeedback.MaxQuoted, p.Feedback.Count);
+        Assert.Equal((PullRequestFeedback.MaxQuoted, 20), (p.Quoted.Count, p.NotCarried));
         Assert.InRange(p.Sources.Count, 1, PullRequestFeedback.MaxQuoted);
         Assert.All(s.Items, i =>
         {

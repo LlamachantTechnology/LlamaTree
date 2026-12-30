@@ -76,6 +76,20 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// workflow with a job of any name, and by its name alone such a job is <see cref="PrCheckState.NameOnly"/>, not a
 /// pass. A producer the list names (an app, whoever posts a status) is held by that instead.
 /// </para>
+/// <para>
+/// What the review of the sixth and seventh rounds added. A required check met by a skip (or, where that is turned
+/// on, by ending neutral) counts as GitHub counts it, and is never worded as passed: the reason is its own
+/// (<see cref="PrChecksReason.RequiredMetBySkip"/>) and the sentence says how many passed and how many were skipped.
+/// That the pull request is a draft is said in a note and changes nothing (<see cref="PrChecksDecision.Draft"/>).
+/// What the pull request changes is gone by only as paths in git's own form, every entry; otherwise it is not
+/// worked out, and never "unchanged". Where GitHub's numbers for two runs of one workflow and the times their goes
+/// began say two orders, neither run is taken for the later: both stand, and that is said. What is next follows
+/// the reader's word on whether reading again can clear what was not read whole, for what a pass rests on beside
+/// the check and for what GitHub requires alike: read again where it can, a person's to look at where it cannot.
+/// Every sentence here has the names of GitHub's in it as code spans, as many as fit whole and the rest counted,
+/// and is cut by the one cut that never falls inside a name (<see cref="PrShown.Names"/>, <see cref="PrShown.Cut"/>);
+/// a name with the shape of a credential in it is not shown at all.
+/// </para>
 /// </summary>
 internal static class PullRequestChecks
 {
@@ -217,11 +231,14 @@ internal static class PullRequestChecks
     /// <summary>A name of GitHub's, as it is put into a sentence: <see cref="PrShown.Name"/>, the one way for every name.</summary>
     internal static string Shown(string? name) => PrShown.Name(name);
 
-    private static string Names(IEnumerable<string> names)
+    /// <summary>
+    /// A sentence of LlamaTree's, with the one list of names of GitHub's that may be in it kept apart until it is known how long the sentence may be: then as many
+    /// names as fit whole are in it and the others are counted (<see cref="PrShown.Names"/>), so no cut ever falls inside a name. The cut that is left for a sentence
+    /// too long without any name is <see cref="PrShown.Cut"/>, the one cut there is.
+    /// </summary>
+    private readonly record struct Sentence(string Before, IReadOnlyList<string?>? Names = null, string After = "")
     {
-        var all = names.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
-        var shown = string.Join(", ", all.Take(MaxNames).Select(Shown));
-        return all.Count > MaxNames ? $"{shown} and {(all.Count - MaxNames).ToString(CultureInfo.InvariantCulture)} more" : shown;
+        public string In(int max) => PrShown.Cut(Names is not { Count: > 0 } ? Before + After : Before + PrShown.Names(Names, MaxNames, max - Before.Length - After.Length) + After, max);
     }
 
     /// <summary>The sources a decision about the checks rests on (beside what GitHub requires and the project's list, which are said for themselves). What was said on the pull request is not among them.</summary>
@@ -236,8 +253,6 @@ internal static class PullRequestChecks
     /// </summary>
     internal static bool ClearsByReadingAgain(PrSourceStatus source, PrObservation? observation) =>
         ((observation?.Cuts ?? []).FirstOrDefault(c => c != null && c.Source == source.Source)?.Clears ?? GitHubClears.Of(source.Reason)) == GitHubClears.Later;
-
-    private static string Cut(string text, int max) => text.Length <= max ? text : text[..(char.IsHighSurrogate(text[max - 2]) ? max - 2 : max - 1)] + "…";
 
     private static string StateOf(string status, string? conclusion) => status switch
     {
@@ -299,7 +314,11 @@ internal static class PullRequestChecks
     /// <param name="Unordered">Whether several runs of its workflow ended differently and which is the later was not handed over.</param>
     /// <param name="NameDigest">The digest of its name as GitHub gave it, where every delivery of it has one and the same; null where that is not known.</param>
     /// <param name="Loose">Whether it is a check run of no workflow run: an app's own, which the app can queue more of.</param>
-    private sealed record Sorted(PrCheckFact Fact, bool Failure, bool Live, IReadOnlyList<string> Makers, bool Own, bool Unordered, string? NameDigest, bool Loose);
+    private sealed record Sorted(PrCheckFact Fact, bool Failure, bool Live, IReadOnlyList<string> Makers, bool Own, bool Unordered, string? NameDigest, bool Loose)
+    {
+        /// <summary>Whether GitHub's numbers for two runs of its workflow and the times their goes began say two different orders: then neither is taken for the later.</summary>
+        public bool Disputed { get; init; }
+    }
 
     /// <param name="NameDigest">The digest of the name as it was given: by GitHub for its own requirement, by the person for the project's. Null where a reading kept from before has none.</param>
     private sealed record Wanted(string Name, string? AppId, bool Host, bool Project, string? NameDigest);
@@ -403,7 +422,7 @@ internal static class PullRequestChecks
             var (first, identity) = (deliveries[0], group.First().Is);
             var atHead = deliveries.Where(c => c.Commit == head).ToList();
             var standing = new List<(string State, PrCheck? Check, bool Carried)>();
-            var unordered = false;
+            var (unordered, disputed) = (false, false);
             if (first.Source == PrCheckSource.CommitStatus)
             {
                 // GitHub keeps one latest status per context, and says which it is. Without its word, several that differ have no latest that is known.
@@ -429,9 +448,12 @@ internal static class PullRequestChecks
                     bool ByNumber(string a, string b) => goes.GetValueOrDefault(a) is { Attempt: <= 1 } && workflowOf.GetValueOrDefault(a) is { } of && of == workflowOf.GetValueOrDefault(b)
                         && orderOf.TryGetValue(a, out var first1) && orderOf.TryGetValue(b, out var second1) && first1 < second1;
                     // Where the reading says when both goes began, that is the order; where it does not say it of both, only what the jobs' own times leave no doubt of.
-                    bool Before(string a, string b) => ByNumber(a, b) || !ByNumber(b, a) && (goes.GetValueOrDefault(a)?.StartedAt is { } began1 && goes.GetValueOrDefault(b)?.StartedAt is { } began2
+                    // Where the reading says when both goes began and that is the other order than the numbers say, the two contradict: neither run is taken for the earlier, and both stand.
+                    bool Contradicts(string a, string b) => ByNumber(a, b) && goes.GetValueOrDefault(a)?.StartedAt is { } numbered && goes.GetValueOrDefault(b)?.StartedAt is { } other1 && numbered > other1;
+                    bool Before(string a, string b) => !Contradicts(a, b) && !Contradicts(b, a) && (ByNumber(a, b) || !ByNumber(b, a) && (goes.GetValueOrDefault(a)?.StartedAt is { } began1 && goes.GetValueOrDefault(b)?.StartedAt is { } began2
                         ? began1 < began2
-                        : Began(a) is { } first2 && Began(b) is { } second2 && first2.Latest < second2.Earliest);
+                        : Began(a) is { } first2 && Began(b) is { } second2 && first2.Latest < second2.Earliest));
+                    disputed = same.Any(a => same.Any(b => a != b && Contradicts(a, b)));
                     var last = same.Where(r => !same.Any(b => b != r && Before(r, b))).ToList();
                     foreach (var runId in last)
                     {
@@ -484,7 +506,7 @@ internal static class PullRequestChecks
                 identity.Event == "merge_group" ? PrCheckLinkage.MergeGroup : identity.Event == "pull_request" ? PrCheckLinkage.TestMerge : PrCheckLinkage.ReportedOnly,
                 identity.WorkflowId, identity.Tie, standing.Any(x => x.Carried), one?.RunId is { } ofRun && goes.GetValueOrDefault(ofRun) is { Status: PrCheckStatus.Completed } went ? went.Conclusion : null),
                 standing.Any(x => x.State == PrCheckState.Failed), atHead.Count > 0, makers, own, unordered, digests is [not null] ? digests[0] : null,
-                first.Source == PrCheckSource.CheckRun && atHead.Any(c => c.RunId == null)));
+                first.Source == PrCheckSource.CheckRun && atHead.Any(c => c.RunId == null)) { Disputed = disputed });
             sorted[^1] = sorted[^1] with { Fact = sorted[^1].Fact with { NameDigest = sorted[^1].NameDigest } };
         }
         sorted = [.. sorted.OrderBy(x => x.Fact.Name, StringComparer.Ordinal).ThenBy(x => x.Fact.Source, StringComparer.Ordinal).ThenBy(x => x.Fact.Producer, StringComparer.Ordinal)
@@ -518,6 +540,10 @@ internal static class PullRequestChecks
             .Concat(projectWants.Where(p => !hostWants.Any(h => Same(h, p))).Select(p => new Wanted(p, null, false, true, PrCheck.DigestOfName(p))))
             .OrderBy(w => w.Name, StringComparer.Ordinal).ThenBy(w => w.AppId ?? "", StringComparer.Ordinal).ThenBy(w => w.NameDigest ?? "", StringComparer.Ordinal).ToList();
         var allSeen = Whole(PrSource.Checks) && Whole(PrSource.Statuses) && Whole(PrSource.Actions);
+        // What the pull request changes is gone by only as paths in git's own form, every one of them: a list with an entry in another form ("./x", a backslash, a blank
+        // before or after, nothing at all) may name a workflow's file in a way no comparing finds, so it is not worked out, and never "unchanged".
+        static bool InGitsForm(string? path) => FactRules.Path(path) && path == path!.Trim() && !path.EndsWith('/');
+        var changedPaths = ask.ChangedPaths is { } handed && handed.All(InGitsForm) ? handed : null;
         var required = new List<(PrRequirementFact Fact, bool Failure, bool Host, bool Project, bool AnyApp)>();
         bool DetailWhole(string? detail) => (o?.Details ?? []).Any(x => x != null && x.Source == detail && x.State == PrSourceState.Complete);
         static string DetailName(string detail) => detail == PrDetail.CheckSuites ? "the check suites" : detail == PrDetail.CombinedStatus ? "the latest statuses" : "something read beside the checks";
@@ -551,7 +577,7 @@ internal static class PullRequestChecks
             // What the project expects of the repository's own workflows is met only by a job of a workflow the base has unchanged: the file of every run it is a job of is known,
             // what the pull request changes was handed over, and that file is not among it. A producer the list names (an app, whoever posts a status) is held by that instead.
             if (w.Project && state == PrCheckState.Passed && held.Any(x => x.Live && x.Own && !x.Fact.Deliveries.Where(c => c.Commit == head && c.RunId != null).Select(c => c.RunId!).Distinct(StringComparer.Ordinal)
-                    .All(run => ask.ChangedPaths != null && pathOf.TryGetValue(run, out var file) && !ask.ChangedPaths.Contains(file, StringComparer.OrdinalIgnoreCase))))
+                    .All(run => changedPaths != null && pathOf.TryGetValue(run, out var file) && !changedPaths.Contains(file, StringComparer.OrdinalIgnoreCase))))
                 state = PrCheckState.NameOnly;
             var holds = state == PrCheckState.Passed || by == PrRequiredBy.Host && (state == PrCheckState.Skipped && rules.SkippedSatisfiesHost || state == PrCheckState.Neutral && rules.NeutralSatisfiesHost);
             // What a pass rests on beside the check itself: for an app's own check run, that the app has queued no more (the check suites); for a status, which one is the latest (the combined status).
@@ -589,8 +615,8 @@ internal static class PullRequestChecks
             : [];
 
         // ---- why it is not more, in the order that is gone by
-        var reasons = new List<(string Code, string Why)>();
-        void Because(string code, string why) => reasons.Add((code, why));
+        var reasons = new List<(string Code, Sentence Why)>();
+        void Because(string code, string why, IEnumerable<string?>? names = null, string after = "") => reasons.Add((code, new(why, names?.ToList(), after)));
         if (s.Lifecycle == PrLifecycle.Merged) Because(PrChecksReason.Merged, "The pull request was merged: its checks are no longer watched.");
         else if (s.Lifecycle != PrLifecycle.Open) Because(PrChecksReason.Closed, "The pull request was closed: its checks are no longer watched.");
         if (ask.Freshness != PrFreshness.Current) Because(PrChecksReason.NotCurrent, "What is shown is the last reading, and it is not known to be how the pull request is now.");
@@ -612,30 +638,30 @@ internal static class PullRequestChecks
             {
                 var these = state == PrCheckState.Failed ? open.Where(r => r.Fact.State == state || r.Failure).ToList() : [.. open.Where(r => r.Fact.State == state)];
                 if (these.Count == 0) continue;
-                var names = Names(these.Select(r => r.Fact.Name));
                 var many = these.Count > 1;
                 Because(PrChecksReason.Required(state), state switch
                 {
-                    PrCheckState.Failed => $"{(many ? "Required checks" : "A required check")} failed on this head: {names}.",
-                    PrCheckState.TimedOut => $"{(many ? "Required checks" : "A required check")} timed out: {names}.",
-                    PrCheckState.Cancelled => $"{(many ? "Required checks were" : "A required check was")} cancelled: {names}.",
-                    PrCheckState.ActionRequired => $"{(many ? "Required checks wait" : "A required check waits")} on someone to do something on GitHub: {names}.",
-                    PrCheckState.Mixed => $"Several results stand under a required name and are not the same, or more than one producer reports under it: {names}.",
-                    PrCheckState.WrongProducer => $"What is required of one app is there only from another: {names}.",
-                    PrCheckState.ProducerUnknown => $"What is required is there under its name, and is not known to be made by who is meant: {names}.",
-                    PrCheckState.NameUnknown => $"A check shows under a required name, and its name is not known to be, letter for letter, the one required: {names}.",
-                    PrCheckState.NameOnly => $"What the project expects passed in a job of that name, and the workflow it is a job of is not shown to be one the base has unchanged (the pull request can have brought it): {names}.",
-                    PrCheckState.OtherCommit => $"What is required is reported only against another commit than this head: {names}.",
-                    PrCheckState.OlderAttempt => $"What is required has a result only from an earlier go at its run, or an earlier run: {names}.",
-                    PrCheckState.StaleOnHost => $"GitHub gave up as out of date: {names}.",
-                    PrCheckState.Unknown => $"What GitHub says of a required check isn't known here: {names}.",
-                    PrCheckState.Skipped => $"{(many ? "Required checks were" : "A required check was")} skipped, which is not a pass: {names}.",
-                    PrCheckState.Neutral => $"{(many ? "Required checks" : "A required check")} ended neutral, which is not a pass: {names}.",
-                    PrCheckState.Missing => $"{(many ? "Required checks are" : "A required check is")} not there on this head: {names}.",
-                    PrCheckState.NotSeen => $"{(many ? "Required checks were" : "A required check was")} not among what was read, and not everything was read: {names}.",
-                    PrCheckState.Rerunning => $"{(many ? "Required checks are" : "A required check is")} being gone at again: {names}.",
-                    _ => $"{(many ? "Required checks are" : "A required check is")} still to end: {names}.",
-                });
+                    // Each ends where the names begin: they are put in once it is known how many fit.
+                    PrCheckState.Failed => $"{(many ? "Required checks" : "A required check")} failed on this head: ",
+                    PrCheckState.TimedOut => $"{(many ? "Required checks" : "A required check")} timed out: ",
+                    PrCheckState.Cancelled => $"{(many ? "Required checks were" : "A required check was")} cancelled: ",
+                    PrCheckState.ActionRequired => $"{(many ? "Required checks wait" : "A required check waits")} on someone to do something on GitHub: ",
+                    PrCheckState.Mixed => $"Several results stand under a required name and are not the same, or more than one producer reports under it: ",
+                    PrCheckState.WrongProducer => $"What is required of one app is there only from another: ",
+                    PrCheckState.ProducerUnknown => $"What is required is there under its name, and is not known to be made by who is meant: ",
+                    PrCheckState.NameUnknown => $"A check shows under a required name, and its name is not known to be, letter for letter, the one required: ",
+                    PrCheckState.NameOnly => $"What the project expects passed in a job of that name, and the workflow it is a job of is not shown to be one the base has unchanged (the pull request can have brought it): ",
+                    PrCheckState.OtherCommit => $"What is required is reported only against another commit than this head: ",
+                    PrCheckState.OlderAttempt => $"What is required has a result only from an earlier go at its run, or an earlier run: ",
+                    PrCheckState.StaleOnHost => $"GitHub gave up as out of date: ",
+                    PrCheckState.Unknown => $"What GitHub says of a required check isn't known here: ",
+                    PrCheckState.Skipped => $"{(many ? "Required checks were" : "A required check was")} skipped, which is not a pass: ",
+                    PrCheckState.Neutral => $"{(many ? "Required checks" : "A required check")} ended neutral, which is not a pass: ",
+                    PrCheckState.Missing => $"{(many ? "Required checks are" : "A required check is")} not there on this head: ",
+                    PrCheckState.NotSeen => $"{(many ? "Required checks were" : "A required check was")} not among what was read, and not everything was read: ",
+                    PrCheckState.Rerunning => $"{(many ? "Required checks are" : "A required check is")} being gone at again: ",
+                    _ => $"{(many ? "Required checks are" : "A required check is")} still to end: ",
+                }, these.Select(r => r.Fact.Name), ".");
             }
         }
         Of(Order);
@@ -646,58 +672,79 @@ internal static class PullRequestChecks
             Because(PrChecksReason.SourceLimit, $"Not everything the checks rest on was read ({string.Join(", ", rested)}), and reading again will not change that for {string.Join(", ", unclearing)}: there is more of it than one reading reads, or GitHub does not answer it to this account. What is missing could be a failure. A person has to look on GitHub.");
         else if (rested.Count > 0)
             Because(PrChecksReason.SourceIncomplete, $"Not everything the checks rest on was read ({string.Join(", ", rested)}): what is missing could be a failure.");
-        if (beside.Count > 0)
+        // What a pass rests on beside the check: read again only where reading again can read it whole. Where it cannot (there is more than one reading reads, GitHub does not
+        // answer it to this account), a person has to look. A detail the reading does not speak of at all is one a later reading may have.
+        var stuck = beside.Where(d => (o?.Details ?? []).FirstOrDefault(x => x != null && x.Source == d) is { } detail && !ClearsByReadingAgain(detail, o)).ToList();
+        if (stuck.Count > 0)
+            Because(PrChecksReason.SourceLimit, $"A required check passed, and what that rests on was not read whole ({string.Join(", ", beside.Select(DetailName))}), and reading again will not change that for {string.Join(", ", stuck.Select(DetailName))}: whether more work is queued for it, or which of its results is the latest, isn't known. A person has to look on GitHub.");
+        else if (beside.Count > 0)
             Because(PrChecksReason.SourceIncomplete, $"A required check passed, and what that rests on was not read whole ({string.Join(", ", beside.Select(DetailName))}): whether more work is queued for it, or which of its results is the latest, isn't known.");
+        var policyClears = s.Sources.FirstOrDefault(x => x != null && x.Source == PrSource.Policy) is { } policyRead && ClearsByReadingAgain(policyRead, o);
         if (ruleNotRead) Because(PrChecksReason.RuleNotUnderstood, "A rule applies to the branch of a kind that is not read, so what it requires isn't known.");
-        else if (!hostKnown) Because(PrChecksReason.HostPolicyUnknown, "What GitHub itself requires of the branch was not read, so whether everything it requires passed isn't known.");
+        else if (!hostKnown) Because(PrChecksReason.HostPolicyUnknown, "What GitHub itself requires of the branch was not read, so whether everything it requires passed isn't known. "
+            + (policyClears ? "Reading again may read it." : "Reading it again as it is read now will not change that: a person has to look on GitHub."));
         if (projectInvalid) Because(PrChecksReason.ProjectListInvalid, "The project's own list of expected checks is not whole, and is not gone by: what it would require isn't known.");
         else if (projectKept && !projectKnown) Because(PrChecksReason.ProjectListMismatch, "The project's own list of expected checks is not at hand as it was when the pull request was read.");
         // Still to end is said last: where something above stands, waiting does not cure it, and the decision is not one of waiting.
         Of(Later);
         if (bothKnown && required.Count == 0) Because(PrChecksReason.NothingRequired, "Nothing is required of the pull request, by GitHub or by the project: nothing is said to have passed.");
-        if (reasons.Count == 0) Because(PrChecksReason.AllRequiredPassed, $"Every required check passed on this head ({required.Count.ToString(CultureInfo.InvariantCulture)}).");
+        // Everything required is met. Where any of it is met by a skip (or, where that is turned on, by ending neutral), that is never worded as passed: it counts as GitHub counts it, and is said as what it is.
+        var (skippedMet, neutralMet) = (required.Count(r => r.Fact.Holds && r.Fact.State == PrCheckState.Skipped), required.Count(r => r.Fact.Holds && r.Fact.State == PrCheckState.Neutral));
+        static string N(int n) => n.ToString(CultureInfo.InvariantCulture);
+        if (reasons.Count == 0 && skippedMet + neutralMet > 0)
+            Because(PrChecksReason.RequiredMetBySkip, $"What is required on this head is met, and not all of it by a pass: {N(required.Count - skippedMet - neutralMet)} passed"
+                + (skippedMet > 0 ? $", {N(skippedMet)} skipped and counted as met by GitHub's rule" : "") + (neutralMet > 0 ? $", {N(neutralMet)} ended neutral and counted as met because that is turned on here" : "")
+                + ". A check that was skipped ran nothing: whether what it would have checked holds is not known from it.");
+        if (reasons.Count == 0) Because(PrChecksReason.AllRequiredPassed, $"Every required check passed on this head ({N(required.Count)}).");
 
         var reason = reasons[0].Code;
         var failing = Order.Take(4).Select(PrChecksReason.Required).ToList();
         var state1 = reason is PrChecksReason.NotCurrent or PrChecksReason.HeadMoved or PrChecksReason.BaseMoved or PrChecksReason.TooOld ? HostedFact.Stale
             : failing.Contains(reason) ? HostedFact.Failing
             : reason == PrChecksReason.Required(PrCheckState.Rerunning) || reason == PrChecksReason.Required(PrCheckState.Pending) ? HostedFact.Pending
-            : reason == PrChecksReason.AllRequiredPassed ? HostedFact.Passing
+            : reason is PrChecksReason.AllRequiredPassed or PrChecksReason.RequiredMetBySkip ? HostedFact.Passing
             : HostedFact.Unknown;
-        var next = reason is PrChecksReason.Closed or PrChecksReason.Merged or PrChecksReason.AllRequiredPassed ? NextAction.None
+        var next = reason is PrChecksReason.Closed or PrChecksReason.Merged or PrChecksReason.AllRequiredPassed or PrChecksReason.RequiredMetBySkip ? NextAction.None
             // Where something the checks rest on cannot be read whole by reading again, reading again is never what is next: a person has to look.
             : state1 != HostedFact.Stale && reasons.Any(r => r.Code == PrChecksReason.SourceLimit) ? NextAction.Review
             : state1 == HostedFact.Stale || reason == PrChecksReason.SourceIncomplete || reason == PrChecksReason.Required(PrCheckState.Missing) || reason == PrChecksReason.Required(PrCheckState.NotSeen) ? NextAction.Refresh
+            // What GitHub requires not being read: read again where that can read it (a rate limit, no answer); where it cannot, a person has to look.
+            : reason == PrChecksReason.HostPolicyUnknown && policyClears ? NextAction.Refresh
             : state1 == HostedFact.Pending ? NextAction.Wait
             : NextAction.Review;
 
         // ---- what a person should be told beside
         var notes = new List<string>();
-        void Note(string text)
+        void Note(string text, IEnumerable<string?>? names = null, string after = "")
         {
-            if (notes.Count < MaxNotes) notes.Add(Cut(text, MaxNote));
+            if (notes.Count < MaxNotes) notes.Add(new Sentence(text, names?.ToList(), after).In(MaxNote));
         }
-        foreach (var (_, why) in reasons.Skip(1)) Note(why);
+        foreach (var (_, why) in reasons.Skip(1))
+            if (notes.Count < MaxNotes) notes.Add(why.In(MaxNote));
+        if (s.Draft) Note("The pull request is a draft: it is not ready to merge, whatever its checks come to.");
+        if (ask.ChangedPaths != null && changedPaths == null) Note("What the pull request changes was handed over with an entry that is not a path in git's form, and is not gone by: no job is shown to be of a workflow the base has unchanged.");
+        var disputed1 = sorted.Where(x => x.Disputed).ToList();
+        if (disputed1.Count > 0) Note("GitHub's number for two runs of one workflow says one order and the times their goes began say the other, so neither run is taken for the later and both stand: ", disputed1.Select(x => x.Fact.Name), ".");
         var free = checks.Where(c => c.RequiredBy == PrRequiredBy.None && c.State != PrCheckState.Passed).ToList();
-        if (free.Count > 0) Note($"Not required, and not passed: {Names(free.Select(c => c.Name))}.");
+        if (free.Count > 0) Note("Not required, and not passed: ", free.Select(c => c.Name), ".");
         var unsure = checks.Where(c => c.RequiredBy == PrRequiredBy.Unknown && c.State != PrCheckState.Passed).ToList();
-        if (unsure.Count > 0) Note($"Not passed, and whether anything requires it isn't known: {Names(unsure.Select(c => c.Name))}.");
+        if (unsure.Count > 0) Note("Not passed, and whether anything requires it isn't known: ", unsure.Select(c => c.Name), ".");
         var letThrough = required.Where(r => r.Fact.LetThroughByHost).ToList();
-        if (letThrough.Count > 0) Note($"GitHub's documented rule counts a skipped or neutral required check as met. Here a skipped one meets what GitHub alone requires unless that is turned off (GitHub was not asked whether it does so in every case), a neutral one only where that is turned on, and neither ever meets what the project expects: {Names(letThrough.Select(r => r.Fact.Name))}.");
+        if (letThrough.Count > 0) Note("GitHub's documented rule counts a skipped or neutral required check as met. Here a skipped one meets what GitHub alone requires unless that is turned off (GitHub was not asked whether it does so in every case), a neutral one only where that is turned on, and neither ever meets what the project expects: ", letThrough.Select(r => r.Fact.Name), ".");
         var again = checks.Where(c => c.FailedBefore).ToList();
-        if (again.Count > 0) Note($"Failed on this very commit in another go: {Names(again.Select(c => c.Name))}. A later pass doesn't show why.");
+        if (again.Count > 0) Note("Failed on this very commit in another go: ", again.Select(c => c.Name), ". A later pass doesn't show why.");
         var carried = checks.Where(c => c.CarriedOver).ToList();
-        if (carried.Count > 0) Note($"Taken from an earlier go at its run, because the later go ended in success and does not list it again (it is taken to have gone only at the jobs that had failed; GitHub was not asked whether that is so): {Names(carried.Select(c => c.Name))}.");
+        if (carried.Count > 0) Note("Taken from an earlier go at its run, because the later go ended in success and does not list it again (it is taken to have gone only at the jobs that had failed; GitHub was not asked whether that is so): ", carried.Select(c => c.Name), ".");
         var either = sorted.Where(x => x.Unordered).ToList();
-        if (either.Count > 0) Note($"Runs of one workflow ended differently on this head, and which is the later isn't known here: {Names(either.Select(x => x.Fact.Name))}.");
+        if (either.Count > 0) Note("Runs of one workflow ended differently on this head, and which is the later isn't known here: ", either.Select(x => x.Fact.Name), ".");
         var anyApp = required.Where(r => r.AnyApp).ToList();
-        if (anyApp.Count > 0) Note($"GitHub requires these by name alone and takes a check of that name from any app; what is there is not a job of the repository's own workflows: {Names(anyApp.Select(r => r.Fact.Name))}.");
+        if (anyApp.Count > 0) Note("GitHub requires these by name alone and takes a check of that name from any app; what is there is not a job of the repository's own workflows: ", anyApp.Select(r => r.Fact.Name), ".");
         var aside = required.Where(r => r.Fact.Other.Count > 0).ToList();
-        if (aside.Count > 0) Note($"A check is there under the required name from a producer that is not the one meant, or under a name that only shows like it, and is not gone by: {Names(aside.Select(r => r.Fact.Name))}.");
-        if (disagreements.Count > 0) Note($"GitHub's requirements and the project's list don't name the same checks ({Names(disagreements)}). Everything either names is required.");
+        if (aside.Count > 0) Note("A check is there under the required name from a producer that is not the one meant, or under a name that only shows like it, and is not gone by: ", aside.Select(r => r.Fact.Name), ".");
+        if (disagreements.Count > 0) Note("GitHub's requirements and the project's list don't name the same checks (", disagreements, "). Everything either names is required.");
         if (hostKnown && policy!.Strict == true) Note("GitHub requires the branch to be up to date with its base before a merge. Whether it is isn't said here.");
         var unstarted = goes.Values.Where(g => g.Conclusion == PrConclusion.StartupFailure).ToList();
-        if (unstarted.Count > 0) Note($"GitHub could not start a workflow run on this head ({Names(unstarted.Select(g => g.Workflow))}): none of its jobs ran, so a check it would have made is not there. That is of how the checks are set up, not of the change's code.");
+        if (unstarted.Count > 0) Note("GitHub could not start a workflow run on this head (", unstarted.Select(g => g.Workflow), "): none of its jobs ran, so a check it would have made is not there. That is of how the checks are set up, not of the change's code.");
         // What GitHub requires for a merge beside the checks: said, so that "the checks passed" is never read as "it would merge".
         var also = new List<string>();
         if (hostKnown)
@@ -707,8 +754,11 @@ internal static class PullRequestChecks
             if (policy.LastPushApproval == true) also.Add("an approval of the last push by someone else");
             if (policy.ThreadResolution == true) also.Add("every conversation resolved");
             if (policy.Strict == true) also.Add("the branch up to date with its base");
-            also.AddRange((policy.MayBlockMerge ?? []).Where(m => m != null).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).Take(MaxNames).Select(Shown));
-            if (also.Count > 0) Note($"This is of the checks alone. GitHub also requires for a merge: {string.Join(", ", also)}. Whether those are met is not said here, and a pass of the checks is not the pull request being ready to merge.");
+            var blocking = (policy.MayBlockMerge ?? []).Where(m => m != null).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            if (also.Count + blocking.Count > 0)
+                Note("This is of the checks alone. GitHub also requires for a merge: " + string.Join(", ", also) + (also.Count > 0 && blocking.Count > 0 ? ", " : ""), blocking,
+                    ". Whether those are met is not said here, and a pass of the checks is not the pull request being ready to merge.");
+            also.AddRange(blocking.Take(MaxNames).Select(Shown));
         }
         var reviewsRead = Said.All(x => !PrSource.Observed.Contains(x) || Whole(x));
         if (!reviewsRead) Note("Reviews, comments or review threads were not read whole. The checks do not rest on them, and what they came to is said all the same; whether the reviews and resolved conversations GitHub requires for a merge are there is not known.");
@@ -716,10 +766,10 @@ internal static class PullRequestChecks
         if (queued.Count > 0) Note("GitHub has work queued for this head that hasn't shown as a check yet.");
         if (checks.Any(c => c.Linkage == PrCheckLinkage.TestMerge)) Note("Checks of workflows started by \"pull_request\" are reported against the head; GitHub runs them on its own test merge of the head into the base unless the workflow says otherwise. Which commit each was run on is not known here.");
 
-        return new(state1, reason, [.. reasons.Select(r => r.Code)], Cut(reasons[0].Why, MaxWhy), next, current, s.Link, head, s.Base, s.Fingerprint, BindingOf(ask), hostSide, projectSide,
+        return new(state1, reason, [.. reasons.Select(r => r.Code)], reasons[0].Why.In(MaxWhy), next, current, s.Link, head, s.Base, s.Fingerprint, BindingOf(ask), hostSide, projectSide,
             [.. required.Select(r => r.Fact)], checks, disagreements, notes)
         {
-            ReviewsRead = reviewsRead, PullNumber = o?.Pull?.Pull?.Number, PullNodeId = o?.Pull?.Pull?.NodeId, AlsoRequiredKnown = hostKnown, AlsoRequired = also,
+            Draft = s.Draft, DisagreementsShown = [.. disagreements.Select(Shown)], ReviewsRead = reviewsRead, PullNumber = o?.Pull?.Pull?.Number, PullNodeId = o?.Pull?.Pull?.NodeId, AlsoRequiredKnown = hostKnown, AlsoRequired = also,
             Unstarted = [.. unstarted.OrderBy(g => g.RunId, StringComparer.Ordinal).Select(g => new PrUnstartedRun(g.RunId, g.Attempt, g.Workflow, g.Event))],
         };
     }

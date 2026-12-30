@@ -26,7 +26,7 @@ public class EngineeringGitHubChecksTests
     private static void Is(PrChecksDecision d, string hosted, string reason)
     {
         Assert.True((hosted, reason) == (d.State, d.Reason), $"{d.State} ({string.Join(", ", d.Reasons)}): {d.Why}");
-        Assert.Equal(d.State == HostedFact.Passing, d.Reasons.SequenceEqual([PrChecksReason.AllRequiredPassed]));
+        Assert.Equal(d.State == HostedFact.Passing, d.Reasons.SequenceEqual([PrChecksReason.AllRequiredPassed]) || d.Reasons.SequenceEqual([PrChecksReason.RequiredMetBySkip]));
     }
 
     // ---- the plan's own pass condition ----
@@ -484,7 +484,7 @@ public class EngineeringGitHubChecksTests
             // Only where whoever asks says GitHub's rule is to be gone by, and only for what GitHub alone requires.
             var rules = new PrChecksRules(SkippedSatisfiesHost: true, NeutralSatisfiesHost: true);
             d = Case().Decide(rules);
-            Is(d, HostedFact.Passing, PrChecksReason.AllRequiredPassed);
+            Is(d, HostedFact.Passing, PrChecksReason.RequiredMetBySkip);
             Assert.Equal((state, true), (d.Requirement("docs").State, d.Requirement("docs").Holds));
             Assert.Equal(state, d.Named("docs").State);
 

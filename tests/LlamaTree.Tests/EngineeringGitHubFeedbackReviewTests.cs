@@ -119,7 +119,7 @@ public class EngineeringGitHubFeedbackReviewTests
         var quoted = Assert.Single(again.Quoted);
         Assert.Equal((Asked, Reviewer, true), (quoted.Text, quoted.AuthorId, quoted.Trusted));
         var also = Assert.Single(again.AlsoSaid);
-        Assert.Equal((Stranger, "user" + Stranger, false), (also.AuthorId, also.Author, also.Trusted));
+        Assert.Equal((Stranger, "`user" + Stranger + "`", false), (also.AuthorId, also.Author, also.Trusted));
         Assert.Contains("delete the old module", also.Text);
         Assert.Equal([(Reviewer, true), (Stranger, false)], now.Thread().Quoted.Select(q => (q.AuthorId!, q.Trusted == true)));
 
@@ -127,9 +127,11 @@ public class EngineeringGitHubFeedbackReviewTests
         var answered = Requested().Reply("T1", "302", Bot, "Done.");
         Assert.Equal(PrFeedbackReason.Answered, answered.Sort().Thread().Reason);
         Assert.Equal(PrFeedbackReason.Answered, Requested().Reply("T1", "302", Bot, "Done.").Reply("T1", "303", Stranger, "No it isn't.").Sort().Thread().Reason);
-        Assert.Equal(PrFeedbackDisposition.Propose, Requested().Reply("T1", "302", Bot, "Done.").Reply("T1", "303", Second, "No it isn't.").Sort().Thread().Disposition);
+        Assert.Equal(PrFeedbackDisposition.Propose, Requested().Reply("T1", "302", Bot, "Done.").Reply("T1", "303", Reviewer, "No it isn't.").Sort().Thread().Disposition);
+        // The other named reviewer's word opens it again too, and with two of them on one thread it is the lead's question.
+        Assert.Equal((PrFeedbackDisposition.AskLead, PrFeedbackReason.Contradiction), Requested().Reply("T1", "302", Bot, "Done.").Reply("T1", "303", Second, "No it isn't.").Sort().Thread() is var reopened ? (reopened.Disposition, reopened.Reason) : default);
         // What a named reviewer adds is part of the request, and makes it another version.
-        var more = Requested().Reply("T1", "302", Second, "And the start.").Sort(first);
+        var more = Requested().Reply("T1", "302", Reviewer, "And the start.").Sort(first);
         Assert.NotEqual(p.Key, more.Proposals.Single().Key);
         Assert.Equal((p.Identity, true, true), (more.Proposals.Single().Identity, more.Proposals.Single().New, more.Proposals.Single().Carried));
         Assert.Equal(2, more.Proposals.Single().Quoted.Count);

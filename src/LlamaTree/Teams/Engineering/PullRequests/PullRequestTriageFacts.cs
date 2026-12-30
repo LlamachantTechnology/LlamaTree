@@ -118,7 +118,7 @@ internal sealed record PrFailureFact(string Check, string Name, string Producer,
     /// <summary><see cref="Name"/> as it is put into a sentence or shown to a person (<see cref="PrShown.Name"/>): the name itself is data to compare, someone else's text, and is never shown as it is.</summary>
     public string Shown => PrShown.Name(Name);
     /// <summary><see cref="Producer"/> as it may be shown (<see cref="PrShown.Name"/>).</summary>
-    public string ProducerShown { get; init; } = "";
+    public string ProducerShown => Producer == null ? "" : PrShown.Name(Producer);
 }
 
 /// <summary>Every check that did not pass, sorted.</summary>

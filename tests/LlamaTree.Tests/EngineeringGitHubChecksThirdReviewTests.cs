@@ -274,7 +274,8 @@ public class EngineeringGitHubChecksThirdReviewTests
         static ChecksCase Skipped() => new ChecksCase().Run("9001", 1, Done, Ok).Job("11", "test", "9001", 1, Done, PrConclusion.Skipped).Job("12", "build", "9001", 1, Done, Ok).HostRequires("test").HostRequires("build");
 
         var d = Skipped().Decide();
-        Is(d, HostedFact.Passing, PrChecksReason.AllRequiredPassed);
+        // Met as GitHub counts it, under a reason of its own: never "all passed".
+        Is(d, HostedFact.Passing, PrChecksReason.RequiredMetBySkip);
         // The state stays what it is, and that it was let through is said beside.
         Assert.Equal((PrCheckState.Skipped, true, true), (d.Requirement("test").State, d.Requirement("test").Holds, d.Requirement("test").LetThroughByHost));
         Assert.Contains(d.Notes, n => n.Contains("skipped"));

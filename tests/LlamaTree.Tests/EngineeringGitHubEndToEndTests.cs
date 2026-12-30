@@ -88,7 +88,7 @@ public class EngineeringGitHubEndToEndTests
         var proposal = Assert.Single(sorted.Proposals);
         Assert.Equal((FeedbackKind.Thread, "PRRT_1"), (proposal.Feedback.Single().Kind, proposal.Feedback.Single().Id));
         Assert.Equal(["src/Bookings.cs"], proposal.PermittedFiles);
-        Assert.Equal(("Check the end of the interval too.", Reviewer, "user2001", true), Assert.Single(proposal.Quoted) is var q ? (q.Text, q.AuthorId, q.Author, q.Trusted) : default);
+        Assert.Equal(("Check the end of the interval too.", Reviewer, "`user2001`", true), Assert.Single(proposal.Quoted) is var q ? (q.Text, q.AuthorId, q.Author, q.Trusted) : default);
         Assert.Equal(("Done.", Other, false), Assert.Single(proposal.AlsoSaid) is var also ? (also.Text, also.AuthorId, also.Trusted) : default);
         Assert.Equal(["https://github.com/up/repo/pull/7#discussion_r301"], proposal.Sources);
         // With the one who answered being LlamaTree itself, it is answered and nothing is drafted.

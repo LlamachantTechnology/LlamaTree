@@ -128,11 +128,14 @@ public class EngineeringGitHubChecksSecondReviewTests
         foreach (var state in new[] { PrSourceState.Truncated, PrSourceState.Denied, PrSourceState.Offline, PrSourceState.RateLimited, null })
         {
             // Whether the app has queued more work is what the check suites say: not read whole, or not spoken of at all, it is not known.
+            // Read again where that can read it whole (here: a detail the reading does not speak of); a person's to look at where there is more of it than one reading reads.
+            var short1 = state == null ? PrChecksReason.SourceIncomplete : PrChecksReason.SourceLimit;
             var app = App().CutDetail(PrDetail.CheckSuites, state).Decide();
-            Is(app, HostedFact.Unknown, PrChecksReason.SourceIncomplete);
+            Is(app, HostedFact.Unknown, short1);
+            Assert.Equal(state == null ? NextAction.Refresh : NextAction.Review, app.Next);
             Assert.Contains("check suites", app.Why);
             // Which status is the latest is what the combined status says.
-            Is(Status().CutDetail(PrDetail.CombinedStatus, state).Decide(), HostedFact.Unknown, PrChecksReason.SourceIncomplete);
+            Is(Status().CutDetail(PrDetail.CombinedStatus, state).Decide(), HostedFact.Unknown, short1);
             // Each rests on its own: the other's being short changes nothing, and a job of a workflow run rests on neither.
             Is(App().CutDetail(PrDetail.CombinedStatus, state).Decide(), HostedFact.Passing, PrChecksReason.AllRequiredPassed);
             Is(Status().CutDetail(PrDetail.CheckSuites, state).Decide(), HostedFact.Passing, PrChecksReason.AllRequiredPassed);
@@ -307,7 +310,9 @@ public class EngineeringGitHubChecksSecondReviewTests
         var cut = PrQuoted.Of(PrQuotedFrom.ReviewComment, string.Join("\n", Enumerable.Range(1, 40).Select(i => "line " + i)) + "\ntoken ghp_0123456789abcdefghijABCDEFGHIJ012345");
         var after = cut.Block.Split('\n');
         Assert.Equal("> […]", after[^1]);
-        Assert.StartsWith("> ```", after[^2]);
+        // What was taken out is counted of all that was looked through, the lines that are not carried too.
+        Assert.Equal("> [1 with the shape of a credential left out]", after[^2]);
+        Assert.StartsWith("> ```", after[^3]);
         // For a page it is text, every mark of HTML an entity.
         Assert.DoesNotContain('<', q.Html);
     }
