@@ -191,7 +191,11 @@ public class EngineeringApplicationJudgmentSecondReviewTests
         Not(Only(Asked(Feature, Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended).Troubled(Feature, "go-2", AppHostTrouble.NotReady), [], before, held)), "two ways");
         // The delivery's word alone: three goes cut short or never started by the driver's account, and the host saw nothing go wrong.
         var plain = Candidate().Hosting(Feature, "go-1", "go-2", "go-3");
-        Not(Only(Asked(Feature, plain, new[] { "go-1", "go-2", "go-3" }.Select(go => Seen(Feature, plain, go, (Status, "500")) with { Completion = AppCompletion.Incomplete }), before, held)), "the driver's word");
+        // (A status that was read and is wrong is the failure it is, at that status: it is never "the application does not run".)
+        var read = Only(Asked(Feature, plain, new[] { "go-1", "go-2", "go-3" }.Select(go => Seen(Feature, plain, go, (Status, "500")) with { Completion = AppCompletion.Incomplete }), before, held));
+        Assert.DoesNotContain(AppReason.DoesNotRun, Codes(read));
+        Assert.Equal((AppFact.Failed, Status), (read.State, read.Fact.Assertion));
+        Not(Only(Asked(Feature, plain, new[] { "go-1", "go-2", "go-3" }.Select(go => Seen(Feature, plain, go, (Status, "500")) with { Completion = AppCompletion.Interrupted }), before, held)), "the driver's word", retry: false);
         Not(Only(Asked(Feature, plain, new[] { "go-1", "go-2", "go-3" }.Select(go => Seen(Feature, plain, go) with { Completion = AppCompletion.Unavailable, Assertions = [], Cleanup = AppCleanup.NotRun }), before, held)), "the driver's word for never started");
         // Nothing shows the starting commit running: not asked about, not run, or cut short itself. The result is not run again for that: the starting commit is what is asked next.
         Not(Only(Asked(Feature, twice, [])), "no starting commit", retry: false);

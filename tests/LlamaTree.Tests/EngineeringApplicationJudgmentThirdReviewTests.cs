@@ -270,18 +270,15 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             Assert.True(twice.State == AppFact.Failed, twice.Explanation);
             Assert.Equal([(Kept, AppFindingKind.New, 2)], Found(twice));
             Assert.Equal((true, AppRepairCode.Eligible, false), Repair(twice));
-            Assert.Contains(AppReason.NoLongerSeen, Codes(twice));
+            // A reply that came and lacks what the step keeps of it is the failure it is, whatever the starting commit showed: it needs no "no longer seen".
             Assert.Equal(Kept, twice.Fact.Assertion);
             Assert.NotNull(twice.Key);
-            // Once is not go after go.
+            // Seen once, it is seen again like any failure.
             var once = Only(Asked(Capturing, target with { Goes = [.. target.Goes!.Take(1)] }, [Gone("go-1")], before, held));
-            Assert.Equal((AppFact.Inconclusive, false, true), (once.State, once.Repair.Eligible, once.Repair.Retry));
-            // Nothing shows it was ever seen: no finding, and after four goes it is for a person.
+            Assert.Equal((AppFact.Failed, AppRepairCode.Repeat, true), (once.State, once.Repair.Code, once.Repair.Retry));
+            // And with no starting commit asked about: a failure of a feature's scenario all the same.
             var two = Only(Asked(Capturing, target with { Goes = [.. target.Goes!.Take(2)] }, [Gone("go-1"), Gone("go-2")]));
-            Assert.Equal((AppFact.Inconclusive, false, true), (two.State, two.Repair.Eligible, two.Repair.Retry));
-            Assert.Empty(two.Findings);
-            var four = Only(Asked(Capturing, target, [Gone("go-1"), Gone("go-2"), Gone("go-3"), Gone("go-4")]));
-            Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(four));
+            Assert.Equal((AppFact.Failed, true), (two.State, two.Repair.Eligible));
             // It was seen on the result and then no longer: goes that don't agree.
             var first = Only(Asked(Capturing, target with { Goes = [.. target.Goes!.Take(3)] }, [Had(target, "go-1"), Gone("go-2"), Gone("go-3")], before, held));
             Assert.Equal(AppFact.Inconclusive, first.State);

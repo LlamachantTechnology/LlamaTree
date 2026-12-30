@@ -79,10 +79,11 @@ public class EngineeringApplicationJudgmentIntentTests
             whole with { Assertions = [.. whole.Assertions.Select(a => a with { Outcome = AssertionOutcome.Failed, Actual = "null" })], Completion = AppCompletion.Incomplete, Cleanup = AppCleanup.Uncertain },
             // The same from a driver that says it went to its end: no reply was had, so nothing was seen that could be the bug.
             whole with { Assertions = [.. whole.Assertions.Select(a => a with { Outcome = AssertionOutcome.Failed, Actual = "null" })] },
-            // The bug as it would be seen, in a go that was cut short or stopped: not seen to the end, so not the bug seen.
-            Seen(BugFix, Starting(), "base-1", Accepted) with { Completion = AppCompletion.Incomplete },
+            // The bug as it would be seen, in a go that was stopped: not the bug seen. (In a go cut short by its own word it was read, and is seen: below.)
             Seen(BugFix, Starting(), "base-1", Accepted) with { Completion = AppCompletion.Interrupted },
         ];
+        // What a go read and found wrong before it was cut short was read: the bug is seen there, and its holding on the result is the fix.
+        Assert.Equal(AppFact.Passed, Only(Judge(BugFix, Candidate(), [holds], [Seen(BugFix, Starting(), "base-1", Accepted) with { Completion = AppCompletion.Incomplete }])).State);
         foreach (var (crash, i) in crashes.Select((c, i) => (c, i)))
         {
             var result = Only(Judge(BugFix, Candidate(), [holds], [crash]));

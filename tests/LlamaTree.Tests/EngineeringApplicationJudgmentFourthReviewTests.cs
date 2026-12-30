@@ -119,17 +119,22 @@ public class EngineeringApplicationJudgmentFourthReviewTests
         var shorter = Only(Asked(chain, target, D(Saw("go-1", begin, "\"b-7\"", cut, backSaid: AssertionOutcome.Failed))));
         Assert.Equal(AppCompare.Failed, At(shorter, given));
 
-        // The first reply had no id, or there was no first reply: what the second gives back is compared with nothing. Not a failure, in however many goes.
+        // There was no first reply: what the second gives back is compared with nothing. Not a failure, in however many goes.
+        // The first reply came and had no id: that is the failure, at what was to be kept, and what refers to it is not one more.
         foreach (var silent in new[] { false, true })
         {
             AppEvidence None(string go) => silent
                 ? Saw(go, "null", "\"b-7\"", idSaid: AssertionOutcome.Failed).With("book/status", a => a with { Actual = "null", Outcome = AssertionOutcome.Failed })
                 : Saw(go, "null", "\"b-7\"", idSaid: AssertionOutcome.Failed);
             var none = Only(Asked(chain, target, D(None("go-1"), None("go-2"))));
-            Assert.True(none.State == AppFact.Inconclusive, $"{silent}: {none.State} {none.Explanation}");
+            Assert.True(none.State == (silent ? AppFact.Inconclusive : AppFact.Failed), $"{silent}: {none.State} {none.Explanation}");
             Assert.Contains(At(none, given), new[] { AppCompare.NotComparable, AppCompare.NotObserved });
-            Assert.Empty(none.Findings);
-            Assert.Equal((false, null), (none.Repair.Eligible, none.Key));
+            if (silent)
+            {
+                Assert.Empty(none.Findings);
+                Assert.Equal((false, null), (none.Repair.Eligible, none.Key));
+            }
+            else Assert.Equal([(kept, AppFindingKind.New, 2)], Found(none));
             Assert.DoesNotContain(AppReason.OutcomeDisagrees, Codes(none));
         }
         // Something kept that is no text and no number is the failure there; what refers to it is not one more.

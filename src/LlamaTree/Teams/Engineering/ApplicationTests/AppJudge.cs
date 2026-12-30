@@ -31,9 +31,16 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// <para>Each go of the driver is judged for itself. A go passes only when everything expected was seen and held,
 /// it went to its end, what the host built and started for it answered and what it started was put away. One thing
 /// seen not to be as expected, in a go that went to its end, is a failure, and stays one whatever else of that go
-/// is missing. An outage is not that: where nothing came back (no status, no count) nothing was seen, and what a
-/// go that didn't go to its end saw differ is shown and counts for nothing. Something else answering blocks:
-/// nothing it showed is compared at all.</para>
+/// is missing. So is one that a go read and found wrong before it was cut short by its own word
+/// (<see cref="AppCompletion.Incomplete"/>, where the host saw nothing go wrong itself): it was read, it is the
+/// failure it is, and it is a finding when a second go shows the same, as with any failure. What such a go found
+/// right never makes it a pass. An outage is not that: where nothing came back (no status, no count) nothing was
+/// seen, and what a go that was stopped, or one in which the host saw the application not run as it should, saw
+/// differ is shown and counts for nothing. A reply that came (its status was seen) and lacks what the scenario
+/// keeps of it ("capture.NAME": not there, there as null, or no JSON at all) is a failure at that thing like any
+/// other; "nothing seen" there is only the driver's own word for it (<see cref="AssertionOutcome.NotObserved"/>:
+/// no whole reply, or the step was not sent) or a step with no status. Something else answering blocks: nothing it
+/// showed is compared at all.</para>
 /// <para>The machine is one, under the result and under the commit the run started from, and its goes are counted
 /// in one count (<see cref="AppHostGo.Sequence"/>). A go is unclean when the host could not put away what it
 /// started or isn't sure it did, when something else answered it than the host built and started, when the
@@ -109,7 +116,7 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// run's history never moves what is asked about now toward a person. What that leaves unbounded (something that
 /// is run again and never becomes a go the host lists at what is asked about, which nothing here can see) is
 /// bounded by the caller's own count of how often it already ran this again or waited
-/// (<see cref="AppJudgeRequest.Rounds"/>, at <see cref="MostRounds"/>). The words say which it was: goes at the
+/// (<see cref="AppAsked.Rounds"/>, each scenario's own, at <see cref="MostRounds"/>). The words say which it was: goes at the
 /// starting commit that went to their end and never looked at what fails on the result
 /// (<see cref="AppReason.NotShownBefore"/>), deliveries of goes the host doesn't list
 /// (<see cref="AppReason.NotListed"/>), a driver under which the application ended or stopped answering each
@@ -139,7 +146,74 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// equal or different unread, and the numbers of one scenario say nothing of another (how many texts a scenario
 /// that is held back masks is not to be read off the numbers of one that is disclosed). And a text that is
 /// masked anywhere in a scenario is masked everywhere in it, also where it was seen under a name that says
-/// nothing.</para>
+/// nothing. Whether a text is masked because it is one of the scenario's secret values is decided on the texts as
+/// they were delivered, never on a mask already written, so what was expected and what was seen show as the same
+/// text only where they are the same. And a text an application or a worker wrote that reads as a mask begins
+/// ("(not shown") is marked as written, also in other letters: it is compared after compatibility decomposition
+/// (NFKD), without marks and format characters, in lower case, with every run of blanks as one space, and with a
+/// fixed table of letters of other scripts that look like the Latin ones of those words. A look-alike outside
+/// that table is not marked: that is the limit.</para>
+/// <para>What a person decided is said wherever a decision is made from the answer. A go set aside
+/// (<see cref="AppGoSetAside"/>) is said in the summary, in <see cref="AppScenarioResult.Rests"/> and in
+/// <see cref="ScenarioFact.Why"/>, of a pass as of anything else ("N goes set aside by the owner's decision D"),
+/// whether or not the answer would have been another without it. Several decisions on one go are a set: no text
+/// depends on their order. A go the owner set aside and somebody else also named is said once, as the owner's.
+/// A go answered by the process that answered a go set aside is still no new go
+/// (<see cref="AppReason.ReusedProcess"/>). Setting aside a go of another scenario that left something behind
+/// takes nothing away for this one, and that is said.</para>
+/// <para>For a bug fix, "the starting commit did not start" is not the bug seen: it is a person's
+/// (<see cref="AppReason.BugNotRun"/>), and a pass only by the owner's recorded decision of exactly that scenario
+/// at exactly that starting commit (<see cref="AppStartDidNotRun"/>), which the pass then says, in the same
+/// places. A bug fix whose scenario was seen to fail before is as it was. A go the host says never became ready,
+/// with nothing delivered, is trouble with what runs the test like any other once a later go at the same thing
+/// went whole and came to something: only what the host saw after the application was ready (it ended, it ended
+/// under its driver, it stopped answering) stands beside a pass as two things that don't agree. And a failure
+/// seen once is given its second go whatever went before it: what is counted against <see cref="Patience"/> there
+/// is the goes since the last go that went whole.</para>
+/// <para>A delivery that can't be gone by is looked through for a failure it names
+/// (<see cref="AppObservation.Said"/>) by its own members where it is one whole JSON document, and as text only
+/// where it is not. From text, the name given is the one in the same braces as the word, or none. What is written
+/// so that it is neither (escaped letters, another encoding, single quotes) names nothing: it is shown as
+/// unreadable, which holds a pass back as any unreadable delivery does, and is never read as a failure.</para>
+/// <para>What whoever calls this has to keep to, for any of the above to hold:</para>
+/// <list type="number">
+/// <item>Goes (<see cref="AppTarget.Goes"/>) come only from what the session host vouches for, never from a worker,
+/// a driver or a delivery: every go the host started at that commit for that run, in one list, those that never
+/// became ready, were stopped or delivered nothing included. A go left out is a go that does not count against
+/// anything.</item>
+/// <item>Deliveries come only through <see cref="AppObservation.Read"/>, with the go and the scenario the host
+/// itself started the driver for, never the delivery's own word for either. Evidence is never built by hand:
+/// what is handed in as evidence and would not be read as a delivery is refused here as what can't be read
+/// (it does not throw, and nothing of it is shown raw).</item>
+/// <item><see cref="AppJudgeRequest.Approved"/> is what the run references, from the run; the scenarios
+/// (<see cref="AppAsked.Scenario"/>) are what the scenario store's use of those references gives, never a file
+/// read by the caller.</item>
+/// <item><see cref="AppAsked.New"/> only where the run recorded that the scenario was written for this run.</item>
+/// <item>The starting commit (<see cref="AppJudgeRequest.Starting"/>, <see cref="AppJudgeRequest.Baseline"/>) is
+/// the same run's baseline at the commit the result names as its base, with its own goes from the same host.</item>
+/// <item><see cref="AppJudgeRequest.SetAside"/> and <see cref="AppJudgeRequest.StartDidNotRun"/> only from an
+/// owner's decision the run recorded, with that decision's id: never from anything a worker, a driver or an
+/// application said, and never made up to get past an answer.</item>
+/// <item><see cref="AppAsked.Rounds"/> is the caller's own count, for that scenario, of how often it already
+/// acted on <see cref="AppNext.RunResult"/>, <see cref="AppNext.RunStarting"/> or <see cref="AppNext.Wait"/> for
+/// this result. A session that never launched (the build failed, the host refused) counts: it is exactly what no
+/// list of goes shows. It is 0 again for a new result (a new commit or a new go at the task) and after an owner's
+/// decision that set something aside for this scenario, and for nothing else. At <see cref="MostRounds"/> no
+/// answer asks for another go or to wait.</item>
+/// <item>What is done next is <see cref="AppScenarioResult.Next"/> and nothing else, never a reason code, a repair
+/// code or <see cref="AppRepair.Retry"/>: <see cref="AppNext.RunResult"/>, start one new go of this scenario at
+/// the result, from a new fixture, and ask again with every go; <see cref="AppNext.RunStarting"/>, the same at
+/// the starting commit, as the run's baseline; <see cref="AppNext.Wait"/>, start nothing, wait for what a listed
+/// go is still to deliver, and ask again; <see cref="AppNext.AskPerson"/>, run nothing by itself and start no
+/// repair, a person looks or decides; <see cref="AppNext.Nothing"/>, the judgment is final as it is (a pass, an
+/// existing defect, an optional scenario's failure) and what is done with it is the decision's;
+/// <see cref="AppNext.Repair"/>, a bounded repair may be started for <see cref="AppRepair.Assertions"/>, and its
+/// result is a new result.</item>
+/// <item>Whether a run was cancelled, and how long to wait, is the caller's to know and to end: a go that was
+/// stopped reads here as <see cref="AppFact.Cancelled"/> with <see cref="AppNext.RunResult"/>, and one not yet
+/// delivered as <see cref="AppFact.Pending"/> with <see cref="AppNext.Wait"/>, until <see cref="Patience"/> or
+/// <see cref="MostRounds"/> makes either a person's. Neither is ever a pass or a failure.</item>
+/// </list>
 /// </remarks>
 internal static class AppJudge
 {
@@ -152,7 +226,7 @@ internal static class AppJudge
     /// <summary>How many goes are started at one thing (a result, or a starting commit) with no answer before it is for a person, however those goes went.</summary>
     public const int Patience = 4;
 
-    /// <summary>How often what is asked about is run again or waited for before it is for a person, whatever the goes show (<see cref="AppJudgeRequest.Rounds"/>, the caller's own count): enough for every answer a result and its starting commit can honestly be waited for.</summary>
+    /// <summary>How often what is asked about is run again or waited for before it is for a person, whatever the goes show (<see cref="AppAsked.Rounds"/>, the caller's own count for that scenario): enough for every answer a result and its starting commit can honestly be waited for.</summary>
     public const int MostRounds = 2 * Patience;
 
     /// <summary>What <paramref name="request"/> comes to.</summary>
@@ -282,7 +356,9 @@ internal static class AppJudge
     /// <list type="bullet">
     /// <item>A reply always has a status, a page always has a number of things that matched, and what a step keeps
     /// is always something: "null" there is nothing seen (<see cref="AppCompare.NotObserved"/>), never something
-    /// seen that differs. An application that didn't answer has not answered wrongly.</item>
+    /// seen that differs. An application that didn't answer has not answered wrongly. (This compares one thing and
+    /// knows nothing of the reply it came from: where the go's delivery shows that the step was answered, a judgment
+    /// reads what the step was to keep and is not there as the failure it is.)</item>
     /// <item>"capture.NAME" holds when what was kept is a text or a number.</item>
     /// <item>For a browser, what was seen is how many things on the page matched, a whole number
     /// (<see cref="AppExpect.Whole"/>): "visible.N" holds for the count the scenario says, and for exactly one
@@ -743,6 +819,13 @@ internal static class AppJudge
         // A request that got no reply has no status, and then nothing of that step was seen: whatever else is written for it is not something that differs.
         var silent = spec.Driver != AppDriverName.Http ? []
             : e.Assertions.Where(a => a.Id == "status" && a.Outcome != AssertionOutcome.NotObserved && a.Actual == "null").Select(a => a.Step).ToHashSet(StringComparer.Ordinal);
+        // The steps a reply came to: a status that was seen.
+        var answered = spec.Driver != AppDriverName.Http ? []
+            : e.Assertions.Where(a => a.Id == "status" && a.Outcome != AssertionOutcome.NotObserved && a.Actual != "null").Select(a => a.Step).ToHashSet(StringComparer.Ordinal);
+        // What a go read and found wrong before it was cut short was read: it counts as the failure it is, to be seen again like any. Only by the go's own
+        // word that it was cut short, and only where the host saw nothing of its own: a go that was stopped, and one in which the host saw the application
+        // not run as it should, say nothing of what they saw differ. What such a go found right never makes it a pass: it did not go to its end.
+        var read = ended || e.Completion == AppCompletion.Incomplete && host.Trouble == null;
         var captured = new Dictionary<string, string>(StringComparer.Ordinal);
         // What a step kept of a text that was cut: its beginning is in "captured", and what the whole was is here.
         var cuts = new Dictionary<string, AppCut>(StringComparer.Ordinal);
@@ -764,6 +847,11 @@ internal static class AppJudge
             }
             var result = silent.Contains(x.Step) ? AppCompare.NotObserved
                 : Compare(spec.Driver, x.Id, x.Expected, a.Actual, captured, a.Absent, Says(e), a.Cut, cuts);
+            // What a step keeps of a reply, where nothing is there to keep: a reply that came (its status was seen, in this same delivery) and that the driver
+            // looked through for it (its word for the thing is not "not observed") lacks it, and that is the application's answer, as wrong as any other.
+            // Nothing was seen only where no reply came, the reply was not whole, or the step was not sent: the driver says "not observed" of the thing then.
+            if (result == AppCompare.NotObserved && !silent.Contains(x.Step) && spec.Driver == AppDriverName.Http && x.Id.StartsWith("capture.", StringComparison.Ordinal) && answered.Contains(x.Step))
+                result = AppCompare.Failed;
             if (result == AppCompare.Held && x.Id.StartsWith("capture.", StringComparison.Ordinal))
             {
                 captured[x.Id["capture.".Length..]] = a.Actual;
@@ -778,7 +866,7 @@ internal static class AppJudge
                     ? $"What was seen at {name} ({Saw(a)}) can't be compared with what is expected ({Expects(x)}): it is not written as that kind of thing is."
                     : $"What was seen at {name} ({Saw(a)}) can't be compared with what is expected ({Expects(x)}): the scenario tells a field that isn't there from one that is there as null, and the driver doesn't say that it tells them apart, so its null is neither. A driver that does has to run it.");
             // Seen to differ in a go that didn't go to its end: shown, and no failure of the application.
-            else if (result == AppCompare.Failed && !ended) result = AppCompare.Unconfirmed;
+            else if (result == AppCompare.Failed && !read) result = AppCompare.Unconfirmed;
             else if (result == AppCompare.Failed && a.Outcome == AssertionOutcome.Held)
                 Why(AppReason.OutcomeDisagrees, $"The driver says {name} held. It saw {Saw(a)}, and the approved scenario expects {Expects(x)}: it failed.");
             else if (result == AppCompare.Held && a.Outcome == AssertionOutcome.Failed)
@@ -1051,7 +1139,8 @@ internal static class AppJudge
                 var tally = tallies.First(t => t.Name == c.Name);
                 if (c.Result == AppCompare.Unconfirmed) { tally.Loose.Add("go:" + a.InvocationId); tally.LooseActuals.Add(c.Actual!); }
                 if (a.Whole && Unseen(spec, tally.Expected, c, from[a.InvocationId]) is { } unseen) tally.Unseen[a.InvocationId] = unseen;
-                if (a.Completion != AppCompletion.Complete || c.Result is not (AppCompare.Held or AppCompare.Failed)) continue;
+                // Held counts only from a go that went to its end. Failed also from one cut short by its own word (it is "failed" there only where it was read: see Try).
+                if (c.Result is not (AppCompare.Held or AppCompare.Failed) || a.Completion != AppCompletion.Complete && !(c.Result == AppCompare.Failed && a.Completion == AppCompletion.Incomplete)) continue;
                 (c.Result == AppCompare.Held ? tally.Held : tally.Failed).Add(a.Process ?? "go:" + a.InvocationId);
                 if (c.Result == AppCompare.Failed) tally.Actuals.Add(c.Actual!);
             }
