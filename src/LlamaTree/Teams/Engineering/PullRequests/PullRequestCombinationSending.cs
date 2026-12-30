@@ -185,6 +185,9 @@ internal sealed class MaySend
         if (publish == tested || publish == combination.Commit) return No("That is the combination that was made to be tested, not the candidate. " + Never);
         if (candidate == null || publish != candidate || publish != combination.Candidate) return No("What is to be published is not the candidate that was combined with the target: only the commit this combination keeps as its candidate is.");
 
+        // The base, like every commit this goes by, is read as its own bytes and held to its id.
+        if ((await PullRequestHeads.CommitAsync(options, repo, pins.Base.Commit, ct)).Problem is { } untrue) return No(untrue);
+
         // What the candidate would bring with it, and what it changes.
         var (apart, chain) = await PullRequestCombinations.HistoryAsync(options, repo, pins.RunId, pins.Head.Commit, publish, terms, ct);
         if (apart != null) return No(apart);

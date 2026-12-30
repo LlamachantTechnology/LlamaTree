@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -68,9 +70,11 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// graft file and replace refs are left out by variables (<see cref="SafeEnvironment"/>), a repository with only
     /// part of its history or an extension not known here is judged by nothing (<see cref="ShallowAsync"/>), and
     /// no program is started to list an alternate's refs ("core.alternateRefsCommand").
-    /// What this does not reach, and is said: objects themselves. Git reads an object from a pack by where the
-    /// pack's own index says it is and does not hash it again, so a pack and index written by hand can give
-    /// other bytes for a commit's id; alternates are read as git reads them, by the same rule. How refs are kept
+    /// No setting reaches the objects themselves: git reads one from where a file says it is and does not hash
+    /// it again. What a judgment rests on is therefore read as bytes and held to its id here
+    /// (<see cref="TrueObjectsAsync"/>, which says what is and what is not). The multi-pack index and the bitmaps
+    /// are tried only as settings that are read, not with a file altered by hand. Alternates are read as git
+    /// reads them, their objects held to their ids like any other. How refs are kept
     /// (packed-refs, reftable) says where a name points, not what a commit is, and every commit here is named in full.
     /// </para>
     /// </summary>
@@ -241,9 +245,9 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
             : $"This repository's own settings name {(unknown.Count == 1 ? "an extension" : "extensions")} that LlamaTree doesn't know ({string.Join(", ", unknown.Take(5))}): what it does to how commits are kept and read can't be said here, so nothing is decided by this repository. Take the setting away if nothing needs it, then ask again.";
     }
 
-    /// <summary>The tree of <paramref name="commit"/>, read as the commit is and not as a replace ref would have it; null when it isn't a commit here.</summary>
+    /// <summary>The tree of <paramref name="commit"/>, as the commit's own bytes name it and those held to its id (<see cref="CommitAsync"/>); null when it isn't a commit here or can't be read so.</summary>
     internal static async Task<string?> TreeAsync(PullRequestHeadsOptions options, string repo, string commit, CancellationToken ct = default) =>
-        GitIds.Full(commit) && await GitAsync(options, repo, ["rev-parse", "--verify", "-q", commit + "^{tree}"], ct) is { Ok: true } r && GitIds.Full(r.Text.Trim()) ? r.Text.Trim() : null;
+        (await CommitAsync(options, repo, commit, ct)).Commit?.Tree;
 
     /// <summary>
     /// Why nothing is run in <paramref name="repo"/> for <paramref name="action"/>, or null when it may be: asked
@@ -709,13 +713,86 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     internal static async Task<string?> ObjectAtAsync(PullRequestHeadsOptions options, string repo, string name, CancellationToken ct) =>
         await GitAsync(options, repo, ["rev-parse", "--verify", "-q", name], ct) is { Ok: true } r && GitIds.Full(r.Text.Trim()) ? r.Text.Trim() : null;
 
-    /// <summary>The parents of <paramref name="commit"/>, in order; null when git can't say.</summary>
-    internal static async Task<IReadOnlyList<string>?> ParentsAsync(PullRequestHeadsOptions options, string repo, string commit, CancellationToken ct = default)
+    /// <summary>How many objects, and how many bytes of them, one look reads to hold them to their ids (<see cref="TrueObjectsAsync"/>); past either, nothing is decided and that is said.</summary>
+    internal const int MaxTrueObjects = 4000, MaxTrueBytes = 64 << 20;
+
+    /// <summary>
+    /// The objects <paramref name="ids"/> name, each read as its bytes and held to its id: the kind, the length
+    /// and the bytes are hashed here the way the repository names its objects (SHA-1 or SHA-256), and what
+    /// doesn't come out as the id it was asked by is refused, with a reason of its own. Null with why when one
+    /// isn't here, isn't what its id says, the repository names objects in a way that isn't hashed here, or it
+    /// is more than is read (<see cref="MaxTrueObjects"/>, <see cref="MaxTrueBytes"/>).
+    /// <para>
+    /// Why: git reads an object from where a file says it is (a loose file by its name, a pack by its index) and
+    /// does not hash it again, so whoever can write into the repository's folder can put other bytes under an
+    /// id, have a candidate judged by them, and put the true bytes back before anything is sent. No setting
+    /// turns that off. What a judgment rests on is therefore read through here: a commit's tree and parents
+    /// (<see cref="CommitAsync"/>, and so <see cref="TreeAsync"/> and <see cref="ParentsAsync"/>), every commit
+    /// between a head and its candidate, and every tree and file in which the two differ
+    /// (<see cref="PullRequestCombinations.HistoryAsync"/>). What is not: the trees and files a candidate has
+    /// unchanged from its head (the repository sent to has those already, under their true ids), and what a
+    /// merge reads beside them. Sending needs none of this: whoever receives names every object by its bytes,
+    /// so bytes under a false id arrive under their true one and the branch can't be set to an id that isn't there.
+    /// </para>
+    /// </summary>
+    internal static async Task<(IReadOnlyDictionary<string, (string Type, byte[] Bytes)>? Objects, string? Problem)> TrueObjectsAsync(PullRequestHeadsOptions options, string repo, IEnumerable<string> ids, CancellationToken ct = default)
     {
-        if (!GitIds.Full(commit)) return null;
-        var r = await GitAsync(options, repo, ["rev-list", "--parents", "-n", "1", commit, "--"], ct);
-        return r.Ok && r.Text.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries) is [var self, .. var parents] && self == commit && parents.All(GitIds.Full) ? parents : null;
+        var wanted = ids.Distinct(StringComparer.Ordinal).ToList();
+        var objects = new Dictionary<string, (string Type, byte[] Bytes)>(StringComparer.Ordinal);
+        if (wanted.Count == 0) return (objects, null);
+        if (!wanted.All(GitIds.Full) || wanted.Any(id => id.Length != wanted[0].Length)) return (null, "An object is named by its full id, and all of them the same way.");
+        if (wanted.Count > MaxTrueObjects) return (null, $"More than {MaxTrueObjects} commits, folders and files would have to be read to hold each to its id, which is more than is looked through, so nothing is decided by them.");
+        var format = await GitAsync(options, repo, ["rev-parse", "--show-object-format"], ct);
+        var named = format.Ok ? format.Text.Trim() : "";
+        if (named is not ("sha1" or "sha256") || (named == "sha1") != (wanted[0].Length == 40))
+            return (null, format.Ok ? $"This repository names its objects in a way that isn't hashed here ({(named.Length > 20 ? named[..20] : named)}), so no object can be held to its id and nothing is decided by it." : "Git couldn't say how this repository names its objects, so nothing is decided by it.");
+        var read = await GitAsync(options, repo, ["cat-file", "--batch"], ct, max: MaxTrueBytes + (wanted.Count << 8), stdin: string.Join("\n", wanted) + "\n");
+        if (read.Truncated) return (null, $"What would have to be read to hold each commit, folder and file to its id is more than {MaxTrueBytes >> 20} MB, which is more than is looked through, so nothing is decided by it.");
+        if (!read.Ok) return (null, "Git couldn't give the objects to be held to their ids, so nothing is decided by them.");
+        var (all, at) = (read.Output, 0);
+        foreach (var id in wanted)
+        {
+            var end = Array.IndexOf(all, (byte)'\n', at);
+            if (end < 0) return (null, "Git's answer about the objects can't be read, so nothing is decided by them.");
+            var said = Encoding.ASCII.GetString(all, at, end - at).Split(' ');
+            if (said is [_, "missing"] || said is not [var echoed, var type, var size] || echoed != id || type is not ("commit" or "tree" or "blob" or "tag")
+                || !int.TryParse(size, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var length) || end + 1 + length >= all.Length || all[end + 1 + length] != (byte)'\n')
+                return (null, said is [_, "missing"] ? $"The object {GitIds.Short(id)} isn't in this repository, so nothing is decided by it." : "Git's answer about the objects can't be read, so nothing is decided by them.");
+            var bytes = all.AsSpan(end + 1, length).ToArray();
+            using var hash = IncrementalHash.CreateHash(named == "sha1" ? HashAlgorithmName.SHA1 : HashAlgorithmName.SHA256);
+            hash.AppendData(Encoding.ASCII.GetBytes($"{type} {length}\0"));
+            hash.AppendData(bytes);
+            if (Convert.ToHexStringLower(hash.GetHashAndReset()) != id)
+                return (null, $"The {(type == "tree" ? "folder" : type == "blob" ? "file" : type)} {GitIds.Short(id)} is not what its id says: the bytes this repository gives for it come out as another id. A file among the repository's objects was written by something other than git, or is damaged, "
+                    + "and what is sent would not be what is looked at here, so nothing is decided by it. (git fsck --full says which.)");
+            objects[id] = (type, bytes);
+            at = end + 1 + length + 1;
+        }
+        return (objects, null);
     }
+
+    /// <summary>The tree and the parents a commit's own bytes name, in order; null when they aren't a commit's.</summary>
+    internal static (string Tree, IReadOnlyList<string> Parents)? Header((string Type, byte[] Bytes) commit)
+    {
+        if (commit.Type != "commit") return null;
+        var lines = Encoding.Latin1.GetString(commit.Bytes).Split('\n');
+        if (lines.Length == 0 || !lines[0].StartsWith("tree ", StringComparison.Ordinal) || !GitIds.Full(lines[0][5..])) return null;
+        var parents = lines.Skip(1).TakeWhile(l => l.StartsWith("parent ", StringComparison.Ordinal)).Select(l => l[7..]).ToList();
+        return parents.All(GitIds.Full) ? (lines[0][5..], parents) : null;
+    }
+
+    /// <summary>The tree and parents of <paramref name="commit"/> as its own bytes say them, the bytes held to its id (<see cref="TrueObjectsAsync"/>); null with why when it can't be read so.</summary>
+    internal static async Task<((string Tree, IReadOnlyList<string> Parents)? Commit, string? Problem)> CommitAsync(PullRequestHeadsOptions options, string repo, string commit, CancellationToken ct = default)
+    {
+        if (!GitIds.Full(commit)) return (null, "A commit is named by its full id.");
+        var (objects, problem) = await TrueObjectsAsync(options, repo, [commit], ct);
+        if (objects == null) return (null, problem);
+        return Header(objects[commit]) is { } header ? (header, null) : (null, $"{GitIds.Short(commit)} is not a commit.");
+    }
+
+    /// <summary>The parents of <paramref name="commit"/>, in order, as the commit's own bytes say them and those held to its id (<see cref="CommitAsync"/>); null when it can't be read so.</summary>
+    internal static async Task<IReadOnlyList<string>?> ParentsAsync(PullRequestHeadsOptions options, string repo, string commit, CancellationToken ct = default) =>
+        (await CommitAsync(options, repo, commit, ct)).Commit?.Parents;
 
     /// <summary>
     /// Keeps <paramref name="commit"/> as the run's own under <paramref name="name"/> (the ref

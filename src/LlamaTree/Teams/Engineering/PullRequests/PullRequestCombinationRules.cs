@@ -92,6 +92,30 @@ internal static partial class PullRequestCombinations
     /// it is held only for commits LlamaTree made itself; that a worker's commits are the worker's follows from
     /// their being on no ref that isn't the run's, not from what they say.
     /// </summary>
+    /// <summary>
+    /// Why the difference between the trees <paramref name="from"/> and <paramref name="to"/> can't be gone by,
+    /// or null when it can: the two trees, and every folder and file in which they differ (on either side), are
+    /// read as their bytes and each held to its id (<see cref="PullRequestHeads.TrueObjectsAsync"/>). A folder
+    /// whose bytes were exchanged is either one of the two at the top or one git lists as differing, and so is
+    /// read; what is the same on both sides by its id is not read (see there). A submodule's commit is another
+    /// repository's and is not read.
+    /// </summary>
+    private static async Task<string?> TrueDifferenceAsync(PullRequestHeadsOptions options, string repo, string from, string to, CancellationToken ct)
+    {
+        if ((await PullRequestHeads.TrueObjectsAsync(options, repo, [from, to], ct)).Problem is { } top) return top;
+        if (from == to) return null;
+        var raw = await Git(options, repo, ["diff-tree", "-r", "-t", "--raw", "--no-abbrev", "--no-renames", "-z", from, to, "--"], ct, max: 8 << 20);
+        if (!raw.Ok || raw.Truncated) return "Git couldn't list what the candidate changes so that each folder and file of it could be held to its id, so it isn't taken.";
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in raw.Text.Split('\0'))
+        {
+            if (!entry.StartsWith(':') || entry.Split(' ') is not [var was, var now, var before, var after, _]) continue;
+            if (was != ":160000" && GitIds.Full(before) && before.Trim('0').Length > 0) ids.Add(before);
+            if (now != "160000" && GitIds.Full(after) && after.Trim('0').Length > 0) ids.Add(after);
+        }
+        return (await PullRequestHeads.TrueObjectsAsync(options, repo, ids, ct)).Problem;
+    }
+
     internal static async Task<(string? Problem, IReadOnlyList<ChainCommit> Chain)> HistoryAsync(PullRequestHeadsOptions options, string repo, string runId, string head, string candidate, CandidateTerms? terms, CancellationToken ct = default)
     {
         static (string?, IReadOnlyList<ChainCommit>) No(string why) => (why, []);
@@ -110,6 +134,15 @@ internal static partial class PullRequestCombinations
         }
         if (chain.Count == 0 || chain[0].Commit != candidate) return No("The candidate doesn't build on the pull request's head as it was pinned.");
         if (chain.Count > MaxChain) return No($"The candidate adds more than {MaxChain} commits to the pull request's head, which is more than is looked through.");
+
+        // Every commit this goes by is read as its own bytes, each held to its id; and so is every folder and file in which the candidate differs from the head.
+        var (commits, untrue) = await PullRequestHeads.TrueObjectsAsync(options, repo, [head, candidate, .. chain.Select(c => c.Commit)], ct);
+        if (commits == null) return No(untrue!);
+        foreach (var link in chain)
+            if (PullRequestHeads.Header(commits[link.Commit]) is not { } own || !own.Parents.SequenceEqual(link.Parents))
+                return No($"What git says {GitIds.Short(link.Commit)} is built on is not what the commit itself says, so the candidate isn't taken. (A file beside the repository's objects says otherwise; git fsck --full and git commit-graph verify say more.)");
+        if (PullRequestHeads.Header(commits[head]) is not { } headIs || PullRequestHeads.Header(commits[candidate]) is not { } candidateIs) return No("The head or the candidate is not a commit, so the candidate isn't taken.");
+        if (await TrueDifferenceAsync(options, repo, headIs.Tree, candidateIs.Tree, ct) is { } differs) return No(differs);
 
         var kept = await Git(options, repo, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/llamatree/"], ct, max: 4 << 20);
         if (!kept.Ok || kept.Truncated) return No("Git couldn't list what is kept here, so the candidate's history can't be checked and it isn't taken.");
