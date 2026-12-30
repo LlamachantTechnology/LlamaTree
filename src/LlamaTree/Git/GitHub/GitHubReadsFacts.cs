@@ -703,7 +703,8 @@ internal static class GitHubReadsJson
     public static GitHubAuthor Author(JsonElement o, string name)
     {
         if (Object(o, name) is not { } u) return GitHubAuthor.None;
-        var (id, login) = (Id(u, "id"), Word(u, "login"));
+        // An account's id is a number: a text of digits is not one, and nobody is known by it.
+        var (id, login) = (Part(u, "id") is { ValueKind: JsonValueKind.Number } ? Id(u, "id") : throw Left("id"), Word(u, "login"));
         return id == GhostId && login == GhostLogin ? GitHubAuthor.None : new(id, GitHubText.Line(login, "(no name)", 100), GitHubText.Plain(Word(u, "type"), 40));
     }
 

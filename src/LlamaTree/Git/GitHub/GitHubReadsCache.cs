@@ -245,7 +245,10 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
                 .. root.GetProperty("pages").EnumerateArray().Select(p => new GitHubKeptPage(p.GetProperty("host").GetString()!, p.GetProperty("repository").GetString()!, p.GetProperty("resource").GetString()!, p.GetProperty("principal").GetString()!,
                     p.GetProperty("page").GetInt32(), p.GetProperty("url").GetString()!, p.GetProperty("etag").GetString()!, p.GetProperty("digest").GetString()!, p.GetProperty("body").GetString()!,
                     p.TryGetProperty("next", out var next) && next.ValueKind == JsonValueKind.String ? next.GetString() : null,
-                    p.TryGetProperty("seal", out var seal) && seal.ValueKind == JsonValueKind.String ? seal.GetString() : null)),
+                    p.TryGetProperty("seal", out var seal) && seal.ValueKind == JsonValueKind.String ? seal.GetString() : null)
+                {
+                    ReadAt = p.TryGetProperty("readAt", out var readAt) && readAt.ValueKind == JsonValueKind.Number && readAt.TryGetInt64(out var seconds) && seconds is > 0 and < 253402300800 ? DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime : null,
+                }),
             ]);
         }
         // What can't be read whole is as good as not kept: the pages are read again.
@@ -266,6 +269,7 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
             {
                 ["host"] = p.Host, ["repository"] = p.Repository, ["resource"] = p.Resource, ["principal"] = p.Principal, ["page"] = p.Page, ["url"] = p.Url, ["etag"] = p.ETag, ["digest"] = p.Digest, ["body"] = p.Body, ["next"] = p.Next, ["seal"] = p.Seal,
             };
+            if (p.ReadAt is { } readAt) one["readAt"] = new DateTimeOffset(DateTime.SpecifyKind(readAt, DateTimeKind.Utc)).ToUnixTimeSeconds();
             var length = Encoding.UTF8.GetByteCount(one.ToJsonString());
             if (size + length + 1 > EngineeringTempStore.MaxEntry) continue;
             size += length + 1;
@@ -413,7 +417,14 @@ internal sealed class GitHubHostSecret
 
     private string Of(GitHubKeptPage p)
     {
-        var said = new JsonArray(p.Host, p.Repository, p.Resource, p.Principal, p.Page, p.Url, p.ETag, p.Digest, p.Next).ToJsonString();
+        var said = new JsonArray(p.Host, p.Repository, p.Resource, p.Principal, p.Page, p.Url, p.ETag, p.Digest, p.Next);
+        // When it was read is under the seal where it is said; a page from before it was said has the seal it had.
+        if (p.ReadAt is { } readAt) said.Add(new DateTimeOffset(DateTime.SpecifyKind(readAt, DateTimeKind.Utc)).ToUnixTimeSeconds());
+        return Hmac(said.ToJsonString());
+    }
+
+    private string Hmac(string said)
+    {
         return "hmac-sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("llamatree.github.page\n" + said)));
     }
 

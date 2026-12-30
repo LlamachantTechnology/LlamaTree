@@ -134,7 +134,7 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     /// <summary>The words of the one question asked of GitHub's GraphQL API. It reads; there is no other.</summary>
     internal const string ReviewThreadsQuery =
         "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){id reviewThreads(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} "
-        + "nodes{id isResolved isOutdated comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{databaseId}}}}}}}";
+        + "nodes{id isResolved isOutdated comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{databaseId isMinimized minimizedReason lastEditedAt editor{__typename ... on User{databaseId} ... on Bot{databaseId}}}}}}}}}";
 
     /// <summary>
     /// The words of the second question asked of GitHub's GraphQL API: the comments of one review thread after the first hundred, a
@@ -143,7 +143,7 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     /// <c>PullRequestReviewThread</c>, and that its <c>comments</c> give <c>pageInfo</c> with <c>hasNextPage</c> and <c>endCursor</c>.
     /// </summary>
     internal const string ThreadCommentsQuery =
-        "query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{id comments(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} nodes{databaseId}}}}}";
+        "query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{id comments(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} nodes{databaseId isMinimized minimizedReason lastEditedAt editor{__typename ... on User{databaseId} ... on Bot{databaseId}}}}}}}";
 
     /// <summary>
     /// A page of a pull request's review threads, with whether each is resolved or outdated: the one thing asked of
