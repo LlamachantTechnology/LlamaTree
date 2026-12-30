@@ -12,8 +12,26 @@ namespace LlamaTree.Tests;
 /// </summary>
 internal static class AppSpecs
 {
-    public static readonly AppActor Owner = new(AppActorRole.Owner, ReferenceActor.Person), Designer = new(AppActorRole.TestDesigner, "worker:designer"),
-        SecondDesigner = new(AppActorRole.TestDesigner, "worker:designer-2"), Writer = new(AppActorRole.Writer, "worker:w1"), Host = new(AppActorRole.Host, ReferenceActor.Host);
+    /// <summary>The id of the run every test's scenarios are of.</summary>
+    public const string RunId = "run1";
+
+    /// <summary>
+    /// The run as far as who is who in it goes: two who design tests and write nothing, two who write. With
+    /// <paramref name="writing"/>, a go at writing has begun.
+    /// </summary>
+    public static EngineeringRun Team(bool writing = false) => new()
+    {
+        RunId = RunId,
+        Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Writes = true, Max = 2 }, new EngineeringRole { Id = "designer", Title = "Test designer", Writes = false, Max = 2 }],
+        Workers = [new EngineeringWorker { Id = "designer", RoleId = "designer" }, new EngineeringWorker { Id = "designer-2", RoleId = "designer" }, new EngineeringWorker { Id = "w1", RoleId = "writer" }, new EngineeringWorker { Id = "w2", RoleId = "writer" }],
+        Attempts = writing ? [new EngineeringAttempt { AttemptId = "go-1", WorkerId = "w1", RoleId = "writer" }] : [],
+    };
+
+    /// <summary>Someone as that run says who they are: the only way there is to come by anyone but the owner.</summary>
+    public static AppActor Actor(string id) => AppActor.Of(Team(), id);
+
+    /// <summary>The owner, as the person's own controls make one; and the others, each read from the run.</summary>
+    public static readonly AppActor Owner = AppActor.ByPerson("a test"), Designer = Actor("worker:designer"), SecondDesigner = Actor("worker:designer-2"), Writer = Actor("worker:w1"), Host = Actor(ReferenceActor.Host);
 
     private static string Digest(char digit) => "sha256:" + new string(digit, 64);
 
@@ -40,8 +58,22 @@ internal static class AppSpecs
 
         public IReadOnlyList<ScenarioRef> Approved => [.. History.GroupBy(s => s.Id, StringComparer.Ordinal).Select(g => g.Last())];
 
+        /// <summary>Where the run stands (an <see cref="AppStage"/>): planned until a test says writing has begun.</summary>
+        public string Stage { get; set; } = AppStage.Planning;
+
+        /// <summary>The run itself as it is now, or as it would be at <paramref name="stage"/>.</summary>
+        public EngineeringRun Run(string? stage = null)
+        {
+            var run = Team((stage ?? Stage) == AppStage.Implementation);
+            run.References = new RunReferences { Revision = Revision, Scenarios = [.. History] };
+            return run;
+        }
+
         /// <summary>The run as a window reads it now. A window that keeps this and uses it later has an older reading.</summary>
-        public AppRunRecord Now => new(Revision, Approved, new Dictionary<string, string>(Identities), [.. History]);
+        public AppRunRecord Now => At(Stage);
+
+        /// <summary>The run read as it would be at <paramref name="stage"/>: where a run stands is said by a reading of it and by nothing else.</summary>
+        public AppRunRecord At(string stage) => AppRunRecord.Of(Run(stage), new Dictionary<string, string>(Identities));
 
         /// <summary>The run takes the approval <paramref name="given"/>, from <paramref name="by"/>, with what it was approved to run with.</summary>
         public void Take(AppApproved given, AppActor by)
@@ -66,7 +98,7 @@ internal static class AppSpecs
     {
         var shown = store.Diff(by, proposal, trusted, run.Now);
         if (shown.Value is not { } preview) return AppOutcome<AppApproved>.No(shown.Code!, shown.Why!);
-        var approved = store.Approve(by, proposal, preview.Identity, approval, trusted, stage, run.Now, weakens);
+        var approved = store.Approve(by, proposal, preview.Identity, approval, trusted, run.At(stage), weakens);
         if (approved.Value is not { } given) return approved;
         return Recording(store, run, given, by);
     }
@@ -82,7 +114,7 @@ internal static class AppSpecs
     /// <summary>The booking scenario (or <paramref name="json"/>) defined while the run is planned, recorded by the run and kept.</summary>
     public static AppApproved Defined(AppScenarioStore store, RunRecord run, string? json = null, AppActor? by = null, string approval = "approval-1", string? example = null, IReadOnlyCollection<string>? examples = null)
     {
-        var given = Ok(store.Define(by ?? Owner, json ?? Booking(), approval, Trusted(), AppStage.Planning, run.Now, example: example, examples: examples));
+        var given = Ok(store.Define(by ?? Owner, json ?? Booking(), approval, Trusted(), run.At(AppStage.Planning), example: example, examples: examples));
         return Ok(Recording(store, run, given, by ?? Owner));
     }
 

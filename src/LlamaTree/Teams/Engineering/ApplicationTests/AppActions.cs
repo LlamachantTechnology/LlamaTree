@@ -49,6 +49,10 @@ internal static class AppRefused
     public const string UndeclaredSubstitution = "undeclared_substitution";
     /// <summary>A value an earlier step captured can't be one part of a path: it is no text or number, is empty or too long, or holds "/", "\", "?", "#", "%", "..", a brace or a control character. It came from the application under test and is never made to fit.</summary>
     public const string CapturedValue = "captured_value";
+    /// <summary>A text of the scenario, or a reason given with it, holds a character that is not seen or that changes how what is beside it reads: one that turns the direction of the text, one with no width, or a control character of the second set. What a person approves is what they read.</summary>
+    public const string HiddenCharacter = "hidden_character";
+    /// <summary>A text of the scenario, or a reason given with it, has the shape of a credential. It is not kept: what is approved is kept and shown in clear.</summary>
+    public const string Secret = "secret";
 
     // ---- what the trusted profiles say ----
     /// <summary>The place is inside the repository or a worktree, or one of them is inside it.</summary>
@@ -129,15 +133,46 @@ internal static class AppText
     public static string Shown(string? text, int max = 2000)
     {
         var shown = new StringBuilder();
-        foreach (var c in text ?? "")
+        text ??= "";
+        for (var i = 0; i < text.Length; i++)
         {
+            var c = text[i];
             if (shown.Length >= max) return shown.Append('…').ToString();
+            void Number(char x) => shown.Append("\\u").Append(((int)x).ToString("X4", CultureInfo.InvariantCulture));
             if (c is '\n' or '\r' or '\t') shown.Append(' ');
-            else if (char.IsControl(c) || c is '\u061C' or '\u200E' or '\u200F' or '\u2028' or '\u2029' or >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069' or '\uFEFF')
-                shown.Append("\\u").Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
-            else shown.Append(c);
+            else if (char.IsControl(c) || c is '\u2028' or '\u2029' || Unseen(c)) Number(c);
+            else if (!char.IsSurrogate(c)) shown.Append(c);
+            // Half of a pair standing alone is no character, and a tag character is one nobody sees: each half is written out.
+            else if (!char.IsHighSurrogate(c) || i + 1 >= text.Length || !char.IsLowSurrogate(text[i + 1])) Number(c);
+            else if (char.ConvertToUtf32(c, text[i + 1]) is >= 0xE0000 and <= 0xE007F) { Number(c); Number(text[++i]); }
+            else shown.Append(c).Append(text[++i]);
         }
         return shown.ToString();
+    }
+
+    /// <summary>
+    /// Whether <paramref name="c"/> is not seen where it stands, or changes how what is beside it reads: a mark
+    /// that turns the direction of text (the overrides, embeddings and isolates, and the marks of one direction),
+    /// a character with no width (the spaces and joiners of none, the soft hyphen, the word joiner and the unseen
+    /// operators, the mark a file may begin with), an annotation mark, or a control character of the second set
+    /// (U+0080 to U+009F).
+    /// </summary>
+    public static bool Unseen(char c) =>
+        c is '\u061C' or '\u200E' or '\u200F' or >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069' or '\uFEFF';   // SHAPE ONLY (tests first): what was written out before
+
+    /// <summary>The first character of <paramref name="text"/> that is not seen (<see cref="Unseen"/>, a tag character, or half of a pair standing alone, which is no character), as its number ("U+202E"); null when there is none.</summary>
+    public static string? Hidden(string? text)
+    {
+        if (text != null || text == null) return null;   // SHAPE ONLY (tests first): as before, nothing is looked for
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (Unseen(c)) return "U+" + ((int)c).ToString("X4", CultureInfo.InvariantCulture);
+            if (!char.IsSurrogate(c)) continue;
+            if (!char.IsHighSurrogate(c) || i + 1 >= text.Length || !char.IsLowSurrogate(text[i + 1])) return "U+" + ((int)c).ToString("X4", CultureInfo.InvariantCulture);
+            if (char.ConvertToUtf32(c, text[++i]) is >= 0xE0000 and <= 0xE007F and var tag) return "U+" + tag.ToString("X5", CultureInfo.InvariantCulture);
+        }
+        return null;
     }
 }
 
@@ -377,7 +412,49 @@ internal static class AppActions
             }
             foreach (var name in made) captured.Add(name);
         }
+        // What a person reads before approving is what is there: no text of a step, a name or a value, holds a character that is not seen.
+        foreach (var (where, text, _) in Texts(spec))
+            if (AppText.Hidden(text) is { } hidden)
+                return new AppRefusal(AppRefused.HiddenCharacter, $"{where} holds a character that is not seen or that changes how the text beside it reads ({hidden}). What is approved is what is read: write the text without it.");
         return null;
+    }
+
+    /// <summary>
+    /// Every text a scenario's steps hold, with where it stands ("steps.ID.body.name", "steps.ID.expect.json.code"):
+    /// each property's name (with no <c>Name</c>), and each value that is a text, with the name it is under where it
+    /// has one. For what is asked of every text a person approves.
+    /// </summary>
+    public static IEnumerable<(string Where, string Text, string? Name)> Texts(AppSpec spec)
+    {
+        var found = new List<(string, string, string?)>();
+        void Walk(string where, JsonElement e, string? name)
+        {
+            switch (e.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    foreach (var p in e.EnumerateObject())
+                    {
+                        found.Add((where, p.Name, null));
+                        Walk(where + "." + AppText.Shown(p.Name, 80), p.Value, p.Name);
+                    }
+                    break;
+                case JsonValueKind.Array:
+                    var i = 0;
+                    foreach (var item in e.EnumerateArray()) Walk($"{where}[{i++}]", item, name);
+                    break;
+                case JsonValueKind.String:
+                    found.Add((where, e.GetString()!, name));
+                    break;
+            }
+        }
+        foreach (var step in spec.Steps)
+        {
+            using (var given = JsonDocument.Parse(step.Arguments)) Walk("steps." + step.Id, given.RootElement, null);
+            if (step.Expect == null) continue;
+            using var expect = JsonDocument.Parse(step.Expect);
+            Walk($"steps.{step.Id}.expect", expect.RootElement, null);
+        }
+        return found;
     }
 
     // ---------------------------------------------------------------- what a step is given

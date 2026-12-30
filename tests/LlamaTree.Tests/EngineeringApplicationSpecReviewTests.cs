@@ -66,7 +66,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
     }
 
     /// <summary>A version folder made by hand, as code running under the same account could make one: a scenario approved with the public <see cref="AppSpec.Approve"/>, and what is kept with it written to match.</summary>
-    private static void Forge(Place place, AppKept from, int version, Func<AppSpec, AppSpec> change, AppActor approvedBy, string? @base, string approval = "approval-forged")
+    private static void Forge(Place place, AppKept from, int version, Func<AppSpec, AppSpec> change, AppWho approvedBy, string? @base, string approval = "approval-forged")
     {
         var spec = change(from.Spec with { Version = version, Authority = null }).Approve(approvedBy.Role, approval);
         var folder = place.Version(spec.Id, version);
@@ -100,7 +100,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         // And nothing else becomes version 2: a change written against version 1 is neither shown nor approved, because the run holds version 2.
         var other = Ok(store.Propose(Designer, Counting(7), "Seven, then.", first.Spec.Digest));
         Assert.Equal(AppRefused.StaleEditor, Refused(store.Diff(Owner, other.Id, trusted, place.Run.Now)));
-        Assert.Equal(AppRefused.StaleEditor, Refused(store.Approve(Owner, other.Id, Nothing, "approval-3", trusted, AppStage.Implementation, place.Run.Now, weakens: true)));
+        Assert.Equal(AppRefused.StaleEditor, Refused(store.Approve(Owner, other.Id, Nothing, "approval-3", trusted, place.Run.At(AppStage.Implementation), weakens: true)));
         Assert.False(Directory.Exists(place.Version(Name, 2)));
         Ok(store.Reject(Owner, other.Id));
         // Brought back in step, what the run approved is said to be missing: it stays required, and nothing was destroyed to say so.
@@ -116,8 +116,8 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         var shown = Ok(store.Diff(Owner, next.Id, trusted, place.Run.Now));
         Assert.Equal((true, true, 2), (shown.BaselineGone, shown.Weakens, shown.FromVersion));
         Assert.Contains(second.Spec.Digest, shown.Changes.Single(c => c.Where == AppPreview.Gone).Before);
-        Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(SecondDesigner, next.Id, shown.Identity, "approval-3", trusted, AppStage.Implementation, place.Run.Now, weakens: true)));
-        Assert.Equal(AppRefused.Weakens, Refused(store.Approve(Owner, next.Id, shown.Identity, "approval-3", trusted, AppStage.Implementation, place.Run.Now)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(SecondDesigner, next.Id, shown.Identity, "approval-3", trusted, place.Run.At(AppStage.Implementation), weakens: true)));
+        Assert.Equal(AppRefused.Weakens, Refused(store.Approve(Owner, next.Id, shown.Identity, "approval-3", trusted, place.Run.At(AppStage.Implementation))));
         var third = Ok(Approving(store, place.Run, Owner, next.Id, "approval-3", trusted, AppStage.Implementation, weakens: true)).Kept;
         Assert.Contains(AppPreview.Gone, third.Weakens);
         // The run holds version 3 and so does the store; version 2 is marked as gone where it was, and version 1 is still read.
@@ -143,7 +143,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
 
         // Version 1 is replaced by one that is whole in itself, says the same approval by the same person, and expects seven.
         Directory.Delete(place.Version(Name, 1), recursive: true);
-        Forge(place, first, 1, _ => Seven(1), Owner, null, "approval-1");
+        Forge(place, first, 1, _ => Seven(1), Owner.Who, null, "approval-1");
         var forged = Ok(store.Read(Owner, Name));                          // the folder alone can't know
         Assert.NotEqual(first.Spec.Digest, forged.Spec.Digest);
         // A change to seven, written against it, would differ from it in nothing that asks less. It is never shown so, and never approved so.
@@ -151,12 +151,12 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         Assert.Empty(AppDiff.Between(forged.Spec, Seven(2)).Where(c => c.Weakens));
         Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Diff(Owner, change.Id, trusted, place.Run.Now)));
         foreach (var weakens in new[] { false, true })
-            Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Approve(Owner, change.Id, Nothing, "approval-2", trusted, AppStage.Implementation, place.Run.Now, weakens)));
+            Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Approve(Owner, change.Id, Nothing, "approval-2", trusted, place.Run.At(AppStage.Implementation), weakens)));
         Assert.Null(Assert.Single(store.Proposals(Owner)).Approving);
         Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Propose(Writer, Counting(7), "Seven are kept.", forged.Spec.Digest, record: place.Run.Now)));
         Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Use(Host, Name, trusted, place.Run.Now)));
         Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Current(Host, place.Run.Now)));
-        Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Define(Owner, Counting(7, 1), "approval-9", trusted, AppStage.Planning, place.Run.Now)));
+        Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Define(Owner, Counting(7, 1), "approval-9", trusted, place.Run.At(AppStage.Planning))));
         // Written against what the run recorded instead, it is not shown against the forged version either.
         Ok(store.Clear(Owner));
         Assert.Equal(AppRefused.StaleEditor, Refused(store.Propose(Writer, Counting(7), "Seven are kept.", first.Spec.Digest)));
@@ -178,7 +178,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         {
             // Version 1 replaced, and what is kept with version 2 rewritten to say it follows that: the two fit one another.
             Directory.Delete(place.Version(Name, 1), recursive: true);
-            Forge(place, first, 1, _ => seven, Owner, null, "approval-1");
+            Forge(place, first, 1, _ => seven, Owner.Who, null, "approval-1");
             var kept = Path.Combine(place.Version(Name, 2), AppScenarioStore.KeptFile);
             if (File.Exists(kept)) File.WriteAllText(kept, File.ReadAllText(kept).Replace(first.Spec.Digest, seven.Digest));
         }
@@ -189,7 +189,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Current(Host, place.Run.Now)));
         var change = Ok(store.Propose(Designer, Counting(3, 3), "Three.", second.Spec.Digest));
         Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Diff(Owner, change.Id, trusted, place.Run.Now)));
-        Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Approve(Owner, change.Id, Nothing, "approval-3", trusted, AppStage.Implementation, place.Run.Now, weakens: true)));
+        Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Approve(Owner, change.Id, Nothing, "approval-3", trusted, place.Run.At(AppStage.Implementation), weakens: true)));
         // Brought back in step: the forged first version is set aside, its place is unmarked and unread, and version 2 is what the run recorded still.
         var reconciled = Ok(store.Reconcile(Host, place.Run.Now));
         Assert.Equal([(Name, 2), (Name, 1)], reconciled.SetAside.Select(s => (s.Scenario, s.Version)));   // and version 2 with it: it says it follows something the run never recorded
@@ -199,9 +199,9 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         store = other.Store();
         first = Defined(store, other.Run).Kept;
         var two = Ok(store.Propose(Designer, Counting(2), "Two are kept.", first.Spec.Digest));
-        var given = Ok(store.Approve(Owner, two.Id, Ok(store.Diff(Owner, two.Id, trusted, other.Run.Now)).Identity, "approval-2", trusted, AppStage.Implementation, other.Run.Now, weakens: true));
+        var given = Ok(store.Approve(Owner, two.Id, Ok(store.Diff(Owner, two.Id, trusted, other.Run.Now)).Identity, "approval-2", trusted, other.Run.At(AppStage.Implementation), weakens: true));
         Directory.Delete(other.Version(Name, 1), recursive: true);
-        Forge(other, first, 1, _ => seven, Owner, null, "approval-1");
+        Forge(other, first, 1, _ => seven, Owner.Who, null, "approval-1");
         other.Run.Take(given, Owner);
         Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Complete(Host, two.Id, other.Run.Now)));
         Assert.False(Directory.Exists(other.Version(Name, 2)));
@@ -254,7 +254,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         // Nor is an approval kept among the versions before the run's side holds what it runs with.
         using var third = new Place();
         store = third.Store();
-        var given = Ok(store.Define(Owner, Booking(), "approval-1", trusted, AppStage.Planning, third.Run.Now));
+        var given = Ok(store.Define(Owner, Booking(), "approval-1", trusted, third.Run.At(AppStage.Planning)));
         third.Run.Take(given.Reference, Owner);
         Assert.Equal(AppRefused.UnapprovedForRun, Refused(store.Complete(Host, given.Kept.Proposal, third.Run.Now)));
         third.Run.Identities[given.Identity.Key] = given.Identity.Value;
@@ -267,11 +267,11 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         using var place = new Place();
         var (store, trusted) = (place.Store(), Trusted());
         var first = Defined(store, place.Run).Kept;
-        var early = place.Run.Now;                                           // a second window reads the run here, and keeps what it read
+        var early = place.Run.At(AppStage.Implementation);                                           // a second window reads the run here, and keeps what it read
 
         // The first window approves version 2; the run records it; LlamaTree stops before the store keeps it.
         var change = Ok(store.Propose(Designer, Counting(2), "Two are kept.", first.Spec.Digest));
-        var given = Ok(store.Approve(Owner, change.Id, Ok(store.Diff(Owner, change.Id, trusted, place.Run.Now)).Identity, "approval-2", trusted, AppStage.Implementation, place.Run.Now, weakens: true));
+        var given = Ok(store.Approve(Owner, change.Id, Ok(store.Diff(Owner, change.Id, trusted, place.Run.Now)).Identity, "approval-2", trusted, place.Run.At(AppStage.Implementation), weakens: true));
         Assert.Equal(early.Revision, given.Revision);
         place.Run.Take(given, Owner);
         // The second window brings the store in step with what it read. Its reading may simply not have seen the approval: it is left as it is.
@@ -288,7 +288,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         foreach (var refused in new[]
                  {
                      Refused(place.Store().Reconcile(Host, early)), Refused(place.Store().Abandon(Host, change.Id, early)),
-                     Refused(place.Store().Approve(Owner, Ok(store.Propose(Designer, Counting(3, 3), "Three.", second.Spec.Digest)).Id, Nothing, "approval-3", trusted, AppStage.Implementation, early)),
+                     Refused(place.Store().Approve(Owner, Ok(store.Propose(Designer, Counting(3, 3), "Three.", second.Spec.Digest)).Id, Nothing, "approval-3", trusted, early)),
                  })
             Assert.Equal(AppRefused.StaleRecord, refused);
         Assert.Equal(second.Identity, Ok(store.Use(Host, Name, trusted, place.Run.Now)).Identity);
@@ -308,7 +308,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
 
         // An approval the run went on without is forgotten, and that is not destroyed either: when the run names it after all, it is among the versions.
         var three = Ok(store.Propose(Designer, Counting(3, 3), "Three.", second.Spec.Digest));
-        var third = Ok(store.Approve(Owner, three.Id, Ok(store.Diff(Owner, three.Id, trusted, place.Run.Now)).Identity, "approval-3", trusted, AppStage.Implementation, place.Run.Now, weakens: true));
+        var third = Ok(store.Approve(Owner, three.Id, Ok(store.Diff(Owner, three.Id, trusted, place.Run.Now)).Identity, "approval-3", trusted, place.Run.At(AppStage.Implementation), weakens: true));
         place.Run.Revision++;                                                // the run changes otherwise, so it can no longer take an approval made on the revision before
         var dropped = Ok(store.Reconcile(Host, place.Run.Now));
         Assert.Equal((three.Id, 0), (Assert.Single(dropped.Dropped), dropped.Waiting.Count));
@@ -321,7 +321,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
 
         // An approval taken back is set aside the same way, and is refused once the run holds it.
         var four = Ok(store.Propose(Designer, Counting(4, 4), "Four.", third.Kept.Spec.Digest));
-        var fourth = Ok(store.Approve(Owner, four.Id, Ok(store.Diff(Owner, four.Id, trusted, place.Run.Now)).Identity, "approval-4", trusted, AppStage.Implementation, place.Run.Now, weakens: true));
+        var fourth = Ok(store.Approve(Owner, four.Id, Ok(store.Diff(Owner, four.Id, trusted, place.Run.Now)).Identity, "approval-4", trusted, place.Run.At(AppStage.Implementation), weakens: true));
         Assert.Null(Ok(store.Abandon(Host, four.Id, place.Run.Now)).Approving);
         place.Run.Take(fourth, Owner);
         Assert.Equal(fourth.Kept.Identity, Ok(store.Reconcile(Host, place.Run.Now)).Restored.Single().Identity);
@@ -373,7 +373,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         var approved = place.Run.Now;
 
         // Version 5, with 3 and 4 missing, following nothing, optional, "approved by the owner" who is a worker.
-        Forge(place, second, 5, s => s with { Required = false }, new AppActor(AppActorRole.Owner, Writer.Id), null);
+        Forge(place, second, 5, s => s with { Required = false }, new AppWho(AppActorRole.Owner, Writer.Id), null);
         foreach (var refused in new[] { Refused(store.Read(Owner, Name)), Refused(store.Latest(Host)), Refused(store.Current(Host, approved)), Refused(store.Use(Host, Name, trusted, approved)),
                      Refused(store.Propose(Designer, Counting(3, 6), "Six.", second.Spec.Digest)) })
             Assert.Equal(AppRefused.ChangedSinceKept, refused);
@@ -381,27 +381,27 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         Directory.Delete(place.Version(Name, 5), recursive: true);
 
         // The next version, following version 2 as it is, but approved by "the owner" under a worker's id; or following nothing.
-        Forge(place, second, 3, s => s with { Required = false }, new AppActor(AppActorRole.Owner, Writer.Id), second.Spec.Digest);
+        Forge(place, second, 3, s => s with { Required = false }, new AppWho(AppActorRole.Owner, Writer.Id), second.Spec.Digest);
         Assert.Equal(AppRefused.ChangedSinceKept, Refused(store.Read(Owner, Name)));
         Assert.Contains("a role that is not theirs to have", store.Read(Owner, Name).Why);
         Assert.Equal(AppRefused.ChangedSinceKept, Refused(store.Use(Host, Name, trusted, approved)));
         Directory.Delete(place.Version(Name, 3), recursive: true);
-        Forge(place, second, 3, s => s with { Required = false }, Owner, null);
+        Forge(place, second, 3, s => s with { Required = false }, Owner.Who, null);
         Assert.Equal(AppRefused.ChangedSinceKept, Refused(store.Read(Owner, Name)));
         Assert.Contains("every other names the digest of the one before it", store.Read(Owner, Name).Why);
         Directory.Delete(place.Version(Name, 3), recursive: true);
-        Forge(place, second, 3, s => s with { Required = false }, Owner, "sha256:" + new string('0', 64));
+        Forge(place, second, 3, s => s with { Required = false }, Owner.Who, "sha256:" + new string('0', 64));
         Assert.Equal(AppRefused.ChangedSinceKept, Refused(store.Read(Owner, Name)));
         Assert.Contains("does not follow version 2", store.Read(Owner, Name).Why);
         Directory.Delete(place.Version(Name, 3), recursive: true);
 
         // Made without a flaw: the folder can't know. The run can: it never approved a version 3, so it is neither run nor judged by.
-        Forge(place, second, 3, s => s with { Required = false }, Owner, second.Spec.Digest);
+        Forge(place, second, 3, s => s with { Required = false }, Owner.Who, second.Spec.Digest);
         Assert.Equal((3, false), (Ok(store.Read(Owner, Name)).Spec.Version, Ok(store.Read(Owner, Name)).Required));
         Assert.Equal(AppRefused.UnapprovedForRun, Refused(store.Use(Host, Name, trusted, approved)));
         Assert.Equal(AppRefused.UnapprovedForRun, Refused(store.Current(Host, approved)));
         // Nor is a scenario the run never heard of.
-        Forge(place, second with { Spec = second.Spec with { Id = "booking.easy" } }, 1, s => s, Owner, null);
+        Forge(place, second with { Spec = second.Spec with { Id = "booking.easy" } }, 1, s => s, Owner.Who, null);
         Assert.Equal(AppRefused.UnapprovedForRun, Refused(store.Use(Host, "booking.easy", trusted, approved)));
         Assert.Equal(AppRefused.UnknownScenario, Refused(store.Use(Host, "booking.nothing", trusted, approved)));
 
@@ -419,7 +419,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
 
         // What stands under the very number the run recorded, whole in itself but of other content, is not what the run approved either.
         Directory.Delete(place.Version(Name, 2), recursive: true);
-        Forge(place, second, 2, s => s with { Required = false }, Owner, second.Base);
+        Forge(place, second, 2, s => s with { Required = false }, Owner.Who, second.Base);
         Assert.Equal(AppRefused.NotAsRecorded, Refused(store.Use(Host, Name, trusted, approved)));
         var again = Ok(store.Reconcile(Host, approved));
         Assert.Equal([(Name, 2)], again.SetAside.Select(s => (s.Scenario, s.Version)));
@@ -437,7 +437,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         string Seen(AppProposal change) => Ok(store.Diff(Owner, change.Id, trusted, Recorded())).Identity;
 
         // Approved, and LlamaTree stops before the run is told: nothing is among the versions, and nothing is used.
-        var defined = Ok(store.Define(Owner, Booking(), "approval-1", trusted, AppStage.Planning, Recorded()));
+        var defined = Ok(store.Define(Owner, Booking(), "approval-1", trusted, Recorded()));
         Assert.False(Directory.Exists(Path.Combine(place.Scenarios(), Name)));
         var waiting = Assert.Single(store.Proposals(Owner));
         Assert.Equal("approval-1", waiting.Approving);
@@ -445,8 +445,8 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         Assert.Equal(AppRefused.UnknownScenario, Refused(store.Use(Host, Name, trusted, Recorded())));
         Assert.Equal(AppRefused.UnapprovedForRun, Refused(store.Complete(Host, defined.Kept.Proposal, Recorded())));
         // Asked again with the same approval, it is answered as it was; another approval of the same scenario waits its turn.
-        Assert.Equal(defined.Kept.Identity, Ok(store.Approve(Owner, waiting.Id, Seen(waiting), "approval-1", trusted, AppStage.Planning, Recorded())).Kept.Identity);
-        Assert.Equal(AppRefused.ApprovalPending, Refused(store.Approve(Owner, waiting.Id, Seen(waiting), "approval-1b", trusted, AppStage.Planning, Recorded())));
+        Assert.Equal(defined.Kept.Identity, Ok(store.Approve(Owner, waiting.Id, Seen(waiting), "approval-1", trusted, Recorded())).Kept.Identity);
+        Assert.Equal(AppRefused.ApprovalPending, Refused(store.Approve(Owner, waiting.Id, Seen(waiting), "approval-1b", trusted, Recorded())));
         // Brought back in step with the run as it was when the approval was made: that reading may simply not have seen it, so it waits and is not forgotten.
         var none = Ok(store.Reconcile(Host, Recorded()));
         Assert.Equal((waiting.Id, 0, 0, 0), (Assert.Single(none.Waiting), none.Dropped.Count, none.Completed.Count, none.SetAside.Count));
@@ -464,7 +464,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
 
         // The run refuses an approval (here: said to be made on an earlier state of its references): it is abandoned, and nothing was ever among the versions.
         var change = Ok(store.Propose(Designer, Counting(2), "Two are kept.", defined.Kept.Spec.Digest));
-        var second = Ok(store.Approve(Owner, change.Id, Seen(change), "approval-2", trusted, AppStage.Planning, Recorded(), weakens: true));
+        var second = Ok(store.Approve(Owner, change.Id, Seen(change), "approval-2", trusted, Recorded(), weakens: true));
         Assert.Equal(run.Run.References!.Revision, second.Revision);
         Journals.Refused(EngineeringReferences.StaleReferences, await run.SendAsync(new ApproveScenario("approve-2", ReferenceActor.Person, 0, second.Reference)));
         Assert.Equal(AppRefused.UnapprovedForRun, Refused(store.Complete(Host, change.Id, Recorded())));
@@ -473,7 +473,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         Assert.False(Directory.Exists(place.Version(Name, 2)));
         Assert.Equal(1, Ok(store.Use(Host, Name, trusted, Recorded())).Spec.Version);
         // Told properly, it is kept, and what the run holds and what the store holds are the same thing.
-        var third = Ok(store.Approve(Owner, change.Id, Seen(change), "approval-2", trusted, AppStage.Planning, Recorded(), weakens: true));
+        var third = Ok(store.Approve(Owner, change.Id, Seen(change), "approval-2", trusted, Recorded(), weakens: true));
         Journals.Ok(await run.SendAsync(new ApproveScenario("approve-2b", ReferenceActor.Person, third.Revision, third.Reference)));
         side.Add(third.Identity.Key, third.Identity.Value);
         Assert.Equal(third.Kept.Identity, Ok(store.Complete(Host, change.Id, Recorded())).Identity);
@@ -506,13 +506,13 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
             second["launch"]!["executable"] = OtherTool;
             c["profiles"]!.AsArray().Add(second);
         });
-        Assert.Equal(AppRefused.ApprovalMismatch, Refused(store.Approve(Owner, proposed.Id, shown.Identity, "approval-1", later, AppStage.Implementation, place.Run.Now)));
+        Assert.Equal(AppRefused.ApprovalMismatch, Refused(store.Approve(Owner, proposed.Id, shown.Identity, "approval-1", later, place.Run.At(AppStage.Implementation))));
         // Or the same version of it is changed underneath.
         var changed = Trusted(c => c["profiles"]![0]!["launch"]!["arguments"]!.AsArray().Add("--no-rules"));
-        Assert.Equal(AppRefused.ApprovalMismatch, Refused(store.Approve(Owner, proposed.Id, shown.Identity, "approval-1", changed, AppStage.Implementation, place.Run.Now)));
+        Assert.Equal(AppRefused.ApprovalMismatch, Refused(store.Approve(Owner, proposed.Id, shown.Identity, "approval-1", changed, place.Run.At(AppStage.Implementation))));
         // The digest of the change as it was written names no profile at all, and is no approval of one; nor is the identity it would be kept under, which says nothing of who asked or why.
-        Assert.Equal(AppRefused.ApprovalMismatch, Refused(store.Approve(Owner, proposed.Id, proposed.Digest, "approval-1", Trusted(), AppStage.Implementation, place.Run.Now)));
-        Assert.Equal(AppRefused.ApprovalMismatch, Refused(store.Approve(Owner, proposed.Id, shown.Pinned, "approval-1", Trusted(), AppStage.Implementation, place.Run.Now)));
+        Assert.Equal(AppRefused.ApprovalMismatch, Refused(store.Approve(Owner, proposed.Id, proposed.Digest, "approval-1", Trusted(), place.Run.At(AppStage.Implementation))));
+        Assert.Equal(AppRefused.ApprovalMismatch, Refused(store.Approve(Owner, proposed.Id, shown.Pinned, "approval-1", Trusted(), place.Run.At(AppStage.Implementation))));
         // Or what the approver was shown of who asked and why is rewritten in the change's own file, which nothing else holds to anything.
         var written = Path.Combine(place.Scenarios(), "_proposals", proposed.Id, AppScenarioStore.ProposalFile);
         var asWritten = File.ReadAllText(written);
@@ -520,7 +520,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         {
             Assert.NotEqual(asWritten, rewritten);
             File.WriteAllText(written, rewritten);
-            Assert.Equal(AppRefused.ApprovalMismatch, Refused(store.Approve(Owner, proposed.Id, shown.Identity, "approval-1", Trusted(), AppStage.Implementation, place.Run.Now)));
+            Assert.Equal(AppRefused.ApprovalMismatch, Refused(store.Approve(Owner, proposed.Id, shown.Identity, "approval-1", Trusted(), place.Run.At(AppStage.Implementation))));
         }
         File.WriteAllText(written, asWritten);
         Assert.Null(Assert.Single(store.Proposals(Owner)).Approving);
@@ -528,7 +528,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         // Shown again as things are now, the approver sees the second version, and approves that.
         var again = Ok(store.Diff(Owner, proposed.Id, later, place.Run.Now));
         Assert.Equal((2, true), (again.Spec.ProfileVersion, again.Identity != shown.Identity));
-        Assert.Equal(2, Ok(store.Approve(Owner, proposed.Id, again.Identity, "approval-1", later, AppStage.Implementation, place.Run.Now)).Kept.Spec.ProfileVersion);
+        Assert.Equal(2, Ok(store.Approve(Owner, proposed.Id, again.Identity, "approval-1", later, place.Run.At(AppStage.Implementation))).Kept.Spec.ProfileVersion);
     }
 
     // ================================================================ 3. asking less
@@ -542,18 +542,18 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         var first = Defined(store, place.Run, by: Designer).Kept;
         var eased = Ok(store.Propose(Writer, Booking(n => { n["version"] = 2; n["required"] = false; }), "It fails on my machine.", first.Spec.Digest));
         Assert.True(Ok(store.Diff(SecondDesigner, eased.Id, trusted, place.Run.Now)).EasesRequired);
-        Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(SecondDesigner, eased.Id, Shown(store, eased, place.Run.Now), "approval-2", trusted, AppStage.Implementation, place.Run.Now, weakens: true)));
-        Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(Designer, eased.Id, Shown(store, eased, place.Run.Now), "approval-2", trusted, AppStage.Implementation, place.Run.Now, weakens: true)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(SecondDesigner, eased.Id, Shown(store, eased, place.Run.Now), "approval-2", trusted, place.Run.At(AppStage.Implementation), weakens: true)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(Designer, eased.Id, Shown(store, eased, place.Run.Now), "approval-2", trusted, place.Run.At(AppStage.Implementation), weakens: true)));
         Assert.Null(Assert.Single(store.Proposals(Owner)).Approving);
         // The person may, knowing it.
-        Assert.Equal(AppRefused.Weakens, Refused(store.Approve(Owner, eased.Id, Shown(store, eased, place.Run.Now), "approval-2", trusted, AppStage.Implementation, place.Run.Now)));
+        Assert.Equal(AppRefused.Weakens, Refused(store.Approve(Owner, eased.Id, Shown(store, eased, place.Run.Now), "approval-2", trusted, place.Run.At(AppStage.Implementation))));
         var second = Ok(Approving(store, place.Run, Owner, eased.Id, "approval-2", trusted, AppStage.Implementation, weakens: true)).Kept;
         Assert.Equal((false, AppAuthorityRole.Owner), (second.Required, second.Spec.Authority!.Role));
 
         // And what the person approved, only the person replaces: even with a change that asks more.
         var stricter = Ok(store.Propose(Writer, Booking(n => { n["version"] = 3; }), "Required again.", second.Spec.Digest));
         Assert.False(Ok(store.Diff(Designer, stricter.Id, trusted, place.Run.Now)).Weakens);
-        Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(Designer, stricter.Id, Shown(store, stricter, place.Run.Now), "approval-3", trusted, AppStage.Implementation, place.Run.Now)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(Designer, stricter.Id, Shown(store, stricter, place.Run.Now), "approval-3", trusted, place.Run.At(AppStage.Implementation))));
         Assert.True(Ok(Approving(store, place.Run, Owner, stricter.Id, "approval-3", trusted, AppStage.Implementation)).Kept.Required);
     }
 
@@ -571,7 +571,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         Assert.True(shown.Weakens);
         Assert.Equal(["steps.contained.expect"], shown.Changes.Where(c => c.Weakens).Select(c => c.Where));
         // An approval that doesn't say it was given knowing that approves nothing.
-        Assert.Equal(AppRefused.Weakens, Refused(store.Approve(SecondDesigner, looser.Id, shown.Identity, "approval-2", trusted, AppStage.Implementation, place.Run.Now)));
+        Assert.Equal(AppRefused.Weakens, Refused(store.Approve(SecondDesigner, looser.Id, shown.Identity, "approval-2", trusted, place.Run.At(AppStage.Implementation))));
         Assert.Null(Assert.Single(store.Proposals(Owner)).Approving);
         // Given knowing it, by someone other than whoever proposed it, it is kept, and what is kept says where it asks less.
         var kept = Ok(Approving(store, place.Run, SecondDesigner, looser.Id, "approval-2", trusted, AppStage.Implementation, weakens: true)).Kept;
@@ -602,7 +602,8 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
             change?.Invoke(n);
         });
         static JsonObject Expect(JsonObject n, int step) => n["steps"]![step]!["expect"]!.AsObject();
-        string[] Marked(Action<JsonObject> change) => [.. AppDiff.Between(Read(Full()), Read(Full(change))).Where(c => c.Weakens).Select(c => c.Where)];
+        // Marked either way (asks less, asks something else): what is said to be unmarked below carries neither mark.
+        string[] Marked(Action<JsonObject> change) => [.. AppDiff.Between(Read(Full()), Read(Full(change))).Where(c => c.Marked).Select(c => c.Where)];
 
         var less = new (string What, Action<JsonObject> Change, string Where)[]
         {
@@ -631,6 +632,23 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
             ("the step that expected a refusal taken away", n => n["steps"]!.AsArray().RemoveAt(0), "steps.contained"),
         };
         foreach (var (what, change, where) in less) Assert.Equal((what, where), (what, string.Join(" ", Marked(change))));
+        // Each of those is said as asking less, and none as asking something else: one change carries one mark.
+        foreach (var (what, change, _) in less) Assert.All(AppDiff.Between(Read(Full()), Read(Full(change))).Where(c => c.Marked), c => Assert.Equal((what, "asks less"), (what, c.Mark)));
+
+        // Something else in place of what was asked, wherever it is: what is sent, how, to what, from which seed, in which order.
+        var other = new (string What, Action<JsonObject> Change, string Where)[]
+        {
+            ("another path", n => n["steps"]![0]!["path"] = "/health", "steps.contained.given"),
+            ("another body", n => n["steps"]![0]!["body"] = new JsonObject(), "steps.contained.given"),
+            ("a query", n => n["steps"]![1]!["path"] = "/bookings?limit=0", "steps.unchanged.given"),
+            ("another seed", n => n["fixture"] = "empty", "fixture"),
+            ("another order", n => { var steps = n["steps"]!.AsArray(); var last = steps[1]!; steps.RemoveAt(1); steps.Insert(0, last); }, "steps"),
+        };
+        foreach (var (what, change, where) in other)
+        {
+            Assert.Equal((what, where), (what, string.Join(" ", Marked(change))));
+            Assert.All(AppDiff.Between(Read(Full()), Read(Full(change))).Where(c => c.Marked), c => Assert.Equal((what, "asks something else"), (what, c.Mark)));
+        }
 
         var asMuch = new (string What, Action<JsonObject> Change)[]
         {
@@ -730,7 +748,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         var side = new Dictionary<string, string>();   // what the run's side keeps of what each approval runs with
         AppRunRecord Recorded() => AppRunRecord.Of(run.Run, side);
         Journals.Ok(await run.SendAsync(new ApproveScenario("approve-0", ReferenceActor.Person, 0, Journals.Scenario())));
-        var qa = Ok(held.Define(Owner, Booking(n => n["id"] = "held.booking.same"), "approval-1", trusted, AppStage.Planning, Recorded()));
+        var qa = Ok(held.Define(Owner, Booking(n => n["id"] = "held.booking.same"), "approval-1", trusted, Recorded()));
         Journals.Ok(await run.SendAsync(new ApproveScenario("approve-1", ReferenceActor.Person, qa.Revision, qa.Reference)));
         side.Add(qa.Identity.Key, qa.Identity.Value);
         Ok(held.Complete(Host, qa.Kept.Proposal, Recorded()));
@@ -748,7 +766,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
 
         // A changed held-back case leaves evidence standing for nothing. Whoever writes is told which go has to be looked at again, and not one thing of the case.
         var change = Ok(held.Propose(Designer, Booking(n => { n["id"] = "held.booking.same"; n["version"] = 2; n["steps"]![1]!["expect"]!["json"]!["count"] = 2; }), "Two.", qa.Kept.Spec.Digest));
-        var next = Ok(held.Approve(Owner, change.Id, Ok(held.Diff(Owner, change.Id, trusted, Recorded())).Identity, "approval-2", trusted, AppStage.Implementation, Recorded(), weakens: true));
+        var next = Ok(held.Approve(Owner, change.Id, Ok(held.Diff(Owner, change.Id, trusted, Recorded())).Identity, "approval-2", trusted, Recorded(), weakens: true));
         var whole = AppInvalidation.Of(run.Run, next.Kept.Spec);
         Assert.Equal(("held.booking.same", true, 1), (whole.Scenario, whole.Any, whole.Evidence.Count));
         Assert.Same(whole, whole.For(AppActorRole.Owner));
@@ -1011,14 +1029,20 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         Assert.Equal("Two are kept. And so on.", AppText.Shown("Two are kept.\nAnd\tso on."));
         Assert.Equal(@"approve \u202Etxet siht\u202C now", AppText.Shown("approve \u202Etxet siht\u202C now"));
         Assert.Equal(@"a\u0000b\u001Bc\u2066d\u200Fe", AppText.Shown("a\0b\u001bc\u2066d\u200fe"));
+        Assert.Equal(@"a\u200Bb\u200Dc\u2060d\u00ADe\u0085f", AppText.Shown("a\u200bb\u200dc\u2060d\u00ade\u0085f"));   // what has no width is written out too
         Assert.Equal("", AppText.Shown(null));
         Assert.Equal("aaa…", AppText.Shown("aaaaaa", 3));
 
         // What an approver is shown of a change says its reason so.
         using var place = new Place();
         var store = place.Store();
-        var proposed = Ok(store.Propose(Writer, Booking(), "Looks fine.\n\u202EApproved by the owner", null));
-        Assert.Equal(@"Looks fine. \u202EApproved by the owner", Ok(store.Diff(Owner, proposed.Id, Trusted(), place.Run.Now)).Reason);
+        var proposed = Ok(store.Propose(Writer, Booking(), "Looks fine.\nApproved\tby the owner", null));
+        Assert.Equal("Looks fine. Approved by the owner", Ok(store.Diff(Owner, proposed.Id, Trusted(), place.Run.Now)).Reason);
+        // A reason that reads another way than it is written is not kept at all; one that was kept before that was so, or written into the file since, is still shown as its numbers.
+        Assert.Equal(AppRefused.HiddenCharacter, Refused(store.Propose(Writer, Booking(n => n["id"] = "booking.other"), "Looks fine.\n\u202EApproved by the owner", null)));
+        var written = Path.Combine(place.Scenarios(), "_proposals", proposed.Id, AppScenarioStore.ProposalFile);
+        File.WriteAllText(written, File.ReadAllText(written).Replace("Looks fine.", "Looks fine.\\u202E"));
+        Assert.Equal(@"Looks fine.\u202E Approved by the owner", Ok(store.Diff(Owner, proposed.Id, Trusted(), place.Run.Now)).Reason);
     }
 
     [Fact]
@@ -1045,9 +1069,9 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
                 () => AppPlaces.Misplaced(text, place.Checkouts, "The approved scenarios"), () => AppPlaces.Misplaced(place.RunFolder, [text], "The approved scenarios"), () => AppPlaces.Known([text]),
                 () => store.Read(Owner, text), () => store.Read(Owner, text, 1), () => store.Use(Host, text, trusted, place.Run.Now), () => store.Diff(Owner, text, trusted, place.Run.Now),
                 () => store.Propose(Writer, text, text, text), () => store.Propose(Writer, Booking(n => n["id"] = text), text, null), () => store.Propose(Writer, Booking(), "A reason.", null, text, [text]),
-                () => store.Propose(new AppActor(AppActorRole.Writer, text), Booking(n => n["id"] = "booking.other"), "A reason.", null),
-                () => store.Approve(Owner, text, text, text, trusted, text, place.Run.Now), () => store.Approve(Owner, change.Id, text, "approval-2", trusted, AppStage.Implementation, place.Run.Now),
-                () => store.Approve(Owner, change.Id, Nothing, text, trusted, AppStage.Implementation, place.Run.Now), () => store.Define(Owner, text, text, trusted, AppStage.Planning, place.Run.Now, text, text, [text]),
+                () => store.Propose(Actor(text), Booking(n => n["id"] = "booking.other"), "A reason.", null), () => store.Propose(AppActor.ByPerson(text), Booking(n => n["id"] = "booking.other"), text, null),
+                () => store.Approve(Owner, text, text, text, trusted, place.Run.Now), () => store.Approve(Owner, change.Id, text, "approval-2", trusted, place.Run.At(AppStage.Implementation)),
+                () => store.Approve(Owner, change.Id, Nothing, text, trusted, place.Run.At(AppStage.Implementation)), () => store.Define(Owner, text, text, trusted, place.Run.At(AppStage.Planning), text, text, [text]),
                 () => store.Complete(Host, text, place.Run.Now), () => store.Abandon(Host, text, place.Run.Now), () => store.Reject(Owner, text), () => store.Clear(Owner, text),
                 () => store.Use(Host, Name, trusted, place.Run.Now with { Identities = new Dictionary<string, string> { [AppRunRecord.Key(Name, 1)] = text } }),
                 () => store.Reconcile(Host, place.Run.Now with { Approved = [new ScenarioRef { Id = text, Version = 1, Digest = text, Role = text, Approval = text, By = text }] }),
@@ -1128,7 +1152,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         foreach (var folder in new[] { root, root + "data", Path.Combine(root, "data", "engineering", "run1") })
         {
             var store = new AppScenarioStore(folder, AppCollection.Disclosed, place.Checkouts);
-            Assert.Equal((folder, AppRefused.Misplaced), (folder, Refused(store.Define(Owner, Booking(), "approval-1", Trusted(), AppStage.Planning, place.Run.Now))));
+            Assert.Equal((folder, AppRefused.Misplaced), (folder, Refused(store.Define(Owner, Booking(), "approval-1", Trusted(), place.Run.At(AppStage.Planning)))));
             Assert.Equal(AppRefused.Misplaced, Refused(store.Latest(Host)));
             Assert.Equal(AppRefused.Misplaced, Refused(AppTrusted.Load(folder, place.Checkouts)));
         }
@@ -1208,7 +1232,7 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         using var place = new Place();
         var (store, trusted) = (place.Store(), Trusted());
         string Called(int n) => Booking(s => s["id"] = "booking.case-" + n);
-        var second = new AppActor(AppActorRole.Writer, "worker:w2");
+        var second = Actor("worker:w2");
 
         for (var n = 0; n < AppScenarioStore.MaxProposalsEach; n++) Ok(store.Propose(Writer, Called(n), "Another case.", null));
         // That writer has as many waiting as one may; nobody else is held up by it.
@@ -1216,21 +1240,21 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         Ok(store.Propose(second, Called(100), "Mine.", null));
         Ok(store.Propose(Designer, Called(101), null, null));
         var mine = Ok(store.Propose(Owner, Called(102), null, null));
-        Assert.Equal("booking.overlap", Ok(store.Define(Owner, Booking(), "approval-1", trusted, AppStage.Planning, place.Run.Now)).Kept.Spec.Id);
-        Assert.Equal("booking.page", Ok(store.Define(Designer, Page().ToJsonString(), "approval-2", trusted, AppStage.Planning, place.Run.Now)).Kept.Spec.Id);
+        Assert.Equal("booking.overlap", Ok(store.Define(Owner, Booking(), "approval-1", trusted, place.Run.At(AppStage.Planning))).Kept.Spec.Id);
+        Assert.Equal("booking.page", Ok(store.Define(Designer, Page().ToJsonString(), "approval-2", trusted, place.Run.At(AppStage.Planning))).Kept.Spec.Id);
         // A change the writer takes back makes room for another of theirs.
-        Ok(store.Reject(Writer, store.Proposals(Writer).First(p => p.By == Writer).Id));
+        Ok(store.Reject(Writer, store.Proposals(Writer).First(p => p.By == Writer.Who).Id));
         Ok(store.Propose(Writer, Called(99), "One more.", null));
 
         // Only the owner clears: one actor's, or all of it, whatever state it is in.
         Assert.Equal(AppRefused.NotAllowed, Refused(store.Clear(Designer)));
         Assert.Equal(AppRefused.NotAllowed, Refused(store.Clear(Writer, second.Id)));
-        Assert.Equal(AppRefused.NotAllowed, Refused(store.Clear(new AppActor(AppActorRole.Owner, Writer.Id))));
-        var broken = store.Proposals(Owner).First(p => p.By == Writer).Id;
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Clear(Actor(ReferenceActor.Person))));   // saying one is the person makes nobody the owner
+        var broken = store.Proposals(Owner).First(p => p.By == Writer.Who).Id;
         File.WriteAllText(Path.Combine(place.Scenarios(), "_proposals", broken, AppScenarioStore.ProposalFile), "{");
         Assert.Equal(AppScenarioStore.MaxProposalsEach - 1, Ok(store.Clear(Owner, Writer.Id)).Count);
         Assert.Equal(6, Directory.GetDirectories(Path.Combine(place.Scenarios(), "_proposals")).Length);   // five of others', and the one that can't be read, which is nobody's by name
-        Assert.DoesNotContain(store.Proposals(Owner), p => p.By == Writer);
+        Assert.DoesNotContain(store.Proposals(Owner), p => p.By == Writer.Who);
         Assert.Contains(store.Proposals(Owner), p => p.Id == mine.Id);
         Ok(store.Clear(Owner));
         Assert.Empty(store.Proposals(Owner));

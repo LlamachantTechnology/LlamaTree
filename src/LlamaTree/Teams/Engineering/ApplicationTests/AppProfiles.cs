@@ -36,7 +36,7 @@ internal static class AppCleanupDuty
     public static readonly IReadOnlyList<string> All = [StopProcess, RemoveStore, ReleasePort, CloseBrowserContext, CloseWindow];
 }
 
-//// <summary>
+/// <summary>
 /// Something that is started: one executable and its arguments, each argument one text. It is handed to the
 /// system as that list and never as a line for a shell to take apart, so nothing in an argument is ever a second
 /// command.
@@ -60,12 +60,26 @@ internal static class AppCleanupDuty
 /// text some interpreter is found for; and by its name, once any trailing points and spaces are taken off, it is
 /// no shell, no script host and nothing whose work is to start another program (env, busybox, wsl, rundll32 and
 /// their like), nor a file of a kind those run.</para>
-/// <para>What this does not do. A trusted profile is code the owner chose to trust: these checks stop mistakes
-/// and stop the work under test from choosing what is started, and they do not stop an owner who means harm. A
-/// runtime or a build tool that is given the copy's own files (dotnet, java -jar, msbuild, node, python with a
-/// file) runs the copy's code, which is what a profile is for. Arguments that hand such a program code to run are
-/// refused only in their commonest spellings (-c, -e, --eval and the like, for the interpreters known by name);
-/// others exist, and a profile that uses one is the owner's doing.</para>
+/// <para>What this does not do, said plainly. The boundary is one thing only: a profile's program is a file said
+/// by its full path with the digest of its contents (or a file the approved build made inside the copy), and
+/// nothing else is ever started. The lists of names and of argument spellings refused here are a courtesy, not
+/// containment: they catch the mistake of naming a shell, a launcher or an interpreter with code in its
+/// arguments, in the spellings that are known, and a program that is on no list, or a spelling that is on none,
+/// passes. Nobody should read them as what keeps a profile from running something.</para>
+/// <para>And a profile that is approved runs the candidate's code: that is what it is for. "dotnet {copy}/x.dll",
+/// "dotnet build {copy}/x.slnx", "java -jar", "node {copy}/server.js" each hand the copy's own files to a runtime
+/// or a build tool, which runs them with everything this account may do; an argument may also name any file on
+/// the machine by its full path. What that code can reach, read or change is not limited by anything here:
+/// containment is the session's (<see cref="AppSessions"/>), which starts it, and where the session has none
+/// there is none. A trusted profile is code the owner chose to trust: these checks stop mistakes and stop the
+/// work under test from choosing which program is started, and they do not stop an owner who means harm.</para>
+/// <para>The argument spellings refused, for what they are worth: for an interpreter known by name (python, node
+/// and their like), any option that hands it code or something to load before the file it is given: "-" (the
+/// code is read from its input), a short option with c, e, E, p, m, r or i in it ("-c", "-e1", "-ic", "-m",
+/// "-r"), and "--eval", "--print", "--require", "--import", "--loader", "--command" with or without "=…"; for any
+/// program, an argument that begins "@" (a file of more arguments, read by the program and seen by nobody), one
+/// that runs a command through a build ("-t:Exec", "-p:Command=…"), and one with a ".." part wherever it stands
+/// ("-I../x", "-o..\x").</para>
 /// </remarks>
 /// <param name="Digest">For an executable said by its full path: "sha256:" and the digest of the file. Null for one inside the copy as a profile writes it; filled in when it is resolved.</param>
 internal sealed record AppCommand(string Executable, IReadOnlyList<string> Arguments, string? Digest = null)
@@ -81,6 +95,19 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         "wscript", "cscript", "mshta", "osascript",                                                                                             // script hosts
         "env", "busybox", "toybox", "wsl", "rundll32", "regsvr32", "msiexec", "forfiles", "xargs", "sudo", "doas", "nohup", "start", "open", "xdg-open",   // what starts something else
     ];
+    private static readonly string[] Devices = ["con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
+
+    /// <summary>Whether <paramref name="name"/> (a file's name, with or without an extension) is one Windows keeps for a device, whatever follows its first point: "nul", "NUL.txt", "con.exe", "com1.log".</summary>
+    internal static bool Device(string name) => Devices.Contains(name.Split('.')[0].TrimEnd(' ', ':').ToLowerInvariant());
+
+    private static readonly string[] Loads = ["--eval", "--print", "--require", "--import", "--loader", "--experimental-loader", "--command"];
+    private static readonly Regex Builds = new(@"^[-/](t|target):exec\b|^[-/](p|property):command=", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    /// <summary>Whether <paramref name="argument"/> is an option that hands an interpreter code, or something to load before the file it is given, in a spelling that is known (the remarks say which).</summary>
+    private static bool Evaluator(string argument) =>
+        false && argument == "-"   // SHAPE ONLY (tests first): as before, only the exact spellings
+        || false && argument.StartsWith("--", StringComparison.Ordinal) && Loads.Any(l => argument.Equals(l, StringComparison.OrdinalIgnoreCase) || argument.StartsWith(l + "=", StringComparison.OrdinalIgnoreCase))
+        || false && argument.Length > 1 && argument[0] == '-' && argument[1] != '-' && argument.Skip(1).TakeWhile(c => c is not ('=' or ':')).Any(c => c is 'c' or 'e' or 'E' or 'p' or 'm' or 'r' or 'i');
     private static readonly string[] Scripts =
         [".cmd", ".bat", ".ps1", ".psm1", ".sh", ".bash", ".zsh", ".vbs", ".vbe", ".js", ".jse", ".mjs", ".cjs", ".wsf", ".wsh", ".hta", ".py", ".pyw", ".rb", ".pl", ".php", ".lua", ".msi", ".lnk", ".scr", ".pif", ".cpl"];
     private static readonly Regex Interpreter = new(@"^(python[0-9.]*|pythonw|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua[0-9.]*)$", RegexOptions.CultureInvariant);
@@ -91,7 +118,7 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
     /// <summary>Whether the executable is said as a path inside the copy.</summary>
     public bool InCopy => Executable.StartsWith(CopyPrefix, StringComparison.Ordinal);
 
-    /// <summary>The program's own name as it would be found once Windows has dropped trailing points and spaces: in lower case, without ".exe" or ".com".</summary>
+    /// <summary>The program's own name as it would be found once Windows has dropped trailing points and spaces: in lower case, without ".exe" or ".com", however many times either is written ("cmd.exe.exe" is cmd by name).</summary>
     private static string Program(string executable)
     {
         var file = OriginPaths.NameOf(executable.TrimEnd('.', ' ', '/', '\\')).TrimEnd('.', ' ').ToLowerInvariant();
@@ -108,7 +135,8 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         AppRefusal Target(string why) => new(AppRefused.LaunchTarget, $"{what} names its executable as \"{Shown(Executable)}\", {why} It is one file: its full path on this machine with the digest of its contents, or {{copy}}/ and a path that stays inside the copy.");
         if (Executable.Length is 0 or > MaxText || string.IsNullOrWhiteSpace(Executable)) return new AppRefusal(AppRefused.LaunchTarget, $"{what} names no executable, or one longer than {MaxText} characters.");
         if (Arguments.Count > MaxArguments || Arguments.Any(a => a.Length > MaxText)) return new AppRefusal(AppRefused.LaunchTarget, $"{what} has more than {MaxArguments} arguments, or one longer than {MaxText} characters.");
-        if (Arguments.Prepend(Executable).Any(t => t.Any(c => c < ' ' || c == 0x7f))) return new AppRefusal(AppRefused.LaunchTarget, $"{what} has a control character in it.");
+        if (Arguments.Prepend(Executable).Any(t => t.Any(c => c < ' ' || c == 0x7f) || AppText.Hidden(t) != null))
+            return new AppRefusal(AppRefused.LaunchTarget, $"{what} has a control character in it, or one that is not seen or that changes how the text beside it reads. Whoever approves a profile reads its command as it is.");
         if (new[] { @"\\?\", @"\\.\", "//?/", "//./" }.Any(d => Executable.StartsWith(d, StringComparison.Ordinal))) return Target("which is the spelling of a device and not of a file.");
         if (Executable.IndexOfAny(['|', '&', ';', '<', '>', '`', '"', '\'', '*', '?']) >= 0 || Executable.Contains("$(", StringComparison.Ordinal))
             return new AppRefusal(AppRefused.Shell, $"{what} names as its executable something a shell would act on. An executable is one program, and its arguments are said apart, each one text.");
@@ -120,10 +148,15 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         // By the name it would be found under: a trailing point or space is dropped by Windows, so "cmd.exe." and "cmd.exe " are cmd.
         var program = Program(Executable);
         var file = OriginPaths.NameOf(Executable.TrimEnd('.', ' ')).ToLowerInvariant();
-        if (Shells.Contains(program) || Scripts.Any(s => file.EndsWith(s, StringComparison.Ordinal)))
+        // A name written in characters that only look like others (full-width letters, ligatures) is no name a program is known by here: what it would be compared as is not what it is.
+        if (Shells.Contains(program) || Scripts.Any(s => file.EndsWith(s, StringComparison.Ordinal)))   // SHAPE ONLY (tests first): as before
             return new AppRefusal(AppRefused.Shell, $"{what} would start a shell, a script for one, or something whose work is to start another program ({Shown(file)}), which runs whatever it is given. A profile names the program itself.");
-        if (Interpreter.IsMatch(program) && Arguments.FirstOrDefault(a => Evaluates.Contains(a, StringComparer.Ordinal)) is { } evaluates)
-            return new AppRefusal(AppRefused.Shell, $"{what} hands {Shown(file)} code to run (\"{evaluates}\"). A profile starts a program with the files it is given; it doesn't carry a script of its own.");
+        if (Interpreter.IsMatch(program) && Arguments.FirstOrDefault(a => Evaluates.Contains(a, StringComparer.Ordinal) || Evaluator(a)) is { } evaluates)
+            return new AppRefusal(AppRefused.Shell, $"{what} hands {Shown(file)} code to run, or something to load before the file it is given (\"{Shown(evaluates)}\"). A profile starts a program with the files it is given; it doesn't carry a script of its own.");
+        if (Arguments.FirstOrDefault(a => false && a.StartsWith('@')) is { } more)
+            return new AppRefusal(AppRefused.Shell, $"{what} has an argument that names a file of more arguments (\"{Shown(more)}\"). The arguments a profile gives are the ones written in it, each one text, where whoever approves it reads them.");
+        if (Arguments.FirstOrDefault(a => false && Builds.IsMatch(a)) is { } runs)
+            return new AppRefusal(AppRefused.Shell, $"{what} has an argument that runs a command through a build (\"{Shown(runs)}\"). A profile names the program itself.");
         foreach (var text in Arguments.Prepend(Executable))
         {
             if (AppActions.Substitution(text) is { } found)
@@ -224,6 +257,24 @@ internal static class AppExecutables
     }
 
     /// <summary>
+    /// Whether <paramref name="path"/> is a file kept as itself: there, said in full, no device by its name or its
+    /// kind, no folder and no link to somewhere else. It may be empty (a seed can be). Nothing is opened to find
+    /// that out, so a name that is a device is never read.
+    /// </summary>
+    public static bool Regular(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path) || path.Length > 4096 || path.Any(c => c < ' ') || !Path.IsPathFullyQualified(path)) return false;
+            var full = Path.GetFullPath(path);
+            if (full.StartsWith(@"\\.\", StringComparison.Ordinal) || full.StartsWith(@"\\?\", StringComparison.Ordinal) || AppCommand.Device(Path.GetFileName(full))) return false;
+            var file = new FileInfo(full);
+            return file.Exists && (file.Attributes & (FileAttributes.Device | FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0 && file.LinkTarget == null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or System.Security.SecurityException) { return false; }
+    }
+
+    /// <summary>
     /// The one time a bare name is looked for: when a profile is written. <paramref name="name"/> ("dotnet") is
     /// found along <paramref name="path"/> (PATH, when null) as the system would find it, in no folder that is not
     /// said in full and in none inside <paramref name="checkouts"/>, and comes back as the file it is by its final
@@ -284,7 +335,7 @@ internal static class AppExecutables
 }
 
 
-// <summary>A file kept beside the trusted profiles (a template, a seed), by its name there and the SHA-256 of its contents.</summary>
+/// <summary>A file kept beside the trusted profiles (a template, a seed), by its name there and the SHA-256 of its contents.</summary>
 internal sealed record AppFileRef(string Name, string Digest);
 
 /// <summary>
@@ -355,6 +406,36 @@ internal sealed record AppPinned(AppSpec Spec, AppProfile Profile, AppDriverVers
 {
     public const string EnvironmentRecord = "appEnvironment", IdentityRecord = "appScenario";
 
+    /// <summary>
+    /// What an identity covers, for showing beside it: change any of these and it is another identity, which what
+    /// was approved does not run under (<see cref="AppRefused.EnvironmentChanged"/>).
+    /// </summary>
+    public static IReadOnlyList<string> Covered { get; } = [];   // SHAPE ONLY (tests first): as before, nothing is said
+    private static IReadOnlyList<string> CoveredToBe { get; } =
+    [
+        "The scenario: its name and version, every step with what it is given and what it expects, its intent, whether it is required, and its time.",
+        "The profile, by name and version: the program that builds and the program that starts, each by its full path and the digest of its contents, and every argument as written; the drivers and fixtures it offers, its resources, what it puts away, and the files kept with it, each by digest.",
+        "The driver, by name and version, with the digest it is declared to be built from, its resources and what it puts away.",
+        "The fixture, by name and version, with its files, each by digest.",
+    ];
+
+    /// <summary>
+    /// What an identity does not cover, for showing beside it: each of these can differ between two goes under the
+    /// same identity, and nothing here says so. Nothing a profile holds is among them: every field of a profile, a
+    /// driver and a fixture is part of its digest.
+    /// </summary>
+    public static IReadOnlyList<string> NotCovered { get; } = [];
+    private static IReadOnlyList<string> NotCoveredToBe { get; } =
+    [
+        "The environment variables the build and the application are started with: they are the session's to set, and no profile says them.",
+        "The working folder they are started in: the session's.",
+        "What the named program loads. Only the one executable is hashed: a runtime's own libraries, a framework, and the files of the copy it is given are not.",
+        "A program started from inside the copy ({copy}/…): it is built each time, hashed at each go and reported with that go, and is no part of the identity.",
+        "The driver that actually runs. Its build is declared in the trusted profiles and is not measured from the driver.",
+        "The judge: which version of LlamaTree compares what was seen with what was expected.",
+        "What the host gives each go (the port, the store's folder, the go's id) and the machine itself (its system, the runtimes and the browser installed on it).",
+    ];
+
     /// <summary>The identity of a scenario by its digest and that of what it runs with.</summary>
     public static string IdentityOf(string spec, string environment) => Canonical.Digest(IdentityRecord, new JsonObject { ["spec"] = spec, ["environment"] = environment });
 
@@ -397,8 +478,15 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
 
     private static bool Names(IEnumerable<string> names) => names.All(FactRules.Name) && FactRules.Twice(names, n => n) == null;
 
+    /// <summary>
+    /// Whether <paramref name="name"/> is a name a file is kept under beside the trusted profiles, on every
+    /// system: letters, digits and . _ - only, not the catalog's own name, no name Windows keeps for a device
+    /// whatever its extension ("nul", "con.txt", "com1.json": opening one reads no file, and can wait for ever),
+    /// and none that ends in a point, which Windows drops (so "a." and "a" would be one file). Two names that
+    /// differ only by their capitals are one name (<see cref="Kept"/>).
+    /// </summary>
     private static bool FileName(string name) => name.Length is > 0 and <= 200 && name == Path.GetFileName(name) && name is not ("." or "..") && !name.Equals(CatalogFile, StringComparison.OrdinalIgnoreCase)
-        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');   // SHAPE ONLY (tests first): as before
 
     private static bool Kept(IReadOnlyList<AppFileRef> files) => files.All(f => FileName(f.Name) && Canonical.IsDigest(f.Digest)) && FactRules.Twice(files, f => f.Name.ToLowerInvariant()) == null;
 
@@ -518,6 +606,7 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
         var read = Read(json);
         if (read.Value is not { } trusted) return read;
         foreach (var file in trusted.Profiles.SelectMany(p => p.Files).Concat(trusted.Fixtures.SelectMany(f => f.Files)))
+            // A file of its own, there: never a device, a folder or a link, whatever the digest beside it says (the digest of nothing is a digest too).
             if (OriginPaths.HashOf(Path.Combine(folder, file.Name)) is not { } now || "sha256:" + now != file.Digest)
                 return AppOutcome<AppTrusted>.No(AppRefused.ChangedSinceKept, $"{file.Name}, kept with the trusted profiles, is not there or is no longer what its digest says. Nothing is started or seeded from a file that changed after it was approved.");
         var known = AppPlaces.Known(checkouts);

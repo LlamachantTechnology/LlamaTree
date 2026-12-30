@@ -94,7 +94,20 @@ public class EngineeringApplicationSpecProfileTests
             (c => Launch(c)["arguments"]![0] = "a\nb", AppRefused.LaunchTarget),
             (c => Launch(c)["arguments"] = new JsonArray("a", 1), FactProblem.Invalid),
             (c => Launch(c).Remove("arguments"), FactProblem.Missing),
+            // Each kind by its full path with the digest of a file beside it, so that the one thing wrong is what it is, and not that it is a bare name as well.
+            (c => Launch(c)["executable"] = "/usr/bin/pwsh", AppRefused.Shell),                                             // a shell
+            (c => Launch(c)["executable"] = @"C:\tools\PowerShell.exe", AppRefused.Shell),
+            (c => Launch(c)["executable"] = "/usr/bin/env", AppRefused.Shell),                                              // what starts something else
+            (c => Launch(c)["executable"] = @"C:\tools\wscript.exe", AppRefused.Shell),                                     // a script host
+            (c => Launch(c)["executable"] = @"C:\tools\start.ps1", AppRefused.Shell),                                       // a script for one
+            (c => { Launch(c)["executable"] = "{copy}/tools/run.py"; Launch(c)["digest"] = null; }, AppRefused.Shell),
+            (c => Launch(c)["arguments"]!.AsArray().Add("{copy}/{nothing}"), AppRefused.UndeclaredSubstitution),            // beside what the host does fill in
+            (c => Profile(c)["build"]!["arguments"]!.AsArray().Add("%USERPROFILE%"), AppRefused.UndeclaredSubstitution),    // in what builds it as in what starts it
+            (c => Profile(c)["build"]!["executable"] = "bash", AppRefused.Shell),
         };
+        // The control, without which a refusal above could be of the catalog and not of the change: unchanged, and with each of the host's own names in an argument, it is read.
+        Trusted();
+        Trusted(c => { foreach (var name in AppPlaceholder.All) Launch(c)["arguments"]!.AsArray().Add("--" + name + "={" + name + "}"); });
         foreach (var ((change, code), i) in changes.Select((c, i) => (c, i)))
         {
             var catalog = Catalog();
@@ -250,16 +263,25 @@ public class EngineeringApplicationSpecProfileTests
             ("the seed, by name", Pinned(n => n["fixture"] = "empty")),
             ("the seed's contents under the same name and version", Pinned(catalog: c => c["fixtures"]![0]!["files"] = new JsonArray(new JsonObject { ["name"] = "seed.json", ["digest"] = "sha256:" + new string('a', 64) }))),
             ("the seed's version", Pinned(catalog: c => Second(c, "fixtures"))),
-            ("the driver's version", Pinned(catalog: c => Second(c, "drivers")["build"] = "sha256:" + new string('9', 64))),
+            ("the driver's version, with another build", Pinned(catalog: c => Second(c, "drivers")["build"] = "sha256:" + new string('9', 64))),
             ("the driver's build under the same version", Pinned(catalog: c => c["drivers"]![0]!["build"] = "sha256:" + new string('8', 64))),
             ("the approved program", Pinned(catalog: c => Profile(c)["launch"]!["executable"] = OtherTool)),
             ("the approved program's contents at the same path", Pinned(catalog: c => Profile(c)["launch"]!["digest"] = "sha256:" + new string('c', 64))),
             ("an argument of the approved program", Pinned(catalog: c => Profile(c)["launch"]!["arguments"]!.AsArray().Add("--verbose"))),
             ("what builds it", Pinned(catalog: c => Profile(c)["build"] = null)),
-            ("the approved program's version", Pinned(catalog: c => Second(c, "profiles")["launch"]!["executable"] = OtherTool)),
+            ("the approved program's version, with another program", Pinned(catalog: c => Second(c, "profiles")["launch"]!["executable"] = OtherTool)),
             ("a file the profile refers to", Pinned(catalog: c => Profile(c)["files"] = new JsonArray(new JsonObject { ["name"] = "appsettings.json", ["digest"] = "sha256:" + new string('b', 64) }))),
             ("required made advisory", Pinned(n => n["required"] = false)),
+            // Each version alone, with nothing else of it changed: the number is part of what is approved, not only what it stands for.
+            ("the driver's version alone", Pinned(catalog: c => Second(c, "drivers"))),
+            ("the approved program's version alone", Pinned(catalog: c => Second(c, "profiles"))),
+            ("an expectation taken away", Pinned(n => n["steps"]![1]!.AsObject().Remove("expect"))),
+            ("the scenario's own version", Pinned(n => n["version"] = 2)),
         };
+        // What is named in the test's name is there by name, each changed alone.
+        foreach (var named in new[] { "one expectation", "the seed, by name", "the driver's version alone", "the approved program" }) Assert.Contains(changed, c => c.What == named);
+        Assert.Equal((2, first.Driver.Build), (changed.Single(c => c.What == "the driver's version alone").Pinned.Spec.DriverVersion, changed.Single(c => c.What == "the driver's version alone").Pinned.Driver.Build));
+        Assert.Equal((2, first.Profile.Launch.ToJson().ToJsonString()), (changed.Single(c => c.What == "the approved program's version alone").Pinned.Spec.ProfileVersion, changed.Single(c => c.What == "the approved program's version alone").Pinned.Profile.Launch.ToJson().ToJsonString()));
         var seen = new Dictionary<string, string> { [first.Identity] = "the scenario as it is" };
         foreach (var (what, pinned) in changed)
         {
@@ -270,7 +292,7 @@ public class EngineeringApplicationSpecProfileTests
         Assert.Equal(first.Spec.Digest, changed.Single(c => c.What == "the approved program").Pinned.Spec.Digest);
         Assert.NotEqual(first.Environment, changed.Single(c => c.What == "the approved program").Pinned.Environment);
         // A new version of the driver or the program is said in the scenario itself, so its own digest moves too.
-        Assert.NotEqual(first.Spec.Digest, changed.Single(c => c.What == "the driver's version").Pinned.Spec.Digest);
-        Assert.NotEqual(first.Spec.Digest, changed.Single(c => c.What == "the approved program's version").Pinned.Spec.Digest);
+        Assert.NotEqual(first.Spec.Digest, changed.Single(c => c.What == "the driver's version alone").Pinned.Spec.Digest);
+        Assert.NotEqual(first.Spec.Digest, changed.Single(c => c.What == "the approved program's version alone").Pinned.Spec.Digest);
     }
 }
