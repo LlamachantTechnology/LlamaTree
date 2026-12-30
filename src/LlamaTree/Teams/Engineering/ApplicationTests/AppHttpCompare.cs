@@ -10,6 +10,8 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// <summary>Why a reply's body is not read as JSON, in one word each. None of them is an error of the driver's: each is something seen of the reply.</summary>
 internal static class AppHttpNotJson
 {
+    /// <summary>Shapes only, for the tests of round 2. Nothing gives them yet.</summary>
+    public const string Encoding = "contentEncoding", TooDeep = "tooDeep";
     /// <summary>The reply doesn't say it is JSON: its Content-Type is not there, or is neither application/json nor a type ending in "+json".</summary>
     public const string ContentType = "contentType";
     /// <summary>It says it is JSON in another encoding than UTF-8.</summary>
@@ -24,6 +26,14 @@ internal static class AppHttpNotJson
     public const string DuplicateName = "duplicateName";
     /// <summary>A text in it is not Unicode (half of a pair standing alone).</summary>
     public const string NotText = "notText";
+}
+
+/// <summary>Shape only, for the tests of round 2: why something is reported as it is, in one word. Nothing gives one yet.</summary>
+internal static class AppHttpWhy
+{
+    public const string NotJson = "notJson", OverLimit = "overLimit", TooLargeToKeep = "tooLargeToKeep", BodyLost = "bodyLost";
+
+    public static bool Limit(string outcome, string? reason) => outcome == AssertionOutcome.NotObserved && reason is OverLimit or TooLargeToKeep;
 }
 
 /// <summary>
@@ -41,6 +51,9 @@ internal static class AppHttpNotJson
 /// </summary>
 internal sealed class AppHttpJson : IDisposable
 {
+    /// <summary>Shape only, for the tests of round 2: how deep a body is read. As it is today: as deep as a record is.</summary>
+    public const int MaxDepth = FactObject.MaxDepth;
+
     private static readonly UTF8Encoding Strict = new(false, true);
 
     private AppHttpJson(JsonDocument? document, string? problem, string? why) => (Document, Problem, Why) = (document, problem, why);

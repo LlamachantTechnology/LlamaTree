@@ -269,7 +269,7 @@ internal sealed class AppHttpTransport : IDisposable
 /// <param name="Expected">What the scenario expects, as it is shown (<see cref="AppSecrets.View"/>).</param>
 /// <param name="Observed">What was seen, as it is shown: masked under a name that says a secret, with nothing in it left to act, and bounded.</param>
 /// <param name="Why">The driver's reason where the comparison doesn't say it.</param>
-internal sealed record AppHttpCompared(string Id, string Outcome, string Expected, string Observed, bool Absent, string? Why);
+internal sealed record AppHttpCompared(string Id, string Outcome, string Expected, string Observed, bool Absent, string? Why, string? Reason = null, string? Rule = null);   // Reason and Rule: shapes only, for the tests of round 2
 
 /// <summary>
 /// One request of a go as it is kept beside the go: which step, the method, the path as the scenario wrote it

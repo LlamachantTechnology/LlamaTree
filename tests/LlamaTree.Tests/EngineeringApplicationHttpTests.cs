@@ -105,11 +105,16 @@ public class EngineeringApplicationHttpTests
         Assert.Equal([(BookStatus, Held), (BookCode, Failed), (AfterStatus, Held), (AfterCount, Held)], Outcomes(go));
         Assert.Equal(AppCompletion.Complete, go.Completion);
         var code = Of(go, BookCode);
-        Assert.Equal(("null", body != """{"code":null}"""), (code.Actual, code.Absent));
-        Assert.Null(Evidence(go, AppJudging.Candidate(), "go-1").Problem);
-        // Why, where the body is not read as JSON at all, is kept beside the go in the driver's own words.
+        // Not there is said only of a body that was read as JSON and does not hold the field. A body that is no JSON has failed as that, with the reason beside the go.
         var readable = contentType == "application/json" && body is """{}""" or """{"code":null}""" or """{"error":{"code":"overlap"}}""";
-        Assert.Equal(readable, Exchange(go, "book").Compared.Single(c => c.Id == "json.code").Why == null);
+        Assert.Equal(("null", readable && body != """{"code":null}"""), (code.Actual, code.Absent));
+        Assert.Null(Evidence(go, AppJudging.Candidate(), "go-1").Problem);
+        var compared = Exchange(go, "book").Compared.Single(c => c.Id == "json.code");
+        Assert.Equal((readable, readable ? null : AppHttpWhy.NotJson), (compared.Why == null, compared.Reason));
+        // And the judge, comparing again from the record, has the same failure.
+        var result = Judged(pinned, go, go);
+        Assert.True(result.State == AppFact.Failed, result.Explanation);
+        Assert.Equal([BookCode], result.Findings.Select(f => f.Name));
     }
 
     [Fact]
@@ -280,6 +285,12 @@ public class EngineeringApplicationHttpTests
         Assert.All(driver.Delivery.Assertions, a => Assert.Equal(NotObserved, a.Outcome));
         Assert.Equal(4, driver.Delivery.Assertions.Count);
         Assert.Equal(requests, app.Requests.Count);
+
+        // And a whole go, with a second application listening beside the first: every connection of it is made to the one the host bound, one for each request.
+        var before = (app.Connections, other.Connections);
+        var go = await DriveAsync(Adjacent(), app.Origin);
+        Assert.Equal((AppCompletion.Complete, before.Item1 + 3, before.Item2, $"http://127.0.0.1:{app.Port}"), (go.Completion, app.Connections, other.Connections, go.Target));
+        Assert.All(app.Requests.Skip(requests), r => Assert.Equal($"127.0.0.1:{app.Port}", r.Header("Host")));
     }
 
     [Fact]
@@ -333,9 +344,11 @@ public class EngineeringApplicationHttpTests
             Assert.Equal((AppHttpResult.Answered, 200, true, 4096), (reply.Result, reply.Status, reply.TooLong, reply.Body.Length));
 
             var go = await DriveAsync(pinned, app.Origin, policy);
-            Assert.Equal([(AfterStatus, Held), (AfterCount, Failed)], Outcomes(go));
-            Assert.Equal(("null", true, AppCompletion.Complete), (Of(go, AfterCount).Actual, Of(go, AfterCount).Absent, go.Completion));
+            // The driver's own limit: the field was not looked at. It is not called missing and has not failed, and the go is no whole go.
+            Assert.Equal([(AfterStatus, Held), (AfterCount, NotObserved)], Outcomes(go));
+            Assert.Equal(("null", false, AppCompletion.Incomplete), (Of(go, AfterCount).Actual, Of(go, AfterCount).Absent, go.Completion));
             Assert.Contains("longer than is read", Exchange(go, "after").Compared.Single(c => c.Id == "json.count").Why);
+            Assert.Equal((AppHttpWhy.OverLimit, AppHttpNotJson.TooLong), (Exchange(go, "after").Compared.Single(c => c.Id == "json.count").Reason, Exchange(go, "after").Compared.Single(c => c.Id == "json.count").Rule));
             Assert.Equal((4096L, 1), (Exchange(go, "after").Bytes, Exchange(go, "after").Tries));
         }
         // One that says it is longer is not read at all.
@@ -409,6 +422,14 @@ public class EngineeringApplicationHttpTests
         Assert.Equal((AppCompletion.Incomplete, (string?)null), (go.Completion, go.Unknown));
         Assert.Equal((AppHttpResult.NoReply, 2, 2), (Exchange(go, "after").Result, Exchange(go, "after").Tries, app.Count("GET")));
         Assert.Contains("No reply came within 0.3 s", go.Why);
+        // Waited for as long as it says and no less: twice 300 ms, and that is what the step is said to have taken.
+        Assert.True(watch.Elapsed >= TimeSpan.FromMilliseconds(550) && Exchange(go, "after").DurationMs >= 550, $"{watch.Elapsed}; {Exchange(go, "after").DurationMs} ms");
+        Assert.Null(Exchange(go, "after").Status);
+        Assert.Empty(Exchange(go, "after").Compared);
+        // No failure for the judge either, however often it is seen: nothing was found against the change.
+        var result = Judged(pinned, go, go);
+        Assert.True(result.State == AppFact.Inconclusive, result.Explanation);
+        Assert.Empty(result.Findings);
     }
 
     [Theory]
@@ -489,6 +510,10 @@ public class EngineeringApplicationHttpTests
         // What the application kept afterwards was read, once, and is beside the go: two bookings, so this one was made.
         var looked = Exchange(go, "after", inspection: true);
         Assert.Equal((AppHttpResult.Answered, 200, 1), (looked.Result, looked.Status, looked.Tries));
+        Assert.Equal(1, app.Count("GET"));
+        // Nothing seen in it is in the evidence: there, everything after the booking was not looked at, and the record reads back.
+        Assert.All(go.Assertions, a => Assert.Equal("null", a.Actual));
+        Assert.Equal(go.Assertions.Count, AppEvidence.Read(Evidence(go, AppJudging.Candidate(), "go-1").ToJson().ToJsonString()).Value!.Assertions.Count(a => a.Outcome == NotObserved));
         Assert.Equal(("2", AssertionOutcome.Held), (looked.Compared.Single(c => c.Id == "json.count").Observed, looked.Compared.Single(c => c.Id == "json.count").Outcome));
         // The booking's id was in the reply that was lost, so the step that reads by it has nothing to ask with.
         Assert.Equal(AppHttpResult.NotSent, Exchange(go, "one", inspection: true).Result);
@@ -554,7 +579,10 @@ public class EngineeringApplicationHttpTests
         var go = await DriveAsync(pinned, app.Origin, Quick with { ObservationRetries = 1 });
 
         Assert.Equal([(BookStatus, Held), (BookCode, Held), (AfterStatus, Held), (AfterCount, NotObserved)], Outcomes(go));
-        Assert.Equal((AppCompletion.Incomplete, AppHttpResult.CutShort, 2), (go.Completion, Exchange(go, "after").Result, Exchange(go, "after").Tries));
+        // The status was read, so the reading is not asked again; and every request got a status, so the go is whole: it can't pass, and nothing in it failed.
+        Assert.Equal((AppCompletion.Complete, AppHttpResult.CutShort, 1, 1), (go.Completion, Exchange(go, "after").Result, Exchange(go, "after").Tries, app.Count("GET")));
+        var result = Judged(pinned, go, go);
+        Assert.True(result.State == AppFact.Inconclusive, result.Explanation);
     }
 
     // ---------------------------------------------------------------- how values are compared
@@ -583,9 +611,10 @@ public class EngineeringApplicationHttpTests
         var nulled = await LookAsync(expected, """{"note":null,"gone":null}""");
         Assert.Equal((Failed, "null", false), (Of(nulled, "look/json.gone").Outcome, Of(nulled, "look/json.gone").Actual, Of(nulled, "look/json.gone").Absent));
 
-        // A body that is not read shows no field of it, and does not show that one is missing either.
+        // A body that is no JSON shows no field of it, and does not show that one is missing either: everything expected of it has failed, as no JSON, and nothing is called absent.
         var unread = await LookAsync(expected, """{"note":null}""", "text/plain");
-        Assert.Equal([("look/status", Held), ("look/json.gone", NotObserved), ("look/json.note", Failed)], Outcomes(unread));
+        Assert.Equal([("look/status", Held), ("look/json.gone", Failed), ("look/json.note", Failed)], Outcomes(unread));
+        Assert.All(unread.Assertions, a => Assert.False(a.Absent));
 
         // The judge is given all of it in a form it takes, and has the missing field as a failure of that field.
         foreach (var go in new[] { there, missing, nulled, unread }) Assert.Null(Evidence(go, AppJudging.Candidate(), "go-1").Problem);
@@ -625,6 +654,7 @@ public class EngineeringApplicationHttpTests
 
         Assert.Equal((NotObserved, "null", false), (Of(go, "look/json.value").Outcome, Of(go, "look/json.value").Actual, Of(go, "look/json.value").Absent));
         Assert.NotNull(Exchange(go, "look").Compared.Single(c => c.Id == "json.value").Why);
+        Assert.Equal((AppHttpWhy.TooLargeToKeep, AppCompletion.Incomplete), (Exchange(go, "look").Compared.Single(c => c.Id == "json.value").Reason, go.Completion));
         Assert.Null(Evidence(go, AppJudging.Candidate(), "go-1").Problem);
     }
 
@@ -763,6 +793,12 @@ public class EngineeringApplicationHttpTests
         Assert.Contains("u202E", signin.Compared[2].Observed);
         // The evidence itself holds the value compared, as the judge needs it; that is the record's, kept by its own rules.
         Assert.Equal("\"u-7\"", Of(go, "signin/capture.who").Actual);
+        // Beside the go, what a step kept is written as its name, where it is kept and where it is compared with; and the whole of it reads as JSON with every exchange in it.
+        Assert.Equal(("{who}", "{who}"), (signin.Compared[0].Observed, mine.Compared.Single(c => c.Id == "json.id").Observed));
+        var written = JsonNode.Parse(kept)!;
+        Assert.Equal(2, written["exchanges"]!.AsArray().Count);
+        Assert.Equal(["step", "method", "route", "given", "result", "tries", "durationMs", "status", "bytes", "why", "inspection", "compared"], written["exchanges"]![0]!.AsObject().Select(p => p.Key));
+        Assert.DoesNotContain("\"body\"", written["exchanges"]![1]!.ToJsonString());
     }
 
     [Fact]

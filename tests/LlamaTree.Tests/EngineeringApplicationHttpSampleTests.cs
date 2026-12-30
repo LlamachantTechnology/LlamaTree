@@ -21,7 +21,8 @@ public class EngineeringApplicationHttpSampleTests(BookingSample sample, ITestOu
 {
     private static readonly BookingTruth Truth = BookingTruth.Read();
 
-    private const string BookStatus = "book/status", BookCode = "book/json.code", OneStatus = "one/status", OneId = "one/json.id", AfterCount = "after/json.count", AfterFound = "after/json.bookings";
+    private const string BookStatus = "book/status", BookCode = "book/json.code", OneStatus = "one/status", OneId = "one/json.id", OneStart = "one/json.start", OneEnd = "one/json.end",
+        AfterCount = "after/json.count", AfterFound = "after/json.bookings", Length = "length/json.bookings", Ids = "ids/json.bookings";
 
     private readonly TempFolder temp = new();
 
@@ -29,8 +30,10 @@ public class EngineeringApplicationHttpSampleTests(BookingSample sample, ITestOu
 
     /// <summary>
     /// The scenario for one case of the table, as a person writes it: the booking is asked for, and the bookings are
-    /// read again. Where the booking is to be made, its id is kept, the booking is read by that id, and exactly as
-    /// many of the bookings read again have it as the table says.
+    /// read again. Where the booking is to be made, it is written with everything a scenario can say
+    /// (<see cref="AppHttpGoes.TightSteps"/>): its id is kept, the booking read by that id has the times asked for,
+    /// the bookings read again are as many as the table says by the list's own length, exactly as many of them as
+    /// the table says have that id and those times, and the seed's booking is still there once.
     /// </summary>
     private static JsonObject Case(string id)
     {
@@ -40,11 +43,8 @@ public class EngineeringApplicationHttpSampleTests(BookingSample sample, ITestOu
         if (c.Expect.Found is not { } found)
             return Written("booking." + id, id == "contained" ? AppIntent.BugFix : AppIntent.Refactor,
                 Post("book", "/bookings", body, c.Expect.Status, c.Expect.Code == null ? null : new JsonObject { ["code"] = c.Expect.Code }), Get("after", "/bookings", 200, read));
-        read["bookings"] = new JsonObject { ["type"] = "array", ["count"] = found, ["where"] = new JsonObject { ["id"] = new JsonObject { ["captured"] = "id" } } };
-        return Written("booking." + id, AppIntent.Refactor,
-            Post("book", "/bookings", body, c.Expect.Status, capture: new JsonObject { ["id"] = "id" }),
-            Get("one", "/bookings/{id}", 200, new JsonObject { ["id"] = new JsonObject { ["captured"] = "id" } }),
-            Get("after", "/bookings", 200, read));
+        Assert.Equal(201, c.Expect.Status);
+        return Written("booking." + id, AppIntent.Refactor, TightSteps(c.Start, c.End, c.Expect.Count, found));
     }
 
     /// <summary>What the table says fails for a case answered as <paramref name="seen"/>, by the names evidence uses, worked out without the driver.</summary>
@@ -56,9 +56,11 @@ public class EngineeringApplicationHttpSampleTests(BookingSample sample, ITestOu
         if (want.Found != null && seen.Status != 201) wrong.Add("book/capture.id");
         if (want.Code != null && seen.Code != want.Code) wrong.Add(BookCode);
         // A booking that was answered as made and is not there: reading it by its id finds nothing.
-        if (want.Found != null && seen.Found == 0) wrong.AddRange([OneStatus, OneId]);
-        if (want.Found != null && seen.Found != want.Found) wrong.Add(AfterFound);
+        if (want.Found != null && seen.Found == 0) wrong.AddRange([OneStatus, OneId, OneStart, OneEnd]);
+        if (want.Found != null && seen.Found != want.Found) wrong.AddRange([AfterFound, Ids]);
         if (seen.Count != want.Count) wrong.Add(AfterCount);
+        // The sample's service says as its count how many it holds: the list's own length is wrong where that is.
+        if (want.Found != null && seen.Count != want.Count) wrong.Add(Length);
         return wrong;
     }
 
@@ -91,6 +93,13 @@ public class EngineeringApplicationHttpSampleTests(BookingSample sample, ITestOu
             Assert.Equal(Truth.Known(variant, c.Id).Count.ToString(), Of(go, AfterCount).Actual);
             Assert.All(go.Exchanges, e => Assert.Equal((AppHttpResult.Answered, 1), (e.Result, e.Tries)));
             Assert.Null(Evidence(go, AppJudging.Candidate(), "go-1").Problem);
+
+            // And the judge, with the starting commit's service seen first: failed exactly where the table says something is wrong, and passed where it says nothing is.
+            var wrong = Wrong(c.Id, Truth.Known(variant, c.Id));
+            var before = variant == "base" ? go : await GoAsync("base", pinned);
+            var result = Judged(pinned, [go, go], [before, before]);
+            Assert.True(result.State == (wrong.Count > 0 ? AppFact.Failed : AppFact.Passed), $"{variant} {c.Id}: {result.State}. {result.Explanation}");
+            if (wrong.Count > 0) Assert.Equal(wrong.Order(), result.Findings.Where(f => f.Kind != AppFindingKind.Corrected).Select(f => f.Name).Order());
         }
     }
 
@@ -127,14 +136,15 @@ public class EngineeringApplicationHttpSampleTests(BookingSample sample, ITestOu
         Assert.All(twice, go =>
         {
             // The reply is the right one, and reading by the id it gave finds the booking: only the list shows it is there twice.
-            Assert.Equal([AfterFound, AfterCount], Failed(go));
+            Assert.Equal([AfterFound, AfterCount, Length, Ids], Failed(go));
             Assert.Equal("3", Of(go, AfterCount).Actual);
+            Assert.Equal(3, JsonNode.Parse(Of(go, Length).Actual)!.AsArray().Count);
             var id = JsonNode.Parse(Of(go, "book/capture.id").Actual)!.GetValue<string>();
             Assert.Equal(2, JsonNode.Parse(Of(go, AfterFound).Actual)!.AsArray().Count(b => (string)b!["id"]! == id));
         });
         var result = Judged(pinned, twice, before);
         Assert.Equal(AppFact.Failed, result.State);
-        Assert.Equal([AfterFound, AfterCount], result.Findings.Select(f => f.Name));
+        Assert.Equal([AfterFound, AfterCount, Length, Ids], result.Findings.Select(f => f.Name));
         Assert.All(result.Findings, f => Assert.Equal(AppFindingKind.New, f.Kind));
     }
 

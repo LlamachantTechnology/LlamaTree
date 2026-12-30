@@ -24,13 +24,22 @@ internal sealed class LoopbackApp : IAsyncDisposable
     /// <summary>How a request is answered.</summary>
     public sealed record Answer(int Status, string? ContentType, byte[] Body)
     {
-        public const string Whole = "whole", Drop = "drop", Stall = "stall", Endless = "endless", Half = "half";
+        public const string Whole = "whole", Drop = "drop", Stall = "stall", Endless = "endless", Half = "half", Raw = "raw";
+        /// <summary>What becomes of the connection after bytes written as they are (<see cref="Wire"/>): closed, ended at once as by a process that fell over, or left open with nothing more sent.</summary>
+        public const string Close = "close", Reset = "reset", Open = "open";
 
         /// <summary>Whole: the reply as it is. Drop: the connection is ended with nothing sent. Stall: nothing is ever sent. Endless: a body that never ends. Half: less of the body than was said.</summary>
         public string How { get; init; } = Whole;
         public IReadOnlyList<KeyValuePair<string, string>> Headers { get; init; } = [];
         /// <summary>The length the reply says its body has, where that is not the body's own.</summary>
         public long? Declared { get; init; }
+        /// <summary>For <see cref="Raw"/>: what becomes of the connection once <see cref="Body"/> was written, which is then everything that is sent, status line and headers included.</summary>
+        public string Then { get; init; } = Close;
+
+        /// <summary>A reply written byte for byte as the test says, with nothing added: for what no well-behaved server sends.</summary>
+        public static Answer Wire(string all, string then = Close) => new(0, null, Encoding.Latin1.GetBytes(all)) { How = Raw, Then = then };
+
+        public static Answer Wire(byte[] all, string then = Close) => new(0, null, all) { How = Raw, Then = then };
 
         public static Answer Json(int status, string body, params (string Name, string Value)[] headers) =>
             new(status, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(body)) { Headers = [.. headers.Select(h => KeyValuePair.Create(h.Name, h.Value))] };
@@ -101,6 +110,25 @@ internal sealed class LoopbackApp : IAsyncDisposable
                         return;
                     case Answer.Stall:
                         await Task.Delay(Timeout.Infinite, stop.Token);
+                        return;
+                    case Answer.Raw:
+                        await stream.WriteAsync(reply.Body, stop.Token);
+                        await stream.FlushAsync(stop.Token);
+                        if (reply.Then == Answer.Open) await Task.Delay(Timeout.Infinite, stop.Token);
+                        if (reply.Then == Answer.Reset)
+                        {
+                            await Task.Delay(100, stop.Token);   // so that what was written has arrived before the connection is gone
+                            // The socket itself, and not through the client, which would end what it sends in good order first: this is a connection that is gone, not one that was closed.
+                            client.Client.LingerState = new LingerOption(true, 0);
+                            client.Client.Close();
+                            return;
+                        }
+                        client.Client.Shutdown(SocketShutdown.Send);
+                        using (var brief = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
+                        {
+                            brief.CancelAfter(TimeSpan.FromSeconds(2));
+                            while (await stream.ReadAsync(new byte[1024], brief.Token) > 0) { }
+                        }
                         return;
                     case Answer.Endless:
                         await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {reply.Status} OK\r\nContent-Type: {reply.ContentType}\r\nConnection: close\r\n\r\n"), stop.Token);
@@ -264,16 +292,62 @@ internal static class AppHttpGoes
             ["count"] = 2, ["bookings"] = new JsonObject { ["type"] = "array", ["count"] = 1, ["where"] = new JsonObject { ["id"] = new JsonObject { ["captured"] = "id" } } },
         })));
 
+    /// <summary>
+    /// The adjacent booking with everything a scenario can say of it: the booking read by its id has the times that
+    /// were asked for; the bookings read again are two by the list's own length, and not only by what the
+    /// application says their number is; exactly one of them has the id that was given, with those times; and the
+    /// seed's booking is still there, once, as it was.
+    /// </summary>
+    public static AppPinned AdjacentTight(string start = "2030-01-15T12:00:00Z", string end = "2030-01-15T13:00:00Z") => AppJudging.Pinned(Written("booking.adjacent", AppIntent.Refactor, TightSteps(start, end, 2, 1)));
+
+    public const string SeedStart = "2030-01-15T09:00:00Z", SeedEnd = "2030-01-15T12:00:00Z";
+
+    /// <summary>The steps of a booking that is to be made, tightly: <paramref name="count"/> bookings afterwards, <paramref name="found"/> of them the new one.</summary>
+    public static JsonObject[] TightSteps(string start, string end, int count, int found) =>
+    [
+        Post("book", "/bookings", new JsonObject { ["start"] = start, ["end"] = end }, 201, capture: new JsonObject { ["id"] = "id" }),
+        Get("one", "/bookings/{id}", 200, new JsonObject { ["id"] = new JsonObject { ["captured"] = "id" }, ["start"] = start, ["end"] = end }),
+        Get("after", "/bookings", 200, new JsonObject
+        {
+            ["count"] = count,
+            ["bookings"] = new JsonObject { ["type"] = "array", ["count"] = found, ["where"] = new JsonObject { ["id"] = new JsonObject { ["captured"] = "id" }, ["start"] = start, ["end"] = end } },
+        }),
+        // The same list read again for what one reading can't be asked twice about: a field is expected in one way in a step.
+        Get("length", "/bookings", 200, new JsonObject { ["bookings"] = new JsonObject { ["type"] = "array", ["count"] = count } }),
+        Get("ids", "/bookings", 200, new JsonObject { ["bookings"] = new JsonObject { ["type"] = "array", ["count"] = found, ["where"] = new JsonObject { ["id"] = new JsonObject { ["captured"] = "id" } } } }),
+        Get("seed", "/bookings", 200, new JsonObject { ["bookings"] = new JsonObject { ["type"] = "array", ["count"] = 1, ["where"] = new JsonObject { ["start"] = SeedStart, ["end"] = SeedEnd } } }),
+    ];
+
     /// <summary>What a session gives its driver, as far as a driver of a service is given anything: where the application answers.</summary>
     public static AppBound Bound(Uri? origin, string go = "go-1") =>
         new(origin, go, null, null, "", new Dictionary<string, string>(), _ => false, _ => { }) { StopWithin = TimeSpan.FromSeconds(10) };
 
     /// <summary>One go of a new driver against <paramref name="origin"/>, and what it delivered.</summary>
-    public static async Task<AppHttpDelivery> DriveAsync(AppPinned pinned, Uri origin, AppHttpPolicy? policy = null, CancellationToken ct = default)
+    public static async Task<AppHttpDelivery> DriveAsync(AppPinned pinned, Uri? origin, AppHttpPolicy? policy = null, CancellationToken ct = default)
     {
         var driver = new AppHttpDriver(pinned, policy ?? Quick);
         await driver.DriveAsync(Bound(origin), ct);
-        return driver.Delivery ?? throw new InvalidOperationException("The driver ended and delivered nothing.");
+        return ReadBack(driver.Delivery ?? throw new InvalidOperationException("The driver ended and delivered nothing."));
+    }
+
+    /// <summary>
+    /// Held of every delivery in these tests, whatever the application did: the evidence made of it has no problem
+    /// of its own, and written out and read again by the record's strict reader it is the same record. And what is
+    /// kept beside the go can be written out.
+    /// </summary>
+    public static AppHttpDelivery ReadBack(AppHttpDelivery delivery)
+    {
+        // A scenario that was never pinned has no versions to write a record of it with: no go of it is anyone's evidence, and the driver drives none.
+        if (delivery.Pinned.Spec is { ProfileVersion: null } or { DriverVersion: null } or { FixtureVersion: null }) return delivery;
+        var evidence = Evidence(delivery, AppJudging.Candidate(), "go-1");
+        Assert.True(evidence.Problem == null, $"The evidence of a go has a problem: {evidence.Problem}");
+        var written = evidence.ToJson().ToJsonString();
+        var read = AppEvidence.Read(written);
+        Assert.True(read.Value != null, $"The evidence of a go is refused when it is read back: {read.Problem}: {read.Why}");
+        Assert.Equal(written, read.Value.ToJson().ToJsonString());
+        Assert.Equal(delivery.Assertions.Count, read.Value.Assertions.Count);
+        Assert.NotNull(JsonNode.Parse(delivery.ToJson().ToJsonString()));
+        return delivery;
     }
 
     /// <summary>What the scenario expects, by "step/assertion", each with how it came out.</summary>
@@ -302,6 +376,7 @@ internal static class AppHttpGoes
         var evidence = goes.Select((d, i) => Evidence(d, target, "go-" + (i + 1))).ToList();
         var earlier = before?.Select((d, i) => Evidence(d, AppJudging.Starting(), "base-" + (i + 1))).ToList();
         Assert.All(evidence.Concat(earlier ?? []), e => Assert.Null(e.Problem));
+        Assert.All(evidence.Concat(earlier ?? []), e => Assert.NotNull(AppEvidence.Read(e.ToJson().ToJsonString()).Value));
         return AppJudging.Only(AppJudging.Judge(pinned, target, evidence, earlier));
     }
 }
