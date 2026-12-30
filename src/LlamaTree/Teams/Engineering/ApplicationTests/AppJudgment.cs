@@ -1,0 +1,364 @@
+using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering.Facts;
+
+namespace LlamaTree.Teams.Engineering.ApplicationTests;
+
+/// <summary>
+/// Why something is said of a scenario's evidence, as a code a program can go by. A reason is never a verdict: what a
+/// scenario comes to is an <see cref="AppFact"/>, and these say what its evidence is worth and what is missing of it.
+/// </summary>
+internal static class AppReason
+{
+    // ---- a delivery that is not gone by at all ----
+    /// <summary>It can't be read as evidence: cut short, with something after its end, of a version there is none of, with a property or an id twice, or not whole.</summary>
+    public const string Unreadable = "unreadable";
+    /// <summary>One go of the driver, or one evidence id, came with two different contents: which of them was seen isn't known.</summary>
+    public const string DuplicateResult = "duplicateResult";
+    /// <summary>It is of another run, task, purpose, scenario or go of the driver than was asked about.</summary>
+    public const string Foreign = "foreign";
+    /// <summary>It ran with a driver, a profile or in an environment that is not the one registered for the scenario.</summary>
+    public const string NotRegistered = "notRegistered";
+    /// <summary>It is of another commit, tree, base, target, landing, go at the task or version of the scenario: of something that has moved.</summary>
+    public const string Stale = "stale";
+    /// <summary>It reports something the approved scenario doesn't expect.</summary>
+    public const string UnexpectedAssertion = "unexpectedAssertion";
+    /// <summary>What it did, it did in another order than the approved one.</summary>
+    public const string WrongOrder = "wrongOrder";
+    /// <summary>It says something else was expected than the approved scenario says.</summary>
+    public const string ExpectedDiffers = "expectedDiffers";
+
+    // ---- what a go that is gone by is worth ----
+    /// <summary>Nothing was delivered.</summary>
+    public const string MissingEvidence = "missingEvidence";
+    /// <summary>Something the scenario expects is not reported, or wasn't looked at.</summary>
+    public const string MissingAssertion = "missingAssertion";
+    /// <summary>What it needs wasn't there on this machine, or its driver isn't installed.</summary>
+    public const string UnsupportedEnvironment = "unsupportedEnvironment";
+    /// <summary>Another build than the one asked about answered. It blocks: nothing it showed counts for or against the build asked about.</summary>
+    public const string KnownWrongBuild = "knownWrongBuild";
+    /// <summary>Which build or process answered wasn't observed, or what is built isn't known: the target is unproven.</summary>
+    public const string TargetUnproven = "targetUnproven";
+    /// <summary>What it started is not known to have been put away.</summary>
+    public const string FailedCleanup = "failedCleanup";
+    /// <summary>It ended before its end.</summary>
+    public const string Incomplete = "incomplete";
+    /// <summary>It was stopped.</summary>
+    public const string Interrupted = "interrupted";
+    /// <summary>It says itself that what it reported can't be relied on.</summary>
+    public const string Unreliable = "unreliable";
+    /// <summary>The driver's own word (held, failed) is not what comparing what it saw with what was approved comes to.</summary>
+    public const string OutcomeDisagrees = "outcomeDisagrees";
+    /// <summary>What it saw is written in a way that can't be compared with what is expected.</summary>
+    public const string NotComparable = "notComparable";
+    /// <summary>Two goes were answered by one process: the second was no new go from a new fixture.</summary>
+    public const string ReusedProcess = "reusedProcess";
+    /// <summary>The same thing held in one go and failed in another, on the same build.</summary>
+    public const string Contradictory = "contradictory";
+    /// <summary>A delivery that can't be read names no scenario, so it may be of any of them.</summary>
+    public const string Unattributed = "unattributed";
+
+    // ---- the scenario and what was asked ----
+    /// <summary>The scenario is not pinned and approved, or its driver can't be given it: evidence can't be of it.</summary>
+    public const string NotApproved = "notApproved";
+    /// <summary>Two scenarios were given under one name.</summary>
+    public const string DuplicateScenario = "duplicateScenario";
+    /// <summary>What was asked about is not said by full ids.</summary>
+    public const string TargetNotSaid = "targetNotSaid";
+
+    // ---- what the starting commit shows ----
+    /// <summary>The scenario wasn't run on the commit the run started from, and the kind of work needs that.</summary>
+    public const string BaselineMissing = "baselineMissing";
+    /// <summary>A bug fix: on the starting commit the scenario didn't get as far as showing the failure (a crash, something missing): that is not the bug seen.</summary>
+    public const string BugNotSeen = "bugNotSeen";
+    /// <summary>A bug fix: the scenario holds on the starting commit already, so its holding on the result shows no fix.</summary>
+    public const string BugNotShown = "bugNotShown";
+    /// <summary>A refactor: the scenario fails on the starting commit, so it describes no behaviour to keep.</summary>
+    public const string BaselineFailing = "baselineFailing";
+    /// <summary>A refactor: what the starting commit shows can't be gone by, so nothing shows the behaviour that is to be kept.</summary>
+    public const string BaselineInconclusive = "baselineInconclusive";
+    /// <summary>A refactor: everything that fails on the result failed on the starting commit too. Nothing new.</summary>
+    public const string PreexistingFailure = "preexistingFailure";
+
+    /// <summary>The reason in words that say nothing of what a scenario expects: what a writer is told of a scenario that is held back.</summary>
+    public static string Text(string code) => code switch
+    {
+        Unreadable => "A result that was delivered can't be read as evidence.",
+        DuplicateResult => "One go came with two different results.",
+        Foreign => "A result that was delivered is of something else than was asked about.",
+        NotRegistered => "A result came from a driver, a profile or an environment that is not the registered one.",
+        Stale => "What there is of it is of something that has changed since.",
+        UnexpectedAssertion => "A result reports something the scenario doesn't expect.",
+        WrongOrder => "A result did things in another order than the approved one.",
+        ExpectedDiffers => "A result was compared with something that wasn't approved.",
+        MissingEvidence => "Nothing was delivered for it.",
+        MissingAssertion => "Not everything it expects was looked at.",
+        UnsupportedEnvironment => "What it needs is not there on this machine.",
+        KnownWrongBuild => "Another build than the one asked about answered.",
+        TargetUnproven => "Which build answered isn't proven.",
+        FailedCleanup => "What it started is not known to have been put away.",
+        Incomplete => "A go ended before its end.",
+        Interrupted => "A go was stopped.",
+        Unreliable => "A go's report can't be relied on.",
+        OutcomeDisagrees => "The driver's own word and the comparison made here don't agree.",
+        NotComparable => "Something it saw can't be compared with what is expected.",
+        ReusedProcess => "Two goes were answered by one process.",
+        Contradictory => "Goes on the same build don't agree with each other.",
+        Unattributed => "A result that can't be read may be of this scenario.",
+        NotApproved => "The scenario is not approved as it would have to be.",
+        DuplicateScenario => "Two scenarios were given under one name.",
+        TargetNotSaid => "What was asked about is not said exactly.",
+        BaselineMissing => "It wasn't run on the commit the run started from.",
+        BugNotSeen => "The bug wasn't seen on the commit the run started from.",
+        BugNotShown => "It holds on the commit the run started from already.",
+        BaselineFailing => "It fails on the commit the run started from.",
+        BaselineInconclusive => "What the commit the run started from shows can't be gone by.",
+        PreexistingFailure => "What fails failed on the commit the run started from too.",
+        _ => "Something keeps it from being gone by.",
+    };
+}
+
+/// <summary>A reason (an <see cref="AppReason"/>) and the same in words for the person.</summary>
+internal sealed record AppWhy(string Code, string Why);
+
+/// <summary>
+/// What a scenario's evidence is worth, apart from what the scenario comes to: a failure can rest on evidence that
+/// is incomplete, and both are kept.
+/// </summary>
+internal static class AppEvidenceQuality
+{
+    /// <summary>A go saw everything the scenario expects, on the build asked about, and put away what it started.</summary>
+    public const string Complete = "complete";
+    /// <summary>What is said rests on a go that didn't see everything, or didn't put everything away.</summary>
+    public const string Incomplete = "incomplete";
+    /// <summary>What there is can't be gone by.</summary>
+    public const string Unreliable = "unreliable";
+    /// <summary>There is nothing of what was asked about.</summary>
+    public const string None = "none";
+}
+
+/// <summary>What comparing one thing a go saw with what the approved scenario expects came to, here in the host.</summary>
+internal static class AppCompare
+{
+    public const string Held = "held", Failed = "failed";
+    /// <summary>The go says it didn't look.</summary>
+    public const string NotObserved = "notObserved";
+    /// <summary>The go doesn't report it at all.</summary>
+    public const string Missing = "missing";
+    /// <summary>What was seen is written in a way that can't be compared.</summary>
+    public const string NotComparable = "notComparable";
+    /// <summary>The driver says it failed, and what it says it saw is what is expected: neither is gone by.</summary>
+    public const string Disputed = "disputed";
+    /// <summary>The go isn't one whose observations are compared (another build answered, or it can't be relied on).</summary>
+    public const string NotCounted = "notCounted";
+}
+
+/// <summary>How one failure, or one thing put right, stands to the commit the run started from.</summary>
+internal static class AppFindingKind
+{
+    /// <summary>It fails on the result and is not known to fail on the starting commit.</summary>
+    public const string New = "new";
+    /// <summary>It fails on the result and on the starting commit.</summary>
+    public const string Existing = "existing";
+    /// <summary>It failed on the starting commit and holds on the result.</summary>
+    public const string Corrected = "corrected";
+}
+
+/// <summary>Why a scenario's failure may or may not be given to a bounded repair.</summary>
+internal static class AppRepairCode
+{
+    /// <summary>A failure the change owes, on the build asked about, seen in two goes of their own.</summary>
+    public const string Eligible = "eligible";
+    /// <summary>Nothing failed.</summary>
+    public const string NothingFailed = "nothingFailed";
+    /// <summary>It failed once: it has to be seen again in a new go before a writer is given it.</summary>
+    public const string Repeat = "repeat";
+    /// <summary>What fails failed before the change: an old failure alone starts no repair of this change.</summary>
+    public const string ExistingDefect = "existingDefect";
+    /// <summary>The goes don't agree: a person has to look.</summary>
+    public const string Contradictory = "contradictory";
+    /// <summary>Trouble with what runs the test: never a writer's work.</summary>
+    public const string Infrastructure = "infrastructure";
+    public const string DriverUnavailable = "driverUnavailable", WrongBuild = "wrongBuild", Stale = "stale", Cancelled = "cancelled", Pending = "pending";
+    /// <summary>What the starting commit shows is needed first.</summary>
+    public const string Baseline = "baseline";
+    /// <summary>The scenario only warns.</summary>
+    public const string Optional = "optional";
+}
+
+/// <summary>
+/// Whether a scenario's failure may be given to a bounded repair, as data for whoever schedules: this decides
+/// nothing itself and starts nothing.
+/// </summary>
+/// <param name="Code">An <see cref="AppRepairCode"/>.</param>
+/// <param name="Assertions">For an eligible failure: what failed ("step/assertion"), in the approved order.</param>
+/// <param name="Retry">Whether running the scenario again may help: only ever as a new go of the driver from a new fixture, within what the scheduler allows.</param>
+internal sealed record AppRepair(bool Eligible, string Code, string Why, IReadOnlyList<string> Assertions, bool Retry);
+
+/// <summary>
+/// What is asked about: the run, task and go at the task, what the go is for, the commit and its tree, the base, and
+/// the target and landing where it is of something to land.
+/// </summary>
+/// <param name="Builds">The digest of what is built and to be started, by profile; a profile that isn't there has no build that is known, and nothing is proven of it.</param>
+/// <param name="Invocations">The goes of the driver the host started for this, where it says; evidence of any other go is not of this. Null where the host doesn't say.</param>
+internal sealed record AppTarget(string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Tree, string Base, string? Target, string? LandingId,
+    IReadOnlyDictionary<string, string>? Builds = null, IReadOnlyList<string>? Invocations = null)
+{
+    /// <summary>What keeps this from being an identity, in words; null when it is one.</summary>
+    public string? Problem =>
+        !FactRules.Id(RunId) || !FactRules.Id(TaskId) || !FactRules.Id(AttemptId) ? "The run, the task and the go at the task are each named by an id."
+        : !CheckPurpose.All.Contains(Purpose) ? "What the go is for is not said."
+        : !GitIds.Full(Commit) || !GitIds.Full(Tree) || !GitIds.Full(Base) || Target != null && !GitIds.Full(Target) ? "The commit, its tree, the base and the target are full object ids."
+        : Purpose == CheckPurpose.Landing != (LandingId != null) ? "Which landing it is of is said exactly for what would land."
+        : null;
+}
+
+/// <summary>One approved scenario that is asked about.</summary>
+/// <param name="Scenario">The scenario, pinned and approved.</param>
+/// <param name="Collection">An <see cref="AppCollection"/>: whether whoever writes the change is given what it expects.</param>
+/// <param name="Environment">The environment registered for it on this run; null for the one it was pinned with (<see cref="AppPinned.Environment"/>).</param>
+internal sealed record AppAsked(AppPinned Scenario, string Collection = AppCollection.Disclosed, string? Environment = null);
+
+/// <summary>
+/// One thing that was delivered as evidence: the evidence, or why it can't be read. What the host itself knows of
+/// the delivery (which scenario and which go it started it for) is said beside it, and is never taken from the delivery.
+/// </summary>
+/// <param name="Problem">A <see cref="FactProblem"/> when it can't be read.</param>
+internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = null, string? Why = null, string? Scenario = null, string? Invocation = null)
+{
+    public static AppObservation Of(AppEvidence evidence, string? scenario = null, string? invocation = null) => new(evidence, null, null, scenario, invocation);
+
+    /// <summary>
+    /// What was delivered as <paramref name="delivered"/>, read strictly (<see cref="AppEvidence.Read"/>): something
+    /// cut short, with anything after its end, of a version there is none of, with a property or an id twice, or with
+    /// a property a verdict would be written in, is no evidence, and is kept as that with why.
+    /// </summary>
+    public static AppObservation Read(string? delivered, string? scenario = null, string? invocation = null)
+    {
+        var read = AppEvidence.Read(delivered);
+        return read.Value is { } evidence ? Of(evidence, scenario, invocation) : new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation);
+    }
+}
+
+/// <summary>Everything a judgment is made from. Nothing else is looked at: no clock, no file, no process.</summary>
+/// <param name="Configured">Whether application tests are set up for the run at all.</param>
+/// <param name="Scenarios">The approved scenarios. A set.</param>
+/// <param name="Target">What is asked about.</param>
+/// <param name="Observations">What was delivered for it. A set: the order says nothing.</param>
+/// <param name="Starting">The commit the run started from, as it was asked about; null where it wasn't.</param>
+/// <param name="Baseline">What was delivered for <paramref name="Starting"/>. A set.</param>
+/// <param name="Availability">Whether each scenario can be run on this machine, where that was looked at.</param>
+internal sealed record AppJudgeRequest(bool Configured, IReadOnlyList<AppAsked> Scenarios, AppTarget Target, IReadOnlyList<AppObservation> Observations,
+    AppTarget? Starting = null, IReadOnlyList<AppObservation>? Baseline = null, IReadOnlyList<AppRequirement>? Availability = null);
+
+/// <summary>One thing the scenario expects, and what comparing came to in one go.</summary>
+/// <param name="Result">An <see cref="AppCompare"/>.</param>
+/// <param name="Expected">What the approved scenario expects, as canonical JSON: never what the evidence says was expected.</param>
+/// <param name="Actual">What the go says it saw, as canonical JSON; null where it reports nothing.</param>
+/// <param name="Reported">What the driver itself called it (an <see cref="AssertionOutcome"/>); null where it reports nothing. Shown, and never gone by.</param>
+internal sealed record AppCompared(string Step, string Id, string Result, string Expected, string? Actual, string? Reported)
+{
+    public string Name => Step + "/" + Id;
+}
+
+/// <summary>One go of the driver that is gone by, kept apart from every other.</summary>
+/// <param name="Outcome">What this go alone comes to: <see cref="AppFact.Passed"/>, <see cref="AppFact.Failed"/>, <see cref="AppFact.Inconclusive"/> or <see cref="AppFact.Cancelled"/>.</param>
+/// <param name="Reasons">What its evidence is worth.</param>
+/// <param name="WrongBuild">Whether another build than the one asked about answered: it blocks, and nothing it saw is compared.</param>
+internal sealed record AppAttempt(string EvidenceId, string InvocationId, string Fingerprint, string Outcome, IReadOnlyList<AppWhy> Reasons, IReadOnlyList<AppCompared> Assertions,
+    string? Process, string? Build, bool WrongBuild);
+
+/// <summary>A delivery that is not gone by, and why.</summary>
+/// <param name="Code">An <see cref="AppReason"/>.</param>
+/// <param name="Moved">For one of something else: what differs, each an <see cref="AppStale"/>.</param>
+internal sealed record AppRejected(string? EvidenceId, string? InvocationId, string Code, string Why, IReadOnlyList<string> Moved);
+
+/// <summary>One failure on the result, or one thing put right, by its stable name.</summary>
+/// <param name="Kind">An <see cref="AppFindingKind"/>.</param>
+/// <param name="Actual">What was seen on the result; where goes saw different things, each of them.</param>
+/// <param name="Before">What was seen on the starting commit, where it failed there.</param>
+/// <param name="Seen">In how many goes of their own it was seen so on the result.</param>
+internal sealed record AppFinding(string Step, string Id, string Kind, string Expected, string? Actual, string? Before, int Seen)
+{
+    public string Name => Step + "/" + Id;
+}
+
+/// <summary>What the commit the run started from showed of a scenario, judged as the result is and kept beside it.</summary>
+/// <param name="State">An <see cref="AppFact"/>, before any rule of the kind of work.</param>
+internal sealed record AppBaseline(string State, string Quality, IReadOnlyList<string> Failing, IReadOnlyList<string> Held, IReadOnlyList<AppAttempt> Attempts, IReadOnlyList<AppRejected> Rejected, IReadOnlyList<AppWhy> Reasons);
+
+/// <summary>
+/// What one scenario comes to, worked out by the host from what was delivered, with everything it was worked out
+/// from: the verdict (<paramref name="State"/>) and what the evidence is worth (<paramref name="Quality"/>,
+/// <paramref name="Reasons"/>) are two things, each failure and each thing put right is named for itself, every go
+/// is kept apart, and what was not gone by is kept with why.
+/// </summary>
+/// <param name="State">An <see cref="AppFact"/>.</param>
+/// <param name="Quality">An <see cref="AppEvidenceQuality"/>.</param>
+/// <param name="Key">For a failure: what exactly this is a judgment of (<see cref="AppJudge.Key"/>), which a recorded exception has to name.</param>
+/// <param name="Explanation">All of it in words, the same for the same facts in whatever order they came.</param>
+/// <param name="Summary">The short of it, for a line.</param>
+internal sealed record AppScenarioResult(string Id, int Version, bool Required, string Collection, string Intent, string Identity, string State, string Quality, IReadOnlyList<AppWhy> Reasons,
+    IReadOnlyList<AppFinding> Findings, IReadOnlyList<AppAttempt> Attempts, IReadOnlyList<AppRejected> Rejected, AppBaseline? Baseline, AppRepair Repair, string? Key, string Summary, string Explanation)
+{
+    /// <summary>Whether whoever writes the change is given nothing of what it expects.</summary>
+    public bool Withheld => Collection != AppCollection.Disclosed;
+
+    /// <summary>The failure a decision shows first: the first the change owes in the approved order, or the first of all.</summary>
+    public AppFinding? First => Findings.FirstOrDefault(f => f.Kind == AppFindingKind.New) ?? Findings.FirstOrDefault(f => f.Kind == AppFindingKind.Existing);
+
+    /// <summary>What <see cref="FactsDecision"/> takes, for the owner, a test designer and the host.</summary>
+    public ScenarioFact Fact => new(Id, Required, State, State == AppFact.Passed ? null : Summary, State == AppFact.Failed ? First?.Name : null, State == AppFact.Failed ? First?.Expected : null,
+        State == AppFact.Failed ? First?.Actual : null, Repair.Eligible, Key);
+
+    /// <summary>The name a scenario that is held back goes by where its own would say what it is about.</summary>
+    public string Handle => Withheld ? "withheld-" + Canonical.Digest("appWithheld", new JsonObject { ["identity"] = Identity })[7..19] : Id;
+
+    /// <summary>
+    /// The same judgment as whoever writes the change may be given it. Of a disclosed scenario, all of it. Of one
+    /// that is held back: its state, how many things failed and whether a repair may be given, under a name that
+    /// says nothing, with no step, no assertion, nothing that was expected or seen, and no key.
+    /// </summary>
+    public ScenarioFact Redacted => !Withheld ? Fact : new ScenarioFact(Handle, Required, State, State == AppFact.Passed ? null : RedactedSummary, Eligible: Repair.Eligible);
+
+    private string RedactedSummary
+    {
+        get
+        {
+            var failed = Findings.Count(f => f.Kind != AppFindingKind.Corrected);
+            var fresh = Findings.Count(f => f.Kind == AppFindingKind.New);
+            var said = new List<string>();
+            if (State == AppFact.Failed) said.Add($"{failed} of the things it expects {(failed == 1 ? "was" : "were")} not seen as expected, {fresh} of them not known to fail before this change.");
+            said.AddRange(Reasons.Select(r => r.Code).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).Select(AppReason.Text));
+            said.Add("What it expects is held back from whoever writes the change.");
+            return string.Join(" ", said);
+        }
+    }
+
+    /// <summary><see cref="Explanation"/> as whoever writes the change may be given it.</summary>
+    public string RedactedExplanation => !Withheld ? Explanation
+        : $"A scenario that is held back ({Handle}, {(Required ? "required" : "optional")}) {AppJudge.Verb(State)}. {RedactedSummary}";
+}
+
+/// <summary>
+/// What the approved scenarios come to for one thing that was asked about. Worked out by <see cref="AppJudge.Judge"/>
+/// and by nothing else: a driver delivers what it saw, the application under test delivers nothing, and neither has
+/// anywhere to write a verdict.
+/// </summary>
+/// <param name="Scenarios">Each scenario's judgment, by name in one order.</param>
+/// <param name="Unplaced">Deliveries that are of no scenario that was asked about.</param>
+internal sealed record AppJudgment(bool Configured, IReadOnlyList<AppScenarioResult> Scenarios, IReadOnlyList<AppRejected> Unplaced)
+{
+    /// <summary>No application test is set up: nothing is asked and nothing is said.</summary>
+    public static readonly AppJudgment NotConfigured = new(false, [], []);
+
+    /// <summary>What <see cref="FactsDecision"/> takes.</summary>
+    public AppVerdict Verdict => Configured ? new AppVerdict(true, [.. Scenarios.Select(s => s.Fact)]) : AppVerdict.NotConfigured;
+
+    /// <summary>The same as someone in <paramref name="role"/> (an <see cref="AppActorRole"/>) may be given it: a scenario of a collection they are not given is said in its redacted form.</summary>
+    public AppVerdict For(string role) => Configured ? new AppVerdict(true, [.. Scenarios.Select(s => AppCollection.MayRead(s.Collection, role) ? s.Fact : s.Redacted)]) : AppVerdict.NotConfigured;
+
+    /// <summary>Every scenario's explanation, a line each, as someone in <paramref name="role"/> may be given it.</summary>
+    public string Explain(string role = AppActorRole.Host) => string.Join("\n", Scenarios.Select(s => AppCollection.MayRead(s.Collection, role) ? s.Explanation : s.RedactedExplanation));
+
+    public AppScenarioResult? Of(string scenario) => Scenarios.FirstOrDefault(s => s.Id == scenario);
+}
