@@ -22,11 +22,11 @@ internal static class PrFeedbackProtected
     public const string Build = "build";
 
     /// <summary>The class of <paramref name="path"/>: <see cref="Ci"/>, <see cref="Build"/>, or null when it is in neither.</summary>
-    public static string? ClassOf(string path, ProjectProtected? project = null) => PullRequestProtected.Ci(path) ? Ci : PullRequestProtected.Build(path) ? Build : null;
+    public static string? ClassOf(string path, ProjectProtected? project = null) => PullRequestProtected.Ci(path, project) ? Ci : PullRequestProtected.Build(path, project) ? Build : null;
 
     /// <summary>Whether nothing is ever proposed on <paramref name="path"/>, whatever the scope names.</summary>
-    public static bool Never(string path, ProjectProtected? project = null) => PullRequestProtected.Ci(path);
+    public static bool Never(string path, ProjectProtected? project = null) => PullRequestProtected.Ci(path, project);
 
     /// <summary>Whether <paramref name="path"/> is of the class that is proposed on only where the scope names the very file.</summary>
-    public static bool NamedOnly(string path, ProjectProtected? project = null) => PullRequestProtected.Build(path);
+    public static bool NamedOnly(string path, ProjectProtected? project = null) => PullRequestProtected.Build(path, project);
 }

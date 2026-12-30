@@ -22,6 +22,25 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// later is what stands. The base's own pass says the change owes it.
 /// </para>
 /// <para>
+/// A check is the same as another, and the one a profile is for, by the digest of its name as GitHub gave it and
+/// never by the name as it shows: two names can show as one, and a check that only shows like the approved one is
+/// not it. Where a check's digest is not known, nothing on the base and no profile is its.
+/// </para>
+/// <para>
+/// Where a check failed in one go at a run and passed in another, and the host's own run of the approved check
+/// failed on this head and held on the base, it is the change's (product): what the host saw for itself, with its
+/// control, weighs more than a go on GitHub that passed, and the other go is said beside as evidence. Without
+/// that local run it is one that comes out both ways (flaky), whatever the base says of a pass.
+/// </para>
+/// <para>
+/// Environment, flaky and configuration are kinds the author of a pull request can produce at will: a job that
+/// sleeps past its time limit, cancels itself, passes every other go or breaks its own workflow file ends up in
+/// one of them. They say what the evidence shows and nothing of anyone's intent. So whatever goes at a run again
+/// for one of these kinds needs a cap of its own, per head and per run, that no kind here lifts: nothing in this
+/// sorting bounds how often it is asked, and a policy that re-ran for as long as the kind stayed the same could be
+/// kept running by the pull request itself.
+/// </para>
+/// <para>
 /// Whether a bounded repair may be planned is said beside each (<see cref="PrFailureFact.Eligible"/>): only for what
 /// the change owes or the combination breaks, of a check something holds the pull request to, seen in a local run of
 /// exactly one approved check, of one delivery that failed, in a reading to go by. Whoever plans one keys it on the
@@ -50,7 +69,7 @@ internal static class PullRequestTriage
 
     private static bool Failed(string? conclusion) => conclusion is PrConclusion.Failure or PrConclusion.Error or PrConclusion.StartupFailure or PrConclusion.Cancelled or PrConclusion.TimedOut or PrConclusion.ActionRequired;
 
-    /// <summary>What a check is the same as on the base: where it came from, who made it, GitHub's number for its workflow and its name. What started the workflow is another thing there ("push") and is left out; the name a workflow shows is never part of it.</summary>
+    /// <summary>What a check is the same as on the base: where it came from, who made it, GitHub's number for its workflow and the digest of its name as GitHub gave it (never the name as it shows). What started the workflow is another thing there ("push") and is left out; the name a workflow shows is never part of it.</summary>
     private static string BaseKey(string source, string producer, string? workflow, string name) => Canonical.Digest("prCheck.onBase", source == PrCheckSource.CommitStatus
         ? new JsonObject { ["source"] = source, ["name"] = name }
         : new JsonObject { ["source"] = source, ["producer"] = producer, ["workflow"] = workflow, ["name"] = name });
@@ -64,8 +83,8 @@ internal static class PullRequestTriage
         var workflows = (onBase.Runs ?? []).Where(r => r is { RunId: not null, WorkflowId: not null }).GroupBy(r => r.RunId, StringComparer.Ordinal).Where(g => g.Select(r => r.WorkflowId).Distinct(StringComparer.Ordinal).Count() == 1)
             .ToDictionary(g => g.Key, g => g.First().WorkflowId!, StringComparer.Ordinal);
         // A job of a run whose workflow was not read is not known to be the same check as any here: it is left out.
-        foreach (var group in onBase.Checks.Where(c => c is { Source: not null, Producer: not null, Name: not null, Id: not null } && c.Commit == @base && (c.Source == PrCheckSource.CommitStatus || c.RunId == null || workflows.ContainsKey(c.RunId)))
-                     .GroupBy(c => BaseKey(c.Source, c.Producer, c.RunId != null ? workflows.GetValueOrDefault(c.RunId) : null, c.Name), StringComparer.Ordinal))
+        foreach (var group in onBase.Checks.Where(c => c is { Source: not null, Producer: not null, Name: not null, Id: not null } && c.NameDigest != null && c.Commit == @base && (c.Source == PrCheckSource.CommitStatus || c.RunId == null || workflows.ContainsKey(c.RunId)))
+                     .GroupBy(c => BaseKey(c.Source, c.Producer, c.RunId != null ? workflows.GetValueOrDefault(c.RunId) : null, c.NameDigest!), StringComparer.Ordinal))
         {
             var states = new List<string?>();
             foreach (var run in group.GroupBy(c => c.RunId ?? "\n" + c.Id, StringComparer.Ordinal))
@@ -121,7 +140,7 @@ internal static class PullRequestTriage
             if (passed.Any(x => one?.RunId == null || x.RunId != one.RunId)) evidence.Add(PrTriageEvidence.OtherRunPassed);
 
             // ---- the same check on the base
-            var before = c.Tie == PrCheckTie.Unknown || c.Producer == null ? null : onBase.GetValueOrDefault(BaseKey(c.Source, c.Producer, c.Tie == PrCheckTie.Workflow ? c.WorkflowId : null, c.Name));
+            var before = c.Tie == PrCheckTie.Unknown || c.Producer == null || c.NameDigest == null ? null : onBase.GetValueOrDefault(BaseKey(c.Source, c.Producer, c.Tie == PrCheckTie.Workflow ? c.WorkflowId : null, c.NameDigest));
             evidence.Add(before == PrCheckState.Failed ? PrTriageEvidence.BaseFailed : before == PrCheckState.Passed ? PrTriageEvidence.BasePassed : PrTriageEvidence.BaseUnknown);
 
             // ---- where what it annotated is, as a note only: an annotation is the job's own text, and decides nothing
@@ -132,7 +151,7 @@ internal static class PullRequestTriage
             if (setUp) evidence.Add(PrTriageEvidence.AnnotationsInWorkflowFiles);
 
             // ---- the local check the person approved for it, and what a run of it found
-            var profiles = (ask.Profiles ?? []).Where(p => p is { Id: not null } && p.Check == c.Name && (p.Producer == null || p.Producer == c.Producer)).Select(p => p.Id).Distinct(StringComparer.Ordinal).ToList();
+            var profiles = (ask.Profiles ?? []).Where(p => p is { Id: not null, Check: not null } && c.NameDigest != null && PrCheck.DigestOfName(p.Check) == c.NameDigest && (p.Producer == null || p.Producer == c.Producer)).Select(p => p.Id).Distinct(StringComparer.Ordinal).ToList();
             var profile = profiles.Count == 1 ? profiles[0] : null;
             if (profiles.Count == 0) evidence.Add(PrTriageEvidence.NoProfile);
             if (profiles.Count > 1) evidence.Add(PrTriageEvidence.AmbiguousProfile);
@@ -180,7 +199,7 @@ internal static class PullRequestTriage
             var (kind, why) = c.State is PrCheckState.Cancelled or PrCheckState.TimedOut ? (PrFailureKind.Environment, "GitHub says it was cancelled or timed out: it did not get to say anything of the change.")
                 : unstarted ? (PrFailureKind.Configuration, "GitHub says the workflow run it is of could not be started: it is of how the checks are set up.")
                 : local == PrFailureKind.Flaky ? (PrFailureKind.Flaky, "Local runs of the approved check on the same commits did not come out one way.")
-                : local == PrFailureKind.Product ? (PrFailureKind.Product, "A local run of the approved check fails on this head and holds on the base: the change owes it.")
+                : local == PrFailureKind.Product ? (PrFailureKind.Product, "A local run of the approved check fails on this head and holds on the base: the change owes it." + (bothWays ? " Another go at the very same run on GitHub passed; what was run here, with its control, is gone by." : ""))
                 : local == PrFailureKind.PreExisting ? (PrFailureKind.PreExisting, "A local run of the approved check fails on the base as well: it was failing before this change.")
                 : local == PrFailureKind.Integration ? (PrFailureKind.Integration, "A local run of the approved check holds on this head and on the base, and fails on the two combined.")
                 : before == PrCheckState.Failed ? (PrFailureKind.PreExisting, "The same check failed on the base's own commit: it was failing before this change.")

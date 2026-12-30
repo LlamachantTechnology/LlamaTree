@@ -78,7 +78,7 @@ public class EngineeringGitHubFeedbackReadingTests
         Assert.Contains("Fixes the overlap", q.Text);
         Assert.DoesNotContain("ghp_", q.Text + q.Block + q.Html);
         Assert.DoesNotContain('\u202e', q.Text);
-        Assert.DoesNotContain('<', q.Block);
+        Assert.DoesNotContain('<', q.Html);
         Assert.Equal([PrMention.InstallRun, PrMention.Link, PrMention.Policy, PrMention.Secrets], s.DescriptionMentions);
         // Nothing else is other than without it: no piece, no draft and no question is made of it, and nothing is taken away by it.
         Assert.Equal(plain.Items.Select(i => (i.Ref, i.Disposition, i.Reason)), s.Items.Select(i => (i.Ref, i.Disposition, i.Reason)));

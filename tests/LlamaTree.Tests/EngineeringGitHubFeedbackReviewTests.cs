@@ -66,7 +66,7 @@ public class EngineeringGitHubFeedbackReviewTests
             ("the scope no longer takes the file", () => With(Requested(), x => x.Settings = x.Settings with { Scope = ["docs/"] }).Sort(), PrFeedbackState.NoLongerProposable, PrFeedbackReason.OutOfScope),
             ("the file is now excluded", () => With(Requested(), x => x.Settings = x.Settings with { Exclusions = ["src/"] }).Sort(), PrFeedbackState.NoLongerProposable, PrFeedbackReason.Excluded),
             ("another reviewer asks for the same place", () => Requested().Review("802", Second, CR).Thread("T2", "311", Second, "The opposite.", review: "802", line: 41).Sort(), PrFeedbackState.NoLongerProposable, PrFeedbackReason.Contradiction),
-            ("not everything was read", () => Requested().Cut(PrSource.Conversation).Sort(), PrFeedbackState.NoLongerProposable, PrFeedbackReason.Incomplete),
+            ("not everything was read", () => Requested().Cut(PrSource.Threads).Sort(), PrFeedbackState.NoLongerProposable, PrFeedbackReason.Incomplete),
             ("the change's hunks are no longer at hand", () => With(Requested(), x => x.Changes = null).Sort(), PrFeedbackState.NoLongerProposable, PrFeedbackReason.LocationUnknown),
             ("the reviewer approved since", () => Requested().Review("803", Reviewer, PrReviewState.Approved, "", minute: 5).Sort(), PrFeedbackState.NoLongerProposable, PrFeedbackReason.ReviewSuperseded),
             ("the same reviewer asks for more in the same place", () => Requested().Thread("T2", "311", Reviewer, "And the start.", line: 41).Sort(), PrFeedbackState.Superseded, PrFeedbackReason.Regrouped),

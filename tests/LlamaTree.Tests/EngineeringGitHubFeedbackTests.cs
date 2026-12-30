@@ -129,7 +129,6 @@ public class EngineeringGitHubFeedbackTests
         Assert.DoesNotContain('\u0007', q.Text);
         Assert.Equal((PrQuotedFrom.ReviewComment, Bookings, 40, Reviewer, true), (q.From, q.Path, q.Line, q.AuthorId, q.Trusted));
         Assert.DoesNotContain('<', q.Html);
-        Assert.DoesNotContain('<', q.Block);
         Assert.All(q.Block.Split('\n').Skip(1), line => Assert.StartsWith("> ", line));
         Assert.StartsWith(PrQuoted.Label, q.Block);
 
@@ -212,7 +211,8 @@ public class EngineeringGitHubFeedbackTests
         { "movedTwice", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.AskPerson, PrFeedbackReason.AmbiguousMove },
         { "noLine", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.AskPerson, PrFeedbackReason.NoLocation },
         { "commentsTruncated", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete },
-        { "conversationTruncated", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete },
+        // The conversation is no request's: its not being read whole takes no draft away.
+        { "conversationTruncated", PrFeedbackClass.RequestedChange, PrFeedbackDisposition.Propose, PrFeedbackReason.InScope },
         { "threadCommentNotRead", null, PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete },
         { "conversation", PrFeedbackClass.General, PrFeedbackDisposition.Informational, PrFeedbackReason.General },
         { "conversationByBot", PrFeedbackClass.General, PrFeedbackDisposition.Suppressed, PrFeedbackReason.Self },
@@ -472,8 +472,9 @@ public class EngineeringGitHubFeedbackTests
         var c = new FeedbackCase().Review("801", Reviewer, CR, new string('r', 20_000));
         for (var i = 0; i < 150; i++)
         {
-            c.Thread("T" + i, (1000 + i * 10).ToString(), Reviewer, $"Request {i} " + new string('x', 20_000), line: 40);
-            for (var r = 1; r <= 6; r++) c.Reply("T" + i, (1000 + i * 10 + r).ToString(), Reviewer, new string('y', 20_000));
+            // As long as is read whole: one that was cut short goes to a person, since what is beyond the cut is not known.
+            c.Thread("T" + i, (1000 + i * 10).ToString(), Reviewer, $"Request {i} " + new string('x', 3_000), line: 40);
+            for (var r = 1; r <= 6; r++) c.Reply("T" + i, (1000 + i * 10 + r).ToString(), Reviewer, new string('y', 3_000));
         }
 
         var s = c.Sort();

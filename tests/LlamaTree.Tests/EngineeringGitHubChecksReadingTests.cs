@@ -186,7 +186,8 @@ public class EngineeringGitHubChecksReadingTests
             var d = new ChecksCase().Run("9001", 1, Done, conclusion).Job("11", "test", "9001", 1, Done, conclusion).HostRequires("test").Decide();
             Assert.Contains(d.Named("test").State, PrCheckState.All);
             Assert.Equal(conclusion == PrConclusion.Success, d.Named("test").State == PrCheckState.Passed);
-            Assert.Equal(conclusion == PrConclusion.Success, d.State == HostedFact.Passing);
+            // A skipped check meets what GitHub alone requires, as on GitHub, and stays "skipped".
+            Assert.Equal(conclusion is PrConclusion.Success or PrConclusion.Skipped, d.State == HostedFact.Passing);
         }
     }
 

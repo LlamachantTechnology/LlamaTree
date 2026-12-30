@@ -232,7 +232,7 @@ public class EngineeringGitHubChecksReviewTests
         Assert.Equal(NextAction.Review, d.Next);
         Assert.Contains(PrChecksReason.Required(PrCheckState.Pending), d.Reasons);
 
-        d = Waiting().Cut(PrSource.Statuses).Decide();
+        d = Waiting().Cut(PrSource.Statuses, PrSourceState.Offline).Decide();
         Is(d, HostedFact.Unknown, PrChecksReason.SourceIncomplete);
         Assert.Equal(NextAction.Refresh, d.Next);
 

@@ -157,7 +157,7 @@ public class EngineeringGitHubChecksTests
         Assert.Equal(NextAction.Refresh, d.Next);
 
         // In a reading that did not read every check, it is not known to be missing: it was not seen.
-        d = c.Cut(PrSource.Checks).Decide();
+        d = c.Cut(PrSource.Checks, PrSourceState.Offline).Decide();
         Is(d, HostedFact.Unknown, PrChecksReason.Required(PrCheckState.NotSeen));
         Assert.Contains(PrChecksReason.SourceIncomplete, d.Reasons);
     }
@@ -288,9 +288,10 @@ public class EngineeringGitHubChecksTests
     public static TheoryData<string, string, string> Unknowns()
     {
         var data = new TheoryData<string, string, string>();
-        foreach (var source in PrSource.Observed)
+        // Only what the checks rest on. What was said on the pull request takes nothing from them (the third review's tests).
+        foreach (var source in new[] { PrSource.Pull, PrSource.Checks, PrSource.Statuses, PrSource.Actions })
             foreach (var state in PrSourceState.All.Where(s => s != PrSourceState.Complete))
-                data.Add($"source:{source}:{state}", HostedFact.Unknown, PrChecksReason.SourceIncomplete);
+                data.Add($"source:{source}:{state}", HostedFact.Unknown, state is PrSourceState.Offline or PrSourceState.RateLimited or PrSourceState.NotRead ? PrChecksReason.SourceIncomplete : PrChecksReason.SourceLimit);
         data.Add("freshness:" + PrFreshness.Stale, HostedFact.Stale, PrChecksReason.NotCurrent);
         data.Add("freshness:" + PrFreshness.None, HostedFact.Stale, PrChecksReason.NotCurrent);
         data.Add("freshness:somethingElse", HostedFact.Stale, PrChecksReason.NotCurrent);
@@ -384,7 +385,7 @@ public class EngineeringGitHubChecksTests
     [Fact]
     public void A_failure_that_was_seen_is_a_failure_even_in_a_reading_that_is_not_complete()
     {
-        var c = Green().Cut(PrSource.Threads).Cut(PrSource.Checks);
+        var c = Green().Cut(PrSource.Threads).Cut(PrSource.Checks, PrSourceState.Offline);
         c.Checks[1] = c.Checks[1] with { Conclusion = Bad };
 
         var d = c.Decide();
@@ -468,13 +469,14 @@ public class EngineeringGitHubChecksTests
     }
 
     [Fact]
-    public void Skipped_and_neutral_are_never_a_pass_and_what_GitHubs_own_rule_makes_of_them_is_said_beside()
+    public void Skipped_and_neutral_are_no_pass_by_themselves_and_what_GitHubs_own_rule_makes_of_them_is_said_beside()
     {
         foreach (var (conclusion, state) in new[] { (PrConclusion.Skipped, PrCheckState.Skipped), (PrConclusion.Neutral, PrCheckState.Neutral) })
         {
             ChecksCase Case() => new ChecksCase().Run("9001", 1, Done, Ok).Job("11", "build", "9001", 1, Done, Ok).Job("12", "docs", "9001", 1, Done, conclusion).HostRequires("build").HostRequires("docs");
 
-            var d = Case().Decide();
+            // With GitHub's rule turned off for both (for a skipped check it is on unless turned off).
+            var d = Case().Decide(new(SkippedSatisfiesHost: false));
             Is(d, HostedFact.Unknown, PrChecksReason.Required(state));
             Assert.Equal((state, false, true), (d.Requirement("docs").State, d.Requirement("docs").Holds, d.Requirement("docs").LetThroughByHost));
 
@@ -569,7 +571,7 @@ public class EngineeringGitHubChecksTests
             ("what GitHub requires", Green().HostRequires("lint").Ask()),
             ("the app GitHub requires it of", With(Green(), x => x.Policy = x.Policy! with { RequiredChecks = [new("build", ActionsApp, "protection"), new("test", null, "protection")] }).Ask()),
             ("the project's list", Green().ProjectExpects("build").Ask()),
-            ("the rules", c.Ask(rules: new(SkippedSatisfiesHost: true))),
+            ("the rules", c.Ask(rules: new(NeutralSatisfiesHost: true))),
             ("no reading", c.Ask() with { Snapshot = null }),
         };
         Assert.All(moved, m => Assert.False(PullRequestChecks.StillOf(d, m.Ask), m.What));

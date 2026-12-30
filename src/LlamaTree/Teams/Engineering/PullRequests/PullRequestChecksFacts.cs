@@ -239,7 +239,7 @@ internal sealed record PrRequirementFact(string Name, string? AppId, string Requ
 /// "user:" and GitHub's number for whoever posts a commit status, or <see cref="OwnWorkflows"/>. Null is
 /// <see cref="OwnWorkflows"/> alone. Set by the person, never read from GitHub.
 /// </param>
-internal sealed record PrChecksRules(bool SkippedSatisfiesHost = false, bool NeutralSatisfiesHost = false, TimeSpan? MaxAge = null, IReadOnlyList<string>? AcceptedProducers = null)
+internal sealed record PrChecksRules(bool SkippedSatisfiesHost = true, bool NeutralSatisfiesHost = false, TimeSpan? MaxAge = null, IReadOnlyList<string>? AcceptedProducers = null)
 {
     /// <summary>The jobs of the repository's own workflow runs at the head: check runs tied to a run that was read for this head.</summary>
     public const string OwnWorkflows = "workflows";

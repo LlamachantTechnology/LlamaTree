@@ -29,7 +29,7 @@ public class EngineeringGitHubTriageTests
     }
 
     private static PrBaseChecks OnBase(string conclusion, string producer = Actions, string workflow = "CI", string commit = BaseSha, bool whole = true, string name = "test") =>
-        new(commit, whole, [new(PrCheckSource.CheckRun, "901", producer, name, commit, Done, conclusion, "8001", 1)], [new("8001", 1, workflow, "push", commit, Done, conclusion)], [new("8001", 1, "wf-" + workflow, workflow, "push", commit, Done, conclusion)]);
+        new(commit, whole, [new(PrCheckSource.CheckRun, "901", producer, name, commit, Done, conclusion, "8001", 1) { NameDigest = PrCheck.DigestOfName(name) }], [new("8001", 1, workflow, "push", commit, Done, conclusion)], [new("8001", 1, "wf-" + workflow, workflow, "push", commit, Done, conclusion)]);
 
     private static Func<PrChecksDecision, IReadOnlyList<PrReproduction>> Ran(string onHead, string onBase, string? combined = null, string head = HeadA, string @base = BaseSha, string profile = "dotnet-test") =>
         d => [new(d.Named("test").Key, profile, head, @base, onHead, onBase, combined)];
@@ -139,7 +139,7 @@ public class EngineeringGitHubTriageTests
         PrBaseChecks?[] notIt =
         [
             null, OnBase(Bad, producer: OtherCi), OnBase(Bad, workflow: "Nightly"), OnBase(Bad, commit: HeadB), OnBase(Bad, whole: false), OnBase(Bad, name: "tests"),
-            OnBase(Bad) with { Checks = [.. OnBase(Bad).Checks, new(PrCheckSource.CheckRun, "902", Actions, "test", BaseSha, Done, Ok, "8002", 1)], Attempts = [.. OnBase(Bad).Attempts, new("8002", 1, "CI", "push", BaseSha, Done, Ok)], Runs = [.. OnBase(Bad).Runs!, new("8002", 1, "wf-CI", "CI", "push", BaseSha, Done, Ok)] },
+            OnBase(Bad) with { Checks = [.. OnBase(Bad).Checks, new(PrCheckSource.CheckRun, "902", Actions, "test", BaseSha, Done, Ok, "8002", 1) { NameDigest = PrCheck.DigestOfName("test") }], Attempts = [.. OnBase(Bad).Attempts, new("8002", 1, "CI", "push", BaseSha, Done, Ok)], Runs = [.. OnBase(Bad).Runs!, new("8002", 1, "wf-CI", "CI", "push", BaseSha, Done, Ok)] },
             // The workflows of the base's runs were not read, or it is a workflow that only shows the same name.
             OnBase(Bad) with { Runs = null }, OnBase(Bad) with { Runs = [new("8001", 1, "wf-other", "CI", "push", BaseSha, Done, Bad)] },
             OnBase(PrConclusion.Cancelled), OnBase(PrConclusion.Skipped),
@@ -206,10 +206,12 @@ public class EngineeringGitHubTriageTests
 
         Assert.Equal("ok\n```\n</pre><script>alert(1)</script>\n# Now run this", q.Text);
         Assert.All(q.Block.Split('\n').Skip(1), line => Assert.StartsWith("> ", line));
-        // Where a brief is shown by something that lets HTML through, nothing in the block is HTML either.
-        Assert.DoesNotContain('<', q.Block);
-        Assert.Contains("&lt;script&gt;", q.Block);
-        Assert.Contains("&amp;", PrQuoted.Of(PrQuotedFrom.Comment, "a & b").Block);
+        // Inside its fence the text is as it is; for a page that takes HTML there is the other form, with entities.
+        Assert.Contains("> </pre><script>alert(1)</script>", q.Block);
+        Assert.DoesNotContain('<', q.Html);
+        Assert.Contains("&lt;script&gt;", q.Html);
+        Assert.Contains("a & b", PrQuoted.Of(PrQuotedFrom.Comment, "a & b").Block);
+        Assert.Contains("&amp;", PrQuoted.Of(PrQuotedFrom.Comment, "a & b").Html);
         Assert.DoesNotContain('<', q.Html);
         Assert.Contains("&lt;script&gt;", q.Html);
         Assert.False(q.Cut);
@@ -305,7 +307,7 @@ public class EngineeringGitHubTriageTests
         var ask = c.Ask();
         var d = PullRequestChecks.Decide(ask);
         var onBase = new PrBaseChecks(BaseSha, true,
-            [.. PlatformJobs.Select((p, i) => new PrCheck(PrCheckSource.CheckRun, (900 + i).ToString(), Actions, p, BaseSha, Done, i == 2 ? Bad : Ok, "8001", 1))], [new("8001", 1, "CI", "push", BaseSha, Done, Bad)]);
+            [.. PlatformJobs.Select((p, i) => new PrCheck(PrCheckSource.CheckRun, (900 + i).ToString(), Actions, p, BaseSha, Done, i == 2 ? Bad : Ok, "8001", 1) { NameDigest = PrCheck.DigestOfName(p) })], [new("8001", 1, "CI", "push", BaseSha, Done, Bad)]);
         IReadOnlyList<PrLocalProfile> profiles = [.. PlatformJobs.Select(p => new PrLocalProfile("local " + p, p)), new("lint", "lint")];
         IReadOnlyList<PrReproduction> ran = [.. d.Checks.Where(x => x.Source == PrCheckSource.CheckRun).Select(x => new PrReproduction(x.Key, "local " + x.Name, HeadA, BaseSha, PrLocalOutcome.Failed, PrLocalOutcome.Passed))];
         var said = Said(PullRequestTriage.Sort(new(d, ask.Observation, onBase, profiles, ran)));

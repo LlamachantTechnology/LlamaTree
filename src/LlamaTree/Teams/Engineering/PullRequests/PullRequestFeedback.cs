@@ -18,13 +18,21 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// review that requests changes, by the review's own author; by a reviewer the person named; not LlamaTree's own,
 /// not resolved, not outdated, not dismissed, not already answered by LlamaTree, with GitHub's word on whether it is
 /// resolved and outdated at hand; the reviewer has not approved since; nothing a named reviewer wrote on it has the
-/// shape of a credential; it is on a line that is in a hunk the change has now (the file, the side, the commit and
+/// shape of a credential anywhere in it, asked of all that was read and not only of what is quoted, and none of it
+/// was read cut short (what is beyond a cut is not known); it is on a line that is in a hunk the change has now (the file, the side, the commit and
 /// GitHub's own word agree), also where the file was renamed, to exactly one; in a file within the scope the person
 /// set, outside what they excluded; not a file of how the checks are set up, who owns what or how git treats files
 /// (<see cref="PrFeedbackProtected.Ci"/>: never, whatever the scope names, since a change to one is refused when a
 /// candidate is taken); not a file a build reads, a lockfile or a list of dependencies unless the scope names that
-/// very file; not a test unless the scope names it or its folder outright; from a reading that is current and read
-/// all the feedback whole. Anything short of that is shown, asked about or left, with why.
+/// very file; not a test unless the scope names it or its folder outright; the same of the name the file had on
+/// the base and of the name the comment was made on, and of what the person named as protected for the project
+/// (<see cref="PrFeedbackSettings.Project"/>); from a reading that is current and read reviews, comments on lines
+/// and review threads whole. The conversation is not among those: a comment on no line is never a request, and
+/// anyone can write more there than is read. Where a request's sources were not read whole nothing is proposed and
+/// <see cref="PrFeedbackSorted.NotRead"/> says which, by the reader's own word, and whether reading again can help;
+/// what was missed may be a stranger's, and the reading does not say whose it is, so it is taken to be anyone's.
+/// Requests of different reviewers in one hunk of a file are one question for the lead whichever side of the diff
+/// each is on. Anything short of that is shown, asked about or left, with why.
 /// </para>
 /// <para>
 /// The request is what the named reviewers wrote, and nothing else: a thread's version, a proposal's key and a
@@ -81,6 +89,9 @@ internal static partial class PullRequestFeedback
 
     // ---------------------------------------------------------------- files no comment gets changed by itself
 
+    /// <summary>What marks, in a place's key, a run of lines whose hunk is not known.</summary>
+    private const string Unnumbered = "~";
+
     private static readonly HashSet<string> TestFolders = new(StringComparer.OrdinalIgnoreCase) { "test", "tests", "spec", "specs", "__tests__", "testing", "e2e" };
     /// <summary>What a folder of this name is guarded as, by its name alone: "tests", or null.</summary>
     private static string? FolderGuard(string folder) =>
@@ -96,7 +107,7 @@ internal static partial class PullRequestFeedback
     /// </summary>
     internal static string? Guard(string path, ProjectProtected? project = null)
     {
-        if (PrFeedbackProtected.ClassOf(path) is { } protectedAs) return protectedAs;
+        if (PrFeedbackProtected.ClassOf(path, project) is { } protectedAs) return protectedAs;
         var parts = path.Split('/');
         var name = parts[^1];
         if (parts.Take(parts.Length - 1).Select(FolderGuard).FirstOrDefault(g => g != null) is { } folder) return folder;
@@ -142,6 +153,8 @@ internal static partial class PullRequestFeedback
         PrFeedbackReason.OutOfScope => "It is on a file outside what a task may touch.",
         PrFeedbackReason.Excluded => "It is on a file no task changes for a comment: one you excluded, or one of how the checks are set up, who owns what or how git treats files.",
         PrFeedbackReason.Guarded => "It is on a test, on a file a build reads, on a lockfile or on a list of dependencies. A reviewer asking does not get those changed: the scope has to name the file (for a test, the file or its folder).",
+        PrFeedbackReason.CredentialUnknown => "Something a reviewer you named wrote on it is longer than was read, so whether it has the shape of a credential in it is not known. A person has to read it where it is.",
+        PrFeedbackReason.ProtectedRename => "The file it is on was renamed, and under its other name it is one no comment gets changed (how the checks are set up, a build's own file, a test, or one you excluded). A person has to decide.",
         PrFeedbackReason.CredentialShape => "Something a reviewer you named wrote on it has the shape of a credential, and was left out of what is shown here. A person has to read it where it is.",
         PrFeedbackReason.Question => "It is a question.",
         PrFeedbackReason.Suggestion => "It is a suggestion, in a review that requests nothing.",
@@ -193,7 +206,17 @@ internal static partial class PullRequestFeedback
             return Not(PrChecksReason.ObservationMismatch, "What was said is not shown to be of the pull request the snapshot is of: the link was not handed over, or it names another. Nothing is gone by.");
         var head = s.Head;
         bool Whole(string source) => s.Sources.Any(x => x.Source == source && x.State == PrSourceState.Complete);
-        var complete = Whole(PrSource.Reviews) && Whole(PrSource.ReviewComments) && Whole(PrSource.Conversation) && Whole(PrSource.Threads);
+        // A draft rests on reviews, comments on lines and review threads. The conversation is not among them: a comment on no line is never a request, and anyone
+        // can write more there than is read. Whether a piece is gone for good is said only when everything was read, the conversation too.
+        var requestsRead = Whole(PrSource.Reviews) && Whole(PrSource.ReviewComments) && Whole(PrSource.Threads);
+        var complete = requestsRead && Whole(PrSource.Conversation);
+        string[] spoken = [PrSource.Reviews, PrSource.ReviewComments, PrSource.Threads, PrSource.Conversation];
+        var unread = spoken.Where(x => !Whole(x)).Select(x => s.Sources.FirstOrDefault(y => y.Source == x) is { } y ? y : new PrSourceStatus(x, PrSourceState.NotRead, null, null)).ToList();
+        var readingAgainHelps = unread.Where(u => u.Source != PrSource.Conversation).All(PullRequestChecks.ClearsByReadingAgain);
+        IReadOnlyList<string> notRead = [.. unread.Select(u => $"{u.Source} ({u.Reason ?? u.State}): "
+            + (u.Source == PrSource.Conversation ? "comments on no line were not all read; no request is among those, and nothing is held back for it."
+                : PullRequestChecks.ClearsByReadingAgain(u) ? "not read whole this time; what is missing could be a named reviewer's later word, so nothing is proposed until it is read again."
+                : "not read whole, and reading again will not change that (there is more than one reading reads, or GitHub does not answer it to this account). What is missing could be a named reviewer's later word, and whose it is is not known, so nothing is proposed: a person has to read it on GitHub."))];
 
         var (reason, why) = s.Lifecycle == PrLifecycle.Merged ? (PrChecksReason.Merged, "The pull request was merged.")
             : s.Lifecycle != PrLifecycle.Open ? (PrChecksReason.Closed, "The pull request was closed.")
@@ -207,6 +230,7 @@ internal static partial class PullRequestFeedback
         var settings = ask.Settings;
         static HashSet<string> Ids(IReadOnlyList<string>? ids) => (ids ?? []).Where(i => FactRules.Id(i) && i != GitHubAuthor.Unknown).ToHashSet(StringComparer.Ordinal);
         static List<string> Paths(IReadOnlyList<string>? paths) => [.. (paths ?? []).Where(FactRules.Path).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+        var project = settings?.Project is { Never: not null, NamedOnly: not null } named ? named : null;
         var (bots, trusted, scope, exclusions) = (Ids(settings?.BotIds), Ids(settings?.TrustedReviewers), Paths(settings?.Scope), Paths(settings?.Exclusions ?? PrFeedbackSettings.DefaultExclusions));
 
         // ---- the change's own files, gone by only for this very head and base
@@ -276,7 +300,10 @@ internal static partial class PullRequestFeedback
                 _ => PrFeedbackClass.Unknown,
             };
             // Whether anything a named reviewer wrote on it has the shape of a credential: every comment of theirs is looked at, not only the ones that are carried.
-            var credential = asked.Any(c => PrQuoted.Of(PrQuotedFrom.ReviewComment, c.Body.Text).Redacted > 0);
+            // It is asked of the whole of each as far as it was read, whatever part is quoted; where one was read cut short and nothing shows in what there is, it is not known.
+            var shapes = asked.Select(c => PrShown.Credential(c.Body.Text, c.Body.Cut)).ToList();
+            var credential = shapes.Contains(true);
+            var credentialUnknown = !credential && shapes.Contains(null);
             // A label for the person, and nothing else: no disposition comes of it.
             IReadOnlyList<string> flags = [.. asked.SelectMany(c => PrMention.In(c.Body.Text)).Concat(credential ? [PrMention.Secrets] : []).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
             // The reviewer's approval at or after the review this was made in (one of no known time is not known to be before), with no new review of theirs that requests changes after it.
@@ -287,6 +314,8 @@ internal static partial class PullRequestFeedback
 
             // Where it is: on a hunk the change has now only when the file (or the one file it was renamed to), the side, the commit, GitHub's own position and the line all say so.
             var (located, file, group) = (PrLocated.Unknown, (string?)null, (string?)null);
+            // Every name the file has or had: the one the comment is on, the one it has now, and the one it had on the base.
+            var names = new List<string>();
             if (path == null || side == null || line == null) located = PrLocated.None;
             else if (files != null && root!.Commit == head && root.Position != null)
             {
@@ -306,9 +335,14 @@ internal static partial class PullRequestFeedback
                         if (begun.Count == 0 || fromSide != side || from > line) reached.Clear();
                         else reached = [.. reached, .. begun, .. hunks.Where(h => fromSide == side && h.Side == side && h.End >= from && h.Start <= line)];
                     }
+                    // A place is a hunk of the file's diff, whichever side of it the comment is on: by the hunk's number where whoever worked the change out says it, and
+                    // by the side and the lines where not, with a mark that the hunk is not known (two reviewers on the two sides of such a file are weighed together below).
                     if (reached.Count > 0)
                         (located, file, group) = (here.Count == 1 ? PrLocated.Located : PrLocated.Moved, target.Path,
-                            string.Join("\t", reached.Select(h => $"{target.Path}\n{h.Side}\n{h.Start}-{h.End}").Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
+                            string.Join("\t", reached.SelectMany(h => h.Of is { } hunk
+                                ? new[] { $"{target.Path}\n#{hunk.ToString(System.Globalization.CultureInfo.InvariantCulture)}" }
+                                : [$"{target.Path}\n{h.Side}\n{h.Start}-{h.End}", $"{target.Path}\n{Unnumbered}{h.Side}"]).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
+                    names = [.. new[] { path, target.Path, target.PreviousPath }.Where(x => x != null && x != target.Path && AFile(x)).Select(x => x!).Distinct(StringComparer.Ordinal)];
                 }
             }
 
@@ -327,15 +361,19 @@ internal static partial class PullRequestFeedback
                 : !trusted.Contains(author.Id) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.UntrustedAuthor)
                 : approvedPast ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.ReviewSuperseded)
                 : credential ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.CredentialShape)
+                : credentialUnknown ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.CredentialUnknown)
                 : located == PrLocated.None ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.NoLocation)
                 : located == PrLocated.Ambiguous ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.AmbiguousMove)
                 : file == null ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.LocationUnknown)
                 // ".github" is one folder whatever case it is written in, on the systems that do not tell cases apart.
-                : Within(exclusions, file, StringComparison.OrdinalIgnoreCase) || PrFeedbackProtected.Never(file) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Excluded)
-                : PrFeedbackProtected.NamedOnly(file) && !scope.Contains(file, StringComparer.Ordinal) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Guarded)
-                : Guard(file) != null && !PrFeedbackProtected.NamedOnly(file) && !Named(scope, file) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Guarded)
+                : Within(exclusions, file, StringComparison.OrdinalIgnoreCase) || PrFeedbackProtected.Never(file, project) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Excluded)
+                : PrFeedbackProtected.NamedOnly(file, project) && !scope.Contains(file, StringComparer.Ordinal) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Guarded)
+                : Guard(file, project) != null && !PrFeedbackProtected.NamedOnly(file, project) && !Named(scope, file) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Guarded)
+                // The name it had before, or the one the comment was made on: a file that was protected under either is not an ordinary one for having been renamed.
+                : names.Any(x => Within(exclusions, x, StringComparison.OrdinalIgnoreCase) || PrFeedbackProtected.Never(x, project) || PrFeedbackProtected.NamedOnly(x, project) && !scope.Contains(x, StringComparer.Ordinal)
+                    || Guard(x, project) != null && !PrFeedbackProtected.NamedOnly(x, project) && !Named(scope, x)) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.ProtectedRename)
                 : !Within(scope, file) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.OutOfScope)
-                : !complete ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete)
+                : !requestsRead ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete)
                 : (PrFeedbackDisposition.Propose, PrFeedbackReason.InScope);
 
             // The version is of the request: where it is, how it stands on GitHub, and what the named reviewers wrote. Nothing anyone else writes is in it.
@@ -395,7 +433,7 @@ internal static partial class PullRequestFeedback
                     PrReviewState.Commented or PrReviewState.Dismissed or PrReviewState.Pending => PrFeedbackClass.General,
                     _ => PrFeedbackClass.Unknown,
                 };
-                var credential = trusted.Contains(r.Author.Id) && words && PrQuoted.Of(PrQuotedFrom.Review, r.Body.Text).Redacted > 0;
+                var credential = trusted.Contains(r.Author.Id) && words && PrShown.Credential(r.Body.Text, r.Body.Cut) != false;
                 IReadOnlyList<string> flags = trusted.Contains(r.Author.Id) ? PrMention.In(r.Body.Text, credential) : [];
                 var (disposition, because) = bots.Contains(r.Author.Id) ? (PrFeedbackDisposition.Suppressed, PrFeedbackReason.Self)
                     : r.State == PrReviewState.Dismissed ? (PrFeedbackDisposition.Suppressed, PrFeedbackReason.Dismissed)
@@ -436,16 +474,21 @@ internal static partial class PullRequestFeedback
         var moreByOthers = Math.Min(more, pieces.Count - byNamed);
         if (malformed > 0 || more > moreByOthers)
         {
-            complete = false;
+            (complete, requestsRead) = (false, false);
             pieces = [.. pieces.Select(p => p.Disposition == PrFeedbackDisposition.Propose ? p with { Disposition = PrFeedbackDisposition.AskPerson, Reason = PrFeedbackReason.Incomplete } : p)];
         }
 
         // ---- requests in one run of changed lines by more than one reviewer: one question for the lead, and no task
         // One piece of work is what is in one run of changed lines, and what a comment on several lines brings together with it.
+        // Where the hunks of a file are not numbered, its old lines and its new lines cannot be told to be of different hunks: requests on both sides of it are one place.
+        var proposing = pieces.Where(p => p.Disposition == PrFeedbackDisposition.Propose).ToList();
+        var marks = proposing.SelectMany(p => p.Group!.Split('\t')).Where(g => g.Contains("\n" + Unnumbered, StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
+        var bothSides = marks.Select(m => m[..m.IndexOf('\n')]).Where(f => marks.Contains($"{f}\n{Unnumbered}LEFT") && marks.Contains($"{f}\n{Unnumbered}RIGHT")).ToHashSet(StringComparer.Ordinal);
         var joined = new List<(HashSet<string> Runs, List<Piece> Of)>();
-        foreach (var p in pieces.Where(p => p.Disposition == PrFeedbackDisposition.Propose))
+        foreach (var p in proposing)
         {
-            var (reached, of) = (p.Group!.Split('\t').ToHashSet(StringComparer.Ordinal), new List<Piece> { p });
+            var (reached, of) = (p.Group!.Split('\t').Select(g => !g.Contains("\n" + Unnumbered, StringComparison.Ordinal) ? g : bothSides.Contains(g[..g.IndexOf('\n')]) ? g[..g.IndexOf('\n')] + "\n" + Unnumbered : null)
+                .Where(g => g != null).Select(g => g!).ToHashSet(StringComparer.Ordinal), new List<Piece> { p });
             foreach (var g in joined.Where(g => g.Runs.Overlaps(reached)).ToList())
             {
                 reached.UnionWith(g.Runs);
@@ -527,12 +570,14 @@ internal static partial class PullRequestFeedback
         // The description: what whoever opened the pull request wrote of it. Quoted beside, flagged like a comment, and nothing is made of it.
         var description = o.Pull.Body is { Text: not null, Digest: not null } said ? said : null;
         if (moreByOthers > 0) why += $" {moreByOthers.ToString(System.Globalization.CultureInfo.InvariantCulture)} more pieces by people you did not name are not listed here; nothing a reviewer you named wrote was left out for them.";
-        var describedCredential = description is { Text.Length: > 0 } && PrQuoted.Of(PrQuotedFrom.Description, description.Text).Redacted > 0;
+        var describedCredential = description is { Text.Length: > 0 } && PrShown.Credential(description.Text, description.Cut) != false;
+        if (!requestsRead && notRead.Count > 0) why += " Nothing is proposed, since not everything a request rests on was read: " + string.Join(" ", notRead.Where(x => !x.StartsWith(PrSource.Conversation, StringComparison.Ordinal)));
         return new(state, reason, why, complete, s.Link, head, s.Base, s.Fingerprint, items, [.. proposals.Take(MaxProposals)], [.. requests.Take(MaxRequests)], gone)
         {
             DescriptionRead = description != null, DescriptionMentions = PrMention.In(description?.Text, describedCredential),
             Description = description is { Text.Length: > 0 } ? PrQuoted.Of(PrQuotedFrom.Description, description.Text, description.Digest, description.Cut, trusted: false) : null,
             MoreItems = more, MoreByOthers = moreByOthers, MoreProposals = Math.Max(0, proposals.Count - MaxProposals), MoreRequests = Math.Max(0, requests.Count - MaxRequests), Malformed = malformed,
+            RequestsRead = requestsRead, NotRead = notRead, ReadingAgainHelps = readingAgainHelps,
         };
     }
 
