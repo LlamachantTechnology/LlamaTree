@@ -686,10 +686,10 @@ public class EngineeringApplicationJudgmentTests
             (AppDriverName.Http, "json.items", """{"items":[1,2],"order":"any"}""", "[2,1]", AppCompare.Held),
             (AppDriverName.Http, "json.items", """{"items":[1,2],"order":"exact"}""", "[2,1]", AppCompare.Failed),
             (AppDriverName.Http, "header.content-type", "\"application/json\"", "\"application/json\"", AppCompare.Held),
-            // Evidence writes null for a field that isn't there and for one that is null: where the scenario tells them apart, that can't be compared.
-            (AppDriverName.Http, "json.code", """{"absent":true}""", "null", AppCompare.NotComparable),
-            (AppDriverName.Http, "json.code", "null", "null", AppCompare.NotComparable),
-            (AppDriverName.Http, "json.code", """{"type":"null"}""", "null", AppCompare.NotComparable),
+            // "null" that was seen is a field that is there as null: it holds where null is expected, and fails where nothing is.
+            (AppDriverName.Http, "json.code", """{"absent":true}""", "null", AppCompare.Failed),
+            (AppDriverName.Http, "json.code", "null", "null", AppCompare.Held),
+            (AppDriverName.Http, "json.code", """{"type":"null"}""", "null", AppCompare.Held),
             (AppDriverName.Http, "json.code", """{"absent":true}""", "\"overlap\"", AppCompare.Failed),
             // What a step keeps: a text or a number.
             (AppDriverName.Http, "capture.id", """{"field":"id"}""", "\"b-1\"", AppCompare.Held),
@@ -718,39 +718,83 @@ public class EngineeringApplicationJudgmentTests
         ];
         foreach (var ((driver, id, expected, actual, result), i) in table.Select((t, i) => (t, i)))
             Assert.True(AppJudge.Compare(driver, id, expected, actual) == result, $"Row {i}: {driver} {id} {expected} against {actual} is {AppJudge.Compare(driver, id, expected, actual)}");
+
+        // What was looked for and was not there (the evidence says so itself) is compared as nothing being there.
+        (string Driver, string Id, string Expected, string Result)[] notThere =
+        [
+            (AppDriverName.Http, "json.code", """{"absent":true}""", AppCompare.Held),
+            (AppDriverName.Http, "json.code", "null", AppCompare.Failed),
+            (AppDriverName.Http, "json.code", """{"type":"null"}""", AppCompare.Failed),
+            (AppDriverName.Http, "json.code", "\"overlap\"", AppCompare.Failed),
+            (AppDriverName.Http, "header.retry-after", """{"absent":true}""", AppCompare.Held),
+            (AppDriverName.Desktop, "value.BookingResult", """{"absent":true}""", AppCompare.Held),
+            // Where there is always something, nothing was seen, whatever is said of it.
+            (AppDriverName.Http, "status", "409", AppCompare.NotObserved),
+            (AppDriverName.Http, "capture.id", """{"field":"id"}""", AppCompare.NotObserved),
+            (AppDriverName.Browser, "absent.1", """{"role":"alert"}""", AppCompare.NotObserved),
+        ];
+        foreach (var (driver, id, expected, result) in notThere)
+            Assert.True(AppJudge.Compare(driver, id, expected, "null", absent: true) == result, $"{driver} {id} {expected} against nothing there is {AppJudge.Compare(driver, id, expected, "null", absent: true)}");
     }
 
     [Fact]
-    public void What_tells_a_missing_field_from_a_null_one_can_fail_and_can_not_be_judged_to_hold()
+    public void A_field_that_is_not_there_and_one_that_is_null_are_each_judged_as_what_the_evidence_says_it_was()
     {
-        // Evidence writes "null" for a field that isn't there and for one that is there as null. A scenario that
-        // expects one of the two can fail, when something else is there, and can never be seen to hold.
-        foreach (var expects in new[] { """{ "absent": true }""", "null", """{ "type": "null" }""" })
+        // Evidence says which it was: looked for and not there ("absent"), or there as null. Each is compared as what it is,
+        // so a scenario that expects one of the two holds for that one and fails for the other, like anything else.
+        (string Expects, bool Absent)[] ways = [("""{ "absent": true }""", true), ("null", false), ("""{ "type": "null" }""", false)];
+        foreach (var (expects, wantsAbsent) in ways)
         {
-            var absent = Pinned(s =>
+            var pinned = Pinned(s =>
             {
                 s["intent"] = AppIntent.Feature;
                 s["steps"]![0]!["expect"] = JsonNode.Parse($$"""{ "status": 201, "json": { "code": {{expects}} } }""");
             });
-            foreach (var said in new[] { AssertionOutcome.Held, AssertionOutcome.Failed })
-            {
-                var result = Only(Judge(absent, Candidate(), [Seen(absent, Candidate(), "go-1", (Code, "null")).With(Code, a => a with { Outcome = said })]));
-                Assert.Equal((AppFact.Inconclusive, AppReason.NotComparable), (result.State, Assert.Single(Codes(result))));
-                Assert.Empty(result.Findings);
-                // Nothing a writer can repair and nothing another go can settle: it is for whoever designs the scenario.
-                Assert.Equal((false, AppRepairCode.NotJudgeable, false), (result.Repair.Eligible, result.Repair.Code, result.Repair.Retry));
-                Assert.Contains("contained/json.code", result.Explanation);
-                Assert.Contains("can't be judged as it is written", result.Explanation);
-                Assert.Contains("Running it again changes nothing", result.Explanation);
-                Assert.NotEqual(NextAction.Repair, Decide(Judge(absent, Candidate(), [Seen(absent, Candidate(), "go-1", (Code, "null"))])).Next);
-            }
-            // The same before anything was run: it is said at once, not after a go that could show nothing.
-            var unrun = Only(Judge(absent, Candidate(), []));
-            Assert.Equal((AppFact.Inconclusive, AppRepairCode.NotJudgeable, false), (unrun.State, unrun.Repair.Code, unrun.Repair.Retry));
-            // Something that is there where nothing or null is expected is seen, and fails as anything else does.
-            var there = Only(Judge(absent, Candidate(), [Seen(absent, Candidate(), "go-1", (Code, "\"overlap\"")), Seen(absent, Candidate(), "go-2", (Code, "\"overlap\""))]));
+            AppEvidence Go(string go, bool absent, string outcome = AssertionOutcome.Held) =>
+                Seen(pinned, Candidate(), go, (Code, "null")).With(Code, a => a with { Outcome = outcome, Absent = absent });
+
+            // Nothing is in the way of judging it, before a go or after one.
+            Assert.Equal((AppFact.Pending, AppRepairCode.Pending), (Only(Judge(pinned, Candidate(), [])).State, Only(Judge(pinned, Candidate(), [])).Repair.Code));
+            var holds = Only(Judge(pinned, Candidate(), [Go("go-1", wantsAbsent)]));
+            Assert.True(holds.State == AppFact.Passed, $"{expects}, as expected: {holds.State} {holds.Explanation}");
+            // The other of the two fails, whatever the driver calls it, and after two goes it is a writer's.
+            var fails = Only(Judge(pinned, Candidate(), [Go("go-1", !wantsAbsent), Go("go-2", !wantsAbsent)]));
+            Assert.True(fails.State == AppFact.Failed, $"{expects}, the other: {fails.State} {fails.Explanation}");
+            Assert.Equal((Code, true), (fails.Fact.Assertion, fails.Repair.Eligible));
+            // And it is shown as what it was: "absent" is not "null".
+            var finding = Assert.Single(fails.Findings);
+            Assert.Equal(wantsAbsent ? "null" : "absent", finding.Actual);
+            Assert.Contains(wantsAbsent ? "and null was seen" : "and absent was seen", fails.Explanation);
+            Assert.Contains(fails.Attempts[0].Assertions, c => c.Name == Code && c.Actual == (wantsAbsent ? "null" : "absent") && c.Result == AppCompare.Failed);
+            // One go that says it wasn't there and one that says it was null are two goes that don't agree.
+            var both = Only(Judge(pinned, Candidate(), [Go("go-1", true), Go("go-2", false, AssertionOutcome.Failed)]));
+            Assert.Equal(AppFact.Inconclusive, both.State);
+            Assert.Contains(AppReason.Contradictory, Codes(both));
+            // Something that is there where nothing or null is expected fails as before.
+            var there = Only(Judge(pinned, Candidate(), [Seen(pinned, Candidate(), "go-1", (Code, "\"overlap\"")), Seen(pinned, Candidate(), "go-2", (Code, "\"overlap\""))]));
             Assert.Equal((AppFact.Failed, Code, true), (there.State, there.Fact.Assertion, there.Repair.Eligible));
         }
+
+        var absent = Pinned(s =>
+        {
+            s["intent"] = AppIntent.Feature;
+            s["steps"]![0]!["expect"] = JsonNode.Parse("""{ "status": 201, "json": { "code": { "absent": true } } }""");
+        });
+        var said = Seen(absent, Candidate(), "go-1", (Code, "null")).With(Code, a => a with { Absent = true });
+        // It is part of what the evidence says: the same delivery without it is another delivery, and one go with both is one go with two results.
+        Assert.NotEqual(said.Fingerprint, said.With(Code, a => a with { Absent = false }).Fingerprint);
+        var twice = Only(Judge(absent, Candidate(), [said, said.With(Code, a => a with { Absent = false, Outcome = AssertionOutcome.Failed })]));
+        Assert.Equal(AppFact.Inconclusive, twice.State);
+        Assert.All(twice.Rejected, r => Assert.Equal(AppReason.DuplicateResult, r.Code));
+        // Not there, and something seen all the same, is not whole evidence: nothing of it is gone by.
+        var both2 = Only(Judge(absent, Candidate(), [Seen(absent, Candidate(), "go-1", (Code, "\"overlap\"")).With(Code, a => a with { Absent = true })]));
+        Assert.Equal((AppFact.Inconclusive, AppReason.Unreadable), (both2.State, Assert.Single(both2.Rejected).Code));
+        Assert.Empty(both2.Attempts);
+        // A reply with no status is still no reply, whatever is said of it: nothing of that step was seen.
+        var silent = Only(Judge(absent, Candidate(), [said.With(Status, a => a with { Actual = "null", Outcome = AssertionOutcome.Failed, Absent = true })]));
+        Assert.Equal(AppFact.Inconclusive, silent.State);
+        Assert.Contains(AppReason.MissingAssertion, Codes(silent));
+        Assert.Empty(silent.Findings);
     }
 
     [Fact]

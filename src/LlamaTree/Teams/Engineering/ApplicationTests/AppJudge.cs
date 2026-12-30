@@ -130,7 +130,7 @@ internal static class AppJudge
     /// neither held nor failed; something that is there is compared, and fails.</item>
     /// </list>
     /// </summary>
-    public static string Compare(string driver, string id, string expected, string actual, IReadOnlyDictionary<string, string>? captured = null)
+    public static string Compare(string driver, string id, string expected, string actual, IReadOnlyDictionary<string, string>? captured = null, bool absent = false)
     {
         try
         {
@@ -149,8 +149,8 @@ internal static class AppJudge
             }
             if (!nothing) return Is(AppExpect.Holds(w, h, captured));
             if (driver == AppDriverName.Http && id == "status") return AppCompare.NotObserved;
-            var (absent, isNull) = (AppExpect.Holds(w, null, captured), AppExpect.Holds(w, h, captured));
-            return absent != isNull ? AppCompare.NotComparable : Is(absent);
+            var (notThere, isNull) = (AppExpect.Holds(w, null, captured), AppExpect.Holds(w, h, captured));
+            return notThere != isNull ? AppCompare.NotComparable : Is(notThere);
         }
         catch (JsonException) { return AppCompare.NotComparable; }
     }
