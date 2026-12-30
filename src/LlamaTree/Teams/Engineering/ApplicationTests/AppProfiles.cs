@@ -65,7 +65,11 @@ internal static class AppCleanupDuty
 /// nothing else is ever started. Everything else checked here (the names refused, and what a known runtime may be
 /// given, <see cref="AppRuntimes"/>) is a guard on what a person approves by mistake, not containment: it catches
 /// naming a shell, a launcher, or a runtime with code, a fetched program or a place outside the copy in its
-/// arguments, and a program that is on no list passes with whatever it is given. Nobody should read these checks
+/// arguments, and a program that is on no list passes with whatever it is given (make, docker, curl, tar, a
+/// tool that downloads what it then runs). The rules are a guard for the runtimes that are known, and no more:
+/// whether a profile may run a program nothing here knows is for the person who approves the profile to judge,
+/// and so that they see it, whoever is shown a scenario to approve is shown a line for each such program of its
+/// profile (<see cref="AppPinned.Unruled"/>, <see cref="AppPreview.Notes"/>). Nobody should read these checks
 /// as what keeps a profile from running something.</para>
 /// <para>And a profile that is approved runs the candidate's code: that is what it is for. "dotnet {copy}/x.dll",
 /// "dotnet build {copy}/x.slnx", "java -jar", "node {copy}/server.js", "npm run dev", "bun run dev" and "deno task
@@ -460,6 +464,21 @@ internal sealed record AppPinned(AppSpec Spec, AppProfile Profile, AppDriverVers
         "The driver that actually runs. Its build is declared in the trusted profiles and is not measured from the driver.",
         "The judge: which version of LlamaTree compares what was seen with what was expected.",
         "What the host gives each go (the port, the store's folder, the go's id) and the machine itself (its system, the runtimes and the browser installed on it).",
+    ];
+
+    /// <summary>How a line that names a program there are no rules for begins.</summary>
+    public const string NoRules = "runs a program LlamaTree has no rules for: ";
+
+    /// <summary>
+    /// A line for each program the profile builds or starts with that is none of the runtimes the command rules
+    /// know (<see cref="AppRuntimes.Known"/>): "runs a program LlamaTree has no rules for: NAME", the name without
+    /// its folder, made safe to show. Such a program is given whatever the profile says, and whether that is
+    /// right is for whoever approves to judge: this is shown to them. Empty where every program is a known one.
+    /// </summary>
+    public IReadOnlyList<string> Unruled =>
+    [
+        .. new[] { Profile.Build, Profile.Launch }.Where(c => c != null).Select(c => System.IO.Path.GetFileNameWithoutExtension(c!.Executable.Replace('\\', '/').Split('/')[^1]))
+            .Where(name => name.Length > 0 && !AppRuntimes.Known(name.ToLowerInvariant())).Distinct(StringComparer.OrdinalIgnoreCase).Select(name => NoRules + AppText.Shown(name, 80)),
     ];
 
     /// <summary>The identity of a scenario by its digest and that of what it runs with.</summary>
@@ -971,8 +990,8 @@ internal static class AppRuntimes
     /// <summary>Environment variables by which a runtime or a tool is told what code to load, which program to start, where to look for either, or through what to reach the network: none is set from a profile's command.</summary>
     private static readonly Regex EnvLoads = new(
         // .NET: what is loaded at the start, where the runtime, its parts and the build's are looked for, a garbage collector or a compiler of someone's own (DOTNET_GCName, DOTNET_AltJit). The collector's settings (DOTNET_gcServer, DOTNET_GCHeapHardLimit) load nothing and are set.
-        @"^(DOTNET_STARTUP_HOOKS|DOTNET_ADDITIONAL_DEPS|DOTNET_SHARED_STORE|DOTNET_ROOT\w*|DOTNET_HOST_PATH|DOTNET_MULTILEVEL_LOOKUP|DOTNET_ROLL_FORWARD\w*|DOTNET_GC(Name|Path)|DOTNET_Diagnostic\w*|DOTNET_Startup\w*|DOTNET_AltJit\w*|DOTNET_Jit(Name|Path)|DOTNET_MSBUILD_SDK_RESOLVER_\w*|DOTNET_CLI_HOME|DOTNET_TOOLS_PATH|DOTNET_BUNDLE_EXTRACT_BASE_DIR"
-        + @"|COMPlus_\w*|CORECLR_\w*|COR_\w*|COREHOST_\w*|ASPNETCORE_HOSTINGSTARTUP\w*|MSBUILD\w*|MSBuild\w*|NUGET_\w*|DEVPATH|MONO_\w*"
+        @"^(DOTNET_STARTUP_HOOKS|DOTNET_ADDITIONAL_DEPS|DOTNET_SHARED_STORE|DOTNET_ROOT\w*|DOTNET_HOST_PATH|DOTNET_MULTILEVEL_LOOKUP|DOTNET_ROLL_FORWARD\w*|(DOTNET|COMPlus)_GC(Name|Path)|(DOTNET|COMPlus)_Diagnostic\w*|(DOTNET|COMPlus)_Startup\w*|(DOTNET|COMPlus)_AltJit\w*|(DOTNET|COMPlus)_Jit(Name|Path)|COMPlus_\w*(Path|Dir|File|Name|Profil\w*|Hook\w*)|DOTNET_MSBUILD_SDK_RESOLVER_\w*|DOTNET_CLI_HOME|DOTNET_TOOLS_PATH|DOTNET_BUNDLE_EXTRACT_BASE_DIR"
+        + @"|CORECLR_\w*|COR_\w*|COREHOST_\w*|ASPNETCORE_HOSTINGSTARTUP\w*|MSBUILD\w*|MSBuild\w*|NUGET_\w*|DEVPATH|MONO_\w*"
         + @"|NODE_OPTIONS|NODE_PATH|NODE_REPL_EXTERNAL_MODULE|NODE_EXTRA_CA_CERTS|NODE_TLS_REJECT_UNAUTHORIZED|NODE_REDIRECT_WARNINGS|NODE_COMPILE_CACHE|NPM_CONFIG_\w*|npm_execpath|npm_node_execpath|YARN_\w*|PNPM_\w*|BUN_\w*|DENO_\w*|COREPACK_\w*|TS_NODE_\w*|ELECTRON_RUN_AS_NODE"
         + @"|\w*_BINARY_PATH|\w*_EXECUTABLE_PATH|CHROME_(BIN|PATH)|PLAYWRIGHT_BROWSERS_PATH|PRISMA_\w*ENGINE\w*"
         + @"|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONINSPECT|PYTHONBREAKPOINT|PYTHONWARNINGS|PYTHONUSERBASE|PYTHONEXECUTABLE|PYTHONPYCACHEPREFIX|PYTHONPLATLIBDIR|PYTHON_PRESITE|PYTEST_ADDOPTS|PYTEST_PLUGINS|GUNICORN_CMD_ARGS|PIP_\w*|UV_(?!THREADPOOL_SIZE$)\w*|VIRTUAL_ENV|CONDA_\w*|PIPENV_\w*|POETRY_\w*|PDM_\w*"
@@ -1086,8 +1105,10 @@ internal static class AppRuntimes
             'k' => WorkspaceFilter.IsMatch(value) && !value.Split('/').Contains("..") ? null : "is not a workspace by its name (a folder is said by --prefix, --dir or --cwd, inside the copy)",
             // pnpm's filter: a workspace by its name, or by its folder, which is said from "./" and stays inside the copy.
             'K' => WorkspaceFilter.IsMatch(value) && !value.Split('/').Contains("..") || value.StartsWith("./", StringComparison.Ordinal) && Inside(value) ? null : "is not a workspace by its name or by its folder inside the copy (./apps/web)",
-            'c' => (value.StartsWith("./", StringComparison.Ordinal) || value.StartsWith("{copy}/", StringComparison.Ordinal)) && Inside(value) ? null
-                : "is not a file inside the copy, said from \"./\" or {copy}/ (./node_modules/ts-node/esm.mjs): code loaded before the program by a bare name is looked for in every folder above the copy and in this account's own, and is whatever is found there",
+            // A file inside the copy, or a package by its bare name ("tsx", "dotenv/config", "@scope/register"): that is found in node_modules, in the copy
+            // or above it, and what lies above the copy is the session's to record and hold. A path in any other form is not one of the copy.
+            'c' => (value.StartsWith("./", StringComparison.Ordinal) || value.StartsWith("{copy}/", StringComparison.Ordinal)) && Inside(value) || Package.IsMatch(value) && !value.Split('/').Any(p => p is "." or ".." || p.EndsWith('.')) ? null
+                : "is neither a file inside the copy, said from \"./\" or {copy}/, nor a package by its bare name (tsx, dotenv/config, @scope/register)",
             'R' => Reporters.Contains(value) || (value.StartsWith("./", StringComparison.Ordinal) || value.StartsWith("{copy}/", StringComparison.Ordinal)) && Inside(value) ? null : $"is neither a reporter that comes with node ({string.Join(", ", Reporters)}) nor a file inside the copy",
             'S' => PlainScript.IsMatch(value) && !(value.IndexOf(':') is > 0 and var colon && Schemes.Contains(value[..colon].ToLowerInvariant())) ? null : "is no script's name as package.json writes one",
             'N' => PluginOff.IsMatch(value) ? null : "names a plugin to load (only \"no:NAME\", which turns one off, is given)",

@@ -301,6 +301,13 @@ internal sealed record AppChange(string Where, string Kind, string? Before, stri
 /// <param name="Reason">Why, as whoever proposed it said, made safe to show as plain text (<see cref="AppText.Shown"/>).</param>
 internal sealed record AppPreview(AppProposal Proposal, AppSpec Spec, string Environment, string Identity, int? FromVersion, IReadOnlyList<AppChange> Changes, string Reason)
 {
+    /// <summary>
+    /// What the approver is told besides the change, each a line to show as it is: "runs a program LlamaTree has no
+    /// rules for: NAME" for each program of the scenario's profile that the command rules know nothing of
+    /// (<see cref="AppPinned.Unruled"/>). They are of what it would run with, not of the change, and are no part of the identity.
+    /// </summary>
+    public IReadOnlyList<string> Notes { get; init; } = [];
+
     /// <summary>Whether it asks less than the version before it anywhere: then it is approved only as that (<see cref="AppScenarioStore.Approve"/>'s <c>weakens</c>).</summary>
     public bool Weakens => Changes.Any(c => c.Weakens);
     /// <summary>Whether it asks the application something else than the version before it anywhere (<see cref="AppChange.AsksElse"/>): approved only as a change that asks less is.</summary>
@@ -1596,7 +1603,7 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
             ["identity"] = next.Identity, ["proposal"] = p.Id, ["by"] = Actor(p.By), ["reason"] = p.Reason, ["example"] = p.Example, ["base"] = p.Base, ["fromVersion"] = version,
             ["changes"] = new JsonArray([.. changes.Select(c => (JsonNode)new JsonObject { ["where"] = c.Where, ["kind"] = c.Kind, ["before"] = c.Before, ["after"] = c.After, ["weakens"] = c.Weakens, ["asksElse"] = c.AsksElse, ["why"] = c.Why })]),
         });
-        return (new AppPreview(p, next.Spec, next.Environment, identity, version == 0 ? null : version, changes, AppText.Shown(p.Reason)), next, held.Recorded, held.Head, null);
+        return (new AppPreview(p, next.Spec, next.Environment, identity, version == 0 ? null : version, changes, AppText.Shown(p.Reason)) { Notes = next.Unruled }, next, held.Recorded, held.Head, null);
     }
 
     // ---------------------------------------------------------------- changing
