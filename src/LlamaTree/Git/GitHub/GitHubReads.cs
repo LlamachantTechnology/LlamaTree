@@ -371,7 +371,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             try
             {
                 using var doc = JsonDocument.Parse(first.Body!, new JsonDocumentOptions { MaxDepth = 64 });
-                pull = GitHubReadsJson.Pull(doc.RootElement);
+                pull = GitHubReadsJson.Pull(doc.RootElement, options.MaxBody);
             }
             catch (FormatException ex) { return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "The pull request was not read: " + ex.Message); }
             if (NotLinked(pull.Pull) is { } other) throw new MovedException("identity", other);
@@ -507,7 +507,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             try
             {
                 using var doc = JsonDocument.Parse(last.Body!, new JsonDocumentOptions { MaxDepth = 64 });
-                after = GitHubReadsJson.Pull(doc.RootElement).Pull;
+                after = GitHubReadsJson.Pull(doc.RootElement, options.MaxBody).Pull;
             }
             catch (FormatException ex) { return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "The pull request was not read again at the end: " + ex.Message); }
             if (NotLinked(after) is { } changed) throw new MovedException("identity", changed);
@@ -517,26 +517,30 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
 
             // ---- one snapshot
             var jobOf = jobs.ToDictionary(j => j.Id, StringComparer.Ordinal);
+            // A list of the project's that is not whole (a producer of no known form, or for a check it doesn't expect) is not gone by, and is said not to be.
+            var project = request.Project is { Problem: null } whole ? whole : null;
             IReadOnlyList<PrSourceStatus> sources =
             [
                 new(PrSource.Pull, PrSourceState.Complete, null, null), checksRead.As(PrSource.Checks), statusesRead.As(PrSource.Statuses), actionsRead.As(PrSource.Actions), reviewsRead.As(PrSource.Reviews),
                 commentsRead.As(PrSource.ReviewComments), talkRead.As(PrSource.Conversation), threadsRead.As(PrSource.Threads), policyRead.As(PrSource.Policy),
-                request.Project != null ? new(PrSource.ProjectList, PrSourceState.Complete, null, null) : new(PrSource.ProjectList, PrSourceState.NotRead, "noList", "The project keeps no list of the checks it expects."),
+                project != null ? new(PrSource.ProjectList, PrSourceState.Complete, null, null)
+                    : request.Project != null ? new(PrSource.ProjectList, PrSourceState.Unsupported, "invalidList", "The project's list of the checks it expects is not gone by: " + request.Project.Problem)
+                    : new(PrSource.ProjectList, PrSourceState.NotRead, "noList", "The project keeps no list of the checks it expects."),
             ];
             var snapshot = PrSnapshot.Of(request.Link.Fingerprint, head, @base, merge, lifecycle, pull.Pull.Draft, sources,
                 [.. reviews.Select(r => new PrApproval(r.Id, r.Author.Id, r.State, r.Commit))],
                 [
                     // That a job and its check run have one id is how GitHub has been seen to do it, not something it says: the two are tied only when their names agree too.
                     .. checkRuns.Select(c => jobOf.GetValueOrDefault(c.Id) is { } job && job.Name == c.Name && job.Commit == c.Commit
-                        ? new PrCheck(PrCheckSource.CheckRun, c.Id, c.Producer, c.Name, c.Commit, c.Status, c.Conclusion, job.RunId, job.Attempt)
-                        : new PrCheck(PrCheckSource.CheckRun, c.Id, c.Producer, c.Name, c.Commit, c.Status, c.Conclusion, null, null)),
-                    .. statuses.Select(s => new PrCheck(PrCheckSource.CommitStatus, s.Id, s.Producer, s.Context, head, s.Status, s.Conclusion, null, null)),
+                        ? new PrCheck(PrCheckSource.CheckRun, c.Id, c.Producer, c.Name, c.Commit, c.Status, c.Conclusion, job.RunId, job.Attempt) { NameDigest = c.NameDigest }
+                        : new PrCheck(PrCheckSource.CheckRun, c.Id, c.Producer, c.Name, c.Commit, c.Status, c.Conclusion, null, null) { NameDigest = c.NameDigest }),
+                    .. statuses.Select(s => new PrCheck(PrCheckSource.CommitStatus, s.Id, s.Producer, s.Context, head, s.Status, s.Conclusion, null, null) { NameDigest = s.NameDigest }),
                 ],
-                [.. attempts.Select(a => new PrRunAttempt(a.RunId, a.Attempt, a.Workflow, a.Event, a.Commit, a.Status, a.Conclusion))],
+                [.. attempts.Select(a => new PrRunAttempt(a.RunId, a.Attempt, a.Workflow, a.Event, a.Commit, a.Status, a.Conclusion) { WorkflowId = a.WorkflowId, RunNumber = a.RunNumber })],
                 [.. threads.Select(t => new PrThread(t.Id, t.Version, t.Resolved, t.Outdated))],
-                request.Sequence, client.Time.GetUtcNow().UtcDateTime, request.Project?.Digest);
+                request.Sequence, client.Time.GetUtcNow().UtcDateTime, project?.Digest);
             if (snapshot.Problem != null) return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "What GitHub answered does not come to a whole snapshot, and none was made of it.");
-            var observation = new PrObservation(pull, checkRuns, suites, annotations, statuses, attempts, jobs, reviews, comments, talk, threads, policy, request.Project, details);
+            var observation = new PrObservation(pull, checkRuns, suites, annotations, statuses, attempts, jobs, reviews, comments, talk, threads, policy, project, details) { Link = request.Link.Fingerprint };
 
             // Kept under the reading's number: when a later reading was kept already, this one came late and is not gone by.
             return reads.Store.Save(request.Link.Fingerprint, request.Sequence, [.. seen.Values.Select(reads.Secret.Seal)]) switch
@@ -664,12 +668,13 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 {
                     var type = GitHubText.Plain(GitHubReadsJson.Word(rule, "type"), 100) ?? GitHubAuthor.Unknown;
                     if (!types.Contains(type) && types.Count < 100) types.Add(type);
-                    if (type is not ("required_status_checks" or "pull_request")) Unknown(type);
+                    // Which kinds are understood is said in one place (GitHubRules); any other, listed there as not understood or not listed at all, is not.
+                    if (!GitHubRules.Understood(type)) Unknown(type);
                     if (GitHubReadsJson.Object(rule, "parameters") is not { } parameters) continue;
                     if (type == "required_status_checks")
                     {
                         Strict(GitHubReadsJson.Bool(parameters, "strict_required_status_checks_policy"));
-                        checks.AddRange(GitHubReadsJson.List(parameters, "required_status_checks").Select(c => new GitHubRequiredCheck(GitHubText.Line(GitHubReadsJson.Word(c, "context"), "(no name)"), App(c, "integration_id"), "rules")));
+                        checks.AddRange(GitHubReadsJson.List(parameters, "required_status_checks").Select(c => new GitHubRequiredCheck(GitHubText.Line(GitHubReadsJson.Word(c, "context"), "(no name)"), App(c, "integration_id"), "rules") { NameDigest = GitHubText.NameDigest(GitHubReadsJson.Word(c, "context")) }));
                     }
                     else if (type == "pull_request") Approvals(GitHubReadsJson.Int(parameters, "required_approving_review_count"));
                 }
@@ -686,8 +691,8 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                         if (GitHubReadsJson.Object(p, "required_status_checks") is { } required)
                         {
                             Strict(GitHubReadsJson.Bool(required, "strict"));
-                            var named = GitHubReadsJson.List(required, "checks").Select(c => new GitHubRequiredCheck(GitHubText.Line(GitHubReadsJson.Word(c, "context"), "(no name)"), App(c, "app_id"), "protection")).ToList();
-                            checks.AddRange(named.Count > 0 ? named : GitHubReadsJson.List(required, "contexts").Where(c => c.ValueKind == JsonValueKind.String).Select(c => new GitHubRequiredCheck(GitHubText.Line(c.GetString(), "(no name)"), null, "protection")));
+                            var named = GitHubReadsJson.List(required, "checks").Select(c => new GitHubRequiredCheck(GitHubText.Line(GitHubReadsJson.Word(c, "context"), "(no name)"), App(c, "app_id"), "protection") { NameDigest = GitHubText.NameDigest(GitHubReadsJson.Word(c, "context")) }).ToList();
+                            checks.AddRange(named.Count > 0 ? named : GitHubReadsJson.List(required, "contexts").Where(c => c.ValueKind == JsonValueKind.String).Select(c => new GitHubRequiredCheck(GitHubText.Line(c.GetString(), "(no name)"), null, "protection") { NameDigest = GitHubText.NameDigest(c.GetString()) }));
                         }
                         if (GitHubReadsJson.Object(p, "required_pull_request_reviews") is { } reviews) Approvals(GitHubReadsJson.Int(reviews, "required_approving_review_count"));
                         // Everything else a protection turns on. What is known to ask nothing of a pull request's checks or approvals is passed over; the rest is a requirement that is not read.

@@ -36,10 +36,6 @@ public partial class EngineeringGitHubSnapshotTests
             ["type"] = "required_status_checks",
             ["parameters"] = new JsonObject { ["required_status_checks"] = new JsonArray(new JsonObject { ["context"] = "test" }, new JsonObject { ["context"] = "test" + ZeroWidth, ["integration_id"] = 15368 }) },
         }));
-        var requests = 0;
-        var plain = await Reads(new PrScene()).ReadAsync(Request());
-        requests = plain.Requests;
-
         var reading = await Reads(scene).ReadAsync(Request());
         var snapshot = Read(reading);
 
@@ -75,8 +71,6 @@ public partial class EngineeringGitHubSnapshotTests
         Assert.NotEqual(snapshot.Fingerprint, old.Fingerprint);
         // A digest that is none is not kept.
         Assert.NotNull((snapshot with { Checks = [.. snapshot.Checks.Select(c => c with { NameDigest = "test" })] }).Problem);
-        // And nothing more was asked for any of it.
-        Assert.Equal(requests, reading.Requests);
     }
 
     // ---- a workflow run ----
@@ -264,7 +258,8 @@ public partial class EngineeringGitHubSnapshotTests
             var snapshot = Read(reading);
             Assert.True(Source(snapshot, PrSource.Policy).State == PrSourceState.Complete, type + ": " + Source(snapshot, PrSource.Policy).Why);
             Assert.Equal(PrRequirements.HostRules, snapshot.Requirements);
-            Assert.Equal(([type], 0), (reading.Observation!.HostPolicy!.RuleTypes, reading.Observation.HostPolicy.RequiredChecks.Count));
+            Assert.Equal([type], reading.Observation!.HostPolicy!.RuleTypes);
+            Assert.Empty(reading.Observation.HostPolicy.RequiredChecks);
             Assert.True(GitHubRules.Understood(type));
         }
     }

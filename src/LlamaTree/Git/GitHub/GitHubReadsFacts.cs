@@ -19,13 +19,19 @@ namespace LlamaTree.Git.GitHub;
 /// <param name="Cut">Whether <paramref name="Text"/> is less than the whole.</param>
 internal sealed record GitHubBody(string Text, string Digest, bool Cut)
 {
-    public static GitHubBody Of(string? raw, int max)
+    /// <param name="indented">For a piece of a diff: the spaces and tabs a line begins with are kept, since there the first of them says what the line is.</param>
+    public static GitHubBody Of(string? raw, int max, bool indented = false)
     {
         raw ??= "";
         var digest = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
         // Line by line through the one function for text that is shown (GitHubJson.Shown), so nothing unseen is in any of them; the ends of the lines are kept.
         var lines = raw.ReplaceLineEndings("\n").Split('\n');
-        var whole = string.Join("\n", lines.Select(line => GitHubJson.Shown(line.TrimEnd(), int.MaxValue / 2))).Trim('\n');
+        string One(string line)
+        {
+            var lead = indented ? line.Length - line.TrimStart(' ', '\t').Length : 0;
+            return (line[..lead] + GitHubJson.Shown(line[lead..], int.MaxValue / 2)).TrimEnd();
+        }
+        var whole = string.Join("\n", lines.Select(One)).Trim('\n');
         var text = whole.Length <= max ? whole : whole[..(char.IsHighSurrogate(whole[max - 1]) ? max - 1 : max)];
         return new(text, digest, text.Length < whole.Length);
     }
@@ -74,6 +80,8 @@ internal static class GitHubWords
         "timed_out" => PrConclusion.TimedOut,
         "action_required" => PrConclusion.ActionRequired,
         "stale" => PrConclusion.Stale,
+        // UNVERIFIED (from memory, not looked up): that "startup_failure" is the word GitHub gives a check suite, a workflow run and its check runs that it could not start.
+        "startup_failure" => PrConclusion.StartupFailure,
         _ => PrConclusion.Unknown,
     };
 
@@ -363,6 +371,25 @@ internal static class GitHubReadsJson
 
     public static IEnumerable<JsonElement> List(JsonElement o, string name) => Part(o, name) is { } v ? v.ValueKind == JsonValueKind.Array ? v.EnumerateArray() : throw Left(name) : [];
 
+    // What was added later for whoever works out checks and sorts feedback is read softly: where GitHub leaves it out or gives it as
+    // something else, it is not known (null), and the thing it would have been part of is read all the same.
+    private static string? SoftWord(JsonElement o, string name) => Part(o, name) is { ValueKind: JsonValueKind.String } v ? v.GetString() : null;
+
+    private static int? SoftCount(JsonElement o, string name) => Part(o, name) is { ValueKind: JsonValueKind.Number } v && v.TryGetInt32(out var i) && i > 0 ? i : null;
+
+    private static string? SoftId(JsonElement o, string name) => Part(o, name) is { ValueKind: JsonValueKind.Number } v && v.TryGetInt64(out var i) && i > 0 ? i.ToString(CultureInfo.InvariantCulture) : null;
+
+    private static DateTime? SoftTime(JsonElement o, string name) =>
+        SoftWord(o, name) is { Length: <= 40 } text && DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var at) ? at.UtcDateTime : null;
+
+    /// <summary>A workflow's file: the path before any "@" (UNVERIFIED: that GitHub puts a ref after one), when it is a plain path inside the repository.</summary>
+    private static string? WorkflowFile(string? path)
+    {
+        if (path == null) return null;
+        var file = path.IndexOf('@') is >= 0 and var at ? path[..at] : path;
+        return FactRules.Path(file) && GitHubText.Plain(file) == file ? file : null;
+    }
+
     public static DateTime? Time(JsonElement o, string name) =>
         Word(o, name) is { Length: <= 40 } text && DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var at) ? at.UtcDateTime : null;
 
@@ -373,7 +400,8 @@ internal static class GitHubReadsJson
         ? new(Id(u, "id"), GitHubText.Line(Word(u, "login"), "(no name)", 100), GitHubText.Plain(Word(u, "type"), 40))
         : GitHubAuthor.None;
 
-    public static GitHubPullState Pull(JsonElement o) => new(GitHubJson.Pull(o), Commit(o, "merge_commit_sha"), Bool(o, "mergeable"));
+    /// <param name="maxBody">How much of the description (<c>body</c>) is kept.</param>
+    public static GitHubPullState Pull(JsonElement o, int maxBody) => new(GitHubJson.Pull(o), Commit(o, "merge_commit_sha"), Bool(o, "mergeable")) { Body = GitHubBody.Of(SoftWord(o, "body"), maxBody) };
 
     /// <summary>A commit's parents, in git's order.</summary>
     public static IReadOnlyList<string> Parents(JsonElement o) => [.. List(o, "parents").Select(p => Commit(p, "sha") ?? throw Left("sha"))];
@@ -383,13 +411,19 @@ internal static class GitHubReadsJson
         var (status, conclusion) = GitHubWords.Ended(Word(o, "status"), Word(o, "conclusion"));
         var app = Object(o, "app");
         return new(Id(o, "id"), GitHubText.Line(Word(o, "name"), "(no name)"), Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion, app is { } a ? IdOrNull(a, "id") : null,
-            app is { } b ? GitHubText.Plain(Word(b, "slug"), 100) : null, Object(o, "check_suite") is { } suite ? IdOrNull(suite, "id") : null, Object(o, "output") is { } output ? Math.Max(0, Int(output, "annotations_count") ?? 0) : 0);
+            app is { } b ? GitHubText.Plain(Word(b, "slug"), 100) : null, Object(o, "check_suite") is { } suite ? IdOrNull(suite, "id") : null, Object(o, "output") is { } output ? Math.Max(0, Int(output, "annotations_count") ?? 0) : 0)
+        {
+            NameDigest = GitHubText.NameDigest(Word(o, "name")), StartedAt = SoftTime(o, "started_at"), CompletedAt = SoftTime(o, "completed_at"),
+        };
     }
 
     public static GitHubCheckSuite CheckSuite(JsonElement o)
     {
         var (status, conclusion) = GitHubWords.Ended(Word(o, "status"), Word(o, "conclusion"));
-        return new(Id(o, "id"), Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion, Object(o, "app") is { } app ? GitHubText.Plain(Word(app, "slug"), 100) : null, Int(o, "latest_check_runs_count"));
+        return new(Id(o, "id"), Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion, Object(o, "app") is { } app ? GitHubText.Plain(Word(app, "slug"), 100) : null, Int(o, "latest_check_runs_count"))
+        {
+            AppId = Object(o, "app") is { } named ? SoftId(named, "id") : null,
+        };
     }
 
     public static GitHubAnnotation Annotation(string checkRun, JsonElement o, int maxBody) =>
@@ -399,7 +433,7 @@ internal static class GitHubReadsJson
     public static GitHubCommitStatus CommitStatus(JsonElement o)
     {
         var (status, conclusion) = GitHubWords.CommitStatus(Word(o, "state"));
-        return new(Id(o, "id"), GitHubText.Line(Word(o, "context"), "default"), status, conclusion, Author(o, "creator"), Time(o, "created_at"), null);
+        return new(Id(o, "id"), GitHubText.Line(Word(o, "context"), "default"), status, conclusion, Author(o, "creator"), Time(o, "created_at"), null) { NameDigest = GitHubText.NameDigest(Word(o, "context")) };
     }
 
     public static GitHubWorkflowRun WorkflowRun(JsonElement o)
@@ -407,7 +441,10 @@ internal static class GitHubReadsJson
         var (status, conclusion) = GitHubWords.Ended(Word(o, "status"), Word(o, "conclusion"));
         var attempt = Int(o, "run_attempt") is { } n and > 0 ? n : throw Left("run_attempt");
         return new(Id(o, "id"), attempt, IdOrNull(o, "workflow_id"), GitHubText.Line(Word(o, "name") ?? Word(o, "path"), "(no name)"), GitHubText.Plain(Word(o, "event"), 100) ?? GitHubAuthor.Unknown,
-            Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion);
+            Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion)
+        {
+            RunNumber = SoftCount(o, "run_number"), CreatedAt = SoftTime(o, "created_at"), Path = WorkflowFile(SoftWord(o, "path")),
+        };
     }
 
     public static GitHubJob Job(JsonElement o)
@@ -424,7 +461,11 @@ internal static class GitHubReadsJson
         static string? Full(string? c) => GitIds.Full(c) ? c : null;
         var path = Word(o, "path");
         return new(Id(o, "id"), IdOrNull(o, "pull_request_review_id"), IdOrNull(o, "in_reply_to_id"), Author(o, "user"), FactRules.Path(path) && GitHubJson.Shown(path, 4000) == path ? path : null, Word(o, "side") is "LEFT" or "RIGHT" ? Word(o, "side") : null,
-            Int(o, "line"), Int(o, "original_line"), Full(Word(o, "commit_id")), Full(Word(o, "original_commit_id")), Int(o, "position"), Int(o, "original_position"), Time(o, "updated_at"), GitHubBody.Of(Word(o, "body"), maxBody));
+            Int(o, "line"), Int(o, "original_line"), Full(Word(o, "commit_id")), Full(Word(o, "original_commit_id")), Int(o, "position"), Int(o, "original_position"), Time(o, "updated_at"), GitHubBody.Of(Word(o, "body"), maxBody))
+        {
+            StartLine = SoftCount(o, "start_line"), StartSide = SoftWord(o, "start_side") is "LEFT" or "RIGHT" ? SoftWord(o, "start_side") : null,
+            DiffHunk = GitHubBody.Of(SoftWord(o, "diff_hunk"), maxBody, indented: true), CreatedAt = SoftTime(o, "created_at"),
+        };
     }
 
     public static GitHubComment Comment(JsonElement o, int maxBody) => new(Id(o, "id"), Author(o, "user"), Time(o, "updated_at"), GitHubBody.Of(Word(o, "body"), maxBody));

@@ -258,9 +258,11 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
                     || c.RunId == null != (c.Attempt == null) || c.RunId != null && !FactRules.Id(c.RunId) || c.Attempt is <= 0))
                 return "A check is not known by where it came from, its id, who made it, its name, the full commit it is reported against and a status.";
             if (Checks.Any(c => !Over(c.Status, c.Conclusion))) return "A check has a conclusion exactly when it is over, and one this version knows.";
+            if (Checks.Any(c => c.NameDigest != null && !Canonical.IsDigest(c.NameDigest))) return "What a check's name is known by as the host gave it is not a digest.";
             if (FactRules.Twice(Checks, c => c.Source + "\n" + c.Id) is { } check) return $"The check {check.Replace("\n", " ")} is there twice.";
             if (Attempts.Any(a => !FactRules.Id(a.RunId) || a.Attempt <= 0 || !FactRules.Words(a.Workflow) || !FactRules.Id(a.Event) || !GitIds.Full(a.Commit) || !PrCheckStatus.All.Contains(a.Status) || !Over(a.Status, a.Conclusion)))
                 return "A go at a workflow run is not known by its run, its number, its workflow, what started it, the full commit and a status, with a conclusion exactly when it is over.";
+            if (Attempts.Any(a => a.WorkflowId != null && !FactRules.Id(a.WorkflowId) || a.RunNumber is <= 0)) return "A go at a workflow run names its workflow by an id and its run by a number above zero, where it names them.";
             if (FactRules.Twice(Attempts, a => a.RunId + "\n" + a.Attempt) is { } attempt) return $"The go {attempt.Replace("\n", " #")} at a workflow run is there twice.";
             if (Threads.Any(t => !FactRules.Id(t.Id) || !FactRules.Id(t.Version))) return "A thread is not known by its id and a version.";
             if (FactRules.Twice(Threads, t => t.Id) is { } thread) return $"The thread {thread} is there twice.";
@@ -282,13 +284,25 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
             return (JsonNode)source;
         })]),
         ["approvals"] = new JsonArray([.. Approvals.OrderBy(a => a.ReviewId, StringComparer.Ordinal).Select(a => (JsonNode)new JsonObject { ["reviewId"] = a.ReviewId, ["authorId"] = a.AuthorId, ["state"] = a.State, ["commit"] = a.Commit })]),
-        ["checks"] = new JsonArray([.. Checks.OrderBy(c => c.Source, StringComparer.Ordinal).ThenBy(c => c.Id, StringComparer.Ordinal).Select(c => (JsonNode)new JsonObject
+        // What was added to a check and a go later is written only where it is known, so a record from before reads, and is fingerprinted, as it was.
+        ["checks"] = new JsonArray([.. Checks.OrderBy(c => c.Source, StringComparer.Ordinal).ThenBy(c => c.Id, StringComparer.Ordinal).Select(c =>
         {
-            ["source"] = c.Source, ["id"] = c.Id, ["producer"] = c.Producer, ["name"] = c.Name, ["commit"] = c.Commit, ["status"] = c.Status, ["conclusion"] = c.Conclusion, ["runId"] = c.RunId, ["attempt"] = c.Attempt,
+            var check = new JsonObject
+            {
+                ["source"] = c.Source, ["id"] = c.Id, ["producer"] = c.Producer, ["name"] = c.Name, ["commit"] = c.Commit, ["status"] = c.Status, ["conclusion"] = c.Conclusion, ["runId"] = c.RunId, ["attempt"] = c.Attempt,
+            };
+            if (c.NameDigest != null) check["nameDigest"] = c.NameDigest;
+            return (JsonNode)check;
         })]),
-        ["attempts"] = new JsonArray([.. Attempts.OrderBy(a => a.RunId, StringComparer.Ordinal).ThenBy(a => a.Attempt).Select(a => (JsonNode)new JsonObject
+        ["attempts"] = new JsonArray([.. Attempts.OrderBy(a => a.RunId, StringComparer.Ordinal).ThenBy(a => a.Attempt).Select(a =>
         {
-            ["runId"] = a.RunId, ["attempt"] = a.Attempt, ["workflow"] = a.Workflow, ["event"] = a.Event, ["commit"] = a.Commit, ["status"] = a.Status, ["conclusion"] = a.Conclusion,
+            var go = new JsonObject
+            {
+                ["runId"] = a.RunId, ["attempt"] = a.Attempt, ["workflow"] = a.Workflow, ["event"] = a.Event, ["commit"] = a.Commit, ["status"] = a.Status, ["conclusion"] = a.Conclusion,
+            };
+            if (a.WorkflowId != null) go["workflowId"] = a.WorkflowId;
+            if (a.RunNumber != null) go["runNumber"] = a.RunNumber;
+            return (JsonNode)go;
         })]),
         ["threads"] = new JsonArray([.. Threads.OrderBy(t => t.Id, StringComparer.Ordinal).Select(t => (JsonNode)new JsonObject { ["id"] = t.Id, ["version"] = t.Version, ["resolved"] = t.Resolved, ["outdated"] = t.Outdated })]),
         ["completeness"] = Completeness, ["projectList"] = ProjectList,
@@ -330,8 +344,8 @@ internal sealed record PrSnapshot(string Link, string Head, string Base, PrTestM
         var snapshot = new PrSnapshot(link, head, @base, merge, o.Text("lifecycle"), o.Bool("draft"),
             o.List("sources", s => new PrSourceStatus(s.Text("source"), s.Text("state"), s.TextOrNull("reason"), s.TextOrNull("why"))),
             o.List("approvals", a => new PrApproval(a.Text("reviewId"), a.Text("authorId"), a.Text("state"), a.TextOrNull("commit"))),
-            o.List("checks", c => new PrCheck(c.Text("source"), c.Text("id"), c.Text("producer"), c.Text("name"), c.Text("commit"), c.Text("status"), c.TextOrNull("conclusion"), c.TextOrNull("runId"), c.IntOrNull("attempt", int.MinValue))),
-            o.List("attempts", a => new PrRunAttempt(a.Text("runId"), a.Int("attempt", int.MinValue), a.Text("workflow"), a.Text("event"), a.Text("commit"), a.Text("status"), a.TextOrNull("conclusion"))),
+            o.List("checks", c => new PrCheck(c.Text("source"), c.Text("id"), c.Text("producer"), c.Text("name"), c.Text("commit"), c.Text("status"), c.TextOrNull("conclusion"), c.TextOrNull("runId"), c.IntOrNull("attempt", int.MinValue)) { NameDigest = c.TextIfAny("nameDigest") }),
+            o.List("attempts", a => new PrRunAttempt(a.Text("runId"), a.Int("attempt", int.MinValue), a.Text("workflow"), a.Text("event"), a.Text("commit"), a.Text("status"), a.TextOrNull("conclusion")) { WorkflowId = a.TextIfAny("workflowId"), RunNumber = a.IntIfAny("runNumber", int.MinValue) }),
             o.List("threads", t => new PrThread(t.Text("id"), t.Text("version"), t.BoolOrNull("resolved"), t.BoolOrNull("outdated"))),
             held ? o.Text("completeness") : o.TextIfAny("completeness") ?? "", o.Long("sequence"), o.Time("fetchedAt"), o.TextOrNull("projectList"));
         if (snapshot.Completeness.Length == 0) snapshot = snapshot with { Completeness = CompletenessOf(snapshot.Sources) };

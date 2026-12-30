@@ -206,13 +206,14 @@ internal sealed class PrScene
         [.. PrSource.Observed.Select(Whole), Whole(PrSource.Policy), new PrSourceStatus(PrSource.ProjectList, PrSourceState.NotRead, "noList", null)],
         [new PrApproval("801", "2001", PrReviewState.Approved, head)],
         [
-            new PrCheck(PrCheckSource.CheckRun, "11", "github-actions", "build", head, PrCheckStatus.Completed, PrConclusion.Success, "9001", 1),
-            new PrCheck(PrCheckSource.CheckRun, "12", "github-actions", "test", head, PrCheckStatus.Completed, PrConclusion.Failure, "9001", 1),
-            new PrCheck(PrCheckSource.CheckRun, "13", "other-ci", "test", head, PrCheckStatus.Completed, PrConclusion.Success, null, null),
-            new PrCheck(PrCheckSource.CommitStatus, "500", "user:3001", "ci/legacy", head, PrCheckStatus.Waiting, null, null, null),
-            new PrCheck(PrCheckSource.CommitStatus, "501", "user:3001", "ci/legacy", head, PrCheckStatus.Completed, PrConclusion.Success, null, null),
+            // Each with the digest of its name as GitHub gave it, which here is the name as it is shown.
+            new PrCheck(PrCheckSource.CheckRun, "11", "github-actions", "build", head, PrCheckStatus.Completed, PrConclusion.Success, "9001", 1) { NameDigest = PrCheck.DigestOfName("build") },
+            new PrCheck(PrCheckSource.CheckRun, "12", "github-actions", "test", head, PrCheckStatus.Completed, PrConclusion.Failure, "9001", 1) { NameDigest = PrCheck.DigestOfName("test") },
+            new PrCheck(PrCheckSource.CheckRun, "13", "other-ci", "test", head, PrCheckStatus.Completed, PrConclusion.Success, null, null) { NameDigest = PrCheck.DigestOfName("test") },
+            new PrCheck(PrCheckSource.CommitStatus, "500", "user:3001", "ci/legacy", head, PrCheckStatus.Waiting, null, null, null) { NameDigest = PrCheck.DigestOfName("ci/legacy") },
+            new PrCheck(PrCheckSource.CommitStatus, "501", "user:3001", "ci/legacy", head, PrCheckStatus.Completed, PrConclusion.Success, null, null) { NameDigest = PrCheck.DigestOfName("ci/legacy") },
         ],
-        [new PrRunAttempt("9001", 1, "CI", "pull_request", head, PrCheckStatus.Completed, PrConclusion.Failure)],
+        [new PrRunAttempt("9001", 1, "CI", "pull_request", head, PrCheckStatus.Completed, PrConclusion.Failure) { WorkflowId = "70" }],
         [new PrThread("PRRT_1", thread, false, false)], sequence, at);
 
     /// <summary>Nothing was asked but to read: GETs of GitHub's API, and the one question its GraphQL API is asked, which is no mutation.</summary>

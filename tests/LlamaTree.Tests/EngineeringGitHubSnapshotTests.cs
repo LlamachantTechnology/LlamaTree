@@ -89,11 +89,17 @@ public partial class EngineeringGitHubSnapshotTests
     {
         var snapshot = Read(await Reads(new PrScene()).ReadAsync(Request()));
 
-        Assert.Equal(PinnedFingerprint, snapshot.Fingerprint);
+        Assert.True(PinnedFingerprint == snapshot.Fingerprint, snapshot.Fingerprint);
+        // Without what a check and a go at a run were given later (the digest of a name, a workflow's id, a run's number) it is, to the
+        // letter, the snapshot it was before those were kept: they are written only where they are known.
+        var before = snapshot with { Checks = [.. snapshot.Checks.Select(c => c with { NameDigest = null })], Attempts = [.. snapshot.Attempts.Select(a => a with { WorkflowId = null, RunNumber = null })] };
+        Assert.True(PinnedBefore == before.Fingerprint, before.Fingerprint);
     }
 
     /// <summary>What the scene's snapshot comes to. It changes only when what a snapshot says of the scene does.</summary>
-    internal const string PinnedFingerprint = "sha256:2d4ea4a49f22a3aef757af9d16d26bcb72634824aa17972b42519f988c3d16da";
+    internal const string PinnedFingerprint = "sha256:fba021c61547161722f0b24a5dadbbe824749239174c93fb13dc6fe5917c22eb";
+    /// <summary>What it came to before a check carried the digest of its name and a go its workflow's id.</summary>
+    internal const string PinnedBefore = "sha256:2d4ea4a49f22a3aef757af9d16d26bcb72634824aa17972b42519f988c3d16da";
 
     [Fact]
     public async Task A_thread_has_another_version_once_a_comment_in_it_was_edited_and_the_same_one_until_then()
