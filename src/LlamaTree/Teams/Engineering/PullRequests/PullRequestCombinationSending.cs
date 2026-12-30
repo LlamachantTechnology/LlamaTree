@@ -4,31 +4,56 @@ using LlamaTree.Teams.Engineering.Facts;
 namespace LlamaTree.Teams.Engineering.PullRequests;
 
 /// <summary>
+/// Where a push goes and what the git that sends it is started with, as <see cref="PullRequestHeads.PushTargetAsync"/> found it at one look.
+/// </summary>
+/// <param name="Address">The remote's own push address as git resolved it; it may carry a credential, so it is shown nowhere.</param>
+/// <param name="Shown">The same for a person to read: without what stands before the host of an https address.</param>
+/// <param name="Form">"https" or "ssh": which credential of the person's it is sent with.</param>
+/// <param name="Stand">The stand-in the sending git is given in place of the address, made for this one answer.</param>
+/// <param name="Settings">The settings the sending git is started with, which turn <paramref name="Stand"/> into <paramref name="Address"/> and nothing into anything else.</param>
+/// <param name="Remarks">What was seen that is the person's own way to their host and is not refused (a proxy, an ssh command of their own), and which form the address has.</param>
+internal sealed record PushTarget(string Address, string Shown, string Form, string Stand, IReadOnlyList<(string Key, string Value)> Settings, IReadOnlyList<string> Remarks)
+{
+    // A record prints what it has: never the address or the settings that hold it.
+    public override string ToString() => $"PushTarget {{ {Shown}, {Form} }}";
+}
+
+/// <summary>
+/// One git command, whole: what it is started with and nothing else. Made only by <see cref="MaySend.Push"/>.
+/// </summary>
+/// <param name="Arguments">Every argument after "git", in order.</param>
+/// <param name="Environment">The variables it is started with, on top of the process's own: a null value takes that variable away.</param>
+internal sealed record PushCommand(IReadOnlyList<string> Arguments, IReadOnlyDictionary<string, string?> Environment)
+{
+    public override string ToString() => "PushCommand { " + string.Join(" ", Arguments) + " }";
+}
+
+/// <summary>
 /// That one commit may be sent to one branch, as it stood at one look: the only thing whoever publishes goes by.
 /// There is one way to come by one, <see cref="PullRequestCombinations.BeforePublicationAsync"/>, which looks at
 /// everything again in git and at the pull request as it was just read; nothing else can make one, and nothing
 /// written down earlier (a combination's state, whether a source said it could be sent to) is taken on its word.
 /// <para>
-/// It permits, and it does nothing: it is not a push, and it can't keep anyone from pushing something else. What it
-/// says is of the moment it was made; whoever sends holds the host to <see cref="ExpectedOld"/>.
+/// It permits, and it does nothing: it is not a push. But where a push made by it goes is not left to whoever
+/// sends: <see cref="Push"/> is the one command there is, whole, with the settings that keep it at the address
+/// found at this look whatever the checkout's settings are a moment later. What it says is of the moment it was
+/// made; the host is held to <see cref="ExpectedOld"/> by that command's lease.
 /// </para>
 /// </summary>
-internal sealed record PushCommand(IReadOnlyList<string> Arguments, IReadOnlyDictionary<string, string?> Environment);
-
-internal sealed record PushTarget(string Address, string Shown, string Form, string Stand, IReadOnlyList<(string Key, string Value)> Settings, IReadOnlyList<string> Remarks);
-
 internal sealed class MaySend
 {
     private readonly TimeProvider time;
     private readonly long made;
+    private readonly PushTarget target;
+    private readonly PullRequestHeadsOptions options;
 
-    private MaySend(string commit, string branch, string expectedOld, string remote, string pushAddress, PrBinding binding, string runId, TimeProvider time)
+    private MaySend(string commit, string branch, string expectedOld, string remote, PushTarget target, PrBinding binding, string runId, PullRequestHeadsOptions options)
     {
-        this.time = time;
+        (time, this.target, this.options) = (options.Time, target, options);
         // The count of time passed, which only goes forward: what the permit's life is measured by.
         made = time.GetTimestamp();
-        (Commit, Branch, ExpectedOld, Remote, PushAddress, Host, Owner, Repository, Number, RunId, At) =
-            (commit, branch, expectedOld, remote, pushAddress, binding.Address.Host, binding.Address.Owner, binding.Address.Repo, binding.Address.Number, runId, time.GetUtcNow().UtcDateTime);
+        (Commit, Branch, ExpectedOld, Remote, PushAddress, Form, Host, Owner, Repository, Number, RunId, At) =
+            (commit, branch, expectedOld, remote, target.Shown, target.Form, binding.Address.Host, binding.Address.Owner, binding.Address.Repo, binding.Address.Number, runId, time.GetUtcNow().UtcDateTime);
     }
 
     /// <summary>How long one stands: long enough to send at once, too short to wait on anything with.</summary>
@@ -43,16 +68,18 @@ internal sealed class MaySend
     /// <summary>
     /// The checkout's remote the pull request was fetched through, which at this look was a remote whose one address
     /// is <see cref="Owner"/>/<see cref="Repository"/> on <see cref="Host"/>, and every push address of which was
-    /// that repository too. Said for the record: a push is sent to <see cref="PushAddress"/>, never to this name,
-    /// which the checkout's settings can point somewhere else a moment later.
+    /// that repository too. Said for the record: the push is not sent to this name, which the checkout's settings
+    /// can point somewhere else a moment later.
     /// </summary>
     public string Remote { get; }
     /// <summary>
-    /// Where the commit is sent: the repository the pull request is into, over https, written out from what the
-    /// remote's push address was read as at this look. An address and not a remote's name, so no setting of the
-    /// checkout's decides where a push goes.
+    /// Where the commit is sent, for a person to read: the remote's own push address as git resolved it at this
+    /// look, in its own form (<see cref="Form"/>), without what stands before the host of an https address (a
+    /// name, a password). It is said, and it is not what is sent to by whoever holds this: <see cref="Push"/> is.
     /// </summary>
     public string PushAddress { get; }
+    /// <summary>"https" or "ssh": the form of the remote's own push address, and so which credential of the person's the push is sent with.</summary>
+    public string Form { get; }
     /// <summary>The host of the repository the pull request is into.</summary>
     public string Host { get; }
     /// <summary>The owner of the repository the pull request is into.</summary>
@@ -74,20 +101,43 @@ internal sealed class MaySend
     /// </summary>
     public bool StillGood() => time.GetElapsedTime(made) is var passed && passed >= TimeSpan.Zero && passed <= Life;
 
-    // Shapes only, for the sixth round's tests to be written against: there is no command yet, and the form is not looked at.
-    public string Form => "https";
-    public PushCommand? Push() => null;
+    /// <summary>
+    /// The one push this permits, whole: every argument and the variables git is started with, in the checkout the
+    /// permit was asked in. Null once it is no longer good (<see cref="StillGood"/>), and where what git is started
+    /// with can't be made ready. Whoever sends starts git with exactly this and adds nothing: no other argument, no
+    /// setting, no variable that adds settings.
+    /// <para>
+    /// The address is not among the arguments. Git is given the stand-in of this permit and the settings that turn
+    /// it into the address found at the look, so where the push goes is fixed by this command and not by what the
+    /// checkout's settings say when it is sent (<see cref="PullRequestHeads.PushTargetAsync"/>). Exactly
+    /// <see cref="Commit"/> goes to exactly <see cref="Branch"/>, and only while the branch is still at
+    /// <see cref="ExpectedOld"/>; no hook, no tags, no submodule, no push option, no signing; the variables are
+    /// those of every git command here (<see cref="PullRequestHeads.SafeEnvironment"/>), but that what is missing
+    /// may be read, and that a host's certificate is checked whatever a variable says.
+    /// </para>
+    /// </summary>
+    public PushCommand? Push()
+    {
+        if (!StillGood()) return null;
+        IReadOnlyDictionary<string, string?> safe;
+        try { safe = PullRequestHeads.SafeEnvironment(options, network: true, settings: target.Settings); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+        var environment = new Dictionary<string, string?>(safe, StringComparer.Ordinal) { ["GIT_SSL_NO_VERIFY"] = null, ["GIT_PUSH_OPTION_COUNT"] = null };
+        return new([
+            "push", "--porcelain", "--no-verify", "--no-follow-tags", "--no-tags", "--recurse-submodules=no", "--no-signed",
+            $"--force-with-lease={Branch}:{ExpectedOld}", "--end-of-options", target.Stand, $"{Commit}:{Branch}",
+        ], environment);
+    }
 
     /// <summary>What whoever sends still has to do, because nothing here can.</summary>
     private static readonly string[] Left =
     [
-        "Send to the address given here (PushAddress), which is the repository the pull request is into as the remote's push address was read at this look: never to the remote's name, which the checkout's settings (a push address, a rewriting of addresses, the branch's own push settings) can send somewhere else.",
-        "That address was found to stand for itself under the settings git reads in this checkout (the system's, the person's, the repository's, the worktree's): none of them rewrites an address that begins as it does, and no remote is named by it. Start the git that sends in this checkout with those settings and no others: a setting given on a command line or through a variable was not looked at.",
-        "The address is over https, whatever the remote's own address is. A person whose remote is ssh needs a credential for https on that host for this to be sent; whether the ssh form of the address is offered instead is not decided here.",
-        "Send exactly this commit to exactly this branch, and only while the branch is still at the expected commit (a lease on that value): never forced without it, and never from a ref of LlamaTree's own.",
+        "Send with the one command the permit gives (Push), whole and with nothing added: its arguments, and the variables it says git is started with. The address is not among its arguments: git is given a stand-in made for this permit and the settings that turn it into the remote's push address as it was found at this look, so no setting of the checkout's or the person's (a push address, a rewriting of addresses, a file of settings that is included, the branch's own push settings) sends it anywhere else, whatever they are when it is sent.",
+        "The address shown (PushAddress) is for a person to read, and is in the remote's own form (Form): over ssh where the remote's address or the person's rewriting makes it ssh, over https where it is https, so that it is sent with the credential the person has.",
+        "That command sends exactly this commit to exactly this branch, and only while the branch is still at the expected commit (a lease on that value): never forced without it, and never from a ref of LlamaTree's own.",
         "Whether the account may push there, and what the host's rules for the branch require, are asked of the host by the sender.",
         "Whether the pull request is still open, and whether it is a draft, is not looked at here.",
-        "This is of one moment, and says which (At): whoever sends asks StillGood at the moment of sending, and where it no longer is, or anything was waited for, the pull request is observed again and this is asked again.",
+        "This is of one moment, and says which (At): whoever sends asks for the command at the moment of sending, and where there is none any more (StillGood), or anything was waited for, the pull request is observed again and this is asked again.",
         "The remote was, at this look, one whose single address is the repository named here (host, owner, repository). A fork's branch is not in that repository: sending to one is not prepared by this.",
     ];
 
@@ -118,8 +168,8 @@ internal sealed class MaySend
         // The remote the commits came through is, by its address now, the repository the pull request is into: a
         // name the pins carry is not taken on its word.
         // And a push through it would go to that repository and nowhere else, read as git resolves it; and the
-        // address that is given to send to stands for itself under the settings (no rewriting begins it, no remote is named by it).
-        var (pushTo, noRemote) = await PullRequestHeads.PushAddressAsync(options, repo, pins.Source.Remote, binding, ct);
+        // git that sends is given what keeps it at that address (PushTargetAsync).
+        var (pushTo, noRemote) = await PullRequestHeads.PushTargetAsync(options, repo, pins.Source.Remote, binding, ct);
         if (pushTo == null)
             return No(noRemote ?? $"The remote these pins were fetched through ({pins.Source.Remote}) is not {binding.BaseRepository} on {binding.Address.Host}, the repository the pull request is into, by the address this checkout has for it now. Nothing is prepared to be sent through it.");
 
@@ -155,7 +205,7 @@ internal sealed class MaySend
         }
 
         return new(new Revalidation(RevalidationStage.Publication, RevalidationState.Current, true, "The pull request is where it was pinned, and the candidate is the one that was combined with its target: a change to its head and nothing else, within what it may change."),
-            new MaySend(publish, source.HeadRef, pins.Head.Commit, pins.Source.Remote, pushTo, binding, pins.RunId, options.Time), remarks);
+            new MaySend(publish, source.HeadRef, pins.Head.Commit, pins.Source.Remote, pushTo, binding, pins.RunId, options), [.. remarks, .. pushTo.Remarks]);
     }
 }
 
@@ -234,12 +284,21 @@ internal static partial class PullRequestCombinations
 
     /// <summary>
     /// Before work on <paramref name="pins"/> is scheduled: the repository is trusted and the pull request is still
-    /// where it was pinned, or the work isn't started on what is no longer there.
+    /// where it was pinned, or the work isn't started on what is no longer there. "Current" is said only after git
+    /// answered in that folder that the pinned head and base are commits it has: of a folder that is gone, or
+    /// that holds no repository, nothing is said to be current.
     /// </summary>
-    public static async Task<Revalidation> BeforeSchedulingAsync(PullRequestHeadsOptions options, string repo, PullRequestPins pins, HeadsObservation now, CancellationToken ct = default) =>
-        await Closed(options, repo, "schedule work on the pull request") is { } gate ? new(RevalidationStage.Scheduling, RevalidationState.Refused, false, gate.Why)
-        : await MovedAsync(RevalidationStage.Scheduling, options, repo, pins, now, null, ct)
-        ?? new(RevalidationStage.Scheduling, RevalidationState.Current, true, "The pull request is where it was pinned: work starts from its head.");
+    public static async Task<Revalidation> BeforeSchedulingAsync(PullRequestHeadsOptions options, string repo, PullRequestPins pins, HeadsObservation now, CancellationToken ct = default)
+    {
+        static Revalidation No(string why) => new(RevalidationStage.Scheduling, RevalidationState.Refused, false, why);
+        if (await Closed(options, repo, "schedule work on the pull request") is { } gate) return No(gate.Why);
+        if (!GitIds.Full(pins.Head.Commit) || !GitIds.Full(pins.Base.Commit)) return No("The pins don't name the pull request's head and base by full commit ids.");
+        foreach (var (commit, what) in new[] { (pins.Head.Commit, "head"), (pins.Base.Commit, "base") })
+            if (!(await Git(options, repo, ["cat-file", "-e", commit + "^{commit}"], ct)).Ok)
+                return No($"Git didn't answer in this folder that it has the pull request's pinned {what} ({GitIds.Short(commit)}): the folder is gone or holds no repository, or the commit isn't in it. No work is scheduled on it; fetch the pull request here again.");
+        return await MovedAsync(RevalidationStage.Scheduling, options, repo, pins, now, null, ct)
+            ?? new(RevalidationStage.Scheduling, RevalidationState.Current, true, "The pull request is where it was pinned: work starts from its head.");
+    }
 
     /// <summary>
     /// Before a candidate's result is accepted: the pull request is still where it was pinned;

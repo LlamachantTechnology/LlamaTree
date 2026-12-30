@@ -64,10 +64,28 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         ("merge.default", "text"), ("merge.renormalize", "false"), ("merge.conflictStyle", "merge"), ("diff.ignoreSubmodules", "none"), ("log.showSignature", "false"),
         ("gc.auto", "0"), ("maintenance.auto", "false"), ("fetch.writeCommitGraph", "false"), ("fetch.bundleURI", ""), ("transfer.bundleURI", "false"),
         ("fetch.recurseSubmodules", "false"), ("submodule.recurse", "false"), ("protocol.ext.allow", "never"),
+        // What a diff shows as text is git's own to say, by the bytes: no setting calls every file a binary
+        // ("diff.default.binary"; "auto" is git's own way) or makes a small file too large to show, and a diff is
+        // laid out the one way whatever the person likes.
+        ("diff.default.binary", "auto"), ("core.bigFileThreshold", "512m"), ("diff.suppressBlankEmpty", "false"), ("diff.indentHeuristic", "true"),
     ];
 
     /// <summary>The names of the settings no command may ask for a value of its own for: <see cref="Safe"/>, the hooks' folder and the attributes file. Without regard to case, as git reads them.</summary>
     private static readonly HashSet<string> SafeKeys = new([.. Safe.Select(s => s.Key), "core.hooksPath", "core.attributesFile"], StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Why <paramref name="key"/> may not be given as a command's own setting, or null when it may: it is one of
+    /// the safe ones (<see cref="SafeKeys"/>); it names a file of more settings ("include.path", "includeIf.*.path"),
+    /// which could set any of them; or it is not a setting's name as it stands (a blank or a character that isn't
+    /// seen in it, which git would refuse or read as another name).
+    /// </summary>
+    private static string? SettingProblem(string key)
+    {
+        if (key.Length == 0 || key != key.Trim() || key.Any(char.IsControl)) return "is not a setting's name as it is written (a blank at an end, or a character that isn't seen)";
+        if (SafeKeys.Contains(key)) return "is one every git command here is given a safe value for";
+        if (key.StartsWith("include.", StringComparison.OrdinalIgnoreCase) || key.StartsWith("includeIf.", StringComparison.OrdinalIgnoreCase)) return "names a file of more settings, which could give any of the safe ones another value";
+        return null;
+    }
 
     private static readonly object NothingLock = new();
     private static (string Root, string Hooks, string Empty)? nothing;
@@ -155,8 +173,9 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// </summary>
     internal static IReadOnlyDictionary<string, string?> SafeEnvironment(PullRequestHeadsOptions options, IReadOnlyDictionary<string, string?>? environment = null, bool network = false, IReadOnlyList<(string Key, string Value)>? settings = null)
     {
-        if (settings?.Select(s => s.Key).FirstOrDefault(SafeKeys.Contains) is { } taken)
-            throw new ArgumentException($"The setting {taken} is one every git command here is given a safe value for: a command may not ask for another.", nameof(settings));
+        foreach (var (key, _) in settings ?? [])
+            if (SettingProblem(key) is { } problem)
+                throw new ArgumentException($"The setting {(key.Length > 60 ? key[..60] + "…" : key).Trim()} {problem}: a command may not ask for it.", nameof(settings));
         var (hooks, empty) = Nothing(options);
         var env = new Dictionary<string, string?>(StringComparer.Ordinal);
         foreach (var (name, value) in options.Isolation) env[name] = value;
@@ -251,24 +270,75 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     }
 
     /// <summary>
-    /// Where a push through <paramref name="remote"/> would go, when that is the repository
-    /// <paramref name="binding"/>'s pull request is into and nowhere else: the remote's one fetch address is that
-    /// repository, and so is every address a push to it would go to (a push address of its own, or one the
-    /// settings rewrite pushes to, is read as git resolves it). The address returned is that repository's over
-    /// https, written out from the host, owner and name of the pull request's repository (which every push address was found to be), for a push to be sent to by
-    /// address and never by the remote's name. Else why not.
+    /// Where a push through <paramref name="remote"/> goes, as an address a person can read (no credential in it),
+    /// when that is the repository <paramref name="binding"/>'s pull request is into and nowhere else; else why
+    /// not. The whole answer, with what the git that sends is started with, is <see cref="PushTargetAsync"/>'s.
+    /// </summary>
+    internal static async Task<(string? Address, string? Why)> PushAddressAsync(PullRequestHeadsOptions options, string repo, string remote, PrBinding binding, CancellationToken ct = default) =>
+        await PushTargetAsync(options, repo, remote, binding, ct) is var (target, why) && target != null ? (target.Shown, null) : (null, why);
+
+    [GeneratedRegex(@"^https://(?:(?<user>[A-Za-z0-9._~%!$&'()*+,;=-]+)(?::[A-Za-z0-9._~%!$&'()*+,;=:-]*)?@)?(?<rest>[^@\s\\]+)$", RegexOptions.IgnoreCase)]
+    private static partial Regex HttpsAddress();
+
+    [GeneratedRegex(@"^(?:git@[^@\s\\:/]+:|ssh://git@)[^@\s\\]+$", RegexOptions.IgnoreCase)]
+    private static partial Regex SshAddress();
+
+    private static string ScopeWords(string scope) => scope switch
+    {
+        "local" => "this repository's own settings (its config file)", "worktree" => "this worktree's own settings", "global" => "your own settings (git's global file)",
+        "system" => "the system's settings", "command" => "what git was started with", _ => "the settings",
+    };
+
+    /// <summary>The settings git reads in <paramref name="repo"/>, each with where it is from (local, global, system, worktree, command); null when they can't be listed.</summary>
+    private static async Task<IReadOnlyList<(string Scope, string Key, string Value)>?> SettingsAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct, IReadOnlyList<(string Key, string Value)>? settings = null)
+    {
+        var listed = await GitAsync(options, repo, ["config", "--show-scope", "--null", "--list"], ct, max: 4 << 20, settings: settings);
+        if (!listed.Ok || listed.Truncated) return null;
+        // A scope, a NUL; then a key, a line feed, the value, a NUL. The key's first and last part are in small letters, what is between as it was written.
+        var parts = listed.Text.Split('\0');
+        var all = new List<(string, string, string)>();
+        for (var i = 0; i + 1 < parts.Length; i += 2)
+            all.Add(parts[i + 1].Split('\n', 2) is [var key, var value] ? (parts[i], key, value) : (parts[i], parts[i + 1], ""));
+        return all;
+    }
+
+    private static bool Rewrites(string key, string table) => key.StartsWith("url.", StringComparison.Ordinal) && key.EndsWith("." + table, StringComparison.Ordinal) && key.Length > 4 + table.Length + 1;
+
+    /// <summary>
+    /// Where a push through <paramref name="remote"/> goes and what the git that sends it has to be started with,
+    /// when that is the repository <paramref name="binding"/>'s pull request is into and nowhere else; else why
+    /// not, with the setting that stands in the way named by its key (never by its value, which may carry a
+    /// password) and what the person can do about it.
     /// <para>
-    /// The address returned is itself read through the settings by the git that pushes to it, so it is returned
-    /// only where it stands for itself under the settings git reads in this checkout (the system's, the person's,
-    /// the repository's and the worktree's): refused where any "url.*.insteadOf" or "url.*.pushInsteadOf" is a
-    /// beginning of it (compared without regard to case, which is wider than git), where a remote is named by it
-    /// (in any of the ways of writing it: with or without ".git", a "/" at its end, in other capitals), and where
-    /// git itself, asked what it would make of it, says anything else. Whoever sends has to start git with those
-    /// settings and no more (<see cref="MaySend"/> says so). The address is over https whatever the remote's own
-    /// is: a person whose remote is ssh needs a credential for https to send to it.
+    /// What is asked. The remote's one fetch address is that repository, and so is every address a push through it
+    /// would go to, each read as git resolves it under the settings of this checkout and the person's own (a push
+    /// address of the remote's, a rewriting of addresses, a rewriting for pushes). The address a push is sent to is
+    /// then the remote's own push address in the form git resolved it to: over ssh where the remote or the
+    /// person's rewriting makes it ssh, over https where it is https, so that it is sent with the credential the
+    /// person has. Where several push addresses are set, all of them that repository, it is the first.
+    /// </para>
+    /// <para>
+    /// How it is kept there. Where a push goes is decided by the git that sends it, not by this look: the address
+    /// is never given to that git as an argument. It is given a stand-in made for this one answer, with settings
+    /// that turn the stand-in into the address ("url.ADDRESS.insteadOf" and "url.ADDRESS.pushInsteadOf", each the
+    /// whole stand-in). Git applies the one rewriting that matches the longest beginning, once: nothing matches
+    /// more of the stand-in than the whole of it, and nobody could have written a rule for a stand-in that did not
+    /// exist, so no other rule (in the repository's settings, the person's, a file either includes, one included
+    /// only on some branch, a worktree's) applies, and none is applied to the address it becomes. Settings given
+    /// through the environment LlamaTree was started with are taken away as for every command here
+    /// (<see cref="SafeEnvironment"/>). So a person's own rewriting rules are no reason to refuse, and are not
+    /// refused. Before it is returned, git itself is asked under those very settings what it makes of the stand-in
+    /// (<see cref="StandsAsync"/>).
+    /// </para>
+    /// <para>
+    /// With that go: no tags sent along, no submodule pushed, no push options, no signing, no negotiation; and for
+    /// an https address the host's certificate is checked whatever a setting says. Where the settings turn that
+    /// check off for the host, nothing is permitted and the person is told which setting. A proxy, or a command
+    /// the settings name for ssh, is the person's own way to their host: said in <see cref="PushTarget.Remarks"/>
+    /// and not refused.
     /// </para>
     /// </summary>
-    internal static async Task<(string? Address, string? Why)> PushAddressAsync(PullRequestHeadsOptions options, string repo, string remote, PrBinding binding, CancellationToken ct = default)
+    internal static async Task<(PushTarget? Target, string? Why)> PushTargetAsync(PullRequestHeadsOptions options, string repo, string remote, PrBinding binding, CancellationToken ct = default)
     {
         var into = $"{binding.BaseRepository} on {binding.Address.Host}, the repository the pull request is into";
         var gate = await GateAsync(options, repo, "prepare publication");
@@ -278,52 +348,92 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         if (!listed.Ok || !listed.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Contains(remote, StringComparer.Ordinal))
             return (null, $"This checkout has no remote named {remote} now.");
         if (await options.Addresses.OfAsync(options, repo, remote, ct) is not { } addresses) return (null, $"Git couldn't say what addresses the remote {remote} has.");
+        // The addresses themselves are never said: one may carry a password.
         if (addresses.Fetch is not [var fetch] || !Is(fetch, binding))
-            return (null, $"The remote the pull request's commits came through ({remote}) is not {into}, by the address this checkout has for it now. Nothing is prepared to be sent through it.");
-        // The addresses themselves are not said: one may carry a password.
+            return (null, $"The remote the pull request's commits came through ({remote}) is not {into}, by the address this checkout has for it now (remote.{remote}.url, as the settings' rewriting of addresses leaves it). Nothing is prepared to be sent through it. Point the remote at that repository again, or fetch the pull request through a remote that is it.");
+        if (await SettingsAsync(options, repo, ct) is not { } settings) return (null, "This checkout's settings couldn't be read, so where a push would go can't be told. Nothing is prepared to be sent.");
         if (addresses.Push.Count == 0 || addresses.Push.Any(a => !Is(a, binding)))
-            return (null, $"A push through the remote {remote} would not go to {into}, or not only there: this checkout's settings (a push address of the remote's own, or a rewriting of addresses for pushes) send it somewhere else. Nothing is prepared to be sent.");
-        var address = $"https://{binding.Address.Host}/{binding.Address.Owner}/{binding.Address.Repo}.git";
-        return await RewrittenAsync(options, repo, address, ct) is { } rewritten ? (null, $"A push to {into} by its address would go somewhere else, or might: {rewritten} Nothing is prepared to be sent.") : (address, null);
-    }
+        {
+            // Which setting does it: the remote's own push address, or a rewriting that matches what the remote has.
+            var own = settings.Where(s => s.Key == $"remote.{remote}.pushurl").ToList();
+            var raw = (own.Count > 0 ? own : settings.Where(s => s.Key == $"remote.{remote}.url").ToList()).Select(s => s.Value).ToList();
+            var keys = new List<string>();
+            if (own.Count > 0) keys.Add($"remote.{remote}.pushurl in {ScopeWords(own[0].Scope)}");
+            foreach (var table in own.Count > 0 ? new[] { "insteadof" } : ["pushinsteadof", "insteadof"])
+                foreach (var scope in settings.Where(s => Rewrites(s.Key, table) && s.Value.Length > 0 && raw.Any(a => a.StartsWith(s.Value, StringComparison.Ordinal))).Select(s => s.Scope).Distinct())
+                    keys.Add($"a url.*.{(table == "insteadof" ? "insteadOf" : "pushInsteadOf")} rule in {ScopeWords(scope)}");
+            return (null, $"A push through the remote {remote} would not go to {into}, or not only there. What sends it elsewhere: {(keys.Count > 0 ? string.Join("; ", keys) : "the settings, in a way that couldn't be made out")}. Nothing is prepared to be sent. "
+                + "Take that setting away or change it so that a push through this remote goes to that repository (git remote get-url --push --all shows where it goes now), then ask again.");
+        }
 
-    /// <summary>An address without what doesn't change which repository it is: capitals, a "/" at its end, ".git".</summary>
-    // Shapes only, for the sixth round's tests to be written against: the address as it is found today, and nothing asked of git.
-    internal static async Task<(PushTarget? Target, string? Why)> PushTargetAsync(PullRequestHeadsOptions options, string repo, string remote, PrBinding binding, CancellationToken ct = default) =>
-        await PushAddressAsync(options, repo, remote, binding, ct) is var (address, why) && address != null ? (new PushTarget(address, address, "https", address, [], []), null) : (null, why);
+        var address = addresses.Push[0].Trim();
+        var https = HttpsAddress().Match(address);
+        if (!https.Success && !SshAddress().IsMatch(address))
+            return (null, $"The push address of the remote {remote} is {into}, but it is written in a way that isn't taken here (a part before the host with characters an address doesn't have there). Nothing is prepared to be sent. Write the remote's address plainly and ask again.");
+        var shown = https.Success ? "https://" + https.Groups["rest"].Value : address;
+        var remarks = new List<string>
+        {
+            https.Success
+                ? "The push address is over https, as the remote's own is under the settings at this look: it is sent with the credential the person has for https on that host. Nothing is asked for by a prompt: where no credential is stored, the push fails and says so."
+                : "The push address is over ssh, as the remote's own is under the settings at this look (the remote's address, or the person's rewriting of https addresses to ssh ones): it is sent with the ssh credential the person has, by the ssh their settings name. Nothing is asked for by a prompt.",
+        };
+        var pins = new List<(string Key, string Value)>();
+        if (https.Success)
+        {
+            // Whether the host's certificate is checked, asked as git matches such settings to an address.
+            var verify = await GitAsync(options, repo, ["config", "--get-urlmatch", "http.sslVerify", shown], ct);
+            if (verify.ExitCode is not (0 or 1)) return (null, "Git couldn't say whether the host's certificate is checked for that address, so nothing is prepared to be sent.");
+            if (verify.Ok && verify.Text.Trim().ToLowerInvariant() is "false" or "no" or "off" or "0")
+            {
+                var where = settings.Where(s => s.Key.StartsWith("http.", StringComparison.Ordinal) && s.Key.EndsWith(".sslverify", StringComparison.Ordinal)).Select(s => s.Scope).Distinct().Select(ScopeWords).ToList();
+                return (null, $"The settings turn off the check of the host's certificate for {binding.Address.Host} (http.sslVerify, or http.ADDRESS.sslVerify for an address that is this one's beginning{(where.Count > 0 ? ", in " + string.Join(" and ", where) : "")}). "
+                    + "A push that doesn't check who it is talking to is not prepared. Take that setting away (git config --unset, where it is set), or where the host has a certificate of your own give git that certificate instead (http.sslCAInfo), then ask again.");
+            }
+            pins.AddRange([("http.sslVerify", "true"), ($"http.{shown}.sslVerify", "true")]);
+            if (https.Groups["user"].Success) pins.Add(($"http.https://{https.Groups["user"].Value}@{https.Groups["rest"].Value}.sslVerify", "true"));
+            var proxy = await GitAsync(options, repo, ["config", "--get-urlmatch", "http.proxy", shown], ct);
+            if (proxy.Ok && proxy.Text.Trim().Length > 0 || new[] { "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" }.Any(v => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(v))))
+                remarks.Add("The push goes through a proxy that the settings or the environment name (http.proxy, or a proxy variable): the person's own way to the host, which sees where the push goes. It is not refused.");
+        }
+        else if (settings.Any(s => s.Key == "core.sshcommand") || new[] { "GIT_SSH", "GIT_SSH_COMMAND" }.Any(v => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(v))))
+            remarks.Add("ssh is started as the settings or the environment say (core.sshCommand, GIT_SSH): the person's own way to the host. It is not refused.");
+        if (addresses.Push.Count > 1) remarks.Add($"The remote has {addresses.Push.Count} push addresses, each of them the repository the pull request is into: the commit is sent to the first.");
 
-    internal static Task<string?> StandsAsync(PullRequestHeadsOptions options, string repo, IReadOnlyList<(string Key, string Value)> settings, string stand, string address, CancellationToken ct = default) => Task.FromResult<string?>(null);
-
-    private static string Spelled(string address)
-    {
-        var plain = address.Trim().TrimEnd('/');
-        if (plain.EndsWith(".git", StringComparison.OrdinalIgnoreCase)) plain = plain[..^4];
-        return plain.TrimEnd('/').ToLowerInvariant();
+        // The stand-in: new for this answer, with a "/" in it (so it is nobody's short name for a remote) and in the form of an address of a kind git has no program for, should the settings below ever not be given.
+        var stand = $"llamatree-permit://{Guid.NewGuid():N}/";
+        pins.InsertRange(0,
+        [
+            ($"url.{address}.insteadOf", stand), ($"url.{address}.pushInsteadOf", stand),
+            ("push.followTags", "false"), ("push.recurseSubmodules", "no"), ("push.pushOption", ""), ("push.gpgSign", "false"), ("push.negotiate", "false"),
+        ]);
+        if (await StandsAsync(options, repo, pins, stand, address, ct) is { } not)
+            return (null, $"A push to {into} couldn't be pinned to its address: {not} Nothing is prepared to be sent.");
+        return (new PushTarget(address, shown, https.Success ? "https" : "ssh", stand, pins, remarks), null);
     }
 
     /// <summary>
-    /// Why <paramref name="address"/> does not stand for itself to a git that pushes to it from <paramref name="repo"/>,
-    /// or null when it does: no setting rewrites it, no remote is named by it, and git says of it what it is. What
-    /// it would be rewritten to is never said: an address may carry a password. Refused too when it can't be told.
+    /// Why git, started in <paramref name="repo"/> with <paramref name="settings"/>, would not send a push to
+    /// <paramref name="stand"/> to exactly <paramref name="address"/>; null when it would. Git itself is asked,
+    /// under those very settings and without reaching a host, by both of its ways with an address: what it makes
+    /// of the stand-in when it reads from it (<c>git ls-remote --get-url</c>, which applies "insteadOf"), and
+    /// where a push to it goes (<c>git remote -v</c> of a remote made for the question in the command's settings
+    /// alone, whose address is the stand-in: its push line, which applies "pushInsteadOf" and then "insteadOf").
+    /// The address is never said in what is returned.
     /// </summary>
-    internal static async Task<string?> RewrittenAsync(PullRequestHeadsOptions options, string repo, string address, CancellationToken ct = default)
+    internal static async Task<string?> StandsAsync(PullRequestHeadsOptions options, string repo, IReadOnlyList<(string Key, string Value)> settings, string stand, string address, CancellationToken ct = default)
     {
-        const string Unread = "this checkout's settings couldn't be read to see whether they rewrite that address.";
-        var listed = await GitAsync(options, repo, ["config", "--null", "--list"], ct, max: 4 << 20);
-        if (!listed.Ok || listed.Truncated) return Unread;
-        foreach (var entry in listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
-        {
-            // A key, a line feed, the value: the key's first and last part in small letters, what is between as it was written.
-            var (key, value) = entry.Split('\n', 2) is [var k, var v] ? (k, v) : (entry, "");
-            if (key.StartsWith("url.", StringComparison.OrdinalIgnoreCase) && (key.EndsWith(".insteadof", StringComparison.OrdinalIgnoreCase) || key.EndsWith(".pushinsteadof", StringComparison.OrdinalIgnoreCase))
-                && address.StartsWith(value.Trim(), StringComparison.OrdinalIgnoreCase))
-                return "the settings rewrite addresses that begin as that one does (url.*.insteadOf or url.*.pushInsteadOf, in this checkout's settings or the person's own).";
-            if (key.StartsWith("remote.", StringComparison.OrdinalIgnoreCase) && key.LastIndexOf('.') is var dot && dot > "remote.".Length && Spelled(key["remote.".Length..dot]) == Spelled(address))
-                return "this checkout has a remote that is named by that very address, so git would take the address for that remote's name.";
-        }
-        var asked = await GitAsync(options, repo, ["ls-remote", "--get-url", "--end-of-options", address], ct);
-        if (!asked.Ok) return "git couldn't say what it would make of that address.";
-        return asked.Text.Trim() == address ? null : "git, asked what it would make of that address, says another.";
+        var asked = await GitAsync(options, repo, ["ls-remote", "--get-url", "--end-of-options", stand], ct, settings: settings);
+        if (!asked.Ok) return "git couldn't say what it would make of the address it is given.";
+        if (asked.Text.Trim() != address) return "git, asked what it makes of the address it is given under the very settings it would be sent with, says another than the remote's push address.";
+        // A remote that is in no file: it is there for this one command, by a name nobody has.
+        var name = "llamatree-permit-" + Guid.NewGuid().ToString("N");
+        var listed = await GitAsync(options, repo, ["remote", "-v"], ct, max: 4 << 20, settings: [.. settings, ($"remote.{name}.url", stand)]);
+        if (!listed.Ok || listed.Truncated) return "git couldn't say where a push to the address it is given would go.";
+        const string Push = " (push)";
+        var pushes = listed.Text.Split('\n').Select(l => l.TrimEnd('\r')).Where(l => l.StartsWith(name + "\t", StringComparison.Ordinal) && l.EndsWith(Push, StringComparison.Ordinal))
+            .Select(l => l[(name.Length + 1)..^Push.Length]).ToList();
+        return pushes is [var one] && one == address ? null
+            : "git, asked where a push to the address it is given would go under the very settings it would be sent with, says another than the remote's push address (a url.*.pushInsteadOf or url.*.insteadOf rule takes it there).";
     }
 
     // ---------------------------------------------------------------- a preparation that is being worked at

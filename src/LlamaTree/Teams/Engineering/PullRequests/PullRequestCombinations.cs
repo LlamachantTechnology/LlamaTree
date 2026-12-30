@@ -79,7 +79,8 @@ internal static partial class PullRequestCombinations
     private static async Task<(int Exit, string? Tree, IReadOnlyList<string> Conflicts, string Error)> MergeTreeAsync(PullRequestHeadsOptions options, string repo, string empty, string ours, string theirs, string? common, CancellationToken ct)
     {
         string[] onto = common == null ? [] : ["--merge-base=" + common];
-        var merge = await Git(options, repo, ["--attr-source=" + empty, "merge-tree", "--write-tree", "--name-only", "--no-messages", .. onto, ours, theirs], ct, max: 1 << 20);
+        // Compared the one way whatever the person's settings say (a newer git reads "diff.algorithm" for a merge too): the way a conflict's regions are laid out again later (LayoutAsync).
+        var merge = await Git(options, repo, ["--attr-source=" + empty, "merge-tree", "--write-tree", "--name-only", "--no-messages", .. onto, ours, theirs], ct, max: 1 << 20, settings: [("diff.algorithm", "histogram")]);
         var lines = merge.Text.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
         return merge.ExitCode is 0 or 1 && GitIds.Full(lines[0]) && !merge.Truncated
             ? (merge.ExitCode, lines[0], [.. lines.Skip(1).TakeWhile(l => l.Length > 0).Distinct(StringComparer.Ordinal)], "")
@@ -350,7 +351,9 @@ internal static partial class PullRequestCombinations
             {
                 case MarkerVerdict.None: break;
                 case MarkerVerdict.Left:
-                    return Not($"{path.Path} as proposed has a line that looks like a conflict marker where the two sides were in conflict, and nothing of the file's own there is like it.", HumanReview.MarkersLeft);
+                    return Not($"{path.Path} as proposed has a line that looks like a conflict marker, and nothing of the file's own where it stands is like it (in a place that was in conflict, or anywhere else in the file).", HumanReview.MarkersLeft);
+                case MarkerVerdict.Lone:
+                    return Not($"{path.Path} as proposed has a line in the form of a conflict marker of another size than git writes here (three or more of \"<\", \">\", \"|\" or \"=\"), and neither side's file nor what both began with has any line of that kind. It may be a mark that a tool left, or a line of the resolution's own: a person has to look.", HumanReview.MarkerUnclear);
                 case MarkerVerdict.Unclear:
                     return Not($"{path.Path} as proposed has a line that looks like a conflict marker where the two sides were in conflict, and the file's own text has a line like it at that very place (a title underlined with seven \"=\", say). Whether it is the file's own line or a marker that was left can't be told here: a person has to look.", HumanReview.MarkerUnclear);
                 case MarkerVerdict.OldGit:
@@ -358,6 +361,8 @@ internal static partial class PullRequestCombinations
                 default:
                     return Not($"Whether a line of {path.Path} as proposed that looks like a conflict marker is one that was left couldn't be told.", HumanReview.Unexplained);
             }
+            // Outside the places in conflict it is what git merged: nothing one side did elsewhere in the file is dropped or changed (BeyondAsync).
+            if (await BeyondAsync(options, repo, path, blob, ct) is { Why: { } beyond, Review: var reason }) return Not(beyond, reason ?? HumanReview.Unexplained);
         }
 
         var kept = PullRequestRefs.Disposable(combination.RunId, id);
@@ -375,9 +380,15 @@ internal static partial class PullRequestCombinations
         }
         // Against both parents at once: what was chosen where the two differed. With no attributes of a commit's or
         // of the working folder's: none of them can call a text a binary and so keep it out of what is shown.
-        var shown = await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "--cc", "--no-commit-id", "-p", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", commit], ct, max: 1 << 20);
+        // And with no setting that can: every git here is started with the settings that leave what is a text to
+        // the bytes (PullRequestHeads.Safe). "--text" is given too, though a diff against two parents goes by the settings alone.
+        var shown = await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "--cc", "--no-commit-id", "-p", "--text", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", commit], ct, max: 1 << 20);
         if (!shown.Ok || shown.Truncated || shown.Text.Trim().Length == 0)
             return Not("The proposed resolution can't be shown as a diff against both sides" + (shown.Truncated ? ": it is too much to show." : shown.ExitCode == 129 ? ": this git can't make a diff without the folder's attributes, which needs git 2.41 or later." : "."), HumanReview.Unexplained);
+        // Every file in conflict here was read as text. A diff that says of one only that binary files differ shows nothing of it: that is never an explanation.
+        // (No line of a file's own begins so in a diff: each of those begins with a blank, a "+" or a "-".)
+        if (shown.Text.Split('\n').Any(line => line.StartsWith("Binary files ", StringComparison.Ordinal)))
+            return Not("The proposed resolution can't be shown as a diff against both sides: git shows a file of it as a binary though it was read as text, so what was chosen in it would not be seen. A person has to look.", HumanReview.Unexplained);
         if (id != combination.Id && (await PullRequestHeads.PinAsync(options, repo, combination.RunId, PullRequestRefs.CandidateName(id), combination.Candidate, ct)).Pin == null)
             return Not($"The id {id} already keeps another candidate. What a name was given doesn't move.");
         if (await PullRequestHeads.ObjectAtAsync(options, repo, kept, ct) == null && await Git(options, repo, ["update-ref", "--no-deref", kept, commit, Zero], ct) is { Ok: false } keep)
@@ -508,8 +519,36 @@ internal static partial class PullRequestCombinations
     }
 
     /// <summary>The diff a person decides on and a digest is made of: with attributes read from the tree with nothing in it (<paramref name="empty"/>), so that none of a commit's or of the working folder's can call a text a binary or name a way to show it.</summary>
-    private static async Task<string?> DiffAsync(PullRequestHeadsOptions options, string repo, string empty, string from, string to, CancellationToken ct) =>
-        await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "-p", "--no-commit-id", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", GitService.PlainSubmoduleDiff, from, to, "--"], ct, max: 4 << 20) is { Ok: true, Truncated: false } diff ? diff.Text : null;
+    /// <remarks>
+    /// And with no setting that can (<see cref="PullRequestHeads.Safe"/> leaves what is a text to the bytes). That
+    /// is then held to: where git says of a file only that binaries differ, each side of it is read, and when
+    /// neither has a zero byte among its first 8000 (which is how git, and so the rules here, tell a text) the
+    /// diff would hide a text, and there is no diff: null. A file that is a binary is said to differ, as it is.
+    /// </remarks>
+    private static async Task<string?> DiffAsync(PullRequestHeadsOptions options, string repo, string empty, string from, string to, CancellationToken ct)
+    {
+        string[] how = ["--no-commit-id", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--no-renames"];
+        if (await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "-p", .. how, GitService.PlainSubmoduleDiff, from, to, "--"], ct, max: 4 << 20) is not { Ok: true, Truncated: false } diff) return null;
+        if (!diff.Text.Split('\n').Any(line => line.StartsWith("Binary files ", StringComparison.Ordinal))) return diff.Text;
+        var counted = await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "--numstat", "-z", .. how, from, to, "--"], ct, max: 4 << 20);
+        if (!counted.Ok || counted.Truncated) return null;
+        foreach (var entry in counted.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (entry.Split('\t', 3) is not ["-", "-", var path]) continue;
+            var (sides, binary) = (0, false);
+            foreach (var commit in new[] { from, to })
+            {
+                var id = await Git(options, repo, ["rev-parse", "--verify", "-q", "--end-of-options", $"{commit}:{path}"], ct);
+                if (!id.Ok || !GitIds.Full(id.Text.Trim())) continue;
+                var begins = await Git(options, repo, ["cat-file", "blob", id.Text.Trim()], ct, max: 8000);
+                if (!begins.Ok && !begins.Truncated) return null;
+                sides++;
+                binary |= begins.Output.AsSpan(0, Math.Min(begins.Output.Length, 8000)).Contains((byte)0);
+            }
+            if (sides == 0 || !binary) return null;
+        }
+        return diff.Text;
+    }
 
     // ---------------------------------------------------------------- a folder to look at it in
 
@@ -533,7 +572,14 @@ internal static partial class PullRequestCombinations
         string full;
         try { full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)); }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return No("That is not a folder's path."); }
-        if (File.Exists(full) || Directory.Exists(full) && Directory.EnumerateFileSystemEntries(full).Any()) return No("That folder isn't empty: a copy is written only into a folder of its own.");
+        try
+        {
+            if (File.Exists(full) || Directory.Exists(full) && Directory.EnumerateFileSystemEntries(full).Any()) return No("That folder isn't empty: a copy is written only into a folder of its own.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException or NotSupportedException)
+        {
+            return No("That folder can't be looked into (it may not be read by this account), so whether it is empty can't be told and no copy is written into it.");
+        }
 
         // Every checkout of this repository and the repository's own folder, by the names they finally have.
         if (JournalPaths.Repository(repo) is not { } where) return No("That isn't a repository with a folder of its own.");
@@ -689,6 +735,9 @@ internal static partial class PullRequestCombinations
         (EngineeringLanding, List<EngineeringEvidence>) No(string why) => (new EngineeringLanding { Id = id, At = now, Result = candidate, Outcome = LandingOutcome.Unknown, Note = why }, []);
         if (pins.RunId != run.RunId || !PullRequestRefs.Run(run.RunId)) return No("Those pins are of another run.");
         if (await Closed(options, run.RepoIdentity, "check the result combined with the pull request's base") is { } gate) return No(gate.Why!);
+        // What every git here is started with, made ready before the first is asked anything: where it can't be, that is the reason said, and not what a git that never started seemed to say of the result.
+        try { PullRequestHeads.SafeEnvironment(options); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return No("Git couldn't be made ready here (the folder with no hooks in it that it is started with couldn't be made), so nothing is combined or checked: " + ex.Message); }
         if ((await HistoryAsync(options, run.RepoIdentity, run.RunId, pins.Head.Commit, candidate, terms, ct)).Problem is { } apart)
             return No("The result is not a change to the pull request's head as it was pinned, and nothing else. " + apart);
         var common = await Git(options, run.RepoIdentity, ["merge-base", pins.Base.Commit, candidate], ct);

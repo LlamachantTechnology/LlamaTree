@@ -57,7 +57,7 @@ internal static class HumanReview
         MergeAttribute = "mergeAttribute", Lfs = "lfs", ModeChange = "modeChange",
         // A line that looks like a conflict's mark where the file's own text has one like it, so that it can't be told whether it was left; a git too old to place a conflict's marks.
         MarkerUnclear = "markerUnclear", NewerGit = "needsNewerGit",
-        // Shape only, for the sixth round's tests: nothing says it yet.
+        // A proposal that is not what git merged outside the places in conflict: it drops or changes what one side did elsewhere in the file.
         BeyondConflict = "beyondConflict";
 }
 

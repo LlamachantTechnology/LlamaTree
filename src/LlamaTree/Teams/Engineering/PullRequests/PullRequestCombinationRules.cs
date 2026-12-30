@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 using LlamaTree.Git;
 using LlamaTree.Teams.Engineering.Facts;
@@ -220,9 +221,9 @@ internal static partial class PullRequestCombinations
             return $"The result changes which commit of another repository is used ({Some(modules)}). No task changes that, whatever it may change: what is brought in that way is nothing anyone here looked at.";
         if (links.Count > 0)
             return $"The result makes or changes a link ({Some(links)}). A link is a file that stands for another place, which what the task may change says nothing of, so no task makes one.";
-        var disguised = changed.Where(p => PullRequestProtected.Disguised(p) != null).ToList();
+        var disguised = changed.Where(p => PullRequestProtected.DisguisedFor(p, options.Project) != null).ToList();
         if (disguised.Count > 0)
-            return $"The result changes {disguised.Count} file{(disguised.Count == 1 ? "" : "s")} under a name that a checkout on Windows or macOS would write onto another file ({Some(disguised)}): {PullRequestProtected.Disguised(disguised[0])}. No task changes a file by such a name, whatever it may change: what it really changes can't be told from the name.";
+            return $"The result changes {disguised.Count} file{(disguised.Count == 1 ? "" : "s")} under a name that a checkout on Windows or macOS would write onto another file ({Some(disguised)}): {PullRequestProtected.Disguised(disguised[0])}. Where such a name is an ordinary file of the project's, the person names its very path as one in the project's list of ordinary files. No task changes a file by such a name, whatever it may change: what it really changes can't be told from the name.";
         var kept = changed.Where(p => Protected(p, null, options)).ToList();
         if (kept.Count > 0)
             return $"The result changes {kept.Count} file{(kept.Count == 1 ? "" : "s")} that no task changes ({Some(kept)}): what runs in CI, who owns what and what tells git how to treat files are a person's to change, whatever a task was allowed.";
@@ -322,8 +323,8 @@ internal static partial class PullRequestCombinations
     /// <summary>What <see cref="MarkersAsync"/> says of a proposed text.</summary>
     internal static class MarkerVerdict
     {
-        /// <summary>No line of it is a mark left. Or: a line looks like one where git would have written one, and nothing of the file's own is like it there. Or: one looks like one and the file's own text has a line like it at that very place, so it can't be told. Or: this git is too old to place the marks. Or: it couldn't be told for another reason.</summary>
-        public const string None = "none", Left = "left", Unclear = "unclear", OldGit = "oldGit", Unknown = "unknown";
+        /// <summary>No line of it is a mark left. Or: a line looks like one where git would have written one, and nothing of the file's own is like it there. Or: one looks like one and the file's own text has a line like it at that very place, so it can't be told. Or: one line alone is in a marker's form, of a size git doesn't write here, in a file that has no line of that kind. Or: this git is too old to place the marks. Or: it couldn't be told for another reason.</summary>
+        public const string None = "none", Left = "left", Unclear = "unclear", Lone = "lone", OldGit = "oldGit", Unknown = "unknown";
     }
 
     /// <summary>The oldest git that can place a conflict's marks: <c>git merge-file --object-id</c> came with it.</summary>
@@ -339,7 +340,7 @@ internal static partial class PullRequestCombinations
     /// <summary>Which marker character <paramref name="line"/> is of and how many, when it has the form of a marker; else null.</summary>
     private static (char Kind, int Size)? Mark(string line)
     {
-        line = line.TrimEnd('\r', ' ', '\t');
+        line = line.Trim('\r', ' ', '\t');
         var n = MarkerRun(line);
         if (n < 3) return null;
         return line[0] == '=' ? n == line.Length ? ('=', n) : null : n == line.Length || line[n] is ' ' or '\t' ? (line[0], n) : null;
@@ -358,49 +359,128 @@ internal static partial class PullRequestCombinations
     /// <summary>
     /// Whether <paramref name="text"/>, proposed for a file both sides changed, may not be taken for what a line in
     /// the form of a conflict marker in it is: true where one was left or it can't be told
-    /// (<see cref="MarkerVerdict.Left"/>, <see cref="MarkerVerdict.Unclear"/>), false where none is, null when it
-    /// couldn't be judged at all. The whole answer is <see cref="MarkersAsync"/>'s.
+    /// (<see cref="MarkerVerdict.Left"/>, <see cref="MarkerVerdict.Unclear"/>, <see cref="MarkerVerdict.Lone"/>),
+    /// false where none is, null when it couldn't be judged at all. The whole answer is <see cref="MarkersAsync"/>'s.
     /// </summary>
     internal static async Task<bool?> MarkersLeftAsync(PullRequestHeadsOptions options, string repo, string? before, string ours, string theirs, string text, CancellationToken ct = default) =>
-        await MarkersAsync(options, repo, before, ours, theirs, text, ct) switch { MarkerVerdict.None => false, MarkerVerdict.Left or MarkerVerdict.Unclear => true, _ => null };
+        await MarkersAsync(options, repo, before, ours, theirs, text, ct) switch { MarkerVerdict.None => false, MarkerVerdict.Left or MarkerVerdict.Unclear or MarkerVerdict.Lone => true, _ => null };
+
+    /// <summary>
+    /// A file both sides changed as git lays it out when it merges the three inputs once more, with marks longer
+    /// than any line of theirs begins with: in order, a line both sides agree on (what git merged by itself), or a
+    /// region in conflict with what each side has there. Every line is as its bytes are, with how it ends (one
+    /// character for one byte), so that two lines are equal only where their bytes are.
+    /// </summary>
+    internal sealed record ConflictLayout(IReadOnlyList<(string? Agreed, List<string> Ours, List<string> Theirs)> File, byte[] Before, byte[] Ours, byte[] Theirs)
+    {
+        /// <summary>Whether git found a region in conflict at all; where it found none, the conflict is of another kind than two texts.</summary>
+        public bool Regions => File.Any(item => item.Agreed == null);
+    }
+
+    /// <summary>The lines of <paramref name="bytes"/>, each with how it ends, one character for one byte.</summary>
+    internal static List<string> RawLines(byte[] bytes)
+    {
+        var (all, lines, from) = (Encoding.Latin1.GetString(bytes), new List<string>(), 0);
+        while (from < all.Length)
+        {
+            var to = all.IndexOf('\n', from) is var at && at < 0 ? all.Length : at + 1;
+            lines.Add(all[from..to]);
+            from = to;
+        }
+        return lines;
+    }
+
+    /// <summary>A line of <see cref="RawLines"/> as text, without how it ends.</summary>
+    internal static string Read(string raw) => Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(raw)).TrimEnd('\n', '\r');
+
+    /// <summary>
+    /// The layout of one file in conflict (<see cref="ConflictLayout"/>), or why there is none
+    /// (<see cref="MarkerVerdict.OldGit"/>: it needs git <see cref="MarkersNeed"/>; <see cref="MarkerVerdict.Unknown"/>).
+    /// Git is asked to compare as it does when it merges commits (the "histogram" way) where it can be told to, so
+    /// that the regions are where the conflict's marks were written.
+    /// </summary>
+    internal static async Task<(string? Problem, ConflictLayout? Layout)> LayoutAsync(PullRequestHeadsOptions options, string repo, string? before, string ours, string theirs, CancellationToken ct = default)
+    {
+        async Task<byte[]?> BytesAsync(string blob) => await Git(options, repo, ["cat-file", "blob", blob], ct, max: 8 << 20) is { Ok: true, Truncated: false } read ? read.Output : null;
+        if (await GitService.VersionAsync(ct) is not { } version) return (MarkerVerdict.Unknown, null);
+        if (version < MarkersNeed) return (MarkerVerdict.OldGit, null);
+        if (before == null)
+        {
+            var none = await Git(options, repo, ["hash-object", "-w", "-t", "blob", "--stdin"], ct, stdin: "");
+            if (!none.Ok || !GitIds.Full(none.Text.Trim())) return (MarkerVerdict.Unknown, null);
+            before = none.Text.Trim();
+        }
+        if (await BytesAsync(before) is not { } beforeBytes || await BytesAsync(ours) is not { } oursBytes || await BytesAsync(theirs) is not { } theirsBytes) return (MarkerVerdict.Unknown, null);
+        var size = Math.Max(8, 1 + new[] { beforeBytes, oursBytes, theirsBytes }.SelectMany(RawLines).Select(MarkerRun).DefaultIfEmpty(0).Max());
+        if (size > 1000) return (MarkerVerdict.Unknown, null);
+        string[] rest = ["--object-id", "--marker-size=" + size, "-L", "a", "-L", "b", "-L", "c", ours, before, theirs];
+        var merged = await Git(options, repo, ["merge-file", "-p", "--diff-algorithm=histogram", .. rest], ct, max: 24 << 20);
+        // A git that has the one option and not the other (2.43): the way it compares by itself.
+        if (merged.ExitCode == 129) merged = await Git(options, repo, ["merge-file", "-p", .. rest], ct, max: 24 << 20);
+        if (merged.ExitCode == 129) return (MarkerVerdict.OldGit, null);
+        if (merged.ExitCode is < 0 or > 127 || merged.Truncated) return (MarkerVerdict.Unknown, null);
+
+        var file = new List<(string? Agreed, List<string> Ours, List<string> Theirs)>();
+        var part = 0;   // 0 agreed, 1 the target's side of a region, 2 what both began with, 3 the candidate's side
+        foreach (var line in RawLines(merged.Output))
+        {
+            var bare = line.TrimEnd('\n', '\r');
+            var mark = MarkerRun(bare) == size ? bare[0] : ' ';
+            if (part == 0 && mark == '<') { file.Add((null, new(), new())); part = 1; }
+            else if (part == 1 && mark == '|') part = 2;
+            else if (part is 1 or 2 && mark == '=' && bare.Length == size) part = 3;
+            else if (part == 3 && mark == '>') part = 0;
+            else if (part == 0) file.Add((line, new(), new()));
+            else if (part == 1) file[^1].Ours.Add(line);
+            else if (part == 3) file[^1].Theirs.Add(line);
+        }
+        return part != 0 ? (MarkerVerdict.Unknown, null) : (null, new ConflictLayout(file, beforeBytes, oursBytes, theirsBytes));
+    }
 
     /// <summary>
     /// What is to be said of the lines of <paramref name="text"/>, proposed for a file both sides changed, that look
-    /// like a conflict's marks (a <see cref="MarkerVerdict"/>).
+    /// like a conflict's marks (a <see cref="MarkerVerdict"/>). A line is looked at without the blanks and tabs at
+    /// its start and its end: a mark that was indented is a mark.
     /// <para>
-    /// Which lines are looked at. Git writes its marks seven long here (files are merged with no attributes, and
+    /// Which lines are suspects. Git writes its marks seven long here (files are merged with no attributes, and
     /// nothing is merged while the repository's own attributes file says anything), so a line is a suspect when it
     /// is what git writes: seven "=" and nothing else, or seven "&lt;", "&gt;" or "|" and then a blank, a tab or
-    /// the end; blanks and tabs at a line's end don't change that. So is a longer run of "&lt;", "&gt;" or "|" in
-    /// that form (marks of a size someone asked for). Any other line in a marker's form, shorter or of "=", is a
-    /// suspect only when the proposal has a line of another marker character of the same length, as a whole set of
-    /// marks of another size has: by itself a doctest's "&gt;&gt;&gt; total()", a quote of a quote of a quote or a
-    /// heading's underline of any other length than seven is a line of the resolution's own. Not recognised, and
-    /// said so: one mark alone of fewer than seven that a tool with marks of another size left.
+    /// the end. So is a longer run of "&lt;", "&gt;" or "|" in that form (marks of a size someone asked for), and
+    /// any line in a marker's form where the proposal has a line of another marker character of the same length,
+    /// as a whole set of marks of any size has.
     /// </para>
     /// <para>
-    /// Where they are looked at. Git merges the three inputs once more with marks longer than any line of theirs
-    /// begins with, which says which lines both sides agree on and where the regions in conflict are, each with
-    /// what the two sides have there. The proposal is laid against that by the agreed lines that can't be mistaken:
-    /// those that are in no marker's form, are not blank, occur exactly once among the agreed lines, on no side of
-    /// a region, and exactly once in the proposal, in the longest run that keeps their order. Between two such lines lies a stretch of
-    /// the proposal and the stretch of the file it was made of. Agreed lines at either end of a stretch that the
-    /// proposal has there unchanged are the file's own, whatever their form. A stretch with no region in it is not
-    /// judged at all: git wrote no mark there, so an edit outside the regions, a missing or added final line end,
-    /// or a new line there makes nothing a suspect.
+    /// What is said of a suspect, wherever in the file it stands. Git merges the three inputs once more
+    /// (<see cref="LayoutAsync"/>), which says which lines both sides agree on and where the regions in conflict
+    /// are, each with what the two sides have there. A suspect line that occurs in the proposal more often than
+    /// in the file's own text (the agreed lines, and for each region the side that has it more often) is a mark
+    /// left (<see cref="MarkerVerdict.Left"/>): nothing of the file's own accounts for it. Then the proposal is
+    /// laid against the layout by the agreed lines that can't be mistaken: those that are in no marker's form, are
+    /// not blank, occur exactly once among the agreed lines, on no side of a region, and exactly once in the
+    /// proposal, in the longest run that keeps their order. Between two such lines lies a stretch of the proposal
+    /// and the stretch of the file it was made of, and each stretch is held to its own: a suspect there that
+    /// occurs more often than the file's own lines of that very stretch do (its agreed lines, its regions' sides)
+    /// is a mark left, whether the stretch has a region or none. So a whole set of marks, or one line git would
+    /// write, moved next to a region or anywhere else is not passed because the file has a line like it somewhere.
+    /// Where a stretch with a region does hold a line of the file's own that is what git would write (a title
+    /// underlined with seven "="), the line kept can't be told from git's separator left with the underline
+    /// dropped: that is <see cref="MarkerVerdict.Unclear"/>, a person's to look at and never passed. A mark of
+    /// another size is the file's own as often as the one region of its stretch has it, and unclear where the
+    /// stretch has several.
     /// </para>
     /// <para>
-    /// What is said. In a stretch with a region, a suspect line that nothing of the file's own there is like (no
-    /// side of its regions, no agreed line left in it) is a mark left; so is one that occurs more often than the
-    /// file's own there do. Each stretch is held to its own regions and to no other's. Where the file's own text
-    /// there does hold a line that is what git would write (a title underlined with seven "="), the line kept
-    /// can't be told from git's separator left with the underline dropped: that is <see cref="MarkerVerdict.Unclear"/>,
-    /// a person's to look at and never passed. A mark of another size is the file's own as often as the one region
-    /// of its stretch has it, and unclear where the stretch has several.
+    /// One line alone in a marker's form that is no suspect (three to six "&lt;", "&gt;" or "|", or "=" of any
+    /// number but seven, with no other marker character of that length in the proposal): where the file's own text
+    /// has that very line as often, it is the file's own. Where the proposal has it more often, it is taken for the
+    /// resolution's own only in a file that has lines in a marker's form of that character at all (a file of
+    /// doctests has "&gt;&gt;&gt;" lines, a file of headings has underlines of "="), in the base or on either
+    /// side. In a file that has none it is <see cref="MarkerVerdict.Lone"/>: it may be one mark a tool with marks
+    /// of another size left, and a person looks. Not recognised, and said so: such a mark left in a file that does
+    /// have lines of that character.
     /// </para>
     /// <para>
     /// This needs git <see cref="MarkersNeed"/> (to merge three objects without a folder); on an older one the
-    /// answer is <see cref="MarkerVerdict.OldGit"/>, asked only when the proposal has a suspect line at all.
+    /// answer is <see cref="MarkerVerdict.OldGit"/>, asked only when the proposal has a line in a marker's form.
     /// </para>
     /// </summary>
     internal static async Task<string> MarkersAsync(PullRequestHeadsOptions options, string repo, string? before, string ours, string theirs, string text, CancellationToken ct = default)
@@ -412,47 +492,26 @@ internal static partial class PullRequestCombinations
             if (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
             return lines;
         }
-        static string Key(string line) => line.TrimEnd('\r', ' ', '\t');
-        async Task<string?> TextAsync(string blob) => await Git(options, repo, ["cat-file", "blob", blob], ct, max: 8 << 20) is { Ok: true, Truncated: false } read ? read.Text : null;
+        static string Key(string line) => line.Trim('\r', ' ', '\t');
 
         var proposal = Lines(text);
         var kinds = proposal.Select(Mark).Where(m => m != null).Select(m => m!.Value).GroupBy(m => m.Size).ToDictionary(g => g.Key, g => g.Select(m => m.Kind).Distinct().Count());
-        bool Suspect(string line) => Mark(line) is { } m && (m.Kind == '=' ? m.Size == 7 : m.Size >= 7) || Mark(line) is { } other && kinds.GetValueOrDefault(other.Size) > 1;
+        bool Suspect(string line) => Mark(line) is { } m && ((m.Kind == '=' ? m.Size == 7 : m.Size >= 7) || kinds.GetValueOrDefault(m.Size) > 1);
         bool Gits(string line) => Mark(line) is { Size: 7 };
-        if (!proposal.Any(Suspect)) return MarkerVerdict.None;
+        if (!proposal.Any(line => Mark(line) != null)) return MarkerVerdict.None;
 
-        if (await GitService.VersionAsync(ct) is not { } version) return MarkerVerdict.Unknown;
-        if (version < MarkersNeed) return MarkerVerdict.OldGit;
-        if (before == null)
-        {
-            var none = await Git(options, repo, ["hash-object", "-w", "-t", "blob", "--stdin"], ct, stdin: "");
-            if (!none.Ok || !GitIds.Full(none.Text.Trim())) return MarkerVerdict.Unknown;
-            before = none.Text.Trim();
-        }
-        if (await TextAsync(before) is not { } beforeText || await TextAsync(ours) is not { } oursText || await TextAsync(theirs) is not { } theirsText) return MarkerVerdict.Unknown;
-        var size = Math.Max(8, 1 + new[] { beforeText, oursText, theirsText }.SelectMany(Lines).Select(MarkerRun).DefaultIfEmpty(0).Max());
-        if (size > 1000) return MarkerVerdict.Unknown;
-        var merged = await Git(options, repo, ["merge-file", "-p", "--object-id", "--marker-size=" + size, "-L", "a", "-L", "b", "-L", "c", ours, before, theirs], ct, max: 24 << 20);
-        if (merged.ExitCode == 129) return MarkerVerdict.OldGit;
-        if (merged.ExitCode is < 0 or > 127 || merged.Truncated) return MarkerVerdict.Unknown;
-
-        // The file as git lays it out: a line both agree on, or a region with what each side has there.
-        var file = new List<(string? Agreed, List<string> Ours, List<string> Theirs)>();
-        var part = 0;   // 0 agreed, 1 the target's side of a region, 2 what both began with, 3 the candidate's side
-        foreach (var line in Lines(merged.Text))
-        {
-            var mark = MarkerRun(line) == size ? line[0] : ' ';
-            if (part == 0 && mark == '<') { file.Add((null, new(), new())); part = 1; }
-            else if (part == 1 && mark == '|') part = 2;
-            else if (part is 1 or 2 && mark == '=' && line.Length == size) part = 3;
-            else if (part == 3 && mark == '>') part = 0;
-            else if (part == 0) file.Add((line, new(), new()));
-            else if (part == 1) file[^1].Ours.Add(line);
-            else if (part == 3) file[^1].Theirs.Add(line);
-        }
-        if (part != 0) return MarkerVerdict.Unknown;
+        var (problem, layout) = await LayoutAsync(options, repo, before, ours, theirs, ct);
+        if (layout == null) return problem ?? MarkerVerdict.Unknown;
+        var file = layout.File.Select(item => (Agreed: item.Agreed == null ? null : Read(item.Agreed), Ours: item.Ours.Select(Read).ToList(), Theirs: item.Theirs.Select(Read).ToList())).ToList();
+        var (oursLines, theirsLines) = (RawLines(layout.Ours).Select(Read).ToList(), RawLines(layout.Theirs).Select(Read).ToList());
         // No region of git's (the conflict is of another kind than two texts): the whole of each side is one.
-        if (file.All(item => item.Agreed != null)) file = [(null, Lines(oursText), Lines(theirsText))];
+        if (!layout.Regions) file = [(null, oursLines, theirsLines)];
+
+        // How often the file's own text has a line: the agreed lines, and of each region the side that has it more often.
+        static int Own(IEnumerable<(string? Agreed, List<string> Ours, List<string> Theirs)> of, string key) =>
+            of.Sum(item => item.Agreed != null ? Key(item.Agreed) == key ? 1 : 0 : Math.Max(item.Ours.Count(l => Key(l) == key), item.Theirs.Count(l => Key(l) == key)));
+        foreach (var suspects in proposal.Where(Suspect).GroupBy(Key, StringComparer.Ordinal))
+            if (suspects.Count() > Own(file, suspects.Key)) return MarkerVerdict.Left;
 
         // The agreed lines that can't be mistaken, each with where it is in the file and in the proposal.
         static Dictionary<string, int> Once(IEnumerable<(string Line, int At)> lines) =>
@@ -488,17 +547,107 @@ internal static partial class PullRequestCombinations
             // The file's own agreed lines at either end of the stretch, where the proposal has them unchanged.
             while (made.Count > 0 && of.Count > 0 && of[0].Agreed == made[0]) { made.RemoveAt(0); of.RemoveAt(0); }
             while (made.Count > 0 && of.Count > 0 && of[^1].Agreed == made[^1]) { made.RemoveAt(made.Count - 1); of.RemoveAt(of.Count - 1); }
-            var regions = of.Where(item => item.Agreed == null).ToList();
-            if (regions.Count == 0) continue;
+            var regions = of.Count(item => item.Agreed == null);
             foreach (var suspects in made.Where(Suspect).GroupBy(Key, StringComparer.Ordinal))
             {
-                var own = of.Count(item => item.Agreed != null && Key(item.Agreed) == suspects.Key)
-                    + regions.Sum(r => Math.Max(r.Ours.Count(l => Key(l) == suspects.Key), r.Theirs.Count(l => Key(l) == suspects.Key)));
-                if (suspects.Count() > own) return MarkerVerdict.Left;
-                if (Gits(suspects.Key) || regions.Count > 1) verdict = MarkerVerdict.Unclear;
+                if (suspects.Count() > Own(of, suspects.Key)) return MarkerVerdict.Left;
+                if (regions > 0 && (Gits(suspects.Key) || regions > 1)) verdict = MarkerVerdict.Unclear;
             }
         }
-        return verdict;
+        if (verdict != MarkerVerdict.None) return verdict;
+
+        // One line alone in a marker's form, of a size git doesn't write here.
+        var has = RawLines(layout.Before).Select(Read).Concat(oursLines).Concat(theirsLines).Select(Mark).Where(m => m != null).Select(m => m!.Value.Kind).ToHashSet();
+        foreach (var alone in proposal.Where(line => Mark(line) != null && !Suspect(line)).GroupBy(Key, StringComparer.Ordinal))
+            if (alone.Count() > Own(file, alone.Key) && !has.Contains(Mark(alone.Key)!.Value.Kind)) return MarkerVerdict.Lone;
+        return MarkerVerdict.None;
+    }
+
+    /// <summary>
+    /// Why <paramref name="blob"/>, proposed for a file both sides changed, is more than a settling of the
+    /// conflict: outside the regions in conflict it is not what git merged. Null when it is that, or when git
+    /// found no region (a conflict of another kind than two texts, which is judged by its own rules).
+    /// <para>
+    /// Git merges the three inputs once more (<see cref="LayoutAsync"/>). The lines both sides agree on are what
+    /// git merged by itself, each side's change that the other left alone among them. A proposal has to have
+    /// them all, in order, each run of them between two regions unbroken, the first run at its very start and the
+    /// last at its very end, byte for byte with how each line ends (so the end of the last line too). What it
+    /// has between two runs is its settling of that region, and is not judged here. The diff that explains a
+    /// proposal (against both sides at once) shows nothing where a proposal puts one side's line back, since the
+    /// result is then that side's there: so such a change is refused, by its own reason, and not left to be seen.
+    /// </para>
+    /// <para>
+    /// A limit, said: two regions with three lines or fewer between them that have no letter or digit (a brace, a
+    /// blank line) are one region to git here, and those lines are inside it.
+    /// </para>
+    /// </summary>
+    /// <returns>Why, and which of <see cref="HumanReview"/> it is; (null, null) when nothing is beyond the conflict.</returns>
+    internal static async Task<(string? Why, string? Review)> BeyondAsync(PullRequestHeadsOptions options, string repo, ConflictPath path, string blob, CancellationToken ct = default)
+    {
+        var (problem, layout) = await LayoutAsync(options, repo, path.Base, path.Ours!, path.Theirs!, ct);
+        if (layout == null)
+            return problem == MarkerVerdict.OldGit
+                ? ($"Whether {path.Path} as proposed changes anything outside the conflict can't be told with this git: it needs git {MarkersNeed} or later (git merge-file --object-id). Update Git, or a person looks.", HumanReview.NewerGit)
+                : ($"Whether {path.Path} as proposed changes anything outside the conflict couldn't be told.", HumanReview.Unexplained);
+        if (!layout.Regions) return (null, null);
+        if (await Git(options, repo, ["cat-file", "blob", blob], ct, max: 8 << 20) is not { Ok: true, Truncated: false } read) return ($"{path.Path} as proposed can't be read.", HumanReview.Unexplained);
+        var proposal = RawLines(read.Output);
+
+        // The runs of agreed lines, one before each region and one after the last; any of them may be empty.
+        var runs = new List<List<string>> { new() };
+        foreach (var item in layout.File)
+            if (item.Agreed == null) runs.Add(new()); else runs[^1].Add(item.Agreed);
+        var budget = 20_000_000L;
+        bool At(List<string> run, int at)
+        {
+            if (at < 0 || at + run.Count > proposal.Count) return false;
+            for (var i = 0; i < run.Count; i++)
+            {
+                budget--;
+                if (!string.Equals(proposal[at + i], run[i], StringComparison.Ordinal)) return false;
+            }
+            return true;
+        }
+        // Which lines of a run are not where they were: those the proposal doesn't have in order from where the run could begin.
+        (string? Why, string? Review) Not(List<string> run, int from, int to)
+        {
+            var (missing, at) = (new List<string>(), from);
+            foreach (var line in run)
+            {
+                var found = at < Math.Min(proposal.Count, to) ? proposal.IndexOf(line, at, Math.Min(proposal.Count, to) - at) : -1;
+                if (found < 0) missing.Add(line); else at = found + 1;
+            }
+            var (target, candidate) = (RawLines(layout.Ours), RawLines(layout.Theirs));
+            string Told(string line)
+            {
+                var words = new string([.. Read(line).Trim().Select(c => char.IsControl(c) ? ' ' : c)]);
+                var (inTarget, inCandidate) = (target.IndexOf(line), candidate.IndexOf(line));
+                var where = inTarget >= 0 ? $"line {inTarget + 1} of the target's" : inCandidate >= 0 ? $"line {inCandidate + 1} of the candidate's" : "a line";
+                var whose = inTarget >= 0 && inCandidate < 0 ? ", which the target changed and the candidate left alone" : inCandidate >= 0 && inTarget < 0 ? ", which the candidate changed and the target left alone" : "";
+                return $"{where}{whose}: \"{(words.Length > 100 ? words[..100] + "…" : words)}\"";
+            }
+            var what = missing.Count > 0
+                ? $"{missing.Count} line{(missing.Count == 1 ? "" : "s")} git merged there {(missing.Count == 1 ? "is" : "are")} not in it as merged ({string.Join("; ", missing.Take(5).Select(Told))}{(missing.Count > 5 ? "; …" : "")})"
+                : $"something was put between lines git merged without a conflict, or at the file's start or end (near {Told(run.FirstOrDefault(l => l.Trim().Length > 0) ?? run[0])})";
+            return ($"{path.Path} as proposed differs from what git merged outside the places in conflict: {what}. A line counts as changed where only how it ends differs. "
+                + "Settling a conflict changes only what is in conflict; dropping or changing what one side did elsewhere in the file is a person's to decide.", HumanReview.BeyondConflict);
+        }
+
+        var (first, last) = (runs[0], runs[^1]);
+        if (!At(first, 0)) return Not(first, 0, proposal.Count);
+        if (proposal.Count < first.Count + last.Count || !At(last, proposal.Count - last.Count)) return Not(last, first.Count, proposal.Count);
+        var (pos, limit) = (first.Count, proposal.Count - last.Count);
+        foreach (var run in runs.Skip(1).SkipLast(1))
+        {
+            if (run.Count == 0) continue;
+            var found = -1;
+            for (var at = pos; at + run.Count <= limit && budget > 0; at++)
+                if (At(run, at)) { found = at; break; }
+            if (budget <= 0) return ($"{path.Path} is too large to say whether the proposal changes anything outside the conflict.", HumanReview.Unexplained);
+            if (found < 0) return Not(run, pos, limit);
+            pos = found + run.Count;
+        }
+        return (null, null);
     }
 
     [GeneratedRegex(@"\s+")]
