@@ -93,7 +93,7 @@ public class EngineeringGitHubSnapshotTests
     }
 
     /// <summary>What the scene's snapshot comes to. It changes only when what a snapshot says of the scene does.</summary>
-    internal const string PinnedFingerprint = "sha256:pinned-once-a-reading-is-made";
+    internal const string PinnedFingerprint = "sha256:2d4ea4a49f22a3aef757af9d16d26bcb72634824aa17972b42519f988c3d16da";
 
     [Fact]
     public async Task A_thread_has_another_version_once_a_comment_in_it_was_edited_and_the_same_one_until_then()

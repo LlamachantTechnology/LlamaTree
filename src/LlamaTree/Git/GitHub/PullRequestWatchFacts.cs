@@ -25,7 +25,7 @@ internal static class PrWatchReason
     // stopped
     public const string Closed = "closed", Merged = "merged", Deleted = "deleted", Unlinked = "unlinked", Revoked = "revoked", BudgetExhausted = "budgetExhausted", Shutdown = "shutdown", Off = "off";
     // still watching: what the last reading ran into
-    public const string Offline = "offline", RateLimited = "rateLimited", Moving = "moving", Unread = "unread", Late = "late", NotThereYet = "notThereYet";
+    public const string Offline = "offline", RateLimited = "rateLimited", Moving = "moving", Unread = "unread", Late = "late";
 
     public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, NotOwner, Journal, Held];
     public static readonly IReadOnlyList<string> Stops = [Closed, Merged, Deleted, Unlinked, Revoked, BudgetExhausted, Shutdown, Off];
@@ -114,9 +114,33 @@ internal sealed class PullRequestWatchOwner(EngineeringJournal journal, string h
     /// <summary>The lease as held; null while it isn't.</summary>
     public JournalLease? Lease { get; private set; }
 
-    /// <summary>Takes the lease, or says it is alive when it is held already. Null when it is this window's; else the journal's code for why not.</summary>
-    public string? Take() => PrWatchReason.NotThereYet;
+    /// <summary>Takes the lease, or says it is alive when it is held already. Null when it is this window's; else the journal's code for why not (<see cref="JournalCode.LeaseHeld"/> when another window holds it).</summary>
+    public string? Take()
+    {
+        lock (this)
+        {
+            if (Lease is { } held)
+            {
+                if (Journal.Renew(held).Ok) return null;
+                Lease = null;   // it ran out and someone else may have it: asked for afresh, never assumed
+            }
+            var answer = Journal.Acquire(LeaseName, Holder, Ttl);
+            if (answer is { Ok: true, Lease: { } lease })
+            {
+                Lease = lease;
+                return null;
+            }
+            return answer.Code ?? JournalCode.Unknown;
+        }
+    }
 
     /// <summary>Gives the lease back.</summary>
-    public void Release() { }
+    public void Release()
+    {
+        lock (this)
+        {
+            if (Lease is { } held) Journal.Release(held);
+            Lease = null;
+        }
+    }
 }

@@ -545,7 +545,7 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
 
         // Its readings are numbered on from the ones before, and GitHub was asked only whether anything changed.
         Assert.Equal((2L, seen.Snapshot!.Fingerprint, PrFreshness.Current), (again.Sequence, again.Snapshot!.Fingerprint, again.Freshness));
-        Assert.Equal(full + 4, scene.Full.Count);   // the link checked before and after, which asks in full
+        Assert.Equal(full + 2, scene.Full.Count);   // the pull request as the link is checked against it, before and after, which is asked in full
         Assert.True(scene.Unchanged.Count >= 14, scene.Unchanged.Count.ToString());
     }
 

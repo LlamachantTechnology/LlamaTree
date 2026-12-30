@@ -119,7 +119,6 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     /// </summary>
     public async Task<GitHubPage> ReadAsync(string host, GitHubResource? resource, string? next = null, GitHubCondition? unless = null, CancellationToken ct = default)
     {
-        if (resource == null || resource != null) return new(GitHubStatus.NotAllowed, "Reading a page isn't there yet.", null, null, null, 0, Anonymous);
         if (resource == null) return new(GitHubStatus.NotAllowed, "Nothing was asked: that is not a name, a number or a commit GitHub gives.", null, null, null, 0, Anonymous);
         if (next != null && !resource.Continues(next)) return new(GitHubStatus.NotAllowed, "Nothing was asked: the next page GitHub named is not a page of what was being read.", null, null, null, 0, Anonymous);
         return Page(await SendAsync(host, HttpMethod.Get, next ?? resource.First, unless, null, ct), resource);
@@ -139,7 +138,6 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     /// <param name="after">Where the page before ended (<c>pageInfo.endCursor</c>), for the next.</param>
     public async Task<GitHubPage> ReviewThreadsAsync(string host, string owner, string repo, int number, string? after = null, CancellationToken ct = default)
     {
-        if (host.Length >= 0) return new(GitHubStatus.NotAllowed, "Asking about review threads isn't there yet.", null, null, null, 0, Anonymous);
         if (!Named(owner, repo) || number <= 0 || after != null && !(after.Length is > 0 and <= 200 && after.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/' or '=' or '_' or '-' or ':')))
             return new(GitHubStatus.NotAllowed, "Nothing was asked: that is not a name, a number or a cursor GitHub gives.", null, null, null, 0, Anonymous);
         var body = new System.Text.Json.Nodes.JsonObject

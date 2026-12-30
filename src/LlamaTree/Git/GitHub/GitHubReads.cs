@@ -1,3 +1,9 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering.Facts;
 using LlamaTree.Teams.Engineering.PullRequests;
 
 namespace LlamaTree.Git.GitHub;
@@ -38,8 +44,8 @@ internal static class PrReadOutcome
     public const string Failed = "failed";
     /// <summary>A later reading was kept before this one ended. This one is not gone by.</summary>
     public const string Late = "late";
-    /// <summary>It isn't written yet.</summary>
-    public const string NotThereYet = "notThereYet";
+    /// <summary>What was read could not be kept in the journal (<see cref="PrReading.Reason"/>: a code of <see cref="IGitHubPageStore"/>), so whether a later reading is there isn't known. It is not gone by.</summary>
+    public const string NotKept = "notKept";
 }
 
 /// <summary>What to read.</summary>
@@ -65,7 +71,17 @@ internal sealed record PrReading(string Outcome, string Reason, string Why, long
 /// <summary>
 /// Reads everything of a linked pull request that a snapshot is made of, once: the pull request at the beginning and
 /// at the end, and between the two its checks, statuses, workflow runs, reviews, comments, threads and what its
-/// branch requires, all of the one head.
+/// branch requires, all of the one head. When the head, the base, the repository or where the pull request is in its
+/// life is not the same at the end as at the beginning, or anything read is reported against another commit, the
+/// reading is of two states mixed and none of it is kept (<see cref="PrReadOutcome.Moved"/>).
+/// <para>
+/// A list is followed a page at a time, only to the next page GitHub names that is the same list on the same host,
+/// for at most so many pages, requests, bytes and so long; one that wasn't read to its end, or that GitHub itself
+/// counts more of than were read, is said to be cut short, and so is one that was refused. A page read before is
+/// asked for only unless it changed, and "not changed" is gone by only for the very page that was kept: the same
+/// address, the same reader, the validator GitHub gave it, and an answer that is still what its digest says.
+/// </para>
+/// <para>Everything read is someone else's text. It is cut to a length and kept as data; nothing in it is run, followed or put into a sentence of LlamaTree's own.</para>
 /// </summary>
 internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store = null, GitHubReadOptions? options = null)
 {
@@ -73,6 +89,542 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
     public IGitHubPageStore Store { get; } = store ?? new MemoryPageStore();
     public GitHubReadOptions Options { get; } = options ?? new();
 
-    public Task<PrReading> ReadAsync(PrReadRequest request, CancellationToken ct = default) =>
-        Task.FromResult(new PrReading(PrReadOutcome.NotThereYet, "notThereYet", "Reading a pull request isn't there yet.", request.Sequence));
+    public Task<PrReading> ReadAsync(PrReadRequest request, CancellationToken ct = default) => new Reading(this, request, ct).RunAsync();
+
+    internal static string DigestOf(string text) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    /// <summary>The reading moved under the reader: nothing of it is kept.</summary>
+    private sealed class MovedException(string reason, string why) : Exception(why)
+    {
+        public string Reason { get; } = reason;
+    }
+
+    /// <summary>What asking for one page came to: a <see cref="GitHubStatus"/>, or the limit that kept it from being asked.</summary>
+    private sealed record Got(string Status, string Message, string? Body = null, string? Next = null, bool NextRefused = false)
+    {
+        public bool Ok => Status == GitHubStatus.Ok && Body != null;
+    }
+
+    /// <summary>How far something was read, with what there was of it.</summary>
+    private sealed record Listed(string State, string? Reason, string? Why, IReadOnlyList<JsonElement> Items, JsonElement? Root = null)
+    {
+        public bool Whole => State == PrSourceState.Complete;
+        public PrSourceStatus As(string source) => new(source, State, Reason, Why);
+    }
+
+    private const string RequestLimit = "requestLimit", TimeLimit = "timeLimit", ByteLimit = "byteLimit", RateLimit = "rateLimit";
+
+    private sealed class Reading(GitHubReads reads, PrReadRequest request, CancellationToken ct)
+    {
+        private readonly GitHubClient client = reads.Client;
+        private readonly GitHubReadOptions options = reads.Options;
+        private readonly PrAddress at = request.Address;
+        private readonly long started = reads.Client.Time.GetTimestamp();
+        private readonly Dictionary<string, GitHubKeptPage> kept = new(StringComparer.Ordinal), seen = new(StringComparer.Ordinal);
+        private int requests, unchanged;
+        private long bytes, repository;
+        private DateTimeOffset? resetAt;
+        private bool limited;
+
+        private PrReading End(string outcome, string reason, string why, PrSnapshot? snapshot = null, PrObservation? observation = null, string? lifecycle = null) =>
+            new(outcome, reason, why, request.Sequence, snapshot, observation, lifecycle, resetAt, requests, unchanged, bytes);
+
+        public async Task<PrReading> RunAsync()
+        {
+            ct.ThrowIfCancellationRequested();
+            if (request.Link.Problem != null || request.Link.State != PrLinkState.Confirmed || request.Link.Host != at.Host || request.Link.Number != at.Number)
+                return End(PrReadOutcome.Failed, GitHubStatus.NotAllowed, "Nothing was asked: that link has no pull request to read at that address.");
+            foreach (var page in reads.Store.Load(request.Link.Fingerprint).Pages)
+                // Only what is still what its digest says, of this host and repository, stands for a page.
+                if (page.Host == at.Host && page.Repository == request.Link.BaseRepositoryId && page.Page > 0 && DigestOf(page.Body) == page.Digest) kept[page.Url] = page;
+            try { return await ReadAsync(); }
+            catch (MovedException moved) { return End(PrReadOutcome.Moved, moved.Reason, moved.Message); }
+        }
+
+        // ---------------------------------------------------------------- one page
+
+        /// <summary>What keeps another request from being made now: a limit of this reading, or GitHub having said to stop.</summary>
+        private string? Halt() =>
+            limited ? RateLimit
+            : requests >= options.MaxRequests - 1 ? RequestLimit   // one is kept back for the last look at the pull request
+            : client.Time.GetElapsedTime(started) >= options.MaxTime ? TimeLimit
+            : bytes >= options.MaxBytes ? ByteLimit
+            : null;
+
+        private static string Words(string limit) => limit switch
+        {
+            RateLimit => "GitHub had said to stop asking for a while.",
+            RequestLimit => "This reading had made as many requests as one reading makes.",
+            TimeLimit => "This reading had taken as long as one reading may.",
+            _ => "This reading had read as much as one reading reads.",
+        };
+
+        private GitHubResource? Of(GitHubResource? resource) => resource == null || repository <= 0 ? resource : resource with { RepositoryId = repository };
+
+        /// <param name="always">For the pull request itself, which is read at the beginning and at the end whatever was spent between.</param>
+        private async Task<Got> PageAsync(GitHubResource? resource, string? next, int page, bool always = false)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!always && Halt() is { } halt) return new(halt, Words(halt));
+            resource = Of(resource);
+            if (resource == null) return new(GitHubStatus.NotAllowed, "Nothing was asked: that is not a name, a number or a commit GitHub gives.");
+            var url = next ?? resource.First;
+            var have = seen.GetValueOrDefault(url) ?? kept.GetValueOrDefault(url);
+            if (have != null && (have.Resource != resource.Name || have.Page != page)) have = null;
+            requests++;
+            var answer = await client.ReadAsync(at.Host, resource, next, have == null ? null : new GitHubCondition(have.ETag, have.Principal), ct);
+            if (answer.Status == GitHubStatus.NotModified)
+            {
+                // Not changed, said to the very reader the page was kept for, of the very validator it was kept with.
+                if (have != null && answer.ETag == have.ETag && answer.Principal == have.Principal && DigestOf(have.Body) == have.Digest)
+                {
+                    unchanged++;
+                    seen[url] = have;
+                    return new(GitHubStatus.Ok, answer.Message, have.Body, have.Next != null && resource.Continues(have.Next) ? have.Next : null);
+                }
+                requests++;
+                answer = await client.ReadAsync(at.Host, resource, next, null, ct);
+            }
+            if (answer.Status == GitHubStatus.RateLimited)
+            {
+                limited = true;
+                if (answer.ResetAt is { } reset && (resetAt == null || reset > resetAt)) resetAt = reset;
+            }
+            if (!answer.Ok) return new(answer.Status, answer.Message);
+            bytes += answer.Bytes;
+            if (answer.ETag != null) seen[url] = new(at.Host, request.Link.BaseRepositoryId, resource.Name, answer.Principal, page, url, answer.ETag, DigestOf(answer.Body!), answer.Body!, answer.Next);
+            else seen.Remove(url);
+            return new(GitHubStatus.Ok, answer.Message, answer.Body, answer.Next, answer.NextRefused);
+        }
+
+        /// <summary>How far a source got that a request did not answer, as a snapshot says it.</summary>
+        private static Listed Short(Got got, string what, IReadOnlyList<JsonElement> items, bool begun)
+        {
+            var (state, reason) = got.Status switch
+            {
+                GitHubStatus.Forbidden => (PrSourceState.Denied, "http403"),
+                GitHubStatus.Unauthorized => (PrSourceState.Denied, "http401"),
+                GitHubStatus.NotFound => (PrSourceState.Denied, "http404"),
+                GitHubStatus.RateLimited or RateLimit => (PrSourceState.RateLimited, RateLimit),
+                GitHubStatus.Offline => (PrSourceState.Offline, "noAnswer"),
+                GitHubStatus.TimedOut => (PrSourceState.Offline, "timedOut"),
+                GitHubStatus.ServerError => (PrSourceState.Offline, "http5xx"),
+                GitHubStatus.TooLarge => (PrSourceState.Truncated, ByteLimit),
+                GitHubStatus.Redirected => (PrSourceState.Unsupported, "redirected"),
+                GitHubStatus.NotAllowed => (PrSourceState.Unsupported, "notAllowed"),
+                RequestLimit or TimeLimit or ByteLimit => (begun ? PrSourceState.Truncated : PrSourceState.NotRead, got.Status),
+                _ => (PrSourceState.Unsupported, "unread"),
+            };
+            return new(state, reason, $"{what} {(begun ? "were not read to the end" : "were not read")}. {got.Message}", items);
+        }
+
+        private static Listed Unread(string what, FormatException ex) => new(PrSourceState.Unsupported, "unread", $"{what} were not read: {ex.Message}", []);
+
+        private static readonly Listed Done = new(PrSourceState.Complete, null, null, []);
+
+        /// <summary>A list, followed to its end or to a limit.</summary>
+        private async Task<Listed> ListAsync(GitHubResource? resource, string what, int? maxPages = null)
+        {
+            var items = new List<JsonElement>();
+            long? total = null;
+            JsonElement? root = null;
+            string? next = null;
+            for (var page = 1; ; page++)
+            {
+                if (page > (maxPages ?? options.MaxPages))
+                    return new(PrSourceState.Truncated, "pageLimit", $"{what} were not read to the end: there are more pages of them than one reading follows.", items, root);
+                var got = await PageAsync(resource, next, page);
+                if (!got.Ok) return Short(got, what, items, page > 1) with { Root = root };
+                using (var doc = JsonDocument.Parse(got.Body!, new JsonDocumentOptions { MaxDepth = 64 }))
+                {
+                    var list = doc.RootElement;
+                    if (resource!.Items != null)
+                    {
+                        if (list.ValueKind != JsonValueKind.Object || !list.TryGetProperty(resource.Items, out var inner))
+                            return new(PrSourceState.Unsupported, "unread", $"{what} were not read: GitHub's answer is not the list that was asked for.", items, root);
+                        if (list.TryGetProperty("total_count", out var count) && count.ValueKind == JsonValueKind.Number && count.TryGetInt64(out var n)) total = n;
+                        root ??= list.Clone();
+                        list = inner;
+                    }
+                    if (list.ValueKind != JsonValueKind.Array) return new(PrSourceState.Unsupported, "unread", $"{what} were not read: GitHub's answer is not a list.", items, root);
+                    items.AddRange(list.EnumerateArray().Select(e => e.Clone()));
+                }
+                if (got.NextRefused)
+                    return new(PrSourceState.Truncated, "nextRefused", $"{what} were not read to the end: the next page GitHub named is not a page of the same list on GitHub's own host, and was not followed.", items, root);
+                if ((next = got.Next) == null) break;
+            }
+            return total > items.Count
+                ? new(PrSourceState.Truncated, "serviceLimit", $"{what} were not read to the end: GitHub counts {total.Value.ToString(CultureInfo.InvariantCulture)} and gave {items.Count.ToString(CultureInfo.InvariantCulture)}.", items, root)
+                : new(PrSourceState.Complete, null, null, items, root);
+        }
+
+        /// <summary>One thing.</summary>
+        private async Task<Listed> ThingAsync(GitHubResource? resource, string what, bool always = false)
+        {
+            var got = await PageAsync(resource, null, 1, always);
+            if (!got.Ok) return Short(got, what, [], false);
+            using var doc = JsonDocument.Parse(got.Body!, new JsonDocumentOptions { MaxDepth = 64 });
+            return doc.RootElement.ValueKind == JsonValueKind.Object ? new(PrSourceState.Complete, null, null, [], doc.RootElement.Clone())
+                : new(PrSourceState.Unsupported, "unread", $"{what} were not read: GitHub's answer is not an object.", []);
+        }
+
+        /// <summary>The items of a list as records; with one that can't be read as one, the whole list is unread.</summary>
+        private static (Listed Listed, List<T> Items) Parsed<T>(Listed listed, string what, Func<JsonElement, T> read)
+        {
+            try { return (listed, [.. listed.Items.Select(read)]); }
+            catch (FormatException ex) { return (Unread(what, ex), []); }
+        }
+
+        private static readonly string[] Worse = [PrSourceState.Denied, PrSourceState.RateLimited, PrSourceState.Offline, PrSourceState.Unsupported, PrSourceState.Truncated, PrSourceState.NotRead];
+
+        /// <summary>How far several things read for one source got together: as far as the one that got least far.</summary>
+        private static Listed Worst(params Listed?[] parts)
+        {
+            foreach (var state in Worse)
+                if (parts.FirstOrDefault(p => p?.State == state) is { } worst) return worst;
+            return Done;
+        }
+
+        private static List<T> Once<T>(IEnumerable<T> items, Func<T, string> key) => [.. items.GroupBy(key, StringComparer.Ordinal).Select(g => g.Last())];
+
+        // ---------------------------------------------------------------- the reading
+
+        private static string LifecycleOf(GitHubPull pull) => pull.Merged == true ? PrLifecycle.Merged : pull.State == "open" ? PrLifecycle.Open : PrLifecycle.Closed;
+
+        /// <summary>Why <paramref name="pull"/> is not the pull request the link names; null when it is.</summary>
+        private string? NotLinked(GitHubPull pull)
+        {
+            var link = request.Link;
+            return pull.Number != link.Number || pull.NodeId != link.NodeId || pull.Base.Repo?.NodeId != link.BaseRepositoryId || pull.Head.Repo?.NodeId != link.HeadRepositoryId
+                || "refs/heads/" + pull.Base.Ref != link.BaseRef || "refs/heads/" + pull.Head.Ref != link.HeadRef
+                ? "The pull request GitHub answered with is not the one the link names: its own id, its number, a repository or a branch differs."
+                : null;
+        }
+
+        private async Task<PrReading> ReadAsync()
+        {
+            var (owner, repo, number) = (at.Owner, at.Repo, at.Number);
+            var pullAt = GitHubEndpoints.Pull(owner, repo, number);
+
+            // ---- the pull request, at the beginning
+            var first = await PageAsync(pullAt, null, 1, always: true);
+            if (!first.Ok) return End(PrReadOutcome.Failed, first.Status, "The pull request was not read. " + first.Message);
+            GitHubPullState pull;
+            try
+            {
+                using var doc = JsonDocument.Parse(first.Body!, new JsonDocumentOptions { MaxDepth = 64 });
+                pull = GitHubReadsJson.Pull(doc.RootElement);
+            }
+            catch (FormatException ex) { return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "The pull request was not read: " + ex.Message); }
+            if (NotLinked(pull.Pull) is { } other) throw new MovedException("identity", other);
+            var (head, @base, lifecycle) = (pull.Pull.Head.Sha, pull.Pull.Base.Sha, LifecycleOf(pull.Pull));
+            if (!GitIds.Full(head) || !GitIds.Full(@base)) return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "The pull request was not read: a commit is not given by its full id.");
+            if (request.Head != null && request.Head != head) throw new MovedException("head", "The pull request's branch is at another commit than the reading was to be of.");
+            if (request.Base != null && request.Base != @base) throw new MovedException("base", "The branch the pull request is into is at another commit than the reading was to be of.");
+            if (lifecycle != PrLifecycle.Open)
+                return End(PrReadOutcome.Ended, lifecycle, lifecycle == PrLifecycle.Merged ? "The pull request was merged." : "The pull request was closed.", lifecycle: lifecycle);
+            repository = pull.Pull.Base.Repo!.Id;
+            void SameHead(string commit, string what)
+            {
+                if (commit != head) throw new MovedException("otherRevision", $"{what} is reported against another commit than the pull request's branch was at when the reading began.");
+            }
+            var details = new List<PrSourceStatus>();
+
+            // ---- the test merge: GitHub's own commit, taken for one of this head and base only when its parents say so
+            PrTestMerge? merge = null;
+            if (pull.MergeCommit is { } mergeCommit)
+            {
+                var commit = await ThingAsync(GitHubEndpoints.Commit(owner, repo, mergeCommit), "The test merge's parents");
+                try
+                {
+                    if (commit.Root is { } c && GitHubReadsJson.Parents(c) is { Count: >= 2 } parents && parents[0] == @base && parents.Contains(head)) merge = new(mergeCommit, parents);
+                }
+                catch (FormatException ex) { commit = Unread("The test merge's parents", ex); }
+                details.Add(commit.As(PrDetail.MergeCommit));
+            }
+
+            // ---- check runs, with the suites they are in and what the failed ones noted
+            var (checksRead, checkRuns) = Parsed(await ListAsync(GitHubEndpoints.CheckRuns(owner, repo, head), "Check runs"), "Check runs", GitHubReadsJson.CheckRun);
+            checkRuns = Once(checkRuns, c => c.Id);
+            foreach (var run in checkRuns) SameHead(run.Commit, "A check run");
+            var (suitesRead, suites) = Parsed(await ListAsync(GitHubEndpoints.CheckSuites(owner, repo, head), "Check suites"), "Check suites", GitHubReadsJson.CheckSuite);
+            foreach (var suite in suites) SameHead(suite.Commit, "A check suite");
+            details.Add(suitesRead.As(PrDetail.CheckSuites));
+            var annotations = new List<GitHubAnnotation>();
+            var noted = checkRuns.Where(c => c.Annotations > 0 && c.Conclusion is PrConclusion.Failure or PrConclusion.TimedOut or PrConclusion.ActionRequired or PrConclusion.Cancelled && long.TryParse(c.Id, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+                .OrderBy(c => c.Id.Length).ThenBy(c => c.Id, StringComparer.Ordinal).ToList();
+            Listed? notes = noted.Count > options.MaxAnnotatedChecks
+                ? new(PrSourceState.Truncated, "checkLimit", "Annotations were read for some of the failed checks only: there are more of those than one reading reads annotations for.", [])
+                : null;
+            foreach (var run in noted.Take(options.MaxAnnotatedChecks))
+            {
+                var (read, found) = Parsed(await ListAsync(GitHubEndpoints.Annotations(owner, repo, long.Parse(run.Id, CultureInfo.InvariantCulture)), "Annotations", maxPages: 1), "Annotations", a => GitHubReadsJson.Annotation(run.Id, a, options.MaxBody));
+                annotations.AddRange(found);
+                notes = Worst(notes, read);
+            }
+            details.Add((notes ?? Done).As(PrDetail.Annotations));
+
+            // ---- commit statuses: every one, and which of them is the latest of its context
+            var (statusesRead, statuses) = Parsed(await ListAsync(GitHubEndpoints.Statuses(owner, repo, head), "Commit statuses"), "Commit statuses", GitHubReadsJson.CommitStatus);
+            statuses = Once(statuses, s => s.Id);
+            var combined = await ListAsync(GitHubEndpoints.CombinedStatus(owner, repo, head), "The latest commit statuses");
+            var (combinedRead, latest) = Parsed(combined, "The latest commit statuses", GitHubReadsJson.CommitStatus);
+            try
+            {
+                if (combined.Root is { } said && GitHubReadsJson.Commit(said, "sha") is { } of) SameHead(of, "The combined status");
+            }
+            catch (FormatException ex) { combinedRead = Unread("The latest commit statuses", ex); }
+            details.Add(combinedRead.As(PrDetail.CombinedStatus));
+            if (combinedRead.Whole)
+            {
+                var effective = latest.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+                if (statusesRead.Whole && effective.Any(id => statuses.All(s => s.Id != id)))
+                    statusesRead = new(PrSourceState.Truncated, "serviceLimit", "Commit statuses were not read to the end: the latest of a context is not among the ones GitHub listed.", []);
+                statuses = [.. statuses.Select(s => s with { Effective = effective.Contains(s.Id) })];
+            }
+            statusesRead = Worst(statusesRead, combinedRead);
+
+            // ---- workflow runs, by the ids GitHub's own list of the commit's runs gives: each go that is read, and its jobs
+            var (runsRead, listedRuns) = Parsed(await ListAsync(GitHubEndpoints.ActionsRuns(owner, repo, head), "Workflow runs"), "Workflow runs", GitHubReadsJson.WorkflowRun);
+            listedRuns = Once(listedRuns, r => r.RunId);
+            var actions = new List<Listed?> { runsRead };
+            var attempts = new List<GitHubWorkflowRun>();
+            var jobs = new List<GitHubJob>();
+            if (listedRuns.Count > options.MaxRuns)
+                actions.Add(new(PrSourceState.Truncated, "runLimit", "Workflow runs were not all read: there are more of them than one reading reads the goes and jobs of.", []));
+            foreach (var listed in listedRuns.Take(options.MaxRuns))
+            {
+                SameHead(listed.Commit, "A workflow run");
+                if (!long.TryParse(listed.RunId, NumberStyles.None, CultureInfo.InvariantCulture, out var runId)) continue;
+                var goes = new List<GitHubWorkflowRun>();
+                var now = await ThingAsync(GitHubEndpoints.ActionsRun(owner, repo, runId), "A workflow run");
+                var (nowRead, nowRuns) = Parsed(now with { Items = now.Root is { } r ? [r] : [] }, "A workflow run", GitHubReadsJson.WorkflowRun);
+                actions.Add(nowRead);
+                var current = nowRuns.FirstOrDefault(r => r.RunId == listed.RunId) ?? listed;
+                SameHead(current.Commit, "A workflow run");
+                goes.Add(current);
+                var from = Math.Max(1, current.Attempt - options.MaxAttemptsPerRun + 1);
+                if (from > 1) actions.Add(new(PrSourceState.Truncated, "attemptLimit", "A workflow run was gone at more often than one reading reads the goes of: the earliest were not read.", []));
+                for (var n = current.Attempt - 1; n >= from; n--)
+                {
+                    var earlier = await ThingAsync(GitHubEndpoints.ActionsAttempt(owner, repo, runId, n), "An earlier go at a workflow run");
+                    var (earlierRead, found) = Parsed(earlier with { Items = earlier.Root is { } e ? [e] : [] }, "An earlier go at a workflow run", GitHubReadsJson.WorkflowRun);
+                    actions.Add(earlierRead);
+                    goes.AddRange(found.Where(f => f.RunId == listed.RunId && f.Attempt == n));
+                }
+                foreach (var go in goes)
+                {
+                    var (jobsRead, found) = Parsed(await ListAsync(GitHubEndpoints.ActionsJobs(owner, repo, runId, go.Attempt), "The jobs of a workflow run"), "The jobs of a workflow run", GitHubReadsJson.Job);
+                    actions.Add(jobsRead);
+                    jobs.AddRange(found.Where(j => j.RunId == go.RunId && j.Attempt == go.Attempt));
+                }
+                attempts.AddRange(goes);
+            }
+            attempts = Once(attempts, a => a.RunId + "\n" + a.Attempt.ToString(CultureInfo.InvariantCulture));
+            jobs = Once(jobs, j => j.Id);
+            var actionsRead = Worst([.. actions]);
+
+            // ---- reviews, comments on lines, the conversation
+            var (reviewsRead, reviews) = Parsed(await ListAsync(GitHubEndpoints.Reviews(owner, repo, number), "Reviews"), "Reviews", r => GitHubReadsJson.Review(r, options.MaxBody));
+            reviews = Once(reviews, r => r.Id);
+            var (commentsRead, comments) = Parsed(await ListAsync(GitHubEndpoints.ReviewComments(owner, repo, number), "Comments on lines"), "Comments on lines", c => GitHubReadsJson.ReviewComment(c, options.MaxBody));
+            comments = Once(comments, c => c.Id);
+            var (talkRead, talk) = Parsed(await ListAsync(GitHubEndpoints.Conversation(owner, repo, number), "Comments in the conversation"), "Comments in the conversation", c => GitHubReadsJson.Comment(c, options.MaxBody));
+            talk = Once(talk, c => c.Id);
+
+            // ---- review threads
+            var (threadsRead, threads) = await ThreadsAsync(comments);
+
+            // ---- what the branch requires
+            var (policyRead, policy) = await PolicyAsync(request.Link.BaseRef["refs/heads/".Length..]);
+
+            // ---- the pull request, at the end
+            var last = await PageAsync(pullAt, null, 1, always: true);
+            if (!last.Ok) return End(PrReadOutcome.Failed, last.Status, "The pull request could not be read again at the end, so what was read between is not known to be of one state. " + last.Message);
+            GitHubPull after;
+            try
+            {
+                using var doc = JsonDocument.Parse(last.Body!, new JsonDocumentOptions { MaxDepth = 64 });
+                after = GitHubReadsJson.Pull(doc.RootElement).Pull;
+            }
+            catch (FormatException ex) { return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "The pull request was not read again at the end: " + ex.Message); }
+            if (NotLinked(after) is { } changed) throw new MovedException("identity", changed);
+            if (after.Head.Sha != head) throw new MovedException("head", "The pull request's branch was pushed to while it was read.");
+            if (after.Base.Sha != @base) throw new MovedException("base", "The branch the pull request is into moved while it was read.");
+            if (LifecycleOf(after) != lifecycle || after.Draft != pull.Pull.Draft) throw new MovedException("lifecycle", "The pull request was closed, merged, or made a draft or ready while it was read.");
+
+            // ---- one snapshot
+            var jobOf = jobs.ToDictionary(j => j.Id, StringComparer.Ordinal);
+            IReadOnlyList<PrSourceStatus> sources =
+            [
+                new(PrSource.Pull, PrSourceState.Complete, null, null), checksRead.As(PrSource.Checks), statusesRead.As(PrSource.Statuses), actionsRead.As(PrSource.Actions), reviewsRead.As(PrSource.Reviews),
+                commentsRead.As(PrSource.ReviewComments), talkRead.As(PrSource.Conversation), threadsRead.As(PrSource.Threads), policyRead.As(PrSource.Policy),
+                request.Project != null ? new(PrSource.ProjectList, PrSourceState.Complete, null, null) : new(PrSource.ProjectList, PrSourceState.NotRead, "noList", "The project keeps no list of the checks it expects."),
+            ];
+            var snapshot = PrSnapshot.Of(request.Link.Fingerprint, head, @base, merge, lifecycle, pull.Pull.Draft, sources,
+                [.. reviews.Select(r => new PrApproval(r.Id, r.Author.Id, r.State, r.Commit))],
+                [
+                    .. checkRuns.Select(c => jobOf.GetValueOrDefault(c.Id) is { } job
+                        ? new PrCheck(PrCheckSource.CheckRun, c.Id, c.Producer, c.Name, c.Commit, c.Status, c.Conclusion, job.RunId, job.Attempt)
+                        : new PrCheck(PrCheckSource.CheckRun, c.Id, c.Producer, c.Name, c.Commit, c.Status, c.Conclusion, null, null)),
+                    .. statuses.Select(s => new PrCheck(PrCheckSource.CommitStatus, s.Id, s.Producer, s.Context, head, s.Status, s.Conclusion, null, null)),
+                ],
+                [.. attempts.Select(a => new PrRunAttempt(a.RunId, a.Attempt, a.Workflow, a.Event, a.Commit, a.Status, a.Conclusion))],
+                [.. threads.Select(t => new PrThread(t.Id, t.Version, t.Resolved, t.Outdated))],
+                request.Sequence, client.Time.GetUtcNow().UtcDateTime, request.Project?.Digest);
+            if (snapshot.Problem != null) return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "What GitHub answered does not come to a whole snapshot, and none was made of it.");
+            var observation = new PrObservation(pull, checkRuns, suites, annotations, statuses, attempts, jobs, reviews, comments, talk, threads, policy, request.Project, details);
+
+            // Kept under the reading's number: when a later reading was kept already, this one came late and is not gone by.
+            return reads.Store.Save(request.Link.Fingerprint, request.Sequence, [.. seen.Values]) switch
+            {
+                null => End(PrReadOutcome.Read, "read", "The pull request was read.", snapshot, observation, lifecycle),
+                IGitHubPageStore.Late => End(PrReadOutcome.Late, IGitHubPageStore.Late, "A later reading of the pull request was kept before this one ended. This one is not gone by.", lifecycle: lifecycle),
+                var code => End(PrReadOutcome.NotKept, code, "What was read could not be kept in the journal, so it is not gone by.", lifecycle: lifecycle),
+            };
+        }
+
+        // ---------------------------------------------------------------- review threads
+
+        private static string VersionOf(IReadOnlyList<string> ids, int? total, IReadOnlyDictionary<string, GitHubReviewComment> comments) => Canonical.Digest("prThread", new JsonObject
+        {
+            ["total"] = total,
+            ["comments"] = new JsonArray([.. ids.Order(StringComparer.Ordinal).Select(id => (JsonNode)new JsonObject
+            {
+                ["id"] = id, ["body"] = comments.GetValueOrDefault(id)?.Body.Digest, ["updatedAt"] = comments.GetValueOrDefault(id)?.UpdatedAt is { } at ? FactRules.Time(at) : null,
+            })]),
+        });
+
+        private async Task<(Listed, List<GitHubThread>)> ThreadsAsync(List<GitHubReviewComment> comments)
+        {
+            const string what = "Review threads";
+            var byId = comments.ToDictionary(c => c.Id, StringComparer.Ordinal);
+            // Without GitHub's word on them, the threads are the ones the comments make, and whether each is resolved or outdated is not known.
+            List<GitHubThread> Unknown() =>
+            [
+                .. comments.Where(c => c.InReplyTo == null).Select(root =>
+                {
+                    IReadOnlyList<string> ids = [root.Id, .. comments.Where(c => c.InReplyTo == root.Id).Select(c => c.Id)];
+                    return new GitHubThread("comment:" + root.Id, root.Id, ids, null, null, VersionOf(ids, null, byId));
+                }),
+            ];
+            if (!options.ReviewThreads) return (new(PrSourceState.Unsupported, "notAsked", "Review threads were not asked for: asking GitHub's GraphQL API is turned off, so whether each is resolved is not known.", []), Unknown());
+
+            var threads = new List<GitHubThread>();
+            Listed Cut(string state, string reason, string why) => new(state, reason, why, []);
+            string? after = null;
+            long? total = null;
+            for (var page = 1; ; page++)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (page > options.MaxPages) return (Cut(PrSourceState.Truncated, "pageLimit", "Review threads were not read to the end: there are more pages of them than one reading follows."), threads);
+                if (Halt() is { } halt) return (Short(new(halt, Words(halt)), what, [], page > 1), page > 1 ? threads : Unknown());
+                requests++;
+                var answer = await client.ReviewThreadsAsync(at.Host, at.Owner, at.Repo, at.Number, after, ct);
+                if (answer.Status == GitHubStatus.Unauthorized && !answer.Authenticated)
+                {
+                    requests--;   // nothing was sent
+                    return (Cut(PrSourceState.Unsupported, "noCredential", "Review threads were not asked for: GitHub answers that only to someone signed in, and no credential is stored. Whether each is resolved is not known."), Unknown());
+                }
+                if (answer.Status == GitHubStatus.NotAllowed) requests--;
+                if (answer.Status == GitHubStatus.RateLimited)
+                {
+                    limited = true;
+                    if (answer.ResetAt is { } reset && (resetAt == null || reset > resetAt)) resetAt = reset;
+                }
+                if (!answer.Ok) return (Short(new(answer.Status, answer.Message), what, [], page > 1), page > 1 ? threads : Unknown());
+                bytes += answer.Bytes;
+                try
+                {
+                    using var doc = JsonDocument.Parse(answer.Body!, new JsonDocumentOptions { MaxDepth = 64 });
+                    var root = GitHubReadsJson.Thing(doc.RootElement);
+                    var errors = GitHubReadsJson.List(root, "errors").ToList();
+                    if (errors.Count > 0)
+                    {
+                        var often = errors.Any(e => e.ValueKind == JsonValueKind.Object && GitHubReadsJson.Word(e, "type") == "RATE_LIMITED");
+                        if (often) limited = true;
+                        return (often ? Cut(PrSourceState.RateLimited, RateLimit, "Review threads were not read: GitHub was asked too often.")
+                            : Cut(PrSourceState.Unsupported, "graphqlErrors", "Review threads were not read: GitHub's GraphQL API answered with errors. Whether each is resolved is not known."), page > 1 ? threads : Unknown());
+                    }
+                    var found = GitHubReadsJson.Object(root, "data") is { } data && GitHubReadsJson.Object(data, "repository") is { } repository && GitHubReadsJson.Object(repository, "pullRequest") is { } pr ? pr : (JsonElement?)null;
+                    if (found is not { } pullRequest)
+                        return (Cut(PrSourceState.Denied, "notVisible", "Review threads were not read: GitHub's GraphQL API shows no such pull request to this credential."), page > 1 ? threads : Unknown());
+                    if (GitHubReadsJson.Word(pullRequest, "id") != request.Link.NodeId) throw new MovedException("identity", "The pull request GitHub's GraphQL API answered for is not the one the link names.");
+                    var list = GitHubReadsJson.Object(pullRequest, "reviewThreads") ?? throw new FormatException("GitHub's answer leaves out \"reviewThreads\", or gives it as something else.");
+                    total = GitHubReadsJson.Int(list, "totalCount") ?? total;
+                    foreach (var node in GitHubReadsJson.List(list, "nodes"))
+                    {
+                        var inside = GitHubReadsJson.Object(node, "comments");
+                        IReadOnlyList<string> ids = inside is { } c ? [.. GitHubReadsJson.List(c, "nodes").Select(n => GitHubReadsJson.IdOrNull(n, "databaseId")).OfType<string>()] : [];
+                        threads.Add(new(GitHubReadsJson.Id(node, "id"), ids.FirstOrDefault(), ids, GitHubReadsJson.Bool(node, "isResolved"), GitHubReadsJson.Bool(node, "isOutdated"),
+                            VersionOf(ids, inside is { } counted ? GitHubReadsJson.Int(counted, "totalCount") : null, byId)));
+                    }
+                    var info = GitHubReadsJson.Object(list, "pageInfo");
+                    after = info is { } i && GitHubReadsJson.Bool(i, "hasNextPage") == true ? GitHubReadsJson.Word(i, "endCursor") : null;
+                    if (info is { } more && GitHubReadsJson.Bool(more, "hasNextPage") == true && after == null) return (Cut(PrSourceState.Truncated, "nextRefused", "Review threads were not read to the end: GitHub said there are more and not where."), Once(threads, t => t.Id));
+                }
+                catch (FormatException ex) { return (Unread(what, ex), Unknown()); }
+                if (after == null) break;
+            }
+            threads = Once(threads, t => t.Id);
+            return (total > threads.Count ? Cut(PrSourceState.Truncated, "serviceLimit", $"Review threads were not read to the end: GitHub counts {total.Value.ToString(CultureInfo.InvariantCulture)} and gave {threads.Count.ToString(CultureInfo.InvariantCulture)}.") : Done, threads);
+        }
+
+        // ---------------------------------------------------------------- what the branch requires
+
+        private async Task<(Listed, GitHubHostPolicy?)> PolicyAsync(string branch)
+        {
+            const string what = "What GitHub requires of the branch";
+            var checks = new List<GitHubRequiredCheck>();
+            var types = new List<string>();
+            bool? isProtected = null, strict = null;
+            int? approvals = null;
+            static string? App(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var id) && id > 0 ? id.ToString(CultureInfo.InvariantCulture) : null;
+            void Approvals(int? n) => approvals = n == null ? approvals : Math.Max(approvals ?? 0, n.Value);
+            void Strict(bool? s) => strict = s == null ? strict : strict == true || s.Value;
+
+            var rules = await ListAsync(GitHubEndpoints.BranchRules(at.Owner, at.Repo, branch), "The rules that apply to the branch");
+            var about = await ThingAsync(GitHubEndpoints.Branch(at.Owner, at.Repo, branch), "The branch");
+            Listed? protection = null;
+            try
+            {
+                foreach (var rule in rules.Items)
+                {
+                    var type = GitHubText.Plain(GitHubReadsJson.Word(rule, "type"), 100) ?? GitHubAuthor.Unknown;
+                    if (!types.Contains(type) && types.Count < 100) types.Add(type);
+                    if (GitHubReadsJson.Object(rule, "parameters") is not { } parameters) continue;
+                    if (type == "required_status_checks")
+                    {
+                        Strict(GitHubReadsJson.Bool(parameters, "strict_required_status_checks_policy"));
+                        checks.AddRange(GitHubReadsJson.List(parameters, "required_status_checks").Select(c => new GitHubRequiredCheck(GitHubText.Line(GitHubReadsJson.Word(c, "context"), "(no name)"), App(c, "integration_id"), "rules")));
+                    }
+                    else if (type == "pull_request") Approvals(GitHubReadsJson.Int(parameters, "required_approving_review_count"));
+                }
+                if (about.Root is { } b)
+                {
+                    isProtected = GitHubReadsJson.Bool(b, "protected");
+                    if (isProtected == null) about = new(PrSourceState.Unsupported, "unread", $"{what} was not read: GitHub's answer doesn't say whether the branch is protected.", []);
+                }
+                if (isProtected == true)
+                {
+                    protection = await ThingAsync(GitHubEndpoints.Protection(at.Owner, at.Repo, branch), "The branch's protection");
+                    if (protection.Root is { } p)
+                    {
+                        if (GitHubReadsJson.Object(p, "required_status_checks") is { } required)
+                        {
+                            Strict(GitHubReadsJson.Bool(required, "strict"));
+                            var named = GitHubReadsJson.List(required, "checks").Select(c => new GitHubRequiredCheck(GitHubText.Line(GitHubReadsJson.Word(c, "context"), "(no name)"), App(c, "app_id"), "protection")).ToList();
+                            checks.AddRange(named.Count > 0 ? named : GitHubReadsJson.List(required, "contexts").Where(c => c.ValueKind == JsonValueKind.String).Select(c => new GitHubRequiredCheck(GitHubText.Line(c.GetString(), "(no name)"), null, "protection")));
+                        }
+                        if (GitHubReadsJson.Object(p, "required_pull_request_reviews") is { } reviews) Approvals(GitHubReadsJson.Int(reviews, "required_approving_review_count"));
+                    }
+                }
+            }
+            catch (FormatException ex) { return (Unread(what, ex), null); }
+            var read = Worst(rules, about, protection);
+            // What is said here is what was read. When not all of it was, the source says so, and nothing is taken to be all GitHub requires.
+            var policy = new GitHubHostPolicy(isProtected, [.. checks.Distinct().Take(500)], strict, approvals, types);
+            return (read.Whole ? read : read with { Why = $"{what} is not known. {read.Why}" }, policy);
+        }
+    }
 }
