@@ -707,10 +707,12 @@ public class EngineeringApplicationFactsTests
     }
 
     [Fact]
-    public void A_text_too_long_to_keep_and_not_said_to_be_cut_is_refused_as_before()
+    public void A_text_too_long_to_keep_and_not_said_to_be_cut_is_refused()
     {
-        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Cut(Long, null, n => n["assertions"]![1]!.AsObject().Remove("cut")).ToJsonString())));
-        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Cut(Long, null).ToJsonString())));
+        // Too long to keep whole is more than 262144 characters as it is written (it was 4000, as every other text of a record still is).
+        var tooLong = new string('x', 262143);
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Cut(tooLong, null, n => n["assertions"]![1]!.AsObject().Remove("cut")).ToJsonString())));
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Cut(tooLong, null).ToJsonString())));
         // Saying it was cut doesn't let the beginning be longer than anything kept may be.
         Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Cut(Long[..3999], Whole(5000, Sha(Long))).ToJsonString())));
         Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Cut(Long, Whole(5001, Sha(Long + "!"))).ToJsonString())));
@@ -837,5 +839,123 @@ public class EngineeringApplicationFactsTests
         var e = FactFixtures.Evidence();
         foreach (var made in new[] { e with { Purpose = Bad }, e with { Completion = Bad }, e with { Cleanup = Bad }, e with { Says = [Bad] } })
             Clean(made.Problem);
+    }
+
+    // ---- a value seen that is long ----
+
+    /// <summary>The fixture with json.code seen as <paramref name="actual"/>, and whatever else is changed.</summary>
+    private static JsonObject Seeing(JsonNode? actual, Action<JsonObject>? more = null)
+    {
+        var node = FactFixtures.Node(FactFixtures.FailedEvidence);
+        node["assertions"]![1]!["actual"] = actual;
+        more?.Invoke(node);
+        return node;
+    }
+
+    /// <summary>A list of rows, each with a note, that is at least <paramref name="characters"/> long as it is written in the canonical form.</summary>
+    private static JsonArray Rows(int characters)
+    {
+        var rows = new JsonArray();
+        for (var (i, written) = (0, 2); written < characters; i++)
+        {
+            var row = new JsonObject { ["id"] = i, ["room"] = "r" + i % 7, ["note"] = new string((char)('a' + i % 26), 400), ["from"] = "2030-01-15T08:00:00Z" };
+            rows.Add(row);
+            written += Canonical.Text(row).Length + 1;
+        }
+        return rows;
+    }
+
+    [Fact]
+    public void What_a_driver_read_whole_is_kept_whole_where_it_is_a_list_of_many_rows()
+    {
+        // Some tens of rows, or one row with a long note in it, are more than any other text of a record may be;
+        // what was seen has to be kept whole all the same, or what it comes to can't be worked out from it again.
+        var rows = Rows(200 * 1024);
+        var written = Canonical.Text(rows);
+        Assert.InRange(written.Length, 200 * 1024, 201 * 1024);
+
+        var e = FactFixtures.Whole(AppEvidence.Read(Seeing(rows.DeepClone()).ToJsonString()));
+        Assert.Null(e.Problem);
+        var seen = e.Assertions.Single(a => a is { Step: "contained", Id: "json.code" });
+        Assert.Equal(written, seen.Actual);
+        Assert.Null(seen.Cut);
+
+        // Written and read again it is the same evidence, value for value.
+        var again = FactFixtures.Whole(AppEvidence.Read(e.ToJson().ToJsonString()));
+        Assert.Equal(e.Fingerprint, again.Fingerprint);
+        Assert.Equal(written, again.Assertions.Single(a => a is { Step: "contained", Id: "json.code" }).Actual);
+        // And one row more or less is other evidence.
+        var fewer = (JsonArray)rows.DeepClone();
+        fewer.RemoveAt(fewer.Count - 1);
+        Assert.NotEqual(e.Fingerprint, Fingerprint(Seeing(fewer)));
+
+        // A long text is kept whole likewise, with nothing said to be cut; and an object.
+        var text = new string('x', 200 * 1024);
+        var whole = FactFixtures.Whole(AppEvidence.Read(Seeing(text).ToJsonString())).Assertions.Single(a => a.Id == "json.code");
+        Assert.Equal((text, (AppCut?)null), (whole.ActualText, whole.Cut));
+        Assert.Null(FactFixtures.Whole(AppEvidence.Read(Seeing(new JsonObject { ["rows"] = rows.DeepClone(), ["count"] = rows.Count }).ToJsonString())).Problem);
+
+        // A number in it is still kept by its digits, 28 at most: one of more is refused however long the list may be.
+        var odd = (JsonArray)rows.DeepClone();
+        odd[3]!["id"] = JsonNode.Parse("12345678901234567890123456789");
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Seeing(odd).ToJsonString())));
+    }
+
+    [Fact]
+    public void What_was_seen_is_262144_characters_at_most_as_it_is_written_and_every_other_text_4000()
+    {
+        // As it is written in the canonical form, quotes counted: 262144 is kept and one more is not, and why says the number.
+        Assert.Null(FactFixtures.Whole(AppEvidence.Read(Seeing(new string('x', 262142)).ToJsonString())).Problem);
+        var over = AppEvidence.Read(Seeing(new string('x', 262143)).ToJsonString());
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(over));
+        Assert.Contains("262144", over.Why);
+        Assert.Contains("actual", over.Why);
+        // A list likewise: its brackets, commas and quotes are counted.
+        Assert.Null(FactFixtures.Whole(AppEvidence.Read(Seeing(new JsonArray(new string('x', 262140))).ToJsonString())).Problem);
+        var list = AppEvidence.Read(Seeing(new JsonArray(new string('x', 262141))).ToJsonString());
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(list));
+        Assert.Contains("262144", list.Why);
+        Assert.True(over.Why!.Length < 1000 && list.Why!.Length < 1000);   // why it is refused doesn't repeat it
+
+        // What the scenario expects comes from the approved scenario, where nothing is longer than 4000: it keeps that.
+        Assert.Null(FactFixtures.Whole(AppEvidence.Read(Seeing(null, n => n["assertions"]![1]!["expected"] = new string('x', 3998)).ToJsonString())).Problem);
+        var expected = AppEvidence.Read(Seeing(null, n => n["assertions"]![1]!["expected"] = new string('x', 3999)).ToJsonString());
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(expected));
+        Assert.Contains("4000", expected.Why);
+        // So does every other text of the record.
+        foreach (var name in new[] { "evidenceId", "run", "task", "attempt", "invocation" })
+            Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Seeing(null, n => n[name] = new string('x', 4001)).ToJsonString())));
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Seeing(null, n => n["artifacts"]![0]!["id"] = new string('x', 4001)).ToJsonString())));
+
+        // And the beginning of a text that is said to be cut is still what is shown of it: 3992 to 4000, and no more.
+        Assert.Null(FactFixtures.Whole(AppEvidence.Read(Cut(Full, Whole(300000, Sha(Long))).ToJsonString())).Problem);
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Cut(Long[..3999], Whole(300000, Sha(Long))).ToJsonString())));
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(Cut(new string('x', 200000), Whole(300000, Sha(Long))).ToJsonString())));
+    }
+
+    [Fact]
+    public void A_file_of_evidence_is_four_mebibytes_at_most_whatever_is_in_it()
+    {
+        // Many things seen, each long and each within what one may be.
+        JsonObject Many(int things) => Seeing(null, n =>
+        {
+            for (var i = 0; i < things; i++)
+            {
+                var more = n["assertions"]![1]!.DeepClone();
+                (more["id"], more["ordinal"], more["actual"]) = ("json.n" + i, 10 + i, new string('x', 250 * 1024));
+                n["assertions"]!.AsArray().Add(more);
+            }
+        });
+
+        var under = Many(16).ToJsonString();
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(under), 4000 * 1024, 4 * 1024 * 1024);
+        Assert.Equal(20, FactFixtures.Whole(AppEvidence.Read(under)).Assertions.Count);
+
+        var over = Many(17).ToJsonString();
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(over) > 4 * 1024 * 1024);
+        var read = AppEvidence.Read(over);
+        Assert.Equal(FactProblem.NotJson, FactFixtures.RefusedFor(read));
+        Assert.Contains("4194304", read.Why);   // why says how large a record's file may be
+        Assert.True(read.Why!.Length < 1000);
     }
 }
