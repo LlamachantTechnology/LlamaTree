@@ -475,17 +475,24 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         Assert.Equal(AppSessionReason.NoTarget, await ReasonAsync(Unread(Approved(), p => p with { Launch = p.Launch with { Arguments = [.. p.Launch.Arguments.Select(a => a.StartsWith("{copy}/", StringComparison.Ordinal) ? theirs : a)] } })));
         // A store outside the session's folder, by its whole path, alone or behind a switch.
         Assert.Equal(AppSessionReason.OutputOutsideRoot, await ReasonAsync(Approved(Launch(a => a == "{store}" ? elsewhere : a))));
-        Assert.Equal(AppSessionReason.OutputOutsideRoot, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("-p:OutDir=" + elsewhere))));
-        Assert.Equal(AppSessionReason.OutputOutsideRoot, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("-o:" + elsewhere))));
-        Assert.Equal(AppSessionReason.OutputOutsideRoot, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("/out:" + elsewhere))));
+        // What a builder is told to write elsewhere, behind a switch. Whoever reads the trusted profiles now lets a runtime be given only the switches it
+        // knows for it, and refuses each of these when the profiles are read. The session holds a profile to the same rules itself, so one from trusted
+        // profiles made without that reader is refused by it under the same word; that such an argument leads out of the session's folder is the
+        // session's own to see, and is seen below, where the arguments are looked at one by one (Outside).
+        foreach (var (argument, word) in new[] { ("-p:OutDir=" + elsewhere, AppRefused.Shell), ("-o:" + elsewhere, AppRefused.LaunchTarget), ("/out:" + elsewhere, AppRefused.Shell) })
+        {
+            Assert.Equal(word, AppSpecs.Refused(AppTrusted.Read(Written(p => p["build"]!["arguments"]!.AsArray().Add(argument)).ToJsonString())));
+            Assert.Equal(word, await ReasonAsync(Unread(Approved(), p => p with { Build = p.Build! with { Arguments = [.. p.Build.Arguments, argument] } })));
+        }
         // A file of more arguments, which nobody approved the contents of, is refused at every layer. Whoever reads the trusted
         // profiles refuses to read such a profile at all. The session holds every profile to the same rule itself, here one from
         // trusted profiles made without that reader, so nothing depends on a profile having come through it. And what the reader
-        // has no rule for (the same file named behind a switch) the session refuses as its own; an argument that begins "@" only
+        // refuses too (the same file named behind a switch) the session refuses under the same word; an argument that begins "@" only
         // once it is filled in is held to that by Outside, below.
         Assert.Equal(AppRefused.Shell, AppSpecs.Refused(AppTrusted.Read(Written(p => p["build"]!["arguments"]!.AsArray().Add("@{copy}/build.rsp")).ToJsonString())));
         Assert.Equal(AppRefused.Shell, await ReasonAsync(Unread(Approved(), p => p with { Build = p.Build! with { Arguments = [.. p.Build.Arguments, "@{copy}/build.rsp"] } })));
-        Assert.Equal(AppSessionReason.ResponseFile, await ReasonAsync(Approved(p => p["build"]!["arguments"]!.AsArray().Add("-rsp:{copy}/build.rsp"))));
+        Assert.Equal(AppRefused.Shell, AppSpecs.Refused(AppTrusted.Read(Written(p => p["build"]!["arguments"]!.AsArray().Add("-rsp:{copy}/build.rsp")).ToJsonString())));
+        Assert.Equal(AppRefused.Shell, await ReasonAsync(Unread(Approved(), p => p with { Build = p.Build! with { Arguments = [.. p.Build.Arguments, "-rsp:{copy}/build.rsp"] } })));
         // Nothing to say where it listens in: a port that answers says nothing of who answers.
         Assert.Equal(AppSessionReason.NoPrivateChannel, await ReasonAsync(Approved(Launch(a => a == "{ready}" ? "{store}/said.json" : a))));
 
@@ -1483,7 +1490,10 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
     /// the same folder (so nothing a test does to its own window, files made to fail included, is in its way).
     /// </summary>
     private JournalWrite Lease() => lease ??= new JournalWrite(Under: new EngineeringJournal(Path.Combine(temp.Path, "data"), "sessions-test")
-        .Acquire("run-1", "a-test-host", TimeSpan.FromSeconds(EngineeringJournal.MaxLeaseSeconds)).Lease ?? throw new InvalidOperationException("The test's journal gave no lease."));
+        .Acquire(JournalLeases.Run("run-1"), "a-test-host", TimeSpan.FromSeconds(EngineeringJournal.MaxLeaseSeconds), LeaseSecret).Lease ?? throw new InvalidOperationException("The test's journal gave no lease."));
+
+    /// <summary>What the test's host holds its lease by: long enough, and of enough different characters, for the journal to take.</summary>
+    private const string LeaseSecret = "a-test-host keeps this: 0123456789 ABCDEFGHIJKLMNOP";
 
     /// <summary>A go for a candidate, under a reservation and the lease of whoever asks. Each reservation is for a go of its own: the journal keeps one for one need.</summary>
     private async Task<AppSessionRequest> CandidateAsync(string reservation, string variant = "correction") =>

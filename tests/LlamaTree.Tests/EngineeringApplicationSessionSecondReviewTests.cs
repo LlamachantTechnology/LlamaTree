@@ -590,11 +590,24 @@ public partial class EngineeringApplicationSessionTests
         // A lease the journal doesn't know as the caller's (another holder's name, or a number it had before): the session takes nobody's word for
         // it and asks the journal, which refuses, and the go stays reserved and unstarted.
         var held = request.Under!.Under!;
-        foreach (var notTheirs in new[] { held with { Holder = "someone-else" }, held with { Epoch = held.Epoch + 7 }, new JournalLease("a-lease-nobody-took", held.Holder, held.Epoch) })
+        foreach (var notTheirs in new[] { held with { Holder = "someone-else" }, held with { Epoch = held.Epoch + 7 } })
         {
             var refused = await RefusedAsync(host, request with { Under = new JournalWrite(Under: notTheirs) });
             Assert.Equal((AppSessionReason.NotReserved, InvocationState.Reserved), (refused.Reason, Kept()));
             Assert.Contains(JournalCode.LeaseLost, refused.Why);
+        }
+
+        // A lease by another name than the run's own ("run." and the run's id) is leave for none of the run's goes, whoever holds it: one nobody took, the
+        // lease of another run, which the caller really holds, and the run's id alone. The session says so itself, before anything is copied or built.
+        var anothers = journal.Acquire(JournalLeases.Run("run-2"), "a-test-host", TimeSpan.FromSeconds(60), LeaseSecret).Lease!;
+        foreach (var misnamed in new[] { new JournalLease("a-lease-nobody-took", held.Holder, held.Epoch), anothers, held with { Name = "run-1" }, held with { Name = "RUN.run-1" } })
+        {
+            var refused = await RefusedAsync(host, request with { Under = new JournalWrite(Under: misnamed) });
+            Assert.Equal((AppSessionReason.NotReserved, InvocationState.Reserved), (refused.Reason, Kept()));
+            Assert.Contains("\"run.run-1\"", refused.Why);
+            Assert.Contains($"\"{misnamed.Name}\"", refused.Why);
+            Assert.DoesNotContain(JournalCode.LeaseLost, refused.Why);
+            Assert.Null(refused.Build);
         }
 
         // Under the lease its caller holds, it is started, and the journal has it as started.
