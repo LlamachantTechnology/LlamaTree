@@ -551,21 +551,34 @@ internal sealed class EngineeringJournal
     private static bool Line(string? text, int max) => Plain(text, max) && !string.IsNullOrWhiteSpace(text);
 
     /// <summary>Whether words a caller made up have the shape of a credential, by the wider look that free words get (<see cref="JournalSecrets.InWords"/>).</summary>
-    private static bool SecretWords(string? words) => JournalSecrets.InWords(words);
+    private static bool SecretWords(string? words) => words is { Length: > MaxLooked } || JournalSecrets.InWords(words);
 
-    // (A shape only, for the tests of how long a look takes: nothing is refused by it yet.)
+    /// <summary>
+    /// The longest text the journal looks through for a credential's shape. Nothing it keeps is a tenth as long
+    /// (a name, a reason, a cursor's value, an id, a digest), so a longer text is refused whatever is in it, and is
+    /// refused before it is looked through: as <see cref="JournalCode.Sensitive"/>, which is the refusal that keeps
+    /// nothing of it and quotes nothing of it.
+    /// </summary>
     public const int MaxLooked = 8192;
 
     /// <summary>What a host answered, as it is kept: a status and a short word. Never a body.</summary>
     private static bool Answer(string text) => text.Length is > 0 and <= JournalState.MaxAnswer && !string.IsNullOrWhiteSpace(text) && text.All(c => char.IsAsciiLetterOrDigit(c) || c is ' ' or '_' or '.' or ':' or '-' or '/' or '(' or ')');
 
     /// <summary>Whether anything in <paramref name="texts"/> has the shape of a credential.</summary>
-    private static bool Secret(params string?[] texts) => texts.Any(JournalSecrets.In);
+    private static bool Secret(params string?[] texts) => texts.Any(t => t is { Length: > MaxLooked }) || texts.Any(JournalSecrets.In);
 
     /// <summary>Whether any text in a record, as the texts are and not as JSON writes them, has the shape of a credential.</summary>
-    private static bool Secret(JsonNode record) => JournalSecrets.In(record);
+    private static bool Secret(JsonNode record) => Long(record) || JournalSecrets.In(record);
 
-    private static readonly JournalAnswer SensitiveAnswer = Refuse(JournalCode.Sensitive, "Something given has the shape of a credential. None is kept in the journal: name it by an id or a digest.");
+    private static bool Long(JsonNode? node) => node switch
+    {
+        JsonObject o => o.Any(p => p.Key.Length > MaxLooked || Long(p.Value)),
+        JsonArray a => a.Any(Long),
+        JsonValue v => v.TryGetValue<string>(out var text) && text.Length > MaxLooked,
+        _ => false,
+    };
+
+    private static readonly JournalAnswer SensitiveAnswer = Refuse(JournalCode.Sensitive, $"Something given has the shape of a credential, or is longer than anything the journal keeps and was not looked through for one (over {MaxLooked} characters). None is kept in the journal: name it by an id or a digest.");
 
     /// <summary>What is wrong with how the change is asked for, before anything is read.</summary>
     private static JournalAnswer? Check(JournalWrite? how)
@@ -2144,9 +2157,9 @@ internal sealed class EngineeringJournal
     {
         if (by == null) return NotThePerson;
         how = As(by, how);
+        if (SecretWords(why)) return SensitiveAnswer;
         if (JournalSecrets.Personal(why)) return PersonalAnswer;
         if (kind is not (ActionIntent.Record or RepairIntent.Record or AppInvocation.Record)) return Refuse(JournalCode.Invalid, "What is remembered of the forgotten is of actions, of repairs or of goes of a driver.");
-        if (SecretWords(why)) return SensitiveAnswer;
         if (!Line(why, JournalState.MaxReason)) return Refuse(JournalCode.Invalid, $"Why it is cleared is said in a few words on one line (at most {JournalState.MaxReason} characters).");
         var count = 0;
         var answer = Change(how, JournalActs.ClearForgotten, null, subject: kind, change: s =>
