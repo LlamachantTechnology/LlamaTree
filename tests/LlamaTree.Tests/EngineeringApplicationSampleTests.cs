@@ -82,6 +82,30 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
         Assert.Equal(failing.Split(',', StringSplitOptions.RemoveEmptyEntries), wrong);
     }
 
+    /// <summary>Every file under a folder, its metadata folder included, by name and contents.</summary>
+    private static string Bytes(string folder) => string.Join("\n", Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)
+        .Select(f => Path.GetRelativePath(folder, f) + " " + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f)))));
+
+    [BookingSampleFact]
+    public async Task Started_where_git_is_pointed_at_another_repository_the_sample_is_made_as_usual_and_that_repository_is_untouched()
+    {
+        // As a git hook starts what it runs: GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE name the repository the hook is of.
+        using var other = new TempRepo();
+        other.Commit(("kept.txt", "kept\n"), ("folder/also.txt", "also\n"));
+        other.Write("not-committed.txt", "mine\n");
+        var before = (other.Snapshot(), Bytes(other.Root));
+        var environment = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>().ToDictionary(e => (string)e.Key, e => (string?)e.Value ?? "", StringComparer.OrdinalIgnoreCase);
+        (environment["GIT_DIR"], environment["GIT_WORK_TREE"], environment["GIT_INDEX_FILE"]) = (Path.Combine(other.Root, ".git"), other.Root, Path.Combine(other.Root, ".git", "index"));
+        (environment["GIT_CONFIG_COUNT"], environment["GIT_CONFIG_KEY_0"], environment["GIT_CONFIG_VALUE_0"]) = ("1", "core.worktree", other.Root);
+
+        using var hooked = new BookingSample(environment);
+        await hooked.MakeAsync();
+
+        Assert.Equal(before, (other.Snapshot(), Bytes(other.Root)));
+        foreach (var variant in BookingSample.Branches.Keys) Assert.Equal(await sample.CommitAsync(variant), await hooked.CommitAsync(variant));
+        Assert.True(Directory.Exists(Path.Combine(hooked.Repo, ".git")));
+    }
+
     [BookingSampleFact]
     public async Task The_starting_commit_accepts_a_booking_inside_another_and_answers_the_cases_that_have_nothing_to_do_with_it_rightly()
     {

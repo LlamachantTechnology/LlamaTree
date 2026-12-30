@@ -102,6 +102,12 @@ public sealed class BookingSample : IDisposable
         : null;
 
     private readonly TempFolder root = new();
+    private readonly IReadOnlyDictionary<string, string>? parent;
+
+    public BookingSample() { }
+
+    /// <summary>The same, with <paramref name="parent"/> as the environment this was started in, in place of this process's own: what git is started from.</summary>
+    internal BookingSample(IReadOnlyDictionary<string, string> parent) => this.parent = parent;
     private readonly SemaphoreSlim one = new(1, 1);
     private readonly Dictionary<string, string> folders = [];
     private readonly HashSet<string> built = [];
@@ -115,24 +121,68 @@ public sealed class BookingSample : IDisposable
     /// <summary>The folder everything here is made under, the repository beside the checkouts and the stores.</summary>
     public string Root => root.Path;
 
-    /// <summary>git in the repository, as the one author at the one time, so that a commit's id is the same wherever it is made.</summary>
-    public string Git(params string[] arguments) => GitIn(Repo, arguments);
-
-    private static string GitIn(string folder, params string[] arguments)
+    /// <summary>
+    /// git in the repository, and nowhere else: as the one author at the one time, so that a commit's id is the same
+    /// wherever it is made, and with nothing of the person's or of whatever started the tests. See <see cref="GitStart"/>.
+    /// </summary>
+    public string Git(params string[] arguments)
     {
-        var psi = new ProcessStartInfo("git") { WorkingDirectory = folder, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-        foreach (var a in arguments) psi.ArgumentList.Add(a);
+        using var p = Process.Start(GitStart(arguments))!;
+        var (output, error) = (p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
+        p.WaitForExit();
+        if (p.ExitCode != 0) throw new InvalidOperationException($"git {string.Join(' ', arguments)} failed: {error.Result}");
+        return output.Result.Trim();
+    }
+
+    /// <summary>
+    /// How git is started here. It is told the repository by name (-C), and that is a folder under this sample's own
+    /// temporary folder or nothing is started. No variable that begins GIT_ is passed on: started from a git hook,
+    /// GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE name the hook's repository, and git would commit there whatever folder
+    /// it was started in (the same variables <see cref="LlamaTree.Git.GitService.RepositoryVariables"/> lists, and
+    /// every other of git's). The person's settings and the system's are an empty file, hooks are an empty folder, and
+    /// what would change a commit's id or run a program is given here.
+    /// </summary>
+    internal ProcessStartInfo GitStart(params string[] arguments)
+    {
+        var (top, repo) = (Path.TrimEndingDirectorySeparator(Path.GetFullPath(root.Path)), Path.GetFullPath(Repo));
+        if (!repo.StartsWith(top + Path.DirectorySeparatorChar, StringComparison.Ordinal) || !Directory.Exists(top))
+            throw new InvalidOperationException($"{repo} isn't under this sample's own folder, {top}: git isn't started.");
+        var (none, hooks) = (Path.Combine(top, "git-empty-config"), Path.Combine(top, "git-no-hooks"));
+        Directory.CreateDirectory(repo);
+        Directory.CreateDirectory(hooks);
+        if (!File.Exists(none)) File.WriteAllText(none, "");
+
+        var psi = new ProcessStartInfo("git") { WorkingDirectory = top, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        if (parent != null)
+        {
+            psi.Environment.Clear();
+            foreach (var (name, value) in parent) psi.Environment[name] = value;
+        }
+        foreach (var name in psi.Environment.Keys.Where(n => n.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToList()) psi.Environment.Remove(name);
         foreach (var who in new[] { "AUTHOR", "COMMITTER" })
         {
             psi.Environment[$"GIT_{who}_NAME"] = "Booking Sample";
             psi.Environment[$"GIT_{who}_EMAIL"] = "sample@example.invalid";
             psi.Environment[$"GIT_{who}_DATE"] = "2030-01-01T00:00:00+00:00";
         }
-        using var p = Process.Start(psi)!;
-        var (output, error) = (p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
-        p.WaitForExit();
-        if (p.ExitCode != 0) throw new InvalidOperationException($"git {string.Join(' ', arguments)} failed: {error.Result}");
-        return output.Result.Trim();
+        (psi.Environment["GIT_CONFIG_GLOBAL"], psi.Environment["GIT_CONFIG_SYSTEM"], psi.Environment["GIT_CONFIG_NOSYSTEM"]) = (none, none, "1");
+        (psi.Environment["GIT_CEILING_DIRECTORIES"], psi.Environment["GIT_TERMINAL_PROMPT"], psi.Environment["GIT_OPTIONAL_LOCKS"]) = (top, "0", "0");
+
+        string[] settings =
+        [
+            "core.hooksPath=" + hooks, "core.autocrlf=false", "core.safecrlf=false", "core.fileMode=false", "core.excludesFile=", "core.attributesFile=", "core.fsmonitor=false",
+            "init.defaultBranch=main", "init.templateDir=", "commit.gpgsign=false", "tag.gpgsign=false", "merge.log=false", "merge.ff=false",
+            "i18n.commitEncoding=UTF-8", "i18n.logOutputEncoding=UTF-8", "gc.auto=0", "advice.detachedHead=false",
+        ];
+        psi.ArgumentList.Add("-C");
+        psi.ArgumentList.Add(repo);
+        foreach (var setting in settings)
+        {
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add(setting);
+        }
+        foreach (var a in arguments) psi.ArgumentList.Add(a);
+        return psi;
     }
 
     /// <summary>Makes the repository, once: the sample as main, and a branch for each variant.</summary>
@@ -142,10 +192,7 @@ public sealed class BookingSample : IDisposable
         try
         {
             if (made) return;
-            Directory.CreateDirectory(Repo);
-            Git("init", "-q", "-b", "main");
-            Git("config", "core.autocrlf", "false");
-            Git("config", "commit.gpgsign", "false");
+            Git("init", "-q", "--template=", "--object-format=sha1", "-b", "main");
 
             Lay("sample");
             Commit("Bookings: a service, a page, a window and their tests");
@@ -205,6 +252,7 @@ public sealed class BookingSample : IDisposable
         {
             if (folders.TryGetValue(name ?? variant, out var there)) return there;
             var folder = Path.Combine(root.Path, "checkouts", name ?? variant);
+            if (Path.GetFileName(folder) != (name ?? variant) || Path.GetFileName(folder) is "." or "..") throw new ArgumentException($"{name} isn't a name for a folder of this sample's own.");
             Git("worktree", "add", "-q", "--detach", folder, commit);
             return folders[name ?? variant] = folder;
         }
