@@ -996,4 +996,93 @@ public sealed class EngineeringGitHubHeadSeventhReviewListTests
         Assert.Empty(problems);
         foreach (var path in lists!.Plain) Assert.False(PullRequestProtected.Ci(path, lists) || PullRequestProtected.Build(path, lists), path);
     }
+
+    [Theory]
+    // What an agent that writes in the repository reads as its instructions, at any depth: never changed.
+    [InlineData("CLAUDE.md", "ci")]
+    [InlineData("src/app/CLAUDE.md", "ci")]
+    [InlineData("CLAUDE.local.md", "ci")]
+    [InlineData("AGENTS.md", "ci")]
+    [InlineData("pkg/AGENTS.md", "ci")]
+    [InlineData("GEMINI.md", "ci")]
+    [InlineData("a/b/GEMINI.md", "ci")]
+    [InlineData(".cursorrules", "ci")]
+    [InlineData("web/.cursorrules", "ci")]
+    [InlineData(".cursor/rules/x.mdc", "ci")]
+    [InlineData("web/.cursor/rules/deep/y.mdc", "ci")]
+    [InlineData(".codex/config.toml", "ci")]
+    [InlineData("tools/.codex/prompts/x.md", "ci")]
+    [InlineData(".aider.conf.yml", "ci")]
+    [InlineData("sub/.aider.conf.yml", "ci")]
+    [InlineData(".windsurfrules", "ci")]
+    [InlineData("sub/.windsurfrules", "ci")]
+    [InlineData(".clinerules", "ci")]
+    [InlineData("sub/.clinerules", "ci")]
+    [InlineData(".clinerules/01-style.md", "ci")]
+    // What a program is started with on a person's machine, at any depth: never changed.
+    [InlineData(".env", "ci")]
+    [InlineData("server/.env", "ci")]
+    [InlineData(".env.local", "ci")]
+    [InlineData("server/api/.env.production", "ci")]
+    [InlineData(".env.example", "ci")]
+    // Already never, by their folder.
+    [InlineData(".github/dependabot.yml", "ci")]
+    [InlineData(".github/renovate.json", "ci")]
+    [InlineData(".github/.renovaterc.json", "ci")]
+    [InlineData(".github/copilot-instructions.md", "ci")]
+    [InlineData(".claude/settings.json", "ci")]
+    [InlineData(".mcp.json", "ci")]
+    // What updates dependencies by, at the top: changed only where named.
+    [InlineData("renovate.json", "build")]
+    [InlineData("renovate.json5", "build")]
+    [InlineData(".renovaterc", "build")]
+    [InlineData(".renovaterc.json", "build")]
+    [InlineData(".renovaterc.json5", "build")]
+    // Ordinary, on purpose: a script outside the folders of scripts, and names that only look alike.
+    [InlineData("src/build.ps1", null)]
+    [InlineData("src/app/run.sh", null)]
+    [InlineData("docs/deploy.bat", null)]
+    [InlineData("web/start.cmd", null)]
+    [InlineData("pkg/renovate.json", null)]
+    [InlineData("pkg/.renovaterc", null)]
+    [InlineData("docs/CLAUDE.md.txt", null)]
+    [InlineData("docs/MY-CLAUDE.md", null)]
+    [InlineData("notes/AGENTS.txt", null)]
+    [InlineData("src/.environment", null)]
+    [InlineData("src/env.ts", null)]
+    [InlineData("src/.envoy.yaml", null)]
+    [InlineData("src/cursorrules", null)]
+    public void What_an_agent_or_a_persons_machine_reads_by_itself_is_never_changed_at_any_depth(string path, string? expected)
+    {
+        Assert.Equal(expected, ClassOf(path));
+        Assert.Equal(expected, ClassOf(path.ToUpperInvariant()));
+        Assert.Equal(expected, ClassOf(path.ToLowerInvariant()));
+        Assert.Equal(expected, PrFeedbackProtected.ClassOf(path));
+    }
+
+    [Theory]
+    [InlineData("CLAUDE.md.")]
+    [InlineData("src/CLAUDE.md ")]
+    [InlineData("src/AGENTS.md::$DATA")]
+    [InlineData("pkg/GEMINI.md...")]
+    [InlineData("sub/.env.")]
+    [InlineData("sub/.env::$DATA")]
+    [InlineData(".ENV.local.")]
+    [InlineData("web/.cursorrules.")]
+    [InlineData("web/.cursor./rules/x.mdc")]
+    [InlineData("tools/.codex /x")]
+    [InlineData("CLAUDE~1.MD")]
+    [InlineData("src/AGENTS~1.MD")]
+    [InlineData("srv/ENV~1.LOC")]
+    public void Such_a_file_under_a_spelling_a_checkout_would_write_onto_it_is_never_changed_either_and_no_entry_makes_it_ordinary(string path)
+    {
+        Assert.True(PullRequestProtected.Ci(path), path);
+        Assert.False(PullRequestProtected.Build(path), path);
+        if (path == path.Trim())
+        {
+            var (project, problems) = ProjectProtected.Of([], [], [path]);
+            Assert.NotEmpty(problems);
+            Assert.True(PullRequestProtected.Ci(path, project), path);
+        }
+    }
 }
