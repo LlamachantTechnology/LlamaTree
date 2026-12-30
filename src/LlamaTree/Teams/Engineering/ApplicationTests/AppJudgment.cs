@@ -54,9 +54,7 @@ internal static class AppReason
     public const string ReusedProcess = "reusedProcess";
     /// <summary>The same thing held in one go and failed in another, on the same build.</summary>
     public const string Contradictory = "contradictory";
-    /// <summary>A delivery that can't be read names no scenario, so it may be of any of them.</summary>
-    public const string Unattributed = "unattributed";
-    /// <summary>A go of this met something else than the host started, or left something it started, and no later whole go by the host came after it.</summary>
+    /// <summary>A go on the machine met something else than the host started, left something it started, or delivered what can't be gone by, and no later go by the host went whole and came to something after it.</summary>
     public const string Unsuperseded = "unsuperseded";
     /// <summary>The host started the go for something else (another commit, tree, profile or scenario), lists it twice, or says another process answered than the delivery says.</summary>
     public const string NotTheHosts = "notTheHosts";
@@ -117,8 +115,7 @@ internal static class AppReason
         NotComparable => "Something it saw can't be compared with what is expected, or it expects something evidence has no way to say.",
         ReusedProcess => "Two goes were answered by one process.",
         Contradictory => "Goes on the same build don't agree with each other.",
-        Unattributed => "A result that can't be read may be of this scenario.",
-        Unsuperseded => "A go met another build or left something running, and no later whole go came after it.",
+        Unsuperseded => "A go met another build, left something running or delivered what can't be gone by, and no later whole go came after it.",
         NotTheHosts => "A result is not of a go as the host started it.",
         Trouble => "The host saw the application not run as it should in a go.",
         TooLong => "Something that was seen is longer than evidence keeps.",
@@ -250,6 +247,9 @@ internal static class AppHostTrouble
 /// One go as the session host vouches for it: everything a host entry (<see cref="AppHostGo"/>) is made from, and
 /// the only thing one is made from. Whoever has a session's report asks the host for this; where the host doesn't
 /// vouch (a report passed along and changed, a go that was only looked at, one never driven) there is none.
+/// <para>This is a seam, so that the judge and the session host each keep to their own file: anything can implement
+/// it, and it proves nothing by itself. Where a run is judged, only the session host's own signed values are passed
+/// through it.</para>
 /// </summary>
 internal interface IAppVouched
 {
@@ -282,28 +282,51 @@ internal interface IAppVouched
 /// had before the session was driven or stopped, and never of anything a driver or an application delivered. Every go has a
 /// session of its own, and so a build of its own: two goes at one commit are built twice, and need not come to the
 /// same digest.
+/// <para>Nothing but <see cref="Of"/> makes one, and none is made from another by changing a part of it: whatever
+/// holds one holds what a host vouched for. That is as far as it goes: <see cref="IAppVouched"/> can be implemented
+/// by anything, so what is passed to <see cref="Of"/> is the seam's limit, and where a run is judged only the session
+/// host's own signed values (what it gives for a go it started, and for one it vouches went whole) may be passed.</para>
 /// </summary>
-/// <param name="Commit">The commit the host copied out and built for the go, with <paramref name="Tree"/> its tree.</param>
-/// <param name="Profile">The trusted profile it was built and started by.</param>
-/// <param name="Identity">The <see cref="AppPinned.Identity"/> of the scenario it was started for.</param>
-/// <param name="Observed">What the host saw answer: the build it made and the process it started, by their digests; each null where it didn't see.</param>
-/// <param name="Sequence">Where the go comes among the goes the host started for this: a later go has a greater one. The host's own count, never when anything was delivered.</param>
-/// <param name="Cleanup">An <see cref="AppCleanup"/>: whether the host put away what it started.</param>
-/// <param name="RunId">The run, the task and the go at the task it was started for, with <paramref name="Purpose"/> (a <see cref="CheckPurpose"/>) what it was for.</param>
-/// <param name="Trouble">An <see cref="AppHostTrouble"/> where the host itself saw the application not run as it should; null for a go that went as a go does.</param>
-internal sealed record AppHostGo(string InvocationId, string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Tree, string Profile, string Identity, AppObserved Observed, long Sequence, string Cleanup, string? Trouble = null)
+internal sealed class AppHostGo
 {
+    private AppHostGo(IAppVouched vouched)
+    {
+        (InvocationId, RunId, TaskId, AttemptId, Purpose) = (vouched.InvocationId, vouched.RunId, vouched.TaskId, vouched.AttemptId, vouched.Purpose);
+        (Commit, Tree, Profile, Identity) = (vouched.Commit, vouched.Tree, vouched.Profile, vouched.Identity);
+        (Observed, Sequence, Cleanup, Trouble) = (new AppObserved(vouched.Process, vouched.Build), vouched.Sequence, vouched.Cleanup, vouched.Trouble);
+    }
+
+    public string InvocationId { get; }
+    /// <summary>The run, the task and the go at the task it was started for, with what it was for (a <see cref="CheckPurpose"/>).</summary>
+    public string RunId { get; }
+    public string TaskId { get; }
+    public string AttemptId { get; }
+    public string Purpose { get; }
+    /// <summary>The commit the host copied out and built for the go, with its tree.</summary>
+    public string Commit { get; }
+    public string Tree { get; }
+    /// <summary>The trusted profile it was built and started by.</summary>
+    public string Profile { get; }
+    /// <summary>The <see cref="AppPinned.Identity"/> of the scenario it was started for.</summary>
+    public string Identity { get; }
+    /// <summary>What the host saw answer: the build it made and the process it started, by their digests; each null where it didn't see.</summary>
+    public AppObserved Observed { get; }
+    /// <summary>Where the go comes among all the goes the host started for the run, at whatever commit: a later go has a greater one. The host's own count, never when anything was delivered.</summary>
+    public long Sequence { get; }
+    /// <summary>An <see cref="AppCleanup"/>: whether the host put away what it started.</summary>
+    public string Cleanup { get; }
+    /// <summary>An <see cref="AppHostTrouble"/> where the host itself saw the go not go whole; null for a go that went as a go does.</summary>
+    public string? Trouble { get; }
+
     /// <summary>The host's entry for a go it vouches for; null for one it doesn't, which is then no go at all.</summary>
-    public static AppHostGo? Of(IAppVouched? vouched) => vouched == null ? null
-        : new(vouched.InvocationId, vouched.RunId, vouched.TaskId, vouched.AttemptId, vouched.Purpose, vouched.Commit, vouched.Tree, vouched.Profile, vouched.Identity,
-            new AppObserved(vouched.Process, vouched.Build), vouched.Sequence, vouched.Cleanup, vouched.Trouble);
+    public static AppHostGo? Of(IAppVouched? vouched) => vouched == null ? null : new AppHostGo(vouched);
 }
 
 /// <summary>
 /// What is asked about: the run, task and go at the task, what the go is for, the commit and its tree, the base, and
 /// the target and landing where it is of something to land.
 /// </summary>
-/// <param name="Goes">The goes of a driver the host started for this, each as the host says it answered (<see cref="AppHostGo"/>). Evidence counts only as a go that is listed here; null where the host says nothing, and then nothing counts.</param>
+/// <param name="Goes">Every go of a driver the host started for this, each as the host says it went (<see cref="AppHostGo"/>): those that went whole and those that didn't, with something delivered or with nothing. Evidence counts only as a go that is listed here; null where the host says nothing, and then nothing counts. The goes of what is asked about and of the commit the run started from are goes on one machine, counted in one sequence.</param>
 internal sealed record AppTarget(string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Tree, string Base, string? Target, string? LandingId,
     IReadOnlyList<AppHostGo>? Goes = null)
 {
@@ -364,7 +387,41 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
     public static AppObservation Read(string? delivered, string invocation, string? scenario = null, IReadOnlyList<string>? says = null)
     {
         var read = AppEvidence.Read(delivered);
-        return read.Value is { } evidence ? Of(evidence, invocation, scenario, says) : new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation);
+        if (read.Value is { } evidence) return Of(evidence, invocation, scenario, says);
+        // Refused only for a value longer than a record keeps: the delivery is read without it, and that is said for the thing it was seen at.
+        var (shorter, cut) = Shortened(delivered);
+        if (cut.Count > 0 && AppEvidence.Read(shorter).Value is { } rest) return Of(rest, invocation, scenario, says) with { TooLong = cut };
+        return new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation) { Says = says };
+    }
+
+    /// <summary>
+    /// What was delivered with every thing seen whose value is longer than a record keeps
+    /// (<see cref="FactObject.MaxText"/>, as it is kept) put down as how long it was and a digest of it, and which
+    /// things those were. Nothing else of it is touched: whatever else is wrong with it is still wrong with it.
+    /// </summary>
+    private static (string Text, IReadOnlyDictionary<string, string> Cut) Shortened(string? delivered)
+    {
+        var cut = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        if (delivered == null || delivered.Length > FactObject.MaxBytes) return ("", cut);
+        try
+        {
+            if (JsonNode.Parse(delivered) is not JsonObject root || root["assertions"] is not JsonArray seen) return ("", cut);
+            foreach (var item in seen)
+            {
+                if (item is not JsonObject one || one["actual"] is not { } actual || one["step"] is not JsonValue step || one["id"] is not JsonValue id) continue;
+                var kept = Canonical.Text(actual);
+                if (kept.Length <= FactObject.MaxText) continue;
+                var digest = Canonical.Digest("appActual", actual);
+                var length = kept.Length.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                cut[step.GetValue<string>() + "/" + id.GetValue<string>()] = $"{length} characters, {digest[..19]}";
+                one["actual"] = new JsonObject { ["tooLong"] = new JsonObject { ["characters"] = kept.Length, ["sha256"] = digest } };
+            }
+            return (root.ToJsonString(), cut);
+        }
+        catch (Exception e) when (e is System.Text.Json.JsonException or ArgumentException or InvalidOperationException or FormatException)
+        {
+            return ("", new SortedDictionary<string, string>(StringComparer.Ordinal));
+        }
     }
 }
 
