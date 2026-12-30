@@ -297,8 +297,11 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Assert.True(same.Replayed);
         Assert.Equal((raised.Revision + 1, stopped with { Policy = PrPolicy.PublishRepairs }), (same.Revision, journal.Read().State.Watch(Key)));
 
-        // On a revision that is no longer the journal's: the usual answer, and nothing changed.
-        Refused(JournalCode.StaleRevision, journal.SetWatchPolicy(Key, PrPolicy.Observe, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.Observe)), raised.Revision - 1));
+        // On a revision that is no longer the journal's: the usual answer, and nothing changed. That is for allowing more. Allowing
+        // less is taken whatever revision the person's control had read (since the eighth review: lowering is never lost to a renewal).
+        Ok(journal.SetWatchPolicy(Key, PrPolicy.Observe, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.Observe)), raised.Revision - 1));
+        Refused(JournalCode.StaleRevision, journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.PublishRepairs)), raised.Revision - 1));
+        Assert.Equal(PrPolicy.Observe, journal.Read().State.Watch(Key)!.Policy);
         // Lowering is anyone's, also on a watch the person paused: it moves nothing but what may be done.
         Ok(Set(journal, Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person."));
         var paused = journal.Read().State.Watch(Key)!;

@@ -42,7 +42,12 @@ public class EngineeringJournalWatchActsTests
         Refused(JournalCode.Invalid, journal.SetWatchState(Key, WatchState.Held, "Held.", To(WatchState.Held)));
         Refused(JournalCode.Invalid, journal.SetWatchState(Key, WatchState.Paused, null, To(WatchState.Paused)));       // a pause says why
         Refused(JournalCode.Invalid, journal.SetWatchState(Key, WatchState.Watching, "Why.", To(WatchState.Watching)));   // and watching does not
-        Refused(JournalCode.StaleRevision, journal.SetWatchState(Key, WatchState.Paused, "Paused.", To(WatchState.Paused), expected: 1));
+        // On a revision that is no longer the journal's, setting a watch going is refused. (A pause is not, since the eighth review: see
+        // EngineeringJournalEighthReviewTests, where a renewal that came between does not lose it.)
+        Ok(journal.SetWatchState(Key, WatchState.Paused, "Paused.", To(WatchState.Paused)));
+        Refused(JournalCode.StaleRevision, journal.SetWatchState(Key, WatchState.Watching, null, To(WatchState.Watching), expected: 1));
+        Assert.Equal(WatchState.Paused, journal.Read().State.Watch(Key)!.State);
+        Ok(journal.SetWatchState(Key, WatchState.Watching, null, To(WatchState.Watching)));
         Assert.Equal(WatchState.Watching, journal.Read().State.Watch(Key)!.State);
 
         // A watch that is not kept is not kept by this: unknown, or forgotten where the person forgot it.

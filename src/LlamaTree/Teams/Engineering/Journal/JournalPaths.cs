@@ -21,6 +21,9 @@ namespace LlamaTree.Teams.Engineering.Journal;
 /// </remarks>
 internal static class JournalPaths
 {
+    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
+    internal static bool NotFollowed(string path) => false;
+
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
 
@@ -50,7 +53,7 @@ internal static class JournalPaths
     /// <paramref name="path"/> in full, by the one name it has however it was reached. For a path that isn't there
     /// (yet), the nearest folder above it that is there is named so, and the rest is as given.
     /// </summary>
-    public static string Final(string path)
+    public static string Final(string path)   // (see NotFollowed below)
     {
         var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (!OperatingSystem.IsWindows()) return Path.TrimEndingDirectorySeparator(OriginPaths.Real(full, links: true));

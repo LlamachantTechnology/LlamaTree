@@ -201,7 +201,13 @@ public class EngineeringJournalFourthReviewTests(ITestOutputHelper output)
 
         // A draft: there is no pull request to watch yet. The sender's lease, and the person's own confirmation of that draft.
         var draft = FactFixtures.Whole(ActionIntent.Read(FactFixtures.Text(FactFixtures.Draft)));
-        var granted = draft with { OperationId = "operation-draft-2", Commit = new string('6', 40), Expected = [.. draft.Expected.Select(e => e.Value == draft.Commit ? e with { Value = new string('6', 40) } : e)], Authorization = new ActionAuthorization(AuthorizationKind.Grant, "grant-1") };
+        // Since the eighth review a draft is what is opened between two branches, whatever its head is at: another draft is from another branch.
+        const string other = "refs/heads/booking-overlap-2";
+        var granted = draft with
+        {
+            OperationId = "operation-draft-2", Destination = draft.Destination with { Ref = other }, Authorization = new ActionAuthorization(AuthorizationKind.Grant, "grant-1"),
+            Expected = [new(RemoteWhat.Ref, other, draft.Commit), new(RemoteWhat.PullRequest, ActionIntent.PullName(draft.Destination.BaseRepositoryId!, draft.Destination.BaseRef!, draft.Destination.RepositoryId, other), null)],
+        };
         Assert.Null(granted.Problem);
         Ok(journal.Prepare(draft, Sender(journal)));
         Ok(journal.Prepare(granted, Sender(journal)));
@@ -211,13 +217,16 @@ public class EngineeringJournalFourthReviewTests(ITestOutputHelper output)
         var pending = FactFixtures.Link("pr-link.pending.json");
         Assert.Equal(draft.OperationId, pending.PendingOperation);
         Ok(Set(journal, pending, WatchState.Stopped, PrPolicy.Observe, "Not after all."));
-        JournalWrite Confirmed() => send with { Actor = ReferenceActor.Person, By = Acting(JournalActs.Dispatching, draft.OperationId) };
+        // (Since the eighth review what the controls make names the draft the person saw: the operation's id and the digest of all it sends.)
+        JournalWrite Confirmed() => send with { Actor = ReferenceActor.Person, By = Acting(JournalActs.Dispatching, JournalActs.Sending(draft.OperationId, draft.Payload)) };
         Refused(JournalCode.StoppedByPerson, journal.Dispatching(draft.OperationId, Confirmed()));
         Ok(Set(journal, pending, WatchState.Watching, PrPolicy.Observe));
         // Since the sixth review the confirmation is not a word in the intent alone: what the window's controls made when the person
         // confirmed this very draft is given with the sender's lease, and one made for another draft is not this one's.
         Refused(JournalCode.PersonOnly, journal.Dispatching(draft.OperationId, send));
         Refused(JournalCode.Invalid, journal.Dispatching(draft.OperationId, send with { Actor = ReferenceActor.Person, By = Acting(JournalActs.Dispatching, granted.OperationId) }));
+        Refused(JournalCode.Invalid, journal.Dispatching(draft.OperationId, send with { Actor = ReferenceActor.Person, By = Acting(JournalActs.Dispatching, JournalActs.Sending(granted.OperationId, granted.Payload)) }));
+        Refused(JournalCode.Invalid, journal.Dispatching(draft.OperationId, send with { Actor = ReferenceActor.Person, By = Acting(JournalActs.Dispatching, draft.OperationId) }));   // the id alone names no draft
         Assert.Equal(DispatchStatus.Prepared, journal.Read().State.StatusOf(draft.OperationId));
         Assert.NotNull(Ok(journal.Dispatching(draft.OperationId, Confirmed())).Token);
     }

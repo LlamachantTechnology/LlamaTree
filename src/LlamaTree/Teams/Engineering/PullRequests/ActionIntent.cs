@@ -125,6 +125,8 @@ internal sealed record ActionIntent(string OperationId, string Operation, Action
     public const int Schema = 1;
     /// <summary>What kind of record this is, in its fingerprint.</summary>
     public const string Record = "actionIntent";
+    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
+    public const int MaxDecisions = 32, MaxDecisionsLength = 4000;
 
     /// <summary>
     /// The name a pull request is expected or seen under before its number is known: both repositories by the host's

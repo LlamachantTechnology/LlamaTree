@@ -124,19 +124,23 @@ public class EngineeringJournalSixthReviewTests
         Assert.Contains(WatchHeld.FirstKeep, WatchHeld.All);
         Assert.Equal(WatchHeld.FirstKeep, Unbegun(temp).Read().State.Watch(Key)!.Held);   // as read back from the file
         Refused(JournalCode.PersonOnly, journal.Watch(Link, WatchState.Watching, PrPolicy.Observe));
-        // An operation is kept only once the host was asked about that very one.
+        // No operation is kept, and none is said to be on the host or not, until the person has begun the journal. (Since the eighth
+        // review: before, whoever held the sender's lease said "the host has none of it" and the operation was then kept on that word.)
         var send = Sending(journal);
-        Refused(JournalCode.AskHost, journal.Prepare(push, send));
+        Refused(JournalCode.PersonOnly, journal.Prepare(push, send));
         Assert.Null(journal.Read().State.Action(push.OperationId));
-        Ok(journal.HostSaid(push, null, send));
-        Ok(journal.Prepare(push, send));
-        Refused(JournalCode.AskHost, journal.Prepare(draft, send));
+        Refused(JournalCode.PersonOnly, journal.HostSaid(push, null, send));
+        Refused(JournalCode.PersonOnly, journal.Prepare(push, send));
+        Refused(JournalCode.PersonOnly, journal.Prepare(draft, send));
+        Assert.Empty(journal.Read().State.Actions);
+        Assert.Empty(journal.Read().State.Asked);
 
         // One act of the person's: the watches are as they want them, and this is where the project begins.
         Ok(journal.WatchesKnown(Acting(JournalActs.WatchesKnown)));
         Ok(journal.Watch(Other, WatchState.Watching, PrPolicy.Observe));
         Assert.Equal(WatchState.Watching, journal.Read().State.Watch(OtherKey)!.State);
         Ok(journal.Prepare(draft, send));
+        Ok(journal.Prepare(push, send));
         Assert.Equal(WatchState.Held, journal.Read().State.Watch(Key)!.State);   // what was held stays held until the person sets it going
         Ok(Set(journal, Link, WatchState.Watching, PrPolicy.Observe));
         Assert.Null(journal.Read().State.Watch(Key)!.Held);
@@ -158,8 +162,9 @@ public class EngineeringJournalSixthReviewTests
         Assert.NotEqual(WatchState.Watching, again.Read().State.Watch(Key)?.State);
         Refused(JournalCode.PersonOnly, again.Watch(Link, WatchState.Watching, PrPolicy.Observe));
         Assert.Equal((WatchState.Held, WatchHeld.FirstKeep), (again.Read().State.Watch(Key)!.State, again.Read().State.Watch(Key)!.Held));
-        Refused(JournalCode.AskHost, again.Prepare(FactFixtures.PushIntent(), Sending(again)));
-        Refused(JournalCode.AskHost, again.Dispatching(FactFixtures.PushIntent().OperationId, Sender(again)));
+        Refused(JournalCode.PersonOnly, again.Prepare(FactFixtures.PushIntent(), Sending(again)));
+        Refused(JournalCode.PersonOnly, again.HostSaid(FactFixtures.PushIntent(), null, Sender(again)));
+        Refused(JournalCode.PersonOnly, again.Dispatching(FactFixtures.PushIntent().OperationId, Sender(again)));
         // A stop and the person's own keep are taken as always; a pause of LlamaTree's own is one LlamaTree could end, and is held too.
         Ok(again.Watch(Other, WatchState.Stopped, PrPolicy.Observe, "The pull request was closed."));
         Refused(JournalCode.PersonOnly, again.Watch(Link with { HeadRef = "refs/heads/third" }, WatchState.Paused, PrPolicy.Observe, "GitHub could not be reached."));
@@ -395,7 +400,7 @@ public class EngineeringJournalSixthReviewTests
     // ---------------------------------------------------------------- 8: what an operation is, and who keeps one
 
     [Fact]
-    public void The_same_thing_against_the_same_state_is_one_operation_and_against_a_new_state_is_another()
+    public void The_same_thing_is_one_operation_whatever_state_of_the_host_it_was_written_against()
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
@@ -403,13 +408,16 @@ public class EngineeringJournalSixthReviewTests
         Ok(journal.SetSubjects(Taken(journal.Acquire(JournalLeases.Watcher, "window-a", Ttl)), Key, WatchSubjectKind.Thread, ["PRRT_thread1"]));
         var send = Sending(journal);
 
-        // Resolved, reopened by a reviewer, and to be resolved again: the thread is at another version, so it is another operation.
+        // Since the eighth review the version a thing was written against is not part of what it is: with it, one more expectation, a
+        // version written in other letters or a space of another kind made the same reply a second operation. A thread that was
+        // resolved, opened again and is to be resolved again is the same operation until the first is forgotten (and then asks the
+        // person: EngineeringJournalEighthReviewTests).
         var resolve = About(ActionOperation.ResolveThread, "operation-resolve-1", "PRRT_thread1", "version-1");
         Ok(journal.Prepare(resolve, send));
         var token = Ok(journal.Dispatching(resolve.OperationId, send)).Token!;
         Ok(journal.Settle(resolve.OperationId, DispatchStatus.Confirmed, new RemoteReceipt(RemoteWhat.Thread, "PRRT_thread1", "version-2", T0), token: token));
         Refused(JournalCode.Conflict, journal.Prepare(resolve with { OperationId = "operation-resolve-2" }, send));
-        Ok(journal.Prepare(About(ActionOperation.ResolveThread, "operation-resolve-3", "PRRT_thread1", "version-3"), send));
+        Refused(JournalCode.Conflict, journal.Prepare(About(ActionOperation.ResolveThread, "operation-resolve-3", "PRRT_thread1", "version-3"), send));
 
         // "Done." twice against the same state of the thread is one reply, however its line ends and whatever blanks follow it.
         static string Digest(string words) => EngineeringJournal.ContentDigest(words);
@@ -423,8 +431,9 @@ public class EngineeringJournalSixthReviewTests
         var reply = About(ActionOperation.Reply, "operation-reply-1", "PRRT_thread1", "version-3") with { BodyDigest = Digest("Done.") };
         Ok(journal.Prepare(reply, send));
         Refused(JournalCode.Conflict, journal.Prepare(reply with { OperationId = "operation-reply-2", BodyDigest = Digest("Done. \r\n") }, send));
-        // The same words once the thread has moved on are a new reply.
-        Ok(journal.Prepare(About(ActionOperation.Reply, "operation-reply-3", "PRRT_thread1", "version-4") with { BodyDigest = Digest("Done.") }, send));
+        // The same words once the thread has moved on are still that reply; other words are another.
+        Refused(JournalCode.Conflict, journal.Prepare(About(ActionOperation.Reply, "operation-reply-3", "PRRT_thread1", "version-4") with { BodyDigest = Digest("Done.") }, send));
+        Ok(journal.Prepare(About(ActionOperation.Reply, "operation-reply-4", "PRRT_thread1", "version-4") with { BodyDigest = Digest("Done, and tested.") }, send));
     }
 
     [Fact]
@@ -548,9 +557,11 @@ public class EngineeringJournalSixthReviewTests
             Assert.Empty(JournalSecrets.Armoured(mention));
         }
         // A block: alone on its lines, through its own END; and one that someone joined up on a line.
-        var block = "See:\n-----BEGIN CERTIFICATE-----\n" + body + "\n-----END CERTIFICATE-----\nThat is all of it.\nAnd this is prose that stays.";
+        // (A private key's: since the eighth review a certificate's block, which anyone may read, is none. See EngineeringJournalEighthReviewTests.)
+        var block = "See:\n-----BEGIN EC PRIVATE KEY-----\n" + body + "\n-----END EC PRIVATE KEY-----\nThat is all of it.\nAnd this is prose that stays.";
         var span = Assert.Single(JournalSecrets.Armoured(block));
-        Assert.Equal("-----BEGIN CERTIFICATE-----\n" + body + "\n-----END CERTIFICATE-----", block.Substring(span.Start, span.Length));
+        Assert.Equal("-----BEGIN EC PRIVATE KEY-----\n" + body + "\n-----END EC PRIVATE KEY-----", block.Substring(span.Start, span.Length));
+        Assert.Empty(JournalSecrets.Armoured(block.Replace("EC PRIVATE KEY", "CERTIFICATE")));
         Assert.Equal(SecretKind.Issued, JournalSecrets.Kind(block));
         var joined = "key: -----BEGIN PRIVATE KEY-----" + body + "-----END PRIVATE KEY----- (from the log)";
         span = Assert.Single(JournalSecrets.Armoured(joined));
@@ -562,7 +573,7 @@ public class EngineeringJournalSixthReviewTests
         Assert.Equal("-----BEGIN RSA PRIVATE KEY-----\n" + body, crossed.Substring(span.Start, span.Length));
         var windows = block.Replace("\n", "\r\n");
         span = Assert.Single(JournalSecrets.Armoured(windows));
-        Assert.Equal("-----BEGIN CERTIFICATE-----\r\n" + body + "\r\n-----END CERTIFICATE-----", windows.Substring(span.Start, span.Length));
+        Assert.Equal("-----BEGIN EC PRIVATE KEY-----\r\n" + body + "\r\n-----END EC PRIVATE KEY-----", windows.Substring(span.Start, span.Length));
         // A first line alone on its line is still a key's first line, with or without what follows; and a body by itself is seen in free words.
         Assert.Equal(SecretKind.Issued, JournalSecrets.Kind("-----BEGIN OPENSSH PRIVATE KEY-----"));
         Assert.Equal(SecretKind.Issued, JournalSecrets.Kind("Here:\n-----BEGIN RSA PRIVATE KEY-----\n" + body));
@@ -633,19 +644,21 @@ public class EngineeringJournalSixthReviewTests
         Ok(journal.Cursor("stray", 1, "value", AsPerson(JournalActs.Cursor, "stray")));   // the person needs none
 
         // A reading's cursor is refused while the person has the watch paused; what was spent before the pause is still counted.
-        var reader = Reader(journal);
-        Ok(journal.Cursor("budget", 1, "40 of 5000", reader, count: true));
+        // (Since the eighth review the count is the watch's own one, by its name and its form: "a count" was the caller's word, and any
+        // cursor of any name went through a pause on it.)
+        var (reader, budget) = (Reader(journal), EngineeringJournal.CounterName(Key));
+        Ok(journal.Cursor(budget, 1, "v2 40 0 - -", reader, count: true));
         Ok(Set(journal, Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person."));
         Refused(JournalCode.PausedByPerson, journal.Cursor("page", 1, "first", reader));
-        Refused(JournalCode.PausedByPerson, journal.Cursor("budget", 2, "62 of 5000", reader));
-        Ok(journal.Cursor("budget", 2, "62 of 5000", reader, count: true));
-        Assert.Equal("62 of 5000", journal.Read().State.Cursor("budget")!.Value);
+        Refused(JournalCode.PausedByPerson, journal.Cursor(budget, 2, "v2 62 0 - -", reader));
+        Ok(journal.Cursor(budget, 2, "v2 62 0 - -", reader, count: true));
+        Assert.Equal("v2 62 0 - -", journal.Read().State.Cursor(budget)!.Value);
         Ok(Set(journal, Link, WatchState.Stopped, PrPolicy.PublishRepairs, "Not this one."));
-        Ok(journal.Cursor("budget", 3, "63 of 5000", reader, count: true));
+        Ok(journal.Cursor(budget, 3, "v2 63 0 - -", reader, count: true));
         // A count is still only the reader's, and nothing is counted for a watch the person forgot.
-        Refused(JournalCode.Unfenced, journal.Cursor("budget", 4, "64 of 5000", new JournalWrite(ReferenceActor.Host, Watch: Key), count: true));
+        Refused(JournalCode.Unfenced, journal.Cursor(budget, 4, "v2 64 0 - -", new JournalWrite(ReferenceActor.Host, Watch: Key), count: true));
         Ok(journal.EndWatch(Key, "Not needed any more.", Acting(JournalActs.EndWatch, JournalActs.Ending(Key, forget: true)), forget: true));
-        Refused(JournalCode.ForgottenByPerson, journal.Cursor("budget", 4, "64 of 5000", reader, count: true));
+        Refused(JournalCode.ForgottenByPerson, journal.Cursor(budget, 4, "v2 64 0 - -", reader, count: true));
     }
 
     [Fact]

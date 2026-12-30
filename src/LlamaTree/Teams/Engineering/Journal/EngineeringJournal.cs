@@ -136,6 +136,12 @@ internal sealed class EngineeringJournal
     /// <summary>The most cursors removed in one change (<see cref="DropCursors"/>).</summary>
     public const int MaxDropped = 100;
 
+    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
+    public static string CounterName(string watch) => "github.watch." + watch.Replace(':', '.');
+    public static long? CountOf(string value) => null;
+    public JournalAnswer SetPersonTime(JournalPerson by) => Refuse(JournalCode.Invalid, "The journal's time is not set back yet.");
+    public JournalAnswer MayRead(string watch) => Refuse(JournalCode.Invalid, "Whether a watch may be read for is not answered yet.");
+
     private readonly string _folder, _project, _seenFolder;
     private readonly TimeProvider _time;
     private readonly JournalFiles _files;

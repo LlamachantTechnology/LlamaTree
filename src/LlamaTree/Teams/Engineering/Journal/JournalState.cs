@@ -83,6 +83,8 @@ internal static class JournalCode
     public const string NotHolder = OtherSecret;
     /// <summary>The main checkout is known under another project's key than the one its files now give: unavailable until the person says which it is (<see cref="JournalProjects"/>).</summary>
     public const string ProjectMoved = "projectMoved";
+    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
+    public const string ProjectsLost = "projectsLost", TimeAhead = "journal_time_ahead";
     /// <summary>The journal's file is sealed with a host's key, and this journal was opened without one: it is neither read nor written here.</summary>
     public const string Sealed = "sealed_journal";
     /// <summary>The files in the journal's folder say they are another project's journal. They are neither read nor written here.</summary>
@@ -129,8 +131,11 @@ internal sealed class JournalPerson
     /// <param name="act">A <see cref="JournalActs"/>.</param>
     /// <param name="subject">What the act is done to, written as <see cref="JournalActs"/> says for that act.</param>
     /// <param name="time">The clock the journal goes by, when that is not the system's.</param>
-    public static JournalPerson AtControls(string surface, string act, string? subject = null, TimeProvider? time = null) =>
-        new(surface, act ?? throw new ArgumentNullException(nameof(act)), subject, (time ?? TimeProvider.System).GetUtcNow().UtcDateTime);
+    public static JournalPerson AtControls(string surface, string act, string? subject = null, TimeProvider? time = null, long? seen = null) =>
+        new(surface, act ?? throw new ArgumentNullException(nameof(act)), subject, (time ?? TimeProvider.System).GetUtcNow().UtcDateTime) { Seen = seen };
+
+    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
+    public long? Seen { get; init; }
 
     /// <summary>As it was before an act was named: one that names none. The journal refuses it for every change (<see cref="JournalCode.Invalid"/>); it is here so that what was written against it says so when it runs.</summary>
     public static JournalPerson AtControls(string surface) => new(surface, null, null, DateTime.UtcNow);
@@ -164,6 +169,11 @@ internal static class JournalActs
     public const string Reconcile = "reconcile", Acknowledge = "acknowledge", StartAfresh = "afresh";
     /// <summary><see cref="JournalProjects.Say"/>: subject <see cref="ProjectAs"/>.</summary>
     public const string ProjectIs = "projectIs";
+    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
+    public const string PersonTime = "personTime", RetireJournal = "retireJournal";
+    public static string ProjectFrom(string key, string journal) => key + " from " + journal;
+    public static string TimeAt(long revision) => "at " + revision.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    public static string Sending(string operationId, string payload) => operationId + " " + payload;
     /// <summary><see cref="EngineeringJournal.ResetLease"/>: the lease's name.</summary>
     public const string ResetLease = "resetLease";
     /// <summary>The other changes, where the person makes one (<see cref="JournalWrite.ByPerson"/>): each with the id of what it is about (the intent, the operation, the reservation).</summary>
@@ -218,6 +228,8 @@ internal static class WatchSubjectKind
     public const string Comment = "comment";
     /// <summary>A workflow run, by the host's id.</summary>
     public const string Run = "run";
+    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
+    public const string ReviewComment = "reviewComment", ConversationComment = "conversationComment", PullRequest = "pullRequest";
     public static readonly IReadOnlyList<string> All = [Thread, Comment, Run];
 }
 
@@ -319,7 +331,11 @@ internal static class WatchHeld
 
 /// <summary>Where a reading got to: an opaque value from the host (a validator, a page's cursor) with the number of the reading it came from.</summary>
 /// <param name="Link">Null, or the watched link it is a cursor of (the link's fingerprint), as whoever first wrote it for that watch declared: what makes it a watched link's cursor is this, and not how its name is spelled.</param>
-internal sealed record CursorEntry(string Name, long Sequence, string Value, string? Link = null);
+internal sealed record CursorEntry(string Name, long Sequence, string Value, string? Link = null)
+{
+    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
+    public string? Lease => null;
+}
 
 /// <summary>Where one go of a driver at a scenario stands.</summary>
 internal static class InvocationState
@@ -524,6 +540,11 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
 
     /// <summary>The latest time the journal's clock or a person's act showed when the person acted: what a person's act is held against, so that a clock set back makes no old act fresh again.</summary>
     public DateTime? PersonHigh { get; init; }
+
+    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
+    public long? PersonTimeSetAt => null;
+    public DateTime? PersonTimeWas => null;
+    public const int ReservedBytes = 1024 * 1024, MaxWatchCursors = 8, MaxLeaseCursors = 100, MaxUnleasedRepairs = 50;
 
     /// <summary>What the host showed as belonging to each watched pull request (<see cref="EngineeringJournal.SetSubjects"/>).</summary>
     public IReadOnlyList<WatchSubjects> Subjects { get; init; } = [];

@@ -12,7 +12,7 @@ namespace LlamaTree.Teams.Engineering.Journal;
 /// <param name="Code">Null, or <see cref="JournalCode.Unavailable"/>, <see cref="JournalCode.ProjectMoved"/>, <see cref="JournalCode.Damaged"/>, <see cref="JournalCode.Sealed"/>, <see cref="JournalCode.Busy"/>, or a refusal of what the person gave.</param>
 /// <param name="Was">For <see cref="JournalCode.ProjectMoved"/>: the key of the journal this checkout had.</param>
 /// <param name="Now">For <see cref="JournalCode.ProjectMoved"/>: the key its files give now, which the person's act names (<see cref="JournalActs.ProjectAs"/>).</param>
-internal sealed record ProjectAnswer(string? Key, string? Code = null, string? Why = null, string? Was = null, string? Now = null)
+internal sealed record ProjectAnswer(string? Key, string? Code = null, string? Why = null, string? Was = null, string? Now = null, IReadOnlyList<string>? Old = null, long Revision = 0)
 {
     public bool Ok => Code == null;
 }
@@ -186,7 +186,11 @@ internal sealed class JournalProjects
     /// <see cref="JournalActs.ProjectAs"/> of the key the files give now (<see cref="ProjectAnswer.Now"/>), is good
     /// for two minutes and for one use.
     /// </summary>
-    public ProjectAnswer Say(string mainCheckout, bool carryOver, JournalPerson by)
+    // (A shape only, for the tests of the eighth review: nothing goes by it yet.)
+    public ProjectAnswer SetTime(JournalPerson by) => new(null, JournalCode.Invalid, "The time is not set back yet.");
+    public ProjectAnswer Retire(string journal, JournalPerson by) => new(null, JournalCode.Invalid, "No journal is said to be nobody's yet.");
+
+    public ProjectAnswer Say(string mainCheckout, bool carryOver, JournalPerson by, string? from = null)
     {
         if (by == null) return new ProjectAnswer(null, JournalCode.PersonOnly, "Which project a checkout is, is the person's to say, with what the window's own controls made when the person acted.");
         if (!EngineeringJournal.TryProjectKey(mainCheckout, mainCheckout, out var key, out var why)) return new ProjectAnswer(null, JournalCode.Unavailable, why);
