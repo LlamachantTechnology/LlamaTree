@@ -417,7 +417,7 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
 
         Assert.True(asked.Permit != null, why + ": " + asked.Check.Why);
         Assert.Equal((PrCheckout.Address, "https"), (asked.Permit.PushAddress, asked.Permit.Form));
-        var command = asked.Permit.Push();
+        var command = await asked.Permit.PushAsync();
         Assert.NotNull(command);
         // The address is not what git is given: what it is given is of this permit alone, and no remote's name.
         Assert.DoesNotContain(command.Arguments, a => a.Contains("github.com", StringComparison.OrdinalIgnoreCase) || a == "origin");
@@ -431,7 +431,7 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         var permit = (await AskAsync(f.Options, pins, combination, candidate)).Permit;
         Assert.NotNull(permit);
 
-        var command = permit.Push();
+        var command = await permit.PushAsync();
         Assert.NotNull(command);
         Assert.Equal("push", command.Arguments[0]);
         Assert.Equal($"{candidate}:refs/heads/fix", command.Arguments[^1]);
@@ -448,8 +448,12 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         // The address is said for a person to read, and nothing that is printed of the permit or the command holds a setting.
         Assert.DoesNotContain("url.", command.ToString());
 
+        // Another permit, asked for its push when it no longer stands.
+        var late = (await AskAsync(f.Options, pins, combination, candidate)).Permit;
+        Assert.NotNull(late);
         f.Clock.Pass(MaySend.Life + TimeSpan.FromSeconds(1));
-        Assert.Null(permit.Push());
+        Assert.Null(await late.PushAsync());
+        Assert.Contains("no longer good", late.NotGiven);
     }
 
     [Fact]
@@ -461,7 +465,7 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         f.Git(f.Owner, "config", "--file", f.Global, "url." + elsewhere + ".pushInsteadOf", "https://github.com/");
         var permit = (await AskAsync(f.Options, pins, combination, candidate)).Permit;
         Assert.NotNull(permit);
-        var command = permit.Push();
+        var command = await permit.PushAsync();
         Assert.NotNull(command);
 
         // The host is not reached from a test. The address the settings pin is exchanged for the fixture's bare
@@ -487,12 +491,12 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         // Someone else pushed meanwhile: the branch is not where the permit says it has to be still.
         var theirs = f.CommitOn(f.Remote, f.H1, ("a.txt", "someone else\n"));
         f.Git(f.Remote, "update-ref", "refs/heads/fix", theirs);
-        var late = await GitService.RunAsync(f.Owner, command.Arguments, environment: environment);
+        var late = await GitService.RunAsync(command.Folder, command.Arguments, environment: environment);
         Assert.False(late.Ok);
         Assert.Equal(theirs, f.Git(f.Remote, "rev-parse", "refs/heads/fix"));
 
         f.Git(f.Remote, "update-ref", "refs/heads/fix", f.H1);
-        var sent = await GitService.RunAsync(f.Owner, command.Arguments, environment: environment);
+        var sent = await GitService.RunAsync(command.Folder, command.Arguments, environment: environment);
         Assert.True(sent.Ok, sent.Error);
         Assert.Equal(candidate, f.Git(f.Remote, "rev-parse", "refs/heads/fix"));
         // Nowhere else, no tag with it, and no hook of the person's (a pre-push hook is one of them).
@@ -513,7 +517,7 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
 
         var permit = (await AskAsync(f.Options, pins, combination, candidate)).Permit;
         Assert.NotNull(permit);
-        var command = permit.Push();
+        var command = await permit.PushAsync();
         Assert.NotNull(command);
         Assert.Equal((PrCheckout.Address, PrCheckout.Address), await WouldAsync(command));
 
@@ -546,7 +550,7 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         var permit = (await AskAsync(options, pins, combination, candidate)).Permit;
 
         Assert.NotNull(permit);
-        var command = permit.Push();
+        var command = await permit.PushAsync();
         Assert.NotNull(command);
         Assert.DoesNotContain(command.Environment, v => v.Key.StartsWith("GIT_CONFIG_", StringComparison.Ordinal) && v.Value != null && v.Value.Contains(elsewhere, StringComparison.Ordinal));
         foreach (var name in new[] { "GIT_CONFIG_PARAMETERS", "GIT_SSL_NO_VERIFY", "GIT_PUSH_OPTION_COUNT" }) Assert.True(command.Environment.ContainsKey(name) && command.Environment[name] == null, name);
@@ -583,7 +587,7 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         Assert.True(asked.Permit != null, asked.Check.Why);
         Assert.Equal(("git@github.com:up/repo.git", "ssh"), (asked.Permit.PushAddress, asked.Permit.Form));
         Assert.Contains(asked.Remarks, r => r.Contains("over ssh", StringComparison.Ordinal));
-        Assert.Equal(("git@github.com:up/repo.git", "git@github.com:up/repo.git"), await WouldAsync(asked.Permit.Push()!));
+        Assert.Equal(("git@github.com:up/repo.git", "git@github.com:up/repo.git"), await WouldAsync((await asked.Permit.PushAsync())!));
     }
 
     [Fact]
@@ -604,7 +608,7 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         var (pins, combination, candidate) = await ReadyAsync();
         var asked = await AskAsync(f.Options with { Addresses = new Says(PrCheckout.Address, "https://robot:s3cr3t-t0ken@github.com/up/repo.git") }, pins, combination, candidate);
         Assert.True(asked.Permit != null, asked.Check.Why);
-        var command = asked.Permit.Push()!;
+        var command = (await asked.Permit.PushAsync())!;
         Assert.Equal("https://github.com/up/repo.git", asked.Permit.PushAddress);
         Assert.DoesNotContain("s3cr3t", asked.Permit.PushAddress + asked.Check.Why + string.Join(" ", asked.Remarks) + string.Join(" ", command.Arguments) + command + asked.Permit);
         Assert.Equal("https://robot:s3cr3t-t0ken@github.com/up/repo.git", (await WouldAsync(command)).Pushes);
@@ -626,11 +630,22 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
 
         var refused = await AskAsync(f.Options, pins, combination, candidate);
 
-        Assert.Null(refused.Permit);
-        // Which setting, by its key, where it is set, and what the person can do.
-        Assert.Contains("sslVerify", refused.Check.Why);
-        Assert.Contains(personal ? "your own settings" : "this repository's own settings", refused.Check.Why);
-        Assert.Contains("git config --unset", refused.Check.Why);
+        if (personal)
+        {
+            Assert.Null(refused.Permit);
+            // Which setting, by its key, where it is set, and what the person can do.
+            Assert.Contains("sslVerify", refused.Check.Why);
+            Assert.Contains("your own settings", refused.Check.Why);
+            Assert.Contains("--unset", refused.Check.Why);
+        }
+        else
+        {
+            // The repository's own setting is not read where the push is started: that is said, and the check stays on.
+            Assert.True(refused.Permit != null, refused.Check.Why);
+            Assert.Contains(refused.Remarks, r => r.Contains("sslverify", StringComparison.OrdinalIgnoreCase) && r.Contains("not used for sending", StringComparison.Ordinal));
+            using var command = (await refused.Permit.PushAsync())!;
+            Assert.Equal("true", (await GitService.RunAsync(command.Folder, ["config", "--get-urlmatch", "http.sslVerify", PrCheckout.Address], environment: command.Environment)).Text.Trim());
+        }
 
         // Over ssh no certificate is asked for: the setting is nothing to it.
         var ssh = await AskAsync(f.Options with { Addresses = new Says(PrCheckout.Address, "git@github.com:up/repo.git") }, pins, combination, candidate);

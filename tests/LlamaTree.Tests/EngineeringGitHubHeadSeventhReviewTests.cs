@@ -113,7 +113,7 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
                 exchanged++;
             }
         Assert.Equal(2, exchanged);
-        return await GitService.RunAsync(StartedIn(command), command.Arguments, environment: environment);
+        return await GitService.RunAsync(command.Folder, command.Arguments, environment: environment);
     }
 
     private bool RemoteHas(string commit) => f.TryGit(f.Remote, null, "cat-file", "-e", commit + "^{commit}").Code == 0;
@@ -162,7 +162,7 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         AlterGraph(candidate, first: f.Local);
         Assert.Equal($"{candidate} {f.Local}", f.Git(f.Owner, "-c", "core.commitGraph=true", "rev-list", "--parents", "-n", "1", candidate, "--"));
 
-        var command = asked.Publication.Permit.Push();
+        var command = await asked.Publication.Permit.PushAsync();
         Assert.NotNull(command);
         var sent = await SendAsync(command);
 
@@ -202,7 +202,9 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         var asked = await AskAsync("c1", pins, candidate);
         Assert.NotNull(asked.Publication.Permit);
         f.Git(f.Owner, "config", key, opposite);
-        var push = await GitService.RunAsync(f.Owner, ["config", "--get", key], environment: asked.Publication.Permit.Push()!.Environment);
+        // A setting that names a program is one the person has to trust again before anything is sent; the push is then asked for.
+        await f.TrustAsync();
+        var push = await GitService.RunAsync(f.Owner, ["config", "--get", key], environment: (await asked.Publication.Permit.PushAsync())!.Environment);
         Assert.Equal(value, push.Text.Trim());
     }
 
@@ -321,11 +323,13 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         if (fsck != null) f.Git(f.Remote, "config", "receive.fsckObjects", fsck);
 
         // After the look: under the candidate's id, a commit built on the person's own unpublished commit.
+        // The command is in hand already: asked for after this, there is none (another test says so).
+        var command = (await asked.Publication.Permit.PushAsync())!;
         var truly = System.Text.Encoding.ASCII.GetString(await RawAsync(f.Owner, "commit", candidate));
         WriteLoose(f.Owner, candidate, "commit", System.Text.Encoding.ASCII.GetBytes(truly.Replace($"parent {f.H1}\n", $"parent {f.Local}\n")));
         Assert.Equal($"{candidate} {f.Local}", f.Git(f.Owner, "rev-list", "--parents", "-n", "1", candidate, "--"));
 
-        var sent = await SendAsync(asked.Publication.Permit.Push()!);
+        var sent = await SendAsync(command);
 
         // Whoever receives names every object by its bytes: these arrive under another id, and the branch can't be set to one that isn't there.
         Assert.False(sent.Ok, sent.Text);
@@ -520,12 +524,6 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
 
     // ---- N2 to N4: the git that sends reads none of the repository's settings ----
 
-    /// <summary>The permit's one push, as it is asked for.</summary>
-    private static Task<PushCommand?> PushOf(MaySend permit) => Task.FromResult(permit.Push());
-
-    /// <summary>The folder the command's git is started in.</summary>
-    private string StartedIn(PushCommand command) => f.Owner;
-
     private string Elsewhere()
     {
         var elsewhere = Path.Combine(f.Root, "elsewhere.git").Replace('\\', '/');
@@ -565,7 +563,7 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
     {
         var (permit, candidate, _) = await PermitAsync();
         var elsewhere = Elsewhere();
-        var command = await PushOf(permit);
+        var command = await permit.PushAsync();
         Assert.NotNull(command);
         var given = command.Arguments[^2];
         if (File.Exists(f.HookRan)) File.Delete(f.HookRan);
@@ -607,10 +605,10 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         f.Git(f.Owner, "config", "llamatree.oftherepository", "read");
         var (permit, candidate, _) = await PermitAsync();
 
-        var command = await PushOf(permit);
+        var command = await permit.PushAsync();
 
         Assert.NotNull(command);
-        var folder = Path.GetFullPath(StartedIn(command));
+        var folder = Path.GetFullPath(command.Folder);
         Assert.False(folder.StartsWith(Path.GetFullPath(f.Owner), StringComparison.OrdinalIgnoreCase), "git is started in the person's checkout");
         Assert.StartsWith(Path.GetFullPath(f.Nothing), folder, StringComparison.OrdinalIgnoreCase);
         var read = await GitService.RunAsync(folder, ["config", "--show-scope", "--list"], environment: command.Environment);
@@ -633,9 +631,9 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
     {
         var (permit, _, _) = await PermitAsync();
 
-        Assert.NotNull(await PushOf(permit));
-        Assert.Null(await PushOf(permit));
-        Assert.Null(await PushOf(permit));
+        Assert.NotNull(await permit.PushAsync());
+        Assert.Null(await permit.PushAsync());
+        Assert.Null(await permit.PushAsync());
     }
 
     [Theory]
@@ -665,7 +663,7 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
             default: throw new ArgumentException(what);
         }
 
-        Assert.Null(await PushOf(permit));
+        Assert.Null(await permit.PushAsync());
     }
 
     [Theory]
@@ -694,18 +692,18 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         Assert.Contains("." + last, said, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("zz-value-of-the-repositorys", string.Join(" ", remarks));
         Assert.DoesNotContain("127.0.0.1", string.Join(" ", remarks));
-        var command = await PushOf(permit);
+        var command = await permit.PushAsync();
         Assert.NotNull(command);
-        var read = await GitService.RunAsync(StartedIn(command), ["config", "--show-scope", "--list"], environment: command.Environment);
+        var read = await GitService.RunAsync(command.Folder, ["config", "--show-scope", "--list"], environment: command.Environment);
         Assert.True(read.Ok, read.Error);
         Assert.DoesNotContain("zz-value-of-the-repositorys", read.Text);
-        if (key == "http.sslVerify") Assert.Equal("true", (await GitService.RunAsync(StartedIn(command), ["config", "--get-urlmatch", "http.sslVerify", address], environment: command.Environment)).Text.Trim());
+        if (key == "http.sslVerify") Assert.Equal("true", (await GitService.RunAsync(command.Folder, ["config", "--get-urlmatch", "http.sslVerify", address], environment: command.Environment)).Text.Trim());
         if (!ssh) return;
 
         // Really started, over ssh, with a program for ssh that is not there as the last thing git would turn to: the repository's own program is not started.
         if (File.Exists(f.HookRan)) File.Delete(f.HookRan);
         var environment = new Dictionary<string, string?>(command.Environment, StringComparer.Ordinal) { ["GIT_ALLOW_PROTOCOL"] = "ssh", ["GIT_SSH"] = Path.Combine(f.Root, "no-such-ssh.exe"), ["GIT_SSH_COMMAND"] = null };
-        var sent = await GitService.RunAsync(StartedIn(command), command.Arguments, environment: environment);
+        var sent = await GitService.RunAsync(command.Folder, command.Arguments, environment: environment);
         Assert.False(sent.Ok);
         Assert.False(File.Exists(f.HookRan), "a program the repository's settings name was started");
     }
@@ -722,9 +720,9 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         Assert.Contains(remarks, r => r.Contains("from your own settings (global)", StringComparison.Ordinal) && r.Contains(key, StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(remarks, r => r.Contains("not used for sending", StringComparison.Ordinal));
         Assert.DoesNotContain("zz-value-of-the-persons", string.Join(" ", remarks));
-        var command = await PushOf(permit);
+        var command = await permit.PushAsync();
         Assert.NotNull(command);
-        Assert.Contains("zz-value-of-the-persons", (await GitService.RunAsync(StartedIn(command), ["config", "--get", key], environment: command.Environment)).Text);
+        Assert.Contains("zz-value-of-the-persons", (await GitService.RunAsync(command.Folder, ["config", "--get", key], environment: command.Environment)).Text);
     }
 
     [Theory]
@@ -737,10 +735,10 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         // After the look, in the person's own file, which the git that sends reads.
         f.Git(f.Owner, "config", "--file", f.Global, key, "false");
 
-        var command = await PushOf(permit);
+        var command = await permit.PushAsync();
 
         Assert.NotNull(command);
-        var read = await GitService.RunAsync(StartedIn(command), ["config", "--get-urlmatch", "http.sslVerify", PrCheckout.Address], environment: command.Environment);
+        var read = await GitService.RunAsync(command.Folder, ["config", "--get-urlmatch", "http.sslVerify", PrCheckout.Address], environment: command.Environment);
         Assert.Equal("true", read.Text.Trim());
         // And with them there at the look, nothing is permitted, and whose setting it is, is said.
         var pins = await PinsAsync("p2");
@@ -759,11 +757,56 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
     {
         var (permit, _, _) = await PermitAsync(f.Options with { Addresses = new Says(PrCheckout.Address, written) });
 
-        var command = await PushOf(permit);
+        var command = await permit.PushAsync();
 
         Assert.NotNull(command);
-        var read = await GitService.RunAsync(StartedIn(command), ["ls-remote", "--get-url", "--end-of-options", command.Arguments[^2]], environment: command.Environment);
+        var read = await GitService.RunAsync(command.Folder, ["ls-remote", "--get-url", "--end-of-options", command.Arguments[^2]], environment: command.Environment);
         Assert.Equal(given, read.Text.Trim());
+    }
+
+    [Fact]
+    public async Task The_repository_a_push_is_started_in_names_its_objects_as_the_persons_does_and_is_removed_afterwards()
+    {
+        var repo = Path.Combine(f.Root, "sha256-to-send");
+        Directory.CreateDirectory(repo);
+        f.Git(repo, "init", "-q", "--object-format=sha256", "-b", "main");
+        PrCheckout.Write(repo, "a.txt", "1\n");
+        f.Git(repo, "add", "-A");
+        f.Git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "one");
+        var commit = f.Git(repo, "rev-parse", "HEAD");
+        var bare = Path.Combine(f.Root, "sha256.git").Replace('\\', '/');
+        Directory.CreateDirectory(bare);
+        f.Git(bare, "init", "-q", "--bare", "--object-format=sha256");
+
+        var (host, why) = await PullRequestHeads.SendingAsync(f.Options, "sha256", [Path.Combine(repo, ".git", "objects")]);
+
+        Assert.True(host != null, why);
+        Assert.StartsWith(Path.GetFullPath(f.Nothing), Path.GetFullPath(host.Folder), StringComparison.OrdinalIgnoreCase);
+        // Nothing of anybody's is copied into it: no hook, no settings but the ones git writes for a bare repository.
+        Assert.False(Directory.Exists(Path.Combine(host.Folder, "hooks")) && Directory.EnumerateFileSystemEntries(Path.Combine(host.Folder, "hooks")).Any());
+        Assert.Equal("commit", (await PullRequestHeads.GitAsync(f.Options, host.Folder, [.. host.Named, "cat-file", "-t", commit])).Text.Trim());
+        var environment = new Dictionary<string, string?>(PullRequestHeads.SafeEnvironment(f.Options, network: true), StringComparer.Ordinal) { ["GIT_ALLOW_PROTOCOL"] = "file", ["GIT_DIR"] = host.Folder };
+        var sent = await GitService.RunAsync(host.Folder, ["push", "--porcelain", "--end-of-options", bare, commit + ":refs/heads/sent"], environment: environment);
+        Assert.True(sent.Ok, sent.Error);
+        Assert.Equal(commit, f.Git(bare, "rev-parse", "refs/heads/sent"));
+
+        host.Dispose();
+        Assert.False(Directory.Exists(host.Folder));
+        // A way of naming objects that is not known is no repository at all.
+        Assert.Null((await PullRequestHeads.SendingAsync(f.Options, "sha3", [Path.Combine(repo, ".git", "objects")])).Repository);
+    }
+
+    [Fact]
+    public async Task A_folder_that_is_gone_is_said_to_be_gone_and_not_to_have_part_of_a_history()
+    {
+        var gone = Path.Combine(f.Root, "no-such-folder");
+
+        var why = await PullRequestHeads.ShallowAsync(f.Options, gone);
+        var history = await PullRequestCombinations.HistoryAsync(f.Options, gone, Run, f.H1, f.B0, null);
+
+        Assert.Contains("is not there", why);
+        Assert.DoesNotContain("whole history", why);
+        Assert.Equal(why, history.Problem);
     }
 
     [Fact]

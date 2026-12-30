@@ -90,6 +90,8 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         // ("diff.default.binary"; "auto" is git's own way) or makes a small file too large to show, and a diff is
         // laid out the one way whatever the person likes.
         ("diff.default.binary", "auto"), ("core.bigFileThreshold", "512m"), ("diff.suppressBlankEmpty", "false"), ("diff.indentHeuristic", "true"),
+        // The graft file every git here is given has nothing in it (SafeEnvironment): git's hint that such files are going away is about no file of the person's, and is not printed.
+        ("advice.graftFileDeprecated", "false"),
     ];
 
     /// <summary>The names of the settings no command may ask for a value of its own for: <see cref="Safe"/>, the hooks' folder and the attributes file. Without regard to case, as git reads them.</summary>
@@ -235,6 +237,9 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     {
         const string Why = "This repository has only part of its history (it is shallow), so what a commit is built on can't be told from it and nothing is decided by it. Fetch the whole history (git fetch --unshallow) first.";
         var asked = await GitAsync(options, repo, ["rev-parse", "--is-shallow-repository", "--path-format=absolute", "--git-common-dir"], ct);
+        // A folder that is gone (a worktree that was removed) is said as that: git was never started there, so it said nothing of any history.
+        if (!asked.Ok && !Directory.Exists(repo))
+            return "The folder this was asked in is not there (a worktree that was removed, or a folder that was moved), so git can't be started in it and nothing is decided there.";
         if (!asked.Ok || asked.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is not [var shallow, var common])
             return "Git couldn't say whether this repository has its whole history, so nothing is decided by it.";
         if (shallow != "false" || File.Exists(Path.Combine(common, "shallow"))) return Why;
@@ -326,9 +331,9 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     };
 
     /// <summary>The settings git reads in <paramref name="repo"/>, each with where it is from (local, global, system, worktree, command); null when they can't be listed.</summary>
-    private static async Task<IReadOnlyList<(string Scope, string Key, string Value)>?> SettingsAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct, IReadOnlyList<(string Key, string Value)>? settings = null)
+    private static async Task<IReadOnlyList<(string Scope, string Key, string Value)>?> SettingsAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct, IReadOnlyList<(string Key, string Value)>? settings = null, IReadOnlyList<string>? before = null)
     {
-        var listed = await GitAsync(options, repo, ["config", "--show-scope", "--null", "--list"], ct, max: 4 << 20, settings: settings);
+        var listed = await GitAsync(options, repo, [.. before ?? [], "config", "--show-scope", "--null", "--list"], ct, max: 4 << 20, settings: settings);
         if (!listed.Ok || listed.Truncated) return null;
         // A scope, a NUL; then a key, a line feed, the value, a NUL. The key's first and last part are in small letters, what is between as it was written.
         var parts = listed.Text.Split('\0');
@@ -356,24 +361,43 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// which setting is set how often and to leave one.
     /// </para>
     /// <para>
-    /// How it is kept there. Where a push goes is decided by the git that sends it, not by this look: the address
-    /// is never given to that git as an argument. It is given a stand-in made for this one answer, with settings
-    /// that turn the stand-in into the address ("url.ADDRESS.insteadOf" and "url.ADDRESS.pushInsteadOf", each the
-    /// whole stand-in). Git applies the one rewriting that matches the longest beginning, once: nothing matches
-    /// more of the stand-in than the whole of it, and nobody could have written a rule for a stand-in that did not
-    /// exist, so no other rule (in the repository's settings, the person's, a file either includes, one included
-    /// only on some branch, a worktree's) applies, and none is applied to the address it becomes. Settings given
-    /// through the environment LlamaTree was started with are taken away as for every command here
-    /// (<see cref="SafeEnvironment"/>). So a person's own rewriting rules are no reason to refuse, and are not
-    /// refused. Before it is returned, git itself is asked under those very settings what it makes of the stand-in
-    /// (<see cref="StandsAsync"/>).
+    /// How it is kept there. Where a push goes is decided by the git that sends it, not by this look, and that
+    /// git is not started in the person's repository: it is started in a repository of the app's own
+    /// (<see cref="SendingAsync"/>), where no setting of the person's repository, of a worktree of it or of a file
+    /// either includes is read. So nothing written there after this look can move the push. The address is
+    /// still never given to that git as an argument. It is given a stand-in made for this one answer, with
+    /// settings that turn the stand-in into the address ("url.ADDRESS.insteadOf" and "url.ADDRESS.pushInsteadOf",
+    /// each the whole stand-in). Git applies the one rewriting that matches the longest beginning, once: nothing
+    /// matches more of the stand-in than the whole of it, and nobody could have written a rule for a stand-in
+    /// that did not exist, so no rule of the person's own file applies either, and none is applied to the
+    /// address it becomes. Settings given through the environment LlamaTree was started with are taken away as
+    /// for every command here (<see cref="SafeEnvironment"/>). So a person's own rewriting rules are no reason to
+    /// refuse, and are not refused. Before it is returned, git itself is asked, in such a repository and under
+    /// those very settings, what it makes of the stand-in (<see cref="StandsAsync"/>). The address is given to
+    /// git with how it is reached and its host in small letters, however the remote writes them.
     /// </para>
     /// <para>
     /// With that go: no tags sent along, no submodule pushed, no push options, no signing, no negotiation; and for
-    /// an https address the host's certificate is checked whatever a setting says. Where the settings turn that
-    /// check off for the host, nothing is permitted and the person is told which setting. A proxy, or a command
-    /// the settings name for ssh, is the person's own way to their host: said in <see cref="PushTarget.Remarks"/>
-    /// and not refused.
+    /// an https address the host's certificate is checked whatever a setting says. Where the person's own
+    /// settings or the system's turn that check off for the host, nothing is permitted and the person is told
+    /// which setting. A proxy, or a command for ssh, in the person's own settings is their own way to their
+    /// host: said in <see cref="PushTarget.Remarks"/> as theirs ("from your own settings (global)") and not
+    /// refused.
+    /// </para>
+    /// <para>
+    /// What the person's repository itself says of the way to the host is not read where the push is started:
+    /// certificates and how they are checked, a proxy, headers, cookies, redirects, which account and by what
+    /// program (everything under "http." and "credential.", a remote's proxy, "core.sshCommand",
+    /// "core.gitProxy", "core.askPass", "ssh.variant"). Each such setting found at this look is named in a
+    /// remark by its key, never by its value: "this repository's own settings — not used for sending". The
+    /// person may rely on one of them (a credential helper or an ssh key set for this repository alone): the
+    /// push then fails to sign in, and the remark says what to do. The same is said of what the person's own
+    /// file gives only to some folders or branches ("includeIf"), which the folder the push is started in is
+    /// not one of. A value is never repeated.
+    /// </para>
+    /// <para>
+    /// A repository that borrows objects from a folder outside itself (objects/info/alternates) is given no
+    /// permit (<see cref="ObjectsAsync"/>).
     /// </para>
     /// </summary>
     internal static async Task<(PushTarget? Target, string? Why)> PushTargetAsync(PullRequestHeadsOptions options, string repo, string remote, PrBinding binding, CancellationToken ct = default)
@@ -414,38 +438,72 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
                 + $"Leave one (git config --get-all remote.{remote}.{key} shows them, git config --replace-all remote.{remote}.{key} ADDRESS leaves the one you give), then ask again.");
         }
 
-        var address = addresses.Push[0].Trim();
-        var https = HttpsAddress().Match(address);
-        if (!https.Success && !SshAddress().IsMatch(address))
+        var written = addresses.Push[0].Trim();
+        if (!HttpsAddress().IsMatch(written) && !SshAddress().IsMatch(written))
             return (null, $"The push address of the remote {remote} is {into}, but it is written in a way that isn't taken here (a part before the host with characters an address doesn't have there). Nothing is prepared to be sent. Write the remote's address plainly and ask again.");
+        // How it is reached and its host in small letters, as git needs the first (it has no program for "HTTPS") and as a host is the same in any.
+        var address = Small(written);
+        var https = HttpsAddress().Match(address);
         var shown = https.Success ? "https://" + https.Groups["rest"].Value : address;
+
+        // Where the candidate's objects are, for the repository the push is started in (SendingAsync).
+        var (format, objects, borrowed) = await ObjectsAsync(options, repo, ct);
+        if (objects == null) return (null, borrowed + " Nothing is prepared to be sent.");
+
+        // What the git that sends will read: the person's own settings and the system's, in a repository of the
+        // app's own. It is asked there, now, so that what is said here is said of what that git reads.
+        var (host, unmade) = await SendingAsync(options, format!, objects, ct);
+        if (host == null) return (null, unmade + " Nothing is prepared to be sent.");
+        using var asking = host;
+        if (await SettingsAsync(options, host.Folder, ct, before: host.Named) is not { } personal) return (null, "Your own settings couldn't be read where the push is started, so how it would reach the host can't be told. Nothing is prepared to be sent.");
+
         var remarks = new List<string>
         {
             https.Success
-                ? "The push address is over https, as the remote's own is under the settings at this look: it is sent with the credential the person has for https on that host. Nothing is asked for by a prompt: where no credential is stored, the push fails and says so."
-                : "The push address is over ssh, as the remote's own is under the settings at this look (the remote's address, or the person's rewriting of https addresses to ssh ones): it is sent with the ssh credential the person has, by the ssh their settings name. Nothing is asked for by a prompt.",
+                ? "The push address is over https, as the remote's own is under the settings at this look: it is sent with the credential the person has for https on that host, as their own settings (git's global file) and the system's name it. Nothing is asked for by a prompt: where no credential is stored, the push fails and says so."
+                : "The push address is over ssh, as the remote's own is under the settings at this look (the remote's address, or the person's rewriting of https addresses to ssh ones): it is sent with the ssh credential the person has, by the ssh their own settings (git's global file) name. Nothing is asked for by a prompt.",
         };
         var pins = new List<(string Key, string Value)>();
         if (https.Success)
         {
-            // Whether the host's certificate is checked, asked as git matches such settings to an address.
-            var verify = await GitAsync(options, repo, ["config", "--get-urlmatch", "http.sslVerify", shown], ct);
+            // Whether the host's certificate is checked, asked as git matches such settings to an address, where the push is started.
+            var verify = await GitAsync(options, host.Folder, [.. host.Named, "config", "--get-urlmatch", "http.sslVerify", shown], ct);
             if (verify.ExitCode is not (0 or 1)) return (null, "Git couldn't say whether the host's certificate is checked for that address, so nothing is prepared to be sent.");
             if (verify.Ok && verify.Text.Trim().ToLowerInvariant() is "false" or "no" or "off" or "0")
             {
-                var where = settings.Where(s => s.Key.StartsWith("http.", StringComparison.Ordinal) && s.Key.EndsWith(".sslverify", StringComparison.Ordinal)).Select(s => s.Scope).Distinct().Select(ScopeWords).ToList();
+                var where = personal.Where(s => s.Key.StartsWith("http.", StringComparison.Ordinal) && s.Key.EndsWith(".sslverify", StringComparison.Ordinal)).Select(s => s.Scope).Distinct().Select(ScopeWords).ToList();
                 return (null, $"The settings turn off the check of the host's certificate for {binding.Address.Host} (http.sslVerify, or http.ADDRESS.sslVerify for an address that is this one's beginning{(where.Count > 0 ? ", in " + string.Join(" and ", where) : "")}). "
-                    + "A push that doesn't check who it is talking to is not prepared. Take that setting away (git config --unset, where it is set), or where the host has a certificate of your own give git that certificate instead (http.sslCAInfo), then ask again.");
+                    + "A push that doesn't check who it is talking to is not prepared. Take that setting away (git config --global --unset, where it is set), or where the host has a certificate of your own give git that certificate instead (http.sslCAInfo), then ask again.");
             }
             pins.AddRange([("http.sslVerify", "true"), ($"http.{shown}.sslVerify", "true")]);
             if (https.Groups["user"].Success) pins.Add(($"http.https://{https.Groups["user"].Value}@{https.Groups["rest"].Value}.sslVerify", "true"));
-            var proxy = await GitAsync(options, repo, ["config", "--get-urlmatch", "http.proxy", shown], ct);
-            if (proxy.Ok && proxy.Text.Trim().Length > 0 || new[] { "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" }.Any(v => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(v))))
-                remarks.Add("The push goes through a proxy that the settings or the environment name (http.proxy, or a proxy variable): the person's own way to the host, which sees where the push goes. It is not refused.");
+            var proxy = await GitAsync(options, host.Folder, [.. host.Named, "config", "--get-urlmatch", "http.proxy", shown], ct);
+            if (proxy.Ok && proxy.Text.Trim().Length > 0)
+                remarks.Add("The push goes through a proxy (http.proxy), from your own settings (global): your own way to the host, which sees where the push goes. It is not refused.");
+            if (new[] { "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" }.Any(v => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(v))))
+                remarks.Add("The push goes through a proxy that the environment LlamaTree was started with names (a proxy variable): your own way to the host, which sees where the push goes. It is not refused.");
         }
-        else if (settings.Any(s => s.Key == "core.sshcommand") || new[] { "GIT_SSH", "GIT_SSH_COMMAND" }.Any(v => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(v))))
-            remarks.Add("ssh is started as the settings or the environment say (core.sshCommand, GIT_SSH): the person's own way to the host. It is not refused.");
-        if (addresses.Push.Count > 1) remarks.Add($"The remote has {addresses.Push.Count} push addresses, each of them the repository the pull request is into: the commit is sent to the first.");
+        else
+        {
+            if (personal.Any(s => s.Key == "core.sshcommand"))
+                remarks.Add("ssh is started as core.sshCommand says, from your own settings (global): your own way to the host. It is not refused.");
+            if (new[] { "GIT_SSH", "GIT_SSH_COMMAND" }.Any(v => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(v))))
+                remarks.Add("ssh is started as the environment LlamaTree was started with says (GIT_SSH, GIT_SSH_COMMAND): your own way to the host. It is not refused.");
+        }
+
+        // What this repository's own settings say of the way to the host is not read where the push is started.
+        // It is said, by key and never by value, because the person may rely on it: the push can then fail to sign in.
+        var mine = personal.Select(s => s.Key).ToHashSet(StringComparer.Ordinal);
+        var unused = settings.Where(s => s.Scope is "local" or "worktree" && OfTheWay(s.Key)).Select(s => KeyShown(s.Key)).Distinct(StringComparer.Ordinal).ToList();
+        if (unused.Count > 0)
+            remarks.Add($"This repository's own settings say something of the way to the host ({string.Join(", ", unused.Take(12))}{(unused.Count > 12 ? ", …" : "")}): this repository's own settings — not used for sending. "
+                + "The push is started with your own settings (git's global file) and the system's, and with none of a repository's. Where signing in to the host or reaching it relied on one of these (a credential helper, an ssh command or key, a certificate, a proxy), "
+                + "the push will fail to sign in or to connect: put that setting in your own settings (git config --global), then ask again.");
+        // The same for what the person's own file gives only to some folders or branches (includeIf), which the folder the push is started in is not one of.
+        var elsewhere = settings.Where(s => s.Scope is "global" or "system" && OfTheWay(s.Key) && !mine.Contains(s.Key)).Select(s => KeyShown(s.Key)).Distinct(StringComparer.Ordinal).ToList();
+        if (elsewhere.Count > 0)
+            remarks.Add($"Your own settings give this folder something of the way to the host that they don't give everywhere ({string.Join(", ", elsewhere.Take(12))}{(elsewhere.Count > 12 ? ", …" : "")}; a file included only for some folders or branches, includeIf): "
+                + "it is not read where the push is started, which is a folder of LlamaTree's own. Where signing in to the host relied on it, the push will fail to sign in: give the setting without that condition, then ask again.");
 
         // The stand-in: new for this answer, with a "/" in it (so it is nobody's short name for a remote) and in the form of an address of a kind git has no program for, should the settings below ever not be given.
         var stand = $"llamatree-permit://{Guid.NewGuid():N}/";
@@ -454,13 +512,161 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
             ($"url.{address}.insteadOf", stand), ($"url.{address}.pushInsteadOf", stand),
             ("push.followTags", "false"), ("push.recurseSubmodules", "no"), ("push.pushOption", ""), ("push.gpgSign", "false"), ("push.negotiate", "false"),
         ]);
-        if (await StandsAsync(options, repo, pins, stand, address, ct) is { } not)
+        if (await StandsAsync(options, host.Folder, pins, stand, address, ct, host.Named) is { } not)
             return (null, $"A push to {into} couldn't be pinned to its address: {not} Nothing is prepared to be sent.");
-        return (new PushTarget(address, shown, https.Success ? "https" : "ssh", stand, pins, remarks), null);
+        return (new PushTarget(address, shown, https.Success ? "https" : "ssh", stand, pins, remarks, format!, objects), null);
+    }
+
+    [GeneratedRegex(@"^(?<how>[A-Za-z][A-Za-z0-9+.-]*://)?(?<before>[^@/]*@)?(?<host>[^/:]+)(?<rest>.*)$", RegexOptions.Singleline)]
+    private static partial Regex AddressParts();
+
+    /// <summary>An address with how it is reached ("https://") and its host in small letters; what stands before the host and what follows it as they are.</summary>
+    private static string Small(string address) =>
+        AddressParts().Match(address) is { Success: true } m ? m.Groups["how"].Value.ToLowerInvariant() + m.Groups["before"].Value + m.Groups["host"].Value.ToLowerInvariant() + m.Groups["rest"].Value : address;
+
+    /// <summary>
+    /// Whether a setting says something of the way to a host: how its certificate is checked, a proxy, headers,
+    /// cookies, redirects, which account and by what program (everything under "http." and "credential.", a
+    /// remote's proxy, the commands for ssh, for a proxy and for asking a password). Keys as git lists them: the
+    /// first and last part in small letters.
+    /// </summary>
+    private static bool OfTheWay(string key) =>
+        key.StartsWith("http.", StringComparison.Ordinal) || key.StartsWith("credential.", StringComparison.Ordinal)
+        || key is "core.sshcommand" or "core.gitproxy" or "core.askpass" or "ssh.variant"
+        || key.StartsWith("remote.", StringComparison.Ordinal) && (key.EndsWith(".proxy", StringComparison.Ordinal) || key.EndsWith(".proxyauthmethod", StringComparison.Ordinal));
+
+    /// <summary>A setting's key for a person to read: its first and last part, with "*" for what stands between (an address, which may carry a name or a password).</summary>
+    private static string KeyShown(string key)
+    {
+        var (first, last) = (key.IndexOf('.'), key.LastIndexOf('.'));
+        return first < 0 ? key : first == last ? key : key[..first] + ".*" + key[last..];
+    }
+
+    // ---------------------------------------------------------------- the repository a push is started in
+
+    /// <summary>
+    /// A repository of the app's own that a push is started in, made for one question or one push and removed
+    /// when it is disposed (<see cref="SendingAsync"/>).
+    /// </summary>
+    internal sealed class SendingRepository(string folder) : IDisposable
+    {
+        /// <summary>Its folder: a bare repository.</summary>
+        public string Folder { get; } = folder;
+
+        /// <summary>What stands ahead of a git command that is to run in it, whatever the person's settings say of bare repositories ("safe.bareRepository").</summary>
+        public IReadOnlyList<string> Named { get; } = ["--git-dir=" + folder.Replace('\\', '/')];
+
+        public void Dispose() => Remove(Folder);
+    }
+
+    /// <summary>Removes a sending repository's folder, and only such a one: a folder named by 32 hexadecimal digits in a folder named "send". Whatever keeps it there is left to the next sweep.</summary>
+    private static void Remove(string folder)
+    {
+        try
+        {
+            var info = new DirectoryInfo(folder);
+            if (!info.Exists || info.Parent?.Name != "send" || info.Name.Length != 32 || !info.Name.All(Uri.IsHexDigit) || info.Attributes.HasFlag(FileAttributes.ReparsePoint)) return;
+            foreach (var file in info.EnumerateFiles("*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
+                if (file.Attributes.HasFlag(FileAttributes.ReadOnly)) file.Attributes = FileAttributes.Normal;
+            info.Delete(true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or NotSupportedException) { }
     }
 
     /// <summary>
-    /// Why git, started in <paramref name="repo"/> with <paramref name="settings"/>, would not send a push to
+    /// A repository of the app's own for one push: a new bare repository in a folder for this account alone under
+    /// the safe root (<see cref="Nothing"/>), made by git with no template (so nothing of the person's is copied
+    /// into it: no hook, no settings), naming its objects as <paramref name="format"/> says, which reaches the
+    /// objects in <paramref name="objects"/> (the person's repository's object folders) through a file of its own
+    /// (objects/info/alternates) and holds nothing else.
+    /// <para>
+    /// Why: the git that sends reads the settings of the repository it is started in, and whoever can write into
+    /// the person's repository can write those at any moment (a rule that rewrites the address the push is given,
+    /// a remote by that name with a program to receive, a worktree's settings, a file that is included, a command
+    /// for ssh, a credential helper). Started here, the only repository settings git reads are the ones git
+    /// itself wrote into this folder when it made it. The person's own settings (git's global file) and the
+    /// system's are read as ever: their credential helper, proxy, certificates and ssh command are theirs.
+    /// </para>
+    /// <para>
+    /// Repositories left behind by a push that was never finished are removed here when they are a day old.
+    /// </para>
+    /// </summary>
+    internal static async Task<(SendingRepository? Repository, string? Why)> SendingAsync(PullRequestHeadsOptions options, string format, IReadOnlyList<string> objects, CancellationToken ct = default)
+    {
+        const string No = "A repository of LlamaTree's own to start the push in couldn't be made";
+        string root, folder;
+        try
+        {
+            Nothing(options);
+            root = Path.Combine(Path.GetFullPath(options.SafeRoot ?? Path.Combine(SessionStore.AppDataFolder, "engineering", "git-nothing")), "send");
+            var maker = new JournalFiles();
+            maker.MakeFolder(root);
+            if (new DirectoryInfo(root).Attributes.HasFlag(FileAttributes.ReparsePoint)) return (null, No + ": its folder is a link.");
+            foreach (var old in new DirectoryInfo(root).EnumerateDirectories().Where(d => d.CreationTimeUtc < DateTime.UtcNow.AddDays(-1)).Take(20)) Remove(old.FullName);
+            folder = Path.Combine(root, Guid.NewGuid().ToString("N"));
+            maker.MakeFolder(folder);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return (null, No + ": " + ex.Message); }
+        var made = new SendingRepository(folder);
+        try
+        {
+            if (format is not ("sha1" or "sha256")) return Fail(No + ": this repository names its objects in a way that is not known here.");
+            var init = await GitAsync(options, root, ["init", "--quiet", "--bare", "--template=", "--object-format=" + format, "--", folder], ct);
+            if (!init.Ok) return Fail(No + ": " + init.Error.Trim());
+            var info = Path.Combine(folder, "objects", "info");
+            Directory.CreateDirectory(info);
+            // One object folder to a line, as git reads the file; a path here has no line feed, and none begins with "#" or a quote (each is a whole path from a drive or from "/").
+            if (objects.Count == 0 || objects.Any(o => !Path.IsPathFullyQualified(o) || o.IndexOfAny(['\n', '\r', '"']) >= 0 || o.StartsWith('#'))) return Fail(No + ": where this repository keeps its objects can't be written down for git.");
+            await File.WriteAllTextAsync(Path.Combine(info, "alternates"), string.Concat(objects.Select(o => o.Replace('\\', '/') + "\n")), new UTF8Encoding(false), ct);
+            return (made, null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or NotSupportedException) { return Fail(No + ": " + ex.Message); }
+        catch (OperationCanceledException) { made.Dispose(); throw; }
+
+        (SendingRepository?, string?) Fail(string why) { made.Dispose(); return (null, why); }
+    }
+
+    /// <summary>
+    /// How <paramref name="repo"/> names its objects and the folders it keeps them in, for a repository that is to
+    /// reach them (<see cref="SendingAsync"/>): its own object folder and, where it borrows objects
+    /// (objects/info/alternates), the folders it borrows from when each lies inside the repository itself. One
+    /// that lies outside it is a folder the trust check never looked at and anybody may own: no push is
+    /// prepared from such a repository, and the person is told which file says so and how to make the repository
+    /// whole. A borrowed folder that borrows again is refused the same way. Never said: a path.
+    /// </summary>
+    private static async Task<(string? Format, IReadOnlyList<string>? Objects, string? Why)> ObjectsAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct)
+    {
+        var asked = await GitAsync(options, repo, ["rev-parse", "--show-object-format", "--path-format=absolute", "--git-common-dir", "--git-path", "objects"], ct);
+        if (!asked.Ok || asked.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is not [var format, var common, var own])
+            return (null, null, "Git couldn't say where this repository keeps its objects, so a push of them can't be started.");
+        const string Borrowed = "This repository borrows objects from a folder outside itself (objects/info/alternates in its git folder). The push is started in a repository of LlamaTree's own that reads this repository's objects and no others, "
+            + "and a folder outside the repository is one that was never looked at here. Make the repository whole (git repack -a -d, then take that file away) and ask again.";
+        try
+        {
+            var (inside, folders) = (Path.TrimEndingDirectorySeparator(Path.GetFullPath(common)) + Path.DirectorySeparatorChar, new List<string> { Path.GetFullPath(own) });
+            bool Within(string path) => (Path.TrimEndingDirectorySeparator(path) + Path.DirectorySeparatorChar).StartsWith(inside, OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
+            if (!Within(folders[0])) return (null, null, "This repository keeps its objects outside its own git folder, so a push of them is not started.");
+            var list = Path.Combine(folders[0], "info", "alternates");
+            if (File.Exists(list))
+                foreach (var line in await File.ReadAllLinesAsync(list, ct))
+                {
+                    if (line.Length == 0 || line.StartsWith('#')) continue;
+                    if (line.StartsWith('"')) return (null, null, Borrowed);
+                    var folder = Path.GetFullPath(line, folders[0]);
+                    if (!Within(folder) || new DirectoryInfo(folder).Attributes.HasFlag(FileAttributes.ReparsePoint) || File.Exists(Path.Combine(folder, "info", "alternates"))) return (null, null, Borrowed);
+                    if (Directory.Exists(folder)) folders.Add(folder);
+                }
+            return (format, folders, null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        {
+            return (null, null, "Where this repository keeps its objects couldn't be read, so a push of them can't be started.");
+        }
+    }
+
+    /// <summary>
+    /// Why git, started in <paramref name="repo"/> (with <paramref name="before"/> ahead of its command, which is
+    /// how the repository a push is started in is named) with <paramref name="settings"/>, would not send a push to
     /// <paramref name="stand"/> to exactly <paramref name="address"/>; null when it would. Git itself is asked,
     /// under those very settings and without reaching a host, by both of its ways with an address: what it makes
     /// of the stand-in when it reads from it (<c>git ls-remote --get-url</c>, which applies "insteadOf"), and
@@ -468,14 +674,14 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// alone, whose address is the stand-in: its push line, which applies "pushInsteadOf" and then "insteadOf").
     /// The address is never said in what is returned.
     /// </summary>
-    internal static async Task<string?> StandsAsync(PullRequestHeadsOptions options, string repo, IReadOnlyList<(string Key, string Value)> settings, string stand, string address, CancellationToken ct = default)
+    internal static async Task<string?> StandsAsync(PullRequestHeadsOptions options, string repo, IReadOnlyList<(string Key, string Value)> settings, string stand, string address, CancellationToken ct = default, IReadOnlyList<string>? before = null)
     {
-        var asked = await GitAsync(options, repo, ["ls-remote", "--get-url", "--end-of-options", stand], ct, settings: settings);
+        var asked = await GitAsync(options, repo, [.. before ?? [], "ls-remote", "--get-url", "--end-of-options", stand], ct, settings: settings);
         if (!asked.Ok) return "git couldn't say what it would make of the address it is given.";
         if (asked.Text.Trim() != address) return "git, asked what it makes of the address it is given under the very settings it would be sent with, says another than the remote's push address.";
         // A remote that is in no file: it is there for this one command, by a name nobody has.
         var name = "llamatree-permit-" + Guid.NewGuid().ToString("N");
-        var listed = await GitAsync(options, repo, ["remote", "-v"], ct, max: 4 << 20, settings: [.. settings, ($"remote.{name}.url", stand)]);
+        var listed = await GitAsync(options, repo, [.. before ?? [], "remote", "-v"], ct, max: 4 << 20, settings: [.. settings, ($"remote.{name}.url", stand)]);
         if (!listed.Ok || listed.Truncated) return "git couldn't say where a push to the address it is given would go.";
         const string Push = " (push)";
         var pushes = listed.Text.Split('\n').Select(l => l.TrimEnd('\r')).Where(l => l.StartsWith(name + "\t", StringComparison.Ordinal) && l.EndsWith(Push, StringComparison.Ordinal))
