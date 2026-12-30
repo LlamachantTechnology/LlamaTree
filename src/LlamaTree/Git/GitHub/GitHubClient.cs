@@ -176,8 +176,23 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     private sealed record Raw(string Status, string Message, string? Text, int Bytes, string? ETag, string? NextLink, bool More, DateTimeOffset? ResetAt, bool Authenticated, string Principal);
 
     /// <summary>Who a credential is, as far as two of them can be told apart, with nothing in it that leads back to the credential.</summary>
-    /// <summary>Shape only: it isn't there yet.</summary>
-    public Task<string> PrincipalAsync(string host, CancellationToken ct = default) => Task.FromResult("notThereYet");
+    /// <summary>Who would ask <paramref name="host"/> now (<see cref="GitHubPage.Principal"/>), found out from the credential store alone: nothing is sent.</summary>
+    public async Task<string> PrincipalAsync(string host, CancellationToken ct = default)
+    {
+        if (ApiHost(host) == null) return Anonymous;
+        string? token;
+        try { token = await credentials.FindAsync(new RepoHost("github", host, "", "", ""), ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }
+        catch (Exception) { token = null; }
+        return PrincipalOf(string.IsNullOrWhiteSpace(token) ? null : token);
+    }
+
+    /// <summary>Goes through everything in <paramref name="node"/>, which finds a name that is there twice in one object (it throws then).</summary>
+    private static void Whole(System.Text.Json.Nodes.JsonNode? node)
+    {
+        if (node is System.Text.Json.Nodes.JsonObject o) foreach (var (_, value) in o) Whole(value);
+        else if (node is System.Text.Json.Nodes.JsonArray a) foreach (var value in a) Whole(value);
+    }
 
     private static string PrincipalOf(string? token) =>
         token == null ? Anonymous : "credential-" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("llamatree.github.principal\n" + token)))[..16];
@@ -287,9 +302,14 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
             if (token != null && text.Contains(token, StringComparison.Ordinal)) text = text.Replace(token, Scrubbed, StringComparison.Ordinal);
             // And again once the answer is read as JSON, where an escape is the character it stands for: every text
             // and name in it is looked at for the credential as it is and encoded (see CredentialScrub for which ways).
-            if (token != null)
+            // Without a credential there is nothing to look for, and the answer is gone through all the same: a name twice in one object is no answer to go by.
             {
-                try { text = CredentialScrub.Clean(System.Text.Json.Nodes.JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { MaxDepth = 64 }), token)?.ToJsonString() ?? "null"; }
+                try
+                {
+                    var parsed = System.Text.Json.Nodes.JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { MaxDepth = 64 });
+                    if (token != null) text = CredentialScrub.Clean(parsed, token)?.ToJsonString() ?? "null";
+                    else Whole(parsed);
+                }
                 catch (JsonException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not JSON."); }
                 // A name twice in one object, or some other shape nobody thought of: an answer that can't be read, not a failure of the caller's.
                 catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or OverflowException or KeyNotFoundException or IndexOutOfRangeException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not of the shape that is read."); }
@@ -387,13 +407,28 @@ internal sealed record GitHubResource
         if (cut <= 0 || cut == pathAndQuery.Length - 1) return false;
         var (path, query) = (pathAndQuery[..cut], pathAndQuery[(cut + 1)..]);
         if (!query.All(c => char.IsAsciiLetterOrDigit(c) || c is '=' or '&' or '_' or '-' or '.' or '%' or '+' or '~')) return false;
+        // The question's own query again, word for word, and beside it only where in the list to go on: a page after the first, or a cursor.
+        var mine = Query.Length == 0 ? [] : Query.Split('&').ToList();
+        var paging = 0;
+        foreach (var part in query.Split('&'))
+        {
+            if (mine.Remove(part)) continue;
+            var eq = part.IndexOf('=');
+            if (eq <= 0) return false;
+            var (name, value) = (part[..eq], part[(eq + 1)..]);
+            var further = name == "page" ? value.Length is > 0 and <= 9 && value.All(char.IsAsciiDigit) && int.Parse(value, CultureInfo.InvariantCulture) >= 2
+                : name is "after" or "cursor" && value.Length > 0;
+            if (!further || ++paging > 1) return false;
+        }
+        if (mine.Count > 0 || paging != 1) return false;
         if (string.Equals(path, $"/repos/{Owner}/{Repo}{Tail}", StringComparison.OrdinalIgnoreCase)) return true;
         const string byId = "/repositories/";
         if (!path.StartsWith(byId, StringComparison.Ordinal)) return false;
         var rest = path[byId.Length..];
         var end = rest.IndexOf('/');
         if (end is <= 0 or > 19 || !rest[..end].All(char.IsAsciiDigit) || !string.Equals(rest[end..], Tail, StringComparison.OrdinalIgnoreCase)) return false;
-        return RepositoryId == null || rest[..end] == RepositoryId.Value.ToString(CultureInfo.InvariantCulture);
+        // By its number only where the number is known to be this repository's.
+        return RepositoryId is { } known && rest[..end] == known.ToString(CultureInfo.InvariantCulture);
     }
 }
 

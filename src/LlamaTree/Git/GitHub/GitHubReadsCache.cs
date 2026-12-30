@@ -18,6 +18,7 @@ namespace LlamaTree.Git.GitHub;
 /// <param name="Url">The path and query it was read from.</param>
 /// <param name="Digest">The SHA-256 of <paramref name="Body"/>.</param>
 /// <param name="Next">The page GitHub named as next when this one was read; checked again before it is followed.</param>
+/// <param name="Seal">What says this installation kept it so (<see cref="GitHubHostSecret.Seal"/>): made with a secret that is not kept beside the page, so whoever can write the page can't make it.</param>
 internal sealed record GitHubKeptPage(string Host, string Repository, string Resource, string Principal, int Page, string Url, string ETag, string Digest, string Body, string? Next = null, string? Seal = null);
 
 /// <summary>What is kept of a link's last reading.</summary>
@@ -115,7 +116,8 @@ internal sealed class JournalPageStore(EngineeringJournal journal, EngineeringTe
             [
                 .. root.GetProperty("pages").EnumerateArray().Select(p => new GitHubKeptPage(p.GetProperty("host").GetString()!, p.GetProperty("repository").GetString()!, p.GetProperty("resource").GetString()!, p.GetProperty("principal").GetString()!,
                     p.GetProperty("page").GetInt32(), p.GetProperty("url").GetString()!, p.GetProperty("etag").GetString()!, p.GetProperty("digest").GetString()!, p.GetProperty("body").GetString()!,
-                    p.TryGetProperty("next", out var next) && next.ValueKind == JsonValueKind.String ? next.GetString() : null)),
+                    p.TryGetProperty("next", out var next) && next.ValueKind == JsonValueKind.String ? next.GetString() : null,
+                    p.TryGetProperty("seal", out var seal) && seal.ValueKind == JsonValueKind.String ? seal.GetString() : null)),
             ]);
         }
         // What can't be read whole is as good as not kept: the pages are read again.
@@ -135,7 +137,7 @@ internal sealed class JournalPageStore(EngineeringJournal journal, EngineeringTe
             {
                 var one = new JsonObject
                 {
-                    ["host"] = p.Host, ["repository"] = p.Repository, ["resource"] = p.Resource, ["principal"] = p.Principal, ["page"] = p.Page, ["url"] = p.Url, ["etag"] = p.ETag, ["digest"] = p.Digest, ["body"] = p.Body, ["next"] = p.Next,
+                    ["host"] = p.Host, ["repository"] = p.Repository, ["resource"] = p.Resource, ["principal"] = p.Principal, ["page"] = p.Page, ["url"] = p.Url, ["etag"] = p.ETag, ["digest"] = p.Digest, ["body"] = p.Body, ["next"] = p.Next, ["seal"] = p.Seal,
                 };
                 var length = Encoding.UTF8.GetByteCount(one.ToJsonString());
                 if (size + length + 1 > EngineeringTempStore.MaxEntry) continue;
@@ -158,18 +160,72 @@ internal sealed class JournalPageStore(EngineeringJournal journal, EngineeringTe
         return answer.Code switch { JournalCode.Late => IGitHubPageStore.Late, JournalCode.LeaseLost => IGitHubPageStore.NotOwner, _ => IGitHubPageStore.NotSaved };
     }
 
+    /// <summary>Forgets the pages, and has the cursor name none. (The journal has no way to take a cursor away: it stays, naming nothing, with the number of the last reading.)</summary>
     public void Drop(string scope)
     {
-        if (Cursor(scope).Id is { } id) Temp.Remove(id);
+        var (sequence, id, _) = Cursor(scope);
+        if (id == null) return;
+        try { Temp.Remove(id); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        Journal.Cursor(CursorName(scope), sequence + 1, $"v1 {Nothing} {Nothing}", Owner?.Lease is { } lease ? new JournalWrite(Under: lease) : null);
     }
 }
 
-/// <summary>A secret of this installation that kept pages are to be sealed with. Shape only: nothing is sealed or checked yet.</summary>
+/// <summary>
+/// A secret of this installation, with which what LlamaTree keeps of GitHub's answers is sealed (HMAC-SHA-256), so that
+/// a kept page can be told from one somebody wrote into the profile's temporary store. It is kept in a file of its own
+/// in the host's data folder: not in the temporary store, not in the journal, and never put into the environment or the
+/// arguments of anything LlamaTree starts. Whoever can read that file can seal; whoever can only write the store can't.
+/// </summary>
 internal sealed class GitHubHostSecret
 {
     public const string FileName = "github-host.key";
-    public static GitHubHostSecret OfThisProcess() => new();
-    public static GitHubHostSecret Kept(string dataFolder) => new();
-    public GitHubKeptPage Seal(GitHubKeptPage page) => page;
-    public bool Sealed(GitHubKeptPage page) => true;
+    private readonly byte[] key;
+
+    private GitHubHostSecret(byte[] key) => this.key = key;
+
+    /// <summary>One that lasts as long as the process: nothing sealed with it is known after a restart.</summary>
+    public static GitHubHostSecret OfThisProcess() => Process;
+
+    private static readonly GitHubHostSecret Process = new(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+
+    /// <summary>The installation's own, read from <paramref name="dataFolder"/> or made there the first time. One that can't be read or made is one of this process alone.</summary>
+    public static GitHubHostSecret Kept(string dataFolder)
+    {
+        var path = Path.Combine(dataFolder, FileName);
+        for (var go = 0; go < 3; go++)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var text = File.ReadAllText(path).Trim();
+                    if (text.Length == 64 && text.All(char.IsAsciiHexDigit)) return new(Convert.FromHexString(text));
+                    return new(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));   // not what was written here: never gone by, and never written over
+                }
+                Directory.CreateDirectory(dataFolder);
+                var made = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+                using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    file.Write(Encoding.ASCII.GetBytes(Convert.ToHexStringLower(made)));
+                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                return new(made);
+            }
+            catch (IOException) { }   // another window made it in the same moment: read theirs
+            catch (Exception ex) when (ex is UnauthorizedAccessException or ArgumentException or NotSupportedException) { break; }
+        }
+        return new(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+    }
+
+    private string Of(GitHubKeptPage p)
+    {
+        var said = new JsonArray(p.Host, p.Repository, p.Resource, p.Principal, p.Page, p.Url, p.ETag, p.Digest, p.Next).ToJsonString();
+        return "hmac-sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("llamatree.github.page\n" + said)));
+    }
+
+    /// <summary>The page with this installation's seal on it: over where it is, who read it, its validator and its body's digest.</summary>
+    public GitHubKeptPage Seal(GitHubKeptPage page) => page with { Seal = Of(page) };
+
+    /// <summary>Whether the page has this installation's seal for exactly what it says.</summary>
+    public bool Sealed(GitHubKeptPage page) =>
+        page.Seal is { } seal && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(Of(page)), Encoding.UTF8.GetBytes(seal));
 }

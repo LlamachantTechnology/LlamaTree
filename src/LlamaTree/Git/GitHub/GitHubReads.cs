@@ -68,7 +68,7 @@ internal sealed record PrReadRequest(PrLink Link, PrAddress Address, long Sequen
 internal sealed record PrReading(string Outcome, string Reason, string Why, long Sequence, PrSnapshot? Snapshot = null, PrObservation? Observation = null, string? Lifecycle = null, DateTimeOffset? ResetAt = null,
     int Requests = 0, int Unchanged = 0, long Bytes = 0)
 {
-    /// <summary>Shape only: it isn't there yet.</summary>
+    /// <summary>Who read (<see cref="GitHubPage.Principal"/>), as far as a request said: whose limit a <see cref="ResetAt"/> is. Null when nothing was sent.</summary>
     public string? Principal { get; init; }
 }
 
@@ -89,14 +89,14 @@ internal sealed record PrReading(string Outcome, string Reason, string Why, long
 /// </summary>
 internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store = null, GitHubReadOptions? options = null, GitHubHostSecret? secret = null)
 {
-    /// <summary>Shape only: nothing is sealed with it yet.</summary>
+    /// <summary>What kept pages are sealed with. Without one given, a secret of this process alone: then nothing kept by another process is gone by.</summary>
     public GitHubHostSecret Secret { get; } = secret ?? GitHubHostSecret.OfThisProcess();
     public GitHubClient Client { get; } = client;
     public IGitHubPageStore Store { get; } = store ?? new MemoryPageStore();
     public GitHubReadOptions Options { get; } = options ?? new();
 
-    /// <param name="sent">Shape only: nobody is told yet.</param>
-    public Task<PrReading> ReadAsync(PrReadRequest request, CancellationToken ct = default, Action? sent = null) => new Reading(this, request, ct).RunAsync();
+    /// <param name="sent">Told just before each request is sent, so whoever counts them counts the ones of a reading that is given up too. What it throws ends the reading.</param>
+    public Task<PrReading> ReadAsync(PrReadRequest request, CancellationToken ct = default, Action? sent = null) => new Reading(this, request, ct, sent).RunAsync();
 
     internal static string DigestOf(string text) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
@@ -121,8 +121,17 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
 
     private const string RequestLimit = "requestLimit", TimeLimit = "timeLimit", ByteLimit = "byteLimit", RateLimit = "rateLimit";
 
-    private sealed class Reading(GitHubReads reads, PrReadRequest request, CancellationToken ct)
+    private sealed class Reading(GitHubReads reads, PrReadRequest request, CancellationToken ct, Action? sent)
     {
+        private string? principal;
+        private readonly HashSet<string> asked = new(StringComparer.Ordinal);   // the pages of the list being read, so a next page that was read already is not read again
+
+        private void Sending()
+        {
+            requests++;
+            sent?.Invoke();
+        }
+
         private readonly GitHubClient client = reads.Client;
         private readonly GitHubReadOptions options = reads.Options;
         private readonly PrAddress at = request.Address;
@@ -134,7 +143,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
         private bool limited;
 
         private PrReading End(string outcome, string reason, string why, PrSnapshot? snapshot = null, PrObservation? observation = null, string? lifecycle = null) =>
-            new(outcome, reason, why, request.Sequence, snapshot, observation, lifecycle, resetAt, requests, unchanged, bytes);
+            new(outcome, reason, why, request.Sequence, snapshot, observation, lifecycle, resetAt, requests, unchanged, bytes) { Principal = principal };
 
         public async Task<PrReading> RunAsync()
         {
@@ -143,7 +152,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 return End(PrReadOutcome.Failed, GitHubStatus.NotAllowed, "Nothing was asked: that link has no pull request to read at that address.");
             foreach (var page in reads.Store.Load(request.Link.Fingerprint).Pages)
                 // Only what is still what its digest says, of this host and repository, stands for a page.
-                if (page.Host == at.Host && page.Repository == request.Link.BaseRepositoryId && page.Page > 0 && DigestOf(page.Body) == page.Digest) kept[page.Url] = page;
+                if (page.Host == at.Host && page.Repository == request.Link.BaseRepositoryId && page.Page > 0 && DigestOf(page.Body) == page.Digest && reads.Secret.Sealed(page)) kept[page.Url] = page;
             try { return await ReadAsync(); }
             catch (MovedException moved) { return End(PrReadOutcome.Moved, moved.Reason, moved.Message); }
             // Nothing in the reading is meant to throw anything else. A page that was kept and is no longer JSON, or a shape nobody thought of, is an answer that can't be read: none of it is gone by, and what was kept is read afresh next time.
@@ -184,8 +193,9 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             var url = next ?? resource.First;
             var have = seen.GetValueOrDefault(url) ?? kept.GetValueOrDefault(url);
             if (have != null && (have.Resource != resource.Name || have.Page != page)) have = null;
-            requests++;
+            Sending();
             var answer = await client.ReadAsync(at.Host, resource, next, have == null ? null : new GitHubCondition(have.ETag, have.Principal), ct);
+            if (answer.Authenticated || answer.Status is not (GitHubStatus.NotAllowed or GitHubStatus.NameRefused)) principal = answer.Principal;
             if (answer.Status == GitHubStatus.NotModified)
             {
                 // Not changed, said to the very reader the page was kept for, of the very validator it was kept with.
@@ -195,7 +205,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     seen[url] = have;
                     return new(GitHubStatus.Ok, answer.Message, have.Body, have.Next != null && resource.Continues(have.Next) ? have.Next : null);
                 }
-                requests++;
+                Sending();
                 answer = await client.ReadAsync(at.Host, resource, next, null, ct);
             }
             if (answer.Status == GitHubStatus.RateLimited)
@@ -236,10 +246,32 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
 
         private static readonly Listed Done = new(PrSourceState.Complete, null, null, []);
 
-        /// <summary>A list, followed to its end or to a limit.</summary>
+        private const string MovedList = "moved";
+
+        /// <summary>
+        /// A list, followed to its end or to a limit. One that changed while its pages were read (a thing on two pages,
+        /// or a count that is not the same on every page) is read once more from its first page; if it is still so, it is cut short and said to have moved.
+        /// </summary>
         private async Task<Listed> ListAsync(GitHubResource? resource, string what, int? maxPages = null)
         {
+            var read = await ListOnceAsync(resource, what, maxPages);
+            return read.Reason == MovedList ? await ListOnceAsync(resource, what, maxPages) : read;
+        }
+
+        /// <summary>What a thing in a list is told apart by: its id, where it has one.</summary>
+        private static string? KeyOf(JsonElement item) =>
+            item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("id", out var id) ? null
+            : id.ValueKind == JsonValueKind.Number ? id.GetRawText()
+            : id.ValueKind == JsonValueKind.String ? "s:" + id.GetString()
+            : null;
+
+        private async Task<Listed> ListOnceAsync(GitHubResource? resource, string what, int? maxPages)
+        {
             var items = new List<JsonElement>();
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            var moved = false;
+            asked.Clear();
+            asked.Add(Of(resource)?.First ?? "");
             long? total = null;
             JsonElement? root = null;
             string? next = null;
@@ -256,17 +288,29 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     {
                         if (list.ValueKind != JsonValueKind.Object || !list.TryGetProperty(resource.Items, out var inner))
                             return new(PrSourceState.Unsupported, "unread", $"{what} were not read: GitHub's answer is not the list that was asked for.", items, root);
-                        if (list.TryGetProperty("total_count", out var count) && count.ValueKind == JsonValueKind.Number && count.TryGetInt64(out var n)) total = n;
+                        if (list.TryGetProperty("total_count", out var count) && count.ValueKind == JsonValueKind.Number && count.TryGetInt64(out var n))
+                        {
+                            if (total != null && total != n) moved = true;   // counted anew between two pages: something was added or taken away
+                            total = n;
+                        }
                         root ??= list.Clone();
                         list = inner;
                     }
                     if (list.ValueKind != JsonValueKind.Array) return new(PrSourceState.Unsupported, "unread", $"{what} were not read: GitHub's answer is not a list.", items, root);
-                    items.AddRange(list.EnumerateArray().Select(e => e.Clone()));
+                    foreach (var item in list.EnumerateArray())
+                    {
+                        // The same thing twice is the list having shifted under the pages: something else was pushed off the page it would have been on.
+                        if (KeyOf(item) is { } key && !ids.Add(key)) moved = true;
+                        else items.Add(item.Clone());
+                    }
                 }
                 if (got.NextRefused)
                     return new(PrSourceState.Truncated, "nextRefused", $"{what} were not read to the end: the next page GitHub named is not a page of the same list on GitHub's own host, and was not followed.", items, root);
                 if ((next = got.Next) == null) break;
+                if (!asked.Add(next))
+                    return new(PrSourceState.Truncated, "nextRefused", $"{what} were not read to the end: the next page GitHub named is one that was read already, and was not read again.", items, root);
             }
+            if (moved) return new(PrSourceState.Truncated, MovedList, $"{what} were not read to the end: the list changed while its pages were read, so something may be missing from it.", items, root);
             return total > items.Count
                 ? new(PrSourceState.Truncated, "serviceLimit", $"{what} were not read to the end: GitHub counts {total.Value.ToString(CultureInfo.InvariantCulture)} and gave {items.Count.ToString(CultureInfo.InvariantCulture)}.", items, root)
                 : new(PrSourceState.Complete, null, null, items, root);
@@ -354,6 +398,9 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     if (commit.Root is { } c && GitHubReadsJson.Parents(c) is { Count: >= 2 } parents && parents[0] == @base && parents.Contains(head)) merge = new(mergeCommit, parents);
                 }
                 catch (FormatException ex) { commit = Unread("The test merge's parents", ex); }
+                // A commit that is not the merge of this head into this base is GitHub's test merge of an earlier state: read, and not what was asked after.
+                if (commit.Whole && merge == null)
+                    commit = new(PrSourceState.Unsupported, "staleMerge", "The test merge GitHub names is not of the branch and the base as they are now, so it is not gone by.", []);
                 details.Add(commit.As(PrDetail.MergeCommit));
             }
 
@@ -430,6 +477,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 {
                     var (jobsRead, found) = Parsed(await ListAsync(GitHubEndpoints.ActionsJobs(owner, repo, runId, go.Attempt), "The jobs of a workflow run"), "The jobs of a workflow run", GitHubReadsJson.Job);
                     actions.Add(jobsRead);
+                    foreach (var job in found) SameHead(job.Commit, "A job of a workflow run");
                     jobs.AddRange(found.Where(j => j.RunId == go.RunId && j.Attempt == go.Attempt));
                 }
                 attempts.AddRange(goes);
@@ -478,7 +526,8 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             var snapshot = PrSnapshot.Of(request.Link.Fingerprint, head, @base, merge, lifecycle, pull.Pull.Draft, sources,
                 [.. reviews.Select(r => new PrApproval(r.Id, r.Author.Id, r.State, r.Commit))],
                 [
-                    .. checkRuns.Select(c => jobOf.GetValueOrDefault(c.Id) is { } job
+                    // That a job and its check run have one id is how GitHub has been seen to do it, not something it says: the two are tied only when their names agree too.
+                    .. checkRuns.Select(c => jobOf.GetValueOrDefault(c.Id) is { } job && job.Name == c.Name && job.Commit == c.Commit
                         ? new PrCheck(PrCheckSource.CheckRun, c.Id, c.Producer, c.Name, c.Commit, c.Status, c.Conclusion, job.RunId, job.Attempt)
                         : new PrCheck(PrCheckSource.CheckRun, c.Id, c.Producer, c.Name, c.Commit, c.Status, c.Conclusion, null, null)),
                     .. statuses.Select(s => new PrCheck(PrCheckSource.CommitStatus, s.Id, s.Producer, s.Context, head, s.Status, s.Conclusion, null, null)),
@@ -490,7 +539,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             var observation = new PrObservation(pull, checkRuns, suites, annotations, statuses, attempts, jobs, reviews, comments, talk, threads, policy, request.Project, details);
 
             // Kept under the reading's number: when a later reading was kept already, this one came late and is not gone by.
-            return reads.Store.Save(request.Link.Fingerprint, request.Sequence, [.. seen.Values]) switch
+            return reads.Store.Save(request.Link.Fingerprint, request.Sequence, [.. seen.Values.Select(reads.Secret.Seal)]) switch
             {
                 null => End(PrReadOutcome.Read, "read", "The pull request was read.", snapshot, observation, lifecycle),
                 IGitHubPageStore.Late => End(PrReadOutcome.Late, IGitHubPageStore.Late, "A later reading of the pull request was kept before this one ended. This one is not gone by.", lifecycle: lifecycle),
@@ -533,7 +582,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 ct.ThrowIfCancellationRequested();
                 if (page > options.MaxPages) return (Cut(PrSourceState.Truncated, "pageLimit", "Review threads were not read to the end: there are more pages of them than one reading follows."), threads);
                 if (Halt() is { } halt) return (Short(new(halt, Words(halt)), what, [], page > 1), page > 1 ? threads : Unknown());
-                requests++;
+                Sending();
                 var answer = await client.ReviewThreadsAsync(at.Host, at.Owner, at.Repo, at.Number, after, ct);
                 if (answer.Status == GitHubStatus.Unauthorized && !answer.Authenticated)
                 {
@@ -563,7 +612,9 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     var found = GitHubReadsJson.Object(root, "data") is { } data && GitHubReadsJson.Object(data, "repository") is { } repository && GitHubReadsJson.Object(repository, "pullRequest") is { } pr ? pr : (JsonElement?)null;
                     if (found is not { } pullRequest)
                         return (Cut(PrSourceState.Denied, "notVisible", "Review threads were not read: GitHub's GraphQL API shows no such pull request to this credential."), page > 1 ? threads : Unknown());
-                    if (GitHubReadsJson.Word(pullRequest, "id") != request.Link.NodeId) throw new MovedException("identity", "The pull request GitHub's GraphQL API answered for is not the one the link names.");
+                    // The id here may be of another form than the one the link has from the REST API. That is no sign the pull request moved: only that these threads are not known to be its own.
+                    if (GitHubReadsJson.Word(pullRequest, "id") != request.Link.NodeId)
+                        return (Cut(PrSourceState.Unsupported, "identityUnconfirmed", "Review threads are not known: GitHub's GraphQL API names the pull request by another id than the link has, so its threads are not taken for this pull request's. Whether each is resolved is not known."), Unknown());
                     var list = GitHubReadsJson.Object(pullRequest, "reviewThreads") ?? throw new FormatException("GitHub's answer leaves out \"reviewThreads\", or gives it as something else.");
                     total = GitHubReadsJson.Int(list, "totalCount") ?? total;
                     foreach (var node in GitHubReadsJson.List(list, "nodes"))
@@ -596,6 +647,13 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             static string? App(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var id) && id > 0 ? id.ToString(CultureInfo.InvariantCulture) : null;
             void Approvals(int? n) => approvals = n == null ? approvals : Math.Max(approvals ?? 0, n.Value);
             void Strict(bool? s) => strict = s == null ? strict : strict == true || s.Value;
+            var unknown = new List<string>();
+            // Only a plain word of GitHub's is repeated in a sentence; anything else is "unknown".
+            void Unknown(string type)
+            {
+                var word = type.Length <= 60 && type.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or ':') ? type : GitHubAuthor.Unknown;
+                if (!unknown.Contains(word)) unknown.Add(word);
+            }
 
             var rules = await ListAsync(GitHubEndpoints.BranchRules(at.Owner, at.Repo, branch), "The rules that apply to the branch");
             var about = await ThingAsync(GitHubEndpoints.Branch(at.Owner, at.Repo, branch), "The branch");
@@ -606,6 +664,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 {
                     var type = GitHubText.Plain(GitHubReadsJson.Word(rule, "type"), 100) ?? GitHubAuthor.Unknown;
                     if (!types.Contains(type) && types.Count < 100) types.Add(type);
+                    if (type is not ("required_status_checks" or "pull_request")) Unknown(type);
                     if (GitHubReadsJson.Object(rule, "parameters") is not { } parameters) continue;
                     if (type == "required_status_checks")
                     {
@@ -631,11 +690,21 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                             checks.AddRange(named.Count > 0 ? named : GitHubReadsJson.List(required, "contexts").Where(c => c.ValueKind == JsonValueKind.String).Select(c => new GitHubRequiredCheck(GitHubText.Line(c.GetString(), "(no name)"), null, "protection")));
                         }
                         if (GitHubReadsJson.Object(p, "required_pull_request_reviews") is { } reviews) Approvals(GitHubReadsJson.Int(reviews, "required_approving_review_count"));
+                        // Everything else a protection turns on. What is known to ask nothing of a pull request's checks or approvals is passed over; the rest is a requirement that is not read.
+                        foreach (var setting in p.EnumerateObject())
+                        {
+                            if (setting.Name is "required_status_checks" or "required_pull_request_reviews" or "enforce_admins" or "allow_force_pushes" or "allow_deletions" or "block_creations" or "allow_fork_syncing") continue;
+                            var on = setting.Value.ValueKind == JsonValueKind.Object && (!setting.Value.TryGetProperty("enabled", out var enabled) || enabled.ValueKind != JsonValueKind.False && enabled.ValueKind != JsonValueKind.Null);
+                            if (on) Unknown("protection:" + setting.Name);
+                        }
                     }
                 }
             }
             catch (FormatException ex) { return (Unread(what, ex), null); }
             var read = Worst(rules, about, protection);
+            // Rules of a kind that is not read may require anything (a workflow, a scan, a deployment). Then what is required is not known, whatever else was read.
+            if (read.Whole && unknown.Count > 0)
+                read = new(PrSourceState.Unsupported, "unknownRule", $"The branch has rules of kinds LlamaTree does not read ({string.Join(", ", unknown.Take(20))}{(unknown.Count > 20 ? ", and more" : "")}), and what those require is not known.", []);
             // What is said here is what was read. When not all of it was, the source says so, and nothing is taken to be all GitHub requires.
             var policy = new GitHubHostPolicy(isProtected, [.. checks.Distinct().Take(500)], strict, approvals, types);
             return (read.Whole ? read : read with { Why = $"{what} is not known. {read.Why}" }, policy);

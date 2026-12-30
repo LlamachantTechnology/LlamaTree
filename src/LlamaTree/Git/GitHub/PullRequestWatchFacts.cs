@@ -34,7 +34,7 @@ internal static class PrWatchReason
     // still watching: what the last reading ran into
     public const string Offline = "offline", RateLimited = "rateLimited", Moving = "moving", Unread = "unread", Late = "late", Refused = "refused";
 
-    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, NotOwner, Journal, Held, WaitTooLong];
+    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, Journal, Held, WaitTooLong];
     /// <summary>The pauses only the person ends.</summary>
     public static readonly IReadOnlyList<string> PersonOnly = [ByPerson, Held, WaitTooLong];
     public static readonly IReadOnlyList<string> Stops = [Closed, Merged, Deleted, Unlinked, Revoked, BudgetExhausted, Shutdown, Off];
@@ -162,7 +162,7 @@ internal sealed class PullRequestWatchOwner(EngineeringJournal journal, string h
     public EngineeringJournal Journal { get; } = journal;
     public string Holder { get; } = holder;
     /// <summary>How long the lease lasts without a sign of life: ten minutes unless said, which is well above how often a reading renews it and how long one reading may take.</summary>
-    public TimeSpan Ttl { get; } = ttl ?? TimeSpan.FromMinutes(2);
+    public TimeSpan Ttl { get; } = ttl ?? TimeSpan.FromMinutes(10);
     /// <summary>The lease as held; null while it isn't.</summary>
     public JournalLease? Lease { get; private set; }
 
