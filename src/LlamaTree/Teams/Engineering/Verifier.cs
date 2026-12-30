@@ -165,9 +165,12 @@ internal sealed class Verifier(CheckRunner checks)
     /// </summary>
     private async Task<IReadOnlyList<PatchFlag>?> FlagsAsync(string repo, string from, string to, CancellationToken ct)
     {
-        var diff = await GitService.RunAsync(repo, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", from, to, "--"], maxOutputBytes: 32 << 20, environment: checks.Reading, ct: ct);
+        var diff = await GitService.RunAsync(repo, FlagsDiff(from, to), maxOutputBytes: 32 << 20, environment: checks.Reading, ct: ct);
         return diff.Ok && !diff.Truncated ? PatchFlags.Classify(PatchFlags.Parse(diff.Text)) : null;
     }
+
+    /// <summary>The git command <see cref="FlagsAsync"/> reads the work's difference with, between <paramref name="from"/> and <paramref name="to"/>.</summary>
+    internal static string[] FlagsDiff(string from, string to) => ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", from, to, "--"];
 
     /// <summary>Notes on a go what the work's diff was flagged for (<see cref="EngineeringEvidence.Flags"/>); null when the diff couldn't be read.</summary>
     private static EngineeringEvidence Flagged(EngineeringEvidence e, IReadOnlyList<PatchFlag>? flags)
