@@ -649,6 +649,44 @@ public class EngineeringApplicationSpecSixthReviewTests
         Assert.Equal(AppRefused.InvalidExpectation, Code(window));
     }
 
+    // ---------------------------------------------------------------- text: how long a look takes
+
+    [Fact]
+    public void A_megabyte_a_stranger_wrote_is_looked_through_in_a_set_time_and_never_thrown_on()
+    {
+        const int size = 1 << 20;
+        static string Of(string piece) => string.Concat(Enumerable.Repeat(piece, size / piece.Length + 1))[..size];
+        var limit = TimeSpan.FromSeconds(20);
+        var unkeepable = typeof(AppScenarioStore).GetMethods(Any).Single(m => m.Name == "Unkeepable" && m.GetParameters().Length == 3);
+        var spec = Ok(AppActions.Read(Booking()));
+        foreach (var (what, text) in new[]
+        {
+            ("a run of what a token of three parts begins with", Of("-eyJ")), ("first lines of a block on one line", Of("-----BEGIN X----- ")), ("one letter", Of("a")),
+            ("first lines of a private key on one line", Of("-----BEGIN PRIVATE KEY----- ")), ("a private key's first line and headers without end", "-----BEGIN PRIVATE KEY-----\n" + Of("Aa: b\n")),
+            ("addresses begun and not ended", Of("a://b:")), ("a connection string that never says its password", "Server=" + Of("a;")), ("percent signs", Of("%2")), ("question marks and names", Of("?a=1&token")),
+            ("signatures in an address that says nothing of them", Of("?sig=aaaaaaaaaaaaaaaaaaaaaaaa&")), ("a password of angle brackets", "Server=x;Password=" + Of("<")), ("a password of your and letters", "Server=x;Pwd=your" + Of("a") + "!"),
+            ("bearer and blanks", Of("Bearer  ")), ("basic and letters", "Basic " + Of("QUJD")),
+        })
+        {
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            // Whatever is answered is an answer: a text not looked through in time is taken for a credential, never for clean.
+            _ = AppSecrets.Known(text);
+            Assert.True(took.Elapsed < limit, $"Known of {what} took {took.Elapsed}");
+            took.Restart();
+            var whole = AppSecrets.Shown(text);
+            Assert.StartsWith($"(not shown #1, {text.Length} characters", whole);
+            var shown = AppSecrets.Shown(new JsonObject { ["body"] = new JsonObject { ["note"] = text, ["password"] = text } }.ToJsonString());
+            Assert.Contains($"(not shown #1, {text.Length} characters", shown);
+            Assert.True(took.Elapsed < limit, $"Shown of {what} took {took.Elapsed}");
+            took.Restart();
+            _ = unkeepable.Invoke(null, [spec, text, text]);
+            Assert.True(took.Elapsed < limit, $"What can't be kept, asked of {what}, took {took.Elapsed}");
+        }
+        // And a text that was not looked through in time is not clean: whatever the journal's look says of this one, a throw is not among the answers.
+        var journal = JournalSecrets.IsIssued(Of("-eyJ"));
+        Assert.Equal(journal, AppSecrets.Known(Of("-eyJ")) != null);
+    }
+
     // ---------------------------------------------------------------- text: the journal's list, both ways
 
     [Fact]
