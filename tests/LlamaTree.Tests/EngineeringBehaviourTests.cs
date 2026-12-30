@@ -812,6 +812,136 @@ public class EngineeringBehaviourTests
         Assert.All(new[] { still, mended, feature }, said => Assert.Single(said.Distinct()));
     }
 
+    /// <summary>
+    /// What a writer is told when the checks' commands ended well and the examples don't hold: the verdict's
+    /// sentence, and what each failing example expects, by its name. With two and three failing: each expectation
+    /// once, in ordinal order of the names, in the same words whatever order the examples are declared or reported
+    /// in; nothing of an example that isn't failing; nothing for one whose expectation is empty; and a very long
+    /// expectation is cut, so that the message stays one that can be read.
+    /// </summary>
+    [Fact]
+    public void A_writer_is_told_what_each_failing_example_expects_by_name_in_one_order_and_nothing_of_the_others()
+    {
+        var expects = new Dictionary<string, string> { ["A"] = "nine to ten and ten to eleven don't overlap", ["B"] = "", ["C"] = "a booking inside another overlaps it", ["D"] = "never said: D holds", ["E"] = new string('x', 5000) + " THE END" };
+        string Told(string[] declared, string[] lines, string kind = AcceptanceKind.Feature, string[]? onBase = null)
+        {
+            var set = Set(kind) with { Examples = [.. declared.Select(n => new AcceptanceExample(n, expects[n]))] };
+            var run = new EngineeringRun { RunId = "run1", BaseCommit = Base, Acceptance = [set] };
+            var verdict = AcceptanceRules.Judge(set, [.. onBase == null ? Array.Empty<BehaviourEvidence>() : [Reported(set, BehaviourRole.Base, onBase)], Reported(set, BehaviourRole.Candidate, lines)], TreeA);
+            var go = new EngineeringEvidence { EvidenceId = "e1", TreeId = TreeA, Outcome = CheckOutcome.Passed };
+            EngineeringBehaviour.Fail(run, go, verdict);
+            Assert.Equal((CheckOutcome.Failed, OriginState.Contradicted), (go.Outcome, verdict.State));
+            Assert.Equal([go.Note], go.Reasons);
+            return go.Note!;
+        }
+        const string Start = "The checks' own commands ended well, and the examples you gave for this run don't hold: ";
+
+        // One, as it was.
+        Assert.Equal(Start + "The example \"C\" doesn't hold on this tree. It expects: a booking inside another overlaps it.", Told(["A", "C", "D"], ["held A", "failed C", "held D"]));
+        Assert.Equal(Start + "The example \"B\" doesn't hold on this tree.", Told(["A", "B", "D"], ["held A", "failed B", "held D"]));
+        // Two, every way round.
+        var two = new[] { Told(["A", "C", "D"], ["failed A", "failed C", "held D"]), Told(["C", "A", "D"], ["failed A", "failed C", "held D"]), Told(["D", "C", "A"], ["held D", "failed C", "failed A"]), Told(["A", "C", "D"], ["failed C", "held D", "failed A"]) };
+        Assert.All(two, t => Assert.Equal(Start + "The examples \"A\", \"C\" don't hold on this tree. \"A\" expects: nine to ten and ten to eleven don't overlap. \"C\" expects: a booking inside another overlaps it.", t));
+        // Three, one of them with nothing said of what it expects: it is named in the sentence, and nothing more is made up for it.
+        var three = new[] { Told(["A", "B", "C", "D"], ["failed A", "failed B", "failed C", "held D"]), Told(["D", "C", "B", "A"], ["failed C", "held D", "failed A", "failed B"]), Told(["B", "D", "A", "C"], ["failed B", "failed C", "failed A", "held D"]) };
+        Assert.All(three, t => Assert.Equal(Start + "The examples \"A\", \"B\", \"C\" don't hold on this tree. \"A\" expects: nine to ten and ten to eleven don't overlap. \"C\" expects: a booking inside another overlaps it.", t));
+        Assert.All(two.Concat(three), t => Assert.DoesNotContain("never said", t));
+        // A refactor: the one the starting commit failed too is not the change's, and nothing is said of what it expects.
+        var kept = Told(["A", "C", "D"], ["failed A", "failed C", "held D"], AcceptanceKind.Refactor, ["held A", "failed C", "held D"]);
+        Assert.Equal(Start + "The example \"A\" doesn't hold on this tree. It held on the commit the run started from. It expects: nine to ten and ten to eleven don't overlap.", kept);
+        // A very long one is cut, alone and beside another.
+        var longOne = Told(["A", "E"], ["held A", "failed E"]);
+        Assert.Equal(Start + "The example \"E\" doesn't hold on this tree. It expects: " + new string('x', 400) + "… (cut: 5008 characters in all).", longOne);
+        var longTwo = Told(["E", "A"], ["failed E", "failed A"]);
+        Assert.Equal(Start + "The examples \"A\", \"E\" don't hold on this tree. \"A\" expects: nine to ten and ten to eleven don't overlap. \"E\" expects: " + new string('x', 400) + "… (cut: 5008 characters in all).", longTwo);
+    }
+
+    /// <summary>
+    /// The same folder under a second spelling, as a person's link or a device prefix gives one: on Windows with the
+    /// device prefix a program can name a folder by, elsewhere through a link made to it (and <paramref name="made"/>
+    /// is that link, to be removed).
+    /// </summary>
+    private static string Respelled(string folder, out string? made)
+    {
+        made = null;
+        if (OperatingSystem.IsWindows()) return @"\\.\" + folder;
+        made = Path.Combine(Path.GetDirectoryName(folder)!, "llamatree-second-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateSymbolicLink(made, folder);
+        return made;
+    }
+
+    /// <summary>
+    /// The folder a go's report is written in must not lie inside the files judged, nor inside the kept files. That
+    /// is held of the folders as they really are, not as they happen to be spelled: a copy, a temporary folder or a
+    /// kept-files folder reached under a second spelling is still seen to contain the report folder, and the
+    /// evaluator isn't started. A folder that only looks alike (beside it, its name beginning the same) is not refused.
+    /// </summary>
+    [Fact]
+    public async Task A_report_folder_inside_the_copy_or_the_kept_files_is_refused_under_a_second_spelling_of_either_and_one_beside_them_is_not()
+    {
+        using var f = new Fixture();
+        f.Repo.Commit(("booking.proj", Booking("&lt;")));
+        var (commit, tree) = (f.Head(), f.Tree());
+        var set = f.Sets.Keep(Fixture.Run, AcceptanceKind.Feature, commit, Command, Two, [("acceptance.proj", Reports(["adjacent", "contained"]))], [], [f.Repo.Root]);
+        var home = f.Sets.FolderOf(Fixture.Run, set.Version);
+        var links = new List<string?>();
+        string Second(string folder) { var second = Respelled(folder, out var made); links.Add(made); return second; }
+        Task<BehaviourEvidence> Go(string temp, string checkout) => new EvaluatorRunner(f.Store, f.Sets, temp: temp).RunAsync(Fixture.Run, set, checkout, commit, tree, BehaviourRole.Candidate);
+        const string Refused = "would lie inside the files being judged or the kept files";
+        var (inCopy, inKept, beside) = (Path.Combine(f.Repo.Root, "tmp"), Path.Combine(home, "tmp"), f.Repo.Root + "-beside");
+        try
+        {
+            // The control first: spelled the one way, each is refused; and a folder beside the copy isn't, and the evaluator is run.
+            foreach (var plain in new[] { await Go(inCopy, f.Repo.Root), await Go(inKept, f.Repo.Root) })
+                Assert.True(plain.Outcome == BehaviourOutcome.Broken && plain.Message!.Contains(Refused), plain.Message);
+            Directory.CreateDirectory(beside);
+            var apart = await Go(beside, f.Repo.Root);
+            Assert.True(apart.Outcome == BehaviourOutcome.Passed, apart.Message + f.Store.ReadArtifact(Fixture.Run, apart.LogRef ?? "none"));
+
+            // The copy named under its second spelling, the report folder under its first; and the other way about.
+            var copySpelled = await Go(inCopy, Second(f.Repo.Root));
+            Assert.True(copySpelled.Outcome == BehaviourOutcome.Broken && copySpelled.Message!.Contains(Refused), $"the copy under a second spelling: {copySpelled.Outcome}: {copySpelled.Message}");
+            var tempSpelled = await Go(Path.Combine(Second(f.Repo.Root), "tmp"), f.Repo.Root);
+            Assert.True(tempSpelled.Outcome == BehaviourOutcome.Broken && tempSpelled.Message!.Contains(Refused), $"the temporary folder under a second spelling: {tempSpelled.Outcome}: {tempSpelled.Message}");
+            // The kept files' folder, reached under a second spelling by the temporary folder.
+            var keptSpelled = await Go(Path.Combine(Second(home), "tmp"), f.Repo.Root);
+            Assert.True(keptSpelled.Outcome == BehaviourOutcome.Broken && keptSpelled.Message!.Contains(Refused), $"the kept files under a second spelling: {keptSpelled.Outcome}: {keptSpelled.Message}");
+            Assert.All(new[] { copySpelled, tempSpelled, keptSpelled }, e => Assert.Equal((null, null, false), (e.LogRef, e.ExitCode, EngineeringBehaviour.NotRun(e))));
+            // Nothing is left of a report folder in either.
+            Assert.All(new[] { inCopy, inKept }, d => Assert.Empty(Directory.GetFileSystemEntries(d)));
+            // A look-alike under the second spelling is still not refused: it is beside the copy, not in it.
+            var alike = await Go(Second(beside), f.Repo.Root);
+            Assert.DoesNotContain(Refused, alike.Message ?? "");
+            Assert.NotNull(alike.ExitCode);
+        }
+        finally
+        {
+            foreach (var link in links.OfType<string>()) try { Directory.Delete(link); } catch (IOException) { }
+            foreach (var d in new[] { inCopy, inKept, beside }) try { if (Directory.Exists(d)) Directory.Delete(d, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    /// <summary>The kept files are no better placed for the folder the work is done in being named under a second spelling: inside it is inside it.</summary>
+    [Fact]
+    public void Kept_files_inside_a_folder_the_work_is_done_in_are_misplaced_under_a_second_spelling_of_either()
+    {
+        using var temp = new TempFolder();
+        var (repo, apart) = (Path.Combine(temp.Path, "repo"), Path.Combine(temp.Path, "repo-data", "acceptance"));
+        var inside = Path.Combine(repo, ".llamatree", "acceptance");
+        foreach (var d in new[] { inside, apart }) Directory.CreateDirectory(d);
+        var second = Respelled(repo, out var made);
+        try
+        {
+            Assert.NotNull(AcceptanceStore.Misplaced(inside, [repo]));   // the control
+            Assert.Null(AcceptanceStore.Misplaced(apart, [repo]));
+            Assert.NotNull(AcceptanceStore.Misplaced(inside, [second]));
+            Assert.NotNull(AcceptanceStore.Misplaced(Path.Combine(second, ".llamatree", "acceptance"), [repo]));
+            Assert.NotNull(AcceptanceStore.Misplaced(Path.Combine(second, ".llamatree"), [inside]));   // and a folder the work is done in inside the kept files
+            Assert.Null(AcceptanceStore.Misplaced(apart, [second]));
+        }
+        finally { if (made != null) Directory.Delete(made); }
+    }
+
     /// <summary>A rule under which bookings that only touch overlap and a booking inside another doesn't: both of the two examples fail on it.</summary>
     private const string BothWrong = """
         <Project>

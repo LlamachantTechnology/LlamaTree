@@ -866,6 +866,95 @@ public class EngineeringDecisionTests
     }
 
     /// <summary>
+    /// Runs kept under rules version 24 before the examples' failures were compared whole, by name: as that
+    /// LlamaTree left them on disk, with the verdict it kept (it compared the first failed name on each side, and
+    /// named the first only). Each is one the comparison now words or decides differently. Opened: nothing becomes
+    /// shown or verified that wasn't; one kept as shown stays so only where every example is reported as held on the
+    /// result; and what is said of the result in the window, to the lead and in both forms of the record is what the
+    /// comparison comes to now. Where a sentence is shown as it was kept, that is said here: the fact kept with the
+    /// step of the checks' go (it is lowered when it was kept as shown and isn't; one kept as less is left as kept).
+    /// </summary>
+    [Theory]
+    // A refactor whose starting commit fails "A" and whose result fails "A" and "B": kept as not shown, "B" never named.
+    [InlineData("refactor", "A,B,C", "failed A;held B;held C", "failed A;failed B;held C", "not-shown", "The example \"A\" doesn't hold on the commit the run started from, so it doesn't describe behaviour to keep. Change the examples (a new version), or call the work a bug fix.", "contradicted", "The example \"B\" doesn't hold on this tree. It held on the commit the run started from.")]
+    [InlineData("refactor", "B,A,C", "failed A;held B;held C", "failed A;failed B;held C", "contradicted", "The example \"B\" doesn't hold on this tree.", "contradicted", "The example \"B\" doesn't hold on this tree. It held on the commit the run started from.")]
+    // A refactor whose starting commit fails "A" and "B" and whose result fails "B": kept as contradicted by "B", or as not shown naming one.
+    [InlineData("refactor", "A,B,C", "failed A;failed B;held C", "held A;failed B;held C", "contradicted", "The example \"B\" doesn't hold on this tree.", "not-shown", "The examples \"A\", \"B\" don't hold on the commit the run started from, so they don't describe behaviour to keep. Change the examples (a new version), or call the work a bug fix.")]
+    [InlineData("refactor", "B,A,C", "failed A;failed B;held C", "held A;failed B;held C", "not-shown", "The example \"B\" doesn't hold on the commit the run started from, so it doesn't describe behaviour to keep. Change the examples (a new version), or call the work a bug fix.", "not-shown", "The examples \"A\", \"B\" don't hold on the commit the run started from, so they don't describe behaviour to keep. Change the examples (a new version), or call the work a bug fix.")]
+    // The starting commit's go printed "A" and reported nothing; the result reported "A" and "B" as failing.
+    [InlineData("refactor", "A,B,C", "printed A", "failed A;failed B;held C", "not-shown", "The example \"A\" doesn't hold on the commit the run started from, so it doesn't describe behaviour to keep. Change the examples (a new version), or call the work a bug fix.", "contradicted", "The example \"B\" doesn't hold on this tree. Nothing says whether it held on the commit the run started from: the evaluator there said nothing of it.")]
+    // A bug fix whose starting commit fails "A" and "B": the result still failing "B" (contradicted then and now), and holding (shown, verified, both named now).
+    [InlineData("bug-fix", "A,B,C", "failed A;failed B;held C", "held A;failed B;held C", "contradicted", "The example \"B\" doesn't hold on this tree.", "contradicted", "The example \"B\" doesn't hold on this tree.")]
+    [InlineData("bug-fix", "A,B,C", "failed A;failed B;held C", "held A;held B;held C", "shown", "All 3 kept examples hold on this tree, and \"A\" didn't on the commit the run started from: the behaviour asked for is there now and wasn't before.", "shown", "All 3 kept examples hold on this tree, and \"A\", \"B\" didn't on the commit the run started from: the behaviour asked for is there now and wasn't before.")]
+    // A file that calls the examples shown, and the result verified, though the result's go reported one as failing: never one LlamaTree wrote, and it doesn't open so.
+    [InlineData("refactor", "A,B,C", "failed A;held B;held C", "failed A;failed B;held C", "shown", "All 3 kept examples hold on this tree and on the commit the run started from: the behaviour is kept.", "contradicted", "The example \"B\" doesn't hold on this tree. It held on the commit the run started from.")]
+    [InlineData("feature", "A,B,C", "", "failed A;failed B;held C", "shown", "All 3 kept examples hold on this tree.", "contradicted", "The examples \"A\", \"B\" don't hold on this tree.")]
+    public void A_run_kept_under_24_with_a_verdict_the_comparison_by_name_words_or_decides_differently_opens_with_nothing_shown_or_verified_that_wasnt(
+        string kind, string declared, string onBase, string onResult, string keptState, string keptWhy, string nowState, string nowWhy)
+    {
+        using var temp = new TempFolder();
+        var run = Finished(reviewers: 1);
+        var set = new AcceptanceSet(1, kind, "base", new EvaluatorCommand("dotnet", ["{evaluator}/accept.dll", "{checkout}", "{report}"]), [.. declared.Split(',').Select(n => new AcceptanceExample(n, ""))], [], "e1".PadRight(64, '0'), "x1".PadRight(64, '0'), T0);
+        run.Acceptance.Add(set);
+        var tree = EngineeringBehaviour.TreeOf(run, "candidate1")!;
+        BehaviourEvidence Go(string said, string role, string commit, string ofTree)
+        {
+            var printed = said.StartsWith("printed ", StringComparison.Ordinal);
+            var report = printed ? null : ExampleReports.Parse([.. set.Examples.Select(e => e.Name)], System.Text.Encoding.UTF8.GetBytes("llamatree-examples 1\n" + said.Replace(';', '\n') + "\n"));
+            var ran = new ProcessRan(printed || said.Contains("failed") ? 1 : 0, printed ? $"AssertionError: {said[8..]}\n" : "");
+            var (outcome, example, message) = EvaluatorRunner.Classify(set, ran, report);
+            return new BehaviourEvidence(1, set.Identity, commit, ofTree, role, outcome, ran.ExitCode, example, message, "log", T0, report);
+        }
+        if (onBase.Length > 0) run.Behaviour.Add(Go(onBase, BehaviourRole.Base, "base", "tree-base"));
+        run.Behaviour.Add(Go(onResult, BehaviourRole.Candidate, "candidate1", tree));
+        EngineeringBehaviour.Stamp(run);
+        run.Landings.Add(KeptAsVerified(run));
+        EngineeringBehaviour.Stamp(run);
+        // By the comparison as it is: what it comes to now.
+        Assert.Equal((nowState, nowWhy), (ResultDecision.Of(run).Behaviour, ResultDecision.Of(run).BehaviourWhy));
+        var held = run.Behaviour[^1].Report is { Whole: true, Failed.Count: 0 };
+        Assert.Equal(held, nowState == OriginState.Shown);
+
+        // As it was left on disk: the verdict kept with the go at landing and with the step of the checks' go, in the words of then, and the label that went with it.
+        var store = new EngineeringStore(Path.Combine(temp.Path, "kept"));
+        store.Save(run);
+        var path = store.PathOf(run.RunId);
+        var node = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        var landing = node["landings"]![0]!.AsObject();
+        (landing["behaviour"], landing["behaviourWhy"], landing["label"]) = (keptState, keptWhy, keptState == OriginState.Shown ? ResultLabel.Verified : ResultLabel.ChecksPassed);
+        var steps = node["evidence"]![0]!["steps"]!.AsArray().Where(st => st!["origin"] != null).ToList();
+        Assert.NotEmpty(steps);
+        foreach (var st in steps) (st!["origin"]!["behaviour"]!["state"], st["origin"]!["behaviour"]!["why"]) = (keptState, keptWhy);
+        Assert.Equal(24, node["evidence"]![0]!["policyVersion"]!.GetValue<int>());
+        File.WriteAllText(path, node.ToJsonString());
+        var opened = Assert.Single(store.Load().Runs);
+
+        // Nothing is shown or verified that wasn't; and shown only with every example reported as held on the result.
+        var d = ResultDecision.Of(opened);
+        Assert.Equal((nowState, nowWhy), (d.Behaviour, d.BehaviourWhy));
+        Assert.Equal(held && keptState == OriginState.Shown ? ResultLabel.Verified : ResultLabel.ChecksPassed, d.Label);
+        var kept = Assert.Single(opened.Landings);
+        Assert.Equal((nowState, nowWhy, d.Label), (kept.Behaviour, kept.BehaviourWhy, kept.Label));
+        var facts = opened.Evidence.Single().Steps!.Where(st => st.Origin != null).Select(st => st.Origin!.Behaviour).ToList();
+        Assert.All(facts, fact => Assert.True(!AcceptanceRules.Shown(fact.State) || held, $"a step's fact: {fact.State}: {fact.Why}"));
+        // The step's fact: said as the comparison says it now where it was kept as shown and isn't; else as it was kept.
+        Assert.All(facts, fact => Assert.Equal(keptState == OriginState.Shown && !held ? (nowState, nowWhy) : (keptState, keptWhy), (fact.State, fact.Why)));
+        if (!held) NowhereVerified(opened);
+
+        // What is said of the result, in each place: the comparison's verdict now, in the same words; the kept sentence is nowhere said of the result.
+        var (page, view, record) = (EngineeringBoard.Page(opened), LlamaTree.Panels.EngineeringTools.View(opened, "lead"), EngineeringRecord.Build(opened, _ => null, T0));
+        Assert.All(new[] { page, view, record }, shown => Assert.Equal((nowState, nowWhy), (shown["acceptance"]!["state"]!.GetValue<string>(), shown["acceptance"]!["said"]!.GetValue<string>())));
+        Assert.All(new[] { page, view, record }, shown => Assert.Equal((nowState, nowWhy), (shown["decision"]!["behaviour"]!.GetValue<string>(), shown["decision"]!["behaviourWhy"]!.GetValue<string>())));
+        Assert.Contains(nowWhy, EngineeringRecord.Text(record));
+        if (keptWhy != nowWhy && !nowWhy.StartsWith(keptWhy, StringComparison.Ordinal))
+        {
+            var stale = new[] { page.ToJsonString(), view.ToJsonString(), record.ToJsonString(), EngineeringRecord.Text(record), EngineeringBoard.Panel(opened).ToJsonString() }.Select(t => t.Replace("\\u0022", "\"").Replace("\\\"", "\"")).ToList();
+            var where = string.Join(", ", new[] { "page", "view", "record.json", "record.md", "panel" }.Where((_, i) => stale[i].Contains(keptWhy)));
+            Assert.Equal(keptState == OriginState.Shown ? "" : "STALE-WHERE", where);
+        }
+    }
+
+    /// <summary>
     /// A run verified on the person's examples under rules version 23, as that LlamaTree left it on disk: the
     /// evaluator ended with 0, which was every example holding then, and nothing was kept of which examples it tried.
     /// Opened, that go is an evaluator that ended well and reported nothing, by what the file holds of it; the
