@@ -102,6 +102,31 @@ internal sealed record PrReading(string Outcome, string Reason, string Why, long
 /// (<see cref="PrReadOutcome.Moved"/>, "principal").
 /// </para>
 /// <para>Everything read is someone else's text. It is cut to a length and kept as data; nothing in it is run, followed or put into a sentence of LlamaTree's own.</para>
+/// <para>
+/// What a reading stops at, all of it said here and none raised without saying (<see cref="GitHubReadOptions"/>): 10 pages of a
+/// hundred of one list (a thousand check runs, statuses, runs, reviews, comments on lines, comments of the conversation, threads);
+/// 500 comments of one thread; 20 workflow runs, 3 goes of each; the annotations of 10 failed checks, 50 each; 500 required checks;
+/// 200 requests, 16 MiB and 2 minutes for the whole; one answer of at most what the client reads (2 MiB), and a list whose page of
+/// a hundred is larger than that is asked again in pages of 20 and then of 5. Anyone who may comment can write past the first
+/// two, so how far each source was read is said source by source (<see cref="PrSnapshot.Sources"/>, and
+/// <see cref="PrObservation.Cuts"/> with whether reading again can clear it): the conversation cut short says nothing against the
+/// checks, the statuses, the runs or the policy having been read whole.
+/// </para>
+/// <para>
+/// GitHub is asked before every request whether the reading may still make one (<see cref="GitHubReadOptions.MaxRequests"/> is never
+/// passed, the last look at the pull request included, for which one is kept back from the first). After two answers of one kind
+/// that are no answer (a 403 that names no limit, a failure of GitHub's, "somewhere else", no answer at all) nothing more is asked
+/// but that last look, and every source not read says so ("refusedTwice"): a limit GitHub does not name in its headers is passed
+/// further by asking on.
+/// </para>
+/// <para>
+/// UNVERIFIED, each from memory of GitHub's documentation and none seen in a real answer: which jobs the listing of a go that went
+/// at the failed jobs only shows, and with what <c>started_at</c> (<see cref="GitHubJob.StartedAt"/>); whether "not changed" (304)
+/// repeats the validator weak or strong (they are compared as the same either way); that the id GitHub's GraphQL API gives a pull
+/// request is the REST API's <c>node_id</c> (where it is not, the threads are not taken for this pull request's:
+/// "identityUnconfirmed"); the second GraphQL question (<see cref="GitHubClient.ThreadCommentsQuery"/>); and the account shown for
+/// deleted ones (<see cref="GitHubAuthor.Known"/>).
+/// </para>
 /// </summary>
 internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store = null, GitHubReadOptions? options = null, GitHubHostSecret? secret = null)
 {
@@ -136,6 +161,12 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
     }
 
     private const string RequestLimit = "requestLimit", TimeLimit = "timeLimit", ByteLimit = "byteLimit", RateLimit = "rateLimit";
+    /// <summary>One answer larger than is read, also in the smallest pages a list is asked for in.</summary>
+    private const string AnswerLimit = "answerLimit";
+    /// <summary>GitHub answered twice in one reading in a way that is no answer, and was asked nothing more.</summary>
+    private const string Refusals = "refusedTwice";
+    /// <summary>The sizes of page a list is asked for again in, when a page of it is a larger answer than is read.</summary>
+    private static readonly int[] SmallerPages = [20, 5];
 
     private sealed class Reading(GitHubReads reads, PrReadRequest request, CancellationToken ct, Action? sent)
     {
@@ -157,9 +188,26 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
         private long bytes, repository;
         private DateTimeOffset? resetAt;
         private bool limited;
+        private readonly Dictionary<string, int> refusals = new(StringComparer.Ordinal);
+        private string? stopped;   // the kind of answer that came twice: nothing more is asked
 
         private PrReading End(string outcome, string reason, string why, PrSnapshot? snapshot = null, PrObservation? observation = null, string? lifecycle = null) =>
-            new(outcome, reason, why, request.Sequence, snapshot, observation, lifecycle, resetAt, requests, unchanged, bytes) { Principal = principal };
+            new(outcome, reason, why, request.Sequence, snapshot, observation, lifecycle, resetAt, requests, unchanged, bytes) { Principal = principal, StoppedAfter = stopped };
+
+        /// <summary>How many answers of one kind that are no answer end the asking.</summary>
+        private const int MaxRefusals = 2;
+
+        /// <summary>
+        /// Counts an answer that is no answer and says nothing of why (a 403 that names no limit, a failure of GitHub's, "somewhere
+        /// else", no answer in time or at all). "No such thing" is not one: it is what a source that isn't there answers. The second
+        /// of one kind ends the asking: GitHub's secondary limits often come without the headers that would name them.
+        /// </summary>
+        private void Answered(string status)
+        {
+            if (status is not (GitHubStatus.Forbidden or GitHubStatus.ServerError or GitHubStatus.Redirected or GitHubStatus.Offline or GitHubStatus.TimedOut)) return;
+            refusals[status] = refusals.GetValueOrDefault(status) + 1;
+            if (refusals[status] >= MaxRefusals) stopped ??= status;
+        }
 
         public async Task<PrReading> RunAsync()
         {
@@ -184,6 +232,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
         /// <summary>What keeps another request from being made now: a limit of this reading, or GitHub having said to stop.</summary>
         private string? Halt() =>
             limited ? RateLimit
+            : stopped != null ? Refusals
             : requests >= options.MaxRequests - 1 ? RequestLimit   // one is kept back for the last look at the pull request
             : client.Time.GetElapsedTime(started) >= options.MaxTime ? TimeLimit
             : bytes >= options.MaxBytes ? ByteLimit
@@ -225,8 +274,22 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             principal = answer.Principal;
         }
 
-        private static string Words(string limit) => limit switch
+        /// <summary>
+        /// What keeps a look at the pull request itself from being sent: only the count of requests, which nothing passes. The first
+        /// look leaves one for the last, as everything between does; the last takes that one.
+        /// </summary>
+        private string? Spent(bool last) => requests >= options.MaxRequests - (last ? 0 : 1) ? RequestLimit : null;
+
+        private string Words(string limit) => limit switch
         {
+            Refusals => "GitHub had " + (stopped switch
+            {
+                GitHubStatus.Forbidden => "refused with no reason given (403)",
+                GitHubStatus.ServerError => "answered that it failed",
+                GitHubStatus.Redirected => "answered that this is somewhere else",
+                GitHubStatus.TimedOut => "not answered in time",
+                _ => "not been reached",
+            }) + " twice in this reading, so nothing more was asked of it.",
             RateLimit => "GitHub had said to stop asking for a while.",
             RequestLimit => "This reading had made as many requests as one reading makes.",
             TimeLimit => "This reading had taken as long as one reading may.",
@@ -235,11 +298,12 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
 
         private GitHubResource? Of(GitHubResource? resource) => resource == null || repository <= 0 ? resource : resource with { RepositoryId = repository };
 
-        /// <param name="always">For the pull request itself, which is read at the beginning and at the end whatever was spent between.</param>
-        private async Task<Got> PageAsync(GitHubResource? resource, string? next, int page, bool always = false)
+        /// <param name="always">For the pull request itself, which is read at the beginning and at the end whatever was spent between, but for the count of requests.</param>
+        /// <param name="last">For the look at the end, which the one request kept back is for.</param>
+        private async Task<Got> PageAsync(GitHubResource? resource, string? next, int page, bool always = false, bool last = false)
         {
             ct.ThrowIfCancellationRequested();
-            if (!always && Halt() is { } halt) return new(halt, Words(halt));
+            if ((always ? Spent(last) : Halt()) is { } halt) return new(halt, Words(halt));
             resource = Of(resource);
             if (resource == null) return new(GitHubStatus.NameRefused, "Nothing was asked: a name, a number or a commit in the question is not one LlamaTree puts into an address.");
             var url = next ?? resource.First;
@@ -259,6 +323,8 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     seen[url] = have;
                     return new(GitHubStatus.Ok, answer.Message, have.Body, have.Next != null && resource.Continues(have.Next) ? have.Next : null);
                 }
+                // Asked again in full, which is one more request: the budget is asked before this one as before every other.
+                if ((always ? Spent(last) : Halt()) is { } spent) return new(spent, Words(spent));
                 Sending();
                 answer = await client.ReadAsync(at.Host, resource, next, null, ct, principal);
                 Reader(answer);
@@ -268,7 +334,11 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 limited = true;
                 if (answer.ResetAt is { } reset && (resetAt == null || reset > resetAt)) resetAt = reset;
             }
-            if (!answer.Ok) return new(answer.Status, answer.Message);
+            if (!answer.Ok)
+            {
+                Answered(answer.Status);
+                return new(answer.Status, answer.Message);
+            }
             bytes += answer.Bytes;
             if (answer.ETag != null) seen[url] = new(at.Host, request.Link.BaseRepositoryId, resource.Name, answer.Principal, page, url, answer.ETag, DigestOf(answer.Body!), answer.Body!, answer.Next);
             else seen.Remove(url);
@@ -287,11 +357,11 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 GitHubStatus.Offline => (PrSourceState.Offline, "noAnswer"),
                 GitHubStatus.TimedOut => (PrSourceState.Offline, "timedOut"),
                 GitHubStatus.ServerError => (PrSourceState.Offline, "http5xx"),
-                GitHubStatus.TooLarge => (PrSourceState.Truncated, ByteLimit),
+                GitHubStatus.TooLarge => (PrSourceState.Truncated, AnswerLimit),
                 GitHubStatus.Redirected => (PrSourceState.Unsupported, "redirected"),
                 GitHubStatus.NotAllowed => (PrSourceState.Unsupported, "notAllowed"),
                 GitHubStatus.NameRefused => (PrSourceState.Unsupported, "nameRefused"),
-                RequestLimit or TimeLimit or ByteLimit => (begun ? PrSourceState.Truncated : PrSourceState.NotRead, got.Status),
+                RequestLimit or TimeLimit or ByteLimit or Refusals => (begun ? PrSourceState.Truncated : PrSourceState.NotRead, got.Status),
                 _ => (PrSourceState.Unsupported, "unread"),
             };
             return new(state, reason, $"{what} {(begun ? "were not read to the end" : "were not read")}. {got.Message}", items);
@@ -307,10 +377,22 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
         /// A list, followed to its end or to a limit. One that changed while its pages were read (a thing on two pages,
         /// or a count that is not the same on every page) is read once more from its first page; if it is still so, it is cut short and said to have moved.
         /// </summary>
+        /// <remarks>
+        /// One whose page is a larger answer than is read (a few very long comments are enough) is asked for again from its beginning
+        /// in smaller pages (<see cref="SmallerPages"/>), as many more of them as hold the same number of things; only when a page of
+        /// the smallest size is still too large is the list cut short for that ("answerLimit").
+        /// </remarks>
         private async Task<Listed> ListAsync(GitHubResource? resource, string what, int? maxPages = null)
         {
-            var read = await ListOnceAsync(resource, what, maxPages);
-            return read.Reason == MovedList ? await ListOnceAsync(resource, what, maxPages) : read;
+            var pages = maxPages ?? options.MaxPages;
+            var read = await ListOnceAsync(resource, what, pages);
+            if (read.Reason == MovedList) read = await ListOnceAsync(resource, what, pages);
+            foreach (var size in SmallerPages)
+            {
+                if (read.Reason != AnswerLimit || resource?.Smaller(size) is not { } smaller) break;
+                read = await ListOnceAsync(smaller, what, (int)Math.Min(int.MaxValue, (long)pages * resource.PerPage / size));
+            }
+            return read;
         }
 
         /// <summary>What a thing in a list is told apart by: its id, where it has one.</summary>
@@ -320,7 +402,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             : id.ValueKind == JsonValueKind.String ? "s:" + id.GetString()
             : null;
 
-        private async Task<Listed> ListOnceAsync(GitHubResource? resource, string what, int? maxPages)
+        private async Task<Listed> ListOnceAsync(GitHubResource? resource, string what, int maxPages)
         {
             var items = new List<JsonElement>();
             var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -332,7 +414,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             string? next = null;
             for (var page = 1; ; page++)
             {
-                if (page > (maxPages ?? options.MaxPages))
+                if (page > maxPages)
                     return new(PrSourceState.Truncated, "pageLimit", $"{what} were not read to the end: there are more pages of them than one reading follows.", items, root);
                 var got = await PageAsync(resource, next, page);
                 if (!got.Ok) return Short(got, what, items, page > 1) with { Root = root };
@@ -423,10 +505,12 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             var first = await PageAsync(pullAt, null, 1, always: true);
             if (!first.Ok) return End(PrReadOutcome.Failed, first.Status, "The pull request was not read. " + first.Message);
             GitHubPullState pull;
+            int? saidTalk, saidComments;   // how many comments GitHub itself counts on the pull request: of the conversation, and on lines
             try
             {
                 using var doc = JsonDocument.Parse(first.Body!, new JsonDocumentOptions { MaxDepth = 64 });
                 pull = GitHubReadsJson.Pull(doc.RootElement, options.MaxBody);
+                (saidTalk, saidComments) = (GitHubReadsJson.Count(doc.RootElement, "comments"), GitHubReadsJson.Count(doc.RootElement, "review_comments"));
             }
             catch (FormatException ex) { return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "The pull request was not read: " + ex.Message); }
             if (NotLinked(pull.Pull) is { } other) throw new MovedException("identity", other);
@@ -556,7 +640,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             var (policyRead, policy) = await PolicyAsync(request.Link.BaseRef["refs/heads/".Length..]);
 
             // ---- the pull request, at the end
-            var last = await PageAsync(pullAt, null, 1, always: true);
+            var last = await PageAsync(pullAt, null, 1, always: true, last: true);
             if (!last.Ok) return End(PrReadOutcome.Failed, last.Status, "The pull request could not be read again at the end, so what was read between is not known to be of one state. " + last.Message);
             GitHubPull after;
             try
@@ -595,7 +679,41 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 [.. threads.Select(t => new PrThread(t.Id, t.Version, t.Resolved, t.Outdated))],
                 request.Sequence, client.Time.GetUtcNow().UtcDateTime, project?.Digest);
             if (snapshot.Problem != null) return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "What GitHub answered does not come to a whole snapshot, and none was made of it.");
-            var observation = new PrObservation(pull, checkRuns, suites, annotations, statuses, attempts, jobs, reviews, comments, talk, threads, policy, project, details) { Link = request.Link.Fingerprint };
+            // ---- what was not read whole, source by source, and the ids of what was read
+            (long, string)? CapOf(string source, string? reason) => reason switch
+            {
+                "pageLimit" => (source == PrDetail.Annotations ? 1 : options.MaxPages, "pages"),
+                "commentLimit" => (options.MaxThreadComments, "comments"),
+                "runLimit" => (options.MaxRuns, "runs"),
+                "attemptLimit" => (options.MaxAttemptsPerRun, "goes"),
+                "checkLimit" => (source == PrSource.Policy ? MaxRequiredChecks : options.MaxAnnotatedChecks, "checks"),
+                RequestLimit => (options.MaxRequests, "requests"),
+                ByteLimit => (options.MaxBytes, "bytes"),
+                AnswerLimit => (client.Options.MaxResponseBytes, "bytes"),
+                TimeLimit => ((long)options.MaxTime.TotalSeconds, "seconds"),
+                _ => null,
+            };
+            GitHubCut? CutOf(PrSourceStatus s, int? read = null, int? total = null, IEnumerable<string>? authors = null) => s.State == PrSourceState.Complete || s.Source == PrSource.ProjectList ? null
+                : new(s.Source, s.State, s.Reason ?? "unread", GitHubClears.Of(s.Reason))
+                {
+                    Cap = CapOf(s.Source, s.Reason)?.Item1, Unit = CapOf(s.Source, s.Reason)?.Item2, Read = read, Total = total,
+                    ReadByAuthor = authors == null ? [] : [.. authors.GroupBy(a => a, StringComparer.Ordinal).Select(g => new GitHubAuthorCount(g.Key, g.Count())).OrderByDescending(a => a.Count).ThenBy(a => a.AuthorId, StringComparer.Ordinal).Take(GitHubCut.MaxAuthors)],
+                };
+            IReadOnlyList<GitHubCut> cuts =
+            [
+                .. sources.Concat(details).Select(s => s.Source switch
+                {
+                    PrSource.Reviews => CutOf(s, reviews.Count, null, reviews.Select(r => r.Author.Id)),
+                    PrSource.ReviewComments => CutOf(s, comments.Count, saidComments, comments.Select(c => c.Author.Id)),
+                    PrSource.Conversation => CutOf(s, talk.Count, saidTalk, talk.Select(c => c.Author.Id)),
+                    PrSource.Threads => CutOf(s, threads.Count),
+                    _ => CutOf(s),
+                }).OfType<GitHubCut>(),
+            ];
+            string[] bound = [PrSource.Threads, PrSource.ReviewComments, PrSource.Conversation, PrSource.Reviews, PrSource.Actions];
+            var subjects = GitHubSubjects.Of(threads.Where(t => !t.Id.StartsWith("comment:", StringComparison.Ordinal)).Select(t => t.Id), comments.Select(c => c.Id), talk.Select(c => c.Id), reviews.Select(r => r.Id),
+                listedRuns.Select(r => r.RunId), sources.Where(s => bound.Contains(s.Source) && s.State != PrSourceState.Complete).Select(s => s.Source));
+            var observation = new PrObservation(pull, checkRuns, suites, annotations, statuses, attempts, jobs, reviews, comments, talk, threads, policy, project, details) { Link = request.Link.Fingerprint, Cuts = cuts, Subjects = subjects };
 
             // Kept under the reading's number: when a later reading was kept already, this one came late and is not gone by.
             return reads.Store.Save(request.Link.Fingerprint, request.Sequence, [.. seen.Values.Select(reads.Secret.Seal)]) switch
@@ -633,6 +751,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             if (!options.ReviewThreads) return (new(PrSourceState.Unsupported, "notAsked", "Review threads were not asked for: asking GitHub's GraphQL API is turned off, so whether each is resolved is not known.", []), Unknown());
 
             var threads = new List<GitHubThread>();
+            var inner = new List<Listed?>();   // how far the comments of each long thread were read
             Listed Cut(string state, string reason, string why) => new(state, reason, why, []);
             string? after = null;
             long? total = null;
@@ -656,7 +775,11 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     limited = true;
                     if (answer.ResetAt is { } reset && (resetAt == null || reset > resetAt)) resetAt = reset;
                 }
-                if (!answer.Ok) return (Short(new(answer.Status, answer.Message), what, [], page > 1), page > 1 ? threads : Unknown());
+                if (!answer.Ok)
+                {
+                    Answered(answer.Status);
+                    return (Short(new(answer.Status, answer.Message), what, [], page > 1), page > 1 ? threads : Unknown());
+                }
                 bytes += answer.Bytes;
                 try
                 {
@@ -681,10 +804,19 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     foreach (var node in GitHubReadsJson.List(list, "nodes"))
                     {
                         var inside = GitHubReadsJson.Object(node, "comments");
-                        IReadOnlyList<string> ids = inside is { } c ? [.. GitHubReadsJson.List(c, "nodes").Select(n => GitHubReadsJson.IdOrNull(n, "databaseId")).OfType<string>()] : [];
-                        // More comments in the thread than were given (a hundred are asked for): what the thread holds, and so its version, is not all of it.
-                        if (inside is { } given && GitHubReadsJson.Int(given, "totalCount") > ids.Count) longer = true;
-                        threads.Add(new(GitHubReadsJson.Id(node, "id"), ids.FirstOrDefault(), ids, GitHubReadsJson.Bool(node, "isResolved"), GitHubReadsJson.Bool(node, "isOutdated"),
+                        List<string> ids = inside is { } c ? [.. GitHubReadsJson.List(c, "nodes").Select(n => GitHubReadsJson.IdOrNull(n, "databaseId")).OfType<string>()] : [];
+                        var thread = GitHubReadsJson.Id(node, "id");
+                        // More comments in the thread than came with it (a hundred do): the rest are asked for where GitHub says they go on, up to as many as are read of one thread.
+                        if (inside is { } paged && GitHubReadsJson.Object(paged, "pageInfo") is { } where && GitHubReadsJson.Bool(where, "hasNextPage") == true && GitHubReadsJson.Word(where, "endCursor") is { } from)
+                        {
+                            var (rest, cut) = await RestOfThreadAsync(thread, from, ids.Count);
+                            ids = [.. ids.Concat(rest).Distinct(StringComparer.Ordinal)];
+                            inner.Add(cut);
+                            if (cut == null && GitHubReadsJson.Int(paged, "totalCount") > ids.Count) longer = true;
+                        }
+                        // More than were given, and nowhere said to go on from: what the thread holds, and so its version, is not all of it.
+                        else if (inside is { } given && GitHubReadsJson.Int(given, "totalCount") > ids.Count) longer = true;
+                        threads.Add(new(thread, ids.FirstOrDefault(), ids, GitHubReadsJson.Bool(node, "isResolved"), GitHubReadsJson.Bool(node, "isOutdated"),
                             VersionOf(ids, inside is { } counted ? GitHubReadsJson.Int(counted, "totalCount") : null, byId)));
                     }
                     var info = GitHubReadsJson.Object(list, "pageInfo");
@@ -696,8 +828,55 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             }
             threads = Once(threads, t => t.Id);
             return (total > threads.Count ? Cut(PrSourceState.Truncated, "serviceLimit", $"Review threads were not read to the end: GitHub counts {total.Value.ToString(CultureInfo.InvariantCulture)} and gave {threads.Count.ToString(CultureInfo.InvariantCulture)}.")
-                : longer ? Cut(PrSourceState.Truncated, "commentLimit", "Review threads were not read whole: one of them has more comments than are read of one thread, so what was said in it later is not known.")
+                : Worst([.. inner]) is { Whole: false } part ? part
+                : longer ? Cut(PrSourceState.Truncated, "commentLimit", "Review threads were not read whole: one of them has more comments than GitHub gave, and it did not say where they go on, so what was said in it later is not known.")
                 : Done, threads);
+        }
+
+        /// <summary>
+        /// The ids of the comments of one thread after those that came with it, a hundred at a request, until GitHub says there are no
+        /// more, the thread has as many as are read of one (<see cref="GitHubReadOptions.MaxThreadComments"/>: then "commentLimit"), or
+        /// the reading may ask no more. What it returns beside the ids is how the thread was cut short; null when it was read whole.
+        /// </summary>
+        private async Task<(List<string> Ids, Listed? Cut)> RestOfThreadAsync(string thread, string after, int have)
+        {
+            const string what = "The comments of a review thread";
+            var ids = new List<string>();
+            for (string? cursor = after; cursor != null;)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (have + ids.Count >= options.MaxThreadComments)
+                    return (ids, new(PrSourceState.Truncated, "commentLimit", $"Review threads were not read whole: one of them has more comments than are read of one thread ({options.MaxThreadComments.ToString(CultureInfo.InvariantCulture)}), so what was said in it later is not known.", []));
+                if (Halt() is { } halt) return (ids, Short(new(halt, Words(halt)), what, [], true));
+                Sending();
+                var answer = await client.ThreadCommentsAsync(at.Host, thread, cursor, ct, principal);
+                Reader(answer);
+                if (answer.Status is GitHubStatus.NotAllowed or GitHubStatus.NameRefused || answer.Status == GitHubStatus.Unauthorized && !answer.Authenticated) requests--;   // nothing was sent
+                if (answer.Status == GitHubStatus.RateLimited)
+                {
+                    limited = true;
+                    if (answer.ResetAt is { } reset && (resetAt == null || reset > resetAt)) resetAt = reset;
+                }
+                if (!answer.Ok)
+                {
+                    Answered(answer.Status);
+                    return (ids, Short(new(answer.Status, answer.Message), what, [], true));
+                }
+                bytes += answer.Bytes;
+                using var doc = JsonDocument.Parse(answer.Body!, new JsonDocumentOptions { MaxDepth = 64 });
+                var root = GitHubReadsJson.Thing(doc.RootElement);
+                if (GitHubReadsJson.List(root, "errors").Any())
+                    return (ids, new(PrSourceState.Unsupported, "graphqlErrors", "Review threads were not read whole: GitHub's GraphQL API answered with errors when asked for the rest of a thread's comments.", []));
+                // Only the very thread that was asked for: anything else is not gone by.
+                if (GitHubReadsJson.Object(root, "data") is not { } data || GitHubReadsJson.Object(data, "node") is not { } node || GitHubReadsJson.Word(node, "id") != thread || GitHubReadsJson.Object(node, "comments") is not { } comments)
+                    return (ids, new(PrSourceState.Unsupported, "unread", "Review threads were not read whole: asked for the rest of a thread's comments, GitHub's GraphQL API answered with something else.", []));
+                var before = ids.Count;
+                ids.AddRange(GitHubReadsJson.List(comments, "nodes").Select(n => GitHubReadsJson.IdOrNull(n, "databaseId")).OfType<string>());
+                cursor = GitHubReadsJson.Object(comments, "pageInfo") is { } info && GitHubReadsJson.Bool(info, "hasNextPage") == true ? GitHubReadsJson.Word(info, "endCursor") : null;
+                if (cursor != null && ids.Count == before)
+                    return (ids, new(PrSourceState.Truncated, "nextRefused", "Review threads were not read whole: GitHub said a thread has more comments and gave none of them.", []));
+            }
+            return (ids, null);
         }
 
         // ---------------------------------------------------------------- what the branch requires

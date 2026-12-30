@@ -31,7 +31,7 @@ internal sealed record GitHubBody(string Text, string Digest, bool Cut)
     /// <param name="indented">For a piece of a diff: the spaces and tabs a line begins with are kept, since there the first of them says what the line is.</param>
     public static GitHubBody Of(string? raw, int max, bool indented = false)
     {
-        raw ??= "";
+        if (raw == null) return new("", NotSaid, false) { Said = false };
         var digest = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
         // Line by line through the one function for text that is shown (GitHubJson.Shown), so nothing unseen is in any of them; the ends of the lines are kept.
         var lines = raw.ReplaceLineEndings("\n").Split('\n');
@@ -272,6 +272,12 @@ internal sealed record GitHubRequiredCheck(string Context, string? AppId, string
 /// The kinds of rule a ruleset can hold for a branch, by what each asks of a pull request's checks. The one place they are listed.
 /// UNVERIFIED: every name below is from memory of GitHub's documentation, not looked up, and none was seen in a real answer.
 /// A kind that is not listed is not understood, and then what GitHub requires is not known (<see cref="PrSource.Policy"/> is not complete).
+/// <para>
+/// So what GitHub requires of a branch is said to be read whole (<see cref="PrSource.Policy"/> complete) only when every kind of
+/// rule that applies to it is one of <see cref="Read"/> or <see cref="NoCheck"/>, and every setting that is on, of those rules and
+/// of the branch's protection, has a place here. One kind that is not, or one such setting, and the source is "unsupported" with
+/// the reason "unknownRule" and the kind's name in its words: never complete.
+/// </para>
 /// </summary>
 internal static class GitHubRules
 {
@@ -564,9 +570,22 @@ internal static class GitHubReadsJson
     /// <summary>A commit's full id, or null when the answer has none there. Anything else there (a short id, a branch) is refused.</summary>
     public static string? Commit(JsonElement o, string name) => Word(o, name) is { } text ? GitIds.Full(text) ? text : throw Left(name) : null;
 
-    public static GitHubAuthor Author(JsonElement o, string name) => Object(o, name) is { } u
-        ? new(Id(u, "id"), GitHubText.Line(Word(u, "login"), "(no name)", 100), GitHubText.Plain(Word(u, "type"), 40))
-        : GitHubAuthor.None;
+    /// <summary>
+    /// The account GitHub shows in place of every one that was deleted. UNVERIFIED (from memory, not looked up): that it is the
+    /// account "ghost" with the number 10137. Whoever it stands for is not known, so it is read as no one: were it kept by its
+    /// number, everything written by anyone who has left would be one author's.
+    /// </summary>
+    private const string GhostId = "10137", GhostLogin = "ghost";
+
+    public static GitHubAuthor Author(JsonElement o, string name)
+    {
+        if (Object(o, name) is not { } u) return GitHubAuthor.None;
+        var (id, login) = (Id(u, "id"), Word(u, "login"));
+        return id == GhostId && login == GhostLogin ? GitHubAuthor.None : new(id, GitHubText.Line(login, "(no name)", 100), GitHubText.Plain(Word(u, "type"), 40));
+    }
+
+    /// <summary>A count GitHub gives of something (zero too); null where it leaves it out or gives it as something else.</summary>
+    public static int? Count(JsonElement o, string name) => Part(o, name) is { ValueKind: JsonValueKind.Number } v && v.TryGetInt32(out var i) && i >= 0 ? i : null;
 
     /// <param name="maxBody">How much of the description (<c>body</c>) is kept.</param>
     public static GitHubPullState Pull(JsonElement o, int maxBody) => new(GitHubJson.Pull(o), Commit(o, "merge_commit_sha"), Bool(o, "mergeable")) { Body = SoftWord(o, "body") is { } said ? GitHubBody.Of(said, maxBody) : null };
@@ -612,13 +631,17 @@ internal static class GitHubReadsJson
             Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion)
         {
             RunNumber = SoftCount(o, "run_number"), CreatedAt = SoftTime(o, "created_at"), Path = WorkflowFile(SoftWord(o, "path")),
+            StartedAt = SoftTime(o, "run_started_at"), UpdatedAt = SoftTime(o, "updated_at"),
         };
     }
 
     public static GitHubJob Job(JsonElement o)
     {
         var (status, conclusion) = GitHubWords.Ended(Word(o, "status"), Word(o, "conclusion"));
-        return new(Id(o, "id"), Id(o, "run_id"), Int(o, "run_attempt") is { } n and > 0 ? n : throw Left("run_attempt"), GitHubText.Line(Word(o, "name"), "(no name)"), Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion);
+        return new(Id(o, "id"), Id(o, "run_id"), Int(o, "run_attempt") is { } n and > 0 ? n : throw Left("run_attempt"), GitHubText.Line(Word(o, "name"), "(no name)"), Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion)
+        {
+            StartedAt = SoftTime(o, "started_at"), CompletedAt = SoftTime(o, "completed_at"),
+        };
     }
 
     public static GitHubReview Review(JsonElement o, int maxBody) =>
