@@ -16,6 +16,11 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// <para>A delivery is gone by only when it is whole, of exactly what was asked about (<see cref="AppFreshness"/>),
 /// from the driver, profile and environment registered for the scenario, reports nothing the scenario doesn't
 /// expect, and did its steps in the approved order. Anything else is kept as rejected, with why.</para>
+/// <para>Which goes there were, and what answered each, is the host's to say and nobody else's
+/// (<see cref="AppHostGo"/>, from the session the host ran): a delivery counts only as a go the host lists for this
+/// commit, tree, profile and scenario, and only when the build and the process it says answered are the ones the
+/// host says answered that very go. Each go has a build of its own, so there is no one digest for a commit to hold
+/// every go to. Where the host says nothing of its goes, nothing counts.</para>
 /// <para>Each go of the driver is judged for itself. A go passes only when everything expected was seen and held,
 /// it went to its end, the build that answered is the one asked about and what it started was put away. One thing
 /// seen not to be as expected on the build asked about is a failure, and stays one whatever else of that go is
@@ -148,7 +153,7 @@ internal static class AppJudge
     // ---------------------------------------------------------------- one go
 
     /// <summary>What one delivery that is of what was asked comes to by itself: a go that is gone by, or why it isn't.</summary>
-    private static (AppAttempt? Attempt, AppRejected? Rejected) Try(AppSpec spec, IReadOnlyList<AppExpected> expected, AppEvidence e, string? build)
+    private static (AppAttempt? Attempt, AppRejected? Rejected) Try(AppSpec spec, IReadOnlyList<AppExpected> expected, AppEvidence e, AppHostGo host)
     {
         (AppAttempt?, AppRejected?) No(string code, string why) => (null, new AppRejected(e.EvidenceId, e.InvocationId, code, why, []));
         var byName = expected.ToDictionary(x => x.Step + "/" + x.Id, StringComparer.Ordinal);
@@ -168,7 +173,11 @@ internal static class AppJudge
         var reasons = new List<AppWhy>();
         void Why(string code, string why) => reasons.Add(new AppWhy(code, why));
         var seen = e.Assertions.ToDictionary(Name, StringComparer.Ordinal);
-        var wrong = build != null && e.Observed.Build != null && build != e.Observed.Build;
+        // What answered, by the host's word for this very go: the build it made for it and the process it started for it.
+        var (build, process) = (host.Observed.Build, host.Observed.Process);
+        var otherBuild = build != null && e.Observed.Build != null && build != e.Observed.Build;
+        var otherProcess = process != null && e.Observed.Process != null && process != e.Observed.Process;
+        var wrong = otherBuild || otherProcess;
         AppAttempt Attempt(string outcome, IReadOnlyList<AppCompared> compared) => new(e.EvidenceId, e.InvocationId, e.Fingerprint, outcome, reasons, compared, e.Observed.Process, e.Observed.Build, wrong);
         // A go whose observations are not compared at all: they are kept to be shown, and count for nothing.
         IReadOnlyList<AppCompared> Kept() => [.. expected.Select(x => seen.TryGetValue(x.Step + "/" + x.Id, out var a) ? new AppCompared(x.Step, x.Id, AppCompare.NotCounted, x.Expected, a.Actual, a.Outcome) : new AppCompared(x.Step, x.Id, AppCompare.Missing, x.Expected, null, null))];
@@ -183,14 +192,20 @@ internal static class AppJudge
             Why(AppReason.Unreliable, "The go itself says what it reported can't be relied on.");
             return (Attempt(AppFact.Inconclusive, Kept()), null);
         }
-        if (wrong)
+        if (otherProcess && !otherBuild)
         {
-            Why(AppReason.KnownWrongBuild, $"The build that answered ({Digest(e.Observed.Build)}) is not the one that was asked about ({Digest(build)}): another build of the application answered. Nothing it showed counts for or against the build asked about, and nothing is decided until that one is run.");
+            Why(AppReason.NotTheHosts, $"The process that answered ({Digest(e.Observed.Process)}) is not the one the host started for this go ({Digest(process)}): something else answered. Nothing it showed counts for or against the build asked about, and nothing is decided until that one is run.");
             return (Attempt(AppFact.Inconclusive, Kept()), null);
         }
-        if (build == null || e.Observed.Build == null || e.Observed.Process == null)
+        if (wrong)
         {
-            Why(AppReason.TargetUnproven, build == null ? "What is built for this commit isn't known to the host, so nothing says the go ran against it."
+            Why(AppReason.KnownWrongBuild, $"The build that answered ({Digest(e.Observed.Build)}) is not the one the host built for this go ({Digest(build)}): another build of the application answered. Nothing it showed counts for or against the build asked about, and nothing is decided until that one is run.");
+            return (Attempt(AppFact.Inconclusive, Kept()), null);
+        }
+        if (build == null || process == null || e.Observed.Build == null || e.Observed.Process == null)
+        {
+            Why(AppReason.TargetUnproven, build == null ? "What the host built for this go isn't known to it, so nothing says the go ran against it."
+                : process == null ? "Which process the host started for this go isn't known to it, so nothing says that one answered."
                 : e.Observed.Build == null ? "Which build it ran against wasn't observed, so nothing says it was the one asked about."
                 : "Which process answered wasn't observed, so nothing says it was the one that was started.");
             return (Attempt(AppFact.Inconclusive, Kept()), null);
@@ -229,9 +244,12 @@ internal static class AppJudge
         }
         if (e.Completion == AppCompletion.Incomplete) Why(AppReason.Incomplete, "It ended before its end.");
         if (e.Completion == AppCompletion.Interrupted) Why(AppReason.Interrupted, "It was stopped before its end.");
-        if (e.Cleanup != AppCleanup.Complete)
+        if (host.Cleanup is AppCleanup.Failed or AppCleanup.Uncertain)
+            Why(AppReason.FailedCleanup, host.Cleanup == AppCleanup.Failed ? "The host says something it started for this go is still there." : "The host doesn't know whether everything it started for this go has ended.");
+        else if (e.Cleanup != AppCleanup.Complete || host.Cleanup != AppCleanup.Complete)
             Why(AppReason.FailedCleanup, e.Cleanup switch
             {
+                AppCleanup.Complete => "The host hasn't put away what it started for this go.",
                 AppCleanup.Failed => "Something it started is known to be still there.",
                 AppCleanup.Uncertain => "Whether everything it started has ended isn't known.",
                 _ => "It says nothing was started, and a process answered: nothing shows that it was put away.",
@@ -244,6 +262,16 @@ internal static class AppJudge
     }
 
     private static string Digest(string? digest) => digest is { Length: > 19 } ? digest[..19] : digest ?? "none";
+
+    private static string Count(int n) => n.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>What the host's go was for that is not what is asked about, in words; null when it is a go at exactly this.</summary>
+    private static string? Elsewhere(AppHostGo go, AppPinned pinned, AppTarget target) =>
+        go.Commit != target.Commit ? $"it built the commit {Shown(go.Commit)}, and {GitIds.Short(target.Commit)} is asked about."
+        : go.Tree != target.Tree ? "the tree it built is not the tree that is asked about."
+        : go.Profile != pinned.Spec.Profile ? $"it built and started by the profile {Shown(go.Profile)}, and the scenario is approved with {pinned.Spec.Profile}."
+        : go.Identity != pinned.Identity ? "it was started for another scenario, or for this one with other things pinned, than the one that is asked about."
+        : null;
 
     // ---------------------------------------------------------------- every go for one thing asked about
 
@@ -277,7 +305,6 @@ internal static class AppJudge
         var spec = pinned.Spec;
         var expected = AppActions.Expected(spec);
         var rejected = new List<AppRejected>();
-        var build = target.Builds != null && target.Builds.TryGetValue(spec.Profile, out var built) ? built : null;
         var need = new AppNeed(target.RunId, target.TaskId, target.AttemptId, target.Purpose, target.Commit, target.Tree, target.Base, target.Target, target.LandingId,
             spec.Id, spec.Version, spec.Digest, environment, spec.Profile, spec.ProfileVersion ?? 0, spec.Driver, spec.DriverVersion ?? 0, AnyBuild);
 
@@ -303,7 +330,7 @@ internal static class AppJudge
         }
 
         // Of exactly what was asked about, from what is registered for the scenario.
-        var applies = new List<AppEvidence>();
+        var applies = new List<(AppEvidence Evidence, AppHostGo Host)>();
         foreach (var e in whole.Values)
         {
             // The build is looked at for itself below: here only what the go was a go at.
@@ -313,21 +340,27 @@ internal static class AppJudge
                 var code = fresh.Changed.Any(ForeignParts.Contains) ? AppReason.Foreign : fresh.Changed.Any(RegisteredParts.Contains) ? AppReason.NotRegistered : AppReason.Stale;
                 rejected.Add(new AppRejected(e.EvidenceId, e.InvocationId, code, fresh.Why!, fresh.Changed));
             }
-            else if (target.Invocations is { } started && !started.Contains(e.InvocationId, StringComparer.Ordinal))
+            else if (target.Goes is not { } started)
+                rejected.Add(new AppRejected(e.EvidenceId, e.InvocationId, AppReason.TargetUnproven, $"The host doesn't say which goes it started {where}, nor what answered them: nothing says this is one of them, and what a delivery says of itself proves nothing.", []));
+            else if (started.Where(g => g.InvocationId == e.InvocationId).ToList() is var listed && listed.Count == 0)
                 rejected.Add(new AppRejected(e.EvidenceId, e.InvocationId, AppReason.Foreign, $"It is of the go {e.InvocationId}, which the host didn't start for this.", []));
-            else applies.Add(e);
+            else if (listed.Count > 1)
+                rejected.Add(new AppRejected(e.EvidenceId, e.InvocationId, AppReason.NotTheHosts, $"The host lists the go {e.InvocationId} {Count(listed.Count)} times: which of them this is of isn't known.", []));
+            else if (Elsewhere(listed[0], pinned, target) is { } elsewhere)
+                rejected.Add(new AppRejected(e.EvidenceId, e.InvocationId, AppReason.NotTheHosts, $"The host started the go {e.InvocationId} for something else: {elsewhere}", []));
+            else applies.Add((e, listed[0]));
         }
 
         // One go, one result; one evidence id, one content.
-        var twice = applies.GroupBy(e => e.InvocationId, StringComparer.Ordinal).Where(g => g.Count() > 1).SelectMany(g => g)
-            .Concat(applies.GroupBy(e => e.EvidenceId, StringComparer.Ordinal).Where(g => g.Count() > 1).SelectMany(g => g)).Distinct().ToList();
-        foreach (var e in twice)
+        var twice = applies.GroupBy(a => a.Evidence.InvocationId, StringComparer.Ordinal).Where(g => g.Count() > 1).SelectMany(g => g)
+            .Concat(applies.GroupBy(a => a.Evidence.EvidenceId, StringComparer.Ordinal).Where(g => g.Count() > 1).SelectMany(g => g)).Distinct().ToList();
+        foreach (var (e, _) in twice)
             rejected.Add(new AppRejected(e.EvidenceId, e.InvocationId, AppReason.DuplicateResult, $"The go {e.InvocationId} or the evidence {e.EvidenceId} came with more than one result, and they differ: which of them was seen isn't known, so none of them is gone by.", []));
 
         var attempts = new List<AppAttempt>();
-        foreach (var e in applies.Except(twice).OrderBy(e => e.InvocationId, StringComparer.Ordinal).ThenBy(e => e.EvidenceId, StringComparer.Ordinal))
+        foreach (var (e, host) in applies.Except(twice).OrderBy(a => a.Evidence.InvocationId, StringComparer.Ordinal).ThenBy(a => a.Evidence.EvidenceId, StringComparer.Ordinal))
         {
-            var (attempt, no) = Try(spec, expected, e, build);
+            var (attempt, no) = Try(spec, expected, e, host);
             if (attempt != null) attempts.Add(attempt);
             else rejected.Add(no!);
         }
@@ -373,7 +406,7 @@ internal static class AppJudge
             state = untrusted ? AppFact.Inconclusive : AppFact.Passed;
             if (corrupt) reasons.Add(new AppWhy(AppReason.Unattributed, $"Something delivered {where} can't be read and names no scenario: it may be of this one, so the go that passed is not all that is known."));
         }
-        else if (attempts.Any(a => a.Outcome == AppFact.Inconclusive) || untrusted || kept.Any(r => r.Code == AppReason.NotRegistered)) state = AppFact.Inconclusive;
+        else if (attempts.Any(a => a.Outcome == AppFact.Inconclusive) || untrusted || kept.Any(r => r.Code is AppReason.NotRegistered or AppReason.TargetUnproven or AppReason.NotTheHosts)) state = AppFact.Inconclusive;
         else if (attempts.Count > 0) state = AppFact.Cancelled;
         else if (kept.Any(r => r.Code == AppReason.Stale)) state = AppFact.Stale;
         else

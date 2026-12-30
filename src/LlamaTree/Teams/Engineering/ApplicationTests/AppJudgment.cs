@@ -95,7 +95,7 @@ internal static class AppReason
         MissingEvidence => "Nothing was delivered for it.",
         MissingAssertion => "Not everything it expects was looked at.",
         UnsupportedEnvironment => "What it needs is not there on this machine.",
-        KnownWrongBuild => "Another build than the one asked about answered.",
+        KnownWrongBuild => "Another build than the one the host made for the go answered.",
         TargetUnproven => "Which build answered isn't proven.",
         FailedCleanup => "What it started is not known to have been put away.",
         Incomplete => "A go ended before its end.",
@@ -220,11 +220,9 @@ internal sealed record AppHostGo(string InvocationId, string Commit, string Tree
 /// What is asked about: the run, task and go at the task, what the go is for, the commit and its tree, the base, and
 /// the target and landing where it is of something to land.
 /// </summary>
-/// <param name="Builds">The digest of what is built and to be started, by profile; a profile that isn't there has no build that is known, and nothing is proven of it.</param>
-/// <param name="Invocations">The goes of the driver the host started for this, where it says; evidence of any other go is not of this. Null where the host doesn't say.</param>
 /// <param name="Goes">The goes of a driver the host started for this, each as the host says it answered (<see cref="AppHostGo"/>). Evidence counts only as a go that is listed here; null where the host says nothing, and then nothing counts.</param>
 internal sealed record AppTarget(string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Tree, string Base, string? Target, string? LandingId,
-    IReadOnlyDictionary<string, string>? Builds = null, IReadOnlyList<string>? Invocations = null, IReadOnlyList<AppHostGo>? Goes = null)
+    IReadOnlyList<AppHostGo>? Goes = null)
 {
     /// <summary>What keeps this from being an identity, in words; null when it is one.</summary>
     public string? Problem =>
@@ -286,7 +284,7 @@ internal sealed record AppCompared(string Step, string Id, string Result, string
 /// <summary>One go of the driver that is gone by, kept apart from every other.</summary>
 /// <param name="Outcome">What this go alone comes to: <see cref="AppFact.Passed"/>, <see cref="AppFact.Failed"/>, <see cref="AppFact.Inconclusive"/> or <see cref="AppFact.Cancelled"/>.</param>
 /// <param name="Reasons">What its evidence is worth.</param>
-/// <param name="WrongBuild">Whether another build than the one asked about answered: it blocks, and nothing it saw is compared.</param>
+/// <param name="WrongBuild">Whether something else answered than the host built and started for this go (another build, or another process): it blocks, and nothing it saw is compared.</param>
 internal sealed record AppAttempt(string EvidenceId, string InvocationId, string Fingerprint, string Outcome, IReadOnlyList<AppWhy> Reasons, IReadOnlyList<AppCompared> Assertions,
     string? Process, string? Build, bool WrongBuild);
 
