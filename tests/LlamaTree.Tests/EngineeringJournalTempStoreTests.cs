@@ -74,10 +74,13 @@ public class EngineeringJournalTempStoreTests
         var clock = new JournalClock(T0);
         var store = new EngineeringTempStore(temp.Path, clock);
 
-        // Set forwards: it is past its time by the only clock there is, and gone.
+        // Set forwards: it is past its time by the time of day, and not handed out. (Since the second review it is not
+        // destroyed on that alone: no time has passed, and the clock may be put right.)
         var first = store.Put("reply-draft", Words("first"), TimeSpan.FromMinutes(10));
         clock.Set(T0.AddDays(1));
         Assert.Null(store.Read(first.Id));
+        Assert.Single(Directory.GetFiles(store.Folder));
+        Assert.True(store.Remove(first.Id));
 
         // Set backwards, to before it was made: by the time of day it would now last a day and ten minutes.
         var second = store.Put("reply-draft", Words("second"), TimeSpan.FromMinutes(10));
@@ -94,7 +97,8 @@ public class EngineeringJournalTempStoreTests
         clock.Set(third.CreatedAt.AddHours(-1));
         Assert.Null(other.Read(third.Id));
         Assert.Single(Directory.GetFiles(store.Folder));
-        clock.Set(third.ExpiresAt);
+        clock.Set(third.CreatedAt);
+        clock.Pass(TimeSpan.FromMinutes(10));
         Assert.Null(other.Read(third.Id));
         Assert.Empty(Directory.GetFiles(store.Folder));
     }

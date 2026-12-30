@@ -67,7 +67,121 @@ internal static class JournalPaths
         return full.StartsWith(@"\\?\", StringComparison.Ordinal) || full.StartsWith(@"\\.\", StringComparison.Ordinal) ? full[4..] : full;
     }
 
-    public static IReadOnlyList<string> WorkTrees(string folder) => [];
+    private enum Thing { Absent, Folder, File, Unknown }
+
+    /// <summary>What is at <paramref name="path"/>, told apart from "that can't be told now": only a plain "not there" from the system is absence.</summary>
+    private static Thing At(string path)
+    {
+        try { return File.GetAttributes(path).HasFlag(FileAttributes.Directory) ? Thing.Folder : Thing.File; }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return Directory.Exists(Path.GetDirectoryName(path)) ? Thing.Absent : Thing.Unknown; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return Thing.Unknown; }
+    }
+
+    /// <summary>The final name of a folder that is there; null when the system won't give one.</summary>
+    private static string? Surely(string folder)
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows()) return Asked(folder) is { } final ? Path.TrimEndingDirectorySeparator(final) : null;
+            return Path.TrimEndingDirectorySeparator(OriginPaths.Real(folder, links: true));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
+    }
+
+    private static string? FirstLine(string file)
+    {
+        try { return File.ReadLines(file).FirstOrDefault() ?? ""; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>
+    /// What a repository is known by: the final name of the folder Git keeps it in, which all its worktrees share;
+    /// for a folder in no checkout, the folder's own final name. Null, with why, whenever that can't be told for
+    /// certain now: the folder isn't there or can't be reached, the system gives no final name, or one of Git's own
+    /// files on the way can't be read, says nothing, or names a folder that isn't there (a worktree that was pruned,
+    /// a path written by a Git that names folders another way). Nothing is guessed: a guess would be another name
+    /// for the same repository.
+    /// </summary>
+    public static string? Identity(string folder, out string? why)
+    {
+        why = null;
+        string full;
+        try { full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { why = "The repository's folder is not a path."; return null; }
+        if (At(full) != Thing.Folder) { why = "The repository's folder is not there, or can't be reached now."; return null; }
+        if (Surely(full) is not { } start) { why = "The system gives no final name for the repository's folder now."; return null; }
+        for (var at = start; !string.IsNullOrEmpty(at); at = Path.GetDirectoryName(at))
+        {
+            var git = Path.Combine(at, ".git");
+            switch (At(git))
+            {
+                case Thing.Absent: continue;
+                case Thing.Unknown: why = "Whether a folder above the repository's is a checkout can't be told now."; return null;
+                case Thing.Folder: return Surely(git) ?? No(out why, "The system gives no final name for the repository's Git folder now.");
+            }
+            // A worktree or a submodule: a file that says where its own folder is; a worktree's says in turn where the shared one is.
+            if (FirstLine(git) is not { } line) return No(out why, "The checkout's .git file can't be read now.");
+            if (!line.StartsWith("gitdir:", StringComparison.Ordinal) || line["gitdir:".Length..].Trim() is not { Length: > 0 } named) return No(out why, "The checkout's .git file doesn't say where its Git folder is.");
+            string own;
+            try { own = Path.GetFullPath(named, at); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { return No(out why, "The checkout's .git file names something that is not a path here."); }
+            if (At(own) != Thing.Folder) return No(out why, "The Git folder the checkout's .git file names is not there (a worktree that was removed, or a path written on another system), or can't be reached now.");
+            var shared = Path.Combine(own, "commondir");
+            var common = own;
+            switch (At(shared))
+            {
+                case Thing.Absent: break;
+                case Thing.File:
+                    if (FirstLine(shared) is not { } said) return No(out why, "The worktree's commondir file can't be read now.");
+                    if (said.Trim().Length == 0) return No(out why, "The worktree's commondir file says nothing.");
+                    try { common = Path.GetFullPath(said.Trim(), own); }
+                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { return No(out why, "The worktree's commondir file names something that is not a path here."); }
+                    if (At(common) != Thing.Folder) return No(out why, "The folder the worktree's commondir file names is not there, or can't be reached now.");
+                    break;
+                default: return No(out why, "The worktree's commondir can't be read now.");
+            }
+            return Surely(common) ?? No(out why, "The system gives no final name for the repository's Git folder now.");
+        }
+        return start;
+
+        static string? No(out string? why, string said)
+        {
+            why = said;
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Every folder the repository <paramref name="folder"/> belongs to is checked out in: its main checkout and each
+    /// worktree Git has noted for it, by their final names. Read from the files Git keeps. Empty for a folder in no
+    /// checkout; a worktree whose note can't be read is left out.
+    /// </summary>
+    public static IReadOnlyList<string> WorkTrees(string folder)
+    {
+        if (Repository(folder) is not { } found) return [];
+        var all = new List<string> { found.WorkTree };
+        try
+        {
+            if (string.Equals(Path.GetFileName(found.CommonDir), ".git", OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+                && Path.GetDirectoryName(found.CommonDir) is { Length: > 0 } main)
+                all.Add(main);
+            var noted = Path.Combine(found.CommonDir, "worktrees");
+            if (Directory.Exists(noted))
+                foreach (var admin in Directory.GetDirectories(noted))
+                {
+                    // Each says where its checkout's .git file is.
+                    var note = Path.Combine(admin, "gitdir");
+                    if (!File.Exists(note) || FirstLine(note) is not { Length: > 0 } line) continue;
+                    try
+                    {
+                        if (Path.GetDirectoryName(Path.GetFullPath(line.Trim(), admin)) is { Length: > 0 } tree) all.Add(Final(tree));
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { }
+                }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return [.. all.Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)];
+    }
 
     /// <summary>Whether <paramref name="path"/> is <paramref name="folder"/> or lies in it, both by their final names.</summary>
     public static bool Inside(string path, string folder) => OriginPaths.Inside(Final(path), Final(folder));

@@ -310,7 +310,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var full = JournalState.Empty with
         {
             Revision = 1,
-            GoneActions = [.. Enumerable.Range(0, many).Select(i => JournalState.Mark(ActionIntent.Record, "old-" + i, push.Payload, null))],
+            GoneActions = [.. Enumerable.Range(0, many).Select(i => JournalState.Mark(ActionIntent.Record, "old-" + i, (push with { OperationId = "old-" + i }).Payload, null))],
             GoneRepairs = [.. Enumerable.Range(0, many).Select(i => JournalState.Mark(RepairIntent.Record, "old-intent-" + i, repair.Request, "old-run-" + i))],
         };
         Directory.CreateDirectory(journal.Folder);
@@ -329,6 +329,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Assert.Equal(many + 1, journal.Read().State.GoneActions.Count);
         Refused(JournalCode.Forgotten, journal.Prepare(push));
         Refused(JournalCode.Forgotten, journal.Prepare(push with { OperationId = "old-4999" }));
+        Refused(JournalCode.Conflict, journal.Prepare(push with { OperationId = "old-4998", Commit = push.Expected[0].Value }));   // a forgotten operation's id, for something else
         Refused(JournalCode.Forgotten, journal.Reserve(repair with { IntentId = "old-intent-17", ChildRunId = "old-run-17" }));
         Refused(JournalCode.Conflict, journal.Reserve(repair with { IntentId = "intent-new", ChildRunId = "old-run-17", Attempt = 9 }));   // another request, a forgotten repair's child
         Ok(journal.Reserve(repair with { Attempt = 9 }));
@@ -344,7 +345,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var full = JournalState.Empty with
         {
             Revision = 1, Actions = [push with { Status = DispatchStatus.Superseded }],
-            GoneActions = [.. Enumerable.Range(0, JournalState.MaxGone).Select(i => JournalState.Mark(ActionIntent.Record, "old-" + i, push.Payload, null))],
+            GoneActions = [.. Enumerable.Range(0, JournalState.MaxGone).Select(i => JournalState.Mark(ActionIntent.Record, "old-" + i, (push with { OperationId = "old-" + i }).Payload, null))],
         };
         Directory.CreateDirectory(journal.Folder);
         File.WriteAllText(journal.Path, full.ToText());
@@ -727,9 +728,16 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
-        var here = Environment.CurrentManagedThreadId;
-        var (answer, there) = await journal.OffThread(j => (j.Cursor("page", 1, "first"), Environment.CurrentManagedThreadId));
-        Ok(answer);
+        // Asked from a thread of its own, as a window's is, which is kept busy until the answer is there: the work was done on another.
+        var (here, there, answer) = (0, 0, (JournalAnswer?)null);
+        var caller = new Thread(() =>
+        {
+            here = Environment.CurrentManagedThreadId;
+            (answer, there) = journal.OffThread(j => (j.Cursor("page", 1, "first"), Environment.CurrentManagedThreadId)).GetAwaiter().GetResult();
+        });
+        caller.Start();
+        caller.Join();
+        Ok(answer!);
         Assert.NotEqual(here, there);
         Assert.Equal(1, (await journal.OffThread(j => j.Read())).State.Cursor("page")!.Sequence);
     }

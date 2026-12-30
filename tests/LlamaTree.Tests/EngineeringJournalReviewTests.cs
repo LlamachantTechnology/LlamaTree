@@ -195,8 +195,9 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Ok(journal.Dispatching(push.OperationId));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         Ok(journal.Forget(ActionIntent.Record, push.OperationId));
+        // (Since the second review an action and a repair are remembered by a mark, which no longer says what each ended as, or under which id a request was kept.)
         var gone = Refused(JournalCode.Forgotten, journal.Prepare(push));
-        Assert.Contains(DispatchStatus.Confirmed, gone.Message);
+        Assert.Contains("settled and forgotten", gone.Message);
         Refused(JournalCode.Conflict, journal.Prepare(push with { Commit = push.Expected[0].Value }));
         Assert.False(journal.Dispatching(push.OperationId).Ok);
         Assert.Empty(journal.Read().State.Actions);
@@ -209,7 +210,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Ok(journal.Forget(RepairIntent.Record, repair.IntentId));
         Refused(JournalCode.Forgotten, journal.Reserve(repair));
         var again = Refused(JournalCode.Forgotten, journal.Reserve(repair with { IntentId = "intent-2", ChildRunId = "run3", Reservations = ["reservation-2"] }));
-        Assert.Equal(repair.IntentId, again.Subject);
+        Assert.Equal("intent-2", again.Subject);
         // Nor are its child's id and its intent's id anyone else's now.
         var other = repair with { IntentId = "intent-9", Head = repair.Base, Feedback = [new FeedbackRef(FeedbackKind.Check, "900", "1")], Scope = ["docs/"] };
         Refused(JournalCode.Conflict, journal.Reserve(other with { IntentId = repair.IntentId }));
@@ -233,20 +234,33 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
     {
         using var temp = new TempFolder();
         var journal = Open(temp);
-        var push = FactFixtures.PushIntent();
+        // Since the second review what is remembered in this list is the goes of a driver (and, from a journal written
+        // before, whatever was remembered then): actions and repairs are remembered by their marks, which have a limit of their own.
+        var (push, go) = (FactFixtures.PushIntent(), Invocation(Planned()) with { State = InvocationState.Interrupted, Why = "The desktop was locked." });
         var full = JournalState.Empty with
         {
-            Revision = 1, Actions = [push with { Status = DispatchStatus.Superseded }],
-            Forgotten = [.. Enumerable.Range(0, JournalState.MaxForgotten).Select(i => new Tombstone(ActionIntent.Record, "old-" + i, push.Payload, DispatchStatus.Confirmed, null))],
+            Revision = 1, Invocations = [go],
+            Forgotten =
+            [
+                new Tombstone(ActionIntent.Record, "old-0", push.Payload, DispatchStatus.Confirmed, null),
+                .. Enumerable.Range(1, JournalState.MaxForgotten - 1).Select(i => new Tombstone(AppInvocation.Record, "old-" + i, go.Need, InvocationState.Finished, "old-go-" + i, "run-old")),
+            ],
         };
         Directory.CreateDirectory(journal.Folder);
         File.WriteAllText(journal.Path, full.ToText());
 
         Assert.Equal(JournalState.MaxForgotten, journal.Read().State.Forgotten.Count);
-        Assert.Contains(JournalState.MaxForgotten.ToString(), Refused(JournalCode.Full, journal.Forget(ActionIntent.Record, push.OperationId)).Message);
+        var refused = Refused(JournalCode.Full, journal.Forget(AppInvocation.Record, go.Reservation));
+        Assert.Contains(JournalState.MaxForgotten.ToString(), refused.Message);
+        Assert.Contains("ForgetRun", refused.Message);
         // Still kept, and the oldest that was remembered still is.
-        Assert.NotNull(journal.Read().State.Action(push.OperationId));
+        Assert.NotNull(journal.Read().State.Invocation(go.Reservation));
         Refused(JournalCode.Conflict, journal.Prepare(push with { OperationId = "old-0" }));   // its id is still taken (this is another payload under it)
+        Refused(JournalCode.Conflict, journal.ReserveInvocation(go with { Reservation = "old-1", InvocationId = "invocation-9", Go = 9, State = InvocationState.Reserved, Why = null }));
+        // The limit is no end: the run those goes were for is over, someone says so, and there is room.
+        Ok(journal.ForgetRun("run-old"));
+        Assert.Single(journal.Read().State.Forgotten);
+        Ok(journal.Forget(AppInvocation.Record, go.Reservation));
     }
 
     // ---------------------------------------------------------------- 3: one leave to start a repair's child
@@ -395,7 +409,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var clock = new JournalClock(T0);
         var journal = Open(temp, clock);
         var link = FactFixtures.Link();
-        Ok(journal.Watch(link, WatchState.Watching, PrPolicy.PublishRepairs));
+        Ok(journal.Watch(link, WatchState.Watching, PrPolicy.PublishRepairs, how: Person));   // leave to repair is the person's to give (since the second review)
         Ok(journal.Cursor("page", 1, "first"));
         // The last change is lost. It may have been the person stopping the watch, or a repair being reserved: the copy can't say.
         var whole = File.ReadAllBytes(journal.Path);
@@ -461,7 +475,10 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Assert.Contains("older", view.State.Recovered);
         Assert.True(view.State.Revision > 3);
         Assert.Equal(DispatchStatus.Unknown, view.State.Action(push.OperationId)!.Status);
-        // It was sent. Nobody is told to send it again.
+        // It was sent. Nobody is told to send it again: not while the recovery is neither looked into nor seen, and not after.
+        Refused(JournalCode.Recovering, Open(temp, clock).Dispatching(push.OperationId));
+        Ok(journal.Reconcile([]));
+        Ok(journal.Acknowledge(Person));
         Refused(JournalCode.WrongState, Open(temp, clock).Dispatching(push.OperationId));
         Assert.Single(Directory.GetFiles(journal.Folder, EngineeringJournal.FileName + ".corrupt-*"));
     }
@@ -681,10 +698,11 @@ public class EngineeringJournalTempStoreReviewTests
         Assert.Null(other.Read(entry.Id));
         Assert.Equal(0, other.Sweep());
         Assert.Single(Directory.GetFiles(other.Folder));
-        // The clock is put right: there it is, until its time.
-        clock.Set(T0.AddMinutes(5));
+        // The clock is put right: there it is, until its time has passed.
+        clock.Set(T0);
+        clock.Pass(TimeSpan.FromMinutes(5));
         Assert.NotNull(other.Read(entry.Id));
-        clock.Set(T0.AddMinutes(10));
+        clock.Pass(TimeSpan.FromMinutes(5));
         Assert.Null(other.Read(entry.Id));
         Assert.Empty(Directory.GetFiles(other.Folder));
 

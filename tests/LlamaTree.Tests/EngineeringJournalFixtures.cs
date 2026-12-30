@@ -78,11 +78,14 @@ internal sealed class FaultyFiles(FaultPlan plan) : JournalFiles
 {
     public FaultPlan Plan { get; } = plan;
 
+    /// <summary>The file as a point names it: each save's new file has a name of its own, and is "the .tmp" all the same.</summary>
+    private static string Named(string path) => System.Text.RegularExpressions.Regex.Replace(Path.GetFileName(path), @"\.[0-9a-f]{32}\.tmp$", ".tmp");
+
     public override void Write(string path, byte[] bytes)
     {
-        Plan.At("before write " + Path.GetFileName(path));
+        Plan.At("before write " + Named(path));
         base.Write(path, bytes);
-        Plan.At("after write " + Path.GetFileName(path));
+        Plan.At("after write " + Named(path));
     }
 
     public override void Replace(string temp, string path, string? backup)

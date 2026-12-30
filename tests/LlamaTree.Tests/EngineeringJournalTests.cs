@@ -65,7 +65,7 @@ public class EngineeringJournalTests
         Assert.Equal(key, EngineeringJournal.ProjectKey(repo + Path.DirectorySeparatorChar));
         Assert.Equal(key, EngineeringJournal.ProjectKey(Path.Combine(repo, "sub", "..")));
         if (OperatingSystem.IsWindows()) Assert.Equal(key, EngineeringJournal.ProjectKey(repo.ToUpperInvariant()));
-        Assert.NotEqual(key, EngineeringJournal.ProjectKey(Path.Combine(temp.Path, "Other")));
+        Assert.NotEqual(key, EngineeringJournal.ProjectKey(Directory.CreateDirectory(Path.Combine(temp.Path, "Other")).FullName));   // (a folder that isn't there has no journal at all, since the second review)
         // The key names a folder under the profile's own, and nothing of the repository's path is in it.
         Assert.DoesNotContain("Repo", key, StringComparison.OrdinalIgnoreCase);
     }
@@ -447,14 +447,14 @@ public class EngineeringJournalTests
         Assert.Equal(DispatchStatus.Unknown, state.Action(FactFixtures.PushIntent().OperationId)!.Status);       // it may have been sent since: read the host, never send
         Assert.Equal(InvocationState.Interrupted, state.Invocations.Single().State);                             // it may have been started since: never started again
         Assert.Equal(RepairOutcome.Reserved, state.Repair(FactFixtures.Intent().IntentId)!.Outcome);              // its child is looked for by its id before one is made
-        Assert.Empty(state.Leases);                                                                               // whoever held one asks again
+        Assert.Equal((lease.Holder, lease.Epoch), (state.Lease(lease.Name)!.Holder, state.Lease(lease.Name)!.Epoch));   // a lease is its holder's still (since the second review): the holder may be alive
         Assert.True(state.Epoch > lease.Epoch);                                                                   // and no number is ever given out twice
         Assert.Null(state.Cursor("page"));                                                                        // read again from the host
         Assert.True(state.Revision > 5);                                                                          // and no revision anyone decided on comes back with other contents
         Assert.Equal(whole.Length / 2, File.ReadAllBytes(journal.Path).Length);                                   // reading wrote nothing
 
         // The next change keeps the recovered state, with the cut file beside it and not thrown away.
-        Refused(JournalCode.LeaseLost, journal.Renew(lease));
+        Ok(journal.Renew(lease));
         var after = Ok(journal.Cursor("page", 2, "second"));
         var kept = FactFixtures.Whole(JournalState.Read(File.ReadAllText(journal.Path)));
         Assert.Equal((after.Revision, DispatchStatus.Unknown), (kept.Revision, kept.Action(FactFixtures.PushIntent().OperationId)!.Status));

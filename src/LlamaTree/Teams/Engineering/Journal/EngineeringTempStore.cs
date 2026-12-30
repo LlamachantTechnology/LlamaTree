@@ -25,8 +25,13 @@ internal sealed record TempEntry(string Id, string Purpose, string Digest, long 
 /// </summary>
 /// <remarks>
 /// A file is written whole under another name and then given its own, so an id either has all of what was put in or
-/// nothing. When it ends is judged by the time of day, which is all another window has; the store that put it in
-/// also counts the time that passed, so a clock set back keeps nothing longer for it.
+/// nothing; a put that fails takes its half-written file away at once, and what a window that ended left half
+/// written is cleared when a store is first used. Nothing is handed out once the time of day is past the end
+/// written in an entry. Whether it is deleted then goes by more than the time of day, because a clock can be set
+/// forward: the store that put it in counts the time that passed, a store that didn't counts from when it first
+/// saw the entry, and only when that count says its time is over (or the time of day is more than the longest
+/// lifetime past its end) is it deleted. Until then it is withheld and left alone, and is there again if the clock
+/// is put right.
 /// <para>
 /// Only two things delete an entry: its contents not being what its head says, and its time being over. A file that
 /// can't be read just now (another program has it, the system says no) is neither: the error is the answer, and the
@@ -58,6 +63,24 @@ internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time
     private readonly JournalFiles _files = files ?? new JournalFiles();
     /// <summary>What this store put in: when, by the count of time passed, and for how long.</summary>
     private readonly Dictionary<string, (long At, TimeSpan For)> _mine = new(StringComparer.Ordinal);
+    /// <summary>What this store found that it didn't put in: when it first saw it, by the count of time passed, and how long the entry then still had (all of its lifetime, when the time of day already said it was over).</summary>
+    private readonly Dictionary<string, (long At, TimeSpan For)> _seen = new(StringComparer.Ordinal);
+    private bool _swept;
+
+    /// <summary>How long a half-written file is taken to be someone's who is still writing it. A put takes moments.</summary>
+    private static readonly TimeSpan Writing = TimeSpan.FromMinutes(1);
+
+    /// <summary>The first time the store is used, what is past its time or was left half written is cleared out, unasked.</summary>
+    private void Opened()
+    {
+        lock (_mine)
+        {
+            if (_swept) return;
+            _swept = true;
+        }
+        try { Sweep(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
 
     /// <summary>How far before an entry was made another window's time of day may be, and the entry still be handed out: what a clock is corrected by, not what it is set wrong by.</summary>
     public static readonly TimeSpan ClockSlack = TimeSpan.FromMinutes(2);
@@ -86,12 +109,14 @@ internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time
         if (content.Length > MaxEntry) throw new ArgumentException($"At most {MaxEntry} bytes are kept as one thing.", nameof(content));
         if (lifetime <= TimeSpan.Zero || lifetime > MaxLifetime) throw new ArgumentException("It is kept for more than no time and at most a day.", nameof(lifetime));
         var real = JournalPaths.Final(Folder);
-        IEnumerable<string> own = repository == null ? [] : [JournalPaths.Repository(repository)?.WorkTree ?? repository];
+        // Its own repository's checkout, and every other worktree of that repository: each is as much a place where work is done.
+        IEnumerable<string> own = repository == null ? [] : [JournalPaths.Repository(repository)?.WorkTree ?? repository, .. JournalPaths.WorkTrees(repository)];
         foreach (var checkout in own.Concat(checkouts ?? []))
             if (OriginPaths.Inside(real, JournalPaths.Final(checkout)))
                 throw new InvalidOperationException("The temporary store is inside a folder the work is done in, where what is kept for a moment could be changed or committed. Nothing was kept: the profile's data folder belongs outside every checkout.");
 
         _files.MakeFolder(Folder);
+        Opened();
         if (Directory.GetFiles(Folder, "*" + Extension).Length >= MaxEntries)
         {
             Sweep();
@@ -107,8 +132,18 @@ internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time
         }.ToJsonString();
         var path = FileOf(entry.Id);
         lock (_mine) _mine[entry.Id] = (_time.GetTimestamp(), lifetime);
-        _files.Write(path + Unfinished, [.. Encoding.UTF8.GetBytes(head + "\n"), .. content]);
-        _files.Replace(path + Unfinished, path, null);
+        try
+        {
+            _files.Write(path + Unfinished, [.. Encoding.UTF8.GetBytes(head + "\n"), .. content]);
+            _files.Replace(path + Unfinished, path, null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Nothing of it stays: not the words, half written, for as long as anything may be kept.
+            Drop(path + Unfinished);
+            lock (_mine) _mine.Remove(entry.Id);
+            throw;
+        }
         return entry;
     }
 
@@ -138,13 +173,23 @@ internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time
     /// <summary>Whether the entry may be handed out now, may not but is not to be touched, or is over and to be deleted.</summary>
     private Standing Of(TempEntry entry)
     {
-        var now = Now;
-        if (now >= entry.ExpiresAt || entry.ExpiresAt - entry.CreatedAt > MaxLifetime) return Standing.Over;
-        (long At, TimeSpan For) mine;
+        var (now, count) = (Now, _time.GetTimestamp());
+        var lifetime = entry.ExpiresAt - entry.CreatedAt;
+        if (lifetime > MaxLifetime || lifetime <= TimeSpan.Zero) return Standing.Over;
+        // So far past its end that no clock it can be read by is that wrong, or so far before its making: nothing stays for ever.
+        if (now >= entry.ExpiresAt + MaxLifetime || now < entry.CreatedAt - MaxLifetime) return Standing.Over;
+        var past = now >= entry.ExpiresAt;
         lock (_mine)
-            if (!_mine.TryGetValue(entry.Id, out mine))
-                return now >= entry.CreatedAt - ClockSlack ? Standing.Kept : now < entry.CreatedAt - MaxLifetime ? Standing.Over : Standing.Withheld;
-        return _time.GetElapsedTime(mine.At, _time.GetTimestamp()) >= mine.For ? Standing.Over : Standing.Kept;
+        {
+            if (_mine.TryGetValue(entry.Id, out var mine))
+                return _time.GetElapsedTime(mine.At, count) >= mine.For ? Standing.Over : past ? Standing.Withheld : Standing.Kept;
+            // Not this store's: counted from when it was first seen. Seen already past its end, or before it was made,
+            // the time of day can't say how much of its time is left (a clock set forward, or back, says the same): it
+            // is taken to have all of its lifetime left, and is over when it has been watched for that long.
+            if (!_seen.TryGetValue(entry.Id, out var seen)) _seen[entry.Id] = seen = (count, past || now < entry.CreatedAt ? lifetime : entry.ExpiresAt - now);
+            if (_time.GetElapsedTime(seen.At, count) >= seen.For) return Standing.Over;
+            return past || now < entry.CreatedAt - ClockSlack ? Standing.Withheld : Standing.Kept;
+        }
     }
 
     private bool Drop(string path)
@@ -168,6 +213,7 @@ internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time
     private (TempEntry Entry, byte[] Content)? Whole(string id)
     {
         if (!IsId(id)) return null;
+        Opened();
         var path = FileOf(id);
         if (!File.Exists(path)) return null;
         var found = Open(path, id);
@@ -175,7 +221,11 @@ internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time
         if (standing == Standing.Kept) return found;
         if (standing == Standing.Withheld) return null;
         Drop(path);
-        lock (_mine) _mine.Remove(id);
+        lock (_mine)
+        {
+            _mine.Remove(id);
+            _seen.Remove(id);
+        }
         return null;
     }
 
@@ -196,9 +246,9 @@ internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time
     }
 
     /// <summary>
-    /// Deletes everything past its time or not what its head says, and every file left half written for longer than
-    /// anything may be kept (a younger one may be someone's who is still writing). A file that can't be read just
-    /// now is left for the next time. Says how many files went.
+    /// Deletes everything whose time is over (see the class for when that is) or that is not what its head says, and
+    /// every file left half written (one written within the last minute may be someone's who is still writing). A
+    /// file that can't be read just now is left for the next time. Says how many files went.
     /// </summary>
     public int Sweep()
     {
@@ -220,8 +270,9 @@ internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time
                 try
                 {
                     // By what it says of itself; one that says nothing, by when the system says it was written.
-                    var made = Open(path, null)?.Entry.CreatedAt ?? File.GetLastWriteTimeUtc(path) + (Now - DateTime.UtcNow);
-                    if (Now - made >= MaxLifetime) gone += Drop(path) ? 1 : 0;
+                    // By when the system says it was last written, which is the system's time whatever clock the store goes by;
+                    // and by what it says of itself, should the system's note of it be wrong.
+                    if (DateTime.UtcNow - File.GetLastWriteTimeUtc(path) >= Writing || Open(path, null) is { } half && Now - half.Entry.CreatedAt >= MaxLifetime) gone += Drop(path) ? 1 : 0;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             }

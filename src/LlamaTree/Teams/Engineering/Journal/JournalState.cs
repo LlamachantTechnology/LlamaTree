@@ -43,7 +43,7 @@ internal static class JournalCode
     public const string Full = "full";
     /// <summary>What was given has the shape of a credential. None is ever kept here.</summary>
     public const string Sensitive = "sensitive";
-    /// <summary>It was kept under that id, or for that very request, and was settled and forgotten: what it ended as is still known, and it is never issued again.</summary>
+    /// <summary>It was kept under that id, or for that very request, and was settled and forgotten: it is never issued again. (Of a go, what it ended as is still known; of an action and a repair, that it was settled.)</summary>
     public const string Forgotten = "forgotten";
     /// <summary>The journal was brought back from the copy before it, and what it lost has not been looked for yet (<see cref="EngineeringJournal.Reconcile"/>).</summary>
     public const string Recovering = "recovering";
@@ -232,10 +232,18 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     /// <summary>The most of each thing a journal holds. A change that would go over is refused (<see cref="JournalCode.Full"/>); receipts alone are dropped oldest first.</summary>
     public const int MaxLeases = 50, MaxWatches = 200, MaxCursors = 2000, MaxRepairs = 1000, MaxActions = 1000, MaxInvocations = 2000, MaxReceipts = 1000;
 
-    /// <summary>The most that is remembered of what was forgotten. Reached, nothing more is forgotten (<see cref="JournalCode.Full"/>): none of it is ever dropped to make room.</summary>
+    /// <summary>
+    /// The most goes of a driver that are remembered once forgotten. Reached, no more goes are forgotten
+    /// (<see cref="JournalCode.Full"/>) until a run that is over is let go (<see cref="EngineeringJournal.ForgetRun"/>)
+    /// or the person clears them (<see cref="EngineeringJournal.ClearForgotten"/>): none is dropped to make room.
+    /// </summary>
     public const int MaxForgotten = Facts.FactObject.MaxItems;
 
-    /// <summary>What was settled and forgotten, each by its id and digest: never issued again.</summary>
+    /// <summary>
+    /// The goes of a driver that were ended and forgotten, each by its id, its need and its run: never reserved again
+    /// while the run they were for is remembered. (A journal written before actions and repairs were remembered by
+    /// their marks may have those here too; they count as before.)
+    /// </summary>
     public IReadOnlyList<Tombstone> Forgotten { get; init; } = [];
     /// <summary>Repairs runs were found to hold that the journal, brought back from its copy, no longer had: reserved again only under the very ids the run has.</summary>
     public IReadOnlyList<Tombstone> Seen { get; init; } = [];
@@ -246,17 +254,74 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
 
     public RepairStart? Start(string intentId) => Starts.FirstOrDefault(s => s.IntentId == intentId);
 
-    /// <summary>The most marks of forgotten actions, and of forgotten repairs, that are kept.</summary>
+    /// <summary>
+    /// The most marks of forgotten actions, and of forgotten repairs, that are kept. Reached, nothing more of that
+    /// kind is forgotten (<see cref="JournalCode.Full"/>) and no mark is dropped, until the person clears them
+    /// (<see cref="EngineeringJournal.ClearForgotten"/>).
+    /// </summary>
     public const int MaxGone = 20000;
+
+    /// <summary>
+    /// What is left of each action that was settled and forgotten: a mark (<see cref="Mark"/>), which is enough to
+    /// know its id and what it was of again and too little to say either. These guard something done outside
+    /// LlamaTree (a push, a comment), so they do not go with any run: the same operation is never kept, and so never
+    /// sent, a second time.
+    /// </summary>
     public IReadOnlyList<string> GoneActions { get; init; } = [];
+    /// <summary>The same for repairs that ended and were forgotten: the intent, the request and the child run, none of which is used again.</summary>
     public IReadOnlyList<string> GoneRepairs { get; init; } = [];
+    /// <summary>The last time the person cleared what was remembered of the forgotten, and how often that was done.</summary>
     public ClearNote? Cleared { get; init; }
     public int Clearings { get; init; }
-    public static string Mark(string kind, string id, string digest, string? other) => "";
-    public string? StatusOf(string operationId) => Action(operationId)?.Status;
 
-    /// <summary>The longest name of a lease or a cursor, and the longest value of a cursor.</summary>
+    private const int MarkPart = 16, MarkLength = 3 * MarkPart;
+
+    private static string Part(string kind, string what, string? value) =>
+        Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(kind + "\n" + what + "\n" + value)))[..MarkPart];
+
+    /// <summary>
+    /// The mark of one forgotten thing: the first 64 bits each of a digest of its id, of what it was of (an action's
+    /// payload, a repair's request) and of the other id it had (a repair's child run). 48 characters, whatever the
+    /// lengths of those; twenty thousand of them are under a megabyte.
+    /// </summary>
+    public static string Mark(string kind, string id, string digest, string? other) => Part(kind, "id", id) + Part(kind, "of", digest) + Part(kind, "other", other);
+
+    /// <summary>Whether something forgotten had this id, was of this, or had this other id: of this first (the very thing), then either id (an id that is not used again).</summary>
+    public static (bool Same, bool Id) Marked(IReadOnlyList<string> marks, string kind, string id, string digest, string? other)
+    {
+        var (i, d, o) = (Part(kind, "id", id), Part(kind, "of", digest), other == null ? null : Part(kind, "other", other));
+        var (same, used) = (false, false);
+        foreach (var mark in marks)
+        {
+            if (mark.Length != MarkLength) continue;
+            var span = mark.AsSpan();
+            if (span.Slice(MarkPart, MarkPart).SequenceEqual(d)) same = true;
+            else if (span[..MarkPart].SequenceEqual(i) || o != null && span[(2 * MarkPart)..].SequenceEqual(o)) used = true;
+            if (same) break;
+        }
+        return (same, used);
+    }
+
+    /// <summary>
+    /// Where an action stands as the journal has it: its <see cref="DispatchStatus"/>, or
+    /// <see cref="JournalStanding.AbandonedByPerson"/> for one that is unknown and that the person gave up. Null when
+    /// none is kept under that id.
+    /// </summary>
+    public string? StatusOf(string operationId) =>
+        Action(operationId) is not { } action ? null : Abandoned(operationId) && action.Status == DispatchStatus.Unknown ? JournalStanding.AbandonedByPerson : action.Status;
+
+    /// <summary>Whether the person gave this action up (<see cref="EngineeringJournal.Abandon"/>).</summary>
+    public bool Abandoned(string operationId) => Sent.Any(n => n.OperationId == operationId && n.Abandoned != null);
+
+    /// <summary>The longest name of a lease or a cursor; the longest value of a cursor, and of other short texts, that a file may hold (what is taken to be kept is shorter: see below).</summary>
     public const int MaxName = 200, MaxValue = 1000;
+
+    /// <summary>
+    /// The longest of each text that is taken to be kept, all of one line: a cursor's value, why a watch is paused or
+    /// stopped, why a go was interrupted or something was given up or cleared, and what a host answered (a status and
+    /// a short word, of letters, digits, spaces and <c>_ . : - / ( )</c>).
+    /// </summary>
+    public const int MaxCursor = 400, MaxWhy = 300, MaxReason = 500, MaxAnswer = 100;
 
     public static readonly JournalState Empty = new(0, 0, [], [], [], [], [], [], [], null);
 
@@ -275,21 +340,71 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     [
         // Reserved, or started with nobody having said the child is there: its child is looked for, and made only by whoever is told to (BeginRepair).
         .. Repairs.Where(r => r.Outcome == RepairOutcome.Reserved || r.Outcome == RepairOutcome.Started && Start(r.IntentId) is not { ChildSeen: true }).Select(r => (RepairIntent.Record, r.IntentId, JournalNext.FindOrStartChild)),
-        .. Actions.Where(a => JournalNext.Of(a) != JournalNext.Nothing).Select(a => (ActionIntent.Record, a.OperationId, JournalNext.Of(a))),
+        // One the person gave up is not unfinished: nothing is to be done about it (a receipt of it would still confirm it).
+        .. Actions.Where(a => JournalNext.Of(a) != JournalNext.Nothing && !Abandoned(a.OperationId)).Select(a => (ActionIntent.Record, a.OperationId, JournalNext.Of(a))),
         .. Invocations.Where(i => i.State is InvocationState.Reserved or InvocationState.Started).Select(i => (AppInvocation.Record, i.Reservation, i.State == InvocationState.Reserved ? JournalNext.Start : JournalNext.MarkInterrupted)),
     ];
 
     private static JsonArray Sorted<T>(IEnumerable<T> items, Func<T, string> key, Func<T, JsonNode> write) => new([.. items.OrderBy(key, StringComparer.Ordinal).Select(write)]);
 
-    /// <summary>As it is kept, but for its digest: every property written, what is absent as null, every list in one order.</summary>
-    private JsonObject Said() => new()
+    /// <summary>The marks as the file has them: in one order, run together into texts each short enough to be one text of a record.</summary>
+    private static JsonArray Pages(IReadOnlyList<string> marks)
+    {
+        const int each = FactObject.MaxText / MarkLength;
+        var sorted = marks.Order(StringComparer.Ordinal).ToList();
+        return new JsonArray([.. Enumerable.Range(0, (sorted.Count + each - 1) / each).Select(p => (JsonNode)string.Concat(sorted.Skip(p * each).Take(each)))]);
+    }
+
+    private static IReadOnlyList<string> Marks(FactObject o, string name)
+    {
+        var marks = new List<string>();
+        foreach (var page in o.Texts(name, optional: true))
+        {
+            if (page.Length == 0 || page.Length % MarkLength != 0 || page.AsSpan().IndexOfAnyExcept("0123456789abcdef") >= 0) throw o.NotWhole($"\"{name}\" is not marks of forgotten things.");
+            for (var at = 0; at < page.Length; at += MarkLength) marks.Add(page.Substring(at, MarkLength));
+        }
+        return marks;
+    }
+
+    /// <summary>
+    /// As it is kept, but for its digest: every property written, what is absent as null, every list in one order.
+    /// What was added to the journal after its first form (who put a watch where it stands, the run of a forgotten
+    /// go, that an action was given up, the marks, the person's clearing) is written only where there is something
+    /// to say, so a journal that has none of it is the file it always was.
+    /// </summary>
+    private JsonObject Said()
+    {
+        var o = Whole();
+        if (GoneActions.Count > 0) o["goneActions"] = Pages(GoneActions);
+        if (GoneRepairs.Count > 0) o["goneRepairs"] = Pages(GoneRepairs);
+        if (Cleared != null) o["cleared"] = new JsonObject { ["at"] = FactRules.Time(Cleared.At), ["kind"] = Cleared.Kind, ["count"] = Cleared.Count, ["why"] = Cleared.Why };
+        if (Clearings > 0) o["clearings"] = Clearings;
+        return o;
+    }
+
+    private static JsonObject WrittenWatch(WatchEntry w)
+    {
+        var o = new JsonObject { ["link"] = w.Link.ToJson(), ["state"] = w.State, ["policy"] = w.Policy, ["why"] = w.Why };
+        if (w.By != null) o["by"] = w.By;
+        if (w.PersonOnly) o["personOnly"] = "yes";
+        return o;
+    }
+
+    private static JsonObject WrittenNote(DispatchNote s)
+    {
+        var o = new JsonObject { ["operation"] = s.OperationId, ["token"] = s.Token, ["answer"] = s.Answer };
+        if (s.Abandoned != null) o["abandoned"] = s.Abandoned;
+        return o;
+    }
+
+    private JsonObject Whole() => new()
     {
         ["schema"] = EngineeringJournal.Version, ["journal"] = Kind, ["revision"] = Revision, ["epoch"] = Epoch, ["recovered"] = Recovered,
         ["leases"] = Sorted(Leases, l => l.Name, l => new JsonObject
         {
             ["name"] = l.Name, ["holder"] = l.Holder, ["epoch"] = l.Epoch, ["renewals"] = l.Renewals, ["renewedAt"] = FactRules.Time(l.RenewedAt), ["ttlSeconds"] = l.TtlSeconds,
         }),
-        ["watches"] = Sorted(Watches, w => w.Link.Fingerprint, w => new JsonObject { ["link"] = w.Link.ToJson(), ["state"] = w.State, ["policy"] = w.Policy, ["why"] = w.Why }),
+        ["watches"] = Sorted(Watches, w => w.Link.Fingerprint, WrittenWatch),
         ["cursors"] = Sorted(Cursors, c => c.Name, c => new JsonObject { ["name"] = c.Name, ["sequence"] = c.Sequence, ["value"] = c.Value }),
         ["repairs"] = Sorted(Repairs, r => r.IntentId, r => r.ToJson()),
         ["actions"] = Sorted(Actions, a => a.OperationId, a => a.ToJson()),
@@ -299,12 +414,18 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         ["forgotten"] = Sorted(Forgotten, t => t.Kind + "\n" + t.Id, Written),
         ["seen"] = Sorted(Seen, t => t.Kind + "\n" + t.Id, Written),
         ["starts"] = Sorted(Starts, s => s.IntentId, s => new JsonObject { ["intent"] = s.IntentId, ["lease"] = s.Lease, ["holder"] = s.Holder, ["epoch"] = s.Epoch, ["childSeen"] = s.ChildSeen }),
-        ["sent"] = Sorted(Sent, s => s.OperationId, s => new JsonObject { ["operation"] = s.OperationId, ["token"] = s.Token, ["answer"] = s.Answer }),
+        ["sent"] = Sorted(Sent, s => s.OperationId, WrittenNote),
         ["unreconciled"] = Unreconciled,
     };
 
-    private static JsonNode Written(Tombstone t) => new JsonObject { ["kind"] = t.Kind, ["id"] = t.Id, ["digest"] = t.Digest, ["state"] = t.State, ["other"] = t.Other };
-    private static Tombstone Tomb(FactObject t) => new(t.Text("kind", 40), t.Text("id", 400), t.Text("digest", 80), t.Text("state", 40), t.TextOrNull("other", 400));
+    private static JsonNode Written(Tombstone t)
+    {
+        var o = new JsonObject { ["kind"] = t.Kind, ["id"] = t.Id, ["digest"] = t.Digest, ["state"] = t.State, ["other"] = t.Other };
+        if (t.Run != null) o["run"] = t.Run;
+        return o;
+    }
+
+    private static Tombstone Tomb(FactObject t) => new(t.Text("kind", 40), t.Text("id", 400), t.Text("digest", 80), t.Text("state", 40), t.TextOrNull("other", 400), t.TextIfAny("run", 400));
 
     /// <summary>The file's text: what it holds, and a digest of that (<see cref="Canonical.Digest"/>), by which a file that was cut short or changed by hand is known.</summary>
     public string ToText()
@@ -336,8 +457,10 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         {
             var (state, policy, why) = (w.Text("state"), w.Text("policy"), w.TextOrNull("why"));
             if (!WatchState.All.Contains(state) || !PrPolicy.All.Contains(policy)) throw w.NotWhole("A watch says a state or a policy there isn't.");
+            var (by, personOnly) = (w.TextIfAny("by", 40), w.TextIfAny("personOnly", 10));
+            if (by is not (null or ReferenceActor.Person) || personOnly is not (null or "yes")) throw w.NotWhole("A watch says who put it where it stands in a way that isn't known.");
             var link = w.Object("link");
-            return new WatchEntry(Part(link, PrLink.Read(Raw(link))), state, policy, why);
+            return new WatchEntry(Part(link, PrLink.Read(Raw(link))), state, policy, why, by, personOnly != null);
         });
         var cursors = o.List("cursors", c => new CursorEntry(c.Text("name", MaxName), c.Long("sequence"), c.Text("value", MaxValue)));
         var repairs = o.List("repairs", r => Part(r, RepairIntent.Read(Raw(r))));
@@ -346,10 +469,16 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         var receipts = o.List("receipts", r => new JournalReceipt(r.Text("actor", MaxName), r.Text("requestId", MaxName), r.Text("body", 80), r.TextOrNull("subject"), r.Long("revision")));
         var (forgotten, seen) = (o.List("forgotten", Tomb), o.List("seen", Tomb));
         var starts = o.List("starts", s => new RepairStart(s.Text("intent", 400), s.Text("lease", MaxName), s.Text("holder", MaxName), s.Long("epoch", 1), s.Bool("childSeen")));
-        var sent = o.List("sent", s => new DispatchNote(s.Text("operation", 400), s.Text("token", 80), s.TextOrNull("answer", MaxValue)));
+        var sent = o.List("sent", s => new DispatchNote(s.Text("operation", 400), s.Text("token", 80), s.TextOrNull("answer", MaxValue), s.TextIfAny("abandoned", MaxValue)));
         var unreconciled = o.Bool("unreconciled");
+        var (goneActions, goneRepairs) = (Marks(o, "goneActions"), Marks(o, "goneRepairs"));
+        var cleared = o.ObjectIfAny("cleared") is { } c ? new ClearNote(c.Time("at"), c.Text("kind", 40), c.Int("count", 0), c.Text("why", MaxValue)) : null;
+        var clearings = o.IntIfAny("clearings") ?? 0;
+        if (goneActions.Count > MaxGone || goneRepairs.Count > MaxGone) throw o.NotWhole("It remembers more forgotten things than a journal does.");
         var digest = o.Text("digest", 80);
-        var state = new JournalState(revision, epoch, leases, watches, cursors, repairs, actions, invocations, receipts, recovered) { Forgotten = forgotten, Seen = seen, Starts = starts, Sent = sent, Unreconciled = unreconciled };
+        var state = new JournalState(revision, epoch, leases, watches, cursors, repairs, actions, invocations, receipts, recovered) {
+            Forgotten = forgotten, Seen = seen, Starts = starts, Sent = sent, Unreconciled = unreconciled, GoneActions = goneActions, GoneRepairs = goneRepairs, Cleared = cleared, Clearings = clearings,
+        };
         // What it holds, written again in the one form, must come to the digest kept with it: a file that parses and was cut, joined or edited doesn't.
         var said = state.Said();
         if (Canonical.Digest(Kind, said) != digest) throw new FactRefused(FactProblem.Fingerprint, "The engineering journal doesn't hold what its digest was made of: it was cut short or changed since it was written.");
