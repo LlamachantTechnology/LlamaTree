@@ -37,22 +37,24 @@ public class EngineeringGitHubClientReviewTests
     }
 
     [Theory]
-    [InlineData("{\"id\":1,\"id\":2}")]
-    [InlineData("{\"a\":{\"b\":1,\"b\":[]}}")]
-    [InlineData("[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]")]
-    [InlineData("{\"number\":7")]
-    [InlineData("")]
-    [InlineData("\ufeff{}")]
-    public async Task An_answer_with_a_name_twice_or_nested_too_deep_or_cut_short_is_a_status_with_or_without_a_credential(string body)
+    [InlineData("{\"id\":1,\"id\":2}", true)]
+    [InlineData("{\"a\":{\"b\":1,\"b\":[]}}", true)]
+    [InlineData("[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]", false)]
+    [InlineData("{\"number\":7", false)]
+    [InlineData("", false)]
+    [InlineData("\ufeff{}", false)]
+    public async Task An_answer_with_a_name_twice_or_nested_too_deep_or_cut_short_ends_as_one_known_status_with_a_credential_and_without(string body, bool anObjectWithANameTwice)
     {
         foreach (var token in new[] { FakeCredentials.Token, null })
         {
             var client = new GitHubClient(new FakeGitHub { Always = (_, _) => Task.FromResult(FakeGitHub.Answer(body)) }, new FakeCredentials(token));
             Assert.Equal(GitHubStatus.Invalid, (await client.RepositoryAsync("github.com", "up", "repo")).Status);
             Assert.Equal(GitHubStatus.Invalid, (await client.PullRequestAsync("github.com", "up", "repo", 7)).Status);
-            Assert.Contains((await client.OpenPullRequestsAsync("github.com", "up", "repo", "alice", "fix")).Status, new[] { GitHubStatus.Invalid, GitHubStatus.Ok });
-            Assert.Contains((await client.CanReadChecksAsync("github.com", "up", "repo", HeadA)).Status, new[] { GitHubStatus.Invalid, GitHubStatus.Ok });
-            Assert.Contains((await client.CanReadReviewsAsync("github.com", "up", "repo", 7)).Status, new[] { GitHubStatus.Invalid, GitHubStatus.Ok });
+            Assert.Equal(GitHubStatus.Invalid, (await client.OpenPullRequestsAsync("github.com", "up", "repo", "alice", "fix")).Status);
+            Assert.Equal(GitHubStatus.Invalid, (await client.CanReadReviewsAsync("github.com", "up", "repo", 7)).Status);
+            // The one question an object of any content answers. With a name twice in it, the answer is read when no credential
+            // is looked for in it and is not read when one is (the looking reads it into a form that takes a name once).
+            Assert.Equal(anObjectWithANameTwice && token == null ? GitHubStatus.Ok : GitHubStatus.Invalid, (await client.CanReadChecksAsync("github.com", "up", "repo", HeadA)).Status);
         }
     }
 

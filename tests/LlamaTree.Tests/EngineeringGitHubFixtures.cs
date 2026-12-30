@@ -21,6 +21,16 @@ internal sealed class FakeGitHub : HttpMessageHandler
     /// <summary>The paths asked for, with their queries.</summary>
     public IReadOnlyList<string> Paths => [.. Seen.Select(s => s.Uri.PathAndQuery)];
 
+    /// <summary>What answers a request nothing was routed for; null (or a null answer) for GitHub's 404.</summary>
+    public Func<HttpRequestMessage, HttpResponseMessage?>? Otherwise { get; set; }
+
+    /// <summary>Every list of open pull requests nothing was said of is empty: for a test of something else than which lists are read.</summary>
+    public FakeGitHub WithEveryOtherListEmpty()
+    {
+        Otherwise = r => r.RequestUri!.PathAndQuery.Contains("/pulls?state=open&head=", StringComparison.Ordinal) ? Answer("[]") : null;
+        return this;
+    }
+
     /// <summary>Answers everything this way, whatever was routed.</summary>
     public Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? Always { get; set; }
 
@@ -47,7 +57,7 @@ internal sealed class FakeGitHub : HttpMessageHandler
     {
         lock (Seen) Seen.Add((request.Method.Method, request.RequestUri!, request.Headers.Authorization?.ToString()));
         if (Always != null) return Always(request, ct);
-        return routes.TryGetValue(request.RequestUri!.PathAndQuery, out var route) ? route(request, ct) : Task.FromResult(Answer("{\"message\":\"Not Found\"}", HttpStatusCode.NotFound));
+        return routes.TryGetValue(request.RequestUri!.PathAndQuery, out var route) ? route(request, ct) : Task.FromResult(Otherwise?.Invoke(request) ?? Answer("{\"message\":\"Not Found\"}", HttpStatusCode.NotFound));
     }
 
     /// <summary>Nothing was asked but to read, of GitHub's API only, over HTTPS, and no address carried a credential.</summary>

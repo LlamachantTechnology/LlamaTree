@@ -17,6 +17,9 @@ namespace LlamaTree.Git.GitHub;
 /// </remarks>
 internal static class CredentialScrub
 {
+    /// <summary>Not there yet (second review of G1).</summary>
+    public const int MinLength = 8;
+
     /// <summary>What is put in place of the credential.</summary>
     public const string Scrubbed = GitHubClient.Scrubbed;
 

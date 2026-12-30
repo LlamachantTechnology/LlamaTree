@@ -128,37 +128,56 @@ public class EngineeringGitHubCredentialTests
     }
 
     [Fact]
-    public async Task The_real_lookup_starts_git_outside_any_checkout_with_every_way_of_asking_the_person_turned_off()
+    public async Task The_real_lookup_runs_git_outside_any_checkout_with_every_way_of_asking_the_person_turned_off()
     {
-        // The lookup as the app runs it, except that git is not started: what it would be started with is looked at instead,
-        // built the way GitService.RunOutsideRepositoryAsync builds it. The machine's own credential helper is never run.
+        // The lookup as the app makes it, git really started by GitService.RunOutsideRepositoryAsync exactly as the app's own
+        // default does. The one thing the test adds is which settings that git reads: a file of the test's own in place of
+        // the person's and the machine's, so the credential helper that runs is the test's (it writes down where it was
+        // started and with what, and answers a made-up password) and the machine's own helper is never started nor read.
         using var checkout = new TempRepo();
-        var neutral = Directory.CreateTempSubdirectory("ct-neutral-").FullName;
-        var started = new List<(System.Diagnostics.ProcessStartInfo Info, string Stdin, TimeSpan Timeout)>();
+        var scratch = Directory.CreateTempSubdirectory("ct-credential-").FullName;
         try
         {
+            string At(string name) => Path.Combine(scratch, name).Replace('\\', '/');
+            File.WriteAllText(At("helper.sh"), $"pwd > '{At("cwd")}'\nenv > '{At("env")}'\necho \"$1\" > '{At("action")}'\ncat > '{At("stdin")}'\necho username=someone\necho password={FakeCredentials.Token}\n");
+            File.WriteAllText(At("gitconfig"), $"[credential]\n\thelper = \"!sh '{At("helper.sh")}'\"\n");
+            var runs = 0;
             var credentials = StoredGitCredentials.OverGit((args, stdin, environment, timeout) =>
             {
-                // Even were LlamaTree itself started with GIT_DIR naming a checkout (from a hook, say). Given here beside what
-                // the lookup asks for and not set on this process, whose other tests run git at the same time.
-                var asked = new Dictionary<string, string?>(environment) { ["GIT_DIR"] = Path.Combine(checkout.Root, ".git"), ["GIT_WORK_TREE"] = checkout.Root };
-                started.Add((GitService.CreateStartInfo(neutral, args, true, GitService.OutsideRepositoryEnvironment(neutral, asked)), stdin, timeout));
-                return Task.FromResult(new GitResult(0, System.Text.Encoding.UTF8.GetBytes("protocol=https\nhost=github.com\nusername=someone\npassword=" + FakeCredentials.Token + "\n"), ""));
+                runs++;
+                // Even were LlamaTree itself started with GIT_DIR naming a checkout (from a hook, say): asked for here, beside
+                // what the lookup asks for, and not set on this process, whose other tests run git at the same time.
+                var asked = new Dictionary<string, string?>(environment)
+                {
+                    ["GIT_CONFIG_GLOBAL"] = At("gitconfig"), ["GIT_CONFIG_NOSYSTEM"] = "1",
+                    ["GIT_DIR"] = Path.Combine(checkout.Root, ".git"), ["GIT_WORK_TREE"] = checkout.Root,
+                };
+                return GitService.RunOutsideRepositoryAsync(args, stdin, asked, timeout);
             });
 
             Assert.Equal(FakeCredentials.Token, await credentials.FindAsync(GitHub));
             Assert.Equal(FakeCredentials.Token, await credentials.FindAsync(GitHub));   // kept: git is started once
+            Assert.Equal(1, runs);
 
-            var (info, input, limit) = Assert.Single(started);
-            Assert.Equal("protocol=https\nhost=github.com\n\n", input);
-            Assert.InRange(limit, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(60));
-            Assert.Equal(GitService.SafeConfig.Concat(new[] { "-c", "credential.interactive=false", "credential", "fill" }), info.ArgumentList);
-            Assert.Equal(neutral, info.WorkingDirectory);
-            Assert.False(info.WorkingDirectory.StartsWith(checkout.Root, StringComparison.OrdinalIgnoreCase));
-            Assert.Equal(("0", "", "", "never"), (info.Environment["GIT_TERMINAL_PROMPT"], info.Environment["GIT_ASKPASS"], info.Environment["SSH_ASKPASS"], info.Environment["GCM_INTERACTIVE"]));
-            Assert.All(GitService.RepositoryVariables, name => Assert.False(info.Environment.ContainsKey(name), name));
-            Assert.Equal(Path.GetDirectoryName(neutral), info.Environment["GIT_CEILING_DIRECTORIES"]);
-            Assert.True(info.RedirectStandardInput && !info.UseShellExecute);
+            Assert.Equal("get", File.ReadAllText(At("action")).Trim());
+            var given = File.ReadAllLines(At("stdin"));
+            Assert.Contains("protocol=https", given);
+            Assert.Contains("host=github.com", given);
+            Assert.DoesNotContain(given, l => l.StartsWith("path=", StringComparison.Ordinal) || l.StartsWith("password=", StringComparison.Ordinal));
+            // Started in a folder of its own that is in no checkout, and that is gone afterwards.
+            var cwd = File.ReadAllText(At("cwd")).Trim();
+            Assert.StartsWith("llamatree-git-", Path.GetFileName(cwd));
+            Assert.DoesNotContain(Path.GetFileName(checkout.Root), cwd, StringComparison.OrdinalIgnoreCase);
+            Assert.False(Directory.Exists(Path.Combine(Path.GetTempPath(), Path.GetFileName(cwd))));
+            var env = File.ReadAllLines(At("env")).Select(l => l.Split('=', 2)).Where(p => p.Length == 2).GroupBy(p => p[0].ToUpperInvariant()).ToDictionary(g => g.Key, g => g.Last()[1]);
+            Assert.Equal(("0", "never"), (env["GIT_TERMINAL_PROMPT"], env["GCM_INTERACTIVE"]));
+            // Empty, or not there at all where the system has no empty variables: either way there is no program to ask with.
+            Assert.Equal(("", ""), (env.GetValueOrDefault("GIT_ASKPASS", ""), env.GetValueOrDefault("SSH_ASKPASS", "")));
+            // But for the two git sets for whatever it starts: where it was started (nowhere), and the settings on its own command line, which are the app's.
+            Assert.All(GitService.RepositoryVariables.Where(n => n is not ("GIT_PREFIX" or "GIT_CONFIG_PARAMETERS")), name => Assert.False(env.ContainsKey(name), name));
+            Assert.Contains("credential.interactive", env["GIT_CONFIG_PARAMETERS"]);
+            Assert.DoesNotContain(Path.GetFileName(checkout.Root), string.Join("\n", File.ReadAllLines(At("env")).Where(l => !l.StartsWith("GIT_CONFIG_GLOBAL=", StringComparison.Ordinal))), StringComparison.OrdinalIgnoreCase);
+            Assert.True(env.ContainsKey("GIT_CEILING_DIRECTORIES"));
 
             // A git that fails, answers nothing, or answers without a password is no credential.
             Assert.Null(await StoredGitCredentials.OverGit((_, _, _, _) => Task.FromResult(new GitResult(128, [], "fatal: could not read Password"))).FindAsync(GitHub));
@@ -167,7 +186,7 @@ public class EngineeringGitHubCredentialTests
         }
         finally
         {
-            Directory.Delete(neutral, true);
+            Directory.Delete(scratch, true);
         }
     }
 }

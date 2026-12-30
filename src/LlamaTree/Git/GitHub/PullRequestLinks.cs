@@ -41,7 +41,7 @@ internal static class PrReason
         AzureDevOps = "azureDevOps", UnknownHost = "unknownHost", HostNotAllowed = "hostNotAllowed", NotPullRequestUrl = "notPullRequestUrl", OtherRepository = "otherRepository", NotOpen = "notOpen",
         NoRemote = "noRemote", Untrusted = "untrusted", NoBranch = "noBranch", LocalIdentity = "localIdentity", Redirected = "redirected", RepositoryChanged = "repositoryChanged",
         PullRequestChanged = "pullRequestChanged", Truncated = "truncated", Unread = "unread", NotPending = "notPending",
-        NameRefused = "nameRefused", Refused = "refused", PushMapping = "pushMapping";
+        NameRefused = "nameRefused", Refused = "refused", PushMapping = "pushMapping", SettingsUnread = "settingsUnread";
 }
 
 /// <summary>Where a pull request is asked for: the names as they are now. An address, never an identity: a repository renamed or moved answers to another.</summary>
@@ -196,6 +196,11 @@ internal sealed class PrResolution
     public DateTimeOffset? ResetAt { get; }
     /// <summary>Every capability, each by itself. Only reading the pull request is decided by looking for it.</summary>
     public IReadOnlyList<CapabilityFact> Capabilities { get; }
+
+    /// <summary>Not there yet (second review of G1).</summary>
+    public IReadOnlyList<string> LookedFor { get; private init; } = [];
+    /// <summary>Not there yet (second review of G1).</summary>
+    public IReadOnlyList<string> LookedIn { get; private init; } = [];
 
     /// <summary>The link to confirm, or null: there is none to watch, repair or act on unless one pull request was found.</summary>
     public PrLink? Link => Binding?.Link;

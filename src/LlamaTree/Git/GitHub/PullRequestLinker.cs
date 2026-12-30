@@ -19,8 +19,19 @@ namespace LlamaTree.Git.GitHub;
 /// </para>
 /// <para>Everything here reads. Nothing is fetched into the checkout, written to it, or changed on GitHub.</para>
 /// </summary>
-internal sealed class PullRequestLinker(GitHubClient client)
+internal sealed class PullRequestLinker(GitHubClient client, PullRequestLinker.GitRead? git = null)
 {
+    /// <summary>How git is asked something of a checkout.</summary>
+    internal delegate Task<GitResult> GitRead(string root, string[] args, CancellationToken ct);
+
+    /// <summary>Not there yet (second review of G1).</summary>
+    public const int MaxRemotes = 4;
+
+    /// <summary>Not there yet (second review of G1).</summary>
+    internal static Task<LocalRemote> RemoteAsync(string root, string? branch, GitRead git, CancellationToken ct = default) => RemoteAsync(root, branch, ct);
+
+    private readonly GitRead? unused = git;
+
     private static readonly string[] Tabs = ["files", "commits", "checks", "changes"];
 
     // ---------------------------------------------------------------- the address a person pastes
