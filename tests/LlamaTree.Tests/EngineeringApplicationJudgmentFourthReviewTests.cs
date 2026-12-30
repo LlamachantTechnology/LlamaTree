@@ -171,10 +171,14 @@ public class EngineeringApplicationJudgmentFourthReviewTests
                 var t = More(Candidate().Go(Feature, "go-00", 1), Feature, "go", goes, 2, unreadable ? null : v => v with { Cleanup = AppCleanup.Uncertain });
                 return Only(Asked(Feature, t, [Delivered(Seen(Feature, t, "go-00")), .. unreadable ? Enumerable.Range(1, goes).Select(i => AppObservation.Read("{ not json", $"go-{i:00}", Scenario)) : []]));
             }
-            // What can't be read and calls nothing failed holds nothing back, before a pass or after it: the pass of the whole go that is not one of those stands.
+            // What can't be read and calls nothing failed holds nothing back by itself, before a pass or after it: the pass of the whole go that is not one of those stands.
+            // But go after go of them after the pass, with no whole go since, is a driver that may fail in a way it can't say: at Patience that is a person's.
             if (unreadable)
             {
-                foreach (var n in new[] { 1, AppJudge.Patience - 1, AppJudge.Patience }) Assert.Equal((AppFact.Passed, n), (After(n).State, After(n).Rejected.Count));
+                foreach (var n in new[] { 1, 2, AppJudge.Patience - 1 }) Assert.Equal((AppFact.Passed, n), (After(n).State, After(n).Rejected.Count));
+                var silent = After(AppJudge.Patience);
+                Assert.Equal((AppFact.Inconclusive, person), (silent.State, Repair(silent)));
+                Assert.Contains("saidNothingSince", Codes(silent));
                 continue;
             }
             Assert.Equal((false, AppRepairCode.Infrastructure, true), Repair(After(AppJudge.Patience - 2)));

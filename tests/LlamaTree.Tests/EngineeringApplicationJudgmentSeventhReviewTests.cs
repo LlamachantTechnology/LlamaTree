@@ -152,4 +152,109 @@ public class EngineeringApplicationJudgmentSeventhReviewTests
             Assert.Equal((AppFact.Inconclusive, (false, AppRepairCode.Contradictory, false)), (disagree.State, Repair(disagree)));
         }
     }
+
+    // ---- round 10: go after go that says nothing, after the pass ----
+
+    /// <summary>One go that held (at <paramref name="pass"/> in the host's count) among <paramref name="silent"/> goes that each deliver what can't be read and calls nothing failed.</summary>
+    private static AppScenarioResult Silent(int silent, int pass, bool again = false)
+    {
+        var t = Candidate();
+        var seen = new List<AppObservation>();
+        for (var i = 1; i <= silent + 1 + (again ? 1 : 0); i++)
+        {
+            t = t.Go(Feature, $"go-{i:00}", i);
+            seen.Add(i == pass || again && i == silent + 2 ? Delivered(Seen(Feature, t, $"go-{i:00}")) : AppObservation.Read("{ not json", $"go-{i:00}", Scenario));
+        }
+        return Only(Asked(Feature, t, seen));
+    }
+
+    [Fact]
+    public void Go_after_go_that_says_nothing_readable_after_the_last_whole_go_is_a_persons_and_the_pass_is_shown()
+    {
+        // One, two, three such goes after the pass: the pass stands, and they are shown.
+        for (var n = 1; n < AppJudge.Patience; n++)
+            Assert.Equal((AppFact.Passed, n), (Silent(n, pass: 1).State, Silent(n, pass: 1).Rejected.Count));
+        // At Patience, with no whole go since: a driver that fails in a way it can't say would look like this. For a person, and nothing is run again by itself.
+        var silent = Silent(AppJudge.Patience, pass: 1);
+        Assert.Equal((AppFact.Inconclusive, (false, AppRepairCode.NeedsPerson, false)), (silent.State, Repair(silent)));
+        var why = Assert.Single(silent.Reasons, r => r.Code == "saidNothingSince").Why;
+        Assert.Contains("go-01", why);
+        Assert.Contains(AppJudge.Patience.ToString(), why);
+        // The pass is shown as the pass it was, and nothing is called failed.
+        Assert.Equal(AppFact.Passed, Assert.Single(silent.Attempts).Outcome);
+        Assert.Empty(silent.Findings);
+        Assert.Equal(AppJudge.Patience, silent.Rejected.Count);
+        Assert.DoesNotContain(AppReason.Unsuperseded, Codes(silent));
+        // More of them: the same.
+        Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(Silent(AppJudge.Patience + 2, pass: 1)));
+        // Only those after the last whole go count: as many before the pass are goes that came to nothing, and the pass after them stands,
+        Assert.Equal(AppFact.Passed, Silent(AppJudge.Patience, pass: AppJudge.Patience + 1).State);
+        Assert.Equal(AppFact.Passed, Silent(AppJudge.Patience + 2, pass: 3).State);
+        // and a whole go after them that held starts the count again.
+        Assert.Equal(AppFact.Passed, Silent(AppJudge.Patience, pass: 1, again: true).State);
+    }
+
+    // ---- round 10: what could be read and is not gone by, before a pass and after it ----
+
+    [Fact]
+    public void A_delivery_that_is_read_and_not_gone_by_and_calls_nothing_failed_counts_the_same_before_a_pass_and_after_it()
+    {
+        var t = Candidate().Go(Feature, "go-1", 1).Go(Feature, "go-2", 2);
+        AppObservation[] Bad(string what, string go)
+        {
+            var e = Seen(Feature, t, go);
+            return what switch
+            {
+                "a thing too many" => [Delivered(e with { Assertions = [.. e.Assertions, new AppAssertion("contained", "json.extra", 50, AssertionOutcome.Held, "1", "1")] })],
+                "another order" => [Delivered(e.With(Read, a => a with { Ordinal = 1 }).With(Count, a => a with { Ordinal = 2 }).With(Status, a => a with { Ordinal = 3 }).With(Code, a => a with { Ordinal = 4 }))],
+                _ => [Delivered(e), Delivered(e with { EvidenceId = e.EvidenceId + "-again" })],
+            };
+        }
+        foreach (var (what, code) in new[] { ("a thing too many", AppReason.UnexpectedAssertion), ("another order", AppReason.WrongOrder), ("two results", AppReason.DuplicateResult) })
+        {
+            var after = Only(Asked(Feature, t, [.. Bad(what, "go-1"), Delivered(Seen(Feature, t, "go-2"))]));
+            var before = Only(Asked(Feature, t, [Delivered(Seen(Feature, t, "go-1")), .. Bad(what, "go-2")]));
+            Assert.True(after.State == AppFact.Passed, $"{what}, pass after: {after.State} {after.Explanation}");
+            Assert.True(before.State == AppFact.Passed, $"{what}, pass before: {before.State} {before.Explanation}");
+            Assert.All(before.Rejected, r => Assert.Equal(("go-2", code), (r.InvocationId, r.Code)));
+            Assert.NotEmpty(before.Rejected);
+            // By itself its go shows nothing and is run again; and such a go is not the whole go a pass needs.
+            var alone = Only(Asked(Feature, Candidate().Go(Feature, "go-1", 1), Bad(what, "go-1")));
+            Assert.Equal((AppFact.Inconclusive, false, true), (alone.State, alone.Repair.Eligible, alone.Repair.Retry));
+        }
+        // Where one of two results of a go called something failed, that stands against a pass whichever came first, as it did: for a person.
+        foreach (var first in new[] { true, false })
+        {
+            var (spoilt, clean) = first ? ("go-1", "go-2") : ("go-2", "go-1");
+            var disagree = Only(Asked(Feature, t, [Delivered(Seen(Feature, t, spoilt)), Delivered(Seen(Feature, t, spoilt, (Count, "2"))), Delivered(Seen(Feature, t, clean))]));
+            Assert.Equal((AppFact.Inconclusive, (false, AppRepairCode.Contradictory, false)), (disagree.State, Repair(disagree)));
+        }
+    }
+
+    // ---- round 10: what is said of why ----
+
+    [Fact]
+    public void What_a_worker_wrote_to_look_like_a_mask_is_marked_in_what_is_said_of_why_and_a_mask_there_stays_a_mask()
+    {
+        const string alike = "(not shown #1, 14 characters)";
+        // Why a delivery can't be read is said by whoever read it, of a worker's text and with what of it that reader quotes: it stands in why the delivery is not gone by.
+        var t = Candidate().Go(Feature, "go-1", 1);
+        var foreign = Only(Asked(Feature, t, [new AppObservation(null, FactProblem.Invalid, $"It begins with {alike} and is no evidence.", Scenario, "go-1")]));
+        var all = string.Join(" ", foreign.Rejected.Select(r => r.Why).Concat(foreign.Reasons.Select(r => r.Why)));
+        Assert.Contains("(as written: " + alike, all);
+        Assert.DoesNotContain(" " + alike, all);
+        // A mask the judgment itself put there is a mask, in the same texts: what was seen under a name that says a secret, in a delivery of two that differ.
+        var p = Secretive();
+        var two = Candidate().Go(p, "go-1", 1).Go(p, "go-2", 2);
+        var r = Only(Asked(p, two, D(Seen(p, two, "go-1", (Token, "\"seen-token-XYZ\"")), Seen(p, two, "go-2", (Token, "\"seen-token-XYZ\"")))));
+        var mask = r.Findings.Single(f => f.Name == Token).Actual!.Trim('"');
+        Assert.StartsWith("(not shown #", mask);
+        var said = string.Join(" ", r.Reasons.Select(x => x.Why).Append(r.Explanation));
+        Assert.Contains(mask, said);
+        Assert.DoesNotContain("(as written", said);
+        // And where a worker wrote the very text of a mask the judgment gave out, under a name of its own, it is still marked.
+        var forged = Only(Asked(p, two, [.. D(Seen(p, two, "go-1", (Token, "\"seen-token-XYZ\"")), Seen(p, two, "go-2", (Token, "\"seen-token-XYZ\""))),
+            new AppObservation(null, FactProblem.Invalid, $"It begins with {mask} and is no evidence.", Scenario, "go-2")]));
+        Assert.Contains("(as written: " + mask, string.Join(" ", forged.Rejected.Select(x => x.Why)));
+    }
 }
